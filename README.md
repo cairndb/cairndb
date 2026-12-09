@@ -79,7 +79,6 @@ const db = await createDatabase({ name: "shop" });
 await db.addCollections({
   products: {
     schema: {
-      version: 0,
       primaryKey: "id",
       fields: {
         id:          { type: "string" },
