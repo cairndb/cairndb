@@ -22,7 +22,7 @@ Each field has exactly one rule. It is taken from the first of these that sets o
 4. the database's `conflicts`;
 5. `keepBoth`.
 
-Fields of type `text` always use `text`, and fields of type `counter` always use `counter`; a schema that sets another rule on them MUST be rejected. The rule `set` MAY be set only on `array` fields whose items are `string` or `integer`.
+Fields of type `text` always use `text`, and fields of type `counter` always use `counter`; a schema that sets another rule on them MUST be rejected. A `counter` field uses `counter` whatever it would inherit. The rule `set` MAY be set only on `array` fields whose items are `string` or `integer`. A rule a field inherits (steps 2 to 4) MUST fit the field just as its own would: a collection whose `conflicts` is `set`, for example, makes every value field of it other than a counter or a set of strings or integers break this rule. A schema that breaks these rules MUST be rejected with `invalidSchema`.
 
 | Rule | Field types | Can conflict |
 |---|---|---|
@@ -41,12 +41,12 @@ Every write carries a **write id**: the device id and that device's write number
 
 ### 3.2 Hybrid logical clock
 
-Every write also carries a **clock reading**, from a hybrid logical clock: a pair (*wall*, *count*), where *wall* is milliseconds since 1970-01-01T00:00:00Z and *count* is a whole number. Each device keeps its last reading (*l*, *c*), starting at (0, 0).
+Every write also carries a **clock reading**, from a hybrid logical clock: a pair (*wall*, *count*), where *wall* is milliseconds since 1970-01-01T00:00:00Z, from 0 to 2⁶³ − 1, and *count* is a whole number from 0 to 2³² − 1. Each device keeps its last reading (*l*, *c*), starting at (0, 0).
 
-- **On a local write**, with the device's current time *now*: if *now* > *l*, set (*l*, *c*) to (*now*, 0); otherwise set *c* to *c* + 1. The write gets the new (*l*, *c*).
+- **On a local write**, with the device's current time *now*: if *now* > *l*, set (*l*, *c*) to (*now*, 0); otherwise set *c* to *c* + 1, or, if that would reach 2³², set (*l*, *c*) to (*l* + 1, 0). The write gets the new (*l*, *c*).
 - **On receiving a write** with reading (*l*′, *c*′): if *l*′ > *l*, set (*l*, *c*) to (*l*′, *c*′); if *l*′ = *l*, set *c* to the larger of *c* and *c*′; otherwise change nothing.
 
-So a write that follows another, on any device, always has a larger reading, even if the device's own clock is behind. The *wall* part stays close to real time and is what apps see as a write's time.
+So a write that follows another, on any device, always has a larger reading, even if the device's own clock is behind. The *wall* part stays close to real time and is what apps see as a write's time. A received reading outside these ranges is refused ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)), so no device's clock can be pushed out of range.
 
 ### 3.3 Write order
 
@@ -62,7 +62,7 @@ Implementations MUST track what each write saw exactly. A version vector (for ea
 
 The **current versions** of a field are its writes that no other write to the field saw. If there is one, that is the field's value. If there are several, they are concurrent, and the field's rule decides what to show.
 
-Two current versions with equal values count as one (section 10).
+Two current versions with equal values count as one (section 10). The choice of the rule ([data-model.md section 9.2](data-model.md#92-changing-a-merge-rule)) and the base (section 6.2) use every current version, before equal values count as one.
 
 ## 5. The rules
 
@@ -99,10 +99,10 @@ Positions are counted in Unicode scalar values (code points).
 
 ### 5.6 Custom
 
-A custom rule is a function the app registers under a name and names in the schema. When a field has two or more current versions, the field shows the function's result:
+A custom rule is a function the app registers under a name and names in the schema as `custom:<name>`. The name is one or more characters from `a-z`, `A-Z`, `0-9`, `_` and `.`, such as `custom:pricing.max`. When a field has two or more current versions, the field shows the function's result:
 
 - input: the base (section 6.2) and the current versions, ordered by write order, each with value, author, device and time;
-- output: one value of the field's type.
+- output: one value of the field's type, or no value (`null`) for a field that is not `required`, which leaves the field unset. No value for a `required` field is a failure (below).
 
 The function MUST be deterministic: same input, same output, on every device and platform. It MUST NOT read the time, random numbers, or anything outside its input. Its result is computed on read and is never stored as a write, so devices never race to write it. There is never a conflict.
 
@@ -127,7 +127,7 @@ The query flag `hasConflicts` finds records in conflict (query format: `spec/que
 
 ### 6.2 The base
 
-The **base** is the value the field showed just before the competing changes: the provisional value of the field when counted with only the writes that every version saw. If no such write exists (for example, the field was first set by the competing writes), the base is absent.
+The **base** is the value the field showed just before the competing changes: the provisional value of the field when counted with only the writes that every version saw. "Every version" means every current version (section 4), before equal values count as one (section 10): a write counts only if all of them saw it, also those whose value equals another's. If no such write exists (for example, the field was first set by the competing writes), the base is absent.
 
 ### 6.3 More than two versions
 
@@ -172,11 +172,13 @@ A delete is **open** if no other delete, insert or `resolveDelete(true)` of the 
 
 An insert writes every field of the record: the values given, defaults for fields left out, and "unset" for the rest. An insert after a delete it saw starts a new record: nothing the insert saw carries over, counters and sets included.
 
+A write the new insert did not see does belong to the new record, even if it was made before the delete, by a device that had not yet received the delete. It is concurrent with the insert, so it competes with the insert's values like any concurrent write: under `keepBoth`, an edit of the old record that arrives late gives a conflict with the new insert's value, with no base. It is not lost, because nothing saw it.
+
 Two inserts with the same key that did not see each other are concurrent writes to every field. They merge field by field like any concurrent writes: fields with equal values agree; `keepBoth` fields with different values conflict; counters add both inserts' values; sets keep both inserts' values.
 
 ## 10. Equal values
 
-Two versions are equal if their values are equal: same type and same content, compared exactly (strings byte by byte, numbers by value with `-0` equal to `0`, objects field by field, arrays item by item). Equal versions count as one, so two devices that make the same change at the same time do not conflict. The one shown in history and in a conflict's versions is the latest of them.
+Two versions are equal if their values are equal: same type and same content, compared exactly (strings byte by byte, numbers by value with `-0` equal to `0`, objects field by field, arrays item by item). Equal versions count as one, so two devices that make the same change at the same time do not conflict. The one shown in history and in a conflict's versions, and passed to a custom rule, is the latest of them. Counting them as one comes after the rule is chosen and the base is found (section 4).
 
 ## 11. Checklist for implementations
 

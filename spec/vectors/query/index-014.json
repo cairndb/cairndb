@@ -1,0 +1,40 @@
+{
+  "id": "index-014",
+  "description": "An $or branch counts the conditions of its own $and.",
+  "spec": [
+    "query.md#102-when-an-index-is-usable"
+  ],
+  "dataset": "products",
+  "options": {
+    "requireIndex": true
+  },
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "$or": [
+        {
+          "$and": [
+            {
+              "category": "milk"
+            },
+            {
+              "stock": {
+                "$gt": 0
+              }
+            }
+          ]
+        },
+        {
+          "name": "Mint tea"
+        }
+      ]
+    }
+  },
+  "expect": {
+    "keys": [
+      "p09",
+      "p10"
+    ]
+  }
+}

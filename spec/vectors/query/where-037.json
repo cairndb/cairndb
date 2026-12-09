@@ -1,0 +1,23 @@
+{
+  "id": "where-037",
+  "description": "A scaled counter takes a whole number as a query value.",
+  "spec": [
+    "query.md#22-field-paths-and-values"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "revenue": {
+        "$gte": 100
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p10"
+    ]
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "id": "index-015",
+  "description": "$ne: null does not make an index usable.",
+  "spec": [
+    "query.md#102-when-an-index-is-usable",
+    "query.md#103-queries-with-no-usable-index"
+  ],
+  "dataset": "products",
+  "options": {
+    "requireIndex": true
+  },
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "name": {
+        "$ne": null
+      }
+    }
+  },
+  "expect": {
+    "error": "noIndex"
+  }
+}

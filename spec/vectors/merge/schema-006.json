@@ -1,0 +1,199 @@
+{
+  "id": "schema-006",
+  "description": "A version made under keepBoth keeps the rule keepBoth even when its value equals another version's.",
+  "spec": [
+    "data-model.md#92-changing-a-merge-rule",
+    "merge-rules.md#10-equal-values"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B",
+    "C",
+    "D"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C",
+        "D"
+      ]
+    },
+    {
+      "device": "B",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "items": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string",
+                "conflicts": "lastWins"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "D",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "items": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string",
+                "conflicts": "lastWins"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea"
+      }
+    },
+    {
+      "device": "B",
+      "time": 3000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea"
+      }
+    },
+    {
+      "device": "D",
+      "time": 4000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Mint tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C",
+        "D"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "items": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string",
+                "conflicts": "lastWins"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "items": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string",
+                "conflicts": "lastWins"
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Mint tea"
+        },
+        "conflicts": {
+          "name": {
+            "base": "Tea",
+            "versions": [
+              {
+                "value": "Black tea",
+                "device": "B",
+                "time": 3000
+              },
+              {
+                "value": "Mint tea",
+                "device": "D",
+                "time": 4000
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

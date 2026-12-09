@@ -125,6 +125,8 @@ A query vector sets up a device, runs one query on it, and gives the result the 
 
 Datasets hold a `name`, a `schema` (the merge vector form, plus `indexes` per collection) and `records`: a list of records per collection, in the record's shape.
 
+The `products` dataset has a `text` field, `description`, queried only with `$contains`. Until `text` fields are offered ([data-model.md section 6.2](../data-model.md#62-types)), a runner declares that field as a `string`: queries read a `text` field's current content as a string ([query.md section 4.1](../query.md#41-strings)), so the results are the same.
+
 ### Results
 
 | Result | Meaning |
@@ -134,7 +136,7 @@ Datasets hold a `name`, a `schema` (the merge vector form, plus `indexes` per co
 | `{"count": n}` | The number `count` returns. |
 | `{"error": "..."}` | The read MUST fail with this error. |
 
-Values are written as in merge vectors: scaled counters as decimal strings with exactly the scale's decimal places.
+Values are written as in merge vectors: scaled counters as decimal strings with exactly the scale's decimal places. Runners MUST read whole JSON numbers exactly, beyond 2⁵³ too (vector `error-015` uses 2⁵³ + 1); in JavaScript, for example, with a parser that keeps them as `bigint`.
 
 ### Checks
 

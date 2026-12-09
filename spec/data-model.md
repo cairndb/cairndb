@@ -1,7 +1,7 @@
 # Data model
 
 - **Status:** draft (phase 0)
-- **Covers:** databases, collections, schemas, records, keys, field types, deletion, history, schema changes.
+- **Covers:** databases, collections, schemas, records, keys, field types, deletion, history, schema changes, errors.
 - **Related:** [merge-rules.md](merge-rules.md) (what happens when devices change the same data), [migrations.md](migrations.md) (transforming records when the schema changes), [ADR 0005](../decisions/0005-field-merge-rules.md).
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119). Each rule that can be tested has a case in [`vectors/merge/`](vectors/merge/).
@@ -21,6 +21,8 @@ A database holds collections. It has:
 - a **schema version**: a whole number, starting at 1, raised by every schema change (section 9);
 - an optional default **merge rule** (`conflicts`) for its collections.
 
+The app gives the name each time it opens the database. A name not of this form fails with `invalidValue`. The name is recorded when the database is created and never changes; a later opening does not compare the name it gives with the recorded one.
+
 ## 3. Collection
 
 A collection holds records of one shape. It has:
@@ -35,18 +37,20 @@ A collection holds records of one shape. It has:
 
 A schema that breaks a rule of this document or of [query.md section 10.1](query.md#101-declaring-indexes), such as a name, type, primary key or index that is not allowed, MUST be rejected with `invalidSchema`, and nothing in it is applied. A change from one valid schema to another that section 9 does not allow fails with `schemaChangeNotAllowed` instead.
 
+A write, read or query that names a collection the device's current schema does not have fails with `invalidValue`.
+
 ## 4. Record
 
 A record is one entry in a collection: a primary key and a value for each field that is set.
 
 - A field that is not set has no value. Reading it gives the language's "absent" value (`undefined` in JavaScript, `nil` in Swift, `null` in Kotlin).
 - Writing `null` to an optional field unsets it. Absent and `null` are the same thing in CairnDB.
-- Counters and sets always have a value: a counter starts at 0, and a set with nothing in it reads as an empty list.
+- Counters and sets always have a value: a counter starts at 0, and a set with nothing in it reads as an empty list. Their value comes only from additions (and, for sets, removals). A `default` on a counter or a set is the starting value of an insert that leaves the field out, given as additions, not a value the field shows: a record that existed before the field was added reads 0 or an empty list (section 9.1).
 - A record MAY hold values for fields the device's schema does not know (written by a device with a newer schema). The device MUST keep and pass on those values unchanged, and MUST NOT show them to the app (section 9.4).
 
 ## 5. Primary keys
 
-Every collection names one field as its primary key. That field MUST have type `string`.
+Every collection names one field as its primary key. That field MUST be at the top level and have type `string`. It MUST NOT have a `default` or `conflicts`, and MUST NOT be named in a declared index (it always has an index, [query.md section 10.1](query.md#101-declaring-indexes)); a schema that breaks this is rejected with `invalidSchema`. It MAY say `required`, which changes nothing: a key always has a value.
 
 - A key is 1 to 512 bytes of UTF-8, without U+0000, like every string (section 6.2). Keys are compared byte by byte.
 - A key never changes. To "rename" a record, insert a new one and delete the old one.
@@ -63,7 +67,7 @@ Each field has a **name**, a **type**, and these optional settings:
 
 | Setting | Meaning | Default |
 |---|---|---|
-| `required` | The field MUST have a value. Inserts without it fail with `required`; writes that unset it fail with `required`. | `false` |
+| `required` | The field MUST have a value. Inserts without it fail with `required`; this device's writes that unset it fail with `required` (for writes from other versions, section 9.4). | `false` |
 | `default` | Value used when an insert leaves the field out. | none |
 | `conflicts` | Merge rule for this field ([merge-rules.md](merge-rules.md)). | the collection's, then the database's, then `keepBoth` |
 
@@ -76,14 +80,14 @@ Every field also has a **field id**, fixed when the field is added and never cha
 | Type | Values | Notes |
 |---|---|---|
 | `string` | Unicode text, UTF-8, at most 1 MiB, without U+0000 | Not normalised: CairnDB stores exactly what the app gives. A string with U+0000 (the null character) is rejected with `invalidValue`, because many platforms end a string there. |
-| `number` | 64-bit floating point | MUST be finite. `-0` is stored as `0`. |
+| `number` | 64-bit floating point | MUST be finite. `-0` is stored as `0`. A whole number that no 64-bit float holds exactly, such as 2⁵³ + 1, is rejected with `invalidValue`, never rounded. |
 | `integer` | whole numbers from −2⁶³ to 2⁶³−1 | |
 | `boolean` | `true` or `false` | |
 | `date` | a moment in time, in milliseconds since 1970-01-01T00:00:00Z, as a 64-bit integer | No time zone is stored. |
 | `bytes` | up to 1 MiB of binary data | |
 | `object` | nested fields, declared with their own types | Each nested field has its own merge rule (section 6.3). |
 | `array` | an ordered list of values of one declared item type | Replaced as a whole, or merged as a set (section 6.4). |
-| `text` | collaborative text | Always merged with the `text` rule. |
+| `text` | collaborative text | Always merged with the `text` rule. Not available yet: until the text algorithm is chosen ([merge-rules.md section 5.5](merge-rules.md#55-text)), a schema with a `text` field MUST be rejected with `notSupported`. |
 | `counter` | a whole number changed only by adding and subtracting | Always merged with the `counter` rule (section 6.5). |
 
 Values that do not fit the type MUST be rejected with `invalidValue`, and the write MUST NOT happen.
@@ -96,7 +100,9 @@ An `object` field declares its own fields. Each nested field is merged on its ow
 
 A nested field takes its rule from, in order: its own `conflicts`, the `conflicts` of the enclosing object fields (innermost first), the collection, the database, then `keepBoth`.
 
-Objects MAY be nested up to 8 levels deep.
+Objects MAY be nested up to 8 levels deep. An `object` field at the top level is level 1, an `object` field inside it level 2, and so on; a schema with an `object` field at level 9 is rejected with `invalidSchema`. An `object` field MUST NOT give `required` or `default`, not even `required: false`; its `conflicts`, if any, is passed on to the fields inside it.
+
+An update MAY give an `object` field an object. It changes only the nested fields that object lists; the others keep their values. `null` for an `object` field unsets every field inside it, at any depth, except counters and sets, which keep their values (section 4). An update that gives one field twice, by its path and inside an object, fails with `invalidValue`.
 
 ### 6.4 Arrays
 
@@ -110,8 +116,8 @@ An `array` field holds a list of values of its declared `items` type. The `items
 A `counter` field holds a whole number that devices change by adding or subtracting an amount. It never conflicts: all additions count.
 
 - A counter MAY declare a `scale` from 0 to 9 (default 0). With scale *s*, the stored whole number counts units of 10⁻ˢ: with scale 2, the stored value 1250 means 12.50. This gives exact decimal amounts, such as money, without floating point.
-- Bindings MUST accept and return scaled counters exactly: as a decimal string or the language's exact decimal type, never as a floating-point number. An amount with more decimal places than the scale MUST be rejected with `invalidValue`.
-- An insert's value for a counter counts as an addition from zero.
+- Bindings MUST accept and return scaled counters exactly: as a decimal string or the language's exact decimal type, never as a floating-point number. An amount is a whole number, at any scale, or a decimal string `-?[0-9]+(\.[0-9]+)?`, also at scale 0. An amount written with more decimal places than the scale MUST be rejected with `invalidValue`. The places are counted as written, trailing zeros included: with scale 2, `"1.230"` is rejected although it equals `"1.23"`. So is an amount that does not fit a 64-bit signed integer in units of the scale.
+- An insert's value for a counter counts as an addition from zero. A counter's `default` is the amount an insert adds when it leaves the field out (section 4).
 - Each device's own total MUST fit in a 64-bit signed integer; an addition that would overflow it MUST be rejected with `counterOverflow`. The merged total MUST be computed exactly (at least 128 bits). A binding that cannot represent a merged total MUST report `counterOverflow` on read rather than return a wrong value.
 - A counter cannot be set to a value directly. To set it, add the difference; another device's concurrent addition still counts.
 
@@ -138,6 +144,8 @@ Each history entry holds:
 - the author, the device id and the time of the write (the write's clock reading, [merge-rules.md section 3](merge-rules.md#3-clocks-and-order));
 - the kind of write: `insert`, `update`, `delete`, `resolve`, `keep` (a deleted record kept).
 
+A record's history holds the writes of every life of the key: those before a delete, those made while it was deleted, and those after an insert started it again (section 7).
+
 A write made under an older schema version is shown as a migration translates it, if one does ([migrations.md section 6](migrations.md#6-history)).
 
 History is part of the record: it syncs with it, and every device that holds the same writes and runs the same schema version holds the same entries. History reads return those that the record's history setting keeps (section 8.2).
@@ -151,13 +159,18 @@ History is part of the record: it syncs with it, and every device that holds the
 | `history: "forever"` | all entries |
 | `history: "off"` | nothing |
 
-The default is `{ days: 90 }`.
+The default is `{ days: 90 }`. *n* is a whole number from 1 up; any other setting is rejected with `invalidSchema`.
 
 The setting decides what history reads return. Entries it does not keep are **expired**: history reads leave them out. Merging may still need an expired entry, because a write made at the same time on another device can arrive later, so the setting does not remove anything from storage. [storage.md section 12](storage.md#12-history) says when entries may be removed: in format 1, never. Removal comes with the sync protocol in phase 2, and only for entries that no write still to arrive can need ([ADR 0009](../decisions/0009-format-1-keeps-the-whole-log.md)). Whatever the setting, the values an open conflict refers to (its base and its versions, [merge-rules.md section 6](merge-rules.md#6-conflicts)) stay readable through the conflict until it is resolved.
 
 ### 8.3 Restoring a value
 
 Restoring writes an old value again as a new, ordinary write. It does not undo later writes or rewrite history. Like any write, it can conflict with a concurrent write on another device.
+
+- The value is the one a given write of the record set the field to, as history shows it: in the write's shape at the device's version, translated by migrations if any are ([migrations.md section 6](migrations.md#6-history)). That write may be any write in the log, from any life of the record, also one the history setting no longer shows: the setting limits what history reads return, not what can be restored.
+- Restoring works on a record that exists; otherwise, or if the write did not set that field of that record, it fails with `notFound`.
+- Only value fields can be restored. Counters and sets change only by additions and removals, so restoring one fails with `invalidValue`.
+- Restoring "no value" to a `required` field fails with `required`, as any write that unsets it.
 
 ## 9. Schema changes
 
@@ -169,12 +182,12 @@ The changes in section 9.1 need no change to data. A version MAY also transform 
 
 | Change | Rule |
 |---|---|
-| Add a field | The field MUST be optional or have a `default`. Records that existed before read the default, or have no value. |
+| Add a field | The field MUST be optional or have a `default`. Records that existed before read the default, or have no value. A counter reads 0 and a set an empty list in those records, whatever their `default` (section 4). |
 | Remove a field | Values stay stored, so devices on older versions keep working, but are no longer shown. The field id MUST NOT be reused. |
 | Rename a field | Changes the name only; the field id stays (section 9.3). |
 | Change a merge rule | Allowed between `keepBoth`, `lastWins` and custom rules (section 9.2). |
 | Change `onDelete` or `history` | Allowed. A changed `history` applies to all the record's writes once the device runs the new version. `onDelete` is chosen per record from the competing writes, as in section 9.2. |
-| Change a field's `default` | Allowed. Inserts under the new version use the new default, and a field with no write in a record's current life shows the default of the device's version. The base of a conflict that is a default keeps the default of the oldest version among those the competing writes were made under, stored by value ([storage.md section 8](storage.md#8-conflicts-and-counter-totals)). |
+| Change a field's `default` | Allowed. Inserts under the new version use the new default, and a field with no write in a record's current life shows the default of the device's version. Counters and sets are the exception: they show their additions, so a new default changes only later inserts. The base of a conflict that is a default keeps the default of the oldest version among those the competing writes were made under, stored by value ([storage.md section 8](storage.md#8-conflicts-and-counter-totals)). |
 | Add or remove a collection | Allowed. A removed collection's records stay stored, as for a removed field. |
 | Add or remove an index | Allowed. Changes no data, and does not affect other devices ([query.md section 10.1](query.md#101-declaring-indexes)). |
 
@@ -192,9 +205,11 @@ To change a field's type, add a new field and fill it from the old one with a mi
 Every write records the schema version it was made under, and the rules that version gave it: the merge rule of each field it sets, and the collection's `onDelete`. A device uses these recorded rules, never its own schema's, so it can merge writes made under a version it does not have ([storage.md section 5](storage.md#5-the-change-log)). When competing writes were made under different rules:
 
 1. if any of them was made under `keepBoth`, `keepBoth` applies;
-2. otherwise, the rule of the newest schema version among them applies.
+2. otherwise, the rule of the newest schema version among them applies. If several were made under that version, the latest of them in write order ([merge-rules.md section 3.3](merge-rules.md#33-write-order)) gives the rule.
 
-The delete rule `onDelete` is chosen the same way, from the open deletes and the edits they did not see ([merge-rules.md section 8.1](merge-rules.md#81-several-deletes-and-what-counts-as-an-edit), [storage.md section 9.3](storage.md#93-computing-a-record-from-the-log)): if any of them recorded `keepBoth`, `keepBoth` applies; otherwise the `onDelete` recorded under the newest version among them.
+The competing writes are all the field's current versions ([merge-rules.md section 4](merge-rules.md#4-what-at-the-same-time-means)), counted before equal values count as one ([merge-rules.md section 10](merge-rules.md#10-equal-values)). So a version made under `keepBoth` makes the rule `keepBoth` even when its value equals another version's.
+
+The delete rule `onDelete` is chosen the same way, from the open deletes and the edits they did not see ([merge-rules.md section 8.1](merge-rules.md#81-several-deletes-and-what-counts-as-an-edit), [storage.md section 9.3](storage.md#93-computing-a-record-from-the-log)): if any of them recorded `keepBoth`, `keepBoth` applies; otherwise the `onDelete` recorded by the latest in write order of those made under the newest version among them.
 
 So a conflict that was open before the change stays open until someone resolves it, and a device still on an older version never makes a change win quietly where the newer schema says "keep both".
 
@@ -207,9 +222,27 @@ Values are stored by field id, so a rename moves nothing. A device on an older v
 - A device MUST keep values for field ids its schema does not know, and MUST pass them on unchanged when it syncs.
 - A device MUST NOT show those values to the app, and MUST NOT let the app write them.
 - A device MUST accept writes made under a newer schema version for fields it knows, and merge them by the rules in section 9.2, using the merge rule and delete rule each write records.
+- A device MUST accept a write made under another version that unsets a field its own version makes `required`: a later version may have made the field optional. The field then shows no value. `required` is checked on the device's own writes only.
 - Writes to fields a device does not know still count as edits when a record is deleted at the same time ([merge-rules.md section 8.1](merge-rules.md#81-several-deletes-and-what-counts-as-an-edit)).
 - A device MAY ask the app to upgrade when it sees writes from a newer schema version.
 
 ### 9.5 Transforming data
 
 A collection in a schema version MAY have a `migrate` list: steps that set fields from the record as it was in the version before, or delete records the new version does not keep. A migration never writes. Each device reads the writes made under older versions as the migration translates them, including writes that arrive after it moved up, so devices agree and nothing that was written at the same time is lost. [migrations.md](migrations.md) has the rules.
+
+## 10. Errors
+
+Every binding reports these names, so apps can tell errors apart in any language. Errors of storage and sync are in [storage.md section 14](storage.md#14-errors), errors of queries in [query.md section 12](query.md#12-errors), and `migrationFailed` in [migrations.md section 4.4](migrations.md#44-when-a-function-fails).
+
+| Error | When |
+|---|---|
+| `invalidSchema` | A schema breaks a rule of this document (section 3). |
+| `schemaChangeNotAllowed` | A change between schema versions that section 9.1 does not allow. |
+| `notSupported` | A schema uses something this version of CairnDB does not offer yet: a `text` field (section 6.2). |
+| `invalidValue` | A value or a key does not fit its field (sections 5 and 6.2); a write names a field the schema does not have, gives a field twice, gives no field at all, or changes the primary key; an update or restore gives a counter or a set, or an insert gives one `null` (sections 4, 5, 6.3, 6.4, 6.5 and 8.3); a write, read or query names a collection the schema does not have (section 3); a database name is not of the form of section 2. |
+| `required` | A write leaves a `required` field without a value (section 6.1). |
+| `exists` | An insert gives a key the device already holds as a live record (section 5). |
+| `notFound` | An update, delete, counter addition, set addition or removal, or restore names a record that does not exist (deleted or never made); or a restore names a write that did not set that field of that record (section 8.3). A record kept by an open delete conflict exists. |
+| `counterOverflow` | A device's own counter total would leave 64 bits (section 6.5). |
+| `noConflict` | `resolve` or `resolveDelete` finds no open conflict to resolve on this device ([merge-rules.md sections 7 and 8](merge-rules.md#7-resolving-a-conflict)). |
+| `storage` | The database file or the platform failed: SQLite reported an error, the platform's storage could not be read or written, or the file does not hold what the core wrote. The message says what failed. |

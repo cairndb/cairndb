@@ -1,0 +1,18 @@
+{
+  "id": "error-016",
+  "description": "Decimal places are counted as written: \"1.230\" fails on a scale-2 counter although it equals 1.23.",
+  "spec": [
+    "query.md#22-field-paths-and-values"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "revenue": "1.230"
+    }
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

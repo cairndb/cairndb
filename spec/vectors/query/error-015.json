@@ -1,0 +1,18 @@
+{
+  "id": "error-015",
+  "description": "A whole number that no 64-bit float holds exactly fails on a number field.",
+  "spec": [
+    "query.md#22-field-paths-and-values"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "price": 9007199254740993
+    }
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

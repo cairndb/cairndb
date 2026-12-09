@@ -1,0 +1,52 @@
+{
+  "id": "error-014",
+  "description": "A logical operator inside 16 others fails.",
+  "spec": [
+    "query.md#35-combining-conditions"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "$not": {
+        "$not": {
+          "$not": {
+            "$not": {
+              "$not": {
+                "$not": {
+                  "$not": {
+                    "$not": {
+                      "$not": {
+                        "$not": {
+                          "$not": {
+                            "$not": {
+                              "$not": {
+                                "$not": {
+                                  "$not": {
+                                    "$not": {
+                                      "$not": {
+                                        "category": "tea"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

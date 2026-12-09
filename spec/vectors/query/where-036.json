@@ -1,0 +1,19 @@
+{
+  "id": "where-036",
+  "description": "null on a set matches no record.",
+  "spec": [
+    "query.md#31-the-where-object",
+    "query.md#33-which-operators-each-type-takes"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "tags": null
+    }
+  },
+  "expect": {
+    "keys": []
+  }
+}

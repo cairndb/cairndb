@@ -14,7 +14,7 @@ Each CairnDB database is one SQLite database. It holds three parts:
 2. **The change log** (section 5): every write this device made or received, with what it saw. The log is the source of truth. Sync sends it, and merging, conflicts and history are computed from it. In format 1 nothing is ever removed from the log (section 12).
 3. **Derived tables** (sections 7, 8 and 13): one record table per collection with the value each field shows now, the open conflicts, counter totals, and the shapes of writes translated by migrations. Queries read these.
 
-The derived tables are a function of the log: two devices that hold the same writes, run the same chain of schema versions (section 4.3) and have the same custom rules and migration functions registered MUST hold the same derived tables, whatever order the writes arrived in. An implementation MUST be able to rebuild them from the log and the schema chain, and a rebuild MUST give the tables it already holds. This is the main test of an implementation of this document.
+The derived tables are a function of the log: two devices that hold the same writes, run the same chain of schema versions (section 4.3) and have the same custom rules and migration functions registered MUST hold the same derived tables, whatever order the writes arrived in. An implementation MUST be able to rebuild them from the log and the schema chain, and a rebuild MUST give the tables it already holds. This is the main test of an implementation of this document. The columns and rows of removed fields and the tables of removed collections are no longer derived tables (section 10): a rebuild leaves them out.
 
 Only the core writes to the database ([ADR 0006](../decisions/0006-records-and-queries-foundation.md)). Apps read and write through the API, never with their own SQL.
 
@@ -85,7 +85,7 @@ CREATE TABLE cairn_rules (
 | `name` | `value` |
 |---|---|
 | `format` | The storage format, `1`. |
-| `database` | The database name ([data-model.md section 2](data-model.md#2-database)). |
+| `database` | The database name ([data-model.md section 2](data-model.md#2-database)), recorded when the database is created. A later opening does not compare it with the name the app gives. |
 | `device` | The `dev` number of this device in `cairn_devices`. |
 | `clockWall`, `clockCount` | The device's last clock reading (*l*, *c*) ([merge-rules.md section 3.2](merge-rules.md#32-hybrid-logical-clock)). |
 | `schemaVersion` | The schema version the device runs now. |
@@ -164,6 +164,13 @@ A device never uses a write number twice ([merge-rules.md section 3.1](merge-rul
 - On opening, the core reads the record for the database's device id. If there is none, or its write number is higher than this device's `held`, the database was copied or restored. The core MUST then take a new device id (16 new random bytes) before any write: it adds a row to `cairn_devices` with `held` 0, points `device` in `cairn_meta` to it, and records write number 0 for it. The old id's writes stay in the log as another device's writes, and nothing is ever written under the old id again.
 
 A crash between recording and committing leaves the record ahead of the file, so the device takes a new id the next time it opens. That costs one row and is safe.
+
+**Copies on the same machine.** The record is kept by device id, so two copies of one database file on the same machine share one record. If both are open at the same time, each opened before the other wrote, both pass the check at opening, and both would hand out the same next write numbers. So the check is also made for every local transaction:
+
+- Before the transaction commits, the core updates the record with an atomic compare-and-set: it records the transaction's `last` only if the record still holds the `held` the device had before the transaction. Each binding's platform storage MUST offer this.
+- If the record holds anything else, another copy has used write numbers of this device id. The core MUST NOT commit the transaction under that id. It takes a new device id, as above, and does steps 2 and 3 of section 9.1 again under the new id: the writes get write numbers from 1, and the transaction's `saw` gains the old id with the `held` the device had under it, so the writes still show that they saw this device's earlier writes. Then it computes the digest (section 5.6) and records the transaction's `last` for the new id, all before the transaction commits.
+
+So two copies on one machine never commit writes under the same write ids; the second to commit moves to a new id.
 
 ## 5. The change log
 
@@ -275,6 +282,7 @@ Nothing arrives while a transaction runs, so one vector is exact for all its wri
 A device applies another device's transaction only if it does not hold it yet and holds everything it saw:
 
 - **Held already.** If the transaction's `first` is at most the device's `held` for the sending device, it holds those write numbers already. If it holds a transaction with the same device and `first`, and with the same `last` and digest (section 5.6), the arriving one is that transaction sent again, and it is ignored. Otherwise the device MUST refuse it with `writeIdReused` and report it to the app: two different transactions use the same write ids, as happens when a database was copied or restored without taking a new device id (section 4.5). It then sets `refused` on that device's row and MUST refuse every later transaction of that device id with `writeIdReused` too: its later writes may have seen the other copy of those write numbers, so taking them in could make devices disagree without notice. Telling the device that made them, so it takes a new id, is the sync protocol's job (phase 2).
+- **This device's own id.** If the transaction was made under this device's own id and the device does not hold it, the device MUST refuse it with `writeIdReused` and report it to the app. Only a copy of this database can have made it (section 4.5). In this case, and in the one above for its own id, the device does not set `refused` on its own row: its own writes stay its own.
 - **Gap.** If its `first` is not `held` + 1, it is not applied yet.
 - **Waiting.** If, for some device in `saw`, this device's `held` is lower than the vector's number, it is not applied yet.
 
@@ -288,9 +296,17 @@ A transaction that passes these tests is still **refused**, and nothing of it is
    - the op fits the field: op 2 only on `counter` fields; op 3 and 4 only on sets; op 1 on a set only in an insert; op 1 never on a `counter` field;
    - `rule` is set exactly where section 5.3 says, and is not `counter`, `set` or `text`;
    - the value fits the field's type and range ([data-model.md section 6.2](data-model.md#62-types)): for example, a `number` is a finite float, an `integer` and a counter amount fit 64 bits, a string has no U+0000 and is at most 1 MiB, and `null` appears only as an op 1 value of a field that is neither a counter nor a set;
-   - a set's starting values (op 1 in an insert) are in set order with no value twice (section 5.3).
+   - a set's starting values (op 1 in an insert) are not empty, and are in set order with no value twice (section 5.3);
+   - `null` is accepted as an op 1 value even for a field the device's schema makes `required`: a later version may have made the field optional ([data-model.md section 9.4](data-model.md#94-devices-on-different-versions)).
 
-Changes to fields the device does not know, and writes to collections it does not know, get checks 1 and 2 on receipt. Check 3 runs on them when the device moves to the version that knows them; a transaction that fails it then is quarantined (section 5.7). In the same way, a transaction made under a version the device does not hold passes check 2 on receipt, and its hash is compared when the device moves to that version (section 4.4).
+   Each write, whatever its fields, MUST also have changes that fit its kind (section 5.3) and a clock reading in range:
+   - an insert (kind 1) has only op 1 and op 2 changes;
+   - an update (kind 2) has at least one change, each of op 1 to 4;
+   - a resolve (kind 4) has exactly one change, of op 1;
+   - a delete or keep (kinds 3 and 5) has no changes;
+   - its clock reading is in range: *wall* from 0 to 2⁶³ − 1 and *count* from 0 to 2³² − 1. (A part that is not a 64-bit integer at all fails check 1, `invalidEncoding`.) ([merge-rules.md section 3.2](merge-rules.md#32-hybrid-logical-clock)).
+
+Changes to fields the device does not know, and writes to collections it does not know, get checks 1 and 2 on receipt, and the parts of check 3 that do not need the field: the write's kind, `onDelete`, key and clock reading, and the changes its kind allows. The rest of check 3 runs on them when the device moves to the version that knows them; a transaction that fails it then is quarantined (section 5.7). In the same way, a transaction made under a version the device does not hold passes check 2 on receipt, and its hash is compared when the device moves to that version (section 4.4).
 
 ### 5.6 Canonical encoding and digest
 
@@ -397,12 +413,12 @@ CREATE TABLE cairn_c1 (
 
 - There is one row per record that exists: not deleted, or kept by an open delete conflict. A deleted record has no row; its delete write in the log is the tombstone ([data-model.md section 7](data-model.md#7-deletion)).
 - Each field except the primary key and `object` fields has a column `f` + field id, with the type of section 6.2. The column holds the value the field shows now: the merged value, the provisional value of a field in conflict, or a custom rule's result ([query.md section 9](query.md#9-conflicts-in-queries)).
-- A field with no write in the record's current life shows its `default`, if it has one, or no value ([data-model.md section 9.1](data-model.md#91-allowed-changes)).
+- A field with no write in the record's current life shows its `default`, if it has one, or no value ([data-model.md section 9.1](data-model.md#91-allowed-changes)). A counter or a set shows its additions in the current life instead: with none, 0 or `[]`, whatever its `default`. Its default is written as additions by the insert that uses it (section 5.3), so a record inserted before the field was added has none ([data-model.md section 4](data-model.md#4-record)).
 - `conflict` is 1 while any field of the record has an open conflict or the record has a delete conflict. The query flag `hasConflicts` reads it.
 
 **Indexes.** Each declared index ([query.md section 10.1](query.md#101-declaring-indexes)) is a SQLite index on its fields' columns, in order, followed by `key`, so records with equal values come in primary-key order. It is named `cairn_c<collection id>_i` followed by its field ids, each after `_`: the index `["category", "price"]` with field ids 3 and 5 is `cairn_c1_i_3_5`. The primary key column is the table's own key.
 
-**Text conditions.** When a query is compiled to SQL, `$startsWith` and `$contains` MUST NOT use SQLite's `LIKE`, which ignores case for ASCII letters and treats `%` and `_` as wildcards. They compare code points exactly ([query.md section 4.1](query.md#41-strings)), for example with `instr(column, ?) = 1` and `instr(column, ?) > 0`.
+**Text conditions.** When a query is compiled to SQL, `$startsWith` and `$contains` MUST NOT use SQLite's `LIKE`, which ignores case for ASCII letters and treats `%` and `_` as wildcards. They compare code points exactly ([query.md section 4.1](query.md#41-strings)), for example with `instr(column, ?) = 1` and `instr(column, ?) > 0`. A code-point range is just as exact for `$startsWith`, and an index can serve it: `column >= p AND column < q`, where *q* is the smallest string after every string that starts with *p* (*p* with its trailing U+10FFFF code points dropped and its last code point then raised by one, from U+D7FF straight to U+E000). If there is no such *q* (*p* is empty, or only U+10FFFF), the condition is `column >= p`.
 
 ## 8. Conflicts and counter totals
 
@@ -440,7 +456,7 @@ CREATE TABLE cairn_counters (
 ) STRICT, WITHOUT ROWID;
 ```
 
-- **Field conflicts.** For each field with an open conflict ([merge-rules.md section 6](merge-rules.md#6-conflicts)), one row per current version (role 2) and at most one row for the base. Version rows point to writes in the log, which hold the values, the devices and the times. For a write with a shape in `cairn_migrated` at the device's version, the value is the one in that shape (section 13). The versions are shown in write order ([merge-rules.md section 3.3](merge-rules.md#33-write-order)). The role, not the other columns, says what a row is. The base ([merge-rules.md section 6.2](merge-rules.md#62-the-base)) is the field's provisional value counted with only the writes every version saw. It is stored as follows:
+- **Field conflicts.** For each field with an open conflict ([merge-rules.md section 6](merge-rules.md#6-conflicts)), one row per current version (role 2) and at most one row for the base. Only fields of the device's current schema have conflicts: a removed field cannot be resolved, so computing a record again drops its rows, and it does not put the record in conflict. Version rows point to writes in the log, which hold the values, the devices and the times. For a write with a shape in `cairn_migrated` at the device's version, the value is the one in that shape (section 13). The versions are shown in write order ([merge-rules.md section 3.3](merge-rules.md#33-write-order)). The role, not the other columns, says what a row is. The base ([merge-rules.md section 6.2](merge-rules.md#62-the-base)) is the field's provisional value counted with only the writes every version saw. It is stored as follows:
   - **Base from a write** (role 1): when that value is one write's value, the row points to that write.
   - **Base by value** (role 3): when the base is not one write's value, the row holds the value itself in `value`. There are two cases:
     - The base is the field's **default**: no write that every version saw sets the field, but the record existed before the versions (some write of its current life was seen by every version), and the field has a `default`. This happens when the field was added to the schema after the record was inserted. The default is the one in the oldest schema version under which one of the versions counts as made: for a change a migration step made, the step's version (`made` in section 13), otherwise its transaction's `schema`. If this device does not hold that version, it uses its own current version until it moves to that version, which computes the record again (section 10). So a later change of the default ([data-model.md section 9.1](data-model.md#91-allowed-changes)) does not change the base of a conflict whose versions were made before it.
@@ -460,10 +476,10 @@ CREATE TABLE cairn_counters (
 
 Each app transaction is one SQLite transaction (`BEGIN IMMEDIATE`). In it, the core:
 
-1. **Checks** each write, in order, against the device's state including the transaction's earlier writes: values against the schema (`invalidValue`, section 5.3), `exists`, `required`, `noConflict`, `counterOverflow`. If any check fails, the whole transaction is rolled back and nothing is written.
+1. **Checks** each write, in order, against the device's state including the transaction's earlier writes: values against the schema (`invalidValue`, section 5.3), `exists`, `notFound`, `required`, `noConflict`, `counterOverflow`. If any check fails, the whole transaction is rolled back and nothing is written.
 2. **Numbers** the writes: write numbers from `held` + 1, and a clock reading for each.
 3. **Adds to the log:** one `cairn_transactions` row, with the device's version vector at the start as `saw` and the transaction's digest (section 5.6); then a `cairn_writes` row and its `cairn_changes` rows for each write.
-4. **Updates** `held` for this device and the clock in `cairn_meta`, and records the transaction's `last` in local storage (section 4.5).
+4. **Updates** `held` for this device and the clock in `cairn_meta`, and records the transaction's `last` in local storage with the compare-and-set of section 4.5, which may first move the transaction to a new device id.
 5. **Updates the derived tables** for each record the transaction touched: counter totals, conflicts, delete conflicts, then the record row.
 6. **Commits.** Live queries are told after the commit ([query.md section 11](query.md#11-live-queries)).
 
@@ -491,7 +507,7 @@ The changes of migration deletes and keeps count as versions of their fields, li
 
 1. Find the record's current life (section 2), and compute its counter totals: for each device, its additions in the current life.
 2. Find its **open deletes** and its **unseen edits** ([merge-rules.md section 8.1](merge-rules.md#81-several-deletes-and-what-counts-as-an-edit)). An open delete is a delete that no other insert, keep or delete saw. An edit is any write of the record other than a delete: inserts, keeps and writes to fields this device does not know included. An edit is unseen if at least one open delete did not see it. With no open delete, the record exists. With open deletes and no unseen edit, the record is deleted: it has no row and no conflict rows; its counter rows stay. With open deletes and unseen edits, the delete rule decides ([merge-rules.md section 8](merge-rules.md#8-deleted-on-one-device-edited-on-another)); with `keepBoth`, `cairn_delete_conflicts` gets a row for every open delete.
-3. Choose the delete rule the way [data-model.md section 9.2](data-model.md#92-changing-a-merge-rule) chooses a merge rule, from the `onDelete` that each competing write records (section 5.2). The competing writes are the open deletes and the unseen edits. If any of them records `keepBoth`, `keepBoth` applies. Otherwise the `onDelete` recorded by the writes made under the newest schema version among them applies. The recorded value wins over the device's own schema, so a device that does not hold a write's version chooses as one that does.
+3. Choose the delete rule the way [data-model.md section 9.2](data-model.md#92-changing-a-merge-rule) chooses a merge rule, from the `onDelete` that each competing write records (section 5.2). The competing writes are the open deletes and the unseen edits. If any of them records `keepBoth`, `keepBoth` applies. Otherwise the `onDelete` recorded by the latest in write order ([merge-rules.md section 3.3](merge-rules.md#33-write-order)) of the writes made under the newest schema version among them applies. The recorded value wins over the device's own schema, so a device that does not hold a write's version chooses as one that does.
 4. If the record exists, for each other field the device's schema knows, find its current versions among the current life's changes to it and apply its rule, choosing the rule by [data-model.md section 9.2](data-model.md#92-changing-a-merge-rule) from each version's stored `rule` and its transaction's `schema` (section 5.3). A `custom:<name>` rule that the app has not registered on this device acts as `keepBoth` until the app registers it; registering it computes the affected records again, with all their translations (section 13).
 5. Write the counter rows, then the record row and the conflict rows.
 
@@ -513,7 +529,7 @@ Moving to the next schema version is one SQLite transaction. In it, the core:
 
 When the new version has migration steps, the core MAY translate in batches before this transaction, each batch in its own SQLite transaction, as pending translations for the new version (section 13). It first sets `migrating`, `migratingHash` and `migratingBuild` to the new version, its chained hash and the functions build. If a crash stops the move, the next opening finds `migrating`: it keeps the pending translations and pending failures if all three equal what it moves to now, and removes them otherwise. While moving, the core reports progress to the app ([migrations.md section 5.2](migrations.md#52-moving-up)). A migration function that fails in development mode stops the move: the transaction above is rolled back, and the pending translations are removed ([migrations.md section 4.4](migrations.md#44-when-a-function-fails)).
 
-A removed field keeps its column, and a removed collection keeps its table; the core stops updating them, and their values stay in the log. A renamed field keeps its column; only `path` in `cairn_fields` changes. A new merge rule or delete rule needs no change to stored data: each change records the merge rule it was written under (section 5.3), each write records its delete rule (section 5.2), and open conflicts stay open.
+A removed field keeps its column, and a removed collection keeps its table; the core stops updating them, and their values stay in the log. From then on they are not derived tables: the core never reads them, and their content is not defined. A record that is updated in place keeps the last value of a removed field's column, while a record deleted and inserted again gets `NULL` or the column's default there; neither is a function of the log, and neither matters. The same holds for the `cairn_counters` rows of a removed counter field. A rebuild (section 1) leaves all of them out, and an implementation MAY leave them as they are, clear them, or drop them. A field id is never given out again (section 4.3), so no later field reads them. A renamed field keeps its column; only `path` in `cairn_fields` changes. A new merge rule or delete rule needs no change to stored data: each change records the merge rule it was written under (section 5.3), each write records its delete rule (section 5.2), and open conflicts stay open.
 
 ## 11. Values from newer schemas
 
@@ -599,8 +615,8 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 | `schemaChangeNotAllowed` | A schema version the database holds has another chained hash than the app's version with that number (section 4.4), or a change is not allowed ([data-model.md section 9.1](data-model.md#91-allowed-changes)). |
 | `schemaMismatch` | A received transaction's schema hash differs from this device's chained hash for that version (section 5.5). The transaction is not taken in. A transaction found to differ only when the device moves to its version is quarantined instead, and the database opens (section 5.7). |
 | `invalidEncoding` | A received transaction is not in the encoding of sections 5.5 and 6.1: a value or `saw` that is not deterministic CBOR or not valid UTF-8, a malformed `saw`, or a wrong number of writes. The transaction is not taken in. |
-| `invalidValue` | A value does not fit its field, a string holds U+0000, or an update gives a counter or set field (section 5.3). A received transaction with such a value, or with a change that does not fit its field, is not taken in (section 5.5), or is quarantined when the device moves up (section 5.7). |
-| `writeIdReused` | A received transaction uses write ids this device already holds for a different transaction (section 5.5). It is not taken in, and the app is told. |
+| `invalidValue` | A value does not fit its field, a string holds U+0000, or an update gives a counter or set field (section 5.3). A received transaction with such a value, with a change that does not fit its field, with a write whose changes do not fit its kind, or with a clock reading out of range, is not taken in (section 5.5), or is quarantined when the device moves up (section 5.7). Other cases are in [data-model.md section 10](data-model.md#10-errors). |
+| `writeIdReused` | A received transaction uses write ids this device already holds for a different transaction, or comes from a device whose earlier transaction was refused so, or was made under this device's own id and is not held by it (section 5.5). It is not taken in, and the app is told. |
 | `counterOverflow` | A device's own counter total would leave 64 bits (section 8). |
 | `migrationFailed` | In development mode, a migration function failed while the database moved to a new version; opening fails and the database stays on the version it had (section 10, [migrations.md section 4.4](migrations.md#44-when-a-function-fails)). Outside development mode, the same name is an event, and opening goes on. |
 
@@ -623,7 +639,7 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 - The derived tables are a function of the log: a rebuild gives the same tables (section 1).
 - Field and collection ids come from walking the full list of schema versions, from version 1 with no gap; `renamedFrom` comes before same-path matching (section 4.3).
 - The schema hash is chained over the resolved forms of every version; every transaction carries it. A received transaction under a held version with another hash is refused; one found on moving up is quarantined with its dependents, and the database opens (sections 4.3, 4.4, 5.5 and 5.7).
-- A copied or restored database takes a new device id; a transaction that reuses write ids with another digest is refused with `writeIdReused` (sections 4.5, 5.5 and 5.6).
+- A copied or restored database takes a new device id, and so does a copy on the same machine whose write numbers another copy has used (a compare-and-set before each commit); a transaction that reuses write ids with another digest, or comes under the device's own id, is refused with `writeIdReused` (sections 4.5, 5.5 and 5.6).
 - One version vector per transaction; a write also saw its own device's earlier writes (section 5.4).
 - Transactions are taken in only without gaps, and only when what they saw is held; held-back transactions are not stored. Every check of section 5.5 runs on receipt (section 5.5).
 - Log values in deterministic CBOR, checked on receipt; equal values are equal bytes (section 6.1).

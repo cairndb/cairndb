@@ -1,0 +1,21 @@
+{
+  "id": "page-009",
+  "description": "findOne ignores limit, even 0.",
+  "spec": [
+    "query.md#21-the-query-form"
+  ],
+  "dataset": "products",
+  "read": "findOne",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "cake"
+    },
+    "limit": 0
+  },
+  "expect": {
+    "keys": [
+      "p04"
+    ]
+  }
+}

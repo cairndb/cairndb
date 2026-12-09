@@ -1,0 +1,19 @@
+{
+  "id": "index-016",
+  "description": "hasConflicts is not a condition: alone, it needs no index.",
+  "spec": [
+    "query.md#103-queries-with-no-usable-index"
+  ],
+  "dataset": "products",
+  "options": {
+    "requireIndex": true
+  },
+  "read": "count",
+  "collection": "products",
+  "query": {
+    "hasConflicts": false
+  },
+  "expect": {
+    "count": 12
+  }
+}

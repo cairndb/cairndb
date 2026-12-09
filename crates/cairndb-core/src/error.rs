@@ -3,8 +3,8 @@
 
 use std::fmt;
 
-/// What went wrong, by the error names of the spec (`spec/storage.md` section 14,
-/// `spec/data-model.md`).
+/// What went wrong, by the error names of the spec (`spec/data-model.md` section 10,
+/// `spec/storage.md` section 14, `spec/query.md` section 12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ErrorKind {
@@ -22,14 +22,15 @@ pub enum ErrorKind {
     Required,
     /// An insert gives a key that a live record already has.
     Exists,
-    /// A write names a record that does not exist (proposed name; not yet in the spec).
+    /// A write names a record that does not exist, or a restore names a write that did not set
+    /// the field (`spec/data-model.md` sections 8.3 and 10).
     NotFound,
     /// A device's own counter total would leave 64 bits.
     CounterOverflow,
-    /// The schema uses something this version of CairnDB does not support yet, such as `text`
-    /// fields (proposed name; not yet in the spec).
+    /// The schema uses something this version of CairnDB does not support yet: `text` fields
+    /// (`spec/data-model.md` section 6.2).
     NotSupported,
-    /// SQLite or the platform's storage failed (proposed name; not yet in the spec).
+    /// SQLite or the platform's storage failed (`spec/data-model.md` section 10).
     Storage,
     /// `resolve` or `resolveDelete` found no open conflict to resolve.
     NoConflict,

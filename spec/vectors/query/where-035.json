@@ -1,0 +1,33 @@
+{
+  "id": "where-035",
+  "description": "$ne: null on a set matches every record: a set always has a value.",
+  "spec": [
+    "query.md#33-which-operators-each-type-takes"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "tags": {
+        "$ne": null
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p02",
+      "p03",
+      "p04",
+      "p05",
+      "p06",
+      "p07",
+      "p08",
+      "p09",
+      "p10",
+      "p11",
+      "p12"
+    ]
+  }
+}

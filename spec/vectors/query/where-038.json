@@ -1,0 +1,20 @@
+{
+  "id": "where-038",
+  "description": "A scale-2 counter takes a decimal string with fewer places than the scale.",
+  "spec": [
+    "query.md#22-field-paths-and-values"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "revenue": "45"
+    }
+  },
+  "expect": {
+    "keys": [
+      "p03"
+    ]
+  }
+}

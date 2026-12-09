@@ -1,0 +1,135 @@
+{
+  "id": "keep-both-018",
+  "description": "The base counts only writes that every current version saw, also a version whose value equals another's.",
+  "spec": [
+    "merge-rules.md#62-the-base",
+    "merge-rules.md#10-equal-values"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B",
+    "C",
+    "D",
+    "E"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C",
+        "D",
+        "E"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea"
+      }
+    },
+    {
+      "device": "C",
+      "time": 3000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Green tea"
+      }
+    },
+    {
+      "sync": [
+        "C",
+        "D",
+        "E"
+      ]
+    },
+    {
+      "device": "D",
+      "time": 4000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea"
+      }
+    },
+    {
+      "device": "E",
+      "time": 5000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Mint tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C",
+        "D",
+        "E"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Mint tea"
+        },
+        "conflicts": {
+          "name": {
+            "base": "Tea",
+            "versions": [
+              {
+                "value": "Black tea",
+                "device": "D",
+                "time": 4000
+              },
+              {
+                "value": "Mint tea",
+                "device": "E",
+                "time": 5000
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

@@ -39,8 +39,10 @@ A query has these parts, all optional:
 A collection offers three reads:
 
 - **find**: the records that match, in order.
-- **findOne**: the first record `find` would return with `limit` 1, or nothing.
+- **findOne**: the first record `find` would return with `limit` 1, or nothing. `skip` and `after` apply; a `limit` in the query, `0` included, is ignored.
 - **count**: how many records match (section 7).
+
+A read on a collection the device's current schema does not have fails with `invalidValue`, as any other use of it ([data-model.md section 3](data-model.md#3-collection)).
 
 A query with a part that is not listed here, or with a part of the wrong shape, MUST fail with `invalidQuery`.
 
@@ -51,10 +53,10 @@ Conditions, sorting and `select` name fields by **field path**: the field's name
 Values in a query are written as in the record ([data-model.md section 6.2](data-model.md#62-types)):
 
 - `string`, `text`: JSON strings.
-- `number`: JSON numbers. `integer`: JSON numbers without a fractional part. Bindings for languages with 64-bit integers MUST accept them whole (for example `bigint` in JavaScript).
+- `number`: JSON numbers. A whole number that no 64-bit float holds exactly, such as 2⁵³ + 1, fails, as it does in a write ([data-model.md section 6.2](data-model.md#62-types)); it is never rounded. `integer`: JSON numbers without a fractional part. Bindings for languages with 64-bit integers MUST accept them whole (for example `bigint` in JavaScript).
 - `boolean`: `true` or `false`. `date`: whole milliseconds since 1970-01-01T00:00:00Z.
 - `bytes`: in this JSON form, standard base64 with padding. Bindings accept their language's byte type.
-- `counter`: a whole number; with a `scale` above 0, a decimal string with at most that many decimal places (`"12.5"` or `"12.50"`).
+- `counter`: the forms a counter amount takes in a write ([data-model.md section 6.5](data-model.md#65-counters)), at any `scale`: a whole number, or a decimal string with at most `scale` decimal places. With scale 2, `12`, `"12"`, `"12.5"` and `"12.50"` all mean 12.50. A query value is compared exactly and may need more than 64 bits, as a merged total can (up to 128 bits); in this JSON form, a value beyond 64 bits is written as a decimal string.
 
 A value that does not fit the field's type MUST fail with `invalidQuery`. So MUST a counter value with more decimal places than the field's scale.
 
@@ -105,12 +107,12 @@ An empty `where` matches every record.
 |---|---|
 | `string`, `text` | all except `$has` |
 | `number`, `integer`, `date`, `counter`, `boolean`, `bytes` | `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$exists` |
-| `array` (as one value or as a set) | `$has`, `$exists` |
+| `array` (as one value or as a set) | `$has`, `$exists`, and `null` as a plain value, `$eq: null` and `$ne: null` (section 3.2) |
 | `object` | none: query its fields by path |
 
 An operator the field's type does not take MUST fail with `invalidQuery`.
 
-Counters and sets always have a value ([data-model.md section 4](data-model.md#4-record)), so `$exists: true` matches every record and `$exists: false` none.
+`null`, `$eq: null` and `$ne: null` mean `$exists` on every type, `array` included; `$eq` and `$ne` with any other value are still not allowed on arrays. Counters and sets always have a value ([data-model.md section 4](data-model.md#4-record)), so `$exists: true` and `$ne: null` match every record, and `$exists: false`, `null` and `$eq: null` none.
 
 ### 3.4 Fields with no value
 
@@ -124,7 +126,9 @@ A condition on a field with no value is **false**, except where section 3.2 says
 | `$or` | a list of where objects | match at least one of them |
 | `$not` | one where object | do not match it |
 
-Lists MUST have at least one entry. Operators nest to any depth up to 16 levels.
+Lists MUST have at least one entry. Operators nest up to 16 levels. The where object at the top is not a level; each `$and`, `$or` or `$not` is one: an operator inside 15 others is allowed, and one inside 16 others MUST fail with `invalidQuery`.
+
+There is no limit on the number of entries in an `$and` or `$or` list, or on the number of conditions and values in a query, other than the 1,000 values of each `$in` and `$nin` list (section 3.2). Implementations MUST answer such queries, working around any limits of the database underneath (such as SQLite's limits on parameters and on expression depth).
 
 `$not` is exact negation: `{ "$not": { "price": { "$gt": 5 } } }` matches every record that the inner condition does not match, including records with no price.
 
@@ -242,13 +246,15 @@ There are no unique indexes. Two devices apart could each insert a record with t
 
 ### 10.2 When an index is usable
 
+The **direct entries** of a where object are its own entries and the entries of each where object in its `$and` list. Only that one `$and` counts: the entries of an `$and` inside one of those where objects are not direct.
+
 An index is **usable** for a query if its first field is constrained, or sorted on, in one of these ways:
 
-- **A condition at the top level** of `where`, or inside a top-level `$and`, on the index's first field, with `$eq`, the shorthand, `null`, `$in`, `$gt`, `$gte`, `$lt`, `$lte`, `$startsWith` or `$exists`.
-- **An `$or`** where every branch has a condition of that kind, each on the first field of some index (the branches may use different indexes).
+- **A condition** that is a direct entry of `where`, on the index's first field, with `$eq`, the shorthand, `null`, `$in`, `$gt`, `$gte`, `$lt`, `$lte`, `$startsWith` or `$exists`. An operator object counts if any of its operators is one of these.
+- **An `$or`** that is a direct entry of `where`, where every branch has, among the branch's own direct entries, a condition of that kind, each on the first field of some index (the branches may use different indexes). An `$or` inside a branch does not count for the branch.
 - **The first `sort` entry** is on the index's first field.
 
-The primary key counts as an index. Conditions inside `$not`, and the operators `$ne`, `$nin`, `$contains` and `$has`, never make an index usable.
+The primary key counts as an index. Conditions inside `$not`, and the operators `$ne`, `$nin`, `$contains` and `$has`, never make an index usable. That includes `$ne: null`, although it matches the same records as `$exists: true`.
 
 A query with an empty `where` and no `sort` reads the whole collection by primary key. It needs no other index.
 
@@ -256,7 +262,7 @@ An implementation SHOULD answer a query that a usable index serves, for conditio
 
 ### 10.3 Queries with no usable index
 
-A query (including `count`) that has conditions or a sort, but no usable index, is still answered by reading the whole collection. Then:
+A query (including `count`) that has conditions in `where` or a sort, but no usable index, is still answered by reading the whole collection. `hasConflicts` is not a condition for this rule: no index serves it, so a query with only `hasConflicts` reads the whole collection without a warning, like a query with no parts. Then:
 
 - **In development mode** (a binding setting, off by default in release builds), the implementation MUST log a `slowQuery` warning. The warning names the collection and the query's fields, and suggests an index: equality fields first, then the range field, then the sort fields.
 - **With the database option `requireIndex: true`**, the query MUST fail with `noIndex` instead. The option is off by default.
@@ -279,6 +285,7 @@ A live query is a `find`, `findOne` or `count` that keeps its result up to date.
 | Error | When |
 |---|---|
 | `invalidQuery` | The query's shape is wrong, a path does not name a field, an operator does not fit the field's type, a value does not fit the field, or a cursor does not fit the sort. |
+| `invalidValue` | The collection is not in the device's current schema (section 2.1). |
 | `noIndex` | `requireIndex` is on and no index is usable (section 10.3). |
 | `invalidSchema` | An index names a field that cannot be indexed, or repeats an index (section 10.1). The general rule is in [data-model.md section 3](data-model.md#3-collection). |
 

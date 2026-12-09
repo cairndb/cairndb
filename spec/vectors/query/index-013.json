@@ -1,0 +1,42 @@
+{
+  "id": "index-013",
+  "description": "An $or inside a top-level $and counts.",
+  "spec": [
+    "query.md#102-when-an-index-is-usable"
+  ],
+  "dataset": "products",
+  "options": {
+    "requireIndex": true
+  },
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "$and": [
+        {
+          "$or": [
+            {
+              "category": "juice"
+            },
+            {
+              "name": {
+                "$startsWith": "Z"
+              }
+            }
+          ]
+        },
+        {
+          "stock": {
+            "$gt": 0
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "keys": [
+      "p03",
+      "p04"
+    ]
+  }
+}

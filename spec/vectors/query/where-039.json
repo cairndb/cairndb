@@ -1,0 +1,55 @@
+{
+  "id": "where-039",
+  "description": "Logical operators nest 16 levels.",
+  "spec": [
+    "query.md#35-combining-conditions"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "$not": {
+        "$not": {
+          "$not": {
+            "$not": {
+              "$not": {
+                "$not": {
+                  "$not": {
+                    "$not": {
+                      "$not": {
+                        "$not": {
+                          "$not": {
+                            "$not": {
+                              "$not": {
+                                "$not": {
+                                  "$not": {
+                                    "$not": {
+                                      "category": "tea"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p02",
+      "p09",
+      "p12"
+    ]
+  }
+}

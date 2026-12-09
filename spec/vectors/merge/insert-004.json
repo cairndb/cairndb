@@ -1,0 +1,105 @@
+{
+  "id": "insert-004",
+  "description": "An edit that an insert after a delete did not see belongs to the new record: it competes with the insert's value, with no base.",
+  "spec": [
+    "merge-rules.md#9-inserts"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Green tea"
+      }
+    },
+    {
+      "device": "A",
+      "time": 3000,
+      "op": "delete",
+      "collection": "items",
+      "key": "r1"
+    },
+    {
+      "device": "A",
+      "time": 4000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Black tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Black tea"
+        },
+        "conflicts": {
+          "name": {
+            "base": null,
+            "versions": [
+              {
+                "value": "Green tea",
+                "device": "B",
+                "time": 2000
+              },
+              {
+                "value": "Black tea",
+                "device": "A",
+                "time": 4000
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}
