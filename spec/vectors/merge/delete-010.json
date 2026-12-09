@@ -1,0 +1,99 @@
+{
+  "id": "delete-010",
+  "description": "Two open deletes, one saw the edit and one did not: the edit keeps the record, with a delete conflict.",
+  "spec": [
+    "merge-rules.md#8-deleted-on-one-device-edited-on-another",
+    "merge-rules.md#81-several-deletes-and-what-counts-as-an-edit"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea"
+      }
+    },
+    {
+      "sync": [
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "C",
+      "time": 2100,
+      "op": "delete",
+      "collection": "items",
+      "key": "r1"
+    },
+    {
+      "device": "A",
+      "time": 2050,
+      "op": "delete",
+      "collection": "items",
+      "key": "r1"
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Black tea"
+        },
+        "deleteConflict": {
+          "device": "C",
+          "time": 2100
+        }
+      }
+    }
+  }
+}

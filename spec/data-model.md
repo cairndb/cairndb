@@ -48,7 +48,7 @@ A record is one entry in a collection: a primary key and a value for each field 
 
 Every collection names one field as its primary key. That field MUST have type `string`.
 
-- A key is 1 to 512 bytes of UTF-8. Keys are compared byte by byte.
+- A key is 1 to 512 bytes of UTF-8, without U+0000, like every string (section 6.2). Keys are compared byte by byte.
 - A key never changes. To "rename" a record, insert a new one and delete the old one.
 - **Chosen by the app:** an insert that gives the key uses it.
 - **Generated:** an insert that leaves the key out gets a new [UUIDv7](https://www.rfc-editor.org/rfc/rfc9562#section-5.7), written in lower case with hyphens (`0193b0d2-8f4e-7c3a-9d21-5e6f7a8b9c0d`). UUIDv7 values start with the time, so records created close together sit close together in indexes. Implementations MUST use a cryptographically secure random source for the random part.
@@ -75,7 +75,7 @@ Every field also has a **field id**, fixed when the field is added and never cha
 
 | Type | Values | Notes |
 |---|---|---|
-| `string` | Unicode text, UTF-8, at most 1 MiB | Not normalised: CairnDB stores exactly what the app gives. |
+| `string` | Unicode text, UTF-8, at most 1 MiB, without U+0000 | Not normalised: CairnDB stores exactly what the app gives. A string with U+0000 (the null character) is rejected with `invalidValue`, because many platforms end a string there. |
 | `number` | 64-bit floating point | MUST be finite. `-0` is stored as `0`. |
 | `integer` | whole numbers from −2⁶³ to 2⁶³−1 | |
 | `boolean` | `true` or `false` | |
@@ -100,7 +100,7 @@ Objects MAY be nested up to 8 levels deep.
 
 ### 6.4 Arrays
 
-An `array` field holds a list of values of its declared `items` type. It is merged in one of two ways:
+An `array` field holds a list of values of its declared `items` type. The `items` type MUST be one of `string`, `number`, `integer`, `boolean`, `date` or `bytes`: arrays of objects, arrays, counters or `text` are not allowed. An array is merged in one of two ways:
 
 - **As one value** (the rule `keepBoth`, `lastWins` or custom): a change replaces the whole list. Use this for lists whose order matters and which one person edits at a time.
 - **As a set** (the rule `set`): the list is unordered and holds each value at most once. Devices add and remove single values. The `items` type MUST then be `string` or `integer`. A set is read in a fixed order: strings by their UTF-8 bytes, integers from smallest to largest.
@@ -138,20 +138,20 @@ Each history entry holds:
 - the author, the device id and the time of the write (the write's clock reading, [merge-rules.md section 3](merge-rules.md#3-clocks-and-order));
 - the kind of write: `insert`, `update`, `delete`, `resolve`, `keep` (a deleted record kept).
 
-History is part of the record: it syncs with it, and every device that holds the same writes holds the same entries, minus those it has already removed (section 8.2).
+History is part of the record: it syncs with it, and every device that holds the same writes holds the same entries. History reads return those that the record's history setting keeps (section 8.2).
 
 ### 8.2 How long it is kept
 
 | Setting | Keeps |
 |---|---|
 | `history: { days: n }` | entries whose time is at most *n* days before the device's current time |
-| `history: { changes: n }` | the *n* most recent entries per record |
+| `history: { changes: n }` | the *n* most recent writes per record, with all their changes |
 | `history: "forever"` | all entries |
-| `history: "off"` | nothing beyond what merging needs |
+| `history: "off"` | nothing |
 
 The default is `{ days: 90 }`.
 
-Whatever the setting, a device MUST keep every value an open conflict refers to (its base and its versions, [merge-rules.md section 6](merge-rules.md#6-conflicts)) until the conflict is resolved. A device MAY remove expired entries at any time; removal is local and does not sync.
+The setting decides what history reads return. Entries it does not keep are **expired**: history reads leave them out. Merging may still need an expired entry, because a write made at the same time on another device can arrive later, so the setting does not remove anything from storage. [storage.md section 12](storage.md#12-history) says when entries may be removed: in format 1, never. Removal comes with the sync protocol in phase 2, and only for entries that no write still to arrive can need ([ADR 0009](../decisions/0009-format-1-keeps-the-whole-log.md)). Whatever the setting, the values an open conflict refers to (its base and its versions, [merge-rules.md section 6](merge-rules.md#6-conflicts)) stay readable through the conflict until it is resolved.
 
 ### 8.3 Restoring a value
 
@@ -169,7 +169,8 @@ The schema is versioned. Each change raises the database's schema version by one
 | Remove a field | Values stay stored, so devices on older versions keep working, but are no longer shown. The field id MUST NOT be reused. |
 | Rename a field | Changes the name only; the field id stays (section 9.3). |
 | Change a merge rule | Allowed between `keepBoth`, `lastWins` and custom rules (section 9.2). |
-| Change `onDelete` or `history` | Allowed. Applies from the new version on. |
+| Change `onDelete` or `history` | Allowed. A changed `history` applies to all the record's writes once the device runs the new version. `onDelete` is chosen per record from the competing writes, as in section 9.2. |
+| Change a field's `default` | Allowed. Inserts under the new version use the new default, and a field with no write in a record's current life shows the default of the device's version. The base of a conflict that is a default keeps the default of the oldest version among those the competing writes were made under, stored by value ([storage.md section 8](storage.md#8-conflicts-and-counter-totals)). |
 | Add or remove a collection | Allowed. A removed collection's records stay stored, as for a removed field. |
 | Add or remove an index | Allowed. Changes no data, and does not affect other devices ([query.md section 10.1](query.md#101-declaring-indexes)). |
 
@@ -182,10 +183,12 @@ These changes MUST be rejected with `schemaChangeNotAllowed`:
 
 ### 9.2 Changing a merge rule
 
-Every write records the schema version it was made under. When competing writes were made under different rules:
+Every write records the schema version it was made under, and the rules that version gave it: the merge rule of each field it sets, and the collection's `onDelete`. A device uses these recorded rules, never its own schema's, so it can merge writes made under a version it does not have ([storage.md section 5](storage.md#5-the-change-log)). When competing writes were made under different rules:
 
 1. if any of them was made under `keepBoth`, `keepBoth` applies;
 2. otherwise, the rule of the newest schema version among them applies.
+
+The delete rule `onDelete` is chosen the same way, from the open deletes and the edits they did not see ([merge-rules.md section 8.1](merge-rules.md#81-several-deletes-and-what-counts-as-an-edit), [storage.md section 9.3](storage.md#93-computing-a-record-from-the-log)): if any of them recorded `keepBoth`, `keepBoth` applies; otherwise the `onDelete` recorded under the newest version among them.
 
 So a conflict that was open before the change stays open until someone resolves it, and a device still on an older version never makes a change win quietly where the newer schema says "keep both".
 
@@ -197,5 +200,6 @@ Values are stored by field id, so a rename moves nothing. A device on an older v
 
 - A device MUST keep values for field ids its schema does not know, and MUST pass them on unchanged when it syncs.
 - A device MUST NOT show those values to the app, and MUST NOT let the app write them.
-- A device MUST accept writes made under a newer schema version for fields it knows, and merge them by the rules in section 9.2.
+- A device MUST accept writes made under a newer schema version for fields it knows, and merge them by the rules in section 9.2, using the merge rule and delete rule each write records.
+- Writes to fields a device does not know still count as edits when a record is deleted at the same time ([merge-rules.md section 8.1](merge-rules.md#81-several-deletes-and-what-counts-as-an-edit)).
 - A device MAY ask the app to upgrade when it sees writes from a newer schema version.

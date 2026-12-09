@@ -8,7 +8,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 
 ## 1. The goal
 
-Devices change data while apart and exchange their writes later. The rules below MUST give this result: **two devices that hold the same set of writes show the same data**, whatever order the writes arrived in. This is called **convergence**. It holds for values, conflicts, provisional values and history.
+Devices change data while apart and exchange their writes later. The rules below MUST give this result: **two devices that hold the same set of writes show the same data**, whatever order the writes arrived in. This is called **convergence**. It holds for values, conflicts, provisional values and history. It assumes the two devices run the same schema versions ([data-model.md section 9](data-model.md#9-schema-changes)) and have the same custom rules registered (section 5.6); until a device has both, it can show something else, and catches up when it gets them.
 
 No rule here depends on a server. Each device merges on its own.
 
@@ -156,6 +156,17 @@ A delete and a write to the record's fields are concurrent if neither saw the ot
 `resolveDelete` MUST fail with `noConflict` if the record has no delete conflict on that device. `resolveDelete(true)` is a write that saw the delete, so later syncs do not delete the record again. `resolveDelete(false)` is a delete that saw the edits.
 
 Two concurrent deletes of the same record give a deleted record, with no conflict. A delete that saw every edit deletes the record, with no conflict.
+
+### 8.1 Several deletes, and what counts as an edit
+
+A delete is **open** if no other delete, insert or `resolveDelete(true)` of the record saw it. "Edits the delete did not see" in the table above means:
+
+- **Any write but a delete is an edit.** That includes:
+  - an insert of the same key by another device that did not see the delete. It counts as an edit, not as a new record: it did not see the delete, so it cannot start a new life (section 9);
+  - `resolveDelete(true)`. It is an edit against every delete it did not see. So when one device keeps a record and another deletes it again at the same time, the delete conflict opens again;
+  - writes to fields this device's schema does not know (written by a device with a newer schema).
+- **Several open deletes.** An edit keeps the record if **any** open delete did not see it. One delete that saw the edit does not cancel another that did not. The delete conflict then lists every open delete; where one device and time is shown, it is the latest delete's (section 3.3).
+- With open deletes and no edit that any of them did not see, the record is deleted, with no conflict.
 
 ## 9. Inserts
 

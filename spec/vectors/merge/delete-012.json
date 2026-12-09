@@ -1,0 +1,109 @@
+{
+  "id": "delete-012",
+  "description": "Keeping a record while another device deletes it at the same time: the keep counts as an edit, so the delete conflict opens again.",
+  "spec": [
+    "merge-rules.md#8-deleted-on-one-device-edited-on-another",
+    "merge-rules.md#81-several-deletes-and-what-counts-as-an-edit"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "delete",
+      "collection": "items",
+      "key": "r1"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 3000,
+      "op": "resolveDelete",
+      "collection": "items",
+      "key": "r1",
+      "keep": true
+    },
+    {
+      "device": "C",
+      "time": 3100,
+      "op": "resolveDelete",
+      "collection": "items",
+      "key": "r1",
+      "keep": false
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Black tea"
+        },
+        "deleteConflict": {
+          "device": "C",
+          "time": 3100
+        }
+      }
+    }
+  }
+}

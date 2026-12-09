@@ -1,0 +1,43 @@
+# 0009. Format 1 keeps the whole change log
+
+- **Status:** accepted
+- **Date:** 2026-12-09
+- **Decided by:** maintainers
+
+## Context
+
+[ADR 0006](0006-records-and-queries-foundation.md) keeps every write in a change log and computes merging, conflicts and history from it. It expected the history setting to remove old log entries and so reclaim space. [ADR 0007](0007-keys-counters-history-rule-changes.md) decision 3 said that removing expired history is local to each device and does not sync.
+
+Writing the storage format ([spec/storage.md](../spec/storage.md)) showed that removing an entry on a device's own clock is not safe. A write made on another device at the same time can arrive much later and still need the entry:
+
+- as the base of a conflict, or as a current version that the new write competes with;
+- as a counter addition or set addition that a concurrent insert did not see;
+- as part of a transaction that a third device needs passed on to it.
+
+If one device has removed such an entry and another has not, the two compute different results from the same writes, and merging no longer converges. A device cannot know on its own when no such write can still arrive. Only the sync protocol (phase 2) can tell, because only it knows which devices exist and what each one holds.
+
+## Decision
+
+1. **Storage format 1 keeps every log entry.** No change, write or transaction is ever removed from the log.
+2. **The history setting only hides entries.** It limits what history reads return. An entry it does not keep is expired: history reads leave it out, but it stays in the log, is sent to other devices and is used by merging.
+3. **Physical removal comes with the phase 2 sync protocol, and only for causally stable entries:** entries replaced by a write that every device holds, so that no write still to arrive can compete with them or need them. When and how is decided with that protocol.
+
+This supersedes the matching points of earlier decisions:
+
+- [ADR 0006](0006-records-and-queries-foundation.md), Consequences: "Removing old log entries by the history setting reclaims that space." In format 1 it reclaims nothing.
+- [ADR 0007](0007-keys-counters-history-rule-changes.md), decision 3: "Removing expired history is local to each device and does not sync", and the consequence that devices may hold different amounts of history. Removal will be decided by the sync protocol, from what all devices hold, not by each device alone. Devices holding the same writes hold the same log.
+
+The rest of both decisions stands, including the 90-day default of the history setting and that the values an open conflict needs stay readable.
+
+## Consequences
+
+- Merging, conflicts and counters are computed from every write, so devices that hold the same writes always agree, whatever their history settings.
+- The log and the record tables both hold each value, and the log only grows until phase 2. The phase 1 benchmarks measure this size, so it stays visible.
+- A history setting such as `{ days: 90 }` saves no space in format 1. The docs must say so.
+- Phase 2 must provide what removal needs: a known list of devices and a way to retire one, snapshots for devices that come back after entries were removed, removal of a tombstone only with the rest of its record's life, and a way to pass on signed transactions whose entries were removed.
+
+## Options considered
+
+- **Remove expired entries locally, as ADR 0007 planned, but always keep what open conflicts need.** A write still to arrive can need entries that no open conflict refers to yet, so devices could diverge. Rejected.
+- **Remove entries once every device known to this device has acknowledged them.** This is the causally stable rule, but without the sync protocol a device does not know every device or what each holds. Moved to phase 2 instead of guessed now.
+- **Keep removed entries' effect in summaries** (for example, folded counter totals). Possible, but it needs the same stability rule to be safe, and adds state to keep in step. Left to phase 2, with removal.

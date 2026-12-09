@@ -83,7 +83,7 @@ Every vector MUST be valid against [`merge.schema.json`](merge.schema.json) (JSO
 
 - Generated keys: they are random. The format rule is in [data-model.md section 5](../data-model.md#5-primary-keys).
 - Value validation errors (`invalidValue`, `required`, `counterOverflow`) and rejected schema changes: these are local checks, tested per binding.
-- History removal: it is local to each device ([data-model.md section 8.2](../data-model.md#82-how-long-it-is-kept)).
+- The history setting: it only limits what history reads return, and format 1 removes nothing from the log ([data-model.md section 8.2](../data-model.md#82-how-long-it-is-kept), [ADR 0009](../../decisions/0009-format-1-keeps-the-whole-log.md)). Merge vectors check merged state, not history reads.
 
 ## Query vectors
 
