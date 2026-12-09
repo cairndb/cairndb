@@ -1,0 +1,197 @@
+{
+  "id": "migrate-005",
+  "description": "A step sets its outputs only for writes that change its inputs: an old edit of the price does not compete with a new edit of the last name.",
+  "spec": [
+    "migrations.md#41-which-steps-a-write-runs"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "name": "Ada Lovelace",
+        "price": "1.00"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "first": {
+                "type": "string"
+              },
+              "last": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "first": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 0
+                  },
+                  "last": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 1
+                  }
+                }
+              },
+              {
+                "from": [
+                  "price"
+                ],
+                "set": {
+                  "amount": {
+                    "number": "price"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "last": "Byron"
+      }
+    },
+    {
+      "device": "C",
+      "time": 2100,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "price": "2.50"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "first": {
+                "type": "string"
+              },
+              "last": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "first": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 0
+                  },
+                  "last": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 1
+                  }
+                }
+              },
+              {
+                "from": [
+                  "price"
+                ],
+                "set": {
+                  "amount": {
+                    "number": "price"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "first": "Ada",
+          "last": "Byron",
+          "amount": 2.5
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,154 @@
+{
+  "id": "migrate-013",
+  "description": "An old edit of a record the migration deleted, that leaves it matching the delete step, keeps it deleted.",
+  "spec": [
+    "migrations.md#42-deleting-records"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r2",
+        "name": "Alan",
+        "status": "archived"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "status"
+                ],
+                "deleteIf": {
+                  "status": "archived"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "time": 2000,
+      "op": "update",
+      "collection": "people",
+      "key": "r2",
+      "values": {
+        "name": "Alan T"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "check": [
+        "C"
+      ],
+      "expect": {
+        "people": {
+          "r2": {
+            "values": {
+              "id": "r2",
+              "name": "Alan T",
+              "status": "archived"
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "status"
+                ],
+                "deleteIf": {
+                  "status": "archived"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r2": {
+        "exists": false
+      }
+    }
+  }
+}

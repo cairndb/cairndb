@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-/// What went wrong, by the error names of the spec (`spec/storage.md` section 13,
+/// What went wrong, by the error names of the spec (`spec/storage.md` section 14,
 /// `spec/data-model.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]

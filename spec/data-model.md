@@ -2,7 +2,7 @@
 
 - **Status:** draft (phase 0)
 - **Covers:** databases, collections, schemas, records, keys, field types, deletion, history, schema changes.
-- **Related:** [merge-rules.md](merge-rules.md) (what happens when devices change the same data), [ADR 0005](../decisions/0005-field-merge-rules.md).
+- **Related:** [merge-rules.md](merge-rules.md) (what happens when devices change the same data), [migrations.md](migrations.md) (transforming records when the schema changes), [ADR 0005](../decisions/0005-field-merge-rules.md).
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119). Each rule that can be tested has a case in [`vectors/merge/`](vectors/merge/).
 
@@ -138,7 +138,9 @@ Each history entry holds:
 - the author, the device id and the time of the write (the write's clock reading, [merge-rules.md section 3](merge-rules.md#3-clocks-and-order));
 - the kind of write: `insert`, `update`, `delete`, `resolve`, `keep` (a deleted record kept).
 
-History is part of the record: it syncs with it, and every device that holds the same writes holds the same entries. History reads return those that the record's history setting keeps (section 8.2).
+A write made under an older schema version is shown as a migration translates it, if one does ([migrations.md section 6](migrations.md#6-history)).
+
+History is part of the record: it syncs with it, and every device that holds the same writes and runs the same schema version holds the same entries. History reads return those that the record's history setting keeps (section 8.2).
 
 ### 8.2 How long it is kept
 
@@ -161,6 +163,8 @@ Restoring writes an old value again as a new, ordinary write. It does not undo l
 
 The schema is versioned. Each change raises the database's schema version by one. Devices MAY run different schema versions at the same time; sync MUST still work between them.
 
+The changes in section 9.1 need no change to data. A version MAY also transform records written under the version before it, with a migration (section 9.5).
+
 ### 9.1 Allowed changes
 
 | Change | Rule |
@@ -180,6 +184,8 @@ These changes MUST be rejected with `schemaChangeNotAllowed`:
 - making an optional field required;
 - changing a field's rule to or from `text`, `counter` or `set`, which are bound to how the data is stored. Add a new field and move the data instead;
 - changing the primary key field.
+
+To change a field's type, add a new field and fill it from the old one with a migration (section 9.5). A migration cannot fill a counter or a set ([migrations.md section 8](migrations.md#8-limits)); the app moves such data with ordinary writes.
 
 ### 9.2 Changing a merge rule
 
@@ -203,3 +209,7 @@ Values are stored by field id, so a rename moves nothing. A device on an older v
 - A device MUST accept writes made under a newer schema version for fields it knows, and merge them by the rules in section 9.2, using the merge rule and delete rule each write records.
 - Writes to fields a device does not know still count as edits when a record is deleted at the same time ([merge-rules.md section 8.1](merge-rules.md#81-several-deletes-and-what-counts-as-an-edit)).
 - A device MAY ask the app to upgrade when it sees writes from a newer schema version.
+
+### 9.5 Transforming data
+
+A collection in a schema version MAY have a `migrate` list: steps that set fields from the record as it was in the version before, or delete records the new version does not keep. A migration never writes. Each device reads the writes made under older versions as the migration translates them, including writes that arrive after it moved up, so devices agree and nothing that was written at the same time is lost. [migrations.md](migrations.md) has the rules.

@@ -1,0 +1,155 @@
+{
+  "id": "migrate-016",
+  "description": "Under editWins, a new-version edit made at the same time as an old write the delete step turns into a delete keeps the record, with no conflict.",
+  "spec": [
+    "migrations.md#42-deleting-records"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "onDelete": "editWins"
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "name": "Ada",
+        "status": "active"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "onDelete": "editWins",
+            "migrate": [
+              {
+                "from": [
+                  "status"
+                ],
+                "deleteIf": {
+                  "status": "archived"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "name": "Ada K"
+      }
+    },
+    {
+      "device": "C",
+      "time": 2100,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "status": "archived"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "onDelete": "editWins",
+            "migrate": [
+              {
+                "from": [
+                  "status"
+                ],
+                "deleteIf": {
+                  "status": "archived"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Ada K",
+          "status": "archived"
+        }
+      }
+    }
+  }
+}

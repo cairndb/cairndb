@@ -1,0 +1,416 @@
+{
+  "id": "migrate-007",
+  "description": "Old writes are translated through every later version in turn, and a device that moves up last gets the same result.",
+  "spec": [
+    "migrations.md#43-several-versions",
+    "migrations.md#72-a-late-write-from-an-older-version"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "name": "Ada Lovelace"
+      }
+    },
+    {
+      "device": "A",
+      "time": 1100,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r2",
+        "name": "Alan Turing"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "first": {
+                "type": "string"
+              },
+              "last": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "first": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 0
+                  },
+                  "last": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 1
+                  }
+                }
+              },
+              {
+                "from": [
+                  "price"
+                ],
+                "set": {
+                  "amount": {
+                    "number": "price"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "last": "Byron"
+      }
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 3,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "full": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "first",
+                  "last"
+                ],
+                "set": {
+                  "full": {
+                    "join": [
+                      "first",
+                      "last"
+                    ],
+                    "by": " "
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "device": "C",
+      "time": 3000,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "name": "Grace Hopper"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "check": [
+        "A"
+      ],
+      "expect": {
+        "people": {
+          "r1": {
+            "values": {
+              "id": "r1",
+              "full": "Grace Hopper"
+            }
+          },
+          "r2": {
+            "values": {
+              "id": "r2",
+              "full": "Alan Turing"
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "B",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "first": {
+                "type": "string"
+              },
+              "last": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "first": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 0
+                  },
+                  "last": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 1
+                  }
+                }
+              },
+              {
+                "from": [
+                  "price"
+                ],
+                "set": {
+                  "amount": {
+                    "number": "price"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "B",
+      "op": "migrate",
+      "schema": {
+        "version": 3,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "full": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "first",
+                  "last"
+                ],
+                "set": {
+                  "full": {
+                    "join": [
+                      "first",
+                      "last"
+                    ],
+                    "by": " "
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "first": {
+                "type": "string"
+              },
+              "last": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "first": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 0
+                  },
+                  "last": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 1
+                  }
+                }
+              },
+              {
+                "from": [
+                  "price"
+                ],
+                "set": {
+                  "amount": {
+                    "number": "price"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 3,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "full": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "first",
+                  "last"
+                ],
+                "set": {
+                  "full": {
+                    "join": [
+                      "first",
+                      "last"
+                    ],
+                    "by": " "
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "full": "Grace Hopper"
+        }
+      },
+      "r2": {
+        "values": {
+          "id": "r2",
+          "full": "Alan Turing"
+        }
+      }
+    }
+  }
+}

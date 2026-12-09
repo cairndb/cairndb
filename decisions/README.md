@@ -13,3 +13,4 @@ Architecture decision records: one decision per file, numbered, never rewritten 
 | [0007](0007-keys-counters-history-rule-changes.md) | Keys, counters, history and changing a merge rule | accepted; history removal replaced by [0009](0009-format-1-keeps-the-whole-log.md) |
 | [0008](0008-attachments.md) | Attachments: files belong to records, in an optional add-on | accepted |
 | [0009](0009-format-1-keeps-the-whole-log.md) | Format 1 keeps the whole change log; history settings only hide entries | accepted |
+| [0010](0010-migrations-translate-writes.md) | Migrations translate old writes on read; they never write | accepted |

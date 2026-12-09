@@ -1,0 +1,228 @@
+{
+  "id": "migrate-004",
+  "description": "A late old-version write and a concurrent new-version edit of the same output conflict, with the translated value as one version.",
+  "spec": [
+    "migrations.md#72-a-late-write-from-an-older-version",
+    "migrations.md#4-translating-a-write"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "name": "Ada Lovelace"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "first": {
+                "type": "string"
+              },
+              "last": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "first": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 0
+                  },
+                  "last": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 1
+                  }
+                }
+              },
+              {
+                "from": [
+                  "price"
+                ],
+                "set": {
+                  "amount": {
+                    "number": "price"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "last": "Byron"
+      }
+    },
+    {
+      "device": "C",
+      "time": 2100,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "name": "Ada King"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "check": [
+        "C"
+      ],
+      "expect": {
+        "people": {
+          "r1": {
+            "values": {
+              "id": "r1",
+              "name": "Ada King"
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "first": {
+                "type": "string"
+              },
+              "last": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "first": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 0
+                  },
+                  "last": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 1
+                  }
+                }
+              },
+              {
+                "from": [
+                  "price"
+                ],
+                "set": {
+                  "amount": {
+                    "number": "price"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "first": "Ada",
+          "last": "King"
+        },
+        "conflicts": {
+          "last": {
+            "base": "Lovelace",
+            "versions": [
+              {
+                "value": "Byron",
+                "device": "A",
+                "time": 2000
+              },
+              {
+                "value": "King",
+                "device": "C",
+                "time": 2100
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

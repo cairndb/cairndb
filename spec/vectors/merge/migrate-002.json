@@ -1,0 +1,192 @@
+{
+  "id": "migrate-002",
+  "description": "Two devices that move up apart give equal results with no conflict: a migration writes nothing.",
+  "spec": [
+    "migrations.md#2-how-a-migration-works",
+    "migrations.md#71-two-devices-move-up-at-the-same-time"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "name": "Ada Lovelace"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "first": {
+                "type": "string"
+              },
+              "last": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "first": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 0
+                  },
+                  "last": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 1
+                  }
+                }
+              },
+              {
+                "from": [
+                  "price"
+                ],
+                "set": {
+                  "amount": {
+                    "number": "price"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "B",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "first": {
+                "type": "string"
+              },
+              "last": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "first": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 0
+                  },
+                  "last": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 1
+                  }
+                }
+              },
+              {
+                "from": [
+                  "price"
+                ],
+                "set": {
+                  "amount": {
+                    "number": "price"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2000,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "first": "Augusta"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "first": "Augusta",
+          "last": "Lovelace"
+        }
+      }
+    }
+  }
+}

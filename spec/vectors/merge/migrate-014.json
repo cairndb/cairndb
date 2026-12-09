@@ -1,0 +1,188 @@
+{
+  "id": "migrate-014",
+  "description": "An insert made under the old version after other devices moved up is translated when it arrives.",
+  "spec": [
+    "migrations.md#72-a-late-write-from-an-older-version"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "first": {
+                "type": "string"
+              },
+              "last": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "first": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 0
+                  },
+                  "last": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 1
+                  }
+                }
+              },
+              {
+                "from": [
+                  "price"
+                ],
+                "set": {
+                  "amount": {
+                    "number": "price"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "name": "Alan Turing",
+        "price": "3"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "check": [
+        "A"
+      ],
+      "expect": {
+        "people": {
+          "r1": {
+            "values": {
+              "id": "r1",
+              "first": "Alan",
+              "last": "Turing",
+              "amount": 3
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "first": {
+                "type": "string"
+              },
+              "last": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "first": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 0
+                  },
+                  "last": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 1
+                  }
+                }
+              },
+              {
+                "from": [
+                  "price"
+                ],
+                "set": {
+                  "amount": {
+                    "number": "price"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "first": "Alan",
+          "last": "Turing",
+          "amount": 3
+        }
+      }
+    }
+  }
+}

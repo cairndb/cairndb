@@ -1,0 +1,155 @@
+{
+  "id": "migrate-009",
+  "description": "An old device that changes a record so the delete step no longer matches brings it back, with no conflict.",
+  "spec": [
+    "migrations.md#42-deleting-records",
+    "migrations.md#72-a-late-write-from-an-older-version"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r2",
+        "name": "Alan",
+        "status": "archived"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "status"
+                ],
+                "deleteIf": {
+                  "status": "archived"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "check": [
+        "A"
+      ],
+      "expect": {
+        "people": {
+          "r2": {
+            "exists": false
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "time": 2000,
+      "op": "update",
+      "collection": "people",
+      "key": "r2",
+      "values": {
+        "status": "active"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "status"
+                ],
+                "deleteIf": {
+                  "status": "archived"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r2": {
+        "values": {
+          "id": "r2",
+          "name": "Alan",
+          "status": "active"
+        }
+      }
+    }
+  }
+}

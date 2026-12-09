@@ -1,0 +1,225 @@
+{
+  "id": "migrate-021",
+  "description": "Whether a write closes a user's delete depends on its stored kind: an old resolveDelete(true) that the delete step turns into a migration delete still closes the user's delete.",
+  "spec": [
+    "migrations.md#42-deleting-records"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "name": "Ada",
+        "status": "active"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "status"
+                ],
+                "deleteIf": {
+                  "status": "archived"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "B",
+      "time": 1400,
+      "op": "delete",
+      "collection": "people",
+      "key": "r1"
+    },
+    {
+      "device": "C",
+      "time": 1500,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "status": "archived"
+      }
+    },
+    {
+      "sync": [
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "C",
+      "time": 3000,
+      "op": "resolveDelete",
+      "collection": "people",
+      "key": "r1",
+      "keep": true
+    },
+    {
+      "device": "C",
+      "time": 4000,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "status": "active"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "check": [
+        "B"
+      ],
+      "expect": {
+        "people": {
+          "r1": {
+            "values": {
+              "id": "r1",
+              "name": "Ada",
+              "status": "active"
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "B",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "status"
+                ],
+                "deleteIf": {
+                  "status": "archived"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "status"
+                ],
+                "deleteIf": {
+                  "status": "archived"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Ada",
+          "status": "active"
+        }
+      }
+    }
+  }
+}

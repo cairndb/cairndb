@@ -11,7 +11,7 @@
     "spec": {
       "type": "array",
       "minItems": 1,
-      "items": { "type": "string", "pattern": "^(data-model|merge-rules)\\.md#[a-z0-9-]+$" }
+      "items": { "type": "string", "pattern": "^(data-model|merge-rules|migrations)\\.md#[a-z0-9-]+$" }
     },
     "schema": { "$ref": "#/$defs/schema" },
     "devices": {
@@ -53,8 +53,72 @@
         "primaryKey": { "$ref": "#/$defs/name" },
         "conflicts": { "$ref": "#/$defs/rule" },
         "onDelete": { "enum": ["keepBoth", "editWins", "deleteWins"] },
-        "fields": { "$ref": "#/$defs/fields" }
+        "fields": { "$ref": "#/$defs/fields" },
+        "migrate": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/migrationStep" } }
       }
+    },
+    "migrationStep": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["from", "set"],
+          "additionalProperties": false,
+          "properties": {
+            "from": { "$ref": "#/$defs/stepInputs" },
+            "set": {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": { "$ref": "#/$defs/path" },
+              "additionalProperties": { "$ref": "#/$defs/stepExpression" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["from", "deleteIf"],
+          "additionalProperties": false,
+          "properties": {
+            "from": { "$ref": "#/$defs/stepInputs" },
+            "deleteIf": { "type": "object", "minProperties": 1, "propertyNames": { "$ref": "#/$defs/path" } }
+          }
+        }
+      ]
+    },
+    "stepInputs": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/path" } },
+    "stepExpression": {
+      "oneOf": [
+        { "type": "object", "required": ["copy"], "additionalProperties": false, "properties": { "copy": { "$ref": "#/$defs/path" } } },
+        { "type": "object", "required": ["value"], "additionalProperties": false, "properties": { "value": {} } },
+        {
+          "type": "object",
+          "required": ["split", "by", "part"],
+          "additionalProperties": false,
+          "properties": {
+            "split": { "$ref": "#/$defs/path" },
+            "by": { "type": "string", "minLength": 1 },
+            "part": { "enum": [0, 1] }
+          }
+        },
+        { "type": "object", "required": ["number"], "additionalProperties": false, "properties": { "number": { "$ref": "#/$defs/path" } } },
+        { "type": "object", "required": ["trim"], "additionalProperties": false, "properties": { "trim": { "$ref": "#/$defs/path" } } },
+        { "type": "object", "required": ["lower"], "additionalProperties": false, "properties": { "lower": { "$ref": "#/$defs/path" } } },
+        { "type": "object", "required": ["upper"], "additionalProperties": false, "properties": { "upper": { "$ref": "#/$defs/path" } } },
+        {
+          "type": "object",
+          "required": ["concat"],
+          "additionalProperties": false,
+          "properties": { "concat": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/stepExpression" } } }
+        },
+        {
+          "type": "object",
+          "required": ["join", "by"],
+          "additionalProperties": false,
+          "properties": {
+            "join": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/path" } },
+            "by": { "type": "string" }
+          }
+        }
+      ]
     },
     "fields": {
       "type": "object",

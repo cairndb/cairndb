@@ -1,0 +1,126 @@
+{
+  "id": "migrate-001",
+  "description": "Moving up translates records written under the old version: a name is split into first and last, a price string becomes a number.",
+  "spec": [
+    "migrations.md#4-translating-a-write",
+    "migrations.md#52-moving-up"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "name": "Ada Lovelace",
+        "price": "12.50"
+      }
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r2",
+        "name": "Grace"
+      }
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "first": {
+                "type": "string"
+              },
+              "last": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "first": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 0
+                  },
+                  "last": {
+                    "split": "name",
+                    "by": " ",
+                    "part": 1
+                  }
+                }
+              },
+              {
+                "from": [
+                  "price"
+                ],
+                "set": {
+                  "amount": {
+                    "number": "price"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "first": "Ada",
+          "last": "Lovelace",
+          "amount": 12.5
+        }
+      },
+      "r2": {
+        "values": {
+          "id": "r2",
+          "first": "Grace"
+        }
+      }
+    }
+  }
+}

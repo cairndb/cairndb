@@ -1,0 +1,205 @@
+{
+  "id": "migrate-015",
+  "description": "A keep made by the delete step closes only the deletes the migration made: a user's delete made at the same time stays a delete conflict.",
+  "spec": [
+    "migrations.md#42-deleting-records"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "name": "Ada",
+        "status": "active"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "status"
+                ],
+                "deleteIf": {
+                  "status": "archived"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "time": 2000,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "status": "archived"
+      }
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "delete",
+      "collection": "people",
+      "key": "r1"
+    },
+    {
+      "sync": [
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "C",
+      "time": 3000,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "status": "active"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "B",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "status"
+                ],
+                "deleteIf": {
+                  "status": "archived"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "status"
+                ],
+                "deleteIf": {
+                  "status": "archived"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Ada",
+          "status": "active"
+        },
+        "deleteConflict": {
+          "device": "B",
+          "time": 2100
+        }
+      }
+    }
+  }
+}

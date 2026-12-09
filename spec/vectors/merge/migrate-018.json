@@ -1,0 +1,202 @@
+{
+  "id": "migrate-018",
+  "description": "Concurrent old edits of different inputs of one step give one value computed from both, not competing values: nothing is lost under lastWins.",
+  "spec": [
+    "migrations.md#45-one-step-on-concurrent-old-writes"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "first": {
+            "type": "string"
+          },
+          "last": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "first": "Ada",
+        "last": "Lovelace"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "full": {
+                "type": "string",
+                "conflicts": "lastWins"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "first",
+                  "last"
+                ],
+                "set": {
+                  "full": {
+                    "join": [
+                      "first",
+                      "last"
+                    ],
+                    "by": " "
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "time": 2000,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "first": "Augusta"
+      }
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "last": "King"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "B",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "full": {
+                "type": "string",
+                "conflicts": "lastWins"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "first",
+                  "last"
+                ],
+                "set": {
+                  "full": {
+                    "join": [
+                      "first",
+                      "last"
+                    ],
+                    "by": " "
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "full": {
+                "type": "string",
+                "conflicts": "lastWins"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "first",
+                  "last"
+                ],
+                "set": {
+                  "full": {
+                    "join": [
+                      "first",
+                      "last"
+                    ],
+                    "by": " "
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "full": "Augusta King"
+        }
+      }
+    }
+  }
+}

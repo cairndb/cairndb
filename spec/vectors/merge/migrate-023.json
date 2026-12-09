@@ -1,0 +1,226 @@
+{
+  "id": "migrate-023",
+  "description": "Under keepBoth, the computed version of a step's runs conflicts with a concurrent new-version write, timed at its latest write.",
+  "spec": [
+    "migrations.md#45-one-step-on-concurrent-old-writes"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "first": {
+            "type": "string"
+          },
+          "last": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "first": "Ada",
+        "last": "Lovelace"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "full": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "first",
+                  "last"
+                ],
+                "set": {
+                  "full": {
+                    "join": [
+                      "first",
+                      "last"
+                    ],
+                    "by": " "
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "time": 2000,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "first": "Augusta"
+      }
+    },
+    {
+      "device": "A",
+      "time": 2050,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "full": "Ada X"
+      }
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "people",
+      "key": "r1",
+      "values": {
+        "last": "King"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "B",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "full": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "first",
+                  "last"
+                ],
+                "set": {
+                  "full": {
+                    "join": [
+                      "first",
+                      "last"
+                    ],
+                    "by": " "
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "device": "C",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "full": {
+                "type": "string"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "first",
+                  "last"
+                ],
+                "set": {
+                  "full": {
+                    "join": [
+                      "first",
+                      "last"
+                    ],
+                    "by": " "
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "full": "Augusta King"
+        },
+        "conflicts": {
+          "full": {
+            "base": "Ada Lovelace",
+            "versions": [
+              {
+                "value": "Ada X",
+                "device": "A",
+                "time": 2050
+              },
+              {
+                "value": "Augusta King",
+                "device": "B",
+                "time": 2100
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,140 @@
+{
+  "id": "migrate-024",
+  "description": "A failed step whose output is also its input leaves the write's own change; an integer is copied into a number output only when it is exact there; a number beyond the largest double fails.",
+  "spec": [
+    "migrations.md#44-when-a-function-fails",
+    "migrations.md#33-built-in-steps"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "qty": {
+            "type": "integer"
+          },
+          "big": {
+            "type": "integer"
+          },
+          "huge": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "name": " Ada ",
+        "qty": 3,
+        "big": 9007199254740993,
+        "huge": "1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "q": {
+                "type": "number"
+              },
+              "b": {
+                "type": "number"
+              },
+              "h": {
+                "type": "number"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name"
+                ],
+                "set": {
+                  "name": {
+                    "concat": [
+                      {
+                        "trim": "name"
+                      },
+                      {
+                        "value": 5
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "from": [
+                  "qty"
+                ],
+                "set": {
+                  "q": {
+                    "copy": "qty"
+                  }
+                }
+              },
+              {
+                "from": [
+                  "big"
+                ],
+                "set": {
+                  "b": {
+                    "copy": "big"
+                  }
+                }
+              },
+              {
+                "from": [
+                  "huge"
+                ],
+                "set": {
+                  "h": {
+                    "number": "huge"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": " Ada ",
+          "q": 3
+        }
+      }
+    }
+  }
+}

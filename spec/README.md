@@ -8,6 +8,7 @@ The rules every implementation must follow, written with MUST, SHOULD and MAY. E
 | [merge-rules.md](merge-rules.md) | what "at the same time" means, merge rules, conflicts, resolving, delete against edit | draft |
 | [query.md](query.md) | the query form, conditions, comparing values, sorting, paging, counting, conflicts in queries, indexes, live queries | draft |
 | [storage.md](storage.md) | how a database is laid out in SQLite: metadata, schema versions and ids, the change log, value encoding, record tables, conflicts, counter totals, writing, history | draft |
-| [vectors/](vectors/README.md) | test cases as data, and their format | merge and query cases |
+| [migrations.md](migrations.md) | transforming records when the schema changes: declaring a migration, translating writes, moving up, failures, devices on older versions | draft |
+| [vectors/](vectors/README.md) | test cases as data, and their format | merge (with migration) and query cases |
 
 Planned: wire format, relay protocol, shared spaces.

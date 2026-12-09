@@ -4,7 +4,7 @@ Test vectors are test cases written as data, so that every implementation and ev
 
 | Folder | Tests | Format |
 |---|---|---|
-| [`merge/`](merge/) | [merge-rules.md](../merge-rules.md) and the merging parts of [data-model.md](../data-model.md) | [`merge.schema.json`](merge.schema.json) |
+| [`merge/`](merge/) | [merge-rules.md](../merge-rules.md), the merging parts of [data-model.md](../data-model.md), and [migrations.md](../migrations.md) (files `migrate-…`) | [`merge.schema.json`](merge.schema.json) |
 | [`query/`](query/) | [query.md](../query.md) | [`query.schema.json`](query.schema.json) |
 
 ## Merge vectors
@@ -46,7 +46,7 @@ A merge vector describes devices that write and sync, and the state every device
 | `… "op": "setAdd"` or `"setRemove", "key": "r1", "field": "tags", "value": "a"` | Add a value to a set, or remove it. |
 | `… "op": "textInsert", "key": "r1", "field": "notes", "index": 6, "text": "big "` | Insert text at a position (in code points). |
 | `… "op": "textDelete", "key": "r1", "field": "notes", "index": 2, "length": 2` | Delete text. |
-| `{"device": "A", "op": "migrate", "schema": {…}}` | Move the device to a new schema version. `renamedFrom` on a field marks a rename. |
+| `{"device": "A", "op": "migrate", "schema": {…}}` | Move the device to the next schema version. `renamedFrom` on a field marks a rename; `migrate` on a collection gives its migration steps (below). |
 | `{"sync": ["A", "B"]}` | The listed devices exchange every write any of them holds. |
 | `{"check": ["B"], "expect": {…}}` | The listed devices MUST show this state now. |
 
@@ -74,6 +74,15 @@ Vectors that test custom rules use functions every test runner MUST provide:
 | Name | Result |
 |---|---|
 | `test.max` | The greatest of the versions' values (numbers). |
+
+### Migration steps
+
+A collection in a `migrate` step's schema MAY have a `migrate` list ([migrations.md section 3](../migrations.md#3-declaring-a-migration)). Vectors use only built-in steps, whose results [migrations.md section 3.3](../migrations.md#33-built-in-steps) defines exactly, so every language runs them the same way. Custom functions and their examples are tested per binding.
+
+- **A value step** is `{"from": [...], "set": {"<output path>": <expression>, …}}`.
+- **A delete step** is `{"from": [...], "deleteIf": {"<path>": <value>, …}}`.
+
+Expressions: `copy`, `value`, `split`, `join`, `concat`, `trim`, `lower`, `upper` and `number`, as in [migrations.md section 3.3](../migrations.md#33-built-in-steps).
 
 ### Checks
 

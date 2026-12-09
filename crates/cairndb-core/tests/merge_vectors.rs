@@ -22,6 +22,7 @@ enum Outcome {
     Passed,
     Waiting { ran: usize, total: usize },
     TextNotSupported,
+    MigrationsNotSupported,
 }
 
 fn vectors_dir() -> PathBuf {
@@ -142,8 +143,25 @@ fn run_write(device: &mut Device, step: &Json) -> cairndb_core::Result<()> {
     }
 }
 
+/// Whether any schema in the vector declares data migrations (`spec/migrations.md`),
+/// which the core does not run yet.
+fn uses_migrations(vector: &Json) -> bool {
+    let declares = |schema: &Json| {
+        schema["collections"]
+            .as_object()
+            .is_some_and(|collections| collections.values().any(|c| c.get("migrate").is_some()))
+    };
+    declares(&vector["schema"])
+        || vector["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|step| declares(&step["schema"])))
+}
+
 fn run_vector(vector: &Json) -> Outcome {
     let id = vector["id"].as_str().expect("an id");
+    if uses_migrations(vector) {
+        return Outcome::MigrationsNotSupported;
+    }
     let schema = match Schema::from_json(&vector["schema"]) {
         Ok(schema) => schema,
         Err(e) if e.kind() == ErrorKind::NotSupported => return Outcome::TextNotSupported,
@@ -237,7 +255,8 @@ fn merge_vectors() {
         .collect();
     files.sort();
     assert!(!files.is_empty(), "no merge vectors found");
-    let (mut passed, mut waiting, mut text) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut passed, mut waiting, mut text, mut migrations) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for file in &files {
         let vector: Json =
             serde_json::from_str(&std::fs::read_to_string(file).expect("readable")).expect("JSON");
@@ -248,6 +267,7 @@ fn merge_vectors() {
                 waiting.push(format!("{id} ({ran} of {total} steps)"));
             }
             Outcome::TextNotSupported => text.push(id),
+            Outcome::MigrationsNotSupported => migrations.push(id),
         }
     }
     println!("merge vectors: {} files", files.len());
@@ -263,5 +283,12 @@ fn merge_vectors() {
         "skipped, text fields not supported yet (decision 24): {}",
         text.join(", ")
     );
-    assert_eq!(passed.len() + waiting.len() + text.len(), files.len());
+    println!(
+        "skipped, data migrations not supported yet (core-extras): {}",
+        migrations.len()
+    );
+    assert_eq!(
+        passed.len() + waiting.len() + text.len() + migrations.len(),
+        files.len()
+    );
 }

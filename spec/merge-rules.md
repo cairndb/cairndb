@@ -8,7 +8,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 
 ## 1. The goal
 
-Devices change data while apart and exchange their writes later. The rules below MUST give this result: **two devices that hold the same set of writes show the same data**, whatever order the writes arrived in. This is called **convergence**. It holds for values, conflicts, provisional values and history. It assumes the two devices run the same schema versions ([data-model.md section 9](data-model.md#9-schema-changes)) and have the same custom rules registered (section 5.6); until a device has both, it can show something else, and catches up when it gets them.
+Devices change data while apart and exchange their writes later. The rules below MUST give this result: **two devices that hold the same set of writes show the same data**, whatever order the writes arrived in. This is called **convergence**. It holds for values, conflicts, provisional values and history. It assumes the two devices run the same schema versions ([data-model.md section 9](data-model.md#9-schema-changes)) and have the same custom rules (section 5.6) and migration functions ([migrations.md section 3.1](migrations.md#31-the-functions)) registered; until a device has all of them, it can show something else, and catches up when it gets them.
 
 No rule here depends on a server. Each device merges on its own.
 

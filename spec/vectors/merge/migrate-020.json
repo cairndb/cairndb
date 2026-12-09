@@ -1,0 +1,120 @@
+{
+  "id": "migrate-020",
+  "description": "Built-in step expressions: trim removes only the listed white space, lower and upper change only ASCII letters, number reads a whole number into an integer field.",
+  "spec": [
+    "migrations.md#33-built-in-steps"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "people": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "qty": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "people",
+      "values": {
+        "id": "r1",
+        "name": "  Ádá Lovelace\t",
+        "code": "ab1é",
+        "qty": "42"
+      }
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "people": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "lowerName": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer"
+              }
+            },
+            "migrate": [
+              {
+                "from": [
+                  "name",
+                  "code"
+                ],
+                "set": {
+                  "label": {
+                    "concat": [
+                      {
+                        "upper": "code"
+                      },
+                      {
+                        "value": "-"
+                      },
+                      {
+                        "trim": "name"
+                      }
+                    ]
+                  },
+                  "lowerName": {
+                    "lower": "name"
+                  }
+                }
+              },
+              {
+                "from": [
+                  "qty"
+                ],
+                "set": {
+                  "count": {
+                    "number": "qty"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "people": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "label": "AB1é-  Ádá Lovelace",
+          "lowerName": "  Ádá lovelace\t",
+          "count": 42
+        }
+      }
+    }
+  }
+}
