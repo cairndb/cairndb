@@ -564,3 +564,57 @@ fn the_delete_rule_is_chosen_from_the_competing_writes() {
     assert!(a.db.get("items", "r1").expect("reads").is_none());
     assert!(b.db.get("items", "r1").expect("reads").is_none());
 }
+
+/// The schema hash in an entry: its only 32-byte string (CBOR head 0x58 0x20).
+fn hash_at(bytes: &[u8]) -> usize {
+    bytes
+        .windows(2)
+        .position(|w| w == [0x58, 0x20])
+        .expect("an entry holds its schema hash")
+        + 2
+}
+
+#[test]
+fn a_move_quarantines_received_writes_to_a_collection_it_makes_local_only() {
+    let v1 = items(1, &json!({}));
+    let with_notes = |local: bool| {
+        let mut json = serde_json::to_value(json!({ "version": 2, "collections": {
+            "notes": { "primaryKey": "id", "local": local,
+                       "fields": { "id": { "type": "string" }, "text": { "type": "string" } } }
+        } }))
+        .expect("json");
+        json["collections"]["items"] = json!({ "primaryKey": "id", "fields": {
+            "id": { "type": "string" }, "name": { "type": "string" }, "price": { "type": "number" }
+        } });
+        schema(&json)
+    };
+    // A faulty peer writes to `notes` under its own id, on a schema where `notes` syncs.
+    let mut a = open(b'A', &[v1.clone(), with_notes(false)]);
+    a.db.insert("notes", &record(&json!({ "id": "n1", "text": "private" })))
+        .expect("insert");
+    // C runs the real version 2, where `notes` is local-only; its entry gives that hash.
+    let mut c = open(b'C', &[v1.clone(), with_notes(true)]);
+    c.db.insert("items", &record(&json!({ "id": "r1", "name": "Tea" })))
+        .expect("insert");
+    let real = c.db.entries_since(&BTreeMap::new()).expect("entries")[0]
+        .clone()
+        .into_bytes();
+    let real_hash = &real[hash_at(&real)..hash_at(&real) + 32];
+    let mut forged = a.db.entries_since(&BTreeMap::new()).expect("entries")[0]
+        .clone()
+        .into_bytes();
+    let at = hash_at(&forged);
+    forged[at..at + 32].copy_from_slice(real_hash);
+    // B, on version 1, cannot check a collection it does not know yet, and takes it in.
+    let mut b = open(b'B', std::slice::from_ref(&v1));
+    let report = b.db.apply(&[Entry::from_bytes(forged)]).expect("applies");
+    assert!(report.refused.is_empty(), "{report:?}");
+    b.db.migrate(&[v1, with_notes(true)])
+        .expect("the move succeeds");
+    let reports = b.db.take_quarantine_reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!((reports[0].version, reports[0].transactions), (2, 1));
+    assert!(!reports[0].own);
+    assert!(b.db.get("notes", "n1").expect("reads").is_none());
+    b.db.check_derived_tables().expect("tables equal the log");
+}

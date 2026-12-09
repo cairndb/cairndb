@@ -95,7 +95,7 @@ Every field also has a **field id**, fixed when the field is added and never cha
 | Type | Values | Notes |
 |---|---|---|
 | `string` | Unicode text, UTF-8, at most 1 MiB, without U+0000 | Not normalised: CairnDB stores exactly what the app gives. A string with U+0000 (the null character) is rejected with `invalidValue`, because many platforms end a string there. |
-| `number` | 64-bit floating point | MUST be finite. `-0` is stored as `0`. A whole number that no 64-bit float holds exactly, such as 2⁵³ + 1, is rejected with `invalidValue`, never rounded. |
+| `number` | 64-bit floating point | MUST be finite. `-0` is stored as `0`. A whole number that no 64-bit float holds exactly, such as 2⁵³ + 1, is rejected with `invalidValue`, never rounded. An implementation MAY also reject a whole number written with more than 39 digits (beyond 2¹²⁸) even when a float holds it exactly; apps write such values with an exponent. |
 | `integer` | whole numbers from −2⁶³ to 2⁶³−1 | |
 | `boolean` | `true` or `false` | |
 | `date` | a moment in time, in milliseconds since 1970-01-01T00:00:00Z, as a 64-bit integer | No time zone is stored. |

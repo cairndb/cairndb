@@ -63,8 +63,9 @@ pub(crate) fn run(db: &Database, version: u32, before: u32) -> Result<Outcome> {
     move_out(db, version, &bad, &all)
 }
 
-/// Step 1: the transactions made under `version` with another hash, and those with a change
-/// to a field the move from `before` makes known that does not fit it.
+/// Step 1: the transactions made under `version` with another hash, those with a change to a
+/// field the move from `before` makes known that does not fit it, and those with a write to a
+/// local-only collection the move makes known.
 fn find_bad(db: &Database, version: u32, before: u32) -> Result<BTreeMap<i64, &'static str>> {
     let conn = &db.conn;
     let mut bad: BTreeMap<i64, &'static str> = BTreeMap::new();
@@ -80,6 +81,19 @@ fn find_bad(db: &Database, version: u32, before: u32) -> Result<BTreeMap<i64, &'
     let old = (before > 0).then(|| db.chain.version_ids(before));
     let schema = db.chain.schema(version);
     for (name, &collection) in &ids.collections {
+        // A local-only collection the move makes known: its writes are never sent, so a
+        // received write to it, taken in before this device knew the collection, is refused
+        // now (`spec/storage.md` section 5.7).
+        let newly_known = old.is_none_or(|o| !o.collections.values().any(|&c| c == collection));
+        if newly_known && schema.collections[name].local {
+            let mut statement = conn.prepare_cached(
+                "SELECT w.txn FROM cairn_writes w JOIN cairn_devices d ON d.dev = w.dev
+                 WHERE w.collection = ?1 AND d.local = 0",
+            )?;
+            for txn in statement.query_map(params![collection], |r| r.get::<_, i64>(0))? {
+                bad.entry(txn?).or_insert("invalidValue");
+            }
+        }
         let known_before: BTreeSet<FieldId> = old
             .and_then(|o| o.fields.get(&collection))
             .map(|f| f.values().copied().collect())
