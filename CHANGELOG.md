@@ -22,6 +22,7 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 - Core (Rust): live queries, updated after each committed transaction, local or received.
 - Core (Rust): upsert and bulk writes, local-only collections, several open databases and deleting a database, `storageFull`, storage format 2 with an upgrade from format 1, JSON Lines export and import, a fix hint on every error, a log callback.
 - Core (Rust): data migrations, translating writes made under older schema versions when they are read, with built-in and custom steps, progress, failure reports and retry.
+- JavaScript package `cairndb` for browsers (wasm in a Worker, OPFS storage, one leader tab) and Node, with typed records from schemas, live queries, conflicts, custom merge rules, typed errors and a testing helper with in-process sync. Browser tests in Chromium, Firefox and WebKit.
 - CI builds the core for the web (wasm32) on every runner.
 - Tooling: Rust and JavaScript workspaces with placeholder `cairndb` crate and package, `scripts/check.sh` running every check, CI on Linux, macOS and Windows, Renovate.
 
