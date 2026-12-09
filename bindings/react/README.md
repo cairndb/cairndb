@@ -1,0 +1,83 @@
+# @cairndb/react (npm package)
+
+React hooks for CairnDB: live queries that re-render a component when, and only when, their result changes.
+
+- **State:** alpha work in progress. Not published.
+- **Needs:** React 19 and the [`cairndb`](../js/) package (both peer dependencies).
+- **Runs in:** the browsers `cairndb` runs in. On the server there is no database: the hooks give their loading state.
+
+## Use
+
+```tsx
+import { createHooks } from "@cairndb/react";
+import { createDatabase } from "cairndb";
+
+const openDatabase = () =>
+  createDatabase({
+    name: "notes",
+    collections: {
+      notes: {
+        schema: {
+          primaryKey: "id",
+          fields: { id: { type: "string" }, title: { type: "string", required: true } },
+          indexes: [["title"]],
+        },
+      },
+    },
+  });
+
+// Hooks typed by the schema: collection names are checked, records have their fields.
+const { CairnDBProvider, useQuery, useDatabase } =
+  createHooks<Awaited<ReturnType<typeof openDatabase>>>();
+
+// Opened once, outside any component: a component that renders again must not open it again.
+const database = openDatabase();
+
+function App() {
+  return (
+    <CairnDBProvider database={database}>
+      <Notes />
+    </CairnDBProvider>
+  );
+}
+
+function Notes() {
+  const db = useDatabase();
+  const notes = useQuery("notes", { sort: [{ title: "asc" }] });
+  if (notes.status === "loading") return <p>Loading</p>;
+  if (notes.status === "error") return <p>{notes.error.message}</p>;
+  return (
+    <>
+      {notes.data.map((note) => <p key={note.id}>{note.title}</p>)}
+      <button onClick={() => db?.notes.insert({ title: "New note" })}>Add</button>
+    </>
+  );
+}
+```
+
+The package also exports a provider and hooks made with no types (`CairnDBProvider`, `useQuery` and so on) for apps that do not need them. Each `createHooks()` call makes its own React context, so an app with several databases makes one set for each.
+
+## The hooks
+
+| Hook | Gives |
+|---|---|
+| `useQuery(collection, query?, options?)` | the records of a live `find` ([`spec/query.md`](../../spec/query.md)) |
+| `useRecord(collection, key, options?)` | one record by its key, or `undefined` |
+| `useCount(collection, query?, options?)` | how many records match |
+| `useConflicts(collection, key, options?)` | a record's open conflicts, with `resolve` and `resolveDelete`, or `undefined` |
+| `useDatabase()` | the database for writes, or `undefined` while it opens and on the server |
+
+- **Results.** Each live hook returns `{ status, data, error }`: `status` is `"loading"`, `"ready"` (with `data`) or `"error"` (with `error`, when the query is not valid or the database failed to open). A failed live query has ended; once no component uses it, the next one to mount starts it again.
+- **Renders.** A component renders again only when its result changes. A record that did not change keeps its object from the result before, so rows wrapped in `memo` skip it. `useConflicts` ignores changes to the record that leave its conflicts as they were.
+- **Sharing.** Components that ask for the same query of the same database share one live query. It starts when the first of them mounts and stops when the last one unmounts. A query is told apart by its contents, so an object literal written in the component is fine.
+- **Opening.** `database` takes the database or the promise `createDatabase` returns; the hooks are `loading` until it opens. Make the promise once, outside rendering: a new promise is a new database.
+- **Suspense.** With `{ suspense: true }` a hook suspends until its first result, and throws errors to the nearest error boundary; its `status` is then always `"ready"`. Use it the same way in every render of a component.
+- **Server rendering.** Give the provider no database on the server (`database={undefined}`). The hooks give `loading` and `useDatabase` gives `undefined`, and hydration in the browser starts from the same, so it matches. A hook with Suspense throws on the server: React shows the Suspense fallback there and renders that part in the browser.
+- **Concurrent rendering.** The hooks read their results through `useSyncExternalStore`, so one render never shows two results of the same query.
+
+## Build and test
+
+- `pnpm --filter @cairndb/react build` writes `dist/`. Build `cairndb` first.
+- `pnpm --filter @cairndb/react test` runs `test/**/*.test.ts` in Node: server rendering, and the types (checked by `pnpm run typecheck`).
+- `pnpm --filter @cairndb/react run build:browser-test`, then `pnpm --filter @cairndb/react run test:browser`, runs the hooks with React Testing Library in headless Chromium, Firefox and WebKit ([`playwright.config.ts`](playwright.config.ts)). It needs the wasm build of `cairndb`.
+- An example app: [`examples/react-todo`](../../examples/react-todo/).

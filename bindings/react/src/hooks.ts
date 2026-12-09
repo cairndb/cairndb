@@ -1,0 +1,455 @@
+/**
+ * The provider and hooks. {@link createHooks} makes a set typed by one database; the package
+ * also exports a set made with no types, for apps that do not need them.
+ */
+// biome-ignore-all lint/correctness/noComponentHookFactories: `createHooks` runs once per database type, at module level, so each hook keeps one identity.
+
+import type {
+  AnyShape,
+  Change,
+  Collection,
+  Database,
+  DeleteConflict,
+  Doc,
+  FieldConflict,
+  QueryInput,
+  Shape,
+} from "cairndb";
+import {
+  type Context,
+  createContext,
+  createElement,
+  type ReactNode,
+  use,
+  useContext,
+  useSyncExternalStore,
+} from "react";
+import {
+  type ErrorResult,
+  failed,
+  type LiveResult,
+  LOADING,
+  liveEntry,
+  queryKey,
+  type ReadyResult,
+  ready,
+  type Start,
+  sameValue,
+} from "./live.ts";
+
+/** The record shapes of a database type, by collection name. */
+export type ShapesOf<DB> = DB extends Database<infer S> ? S : Record<string, AnyShape>;
+
+/** The collection names of a database type. */
+export type CollectionName<DB> = keyof ShapesOf<DB> & string;
+
+/** A record of collection `N`, as the hooks give it. */
+export type RecordOf<DB, N extends CollectionName<DB>> = ShapesOf<DB>[N] extends Shape
+  ? Doc<ShapesOf<DB>[N]>
+  : Doc;
+
+/** Options every live hook takes. */
+export interface LiveOptions {
+  /**
+   * Suspend while the first result is loading, and throw an error to the nearest error
+   * boundary, instead of returning `loading` or `error`. On the server, where there is no
+   * database, the hook throws, so React shows the Suspense fallback there and renders the
+   * component in the browser.
+   */
+  suspense?: boolean;
+}
+
+/** {@link LiveOptions} with Suspense on. */
+export interface SuspenseOptions extends LiveOptions {
+  suspense: true;
+}
+
+/** A record's open conflicts, with the means to resolve them. */
+export interface RecordConflicts {
+  /** Whether the record has an open field or delete conflict. */
+  readonly inConflict: boolean;
+  /** The open field conflicts, by field path (empty when there are none). */
+  readonly fields: Readonly<Record<string, FieldConflict>>;
+  /** The open delete conflict, if any. */
+  readonly delete: DeleteConflict | undefined;
+  /** Resolves a field's conflict with `value`: one of the versions, or a new value. */
+  resolve(field: string, value: unknown): Promise<void>;
+  /** Resolves the delete conflict: keep the record, or delete it. */
+  resolveDelete(keep: boolean): Promise<void>;
+}
+
+/** Props of the provider. */
+export interface ProviderProps<DB> {
+  /**
+   * The database, or the promise `createDatabase` returns. Leave it out where there is no
+   * database, such as on the server: the hooks then stay `loading`.
+   */
+  database: DB | PromiseLike<DB> | undefined;
+  children?: ReactNode;
+}
+
+/** The provider and hooks for one database type. */
+export interface Hooks<DB> {
+  /** Makes a database available to the hooks below it. */
+  CairnDBProvider(props: ProviderProps<DB>): ReactNode;
+  /** The database, or `undefined` while it opens and on the server. For writes. */
+  useDatabase(): DB | undefined;
+  /**
+   * The records of a live `find` query (`spec/query.md`), kept up to date. A record that did
+   * not change keeps its object from the result before, so `memo` components skip it.
+   */
+  useQuery<N extends CollectionName<DB>>(
+    collection: N,
+    query: QueryInput | undefined,
+    options: SuspenseOptions,
+  ): ReadyResult<RecordOf<DB, N>[]>;
+  useQuery<N extends CollectionName<DB>>(
+    collection: N,
+    query?: QueryInput,
+    options?: LiveOptions,
+  ): LiveResult<RecordOf<DB, N>[]>;
+  /** One record by its key, kept up to date; `undefined` if there is no such record or key. */
+  useRecord<N extends CollectionName<DB>>(
+    collection: N,
+    key: string | undefined,
+    options: SuspenseOptions,
+  ): ReadyResult<RecordOf<DB, N> | undefined>;
+  useRecord<N extends CollectionName<DB>>(
+    collection: N,
+    key: string | undefined,
+    options?: LiveOptions,
+  ): LiveResult<RecordOf<DB, N> | undefined>;
+  /** How many records match a query, kept up to date. */
+  useCount<N extends CollectionName<DB>>(
+    collection: N,
+    query: QueryInput | undefined,
+    options: SuspenseOptions,
+  ): ReadyResult<number>;
+  useCount<N extends CollectionName<DB>>(
+    collection: N,
+    query?: QueryInput,
+    options?: LiveOptions,
+  ): LiveResult<number>;
+  /**
+   * A record's open conflicts, kept up to date; `undefined` if there is no such record or key.
+   * Changes to the record that leave its conflicts as they were do not re-render.
+   */
+  useConflicts<N extends CollectionName<DB>>(
+    collection: N,
+    key: string | undefined,
+    options: SuspenseOptions,
+  ): ReadyResult<RecordConflicts | undefined>;
+  useConflicts<N extends CollectionName<DB>>(
+    collection: N,
+    key: string | undefined,
+    options?: LiveOptions,
+  ): LiveResult<RecordConflicts | undefined>;
+}
+
+type AnyDatabase = Database<Record<string, Shape>>;
+type AnyDoc = Doc<Shape>;
+
+/** Where the provider's database is. */
+type DatabaseState =
+  | { status: "none" }
+  | { status: "opening"; promise: Promise<AnyDatabase> }
+  | { status: "open"; database: AnyDatabase; promise: Promise<AnyDatabase> }
+  | { status: "failed"; result: ErrorResult };
+
+const NONE: DatabaseState = { status: "none" };
+const READY_NONE = ready(undefined);
+
+/**
+ * A promise that is already fulfilled, marked so that React's `use` reads its value at once
+ * instead of suspending (React reads `status` and `value` on the promises it is given).
+ */
+function fulfilled<T>(value: T): Promise<T> {
+  return Object.assign(Promise.resolve(value), { status: "fulfilled", value });
+}
+
+const DONE = fulfilled(undefined);
+
+/** What is known of each promise a provider was given, and how to hear when it settles. */
+interface Tracked {
+  state: DatabaseState;
+  subscribe: (listener: () => void) => () => void;
+  getState: () => DatabaseState;
+}
+
+const promises = new WeakMap<object, Tracked>();
+
+function isPromiseLike(value: unknown): value is PromiseLike<AnyDatabase> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+function tracked(promise: PromiseLike<AnyDatabase>): Tracked {
+  let entry = promises.get(promise);
+  if (!entry) {
+    // A promise of this realm for `use`, whatever kind of promise the app gave.
+    const own = promise instanceof Promise ? promise : Promise.resolve(promise);
+    const listeners = new Set<() => void>();
+    const created: Tracked = {
+      state: { status: "opening", promise: own },
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      getState: () => created.state,
+    };
+    own.then(
+      (database) => {
+        Object.assign(own, { status: "fulfilled", value: database });
+        created.state = { status: "open", database, promise: own };
+        for (const listener of listeners) listener();
+      },
+      (error: unknown) => {
+        created.state = { status: "failed", result: failed(error) };
+        for (const listener of listeners) listener();
+      },
+    );
+    promises.set(promise, created);
+    entry = created;
+  }
+  return entry;
+}
+
+const noSubscribe = (): (() => void) => () => {};
+const getNone = (): DatabaseState => NONE;
+
+function useDatabaseState(database: unknown): DatabaseState {
+  const entry = isPromiseLike(database) ? tracked(database) : undefined;
+  const open = entry || !database ? undefined : openState(database as AnyDatabase);
+  // The server has no database, so hydration starts from none as well, and then moves on.
+  return useSyncExternalStore(
+    entry ? entry.subscribe : noSubscribe,
+    entry ? entry.getState : open ? () => open : getNone,
+    getNone,
+  );
+}
+
+const openStates = new WeakMap<AnyDatabase, DatabaseState>();
+
+function openState(database: AnyDatabase): DatabaseState {
+  let state = openStates.get(database);
+  if (!state) {
+    state = { status: "open", database, promise: fulfilled(database) };
+    openStates.set(database, state);
+  }
+  return state;
+}
+
+/** A live query a hook asks for: its key among the database's live queries, and how to run it. */
+interface LiveSpec<T> {
+  key: string;
+  start: (database: AnyDatabase) => Start<T>;
+  equal?: (a: T, b: T) => boolean;
+}
+
+function useLive<T>(
+  context: Context<DatabaseState>,
+  spec: LiveSpec<T> | undefined,
+  options: LiveOptions | undefined,
+): LiveResult<T> | LiveResult<undefined> {
+  const state = useContext(context);
+  const suspense = options?.suspense === true;
+  let database = state.status === "open" ? state.database : undefined;
+  if (suspense) {
+    if (state.status === "none") {
+      throw new Error(
+        "no CairnDB database here (a CairnDBProvider without a database, as on the server): " +
+          "the Suspense boundary renders in the browser instead",
+      );
+    }
+    if (state.status === "failed") throw state.result.error;
+    // React wants the same `use` calls, with the same promises, in every render of a component
+    // that suspended: so these are made even when nothing is loading. The provider may not have
+    // rendered again yet when its promise settles, so the promise gives the database.
+    database = use(state.promise);
+  }
+  const entry =
+    database && spec ? liveEntry(database, spec.key, spec.start(database), spec.equal) : undefined;
+  const idle: LiveResult<undefined> =
+    state.status === "failed" ? state.result : spec === undefined ? READY_NONE : LOADING;
+  const result = useSyncExternalStore<LiveResult<T> | LiveResult<undefined>>(
+    entry ? entry.subscribe : noSubscribe,
+    entry ? entry.getSnapshot : () => idle,
+    () => (spec === undefined ? READY_NONE : LOADING),
+  );
+  if (!suspense) return result;
+  use(entry ? entry.firstResult() : DONE);
+  // Read through `useSyncExternalStore`, so one render never shows two results; the store has
+  // the result by now unless `use` found the promise settled before this render read it.
+  const settled = result.status === "loading" && entry ? entry.getSnapshot() : result;
+  if (settled.status === "error") throw settled.error;
+  return settled;
+}
+
+/** The records of a live `find`, keeping the objects of records that did not change. */
+function findStart(name: string, query: QueryInput | undefined) {
+  return (database: AnyDatabase): Start<AnyDoc[]> =>
+    (next, fail) => {
+      let previous: AnyDoc[] | undefined;
+      return database
+        .collection(name)
+        .find(query)
+        .subscribe((records, changes) => {
+          const kept = keepUnchanged(previous, records, changes);
+          previous = kept;
+          next(kept);
+        }, fail);
+    };
+}
+
+/**
+ * The new result with the objects of the old one where a record did not change, built as
+ * `spec/query.md` section 11 applies changes. Falls back to the new records if they disagree.
+ */
+export function keepUnchanged<T>(
+  previous: T[] | undefined,
+  records: T[],
+  changes: readonly Change<Shape>[],
+): T[] {
+  if (!previous) return records;
+  const gone = new Set<number>();
+  const coming: { index: number; value: T }[] = [];
+  for (const change of changes) {
+    if (change.type === "removed") gone.add(change.index);
+    else if (change.type === "moved") {
+      gone.add(change.from);
+      coming.push({ index: change.to, value: previous[change.from] as T });
+    } else if (change.type === "added") {
+      coming.push({ index: change.index, value: records[change.index] as T });
+    }
+  }
+  const result = previous.filter((_, index) => !gone.has(index));
+  coming.sort((a, b) => a.index - b.index);
+  for (const { index, value } of coming) result.splice(index, 0, value);
+  for (const change of changes) {
+    if (change.type === "changed") result[change.index] = records[change.index] as T;
+  }
+  if (result.length !== records.length || result.some((r) => r === undefined)) return records;
+  return result;
+}
+
+function primaryKey(database: AnyDatabase, name: string): string {
+  const collection = database.schemas.at(-1)?.collections[name];
+  if (!collection) {
+    // `collection` throws the package's own error for a missing collection.
+    database.collection(name);
+  }
+  return collection?.primaryKey ?? "id";
+}
+
+function recordStart(name: string, key: string) {
+  return (database: AnyDatabase): Start<AnyDoc | undefined> =>
+    (next, fail) =>
+      database
+        .collection(name)
+        .findOne({ where: { [primaryKey(database, name)]: key } })
+        .subscribe((record) => next(record), fail);
+}
+
+function conflictsOf(collection: Collection<Shape>, key: string, record: AnyDoc | undefined) {
+  if (!record) return undefined;
+  const conflicts: RecordConflicts = {
+    inConflict: record.inConflict,
+    fields: record.conflicts,
+    delete: record.deleteConflict,
+    resolve: (field, value) => collection.resolve(key, field, value),
+    resolveDelete: (keep) => collection.resolveDelete(key, keep),
+  };
+  return conflicts;
+}
+
+function sameConflicts(a: RecordConflicts | undefined, b: RecordConflicts | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return (
+    a.inConflict === b.inConflict && sameValue(a.fields, b.fields) && sameValue(a.delete, b.delete)
+  );
+}
+
+/**
+ * Makes a provider and hooks typed by a database type: collection names are checked and records
+ * have the schema's fields. Each call makes its own React context, so an app with several
+ * databases makes one set for each.
+ *
+ * ```ts
+ * const open = () => createDatabase({ name: "notes", collections });
+ * export const { CairnDBProvider, useQuery, useRecord } =
+ *   createHooks<Awaited<ReturnType<typeof open>>>();
+ * ```
+ */
+export function createHooks<DB = Database<Record<string, AnyShape>>>(): Hooks<DB> {
+  const context = createContext<DatabaseState>(NONE);
+  context.displayName = "CairnDB";
+
+  function CairnDBProvider({ database, children }: ProviderProps<DB>): ReactNode {
+    const state = useDatabaseState(database);
+    return createElement(context.Provider, { value: state }, children);
+  }
+
+  function useDatabase(): DB | undefined {
+    const state = useContext(context);
+    return state.status === "open" ? (state.database as DB) : undefined;
+  }
+
+  function useQuery(collection: string, query?: QueryInput, options?: LiveOptions) {
+    return useLive<AnyDoc[]>(
+      context,
+      {
+        key: `find\u0000${collection}\u0000${queryKey(query)}`,
+        start: findStart(collection, query),
+      },
+      options,
+    );
+  }
+
+  function useRecord(collection: string, key: string | undefined, options?: LiveOptions) {
+    const spec: LiveSpec<AnyDoc | undefined> | undefined =
+      key === undefined
+        ? undefined
+        : { key: `record\u0000${collection}\u0000${key}`, start: recordStart(collection, key) };
+    return useLive(context, spec, options);
+  }
+
+  function useCount(collection: string, query?: QueryInput, options?: LiveOptions) {
+    return useLive<number>(
+      context,
+      {
+        key: `count\u0000${collection}\u0000${queryKey(query)}`,
+        start: (database) => (next, fail) =>
+          database.collection(collection).count(query).subscribe(next, fail),
+      },
+      options,
+    );
+  }
+
+  function useConflicts(collection: string, key: string | undefined, options?: LiveOptions) {
+    const spec: LiveSpec<RecordConflicts | undefined> | undefined =
+      key === undefined
+        ? undefined
+        : {
+            key: `conflicts\u0000${collection}\u0000${key}`,
+            start: (database) => (next, fail) => {
+              const records = recordStart(collection, key)(database);
+              const target = database.collection(collection);
+              return records((record) => next(conflictsOf(target, key, record)), fail);
+            },
+            equal: sameConflicts,
+          };
+    return useLive(context, spec, options);
+  }
+
+  return {
+    CairnDBProvider,
+    useDatabase,
+    useQuery,
+    useRecord,
+    useCount,
+    useConflicts,
+  } as unknown as Hooks<DB>;
+}

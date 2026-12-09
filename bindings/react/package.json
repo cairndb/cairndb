@@ -1,0 +1,45 @@
+{
+  "name": "@cairndb/react",
+  "version": "0.0.0",
+  "private": true,
+  "description": "React hooks for CairnDB: live queries that re-render only when their result changes.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "build:browser-test": "vite build --config browser-test/vite.config.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "test:browser": "playwright test"
+  },
+  "peerDependencies": {
+    "cairndb": "workspace:*",
+    "react": "^19.0.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "@types/node": "22.20.7",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "cairndb": "workspace:*",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "7.0.2",
+    "vite": "8.4.2"
+  }
+}

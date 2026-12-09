@@ -1,0 +1,25 @@
+{
+  "name": "cairndb-example-react-todo",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A to-do list in React that keeps its items in CairnDB, in the browser.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -p tsconfig.json && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@cairndb/react": "workspace:*",
+    "cairndb": "workspace:*",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "typescript": "7.0.2",
+    "vite": "8.4.2"
+  }
+}

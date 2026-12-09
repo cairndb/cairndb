@@ -99,7 +99,7 @@ js_wasm_build() {
   fi
 }
 
-# The package in Chromium, Firefox and WebKit through Playwright, headless. Skipped when the
+# The packages in Chromium, Firefox and WebKit through Playwright, headless. Skipped when the
 # browsers are not installed, unless REQUIRE_BROWSERS is set (as CI does).
 js_browser_tests() {
   if [ ! -f bindings/js/src/wasm/cairndb_wasm_bg.wasm ]; then
@@ -115,8 +115,8 @@ js_browser_tests() {
     fi
     return
   fi
-  step "js: browser test build" "${PNPM[@]}" --filter cairndb run build:browser-test
-  step "js: browser tests" "${PNPM[@]}" --filter cairndb run test:browser
+  step "js: browser test build" "${PNPM[@]}" -r run build:browser-test
+  step "js: browser tests" "${PNPM[@]}" -r run test:browser
 }
 
 js_checks() {

@@ -1,0 +1,256 @@
+/**
+ * The live queries behind the hooks, shared by every component that asks for the same query of
+ * the same database. A query starts when its first component subscribes and stops shortly after
+ * its last one leaves, so React's double effects in Strict Mode do not restart it.
+ */
+
+import type { Subscription } from "cairndb";
+
+/** What a hook gives: the result once it is ready, or the error that ended the live query. */
+export type LiveResult<T> = LoadingResult | ReadyResult<T> | ErrorResult;
+
+/** No result yet: the database is opening, the first result has not come, or this is the server. */
+export interface LoadingResult {
+  readonly status: "loading";
+  readonly data: undefined;
+  readonly error: undefined;
+}
+
+/** The current result. */
+export interface ReadyResult<T> {
+  readonly status: "ready";
+  readonly data: T;
+  readonly error: undefined;
+}
+
+/** The live query failed and ended, or the database could not be opened. */
+export interface ErrorResult {
+  readonly status: "error";
+  readonly data: undefined;
+  readonly error: Error;
+}
+
+export const LOADING: LoadingResult = Object.freeze({
+  status: "loading",
+  data: undefined,
+  error: undefined,
+});
+
+export function ready<T>(data: T): ReadyResult<T> {
+  return Object.freeze({ status: "ready", data, error: undefined });
+}
+
+export function failed(error: unknown): ErrorResult {
+  return Object.freeze({
+    status: "error",
+    data: undefined,
+    error: error instanceof Error ? error : new Error(String(error)),
+  });
+}
+
+/** Starts a live query: `next` gets each result, `fail` the error that ends it. */
+export type Start<T> = (next: (value: T) => void, fail: (error: unknown) => void) => Subscription;
+
+/**
+ * How long a live query no component subscribes to is kept: one made while rendering for a
+ * render React then abandoned, or one started for Suspense. A query still waiting for its first
+ * result is kept until that result comes, then this long, so a suspended component never waits
+ * for a query that was stopped.
+ */
+export const UNCLAIMED_MS = 10_000;
+
+/** One live query and the components that use it. */
+export class LiveEntry<T> {
+  #snapshot: LiveResult<T> = LOADING;
+  readonly #listeners = new Set<() => void>();
+  readonly #start: Start<T>;
+  readonly #equal: ((a: T, b: T) => boolean) | undefined;
+  readonly #release: () => void;
+  #subscription: Subscription | undefined;
+  #firstResult: Promise<void> | undefined;
+  #settleFirst: (() => void) | undefined;
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  /** Release once the first result or an error is there. */
+  #releaseWhenSettled = false;
+
+  constructor(start: Start<T>, equal: ((a: T, b: T) => boolean) | undefined, release: () => void) {
+    this.#start = start;
+    this.#equal = equal;
+    this.#release = release;
+  }
+
+  readonly getSnapshot = (): LiveResult<T> => this.#snapshot;
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    if (this.#listeners.size === 0 && this.#snapshot.status === "error") {
+      // A failed live query has ended; the first component to use it again starts it again.
+      this.#snapshot = LOADING;
+      this.#firstResult = undefined;
+      this.#settleFirst = undefined;
+    }
+    this.#listeners.add(listener);
+    this.#cancelRelease();
+    this.#run();
+    return () => {
+      this.#listeners.delete(listener);
+      if (this.#listeners.size === 0) this.#scheduleRelease(0);
+    };
+  };
+
+  /**
+   * Starts the live query during rendering, for Suspense. Resolves once the first result or an
+   * error is there, or the query is stopped; the same promise every time, as React's `use`
+   * needs.
+   */
+  firstResult(): Promise<void> {
+    this.#run();
+    if (this.#listeners.size === 0 && this.#timer === undefined && !this.#releaseWhenSettled) {
+      this.#scheduleRelease(UNCLAIMED_MS);
+    }
+    return this.#firstResult ?? Promise.resolve();
+  }
+
+  /** Stops the query unless a component subscribes within {@link UNCLAIMED_MS}. */
+  releaseIfUnclaimed(): void {
+    if (this.#listeners.size === 0) this.#scheduleRelease(UNCLAIMED_MS);
+  }
+
+  #run(): void {
+    if (this.#subscription || this.#snapshot.status === "error") return;
+    if (!this.#firstResult) {
+      let resolve: () => void = () => {};
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      this.#settleFirst = () => {
+        // Marked as React marks the promises `use` is given, so that it reads them at once.
+        Object.assign(promise, { status: "fulfilled", value: undefined });
+        resolve();
+      };
+      this.#firstResult = promise;
+    }
+    const next = (value: T): void => {
+      this.#settled();
+      const before = this.#snapshot;
+      if (
+        before.status === "ready" &&
+        (before.data === value || this.#equal?.(before.data, value))
+      ) {
+        return;
+      }
+      this.#snapshot = ready(value);
+      this.#emit();
+    };
+    const fail = (error: unknown): void => {
+      this.#subscription = undefined;
+      this.#snapshot = failed(error);
+      this.#settled();
+      this.#emit();
+    };
+    try {
+      this.#subscription = this.#start(next, fail);
+    } catch (error) {
+      fail(error);
+    }
+    if (this.#snapshot.status !== "loading") this.#settleFirst?.();
+  }
+
+  #settled(): void {
+    this.#settleFirst?.();
+    if (this.#releaseWhenSettled) {
+      this.#releaseWhenSettled = false;
+      this.releaseIfUnclaimed();
+    }
+  }
+
+  #emit(): void {
+    for (const listener of this.#listeners) listener();
+  }
+
+  #scheduleRelease(ms: number): void {
+    this.#cancelRelease();
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      if (this.#listeners.size > 0) return;
+      if (this.#subscription && this.#snapshot.status === "loading") {
+        // A suspended component may be waiting for the first result: wait for it too.
+        this.#releaseWhenSettled = true;
+        return;
+      }
+      this.#subscription?.unsubscribe();
+      this.#subscription = undefined;
+      this.#settleFirst?.();
+      this.#release();
+    }, ms);
+  }
+
+  #cancelRelease(): void {
+    if (this.#timer !== undefined) clearTimeout(this.#timer);
+    this.#timer = undefined;
+    this.#releaseWhenSettled = false;
+  }
+}
+
+const entries = new WeakMap<object, Map<string, LiveEntry<unknown>>>();
+
+/** The live query `key` of `database`, made with `start` if it is not running yet. */
+export function liveEntry<T>(
+  database: object,
+  key: string,
+  start: Start<T>,
+  equal?: (a: T, b: T) => boolean,
+): LiveEntry<T> {
+  let map = entries.get(database);
+  if (!map) {
+    map = new Map();
+    entries.set(database, map);
+  }
+  const found = map.get(key);
+  if (found) return found as LiveEntry<T>;
+  const created: LiveEntry<T> = new LiveEntry(start, equal, () => {
+    if (map.get(key) === created) map.delete(key);
+  });
+  map.set(key, created as LiveEntry<unknown>);
+  // Made while rendering: if React abandons the render, no component ever subscribes.
+  created.releaseIfUnclaimed();
+  return created;
+}
+
+/**
+ * A query as text, to tell queries apart: two queries with the same text are the same query.
+ * Keeps the values JSON cannot tell apart: `bigint`, bytes and dates.
+ */
+export function queryKey(query: unknown): string {
+  return JSON.stringify(query ?? null, function (this: Record<string, unknown>, key, value) {
+    const raw = this[key];
+    if (typeof raw === "bigint") return { $bigint: raw.toString() };
+    if (raw instanceof Date) return { $date: raw.getTime() };
+    if (raw instanceof Uint8Array) return { $bytes: Array.from(raw) };
+    return value;
+  });
+}
+
+/** Whether two values are equal, with `bigint` and bytes compared by value. */
+export function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
+    return a.length === b.length && a.every((x, i) => x === b[i]);
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((x, i) => sameValue(x, b[i]));
+  }
+  if (typeof a === "object" && typeof b === "object" && a !== null && b !== null) {
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    return (
+      ka.length === kb.length &&
+      ka.every(
+        (k) =>
+          Object.hasOwn(b, k) &&
+          sameValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
+      )
+    );
+  }
+  return false;
+}

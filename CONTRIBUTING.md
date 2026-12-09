@@ -69,7 +69,7 @@ type(area): what changed, in the present tense (#PR)
 | `build` | build setup, dependencies | none |
 | `chore` | anything else that users do not see | none |
 
-- **Area** is the part touched: `core`, `query`, `merge`, `crypto`, `sync`, `direct`, `relay`, `collab`, `presence`, `attachments`, `js`, `swift`, `kotlin`, `spec`, `site`, `repo`.
+- **Area** is the part touched: `core`, `query`, `merge`, `crypto`, `sync`, `direct`, `relay`, `collab`, `presence`, `attachments`, `js`, `react`, `swift`, `kotlin`, `spec`, `site`, `repo`.
 - **Breaking changes** add `!` after the area and a `BREAKING CHANGE:` line in the body saying what users must change: `feat(query)!: queries return records, not rows`.
 - The body says why, when that is not obvious.
 
