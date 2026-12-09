@@ -3,7 +3,9 @@
 //! It opens and creates databases, checks schemas and moves a database through its schema
 //! versions, and inserts, changes, deletes and reads records in transactions. Every write goes
 //! into the change log and, in the same SQLite transaction, into the record tables, as
-//! `spec/storage.md` (storage format 1) lays them out.
+//! `spec/storage.md` (storage format 1) lays them out. Devices exchange log entries and merge
+//! them by the rules of `spec/merge-rules.md`: conflicts, their resolution, delete conflicts
+//! and history.
 //!
 //! Apps use the `cairndb` crate, which re-exports this API.
 //!
@@ -33,6 +35,7 @@ mod database;
 mod derive;
 mod error;
 mod json;
+mod merge;
 mod platform;
 mod query;
 mod schema;
@@ -43,6 +46,12 @@ mod write;
 
 pub use database::{Database, Location};
 pub use error::{Error, ErrorKind, Result};
+pub use merge::WriteId;
+pub use merge::conflicts::{Conflicts, DeleteConflict, Deletion, FieldConflict};
+pub use merge::custom::{CustomInput, RuleFailure, RuleFunction, Version};
+pub use merge::exchange::{ApplyReport, Entry};
+pub use merge::history::{HistoryChange, HistoryEntry, HistoryKind};
+pub use merge::quarantine::QuarantineReport;
 pub use platform::{DeviceId, Platform, TestPlatform};
 pub use query::{
     Cursor, Explanation, Found, Query, QueryOptions, Read, SlowQuery, SlowQueryHandler,

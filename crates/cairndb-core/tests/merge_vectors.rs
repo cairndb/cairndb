@@ -1,16 +1,16 @@
 //! Runs the merge test vectors of `spec/vectors/merge/` (described in `spec/vectors/README.md`).
 //!
-//! Each device is a database in memory. The runner plays the steps in order. Exchanging writes
-//! between devices (`sync`) arrives with merging; until then a vector runs up to its first
-//! `sync` step and is reported as waiting. Every step it runs must behave as the vector says,
-//! and after each step the record tables must equal what the change log gives.
+//! Each device is a database in memory. The runner plays the steps in order; a `sync` step
+//! exchanges log entries between the listed devices until none of them lacks any. Every step
+//! must behave as the vector says, and after each step the record tables must equal what the
+//! change log gives. Vectors with `text` fields are skipped (decision 24).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cairndb_core::{Database, ErrorKind, Location, Schema, TestPlatform, Value};
-use serde_json::Value as Json;
+use cairndb_core::{CustomInput, Database, ErrorKind, Location, Schema, TestPlatform, Value};
+use serde_json::{Value as Json, json};
 
 struct Device {
     db: Database,
@@ -20,7 +20,6 @@ struct Device {
 
 enum Outcome {
     Passed,
-    Waiting { ran: usize, total: usize },
     TextNotSupported,
     MigrationsNotSupported,
 }
@@ -72,6 +71,40 @@ fn same(a: &Json, b: &Json) -> bool {
     }
 }
 
+/// The device letter of a device id: the runner gives each device an id starting with its
+/// letter.
+fn letter(device: &[u8; 16]) -> String {
+    char::from(device[0]).to_string()
+}
+
+/// A record's open conflicts in the vectors' form.
+fn conflicts_json(db: &Database, collection: &str, key: &str) -> (Json, Json) {
+    let conflicts = db
+        .conflicts(collection, key)
+        .expect("reading conflicts")
+        .expect("the record exists");
+    let fields: serde_json::Map<String, Json> = conflicts
+        .fields
+        .iter()
+        .map(|(path, c)| {
+            let versions: Vec<Json> = c
+                .versions
+                .iter()
+                .map(|v| json!({ "value": to_json(&v.value), "device": letter(&v.device), "time": v.time }))
+                .collect();
+            (path.clone(), json!({ "base": to_json(&c.base), "versions": versions }))
+        })
+        .collect();
+    let delete = conflicts.delete.as_ref().map_or(Json::Null, |d| {
+        let last = d
+            .deletes
+            .last()
+            .expect("a delete conflict lists its deletes");
+        json!({ "device": letter(&last.device), "time": last.time })
+    });
+    (Json::Object(fields), delete)
+}
+
 /// Checks a device against an expected state. Records it holds that are not listed are not
 /// checked here: listing a collection's records arrives with queries.
 fn check_state(id: &str, device: &str, db: &Database, expect: &Json) {
@@ -87,10 +120,6 @@ fn check_state(id: &str, device: &str, db: &Database, expect: &Json) {
                 ),
                 (true, None) => panic!("{id}: device {device}: `{key}` should exist"),
                 (true, Some(r)) => {
-                    assert!(
-                        record.get("conflicts").is_none() && record.get("deleteConflict").is_none(),
-                        "{id}: expected conflicts need merging"
-                    );
                     let values = Json::Object(
                         r.values
                             .iter()
@@ -102,12 +131,68 @@ fn check_state(id: &str, device: &str, db: &Database, expect: &Json) {
                         same(&values, expected),
                         "{id}: device {device}: `{key}` holds {values}, expected {expected}"
                     );
+                    let (fields, delete) = conflicts_json(db, collection, key);
+                    let expected_fields = record.get("conflicts").cloned().unwrap_or(json!({}));
                     assert!(
-                        !r.in_conflict,
-                        "{id}: device {device}: `{key}` is in conflict"
+                        same(&fields, &expected_fields),
+                        "{id}: device {device}: `{key}` has conflicts {fields}, expected {expected_fields}"
+                    );
+                    let expected_delete =
+                        record.get("deleteConflict").cloned().unwrap_or(Json::Null);
+                    assert!(
+                        same(&delete, &expected_delete),
+                        "{id}: device {device}: `{key}` has delete conflict {delete}, expected {expected_delete}"
+                    );
+                    let in_conflict =
+                        record.get("conflicts").is_some() || record.get("deleteConflict").is_some();
+                    assert_eq!(
+                        r.in_conflict, in_conflict,
+                        "{id}: device {device}: `{key}` in conflict"
                     );
                 }
             }
+        }
+    }
+}
+
+/// `test.max`: the greatest of the versions' values (`spec/vectors/README.md`).
+fn test_max(input: &CustomInput<'_>) -> Result<Value, String> {
+    input
+        .versions
+        .iter()
+        .filter_map(|v| match v.value {
+            Value::Number(n) => Some(n),
+            #[allow(clippy::cast_precision_loss, reason = "test values are small")]
+            Value::Integer(i) => Some(i as f64),
+            _ => None,
+        })
+        .reduce(f64::max)
+        .map(Value::Number)
+        .ok_or_else(|| "test.max needs numbers".to_owned())
+}
+
+/// Exchanges entries between the listed devices until none of them lacks any.
+fn sync(id: &str, devices: &mut BTreeMap<String, Device>, names: &[String]) {
+    loop {
+        let mut moved = false;
+        for from in names {
+            for to in names.iter().filter(|n| *n != from) {
+                let vector = devices[to].db.version_vector().expect("a version vector");
+                let entries = devices[from].db.entries_since(&vector).expect("entries");
+                let target = &mut devices.get_mut(to).expect("a device").db;
+                let report = target.apply(&entries).expect("applying entries");
+                assert!(
+                    report.refused.is_empty() && report.held_back == 0,
+                    "{id}: {from} to {to}: {report:?}"
+                );
+                moved |= report.applied > 0;
+                target
+                    .check_derived_tables()
+                    .unwrap_or_else(|e| panic!("{id}: device {to} after sync: {e}"));
+            }
+        }
+        if !moved {
+            break;
         }
     }
 }
@@ -139,6 +224,15 @@ fn run_write(device: &mut Device, step: &Json) -> cairndb_core::Result<()> {
             &s("field"),
             &Value::from_json(&step["value"]),
         ),
+        "resolve" => db.resolve(
+            &collection,
+            &key,
+            &s("field"),
+            &Value::from_json(&step["value"]),
+        ),
+        "resolveDelete" => {
+            db.resolve_delete(&collection, &key, step["keep"].as_bool().expect("keep"))
+        }
         other => panic!("the step `{other}` is not a single-device write"),
     }
 }
@@ -177,13 +271,15 @@ fn run_vector(vector: &Json) -> Outcome {
         let name = name.as_str().expect("a device name");
         let platform =
             Arc::new(TestPlatform::new(0, index as u64 + 1).with_device_byte(name.as_bytes()[0]));
-        let db = Database::open(
+        let mut db = Database::open(
             Location::Memory,
             "test",
             std::slice::from_ref(&schema),
             Box::new(Arc::clone(&platform)),
         )
         .unwrap_or_else(|e| panic!("{id}: device {name} does not open: {e}"));
+        db.register_rule("test.max", test_max)
+            .expect("registering test.max");
         assert_eq!(
             db.device_id()[0],
             name.as_bytes()[0],
@@ -200,11 +296,15 @@ fn run_vector(vector: &Json) -> Outcome {
     }
     let steps = vector["steps"].as_array().expect("steps");
     for (index, step) in steps.iter().enumerate() {
-        if step.get("sync").is_some() {
-            return Outcome::Waiting {
-                ran: index,
-                total: steps.len(),
-            };
+        if let Some(names) = step.get("sync") {
+            let names: Vec<String> = names
+                .as_array()
+                .expect("sync lists devices")
+                .iter()
+                .map(|n| n.as_str().expect("a device").to_owned())
+                .collect();
+            sync(id, &mut devices, &names);
+            continue;
         }
         if let Some(names) = step.get("check") {
             for name in names.as_array().expect("check lists devices") {
@@ -255,30 +355,19 @@ fn merge_vectors() {
         .collect();
     files.sort();
     assert!(!files.is_empty(), "no merge vectors found");
-    let (mut passed, mut waiting, mut text, mut migrations) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut passed, mut text, mut migrations) = (Vec::new(), Vec::new(), Vec::new());
     for file in &files {
         let vector: Json =
             serde_json::from_str(&std::fs::read_to_string(file).expect("readable")).expect("JSON");
         let id = vector["id"].as_str().expect("an id").to_owned();
         match run_vector(&vector) {
             Outcome::Passed => passed.push(id),
-            Outcome::Waiting { ran, total } => {
-                waiting.push(format!("{id} ({ran} of {total} steps)"));
-            }
             Outcome::TextNotSupported => text.push(id),
             Outcome::MigrationsNotSupported => migrations.push(id),
         }
     }
     println!("merge vectors: {} files", files.len());
     println!("passed: {}", passed.len());
-    println!(
-        "waiting for core-merge (ran every step before the first sync): {}",
-        waiting.len()
-    );
-    for line in &waiting {
-        println!("  {line}");
-    }
     println!(
         "skipped, text fields not supported yet (decision 24): {}",
         text.join(", ")
@@ -287,8 +376,10 @@ fn merge_vectors() {
         "skipped, data migrations not supported yet (core-extras): {}",
         migrations.len()
     );
-    assert_eq!(
-        passed.len() + waiting.len() + text.len() + migrations.len(),
-        files.len()
+    assert_eq!(passed.len() + text.len() + migrations.len(), files.len());
+    assert_eq!(text.len(), 4, "only the four text vectors are skipped");
+    assert!(
+        migrations.iter().all(|id| id.starts_with("migrate-")),
+        "only migration vectors are skipped for migrations: {migrations:?}"
     );
 }

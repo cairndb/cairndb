@@ -35,3 +35,11 @@ pedantic = { level = "warn", priority = -1 }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# SQLite's C code and the core, built with optimisations for tests too: the merge property test
+# runs 10 000 cases in CI.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.test.package.cairndb-core]
+opt-level = 2

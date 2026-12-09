@@ -1,33 +1,55 @@
-//! Computing a record's derived rows from the change log (`spec/storage.md` section 9.3).
+//! A record's derived rows (`spec/storage.md` sections 7 and 8): computing them from the change
+//! log, writing them, and checking that the tables hold what the log gives.
 //!
-//! This version computes the log of one device, where every write saw every write before it:
-//! a record's writes are applied in the order they were made. Merging writes from several
-//! devices replaces this with the full rules of `spec/merge-rules.md`.
-//!
-//! Local writes update the derived tables directly ([`crate::write`]); this module recomputes
-//! them from the log, for schema changes and to check that the two always agree.
+//! The computation itself, by the merge rules, is [`crate::merge::record::compute`]. Every write,
+//! local or received, computes the records it touched again from the log, so the derived tables
+//! are always a function of the log (`spec/storage.md` section 1).
 
 use std::collections::BTreeMap;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 
-use crate::cbor::{self, Item};
-use crate::chain::FieldId;
+use crate::chain::{CollectionId, FieldId};
 use crate::database::{Database, View};
 use crate::error::{Error, ErrorKind, Result, err};
-use crate::json::Json;
-use crate::schema::{FieldDef, FieldType};
-use crate::storage::{self, kind, op};
-use crate::typed::{FieldValue, decode_field, sort_set, total_bytes, total_from_bytes};
+use crate::schema::FieldType;
+use crate::storage;
+use crate::typed::{total_bytes, total_from_bytes};
+
+/// Roles of `cairn_conflicts` rows (`spec/storage.md` section 8).
+pub(crate) mod role {
+    /// The base, from a write.
+    pub const BASE_WRITE: i64 = 1;
+    /// A current version.
+    pub const VERSION: i64 = 2;
+    /// The base, by value.
+    pub const BASE_VALUE: i64 = 3;
+}
+
+/// One `cairn_conflicts` row of a record.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ConflictRow {
+    pub field: FieldId,
+    pub role: i64,
+    pub dev: Option<i64>,
+    pub number: Option<i64>,
+    pub value: Option<Vec<u8>>,
+}
 
 /// A record's derived rows.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Derived {
     /// The record row's columns, by field id; `None` if the record has no row.
     pub row: Option<BTreeMap<FieldId, SqlValue>>,
+    /// The row's `conflict` flag.
+    pub conflict: bool,
     /// Counter totals per field and device (`dev`), those that are not 0.
     pub counters: BTreeMap<(FieldId, i64), i128>,
+    /// Open field conflicts, sorted.
+    pub conflicts: Vec<ConflictRow>,
+    /// The open deletes of a delete conflict, as (`dev`, write number), sorted.
+    pub delete_conflicts: Vec<(i64, i64)>,
 }
 
 fn corrupt(what: &str) -> Error {
@@ -35,136 +57,8 @@ fn corrupt(what: &str) -> Error {
 }
 
 /// Computes one record from its writes in the log.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one pass over the writes, then the columns"
-)]
 pub(crate) fn compute(db: &Database, view: &View<'_>, key: &str) -> Result<Derived> {
-    let fields: BTreeMap<FieldId, &FieldDef> =
-        view.value_fields().map(|(_, id, def)| (id, def)).collect();
-    let mut statement = db.conn.prepare_cached(
-        "SELECT w.dev, w.number, w.kind, c.field, c.op, c.value
-         FROM cairn_writes w LEFT JOIN cairn_changes c ON c.dev = w.dev AND c.number = w.number
-         WHERE w.collection = ?1 AND w.key = ?2
-         ORDER BY w.txn, w.number, c.field",
-    )?;
-    let mut rows = statement.query(params![view.id, key])?;
-    let mut exists = false;
-    let mut values: BTreeMap<FieldId, Option<FieldValue>> = BTreeMap::new();
-    let mut sets: BTreeMap<FieldId, Vec<FieldValue>> = BTreeMap::new();
-    let mut counters: BTreeMap<(FieldId, i64), i128> = BTreeMap::new();
-    let mut current: Option<(i64, i64)> = None;
-    while let Some(row) = rows.next()? {
-        let (dev, number, write_kind): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
-        if current != Some((dev, number)) {
-            current = Some((dev, number));
-            match write_kind {
-                kind::INSERT => {
-                    exists = true;
-                    values.clear();
-                    sets.clear();
-                    counters.clear();
-                }
-                kind::DELETE => exists = false,
-                kind::KEEP => exists = true,
-                _ => {}
-            }
-        }
-        let Some(field) = row.get::<_, Option<FieldId>>(3)? else {
-            continue;
-        };
-        let Some(def) = fields.get(&field) else {
-            continue;
-        };
-        let change_op: i64 = row.get(4)?;
-        let bytes: Vec<u8> = row.get(5)?;
-        let item =
-            cbor::decode(&bytes).map_err(|_| corrupt("a value that is not deterministic CBOR"))?;
-        match change_op {
-            op::SET if def.is_set() => {
-                let Some(FieldValue::Array(items)) = decode_field(&item, def) else {
-                    return Err(corrupt("a set's starting values that do not fit it"));
-                };
-                sets.insert(field, items);
-            }
-            op::SET => {
-                let value = match item {
-                    Item::Null => None,
-                    _ => Some(
-                        decode_field(&item, def)
-                            .ok_or_else(|| corrupt("a value that does not fit its field"))?,
-                    ),
-                };
-                values.insert(field, value);
-            }
-            op::ADD => {
-                let amount = item
-                    .as_i64()
-                    .ok_or_else(|| corrupt("a counter amount beyond 64 bits"))?;
-                let total = counters.entry((field, dev)).or_insert(0);
-                *total = total
-                    .checked_add(i128::from(amount))
-                    .ok_or_else(|| corrupt("a counter total beyond 128 bits"))?;
-            }
-            op::SET_ADD | op::SET_REMOVE => {
-                let item_def = FieldDef {
-                    ty: FieldType::from_item(def.items),
-                    ..(*def).clone()
-                };
-                let value = decode_field(&item, &item_def)
-                    .ok_or_else(|| corrupt("a set value that does not fit it"))?;
-                let set = sets.entry(field).or_default();
-                if change_op == op::SET_ADD {
-                    set.push(value);
-                    sort_set(set);
-                } else {
-                    set.retain(|v| *v != value);
-                }
-            }
-            _ => return Err(corrupt("an unknown change operation")),
-        }
-    }
-    counters.retain(|_, total| *total != 0);
-    if !exists {
-        return Ok(Derived {
-            row: None,
-            counters,
-        });
-    }
-    let mut columns = BTreeMap::new();
-    for (&field, def) in &fields {
-        let column = match def.ty {
-            FieldType::Counter => {
-                let mut sum: i128 = 0;
-                for (_, total) in counters.range((field, i64::MIN)..=(field, i64::MAX)) {
-                    sum = sum
-                        .checked_add(*total)
-                        .ok_or_else(|| corrupt("a counter total beyond 128 bits"))?;
-                }
-                SqlValue::Blob(total_bytes(sum))
-            }
-            _ if def.is_set() => {
-                let items = sets.get(&field).map_or(&[][..], Vec::as_slice);
-                SqlValue::Text(
-                    Json::Array(items.iter().map(FieldValue::to_json).collect()).to_canonical(),
-                )
-            }
-            _ => match values.get(&field) {
-                Some(Some(value)) => value.to_sql(),
-                Some(None) => SqlValue::Null,
-                // No write in the record's current life: the default of the running version.
-                None => def
-                    .default
-                    .as_ref()
-                    .map_or(SqlValue::Null, FieldValue::to_sql),
-            },
-        };
-        columns.insert(field, column);
-    }
-    Ok(Derived {
-        row: Some(columns),
-        counters,
-    })
+    crate::merge::record::compute(db, view, key)
 }
 
 /// The derived rows the database holds for one record.
@@ -183,6 +77,9 @@ fn held(db: &Database, view: &View<'_>, key: &str) -> Result<Derived> {
             (0..=fields.len()).map(|i| r.get(i)).collect()
         })
         .optional()?;
+    let conflict = row
+        .as_ref()
+        .is_some_and(|values| matches!(values[0], SqlValue::Integer(1)));
     let row = row.map(|values| {
         fields
             .iter()
@@ -203,27 +100,78 @@ fn held(db: &Database, view: &View<'_>, key: &str) -> Result<Derived> {
             counters.insert((r.get(0)?, r.get(1)?), total);
         }
     }
-    Ok(Derived { row, counters })
+    let mut statement = db.conn.prepare_cached(
+        "SELECT field, role, dev, number, value FROM cairn_conflicts WHERE collection = ?1 AND key = ?2",
+    )?;
+    let mut conflicts = statement
+        .query_map(params![view.id, key], |r| {
+            Ok(ConflictRow {
+                field: r.get(0)?,
+                role: r.get(1)?,
+                dev: r.get(2)?,
+                number: r.get(3)?,
+                value: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    conflicts.sort();
+    let mut statement = db.conn.prepare_cached(
+        "SELECT dev, number FROM cairn_delete_conflicts WHERE collection = ?1 AND key = ?2
+         ORDER BY dev, number",
+    )?;
+    let delete_conflicts = statement
+        .query_map(params![view.id, key], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Derived {
+        row,
+        conflict,
+        counters,
+        conflicts,
+        delete_conflicts,
+    })
 }
 
-/// Writes a record's derived rows. A row that exists is updated in place, so the columns of
-/// removed fields keep their last values.
+/// Writes a record's derived rows: counter totals, conflicts, delete conflicts, then the record
+/// row (`spec/storage.md` section 9.3, step 5). A row that exists is updated in place, so the
+/// columns of removed fields keep their last values.
 pub(crate) fn write(db: &Database, view: &View<'_>, key: &str, derived: &Derived) -> Result<()> {
     let table = storage::table(view.id);
     // Only the counters the schema knows: rows of removed fields are left as they are.
     for (_, id, def) in view.value_fields() {
         if def.ty == FieldType::Counter {
-            db.conn.execute(
-                "DELETE FROM cairn_counters WHERE collection = ?1 AND key = ?2 AND field = ?3",
-                params![view.id, key, id],
-            )?;
+            db.conn
+                .prepare_cached(
+                    "DELETE FROM cairn_counters WHERE collection = ?1 AND key = ?2 AND field = ?3",
+                )?
+                .execute(params![view.id, key, id])?;
         }
     }
+    let mut insert_counter = db.conn.prepare_cached(
+        "INSERT INTO cairn_counters (collection, key, field, dev, total) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
     for (&(field, dev), &total) in &derived.counters {
-        db.conn.execute(
-            "INSERT INTO cairn_counters (collection, key, field, dev, total) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![view.id, key, field, dev, total_bytes(total)],
-        )?;
+        insert_counter.execute(params![view.id, key, field, dev, total_bytes(total)])?;
+    }
+    db.conn
+        .prepare_cached("DELETE FROM cairn_conflicts WHERE collection = ?1 AND key = ?2")?
+        .execute(params![view.id, key])?;
+    let mut insert_conflict = db.conn.prepare_cached(
+        "INSERT INTO cairn_conflicts (collection, key, field, role, dev, number, value)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for c in &derived.conflicts {
+        insert_conflict.execute(params![
+            view.id, key, c.field, c.role, c.dev, c.number, c.value
+        ])?;
+    }
+    db.conn
+        .prepare_cached("DELETE FROM cairn_delete_conflicts WHERE collection = ?1 AND key = ?2")?
+        .execute(params![view.id, key])?;
+    let mut insert_delete = db.conn.prepare_cached(
+        "INSERT INTO cairn_delete_conflicts (collection, key, dev, number) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (dev, number) in &derived.delete_conflicts {
+        insert_delete.execute(params![view.id, key, dev, number])?;
     }
     let Some(columns) = &derived.row else {
         db.conn
@@ -231,27 +179,45 @@ pub(crate) fn write(db: &Database, view: &View<'_>, key: &str, derived: &Derived
         return Ok(());
     };
     let names: Vec<String> = columns.keys().map(|&f| storage::column(f)).collect();
-    let mut values: Vec<SqlValue> = vec![SqlValue::Text(key.to_owned())];
+    let mut values: Vec<SqlValue> = vec![
+        SqlValue::Text(key.to_owned()),
+        SqlValue::Integer(i64::from(derived.conflict)),
+    ];
     values.extend(columns.values().cloned());
     let sets: Vec<String> = names
         .iter()
         .enumerate()
-        .map(|(i, n)| format!("{n} = ?{}", i + 2))
+        .map(|(i, n)| format!("{n} = ?{}", i + 3))
         .collect();
     let update = format!(
-        "UPDATE {table} SET conflict = 0{}{} WHERE key = ?1",
+        "UPDATE {table} SET conflict = ?2{}{} WHERE key = ?1",
         if sets.is_empty() { "" } else { ", " },
         sets.join(", ")
     );
     if db.conn.execute(&update, params_from_iter(&values))? == 0 {
         let placeholders: Vec<String> = (1..=values.len()).map(|i| format!("?{i}")).collect();
         let insert = format!(
-            "INSERT INTO {table} (key{}{}) VALUES ({})",
+            "INSERT INTO {table} (key, conflict{}{}) VALUES ({})",
             if names.is_empty() { "" } else { ", " },
             names.join(", "),
             placeholders.join(", ")
         );
         db.conn.execute(&insert, params_from_iter(&values))?;
+    }
+    Ok(())
+}
+
+/// Computes the records `(collection id, key)` again and writes them. Records of collections
+/// the running schema version does not know are left: they have no table yet.
+pub(crate) fn recompute(
+    db: &Database,
+    records: impl IntoIterator<Item = (CollectionId, String)>,
+) -> Result<()> {
+    for (collection, key) in records {
+        if let Some(view) = db.view_by_id(collection) {
+            let derived = compute(db, &view, &key)?;
+            write(db, &view, &key, &derived)?;
+        }
     }
     Ok(())
 }

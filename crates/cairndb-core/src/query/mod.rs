@@ -302,10 +302,12 @@ impl Database {
                 (0..width).map(|i| r.get::<_, SqlValue>(i)).collect()
             })?
             .collect::<rusqlite::Result<Vec<Vec<SqlValue>>>>()?;
-        let records = rows
+        let mut records: Vec<Record> = rows
             .iter()
             .map(|row| prepared.record(row, prepared.select))
             .collect();
+        // Each returned record carries its conflicts (`spec/query.md` section 9).
+        self.attach_conflicts(prepared.columns.collection(), &mut records)?;
         let cursor = rows.last().map(|row| prepared.cursor(row));
         Ok(Found { records, cursor })
     }
@@ -348,6 +350,7 @@ impl Prepared<'_> {
             key,
             values,
             in_conflict: matches!(row[1], SqlValue::Integer(1)),
+            conflicts: None,
         }
     }
 

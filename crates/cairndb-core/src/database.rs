@@ -1,8 +1,10 @@
 //! A database: opening and creating it, moving it to newer schema versions, and reading records
 //! (`spec/storage.md` sections 4, 7 and 10).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -10,6 +12,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::chain::{Chain, CollectionId, FieldId};
 use crate::derive;
 use crate::error::{Error, ErrorKind, Result, err};
+use crate::merge::custom::{RuleFailure, RuleFunction};
+use crate::merge::quarantine::{self, QuarantineReport};
 use crate::platform::{DeviceId, Platform};
 use crate::schema::{CollectionDef, Schema};
 use crate::storage::{self, CREATE_TABLES, FORMAT};
@@ -38,6 +42,12 @@ pub struct Database {
     pub(crate) dev: i64,
     pub(crate) held: u64,
     pub(crate) clock: (i64, i64),
+    /// Custom rules the app registered, by name.
+    pub(crate) rules: BTreeMap<String, Arc<RuleFunction>>,
+    /// Custom rule failures not yet taken by the app.
+    pub(crate) rule_failures: RefCell<Vec<RuleFailure>>,
+    /// Quarantines not yet taken by the app.
+    pub(crate) quarantine_reports: Vec<QuarantineReport>,
     pub(crate) query_options: crate::query::QueryOptions,
 }
 
@@ -226,6 +236,9 @@ impl Database {
             dev,
             held: to_u64(held)?,
             clock: (0, 0),
+            rules: BTreeMap::new(),
+            rule_failures: RefCell::new(Vec::new()),
+            quarantine_reports: Vec::new(),
             query_options: crate::query::QueryOptions::default(),
         };
         db.version = u32::try_from(meta_i64(&db.conn, "schemaVersion")?)
@@ -353,10 +366,16 @@ impl Database {
                 place(&mut values, path, value);
             }
         }
+        let in_conflict = matches!(row[0], SqlValue::Integer(1));
         Ok(Some(Record {
             key: key.to_owned(),
             values,
-            in_conflict: matches!(row[0], SqlValue::Integer(1)),
+            in_conflict,
+            conflicts: if in_conflict {
+                Some(self.read_conflicts(&view, key)?)
+            } else {
+                None
+            },
         }))
     }
 
@@ -394,9 +413,7 @@ impl Database {
             ],
         )?;
         write_id_tables(conn, chain, version)?;
-        // Quarantine (section 5.7) acts on transactions received from other devices under a
-        // version this device did not hold yet. A device without merging holds only its own
-        // transactions, all made under versions it held, so there is nothing to set aside here.
+        let set_aside = quarantine::run(self, version, self.version)?;
         let old_indexes = previous.map(|v| index_names(chain, v)).unwrap_or_default();
         let new_indexes = index_names(chain, version);
         for name in old_indexes.keys().filter(|n| !new_indexes.contains_key(*n)) {
@@ -445,12 +462,16 @@ impl Database {
             }
         }
         set_meta(conn, "schemaVersion", version)?;
+        let new_device = if set_aside.own {
+            // Other devices may hold the write numbers this device gave back: it never uses
+            // them again (`spec/storage.md` section 5.7, step 3).
+            Some(self.new_device_row()?)
+        } else {
+            None
+        };
         let old_version = self.version;
         self.version = version;
-        let refreshed = refresh.iter().try_for_each(|name| {
-            let view = self.view(name)?;
-            derive::refresh_collection(self, &view)
-        });
+        let refreshed = self.refresh_after_move(old_version, &refresh, set_aside.touched);
         if let Err(e) = refreshed {
             self.version = old_version;
             return Err(e);
@@ -459,7 +480,65 @@ impl Database {
             self.version = old_version;
             return Err(e);
         }
+        if let Some((device, dev)) = new_device {
+            self.device = device;
+            self.dev = dev;
+            self.held = 0;
+        }
+        if set_aside.count > 0 {
+            self.quarantine_reports.push(QuarantineReport {
+                version,
+                transactions: set_aside.count,
+                own: set_aside.own,
+            });
+        }
         Ok(())
+    }
+
+    /// Computes again, after a move from `old_version`, every record whose result can change
+    /// (`spec/storage.md` section 10, steps 6 and 7): the records of `collections`, whose
+    /// defaults changed or got a new field with one; records with writes made under a version
+    /// newer than `old_version`; and the records quarantined transactions touched.
+    fn refresh_after_move(
+        &self,
+        old_version: u32,
+        collections: &[String],
+        mut records: BTreeSet<(CollectionId, String)>,
+    ) -> Result<()> {
+        for name in collections {
+            let view = self.view(name)?;
+            derive::refresh_collection(self, &view)?;
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT w.collection, w.key FROM cairn_writes w
+             JOIN cairn_transactions t ON t.txn = w.txn WHERE t.schema > ?1",
+        )?;
+        for record in statement.query_map([old_version], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            records.insert(record?);
+        }
+        derive::recompute(self, records)
+    }
+
+    /// The quarantines found by schema moves since the last call: one for each move that set
+    /// transactions aside (`spec/storage.md` section 5.7).
+    pub fn take_quarantine_reports(&mut self) -> Vec<QuarantineReport> {
+        std::mem::take(&mut self.quarantine_reports)
+    }
+
+    /// Adds a new device id for this device, with write number 0 recorded, inside the caller's
+    /// SQLite transaction (`spec/storage.md` section 4.5). The caller switches to it once the
+    /// transaction commits.
+    fn new_device_row(&self) -> Result<(DeviceId, i64)> {
+        let mut device: DeviceId = [0; 16];
+        self.platform.fill_random(&mut device)?;
+        self.conn.execute(
+            "INSERT INTO cairn_devices (id, held) VALUES (?1, 0)",
+            [device.to_vec()],
+        )?;
+        let dev = self.conn.last_insert_rowid();
+        set_meta(&self.conn, "device", dev)?;
+        self.platform.store_write_number(&device, 0)?;
+        Ok((device, dev))
     }
 
     /// Takes a new device id if the database was copied or restored (`spec/storage.md`
@@ -469,16 +548,8 @@ impl Database {
         if recorded.is_some_and(|n| n <= self.held) {
             return Ok(());
         }
-        let mut device: DeviceId = [0; 16];
-        self.platform.fill_random(&mut device)?;
         let tx = SqlTransaction::begin(&self.conn)?;
-        self.conn.execute(
-            "INSERT INTO cairn_devices (id, held) VALUES (?1, 0)",
-            [device.to_vec()],
-        )?;
-        let dev = self.conn.last_insert_rowid();
-        set_meta(&self.conn, "device", dev)?;
-        self.platform.store_write_number(&device, 0)?;
+        let (device, dev) = self.new_device_row()?;
         tx.commit()?;
         self.device = device;
         self.dev = dev;

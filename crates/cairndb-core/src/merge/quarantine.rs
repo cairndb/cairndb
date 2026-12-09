@@ -1,0 +1,220 @@
+//! Quarantine (`spec/storage.md` section 5.7): received transactions that a move to a schema
+//! version finds bad, set aside with every transaction that depends on them.
+//!
+//! A transaction made under a version this device did not hold yet passes the schema check on
+//! receipt, and changes to fields it did not know pass only the encoding check. When the device
+//! moves to the version that knows them, those that fail are moved to `cairn_quarantine`, out of
+//! the log, in the same SQLite transaction as the move.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use rusqlite::params;
+
+use crate::cbor;
+use crate::chain::{CollectionId, FieldId};
+use crate::database::Database;
+use crate::error::Result;
+use crate::merge::exchange::{check_change, encode_transaction};
+use crate::merge::log::{device_numbers, read_vector};
+
+/// What a move to a schema version set aside. The app gets one for each move that quarantined
+/// transactions; their writes no longer show in reads or history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarantineReport {
+    /// The schema version whose move found them.
+    pub version: u32,
+    /// How many transactions were quarantined.
+    pub transactions: usize,
+    /// Whether any of them was this device's own. The device then took a new device id.
+    pub own: bool,
+}
+
+/// What [`run`] did.
+pub(crate) struct Outcome {
+    /// The records the quarantined transactions touched.
+    pub touched: BTreeSet<(CollectionId, String)>,
+    /// How many transactions were quarantined.
+    pub count: usize,
+    /// Whether one of them was this device's own.
+    pub own: bool,
+}
+
+/// One transaction row, for finding dependents.
+struct Row {
+    txn: i64,
+    dev: i64,
+    first: i64,
+    saw: HashMap<i64, i64>,
+}
+
+/// Finds and quarantines the transactions a move from version `before` to `version` finds bad
+/// (steps 1 to 3 of `spec/storage.md` section 5.7). The caller computes the touched records
+/// again and takes a new device id if `own`.
+pub(crate) fn run(db: &Database, version: u32, before: u32) -> Result<Outcome> {
+    let mut bad = find_bad(db, version, before)?;
+    if bad.is_empty() {
+        return Ok(Outcome {
+            touched: BTreeSet::new(),
+            count: 0,
+            own: false,
+        });
+    }
+    let all = add_dependents(&db.conn, &mut bad)?;
+    move_out(db, version, &bad, &all)
+}
+
+/// Step 1: the transactions made under `version` with another hash, and those with a change
+/// to a field the move from `before` makes known that does not fit it.
+fn find_bad(db: &Database, version: u32, before: u32) -> Result<BTreeMap<i64, &'static str>> {
+    let conn = &db.conn;
+    let mut bad: BTreeMap<i64, &'static str> = BTreeMap::new();
+    let mut statement =
+        conn.prepare("SELECT txn FROM cairn_transactions WHERE schema = ?1 AND hash != ?2")?;
+    for txn in statement.query_map(params![version, db.chain.hash(version).to_vec()], |r| {
+        r.get::<_, i64>(0)
+    })? {
+        bad.insert(txn?, "schemaMismatch");
+    }
+    drop(statement);
+    let ids = db.chain.version_ids(version);
+    let old = (before > 0).then(|| db.chain.version_ids(before));
+    let schema = db.chain.schema(version);
+    for (name, &collection) in &ids.collections {
+        let known_before: BTreeSet<FieldId> = old
+            .and_then(|o| o.fields.get(&collection))
+            .map(|f| f.values().copied().collect())
+            .unwrap_or_default();
+        for (path, &field) in &ids.fields[&collection] {
+            if known_before.contains(&field) {
+                continue;
+            }
+            let def = &schema.collections[name].fields[path];
+            let mut statement = conn.prepare_cached(
+                "SELECT w.txn, w.kind, c.op, r.name, c.value FROM cairn_changes c
+                 JOIN cairn_writes w ON w.dev = c.dev AND w.number = c.number
+                 LEFT JOIN cairn_rules r ON r.rule = c.rule
+                 WHERE w.collection = ?1 AND c.field = ?2",
+            )?;
+            let rows = statement
+                .query_map(params![collection, field], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (txn, write_kind, change_op, rule, value) in rows {
+                let fits = cbor::decode(&value).is_ok_and(|item| {
+                    check_change(def, write_kind, change_op, rule.as_deref(), &item).is_ok()
+                });
+                if !fits {
+                    bad.entry(txn).or_insert("invalidValue");
+                }
+            }
+        }
+    }
+    Ok(bad)
+}
+
+/// Step 2: adds every transaction that depends on a bad one: a later one of the same device,
+/// or one that saw one of its writes. Returns every transaction row.
+fn add_dependents(
+    conn: &rusqlite::Connection,
+    bad: &mut BTreeMap<i64, &'static str>,
+) -> Result<Vec<Row>> {
+    let devs = device_numbers(conn)?;
+    let mut statement = conn.prepare("SELECT txn, dev, first, saw FROM cairn_transactions")?;
+    let rows = statement
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let mut all = Vec::with_capacity(rows.len());
+    for (txn, dev, first, saw) in rows {
+        all.push(Row {
+            txn,
+            dev,
+            first,
+            saw: read_vector(&saw, &devs)?,
+        });
+    }
+    loop {
+        let set: Vec<(i64, i64)> = all
+            .iter()
+            .filter(|r| bad.contains_key(&r.txn))
+            .map(|r| (r.dev, r.first))
+            .collect();
+        let mut grew = false;
+        for row in &all {
+            if bad.contains_key(&row.txn) {
+                continue;
+            }
+            let depends = set.iter().any(|&(dev, first)| {
+                (row.dev == dev && row.first > first)
+                    || row.saw.get(&dev).is_some_and(|&n| n >= first)
+            });
+            if depends {
+                bad.insert(row.txn, "dependent");
+                grew = true;
+            }
+        }
+        if !grew {
+            return Ok(all);
+        }
+    }
+}
+
+/// Step 3: moves the bad transactions to `cairn_quarantine` and lowers `held` for their
+/// devices.
+fn move_out(
+    db: &Database,
+    version: u32,
+    bad: &BTreeMap<i64, &'static str>,
+    all: &[Row],
+) -> Result<Outcome> {
+    let conn = &db.conn;
+    let mut touched = BTreeSet::new();
+    let mut lowest: BTreeMap<i64, i64> = BTreeMap::new();
+    for row in all.iter().filter(|r| bad.contains_key(&r.txn)) {
+        let body = encode_transaction(conn, row.txn)?;
+        conn.execute(
+            "INSERT INTO cairn_quarantine (dev, first, reason, version, body) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (dev, first) DO UPDATE SET reason = excluded.reason,
+               version = excluded.version, body = excluded.body",
+            params![row.dev, row.first, bad[&row.txn], version, body],
+        )?;
+        let mut statement =
+            conn.prepare_cached("SELECT collection, key FROM cairn_writes WHERE txn = ?1")?;
+        for record in statement.query_map([row.txn], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            touched.insert(record?);
+        }
+        conn.execute(
+            "DELETE FROM cairn_changes WHERE (dev, number) IN (SELECT dev, number FROM cairn_writes WHERE txn = ?1)",
+            [row.txn],
+        )?;
+        conn.execute("DELETE FROM cairn_writes WHERE txn = ?1", [row.txn])?;
+        conn.execute("DELETE FROM cairn_transactions WHERE txn = ?1", [row.txn])?;
+        let entry = lowest.entry(row.dev).or_insert(row.first);
+        *entry = (*entry).min(row.first);
+    }
+    for (dev, first) in &lowest {
+        conn.execute(
+            "UPDATE cairn_devices SET held = ?1 WHERE dev = ?2",
+            params![first - 1, dev],
+        )?;
+    }
+    Ok(Outcome {
+        touched,
+        count: bad.len(),
+        own: lowest.contains_key(&db.dev),
+    })
+}

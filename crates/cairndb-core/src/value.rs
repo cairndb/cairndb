@@ -195,8 +195,12 @@ pub struct Record {
     /// Every field that has a value, by name, nested objects as [`Value::Object`]. The primary
     /// key field is included. Counters and sets always have a value.
     pub values: BTreeMap<String, Value>,
-    /// Whether the record is in conflict (always `false` until merging arrives).
+    /// Whether the record is in conflict: a field has an open conflict, or the record has a
+    /// delete conflict.
     pub in_conflict: bool,
+    /// The record's open conflicts, when it is in conflict (`spec/query.md` section 9);
+    /// `None` otherwise. With `select`, the field conflicts of every field are still listed.
+    pub conflicts: Option<crate::merge::conflicts::Conflicts>,
 }
 
 #[cfg(test)]

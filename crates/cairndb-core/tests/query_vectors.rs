@@ -4,8 +4,10 @@
 //! its result. For every read that an index is usable for (`spec/query.md` section 10.2), the
 //! runner also checks with `EXPLAIN QUERY PLAN` that SQLite really uses an index.
 //!
-//! - Vectors with more than one device, or whose steps exchange writes between devices
-//!   (`sync`), wait for merging.
+//! - Vectors with more than one device open one database per device; a `sync` step exchanges
+//!   log entries between the listed devices until none lacks any. The read runs on the first
+//!   device. Every record returned in conflict must carry its conflicts (`spec/query.md`
+//!   section 9).
 //! - Live vectors run their query once, then after each step run it again: the result must equal
 //!   the update the vector gives, or the result before when it gives none. Delivering updates
 //!   to subscribers waits for live queries.
@@ -114,6 +116,15 @@ struct Device {
     platform: Arc<TestPlatform>,
 }
 
+/// One database per device, each with a device id starting with its letter.
+fn open_all(schema: &Schema, names: &[String]) -> BTreeMap<String, Device> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.clone(), open(schema, name.as_bytes()[0], i as u64 + 1)))
+        .collect()
+}
+
 fn open(schema: &Schema, letter: u8, seed: u64) -> Device {
     let platform = Arc::new(TestPlatform::new(0, seed).with_device_byte(letter));
     let db = Database::open(
@@ -126,7 +137,48 @@ fn open(schema: &Schema, letter: u8, seed: u64) -> Device {
     Device { db, platform }
 }
 
-fn run_step(device: &mut Device, step: &Json) {
+/// Exchanges entries between the listed devices until none of them lacks any.
+fn sync(devices: &mut BTreeMap<String, Device>, names: &[String]) {
+    loop {
+        let mut moved = false;
+        for from in names {
+            for to in names.iter().filter(|n| *n != from) {
+                let vector = devices[to].db.version_vector().expect("a version vector");
+                let entries = devices[from].db.entries_since(&vector).expect("entries");
+                let report = devices
+                    .get_mut(to)
+                    .expect("a device")
+                    .db
+                    .apply(&entries)
+                    .expect("applying entries");
+                assert!(
+                    report.refused.is_empty() && report.held_back == 0,
+                    "{report:?}"
+                );
+                moved |= report.applied > 0;
+            }
+        }
+        if !moved {
+            return;
+        }
+    }
+}
+
+/// Runs one step: a write on its device, or a sync.
+fn run_step(devices: &mut BTreeMap<String, Device>, step: &Json) {
+    if let Some(names) = step.get("sync").and_then(Json::as_array) {
+        let names: Vec<String> = names
+            .iter()
+            .map(|n| n.as_str().expect("a device").to_owned())
+            .collect();
+        sync(devices, &names);
+        return;
+    }
+    let name = step["device"].as_str().unwrap_or("A");
+    run_write(devices.get_mut(name).expect("a known device"), step);
+}
+
+fn run_write(device: &mut Device, step: &Json) {
     device
         .platform
         .set_time(step["time"].as_i64().expect("a time"));
@@ -178,6 +230,16 @@ fn result(db: &Database, read: Read, collection: &str, query: &Json) -> Json {
             .find_one(collection, &query)
             .map(|r| r.into_iter().collect()),
     };
+    if let Ok(records) = &records {
+        for record in records {
+            assert_eq!(
+                record.conflicts.is_some(),
+                record.in_conflict,
+                "`{}` in conflict must carry its conflicts",
+                record.key
+            );
+        }
+    }
     match records {
         Ok(records) => serde_json::json!({
             "keys": records.iter().map(|r| r.key.clone()).collect::<Vec<_>>(),
@@ -215,7 +277,6 @@ fn plan_uses_index(plan: &[String], sorted: bool) -> bool {
 enum Outcome {
     Passed { index_checked: bool },
     LivePassed,
-    WaitingForMerge,
 }
 
 fn run_vector(vector: &Json, datasets: &BTreeMap<String, Json>, text: &mut Vec<String>) -> Outcome {
@@ -225,31 +286,23 @@ fn run_vector(vector: &Json, datasets: &BTreeMap<String, Json>, text: &mut Vec<S
         .and_then(Json::as_array)
         .cloned()
         .unwrap_or_default();
-    let live_steps = vector
-        .get("live")
-        .and_then(Json::as_array)
-        .map(|live| live.iter().map(|e| &e["step"]).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let devices = vector
-        .get("devices")
-        .and_then(Json::as_array)
-        .map_or(1, Vec::len);
-    if devices > 1
-        || steps
-            .iter()
-            .chain(live_steps)
-            .any(|s| s.get("sync").is_some())
-    {
-        return Outcome::WaitingForMerge;
-    }
-    let mut device = if let Some(name) = vector.get("dataset").and_then(Json::as_str) {
+    let names: Vec<String> = vector.get("devices").and_then(Json::as_array).map_or_else(
+        || vec!["A".to_owned()],
+        |d| {
+            d.iter()
+                .map(|n| n.as_str().expect("a device").to_owned())
+                .collect()
+        },
+    );
+    let mut devices = if let Some(name) = vector.get("dataset").and_then(Json::as_str) {
         let dataset = &datasets[name];
         let mut schema_json = dataset["schema"].clone();
         if text_as_string(&mut schema_json) {
             text.push(id.to_owned());
         }
         let schema = Schema::from_json(&schema_json).expect("the dataset schema");
-        let mut device = open(&schema, b'A', 1);
+        let mut devices = open_all(&schema, &names);
+        let device = devices.get_mut("A").expect("device A");
         for (collection, records) in dataset["records"].as_object().expect("records") {
             for (i, record) in records.as_array().expect("a list").iter().enumerate() {
                 device.platform.set_time(1000 * (i as i64 + 1));
@@ -259,19 +312,25 @@ fn run_vector(vector: &Json, datasets: &BTreeMap<String, Json>, text: &mut Vec<S
                     .unwrap_or_else(|e| panic!("{id}: inserting {record}: {e}"));
             }
         }
-        device
+        sync(&mut devices, &names);
+        devices
     } else {
         let schema = Schema::from_json(&vector["schema"]).expect("the vector schema");
-        open(&schema, b'A', 1)
+        open_all(&schema, &names)
     };
+    let first = names[0].clone();
     if let Some(options) = vector.get("options") {
-        device.db.set_query_options(QueryOptions {
-            require_index: options["requireIndex"].as_bool().unwrap_or(false),
-            ..QueryOptions::default()
-        });
+        devices
+            .get_mut(&first)
+            .expect("the first device")
+            .db
+            .set_query_options(QueryOptions {
+                require_index: options["requireIndex"].as_bool().unwrap_or(false),
+                ..QueryOptions::default()
+            });
     }
     for step in steps.drain(..) {
-        run_step(&mut device, &step);
+        run_step(&mut devices, &step);
     }
     let read = match vector["read"].as_str().expect("a read") {
         "find" => Read::Find,
@@ -280,7 +339,7 @@ fn run_vector(vector: &Json, datasets: &BTreeMap<String, Json>, text: &mut Vec<S
     };
     let collection = vector["collection"].as_str().expect("a collection");
     let query = &vector["query"];
-    let actual = result(&device.db, read, collection, query);
+    let actual = result(&devices[&first].db, read, collection, query);
     assert!(
         matches(&actual, &vector["expect"]),
         "{id}: got {actual}, expected {}",
@@ -289,7 +348,7 @@ fn run_vector(vector: &Json, datasets: &BTreeMap<String, Json>, text: &mut Vec<S
     let mut index_checked = false;
     if actual.get("error").is_none() {
         let parsed = Query::from_json(query).expect("valid");
-        let explained = device
+        let explained = devices[&first]
             .db
             .explain(collection, &parsed, read)
             .expect("explain");
@@ -314,8 +373,8 @@ fn run_vector(vector: &Json, datasets: &BTreeMap<String, Json>, text: &mut Vec<S
     };
     let mut previous = actual;
     for (i, entry) in live.iter().enumerate() {
-        run_step(&mut device, &entry["step"]);
-        let now = result(&device.db, read, collection, query);
+        run_step(&mut devices, &entry["step"]);
+        let now = result(&devices[&first].db, read, collection, query);
         let expected = if entry["expect"].is_null() {
             &previous
         } else {
@@ -348,8 +407,8 @@ fn query_vectors() {
         .collect();
     files.sort();
     assert!(!files.is_empty(), "no query vectors found");
-    let (mut passed, mut live, mut waiting, mut text, mut indexed) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut passed, mut live, mut text, mut indexed) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for file in &files {
         let vector = read_json(file);
         let id = vector["id"].as_str().expect("an id").to_owned();
@@ -361,7 +420,6 @@ fn query_vectors() {
                 passed.push(id);
             }
             Outcome::LivePassed => live.push(id),
-            Outcome::WaitingForMerge => waiting.push(id),
         }
     }
     println!("query vectors: {} files", files.len());
@@ -377,13 +435,8 @@ fn query_vectors() {
         live.join(", ")
     );
     println!(
-        "waiting for core-merge (need sync between devices): {} ({})",
-        waiting.len(),
-        waiting.join(", ")
-    );
-    println!(
         "ran with the dataset's text field declared as string: {}",
         text.len()
     );
-    assert_eq!(passed.len() + live.len() + waiting.len(), files.len());
+    assert_eq!(passed.len() + live.len(), files.len());
 }

@@ -1,0 +1,616 @@
+//! Computing one record from its writes in the log, by the rules of `spec/merge-rules.md`
+//! (`spec/storage.md` section 9.3).
+//!
+//! The steps:
+//!
+//! 1. The record's **current life**: its writes that no insert of the record saw.
+//! 2. **Counter totals**: each device's additions in the current life.
+//! 3. **Open deletes** and **unseen edits** decide whether the record exists, with the delete
+//!    rule chosen from the competing writes (`spec/data-model.md` section 9.2).
+//! 4. For each value field: its **current versions** (writes to it that no other write to it
+//!    saw), equal values counted as one, and the field's rule, chosen from the versions'
+//!    recorded rules. `keepBoth` gives a conflict with a base; `lastWins` the latest version; a
+//!    custom rule its function's result.
+//! 5. For each set: the values some addition of which no removal of that value saw.
+//!
+//! Concurrency comes only from what each write saw ([`RecordLog::saw`]), never from clocks;
+//! clocks only order writes.
+
+use std::collections::BTreeMap;
+
+use rusqlite::types::Value as SqlValue;
+
+use crate::cbor::{self, Item};
+use crate::chain::FieldId;
+use crate::database::{Database, View};
+use crate::derive::{ConflictRow, Derived, role};
+use crate::error::{Error, ErrorKind, Result};
+use crate::json::Json;
+use crate::merge::custom::{CustomInput, RuleFailure, Version};
+use crate::merge::log::RecordLog;
+use crate::merge::{WriteId, to_value};
+use crate::schema::{FieldDef, FieldType};
+use crate::storage::{kind, op};
+use crate::typed::{FieldValue, decode_field, sort_set, total_bytes};
+use crate::value::Value;
+
+/// `onDelete` as the log stores it (`spec/storage.md` section 5.2).
+const ON_DELETE_KEEP_BOTH: i64 = 1;
+const ON_DELETE_DELETE_WINS: i64 = 3;
+
+/// CBOR `null`.
+const NULL: [u8; 1] = [0xf6];
+
+fn corrupt(what: &str) -> Error {
+    Error::new(ErrorKind::Storage, format!("the change log holds {what}"))
+}
+
+/// What a field shows.
+#[derive(Clone, Debug)]
+enum Shown {
+    /// The value of one write (an index into the record's writes).
+    Write(usize),
+    /// A value that is no write's value: a custom rule's result. `None` is unset.
+    Value(Option<FieldValue>),
+}
+
+/// The base of a conflict (`spec/merge-rules.md` section 6.2, `spec/storage.md` section 8).
+#[derive(Clone, Debug)]
+enum Base {
+    Absent,
+    Write(usize),
+    /// Deterministic CBOR of the value; `null` for unset.
+    Value(Vec<u8>),
+}
+
+/// A field's merged state.
+struct Evaluation {
+    shown: Shown,
+    /// For an open conflict: its versions (one write per distinct value, in write order) and
+    /// its base.
+    conflict: Option<(Vec<usize>, Base)>,
+}
+
+/// The rule that merges a field's current versions.
+enum Chosen {
+    KeepBoth,
+    LastWins,
+    Custom(String),
+}
+
+/// One record being computed.
+struct Context<'a> {
+    db: &'a Database,
+    view: &'a View<'a>,
+    key: &'a str,
+    log: RecordLog,
+    /// The writes of the current life, in write order.
+    life: Vec<usize>,
+}
+
+/// Computes one record's derived rows from the log.
+pub(crate) fn compute(db: &Database, view: &View<'_>, key: &str) -> Result<Derived> {
+    let log = RecordLog::load(&db.conn, view.id, key)?;
+    let count = log.writes.len();
+    let inserts: Vec<usize> = (0..count)
+        .filter(|&i| log.writes[i].kind == kind::INSERT)
+        .collect();
+    let life: Vec<usize> = (0..count)
+        .filter(|&w| !inserts.iter().any(|&i| i != w && log.saw(i, w)))
+        .collect();
+    let context = Context {
+        db,
+        view,
+        key,
+        log,
+        life,
+    };
+    context.derive()
+}
+
+impl Context<'_> {
+    fn write_kind(&self, w: usize) -> i64 {
+        self.log.writes[w].kind
+    }
+
+    fn derive(&self) -> Result<Derived> {
+        let counters = self.counters()?;
+        let Some(delete_conflicts) = self.existence() else {
+            return Ok(Derived {
+                row: None,
+                conflict: false,
+                counters,
+                conflicts: Vec::new(),
+                delete_conflicts: Vec::new(),
+            });
+        };
+        let mut columns = BTreeMap::new();
+        let mut conflicts = Vec::new();
+        for (path, field, def) in self.view.value_fields() {
+            let column = match def.ty {
+                FieldType::Counter => {
+                    let mut sum: i128 = 0;
+                    for (_, total) in counters.range((field, i64::MIN)..=(field, i64::MAX)) {
+                        sum = sum
+                            .checked_add(*total)
+                            .ok_or_else(|| corrupt("a counter total beyond 128 bits"))?;
+                    }
+                    SqlValue::Blob(total_bytes(sum))
+                }
+                _ if def.is_set() => self.set(field, def)?,
+                _ => self.value_field(path, field, def, &mut conflicts)?,
+            };
+            columns.insert(field, column);
+        }
+        conflicts.sort();
+        Ok(Derived {
+            row: Some(columns),
+            conflict: !conflicts.is_empty() || !delete_conflicts.is_empty(),
+            counters,
+            conflicts,
+            delete_conflicts,
+        })
+    }
+
+    /// Each device's counter additions in the current life, those that are not 0.
+    fn counters(&self) -> Result<BTreeMap<(FieldId, i64), i128>> {
+        let mut out: BTreeMap<(FieldId, i64), i128> = BTreeMap::new();
+        for (_, field, def) in self.view.value_fields() {
+            if def.ty != FieldType::Counter {
+                continue;
+            }
+            for &w in &self.life {
+                let write = &self.log.writes[w];
+                let Some(change) = write.changes.get(&field).filter(|c| c.op == op::ADD) else {
+                    continue;
+                };
+                let amount = cbor::decode(&change.value)
+                    .ok()
+                    .and_then(|item| item.as_i64())
+                    .ok_or_else(|| corrupt("a counter amount that is not a 64-bit integer"))?;
+                let total = out.entry((field, write.dev)).or_insert(0);
+                *total = total
+                    .checked_add(i128::from(amount))
+                    .ok_or_else(|| corrupt("a counter total beyond 128 bits"))?;
+            }
+        }
+        out.retain(|_, total| *total != 0);
+        Ok(out)
+    }
+
+    /// Whether the record exists (`spec/merge-rules.md` section 8.1): `None` if it does not,
+    /// otherwise the open deletes of its delete conflict (empty without one).
+    fn existence(&self) -> Option<Vec<(i64, i64)>> {
+        let log = &self.log;
+        if !self
+            .life
+            .iter()
+            .any(|&w| self.write_kind(w) == kind::INSERT)
+        {
+            return None;
+        }
+        // A delete is open if no other insert, keep or delete saw it.
+        let open: Vec<usize> = self
+            .life
+            .iter()
+            .copied()
+            .filter(|&d| self.write_kind(d) == kind::DELETE)
+            .filter(|&d| {
+                !(0..log.writes.len()).any(|x| {
+                    x != d
+                        && matches!(self.write_kind(x), kind::INSERT | kind::KEEP | kind::DELETE)
+                        && log.saw(x, d)
+                })
+            })
+            .collect();
+        if open.is_empty() {
+            return Some(Vec::new());
+        }
+        // Every write but a delete is an edit; it is unseen if an open delete did not see it.
+        let unseen: Vec<usize> = self
+            .life
+            .iter()
+            .copied()
+            .filter(|&e| self.write_kind(e) != kind::DELETE)
+            .filter(|&e| open.iter().any(|&d| !log.saw(d, e)))
+            .collect();
+        if unseen.is_empty() {
+            return None;
+        }
+        // The delete rule, chosen from the competing writes as a merge rule is.
+        let competing = open.iter().chain(&unseen).map(|&w| &log.writes[w]);
+        let rule = if competing
+            .clone()
+            .any(|w| w.on_delete == ON_DELETE_KEEP_BOTH)
+        {
+            ON_DELETE_KEEP_BOTH
+        } else {
+            competing
+                .max_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.order(b)))
+                .map_or(ON_DELETE_KEEP_BOTH, |w| w.on_delete)
+        };
+        match rule {
+            ON_DELETE_KEEP_BOTH => {
+                let mut rows: Vec<(i64, i64)> = open
+                    .iter()
+                    .map(|&d| (log.writes[d].dev, log.writes[d].number))
+                    .collect();
+                rows.sort_unstable();
+                Some(rows)
+            }
+            ON_DELETE_DELETE_WINS => None,
+            _ => Some(Vec::new()),
+        }
+    }
+
+    /// A set's column: each value some addition of which no removal of it saw
+    /// (`spec/merge-rules.md` section 5.4).
+    fn set(&self, field: FieldId, def: &FieldDef) -> Result<SqlValue> {
+        let item_def = FieldDef {
+            ty: FieldType::from_item(def.items),
+            ..def.clone()
+        };
+        let mut additions: Vec<(usize, Vec<u8>, FieldValue)> = Vec::new();
+        let mut removals: Vec<(usize, Vec<u8>)> = Vec::new();
+        for &w in &self.life {
+            let Some(change) = self.log.writes[w].changes.get(&field) else {
+                continue;
+            };
+            let item = cbor::decode(&change.value)
+                .map_err(|_| corrupt("a value that is not deterministic CBOR"))?;
+            match change.op {
+                op::SET => {
+                    let Some(FieldValue::Array(items)) = decode_field(&item, def) else {
+                        return Err(corrupt("a set's starting values that do not fit it"));
+                    };
+                    for value in items {
+                        additions.push((w, value.to_cbor(), value));
+                    }
+                }
+                op::SET_ADD | op::SET_REMOVE => {
+                    let value = decode_field(&item, &item_def)
+                        .ok_or_else(|| corrupt("a set value that does not fit it"))?;
+                    if change.op == op::SET_ADD {
+                        additions.push((w, value.to_cbor(), value));
+                    } else {
+                        removals.push((w, value.to_cbor()));
+                    }
+                }
+                _ => return Err(corrupt("a change that does not fit a set")),
+            }
+        }
+        let mut items: Vec<FieldValue> = additions
+            .iter()
+            .filter(|(a, bytes, _)| {
+                !removals
+                    .iter()
+                    .any(|(r, removed)| removed == bytes && self.log.saw(*r, *a))
+            })
+            .map(|(_, _, value)| value.clone())
+            .collect();
+        sort_set(&mut items);
+        Ok(SqlValue::Text(
+            Json::Array(items.iter().map(FieldValue::to_json).collect()).to_canonical(),
+        ))
+    }
+
+    /// A value field's column, and its conflict rows if it has an open conflict.
+    fn value_field(
+        &self,
+        path: &str,
+        field: FieldId,
+        def: &FieldDef,
+        conflicts: &mut Vec<ConflictRow>,
+    ) -> Result<SqlValue> {
+        let candidates: Vec<usize> = self
+            .life
+            .iter()
+            .copied()
+            .filter(|&w| {
+                self.log.writes[w]
+                    .changes
+                    .get(&field)
+                    .is_some_and(|c| c.op == op::SET)
+            })
+            .collect();
+        if candidates.is_empty() {
+            // No write in the record's current life: the default of the running version.
+            return Ok(def
+                .default
+                .as_ref()
+                .map_or(SqlValue::Null, FieldValue::to_sql));
+        }
+        let field_ctx = FieldContext {
+            record: self,
+            path,
+            field,
+            def,
+        };
+        let evaluation = field_ctx.evaluate(&candidates)?;
+        if let Some((versions, base)) = &evaluation.conflict {
+            for &v in versions {
+                let write = &self.log.writes[v];
+                conflicts.push(ConflictRow {
+                    field,
+                    role: role::VERSION,
+                    dev: Some(write.dev),
+                    number: Some(write.number),
+                    value: None,
+                });
+            }
+            match base {
+                Base::Absent => {}
+                Base::Write(w) => {
+                    let write = &self.log.writes[*w];
+                    conflicts.push(ConflictRow {
+                        field,
+                        role: role::BASE_WRITE,
+                        dev: Some(write.dev),
+                        number: Some(write.number),
+                        value: None,
+                    });
+                }
+                Base::Value(bytes) => conflicts.push(ConflictRow {
+                    field,
+                    role: role::BASE_VALUE,
+                    dev: None,
+                    number: None,
+                    value: Some(bytes.clone()),
+                }),
+            }
+        }
+        let value = match evaluation.shown {
+            Shown::Write(w) => field_ctx.value_of(w)?,
+            Shown::Value(value) => value,
+        };
+        Ok(value.as_ref().map_or(SqlValue::Null, FieldValue::to_sql))
+    }
+}
+
+/// One value field of the record being computed.
+struct FieldContext<'a> {
+    record: &'a Context<'a>,
+    path: &'a str,
+    field: FieldId,
+    def: &'a FieldDef,
+}
+
+impl FieldContext<'_> {
+    fn bytes_of(&self, w: usize) -> &[u8] {
+        self.record.log.writes[w]
+            .changes
+            .get(&self.field)
+            .map_or(&NULL[..], |c| c.value.as_slice())
+    }
+
+    /// The value a write sets the field to; `None` for unset.
+    fn value_of(&self, w: usize) -> Result<Option<FieldValue>> {
+        let item = cbor::decode(self.bytes_of(w))
+            .map_err(|_| corrupt("a value that is not deterministic CBOR"))?;
+        if matches!(item, Item::Null) {
+            return Ok(None);
+        }
+        decode_field(&item, self.def)
+            .map(Some)
+            .ok_or_else(|| corrupt("a value that does not fit its field"))
+    }
+
+    /// The merged state of the field, counting only `candidates`: writes to it, in write order.
+    fn evaluate(&self, candidates: &[usize]) -> Result<Evaluation> {
+        let log = &self.record.log;
+        let current = log.unseen(candidates);
+        // Equal values count as one: the latest of them stands for them all.
+        let mut versions: Vec<usize> = Vec::new();
+        for &w in current.iter().rev() {
+            if !versions
+                .iter()
+                .any(|&v| self.bytes_of(v) == self.bytes_of(w))
+            {
+                versions.push(w);
+            }
+        }
+        versions.reverse();
+        let latest = *versions
+            .last()
+            .ok_or_else(|| corrupt("a field with writes but no current version"))?;
+        if versions.len() == 1 {
+            return Ok(Evaluation {
+                shown: Shown::Write(latest),
+                conflict: None,
+            });
+        }
+        let keep_both = |base| Evaluation {
+            shown: Shown::Write(latest),
+            conflict: Some((versions.clone(), base)),
+        };
+        match self.choose_rule(&current) {
+            Chosen::LastWins => Ok(Evaluation {
+                shown: Shown::Write(latest),
+                conflict: None,
+            }),
+            Chosen::KeepBoth => Ok(keep_both(self.base(candidates, &current)?)),
+            Chosen::Custom(name) => {
+                let base = self.base(candidates, &current)?;
+                let Some(function) = self.record.db.rules.get(&name) else {
+                    // Not registered on this device: keepBoth until it is.
+                    return Ok(keep_both(base));
+                };
+                match self.call_custom(&name, function.as_ref(), &base, &versions)? {
+                    Ok(value) => Ok(Evaluation {
+                        shown: Shown::Value(value),
+                        conflict: None,
+                    }),
+                    Err(message) => {
+                        self.record.db.report_rule_failure(RuleFailure {
+                            collection: self.record.view.name.to_owned(),
+                            key: self.record.key.to_owned(),
+                            field: self.path.to_owned(),
+                            rule: format!("custom:{name}"),
+                            message,
+                        });
+                        Ok(keep_both(base))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The value the field shows, counting only `candidates`, as [`Self::evaluate`] gives it
+    /// but without the conflict. Only a registered custom rule needs the base, so only then
+    /// does this look further back; failures of the function are not reported here, as the
+    /// value is only a base of a later conflict.
+    fn shown(&self, candidates: &[usize]) -> Result<Shown> {
+        let current = self.record.log.unseen(candidates);
+        let latest = *current
+            .last()
+            .ok_or_else(|| corrupt("a field with writes but no current version"))?;
+        let mut versions: Vec<usize> = Vec::new();
+        for &w in current.iter().rev() {
+            if !versions
+                .iter()
+                .any(|&v| self.bytes_of(v) == self.bytes_of(w))
+            {
+                versions.push(w);
+            }
+        }
+        versions.reverse();
+        if versions.len() == 1 {
+            return Ok(Shown::Write(latest));
+        }
+        let Chosen::Custom(name) = self.choose_rule(&current) else {
+            return Ok(Shown::Write(latest));
+        };
+        let Some(function) = self.record.db.rules.get(&name) else {
+            return Ok(Shown::Write(latest));
+        };
+        let base = self.base(candidates, &current)?;
+        Ok(
+            match self.call_custom(&name, function.as_ref(), &base, &versions)? {
+                Ok(value) => Shown::Value(value),
+                Err(_) => Shown::Write(latest),
+            },
+        )
+    }
+
+    /// The rule of the current versions (`spec/data-model.md` section 9.2): `keepBoth` if any
+    /// was made under it, otherwise the rule of the newest schema version among them.
+    fn choose_rule(&self, current: &[usize]) -> Chosen {
+        let log = &self.record.log;
+        let rule_of = |w: usize| {
+            log.writes[w]
+                .changes
+                .get(&self.field)
+                .and_then(|c| c.rule.as_deref())
+        };
+        if current
+            .iter()
+            .any(|&w| matches!(rule_of(w), None | Some("keepBoth")))
+        {
+            return Chosen::KeepBoth;
+        }
+        let newest = current.iter().copied().max_by(|&a, &b| {
+            let (a, b) = (&log.writes[a], &log.writes[b]);
+            a.schema.cmp(&b.schema).then_with(|| a.order(b))
+        });
+        match newest.and_then(rule_of) {
+            Some("lastWins") => Chosen::LastWins,
+            Some(name) => name
+                .strip_prefix("custom:")
+                .map_or(Chosen::KeepBoth, |n| Chosen::Custom(n.to_owned())),
+            None => Chosen::KeepBoth,
+        }
+    }
+
+    /// The base: the field's value counted with only the writes every current version saw.
+    fn base(&self, candidates: &[usize], current: &[usize]) -> Result<Base> {
+        let log = &self.record.log;
+        let seen_by_all = |w: usize| current.iter().all(|&v| log.saw(v, w));
+        let below: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&w| seen_by_all(w))
+            .collect();
+        if below.is_empty() {
+            // The record existed before the versions, but no write they all saw sets the
+            // field: the base is the field's default, if it has one, of the oldest version
+            // the versions were made under.
+            if !self.record.life.iter().any(|&w| seen_by_all(w)) {
+                return Ok(Base::Absent);
+            }
+            let oldest = current
+                .iter()
+                .map(|&w| log.writes[w].schema)
+                .min()
+                .unwrap_or(self.record.db.version);
+            let default = self
+                .record
+                .db
+                .default_in(oldest, self.record.view, self.field);
+            return Ok(match default {
+                Some(value) => Base::Value(value.to_cbor()),
+                None => Base::Absent,
+            });
+        }
+        Ok(match self.shown(&below)? {
+            Shown::Write(w) => Base::Write(w),
+            Shown::Value(value) => {
+                Base::Value(value.map_or_else(|| NULL.to_vec(), |v| v.to_cbor()))
+            }
+        })
+    }
+
+    fn base_value(&self, base: &Base) -> Result<Value> {
+        Ok(match base {
+            Base::Absent => Value::Null,
+            Base::Write(w) => to_value(self.value_of(*w)?, self.def),
+            Base::Value(bytes) => {
+                let item = cbor::decode(bytes)
+                    .map_err(|_| corrupt("a base that is not deterministic CBOR"))?;
+                to_value(decode_field(&item, self.def), self.def)
+            }
+        })
+    }
+
+    /// Runs a custom rule. The outer error is a storage failure; the inner one, the
+    /// function's failure, which makes the field `keepBoth` (`spec/merge-rules.md` section 5.6).
+    fn call_custom(
+        &self,
+        name: &str,
+        function: &crate::merge::custom::RuleFunction,
+        base: &Base,
+        versions: &[usize],
+    ) -> Result<std::result::Result<Option<FieldValue>, String>> {
+        let base = self.base_value(base)?;
+        let mut inputs = Vec::with_capacity(versions.len());
+        for &v in versions {
+            let write = &self.record.log.writes[v];
+            inputs.push(Version {
+                value: to_value(self.value_of(v)?, self.def),
+                author: None,
+                device: write.device,
+                time: write.wall,
+                write: WriteId {
+                    device: write.device,
+                    number: u64::try_from(write.number).unwrap_or(0),
+                },
+            });
+        }
+        let input = CustomInput {
+            collection: self.record.view.name,
+            field: self.path,
+            base: &base,
+            versions: &inputs,
+        };
+        let result = match function(&input) {
+            Ok(Value::Null) if !self.def.required => Ok(None),
+            Ok(Value::Null) => Err(format!(
+                "custom:{name} returned no value for a required field"
+            )),
+            Ok(value) => crate::typed::coerce(&value, self.def, self.path)
+                .map(Some)
+                .map_err(|e| format!("custom:{name} returned a value that does not fit: {e}")),
+            Err(message) => Err(message),
+        };
+        Ok(result)
+    }
+}

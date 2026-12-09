@@ -138,6 +138,11 @@ pub(crate) struct Columns<'v> {
 }
 
 impl<'v> Columns<'v> {
+    /// The collection's id.
+    pub fn collection(&self) -> crate::chain::CollectionId {
+        self.view.id
+    }
+
     pub fn new(view: &'v View<'v>) -> Self {
         let fields = view
             .value_fields()

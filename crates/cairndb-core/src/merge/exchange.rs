@@ -1,0 +1,831 @@
+//! Exchanging log entries between devices, in one process (`spec/storage.md` sections 5.5, 5.6
+//! and 9.2).
+//!
+//! An [`Entry`] is one transaction in its canonical encoding: the bytes whose SHA-256 is the
+//! transaction's digest. A device tells another what it holds with its version vector
+//! ([`Database::version_vector`]); the other answers with the entries it lacks
+//! ([`Database::entries_since`]); the first applies them ([`Database::apply`]). Applying is
+//! idempotent and does not depend on the order the entries come in. This is the interface sync
+//! will use; framing, signing and sending them is the wire format's job (phase 2).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+
+use crate::cbor::{self, Encoder, Item};
+use crate::chain::CollectionId;
+use crate::database::{Database, SqlTransaction, set_meta};
+use crate::derive;
+use crate::error::{Error, ErrorKind, Result, err};
+use crate::platform::DeviceId;
+use crate::schema::{FieldDef, FieldType, ItemType};
+use crate::storage::{kind, op};
+use crate::typed::{MAX_VALUE_BYTES, check_key};
+
+/// One transaction of the change log, in its canonical encoding (`spec/storage.md` section 5.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    bytes: Vec<u8>,
+}
+
+impl Entry {
+    /// An entry from its bytes, as another device sent them. Nothing is checked until it is
+    /// applied.
+    #[must_use]
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+
+    /// The entry's bytes: the transaction's canonical encoding.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The entry's bytes, taken out.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// What applying a list of entries did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ApplyReport {
+    /// Entries taken in.
+    pub applied: usize,
+    /// Entries this device already held: sent again, and ignored.
+    pub already_held: usize,
+    /// Entries not taken in yet, because this device lacks a transaction before them or one
+    /// they saw. They are not stored; send them again later.
+    pub held_back: usize,
+    /// Entries refused, by their place in the list, with the reason: `invalidEncoding`,
+    /// `schemaMismatch`, `invalidValue` or `writeIdReused`. Nothing of them is stored.
+    pub refused: Vec<(usize, Error)>,
+}
+
+/// One received write.
+struct Write {
+    wall: i64,
+    count: i64,
+    kind: i64,
+    collection: CollectionId,
+    key: String,
+    on_delete: i64,
+    changes: Vec<Change>,
+}
+
+/// One received change.
+struct Change {
+    field: i64,
+    op: i64,
+    rule: Option<String>,
+    /// The value's bytes, as they arrived.
+    value: Vec<u8>,
+    item: Item,
+}
+
+/// A received transaction, decoded.
+struct Received {
+    device: DeviceId,
+    first: i64,
+    last: i64,
+    saw: Vec<(DeviceId, i64)>,
+    saw_bytes: Vec<u8>,
+    schema: u32,
+    hash: [u8; 32],
+    digest: [u8; 32],
+    writes: Vec<Write>,
+}
+
+/// What became of one entry.
+enum Outcome {
+    Applied,
+    AlreadyHeld,
+    HeldBack,
+    Refused(Error),
+}
+
+fn encoding(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidEncoding, message)
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidValue, message)
+}
+
+/// Builds the canonical encoding of the transaction with local number `txn` from the log.
+pub(crate) fn encode_transaction(conn: &Connection, txn: i64) -> Result<Vec<u8>> {
+    let (dev, first, saw, schema, hash, device): (i64, i64, Vec<u8>, i64, Vec<u8>, Vec<u8>) = conn
+        .prepare_cached(
+            "SELECT t.dev, t.first, t.saw, t.schema, t.hash, d.id
+             FROM cairn_transactions t JOIN cairn_devices d ON d.dev = t.dev WHERE t.txn = ?1",
+        )?
+        .query_row([txn], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+    let mut writes = conn.prepare_cached(
+        "SELECT number, wall, count, kind, collection, key, onDelete
+         FROM cairn_writes WHERE txn = ?1 ORDER BY number",
+    )?;
+    let writes = writes
+        .query_map([txn], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut changes = conn.prepare_cached(
+        "SELECT c.field, c.op, r.name, c.value FROM cairn_changes c
+         LEFT JOIN cairn_rules r ON r.rule = c.rule
+         WHERE c.dev = ?1 AND c.number = ?2 ORDER BY c.field",
+    )?;
+    let mut e = Encoder::new();
+    e.array(6);
+    e.bytes(&device);
+    e.integer(first);
+    e.raw(&saw);
+    e.integer(schema);
+    e.bytes(&hash);
+    e.array(writes.len());
+    for (number, wall, count, write_kind, collection, key, on_delete) in writes {
+        let rows = changes
+            .query_map(params![dev, number], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        e.array(7);
+        e.integer(wall);
+        e.integer(count);
+        e.integer(write_kind);
+        e.integer(collection);
+        e.text(&key);
+        e.integer(on_delete);
+        e.array(rows.len());
+        for (field, change_op, rule, value) in rows {
+            e.array(4);
+            e.integer(field);
+            e.integer(change_op);
+            match rule {
+                Some(name) => e.text(&name),
+                None => e.null(),
+            }
+            e.raw(&value);
+        }
+    }
+    Ok(e.into_bytes())
+}
+
+impl Database {
+    /// The log entries this device holds that a device with `vector` lacks, in an order in which
+    /// they can be applied (each after every entry it saw).
+    ///
+    /// # Errors
+    ///
+    /// `storage` if SQLite fails or the log does not match its stored digests.
+    pub fn entries_since(&self, vector: &BTreeMap<DeviceId, u64>) -> Result<Vec<Entry>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT t.txn, t.last, t.digest, d.id FROM cairn_transactions t
+             JOIN cairn_devices d ON d.dev = t.dev ORDER BY t.txn",
+        )?;
+        let rows = statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (txn, last, digest, device) in rows {
+            let held = DeviceId::try_from(device.as_slice())
+                .ok()
+                .and_then(|id| vector.get(&id).copied())
+                .unwrap_or(0);
+            if u64::try_from(last).is_ok_and(|last| last <= held) {
+                continue;
+            }
+            let bytes = encode_transaction(&self.conn, txn)?;
+            if Sha256::digest(&bytes).as_slice() != digest.as_slice() {
+                return err(
+                    ErrorKind::Storage,
+                    format!("transaction {txn} does not match its stored digest"),
+                );
+            }
+            out.push(Entry { bytes });
+        }
+        Ok(out)
+    }
+
+    /// Applies entries from other devices. Each entry is taken in whole, in its own SQLite
+    /// transaction, or not at all. Entries this device already holds are ignored; entries that
+    /// must wait for others are held back and not stored; entries that fail a check are
+    /// refused (`spec/storage.md` section 5.5). The order of `entries` does not matter: entries
+    /// held back by others in the list are tried again once those are in.
+    ///
+    /// # Errors
+    ///
+    /// `storage` if SQLite or the platform fails. A refused entry is not an error of this call:
+    /// it is listed in the report.
+    pub fn apply(&mut self, entries: &[Entry]) -> Result<ApplyReport> {
+        let mut report = ApplyReport::default();
+        let mut pending: Vec<usize> = (0..entries.len()).collect();
+        loop {
+            let mut progress = false;
+            let mut still = Vec::new();
+            for index in pending {
+                match self.apply_one(&entries[index].bytes)? {
+                    Outcome::Applied => {
+                        report.applied += 1;
+                        progress = true;
+                    }
+                    Outcome::AlreadyHeld => report.already_held += 1,
+                    Outcome::HeldBack => still.push(index),
+                    Outcome::Refused(error) => report.refused.push((index, error)),
+                }
+            }
+            pending = still;
+            if !progress || pending.is_empty() {
+                break;
+            }
+        }
+        report.held_back = pending.len();
+        report.refused.sort_by_key(|(index, _)| *index);
+        Ok(report)
+    }
+
+    fn apply_one(&mut self, bytes: &[u8]) -> Result<Outcome> {
+        let received = match decode(bytes) {
+            Ok(received) => received,
+            Err(error) => return Ok(Outcome::Refused(error)),
+        };
+        let sender: Option<(i64, i64, bool)> = self
+            .conn
+            .prepare_cached("SELECT dev, held, refused FROM cairn_devices WHERE id = ?1")?
+            .query_row([received.device.to_vec()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+            })
+            .optional()?;
+        let (sender_dev, held, refused) =
+            sender.map_or((None, 0, false), |(d, h, r)| (Some(d), h, r));
+        if received.first <= held {
+            let same: Option<(i64, Vec<u8>)> = self
+                .conn
+                .prepare_cached(
+                    "SELECT last, digest FROM cairn_transactions WHERE dev = ?1 AND first = ?2",
+                )?
+                .query_row(params![sender_dev, received.first], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            if same.is_some_and(|(last, digest)| {
+                last == received.last && digest == received.digest.as_slice()
+            }) {
+                // A copy of a transaction held before any refusal is ignored, not refused
+                // (`spec/storage.md` section 5.5).
+                return Ok(Outcome::AlreadyHeld);
+            }
+            // This device never refuses its own id: its writes are its own log.
+            if sender_dev != Some(self.dev) {
+                self.conn.execute(
+                    "UPDATE cairn_devices SET refused = 1 WHERE dev = ?1",
+                    [sender_dev],
+                )?;
+            }
+            return Ok(Outcome::Refused(Error::new(
+                ErrorKind::WriteIdReused,
+                "a transaction uses write ids this device holds for a different transaction",
+            )));
+        }
+        if refused {
+            return Ok(Outcome::Refused(Error::new(
+                ErrorKind::WriteIdReused,
+                "an earlier transaction of this device reused write ids; its writes are refused",
+            )));
+        }
+        if received.device == self.device {
+            // Only this device writes under its id: a transaction it does not hold was made
+            // by a copy of this database.
+            return Ok(Outcome::Refused(Error::new(
+                ErrorKind::WriteIdReused,
+                "a transaction under this device's own id that it did not make",
+            )));
+        }
+        if received.first != held + 1 {
+            return Ok(Outcome::HeldBack);
+        }
+        for (device, number) in &received.saw {
+            let held: i64 = self
+                .conn
+                .prepare_cached("SELECT held FROM cairn_devices WHERE id = ?1")?
+                .query_row([device.to_vec()], |r| r.get(0))
+                .optional()?
+                .unwrap_or(0);
+            if held < *number {
+                return Ok(Outcome::HeldBack);
+            }
+        }
+        if received.schema <= self.version && received.hash != self.chain.hash(received.schema) {
+            return Ok(Outcome::Refused(Error::new(
+                ErrorKind::SchemaMismatch,
+                format!(
+                    "the transaction was made under another schema version {}",
+                    received.schema
+                ),
+            )));
+        }
+        if let Err(error) = self.check_values(&received) {
+            return Ok(Outcome::Refused(error));
+        }
+        self.take_in(&received)?;
+        Ok(Outcome::Applied)
+    }
+
+    /// Check 3 of `spec/storage.md` section 5.5, on the fields this device's schema knows.
+    fn check_values(&self, received: &Received) -> Result<()> {
+        for write in &received.writes {
+            if !(kind::INSERT..=kind::KEEP).contains(&write.kind) {
+                return Err(invalid(format!("unknown write kind {}", write.kind)));
+            }
+            if !(1..=3).contains(&write.on_delete) {
+                return Err(invalid(format!("unknown delete rule {}", write.on_delete)));
+            }
+            // A clock reading is milliseconds since 1970 and a count below 2^32
+            // (`spec/merge-rules.md` section 3.2), so a received reading cannot push this
+            // device's clock out of range.
+            if write.wall < 0 || !(0..crate::write::MAX_CLOCK_COUNT).contains(&write.count) {
+                return Err(invalid("a clock reading out of range"));
+            }
+            check_kind(write)?;
+            check_key(&write.key)?;
+            let Some(view) = self.view_by_id(write.collection) else {
+                continue;
+            };
+            for change in &write.changes {
+                let def = view
+                    .ids
+                    .iter()
+                    .find_map(|(path, &id)| (id == change.field).then(|| &view.def.fields[path]));
+                if let Some(def) = def {
+                    check_change(
+                        def,
+                        write.kind,
+                        change.op,
+                        change.rule.as_deref(),
+                        &change.item,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores a received transaction and computes the records it touched
+    /// (`spec/storage.md` section 9.2).
+    fn take_in(&mut self, received: &Received) -> Result<()> {
+        let tx = SqlTransaction::begin(&self.conn)?;
+        let mut add_device = self
+            .conn
+            .prepare_cached("INSERT OR IGNORE INTO cairn_devices (id, held) VALUES (?1, 0)")?;
+        add_device.execute([received.device.to_vec()])?;
+        for (device, _) in &received.saw {
+            add_device.execute([device.to_vec()])?;
+        }
+        drop(add_device);
+        let dev: i64 = self.conn.query_row(
+            "SELECT dev FROM cairn_devices WHERE id = ?1",
+            [received.device.to_vec()],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO cairn_transactions (dev, first, last, saw, schema, hash, digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                dev,
+                received.first,
+                received.last,
+                received.saw_bytes,
+                received.schema,
+                received.hash.to_vec(),
+                received.digest.to_vec()
+            ],
+        )?;
+        let txn = self.conn.last_insert_rowid();
+        let mut clock = self.clock;
+        let mut touched = BTreeSet::new();
+        for (number, write) in (received.first..).zip(&received.writes) {
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO cairn_writes (dev, number, txn, wall, count, kind, collection, key, onDelete)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )?
+                .execute(params![
+                    dev,
+                    number,
+                    txn,
+                    write.wall,
+                    write.count,
+                    write.kind,
+                    write.collection,
+                    write.key,
+                    write.on_delete
+                ])?;
+            for change in &write.changes {
+                let rule = change
+                    .rule
+                    .as_deref()
+                    .map(|name| self.rule_number_by_name(name))
+                    .transpose()?;
+                self.conn
+                    .prepare_cached(
+                        "INSERT INTO cairn_changes (dev, number, field, op, rule, value)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?
+                    .execute(params![
+                        dev,
+                        number,
+                        change.field,
+                        change.op,
+                        rule,
+                        change.value
+                    ])?;
+            }
+            // The clock on receiving a write (`spec/merge-rules.md` section 3.2).
+            if write.wall > clock.0 {
+                clock = (write.wall, write.count);
+            } else if write.wall == clock.0 {
+                clock.1 = clock.1.max(write.count);
+            }
+            touched.insert((write.collection, write.key.clone()));
+        }
+        self.conn.execute(
+            "UPDATE cairn_devices SET held = ?1 WHERE dev = ?2",
+            params![received.last, dev],
+        )?;
+        set_meta(&self.conn, "clockWall", clock.0)?;
+        set_meta(&self.conn, "clockCount", clock.1)?;
+        derive::recompute(self, touched)?;
+        tx.commit()?;
+        self.clock = clock;
+        Ok(())
+    }
+}
+
+/// Decodes an entry and checks its encoding (check 1 of `spec/storage.md` section 5.5).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass over the canonical encoding, part by part"
+)]
+fn decode(bytes: &[u8]) -> Result<Received> {
+    let item = cbor::decode(bytes).map_err(|e| encoding(format!("not deterministic CBOR: {e}")))?;
+    let Item::Array(parts) = item else {
+        return Err(encoding("a transaction is a CBOR array"));
+    };
+    let [device, first, saw, schema, hash, writes] = parts.as_slice() else {
+        return Err(encoding("a transaction has six parts"));
+    };
+    let device: DeviceId = match device {
+        Item::Bytes(b) => b.as_slice().try_into().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| encoding("the device id is 16 bytes"))?;
+    let first = positive(first).ok_or_else(|| encoding("`first` is a write number from 1"))?;
+    let Item::Map(pairs) = saw else {
+        return Err(encoding("`saw` is a CBOR map"));
+    };
+    let mut seen = Vec::with_capacity(pairs.len());
+    for (key, number) in pairs {
+        let id: DeviceId = match key {
+            Item::Bytes(b) => b.as_slice().try_into().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| encoding("`saw` maps 16-byte device ids"))?;
+        let number =
+            positive(number).ok_or_else(|| encoding("`saw` maps to write numbers from 1"))?;
+        if id == device {
+            return Err(encoding("`saw` holds the sending device's own id"));
+        }
+        seen.push((id, number));
+    }
+    let schema = positive(schema)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| encoding("`schema` is a version from 1"))?;
+    let hash: [u8; 32] = match hash {
+        Item::Bytes(b) => b.as_slice().try_into().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| encoding("`hash` is 32 bytes"))?;
+    let Item::Array(write_items) = writes else {
+        return Err(encoding("`writes` is a CBOR array"));
+    };
+    if write_items.is_empty() {
+        return Err(encoding("a transaction has at least one write"));
+    }
+    let count = i64::try_from(write_items.len()).map_err(|_| encoding("too many writes"))?;
+    let last = first
+        .checked_add(count - 1)
+        .ok_or_else(|| encoding("write numbers beyond 64 bits"))?;
+    // The raw bytes of `saw` and of every value, as they arrived.
+    let mut walker = Walker { bytes, at: 0 };
+    walker.head()?;
+    walker.skip()?;
+    walker.skip()?;
+    let saw_bytes = walker.span()?.to_vec();
+    walker.skip()?;
+    walker.skip()?;
+    walker.head()?;
+    let mut out = Vec::with_capacity(write_items.len());
+    for write in write_items {
+        let Item::Array(fields) = write else {
+            return Err(encoding("a write is a CBOR array"));
+        };
+        let [wall, count, write_kind, collection, key, on_delete, changes] = fields.as_slice()
+        else {
+            return Err(encoding("a write has seven parts"));
+        };
+        let int = |item: &Item, what: &str| {
+            item.as_i64()
+                .ok_or_else(|| encoding(format!("a write's {what} is a 64-bit integer")))
+        };
+        let Item::Text(key) = key else {
+            return Err(encoding("a write's key is a text string"));
+        };
+        let Item::Array(change_items) = changes else {
+            return Err(encoding("a write's changes are a CBOR array"));
+        };
+        walker.head()?;
+        for _ in 0..6 {
+            walker.skip()?;
+        }
+        walker.head()?;
+        let mut parsed = Vec::with_capacity(change_items.len());
+        for change in change_items {
+            let Item::Array(parts) = change else {
+                return Err(encoding("a change is a CBOR array"));
+            };
+            let [field, change_op, rule, value] = parts.as_slice() else {
+                return Err(encoding("a change has four parts"));
+            };
+            let field = int(field, "field id")?;
+            if parsed.last().is_some_and(|c: &Change| c.field >= field) {
+                return Err(encoding("changes are in order of field id, one per field"));
+            }
+            let rule = match rule {
+                Item::Null => None,
+                Item::Text(name) => Some(name.clone()),
+                _ => return Err(encoding("a change's rule is a name or null")),
+            };
+            walker.head()?;
+            for _ in 0..3 {
+                walker.skip()?;
+            }
+            parsed.push(Change {
+                field,
+                op: int(change_op, "operation")?,
+                rule,
+                value: walker.span()?.to_vec(),
+                item: value.clone(),
+            });
+        }
+        out.push(Write {
+            wall: int(wall, "clock reading")?,
+            count: int(count, "clock count")?,
+            kind: int(write_kind, "kind")?,
+            collection: int(collection, "collection id")?,
+            key: key.clone(),
+            on_delete: int(on_delete, "delete rule")?,
+            changes: parsed,
+        });
+    }
+    Ok(Received {
+        device,
+        first,
+        last,
+        saw: seen,
+        saw_bytes,
+        schema,
+        hash,
+        digest: Sha256::digest(bytes).into(),
+        writes: out,
+    })
+}
+
+/// A whole number from 1 that fits a signed 64-bit integer.
+fn positive(item: &Item) -> Option<i64> {
+    match item {
+        Item::Unsigned(n) if *n >= 1 => i64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+/// Walks bytes already checked to be deterministic CBOR, to cut out the raw bytes of items.
+struct Walker<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Walker<'_> {
+    fn byte(&mut self) -> Result<u8> {
+        let b = *self
+            .bytes
+            .get(self.at)
+            .ok_or_else(|| encoding("data item cut short"))?;
+        self.at += 1;
+        Ok(b)
+    }
+
+    /// Reads one head: the major type and its argument.
+    fn head(&mut self) -> Result<(u8, u64)> {
+        let initial = self.byte()?;
+        let (major, info) = (initial >> 5, initial & 0x1f);
+        let size = match info {
+            0..=23 => return Ok((major, u64::from(info))),
+            24 => 1,
+            25 => 2,
+            26 => 4,
+            27 => 8,
+            _ => return Err(encoding("indefinite or reserved length")),
+        };
+        let mut n: u64 = 0;
+        for _ in 0..size {
+            n = (n << 8) | u64::from(self.byte()?);
+        }
+        Ok((major, n))
+    }
+
+    /// Skips one whole data item.
+    fn skip(&mut self) -> Result<()> {
+        let (major, n) = self.head()?;
+        let n_usize = usize::try_from(n).map_err(|_| encoding("length too large"))?;
+        match major {
+            2 | 3 => {
+                self.at = self
+                    .at
+                    .checked_add(n_usize)
+                    .filter(|&end| end <= self.bytes.len())
+                    .ok_or_else(|| encoding("data item cut short"))?;
+            }
+            4 => {
+                for _ in 0..n {
+                    self.skip()?;
+                }
+            }
+            5 => {
+                for _ in 0..n {
+                    self.skip()?;
+                    self.skip()?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The raw bytes of the next data item.
+    fn span(&mut self) -> Result<&[u8]> {
+        let start = self.at;
+        self.skip()?;
+        Ok(&self.bytes[start..self.at])
+    }
+}
+
+/// Whether a value fits a field's type and range (`spec/data-model.md` section 6.2).
+pub(crate) fn value_fits(item: &Item, ty: ItemType) -> bool {
+    match (ty, item) {
+        (ItemType::String, Item::Text(s)) => s.len() <= MAX_VALUE_BYTES && !s.contains('\0'),
+        (ItemType::Number, Item::Float(f)) => f.is_finite(),
+        (ItemType::Integer | ItemType::Date, _) => item.as_i64().is_some(),
+        (ItemType::Boolean, Item::Bool(_)) => true,
+        (ItemType::Bytes, Item::Bytes(b)) => b.len() <= MAX_VALUE_BYTES,
+        _ => false,
+    }
+}
+
+/// The changes each kind of write has (`spec/storage.md` section 5.3), whatever the fields.
+fn check_kind(write: &Write) -> Result<()> {
+    let ops = |allowed: &[i64]| write.changes.iter().all(|c| allowed.contains(&c.op));
+    let fits = match write.kind {
+        kind::INSERT => ops(&[op::SET, op::ADD]),
+        kind::UPDATE => {
+            !write.changes.is_empty() && ops(&[op::SET, op::ADD, op::SET_ADD, op::SET_REMOVE])
+        }
+        kind::RESOLVE => write.changes.len() == 1 && ops(&[op::SET]),
+        _ => write.changes.is_empty(),
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "a write of kind {} with changes it cannot have",
+            write.kind
+        )))
+    }
+}
+
+/// Check 3 of `spec/storage.md` section 5.5 for one change to a known field.
+pub(crate) fn check_change(
+    def: &FieldDef,
+    write_kind: i64,
+    change_op: i64,
+    rule: Option<&str>,
+    item: &Item,
+) -> Result<()> {
+    let wrong = |what: &str| Err(invalid(format!("a change does not fit its field: {what}")));
+    if !def.has_value() {
+        return wrong("the primary key and object fields have no changes");
+    }
+    let item_type = def.items.unwrap_or(ItemType::String);
+    match change_op {
+        op::ADD => {
+            if def.ty != FieldType::Counter || rule.is_some() || item.as_i64().is_none() {
+                return wrong("a counter addition");
+            }
+        }
+        op::SET_ADD | op::SET_REMOVE => {
+            if !def.is_set() || rule.is_some() || !value_fits(item, item_type) {
+                return wrong("a set addition or removal");
+            }
+        }
+        op::SET if def.is_set() => {
+            let Item::Array(items) = item else {
+                return wrong("a set's starting values");
+            };
+            if write_kind != kind::INSERT || rule.is_some() {
+                return wrong("a set's values are set only by an insert");
+            }
+            if items.is_empty() {
+                return wrong("an empty set's starting values are left out");
+            }
+            if !items.iter().all(|i| value_fits(i, item_type)) {
+                return wrong("a set value");
+            }
+            let encoded: Vec<Vec<u8>> = items
+                .iter()
+                .map(|i| match i {
+                    Item::Text(s) => s.as_bytes().to_vec(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            let in_order = items
+                .windows(2)
+                .zip(encoded.windows(2))
+                .all(|(pair, bytes)| match (&pair[0], &pair[1]) {
+                    (Item::Text(_), Item::Text(_)) => bytes[0] < bytes[1],
+                    (a, b) => a.as_i64().zip(b.as_i64()).is_some_and(|(a, b)| a < b),
+                });
+            if !in_order {
+                return wrong("a set's starting values in set order, each once");
+            }
+        }
+        op::SET => {
+            if def.ty == FieldType::Counter {
+                return wrong("a counter changes only by additions");
+            }
+            let rule_ok = matches!(rule, Some("keepBoth" | "lastWins"))
+                || rule
+                    .and_then(|r| r.strip_prefix("custom:"))
+                    .is_some_and(|name| {
+                        !name.is_empty()
+                            && name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+                    });
+            if !rule_ok {
+                return wrong("a value change records keepBoth, lastWins or a custom rule");
+            }
+            let fits = match item {
+                Item::Null => true,
+                Item::Array(items) if def.ty == FieldType::Array => {
+                    items.iter().all(|i| value_fits(i, item_type))
+                }
+                _ => def.ty.scalar().is_some_and(|ty| value_fits(item, ty)),
+            };
+            if !fits {
+                return wrong("a value of another type");
+            }
+        }
+        _ => return wrong("an unknown operation"),
+    }
+    Ok(())
+}
