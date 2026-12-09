@@ -7,6 +7,6 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 ### Added
 
 - Repository layout, licenses, contribution and security policies.
-- Decisions 0001 to 0005: scope, repository layout, license, one version, field merge rules.
+- Decisions 0001 to 0006: scope, repository layout, license, one version, field merge rules, our own engine on SQLite (a change log plus tables).
 - Commit conventions: Conventional Commits, squash merges, changelog drafted with git-cliff.
 - Spec: data model and merge rules, with 59 merge test cases.
