@@ -14,4 +14,5 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 - Spec: data model and merge rules, with 62 merge test cases.
 - Spec: query format (conditions, comparison by code point, sorting, cursors, counting, indexes, live queries), with 97 query test cases.
 - Spec: storage format 1 (the SQLite layout, the change log, value encoding, chained schema hashes, quarantine, receipt checks).
+- Core (Rust): schemas with chained hashes and ids, schema changes, records, counters and sets, all-or-nothing transactions, the change log in storage format 1, copy and restore detection.
 - Tooling: Rust and JavaScript workspaces with placeholder `cairndb` crate and package, `scripts/check.sh` running every check, CI on Linux, macOS and Windows, Renovate.
