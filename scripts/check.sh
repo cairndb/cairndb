@@ -36,11 +36,34 @@ rust_checks() {
   step "rust: clippy" cargo clippy --workspace --all-targets --all-features -- -D warnings
   step "rust: tests" cargo test --workspace --all-features
   step "rust: crate layers" node scripts/check-crate-layers.ts
+  wasm_build
   if cargo deny --version >/dev/null 2>&1; then
     step "rust: cargo-deny" cargo deny --log-level error check
   else
     skip "rust: cargo-deny" "not installed (cargo install cargo-deny --locked)"
   fi
+}
+
+# The core must build for the web: wasm32-unknown-unknown, with SQLite's C source compiled by
+# clang. CLANG_DIR picks the clang; by default the one on PATH, then LLVM's Windows install folder.
+wasm_build() {
+  if ! rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown; then
+    skip "rust: wasm build" "target not installed (rustup target add wasm32-unknown-unknown)"
+    return
+  fi
+  local clang ar
+  if [ -n "${CLANG_DIR:-}" ]; then
+    clang="$CLANG_DIR/clang" ar="$CLANG_DIR/llvm-ar"
+  elif command -v clang >/dev/null 2>&1; then
+    clang=clang ar=llvm-ar
+  elif [ -x "/c/Program Files/LLVM/bin/clang.exe" ]; then
+    clang="C:/Program Files/LLVM/bin/clang.exe" ar="C:/Program Files/LLVM/bin/llvm-ar.exe"
+  else
+    skip "rust: wasm build" "clang not found (install LLVM or set CLANG_DIR)"
+    return
+  fi
+  step "rust: wasm build" env CC_wasm32_unknown_unknown="$clang" AR_wasm32_unknown_unknown="$ar" \
+    cargo build -p cairndb-core -p cairndb --target wasm32-unknown-unknown
 }
 
 js_checks() {

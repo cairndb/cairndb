@@ -12,7 +12,7 @@ Repository scripts: checks now; release and code generation later.
 
 | Group | Checks |
 |---|---|
-| `rust` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, crate layers, `cargo deny check` (licenses and advisories, settings in `deny.toml`) |
+| `rust` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, crate layers, a build of the core for `wasm32-unknown-unknown`, `cargo deny check` (licenses and advisories, settings in `deny.toml`) |
 | `js` | Biome lint and format, TypeScript type checks, tests, build |
 | `repo` | Spelling of every Markdown file (cSpell, British English; add words to `.cspell/project-words.txt`), `actionlint` for workflows, `shellcheck` for shell scripts |
 
@@ -21,6 +21,7 @@ Repository scripts: checks now; release and code generation later.
 - Rust through rustup: the toolchain in `rust-toolchain.toml` installs itself.
 - Node 22.18 or later, and pnpm through Corepack: run `corepack enable` once (it may need administrator rights). Without it, `check.sh` uses `corepack pnpm`.
 - `pnpm install` once, for the JavaScript tools.
+- For the wasm build: `rustup target add wasm32-unknown-unknown` and LLVM clang with the wasm32 target (on PATH, in `C:/Program Files/LLVM/bin`, or named by `CLANG_DIR`).
 - Optional: `cargo install cargo-deny --locked`, `actionlint` and `shellcheck`. Checks whose tool is missing are skipped and listed at the end; CI always runs them.
 
 The scripts are written in Bash and TypeScript. On Windows, run them from Git Bash.

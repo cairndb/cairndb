@@ -1,0 +1,613 @@
+//! A database: opening and creating it, moving it to newer schema versions, and reading records
+//! (`spec/storage.md` sections 4, 7 and 10).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::chain::{Chain, CollectionId, FieldId};
+use crate::derive;
+use crate::error::{Error, ErrorKind, Result, err};
+use crate::platform::{DeviceId, Platform};
+use crate::schema::{CollectionDef, Schema};
+use crate::storage::{self, CREATE_TABLES, FORMAT};
+use crate::typed::column_to_value;
+use crate::value::{Record, Value};
+
+/// Where a database is stored.
+#[derive(Clone, Copy, Debug)]
+pub enum Location<'a> {
+    /// In memory, gone when the database is closed.
+    Memory,
+    /// In a file. On the web, a path in the platform's SQLite file system.
+    File(&'a Path),
+}
+
+/// One CairnDB database on one device.
+///
+/// It is opened with the app's full list of schema versions, oldest first, and moves itself to
+/// the newest. All writes go through [`Database::write`] or its one-write shorthands.
+pub struct Database {
+    pub(crate) conn: Connection,
+    pub(crate) platform: Box<dyn Platform>,
+    pub(crate) chain: Chain,
+    pub(crate) version: u32,
+    pub(crate) device: DeviceId,
+    pub(crate) dev: i64,
+    pub(crate) held: u64,
+    pub(crate) clock: (i64, i64),
+}
+
+impl std::fmt::Debug for Database {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Database")
+            .field("version", &self.version)
+            .field("device", &self.device)
+            .field("held", &self.held)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A view of one collection in the schema version the device runs.
+pub(crate) struct View<'a> {
+    pub id: CollectionId,
+    pub name: &'a str,
+    pub def: &'a CollectionDef,
+    pub ids: &'a BTreeMap<String, FieldId>,
+}
+
+impl View<'_> {
+    /// The fields that have a column, with their ids.
+    pub fn value_fields(
+        &self,
+    ) -> impl Iterator<Item = (&String, FieldId, &crate::schema::FieldDef)> {
+        self.def
+            .fields
+            .iter()
+            .filter(|(_, f)| f.has_value())
+            .map(|(path, f)| (path, self.ids[path], f))
+    }
+}
+
+/// An SQLite transaction that rolls back unless committed.
+pub(crate) struct SqlTransaction<'c> {
+    conn: &'c Connection,
+    done: bool,
+}
+
+impl<'c> SqlTransaction<'c> {
+    pub fn begin(conn: &'c Connection) -> Result<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self { conn, done: false })
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for SqlTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+/// Checks a database name: 1 to 64 characters from `a-z`, `0-9`, `-` and `_`, starting with a
+/// letter (`spec/data-model.md` section 2).
+fn check_database_name(name: &str) -> Result<()> {
+    let valid = (1..=64).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if valid {
+        Ok(())
+    } else {
+        err(
+            ErrorKind::InvalidValue,
+            "a database name is 1 to 64 characters from a-z, 0-9, - and _, starting with a letter",
+        )
+    }
+}
+
+fn meta(conn: &Connection, name: &str) -> Result<Option<SqlValue>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM cairn_meta WHERE name = ?1",
+            [name],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn meta_i64(conn: &Connection, name: &str) -> Result<i64> {
+    match meta(conn, name)? {
+        Some(SqlValue::Integer(n)) => Ok(n),
+        _ => err(
+            ErrorKind::Storage,
+            format!("cairn_meta has no whole number `{name}`"),
+        ),
+    }
+}
+
+pub(crate) fn set_meta(conn: &Connection, name: &str, value: impl rusqlite::ToSql) -> Result<()> {
+    conn.execute(
+        "INSERT INTO cairn_meta (name, value) VALUES (?1, ?2)
+         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+        params![name, value],
+    )?;
+    Ok(())
+}
+
+fn to_u64(n: i64) -> Result<u64> {
+    u64::try_from(n).map_err(|_| {
+        Error::new(
+            ErrorKind::Storage,
+            "a negative write number in the database",
+        )
+    })
+}
+
+pub(crate) fn write_number_to_i64(n: u64) -> Result<i64> {
+    i64::try_from(n).map_err(|_| Error::new(ErrorKind::Storage, "a write number beyond 64 bits"))
+}
+
+impl Database {
+    /// Opens the database at `location`, creating it if it does not exist, and moves it to the
+    /// newest of `schemas`: the app's every schema version, version 1 first, with no gap.
+    ///
+    /// The database name is stored when the database is created.
+    ///
+    /// # Errors
+    ///
+    /// - `invalidSchema` if `schemas` does not start at 1, has a gap, or breaks a rule;
+    /// - `schemaChangeNotAllowed` if a version the database holds differs from the app's, or a
+    ///   change between versions is not allowed;
+    /// - `schemaTooOld` if the database holds a version newer than the newest in `schemas`;
+    /// - `formatTooNew` if the database was written by a newer storage format;
+    /// - `invalidValue` if `name` is not a valid database name;
+    /// - `storage` if SQLite or the platform fails.
+    pub fn open(
+        location: Location<'_>,
+        name: &str,
+        schemas: &[Schema],
+        platform: Box<dyn Platform>,
+    ) -> Result<Self> {
+        check_database_name(name)?;
+        let chain = Chain::build(schemas)?;
+        let conn = match location {
+            Location::Memory => Connection::open_in_memory()?,
+            Location::File(path) => Connection::open(path)?,
+        };
+        // Exclusive locking first, before any read: WAL on the web needs it.
+        conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
+        let exists: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'cairn_meta'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            create(&conn, name, platform.as_ref())?;
+        }
+        let format = meta_i64(&conn, "format")?;
+        if format > FORMAT {
+            return err(
+                ErrorKind::FormatTooNew,
+                format!(
+                    "the database uses storage format {format}; this version of CairnDB knows up to {FORMAT}"
+                ),
+            );
+        }
+        // WAL only once the format is known, so a newer file is refused untouched.
+        conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        check_held_versions(&conn, &chain)?;
+        let dev = meta_i64(&conn, "device")?;
+        let (device, held): (Vec<u8>, i64) = conn.query_row(
+            "SELECT id, held FROM cairn_devices WHERE dev = ?1",
+            [dev],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let device: DeviceId = device
+            .try_into()
+            .map_err(|_| Error::new(ErrorKind::Storage, "a device id that is not 16 bytes"))?;
+        let mut db = Self {
+            conn,
+            platform,
+            chain,
+            version: 0,
+            device,
+            dev,
+            held: to_u64(held)?,
+            clock: (0, 0),
+        };
+        db.version = u32::try_from(meta_i64(&db.conn, "schemaVersion")?)
+            .map_err(|_| Error::new(ErrorKind::Storage, "a schema version beyond 32 bits"))?;
+        db.clock = (
+            meta_i64(&db.conn, "clockWall")?,
+            meta_i64(&db.conn, "clockCount")?,
+        );
+        db.check_copied()?;
+        for version in db.version + 1..=db.chain.newest() {
+            db.move_to(version)?;
+        }
+        Ok(db)
+    }
+
+    /// Moves the database to the newest of `schemas`, the app's full list of schema versions,
+    /// which must hold every version the database already has, unchanged.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::open`]: `invalidSchema`, `schemaChangeNotAllowed`, `schemaTooOld`.
+    pub fn migrate(&mut self, schemas: &[Schema]) -> Result<()> {
+        let chain = Chain::build(schemas)?;
+        check_held_versions(&self.conn, &chain)?;
+        // The new list holds every version the database has, unchanged, so it can replace the
+        // old one before the moves: a move that fails leaves the database on the version before.
+        self.chain = chain;
+        for version in self.version + 1..=self.chain.newest() {
+            self.move_to(version)?;
+        }
+        Ok(())
+    }
+
+    /// Closes the database.
+    ///
+    /// # Errors
+    ///
+    /// `storage` if SQLite cannot close it cleanly.
+    pub fn close(self) -> Result<()> {
+        self.conn.close().map_err(|(_, e)| e.into())
+    }
+
+    /// This device's id.
+    #[must_use]
+    pub fn device_id(&self) -> DeviceId {
+        self.device
+    }
+
+    /// The schema version the database runs.
+    #[must_use]
+    pub fn schema_version(&self) -> u32 {
+        self.version
+    }
+
+    /// The device's version vector: for each device whose writes it holds, the highest write
+    /// number held.
+    ///
+    /// # Errors
+    ///
+    /// `storage` if SQLite fails.
+    pub fn version_vector(&self) -> Result<BTreeMap<DeviceId, u64>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, held FROM cairn_devices WHERE held > 0")?;
+        let rows =
+            statement.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (id, held) = row?;
+            let id: DeviceId = id
+                .try_into()
+                .map_err(|_| Error::new(ErrorKind::Storage, "a device id that is not 16 bytes"))?;
+            out.insert(id, to_u64(held)?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn view(&self, collection: &str) -> Result<View<'_>> {
+        let schema = self.chain.schema(self.version);
+        let ids = self.chain.version_ids(self.version);
+        match (
+            schema.collections.get_key_value(collection),
+            ids.collections.get(collection),
+        ) {
+            (Some((name, def)), Some(&id)) => Ok(View {
+                id,
+                name,
+                def,
+                ids: &ids.fields[&id],
+            }),
+            _ => err(
+                ErrorKind::InvalidValue,
+                format!("there is no collection `{collection}`"),
+            ),
+        }
+    }
+
+    /// Reads one record by its primary key, or `None` if there is no such record.
+    ///
+    /// # Errors
+    ///
+    /// `invalidValue` if there is no such collection; `storage` if SQLite fails.
+    pub fn get(&self, collection: &str, key: &str) -> Result<Option<Record>> {
+        let view = self.view(collection)?;
+        let fields: Vec<_> = view.value_fields().collect();
+        let mut sql = String::from("SELECT conflict");
+        for (_, id, _) in &fields {
+            sql.push_str(", ");
+            sql.push_str(&storage::column(*id));
+        }
+        sql.push_str(" FROM ");
+        sql.push_str(&storage::table(view.id));
+        sql.push_str(" WHERE key = ?1");
+        let row: Option<Vec<SqlValue>> = self
+            .conn
+            .query_row(&sql, [key], |r| {
+                (0..=fields.len()).map(|i| r.get(i)).collect()
+            })
+            .optional()?;
+        let Some(row) = row else { return Ok(None) };
+        let mut values = BTreeMap::new();
+        values.insert(view.def.primary_key.clone(), Value::String(key.to_owned()));
+        for ((path, _, def), column) in fields.iter().zip(&row[1..]) {
+            if let Some(value) = column_to_value(column, def) {
+                place(&mut values, path, value);
+            }
+        }
+        Ok(Some(Record {
+            key: key.to_owned(),
+            values,
+            in_conflict: matches!(row[0], SqlValue::Integer(1)),
+        }))
+    }
+
+    /// Computes every record again from the change log and compares the result with the
+    /// record tables and counter totals the database holds. The two must always be equal
+    /// (`spec/storage.md` section 1).
+    ///
+    /// # Errors
+    ///
+    /// `storage` naming the first record that differs, or if SQLite fails.
+    pub fn check_derived_tables(&self) -> Result<()> {
+        let schema = self.chain.schema(self.version);
+        for name in schema.collections.keys() {
+            let view = self.view(name)?;
+            derive::check_collection(self, &view)?;
+        }
+        Ok(())
+    }
+
+    /// Moves the database to the next schema version, in one SQLite transaction
+    /// (`spec/storage.md` section 10).
+    fn move_to(&mut self, version: u32) -> Result<()> {
+        let chain = &self.chain;
+        let schema = chain.schema(version);
+        let ids = chain.version_ids(version);
+        let previous = version.checked_sub(1).filter(|&v| v > 0);
+        let tx = SqlTransaction::begin(&self.conn)?;
+        let conn = &self.conn;
+        conn.execute(
+            "INSERT INTO cairn_schemas (version, schema, hash) VALUES (?1, ?2, ?3)",
+            params![
+                version,
+                schema.resolved_json(true),
+                chain.hash(version).to_vec()
+            ],
+        )?;
+        write_id_tables(conn, chain, version)?;
+        // Quarantine (section 5.7) acts on transactions received from other devices under a
+        // version this device did not hold yet. A device without merging holds only its own
+        // transactions, all made under versions it held, so there is nothing to set aside here.
+        let old_indexes = previous.map(|v| index_names(chain, v)).unwrap_or_default();
+        let new_indexes = index_names(chain, version);
+        for name in old_indexes.keys().filter(|n| !new_indexes.contains_key(*n)) {
+            conn.execute_batch(&format!("DROP INDEX IF EXISTS {name}"))?;
+        }
+        let mut refresh = Vec::new();
+        for (name, &id) in &ids.collections {
+            let def = &schema.collections[name];
+            let paths = &ids.fields[&id];
+            let before = previous.and_then(|v| {
+                let old_ids = chain.version_ids(v);
+                (old_ids.collections.get(name) == Some(&id))
+                    .then(|| (&chain.schema(v).collections[name], &old_ids.fields[&id]))
+            });
+            match before {
+                None => {
+                    let fields = paths.iter().map(|(path, &fid)| (fid, &def.fields[path]));
+                    conn.execute_batch(&storage::create_record_table(id, fields))?;
+                }
+                Some((old_def, old_paths)) => {
+                    let old_ids: BTreeSet<FieldId> = old_paths.values().copied().collect();
+                    let by_id: BTreeMap<FieldId, &String> =
+                        old_paths.iter().map(|(p, i)| (*i, p)).collect();
+                    let mut needs_refresh = false;
+                    for (path, &fid) in paths {
+                        let field = &def.fields[path];
+                        if old_ids.contains(&fid) {
+                            needs_refresh |= old_def.fields[by_id[&fid]].default != field.default;
+                        } else if let Some(declaration) = storage::column_declaration(fid, field) {
+                            conn.execute_batch(&format!(
+                                "ALTER TABLE {} ADD COLUMN {declaration}",
+                                storage::table(id)
+                            ))?;
+                            needs_refresh |= field.default.is_some();
+                        }
+                    }
+                    if needs_refresh {
+                        refresh.push(name.clone());
+                    }
+                }
+            }
+        }
+        for (name, sql) in &new_indexes {
+            if !old_indexes.contains_key(name) {
+                conn.execute_batch(sql)?;
+            }
+        }
+        set_meta(conn, "schemaVersion", version)?;
+        let old_version = self.version;
+        self.version = version;
+        let refreshed = refresh.iter().try_for_each(|name| {
+            let view = self.view(name)?;
+            derive::refresh_collection(self, &view)
+        });
+        if let Err(e) = refreshed {
+            self.version = old_version;
+            return Err(e);
+        }
+        if let Err(e) = tx.commit() {
+            self.version = old_version;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Takes a new device id if the database was copied or restored (`spec/storage.md`
+    /// section 4.5).
+    fn check_copied(&mut self) -> Result<()> {
+        let recorded = self.platform.load_write_number(&self.device)?;
+        if recorded.is_some_and(|n| n <= self.held) {
+            return Ok(());
+        }
+        let mut device: DeviceId = [0; 16];
+        self.platform.fill_random(&mut device)?;
+        let tx = SqlTransaction::begin(&self.conn)?;
+        self.conn.execute(
+            "INSERT INTO cairn_devices (id, held) VALUES (?1, 0)",
+            [device.to_vec()],
+        )?;
+        let dev = self.conn.last_insert_rowid();
+        set_meta(&self.conn, "device", dev)?;
+        self.platform.store_write_number(&device, 0)?;
+        tx.commit()?;
+        self.device = device;
+        self.dev = dev;
+        self.held = 0;
+        Ok(())
+    }
+}
+
+/// Creates the tables of a new database, with a new device id.
+fn create(conn: &Connection, name: &str, platform: &dyn Platform) -> Result<()> {
+    let mut device: DeviceId = [0; 16];
+    platform.fill_random(&mut device)?;
+    let tx = SqlTransaction::begin(conn)?;
+    conn.execute_batch(CREATE_TABLES)?;
+    conn.execute(
+        "INSERT INTO cairn_devices (dev, id, held) VALUES (1, ?1, 0)",
+        [device.to_vec()],
+    )?;
+    set_meta(conn, "format", FORMAT)?;
+    set_meta(conn, "database", name)?;
+    set_meta(conn, "device", 1)?;
+    set_meta(conn, "clockWall", 0)?;
+    set_meta(conn, "clockCount", 0)?;
+    set_meta(conn, "schemaVersion", 0)?;
+    platform.store_write_number(&device, 0)?;
+    tx.commit()
+}
+
+/// Checks the versions the database holds against the app's list (`spec/storage.md` section
+/// 4.4, steps 2 and 3).
+fn check_held_versions(conn: &Connection, chain: &Chain) -> Result<()> {
+    let mut statement = conn.prepare("SELECT version, hash FROM cairn_schemas ORDER BY version")?;
+    let held = statement
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Step 2 before step 3: a database newer than the app is `schemaTooOld`, whatever else.
+    if let Some((newest, _)) = held.last()
+        && *newest > i64::from(chain.newest())
+    {
+        return err(
+            ErrorKind::SchemaTooOld,
+            format!(
+                "the database holds schema version {newest}; the app's newest is {}",
+                chain.newest()
+            ),
+        );
+    }
+    for (version, hash) in held {
+        let version = u32::try_from(version)
+            .map_err(|_| Error::new(ErrorKind::Storage, "a schema version beyond 32 bits"))?;
+        if hash != chain.hash(version) {
+            return err(
+                ErrorKind::SchemaChangeNotAllowed,
+                format!(
+                    "schema version {version} differs from the one the database holds; a used version never changes"
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites `cairn_collections` and `cairn_fields` as they stand at `version`.
+fn write_id_tables(conn: &Connection, chain: &Chain, version: u32) -> Result<()> {
+    // For each id: the version that added it, the last version up to `version` that has it,
+    // and its name or path there.
+    let mut collections: BTreeMap<CollectionId, (u32, u32, String)> = BTreeMap::new();
+    let mut fields: BTreeMap<(CollectionId, FieldId), (u32, u32, String, &'static str)> =
+        BTreeMap::new();
+    for v in 1..=version {
+        let ids = chain.version_ids(v);
+        let schema = chain.schema(v);
+        for (name, &id) in &ids.collections {
+            let entry = collections.entry(id).or_insert((v, v, name.clone()));
+            entry.1 = v;
+            for (path, &fid) in &ids.fields[&id] {
+                let ty = schema.collections[name].fields[path].ty.name();
+                let entry = fields.entry((id, fid)).or_insert((v, v, path.clone(), ty));
+                entry.1 = v;
+                entry.2.clone_from(path);
+            }
+        }
+    }
+    let removed = |last: u32| (last < version).then_some(last + 1);
+    conn.execute("DELETE FROM cairn_collections", [])?;
+    conn.execute("DELETE FROM cairn_fields", [])?;
+    for (id, (added, last, name)) in collections {
+        conn.execute(
+            "INSERT INTO cairn_collections (collection, name, added, removed) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, added, removed(last)],
+        )?;
+    }
+    for ((id, fid), (added, last, path, ty)) in fields {
+        conn.execute(
+            "INSERT INTO cairn_fields (collection, field, path, type, added, removed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, fid, path, ty, added, removed(last)],
+        )?;
+    }
+    Ok(())
+}
+
+/// The declared indexes of a version: name to `CREATE INDEX` statement.
+fn index_names(chain: &Chain, version: u32) -> BTreeMap<String, String> {
+    let ids = chain.version_ids(version);
+    let mut out = BTreeMap::new();
+    for (name, def) in &chain.schema(version).collections {
+        let id = ids.collections[name];
+        for index in &def.indexes {
+            let fields: Vec<FieldId> = index.iter().map(|p| ids.fields[&id][p]).collect();
+            out.insert(
+                storage::index_name(id, &fields),
+                storage::create_index(id, &fields),
+            );
+        }
+    }
+    out
+}
+
+/// Puts `value` at a dotted `path` in a record's nested maps.
+fn place(values: &mut BTreeMap<String, Value>, path: &str, value: Value) {
+    match path.split_once('.') {
+        None => {
+            values.insert(path.to_owned(), value);
+        }
+        Some((head, rest)) => {
+            let entry = values
+                .entry(head.to_owned())
+                .or_insert_with(|| Value::Object(BTreeMap::new()));
+            if let Value::Object(inner) = entry {
+                place(inner, rest, value);
+            }
+        }
+    }
+}
