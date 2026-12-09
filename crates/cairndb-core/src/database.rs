@@ -38,6 +38,7 @@ pub struct Database {
     pub(crate) dev: i64,
     pub(crate) held: u64,
     pub(crate) clock: (i64, i64),
+    pub(crate) query_options: crate::query::QueryOptions,
 }
 
 impl std::fmt::Debug for Database {
@@ -225,6 +226,7 @@ impl Database {
             dev,
             held: to_u64(held)?,
             clock: (0, 0),
+            query_options: crate::query::QueryOptions::default(),
         };
         db.version = u32::try_from(meta_i64(&db.conn, "schemaVersion")?)
             .map_err(|_| Error::new(ErrorKind::Storage, "a schema version beyond 32 bits"))?;

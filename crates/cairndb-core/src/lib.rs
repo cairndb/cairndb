@@ -34,6 +34,7 @@ mod derive;
 mod error;
 mod json;
 mod platform;
+mod query;
 mod schema;
 mod storage;
 mod typed;
@@ -43,6 +44,9 @@ mod write;
 pub use database::{Database, Location};
 pub use error::{Error, ErrorKind, Result};
 pub use platform::{DeviceId, Platform, TestPlatform};
+pub use query::{
+    Cursor, Explanation, Found, Query, QueryOptions, Read, SlowQuery, SlowQueryHandler,
+};
 pub use schema::{FieldType, ItemType, Schema};
 pub use value::{Decimal, Record, Value};
 pub use write::Transaction;

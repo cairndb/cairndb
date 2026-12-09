@@ -23,6 +23,9 @@
 //! ```
 
 pub use cairndb_core::{
+    Cursor, Explanation, Found, Query, QueryOptions, Read, SlowQuery, SlowQueryHandler,
+};
+pub use cairndb_core::{
     Database, Decimal, DeviceId, Error, ErrorKind, FieldType, ItemType, Location, Platform, Record,
     Result, Schema, TestPlatform, Transaction, Value,
 };

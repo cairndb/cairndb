@@ -31,6 +31,10 @@ pub enum ErrorKind {
     NotSupported,
     /// SQLite or the platform's storage failed (proposed name; not yet in the spec).
     Storage,
+    /// A query's shape is wrong, or it does not fit the schema (`spec/query.md` section 12).
+    InvalidQuery,
+    /// `requireIndex` is on and no index is usable for a query (`spec/query.md` section 10.3).
+    NoIndex,
 }
 
 impl ErrorKind {
@@ -49,6 +53,8 @@ impl ErrorKind {
             Self::CounterOverflow => "counterOverflow",
             Self::NotSupported => "notSupported",
             Self::Storage => "storage",
+            Self::InvalidQuery => "invalidQuery",
+            Self::NoIndex => "noIndex",
         }
     }
 }
