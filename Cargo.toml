@@ -19,8 +19,9 @@ cairndb-core = { path = "crates/cairndb-core", version = "=0.0.0" }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["cache"] }
 # SHA-256 for schema hashes and transaction digests.
 sha2 = { version = "=0.11.3", default-features = false }
-# Parsing schemas and the test vectors.
-serde_json = "=1.0.157"
+# Parsing schemas, exports and the test vectors. `arbitrary_precision` keeps each number's text, so
+# that whole numbers beyond 64 bits are read exactly or refused, never rounded.
+serde_json = { version = "=1.0.157", features = ["arbitrary_precision"] }
 # Secure random bytes for device ids and generated keys (native builds of the facade).
 getrandom = "=0.4.4"
 

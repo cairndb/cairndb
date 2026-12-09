@@ -26,12 +26,17 @@
 
 pub use cairndb_core::{
     ApplyReport, Conflicts, Cursor, CustomInput, Database, Decimal, DeleteConflict, Deletion,
-    DeviceId, Entry, Error, ErrorKind, Explanation, FieldConflict, FieldType, Found, HistoryChange,
-    HistoryEntry, HistoryKind, ItemType, LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate,
-    Location, Platform, QuarantineReport, Query, QueryOptions, Read, Record, Result, RuleFailure,
-    RuleFunction, Schema, SlowQuery, SlowQueryHandler, TestPlatform, Transaction, Value, Version,
-    WriteId,
+    DeviceId, EXPORT_FORMAT, Entry, Error, ErrorKind, Explanation, FieldConflict, FieldType, Found,
+    HistoryChange, HistoryEntry, HistoryKind, ImportReport, ItemType, LiveChange, LiveEvent,
+    LiveQuery, LiveResult, LiveUpdate, Location, LogCallback, LogEntry, LogLevel, Logger, Platform,
+    QuarantineReport, Query, QueryOptions, Read, Record, Result, RuleFailure, RuleFunction, Schema,
+    SlowQuery, SlowQueryHandler, Transaction, Value, Version, WriteId,
 };
+
+/// A platform for tests: a clock the test sets and random bytes that are **not** secure. Only
+/// with the `test-platform` feature, so that an app cannot use it by mistake.
+#[cfg(feature = "test-platform")]
+pub use cairndb_core::TestPlatform;
 
 #[cfg(not(target_family = "wasm"))]
 mod system;

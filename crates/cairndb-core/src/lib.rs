@@ -3,7 +3,7 @@
 //! It opens and creates databases, checks schemas and moves a database through its schema
 //! versions, and inserts, changes, deletes and reads records in transactions. Every write goes
 //! into the change log and, in the same SQLite transaction, into the record tables, as
-//! `spec/storage.md` (storage format 1) lays them out. Devices exchange log entries and merge
+//! `spec/storage.md` (storage format 2) lays them out. Devices exchange log entries and merge
 //! them by the rules of `spec/merge-rules.md`: conflicts, their resolution, delete conflicts
 //! and history. Queries and live queries follow `spec/query.md`.
 //!
@@ -29,13 +29,20 @@
 //! # Ok::<(), cairndb_core::Error>(())
 //! ```
 
+mod bulk;
 mod cbor;
 mod chain;
+mod copies;
 mod database;
+mod delete_database;
 mod derive;
 mod error;
+mod export;
+mod format;
 mod json;
 mod live;
+mod local;
+mod log;
 mod merge;
 mod platform;
 mod query;
@@ -47,7 +54,9 @@ mod write;
 
 pub use database::{Database, Location};
 pub use error::{Error, ErrorKind, Result};
+pub use export::{EXPORT_FORMAT, ImportReport};
 pub use live::{LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate};
+pub use log::{LogCallback, LogEntry, LogLevel, Logger};
 pub use merge::WriteId;
 pub use merge::conflicts::{Conflicts, DeleteConflict, Deletion, FieldConflict};
 pub use merge::custom::{CustomInput, RuleFailure, RuleFunction, Version};

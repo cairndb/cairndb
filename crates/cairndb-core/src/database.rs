@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::types::Value as SqlValue;
@@ -12,11 +12,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::chain::{Chain, CollectionId, FieldId};
 use crate::derive;
 use crate::error::{Error, ErrorKind, Result, err};
+use crate::local::LocalDevice;
+use crate::log::LogLevel;
 use crate::merge::custom::{RuleFailure, RuleFunction};
 use crate::merge::quarantine::{self, QuarantineReport};
 use crate::platform::{DeviceId, Platform};
 use crate::schema::{CollectionDef, Schema};
-use crate::storage::{self, CREATE_TABLES, FORMAT};
+use crate::storage::{self, CREATE_TABLES};
 use crate::typed::column_to_value;
 use crate::value::{Record, Value};
 
@@ -51,6 +53,12 @@ pub struct Database {
     pub(crate) query_options: crate::query::QueryOptions,
     /// The live queries subscribed (`spec/query.md` section 11).
     pub(crate) live: crate::live::Live,
+    /// The database's name, as the app gave it when opening.
+    pub(crate) name: String,
+    /// The database file, or `None` in memory.
+    pub(crate) path: Option<PathBuf>,
+    /// The device id of local-only collections (`spec/storage.md` section 4.7).
+    pub(crate) local: LocalDevice,
 }
 
 impl std::fmt::Debug for Database {
@@ -139,7 +147,7 @@ fn meta(conn: &Connection, name: &str) -> Result<Option<SqlValue>> {
         .optional()?)
 }
 
-fn meta_i64(conn: &Connection, name: &str) -> Result<i64> {
+pub(crate) fn meta_i64(conn: &Connection, name: &str) -> Result<i64> {
     match meta(conn, name)? {
         Some(SqlValue::Integer(n)) => Ok(n),
         _ => err(
@@ -198,25 +206,32 @@ impl Database {
             Location::Memory => Connection::open_in_memory()?,
             Location::File(path) => Connection::open(path)?,
         };
+        // A database file open in another connection is refused at once, not waited for
+        // (`spec/data-model.md` section 2).
+        conn.busy_timeout(std::time::Duration::ZERO)?;
         // Exclusive locking first, before any read: WAL on the web needs it.
         conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
-        let exists: i64 = conn.query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'cairn_meta'",
-            [],
-            |r| r.get(0),
-        )?;
+        let exists: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'cairn_meta'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| {
+                let e = Error::from(e);
+                if e.kind() == ErrorKind::DatabaseLocked {
+                    Error::new(
+                        ErrorKind::DatabaseLocked,
+                        "the database is open in another connection",
+                    )
+                } else {
+                    e
+                }
+            })?;
         if exists == 0 {
             create(&conn, name, platform.as_ref())?;
         }
-        let format = meta_i64(&conn, "format")?;
-        if format > FORMAT {
-            return err(
-                ErrorKind::FormatTooNew,
-                format!(
-                    "the database uses storage format {format}; this version of CairnDB knows up to {FORMAT}"
-                ),
-            );
-        }
+        crate::format::check_and_upgrade(&conn, platform.as_ref(), name)?;
         // WAL only once the format is known, so a newer file is refused untouched.
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         check_held_versions(&conn, &chain)?;
@@ -229,6 +244,7 @@ impl Database {
         let device: DeviceId = device
             .try_into()
             .map_err(|_| Error::new(ErrorKind::Storage, "a device id that is not 16 bytes"))?;
+        let local = LocalDevice::load(&conn)?;
         let mut db = Self {
             conn,
             platform,
@@ -243,6 +259,12 @@ impl Database {
             quarantine_reports: Vec::new(),
             query_options: crate::query::QueryOptions::default(),
             live: crate::live::Live::default(),
+            name: name.to_owned(),
+            path: match location {
+                Location::Memory => None,
+                Location::File(path) => Some(path.to_owned()),
+            },
+            local,
         };
         db.version = u32::try_from(meta_i64(&db.conn, "schemaVersion")?)
             .map_err(|_| Error::new(ErrorKind::Storage, "a schema version beyond 32 bits"))?;
@@ -254,6 +276,9 @@ impl Database {
         for version in db.version + 1..=db.chain.newest() {
             db.move_to(version)?;
         }
+        db.log(LogLevel::Info, "opened", |_| {
+            format!("opened at schema version {}", db.version)
+        });
         Ok(db)
     }
 
@@ -314,7 +339,7 @@ impl Database {
     pub fn version_vector(&self) -> Result<BTreeMap<DeviceId, u64>> {
         let mut statement = self
             .conn
-            .prepare("SELECT id, held FROM cairn_devices WHERE held > 0")?;
+            .prepare("SELECT id, held FROM cairn_devices WHERE held > 0 AND local = 0")?;
         let rows =
             statement.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
         let mut out = BTreeMap::new();
@@ -497,6 +522,7 @@ impl Database {
             self.dev = dev;
             self.held = 0;
         }
+        self.log_move(version, set_aside.count);
         if set_aside.count > 0 {
             self.quarantine_reports.push(QuarantineReport {
                 version,
@@ -505,6 +531,19 @@ impl Database {
             });
         }
         Ok(())
+    }
+
+    fn log_move(&self, version: u32, set_aside: usize) {
+        self.log(LogLevel::Info, "schemaMoved", |_| {
+            format!("moved to schema version {version}")
+        });
+        if set_aside > 0 {
+            self.log(LogLevel::Warn, "quarantined", |_| {
+                format!(
+                    "set aside {set_aside} transactions made under another schema version {version}"
+                )
+            });
+        }
     }
 
     /// Computes again, after a move from `old_version`, every record whose result can change
@@ -540,7 +579,7 @@ impl Database {
     /// Adds a new device id for this device, with write number 0 recorded, inside the caller's
     /// SQLite transaction (`spec/storage.md` section 4.5). The caller switches to it once the
     /// transaction commits.
-    fn new_device_row(&self) -> Result<(DeviceId, i64)> {
+    pub(crate) fn new_device_row(&self) -> Result<(DeviceId, i64)> {
         let mut device: DeviceId = [0; 16];
         self.platform.fill_random(&mut device)?;
         self.conn.execute(
@@ -566,6 +605,9 @@ impl Database {
         self.device = device;
         self.dev = dev;
         self.held = 0;
+        self.log(LogLevel::Warn, "copied", |_| {
+            "the database was copied or restored: it took a new device id".to_owned()
+        });
         Ok(())
     }
 }
@@ -580,12 +622,13 @@ fn create(conn: &Connection, name: &str, platform: &dyn Platform) -> Result<()> 
         "INSERT INTO cairn_devices (dev, id, held) VALUES (1, ?1, 0)",
         [device.to_vec()],
     )?;
-    set_meta(conn, "format", FORMAT)?;
+    set_meta(conn, "format", storage::FORMAT)?;
     set_meta(conn, "database", name)?;
     set_meta(conn, "device", 1)?;
     set_meta(conn, "clockWall", 0)?;
     set_meta(conn, "clockCount", 0)?;
     set_meta(conn, "schemaVersion", 0)?;
+    crate::local::add_local_device(conn, platform)?;
     platform.store_write_number(&device, 0)?;
     tx.commit()
 }
@@ -681,7 +724,7 @@ fn index_names(chain: &Chain, version: u32) -> BTreeMap<String, String> {
 }
 
 /// Puts `value` at a dotted `path` in a record's nested maps.
-fn place(values: &mut BTreeMap<String, Value>, path: &str, value: Value) {
+pub(crate) fn place(values: &mut BTreeMap<String, Value>, path: &str, value: Value) {
     match path.split_once('.') {
         None => {
             values.insert(path.to_owned(), value);

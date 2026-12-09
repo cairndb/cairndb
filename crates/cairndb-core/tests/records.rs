@@ -825,8 +825,9 @@ fn a_copied_database_takes_a_new_device_id() {
     db.close().unwrap();
     let txn_saw: Vec<u8> = sql(&path)
         .query_row(
-            "SELECT saw FROM cairn_transactions WHERE first = 1 AND dev = 2",
-            [],
+            "SELECT saw FROM cairn_transactions
+             WHERE first = 1 AND dev = (SELECT dev FROM cairn_devices WHERE id = ?1)",
+            [new.to_vec()],
             |r| r.get(0),
         )
         .unwrap();
@@ -866,6 +867,21 @@ impl Platform for FailingPlatform {
             ));
         }
         self.0.store_write_number(device, number)
+    }
+    fn compare_and_set_write_number(
+        &self,
+        device: &cairndb_core::DeviceId,
+        expected: u64,
+        number: u64,
+    ) -> cairndb_core::Result<bool> {
+        if number > 0 {
+            return Err(cairndb_core::Error::new(
+                ErrorKind::Storage,
+                "the disk is full",
+            ));
+        }
+        self.0
+            .compare_and_set_write_number(device, expected, number)
     }
 }
 
@@ -944,7 +960,7 @@ fn opening_checks_the_list_of_schema_versions() {
     assert_eq!(db.schema_version(), 2);
     db.close().unwrap();
     sql(&path)
-        .execute("UPDATE cairn_meta SET value = 2 WHERE name = 'format'", [])
+        .execute("UPDATE cairn_meta SET value = 3 WHERE name = 'format'", [])
         .unwrap();
     let v1 = items_schema(1, &json!({ "id": { "type": "string" } }));
     let v2 = items_schema(

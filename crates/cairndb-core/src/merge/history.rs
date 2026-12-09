@@ -1,7 +1,7 @@
 //! A record's history, read from the change log, and restoring a value from it
 //! (`spec/data-model.md` section 8, `spec/storage.md` section 12).
 //!
-//! In storage format 1 nothing is removed from the log: the collection's history setting only
+//! In storage formats 1 and 2 nothing is removed from the log: the collection's history setting only
 //! decides which writes history reads return. Writes it leaves out are **expired**; they stay
 //! in the log, are sent to other devices, and merging uses them like any other write
 //! (`spec/storage.md` section 12.2).

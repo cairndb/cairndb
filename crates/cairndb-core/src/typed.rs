@@ -136,7 +136,7 @@ fn exact_float(i: i64) -> Option<f64> {
 
 /// The 64-bit integer equal to `f`, if `f` is whole and in range.
 #[allow(clippy::cast_possible_truncation)]
-fn exact_integer(f: f64) -> Option<i64> {
+pub(crate) fn exact_integer(f: f64) -> Option<i64> {
     // 2^63 as a float; every whole float below it in magnitude fits.
     const LIMIT: f64 = 9_223_372_036_854_775_808.0;
     (f.is_finite() && f.fract() == 0.0 && (-LIMIT..LIMIT).contains(&f)).then_some(f as i64)
@@ -171,6 +171,10 @@ fn scalar(value: &Value, ty: ItemType, path: &str) -> Result<FieldValue> {
                 format!("{path}: {i} has no exact 64-bit float"),
             ),
         },
+        (ItemType::Number, Value::Decimal(d)) if d.scale() == 0 => err(
+            ErrorKind::InvalidValue,
+            format!("{path}: {} has no exact 64-bit float", d.units()),
+        ),
         (ItemType::Integer | ItemType::Date, Value::Integer(i)) => Ok(FieldValue::Int(*i)),
         (ItemType::Integer | ItemType::Date, Value::Number(n)) => match exact_integer(*n) {
             Some(i) => Ok(FieldValue::Int(i)),

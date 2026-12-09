@@ -1,7 +1,7 @@
 # Data model
 
 - **Status:** draft (phase 0)
-- **Covers:** databases, collections, schemas, records, keys, field types, deletion, history, schema changes, errors.
+- **Covers:** databases, collections, schemas, records, keys, field types, deletion, history, schema changes, errors, upsert and bulk writes, export and import, logging.
 - **Related:** [merge-rules.md](merge-rules.md) (what happens when devices change the same data), [migrations.md](migrations.md) (transforming records when the schema changes), [ADR 0005](../decisions/0005-field-merge-rules.md).
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119). Each rule that can be tested has a case in [`vectors/merge/`](vectors/merge/).
@@ -23,6 +23,10 @@ A database holds collections. It has:
 
 The app gives the name each time it opens the database. A name not of this form fails with `invalidValue`. The name is recorded when the database is created and never changes; a later opening does not compare the name it gives with the recorded one.
 
+An app MAY open several databases at once. Each is independent: it has its own file, device id, schema versions, write numbers and sync. A database file is open in one connection at a time: opening it while it is open elsewhere, in the same process or another, fails at once with `databaseLocked`, without waiting.
+
+**Deleting a database** removes this device's copy: the database file, the files SQLite keeps beside it, and the platform's record of its write numbers ([storage.md section 4.5](storage.md#45-a-copied-or-restored-database)). Other devices keep their copies. An open database is closed and deleted; a closed one is deleted by its location, without opening it, so a database that cannot be opened can still be deleted. Deleting fails with `databaseLocked` while the database is open elsewhere, and with `invalidValue`, changing nothing, if the file is not a CairnDB database. A location with no database is nothing to delete. Opening the location again creates a new, empty database with a new device id.
+
 ## 3. Collection
 
 A collection holds records of one shape. It has:
@@ -33,11 +37,22 @@ A collection holds records of one shape. It has:
 - an optional default merge rule (`conflicts`) for its fields;
 - a **delete rule** (`onDelete`): `keepBoth` (the default), `editWins` or `deleteWins` ([merge-rules.md section 8](merge-rules.md#8-deleted-on-one-device-edited-on-another));
 - a **history** setting (section 8);
-- optional **indexes** (`indexes`), lists of field paths that queries use ([query.md section 10](query.md#10-indexes)).
+- optional **indexes** (`indexes`), lists of field paths that queries use ([query.md section 10](query.md#10-indexes));
+- an optional **local** setting (`local`): `true` makes the collection local-only (section 3.1). The default is `false`.
 
 A schema that breaks a rule of this document or of [query.md section 10.1](query.md#101-declaring-indexes), such as a name, type, primary key or index that is not allowed, MUST be rejected with `invalidSchema`, and nothing in it is applied. A change from one valid schema to another that section 9 does not allow fails with `schemaChangeNotAllowed` instead.
 
 A write, read or query that names a collection the device's current schema does not have fails with `invalidValue`.
+
+### 3.1 Local-only collections
+
+A collection with `local: true` is **local-only**: its records stay on the device that wrote them and never sync. It suits data that belongs to one device, such as its settings, drafts or a cache.
+
+- Its records are written, read, queried, merged and kept in history like any others, but its writes are never sent to other devices, and a device never takes in another device's write to it ([storage.md section 4.7](storage.md#47-local-only-collections)).
+- One transaction MAY write to local-only and other collections. It is still stored whole or not at all, and only its writes to the other collections are sent.
+- `local` is `true` or `false`; any other value is rejected with `invalidSchema`. It cannot change between schema versions (section 9.1): to move data between a local-only collection and another, add a new collection and copy the records with ordinary writes.
+- Exports include local-only collections (section 12).
+- History shows a local-only record's writes as made by the device's local id, a second device id that never leaves the device ([storage.md section 4.7](storage.md#47-local-only-collections)).
 
 ## 4. Record
 
@@ -161,7 +176,7 @@ History is part of the record: it syncs with it, and every device that holds the
 
 The default is `{ days: 90 }`. *n* is a whole number from 1 up; any other setting is rejected with `invalidSchema`.
 
-The setting decides what history reads return. Entries it does not keep are **expired**: history reads leave them out. Merging may still need an expired entry, because a write made at the same time on another device can arrive later, so the setting does not remove anything from storage. [storage.md section 12](storage.md#12-history) says when entries may be removed: in format 1, never. Removal comes with the sync protocol in phase 2, and only for entries that no write still to arrive can need ([ADR 0009](../decisions/0009-format-1-keeps-the-whole-log.md)). Whatever the setting, the values an open conflict refers to (its base and its versions, [merge-rules.md section 6](merge-rules.md#6-conflicts)) stay readable through the conflict until it is resolved.
+The setting decides what history reads return. Entries it does not keep are **expired**: history reads leave them out. Merging may still need an expired entry, because a write made at the same time on another device can arrive later, so the setting does not remove anything from storage. [storage.md section 12](storage.md#12-history) says when entries may be removed: in formats 1 and 2, never. Removal comes with the sync protocol in phase 2, and only for entries that no write still to arrive can need ([ADR 0009](../decisions/0009-format-1-keeps-the-whole-log.md)). Whatever the setting, the values an open conflict refers to (its base and its versions, [merge-rules.md section 6](merge-rules.md#6-conflicts)) stay readable through the conflict until it is resolved.
 
 ### 8.3 Restoring a value
 
@@ -196,7 +211,8 @@ These changes MUST be rejected with `schemaChangeNotAllowed`:
 - changing a field's type;
 - making an optional field required;
 - changing a field's rule to or from `text`, `counter` or `set`, which are bound to how the data is stored. Add a new field and move the data instead;
-- changing the primary key field.
+- changing the primary key field;
+- changing a collection's `local` setting (section 3.1).
 
 To change a field's type, add a new field and fill it from the old one with a migration (section 9.5). A migration cannot fill a counter or a set ([migrations.md section 8](migrations.md#8-limits)); the app moves such data with ordinary writes.
 
@@ -234,15 +250,79 @@ A collection in a schema version MAY have a `migrate` list: steps that set field
 
 Every binding reports these names, so apps can tell errors apart in any language. Errors of storage and sync are in [storage.md section 14](storage.md#14-errors), errors of queries in [query.md section 12](query.md#12-errors), and `migrationFailed` in [migrations.md section 4.4](migrations.md#44-when-a-function-fails).
 
+Every error carries four things, and bindings MUST pass all four on:
+
+- its **name**, from these tables;
+- a **message** for people, saying what was wrong and where. It MAY quote keys and values, so logs leave it out by default (section 13);
+- a short **hint** for people on how to fix it, one per name;
+- a **docs anchor**: `errors#` and the name in lower case, with a hyphen before each word that started with a capital (`errors#invalid-value` for `invalidValue`). It names the error's section on the error page of the documentation.
+
 | Error | When |
 |---|---|
 | `invalidSchema` | A schema breaks a rule of this document (section 3). |
 | `schemaChangeNotAllowed` | A change between schema versions that section 9.1 does not allow. |
 | `notSupported` | A schema uses something this version of CairnDB does not offer yet: a `text` field (section 6.2). |
-| `invalidValue` | A value or a key does not fit its field (sections 5 and 6.2); a write names a field the schema does not have, gives a field twice, gives no field at all, or changes the primary key; an update or restore gives a counter or a set, or an insert gives one `null` (sections 4, 5, 6.3, 6.4, 6.5 and 8.3); a write, read or query names a collection the schema does not have (section 3); a database name is not of the form of section 2. |
+| `invalidValue` | A value or a key does not fit its field (sections 5 and 6.2); a write names a field the schema does not have, gives a field twice, gives no field at all, or changes the primary key; an update or restore gives a counter or a set, or an insert gives one `null` (sections 4, 5, 6.3, 6.4, 6.5 and 8.3); a write, read or query names a collection the schema does not have (section 3); a database name is not of the form of section 2; an upsert gives no key (section 11); an import's input is not an export of collections the schema has (section 12); a database to delete is not a CairnDB database (section 2). |
 | `required` | A write leaves a `required` field without a value (section 6.1). |
 | `exists` | An insert gives a key the device already holds as a live record (section 5). |
 | `notFound` | An update, delete, counter addition, set addition or removal, or restore names a record that does not exist (deleted or never made); or a restore names a write that did not set that field of that record (section 8.3). A record kept by an open delete conflict exists. |
 | `counterOverflow` | A device's own counter total would leave 64 bits (section 6.5). |
 | `noConflict` | `resolve` or `resolveDelete` finds no open conflict to resolve on this device ([merge-rules.md sections 7 and 8](merge-rules.md#7-resolving-a-conflict)). |
+| `databaseLocked` | A database is opened or deleted while it is open in another connection (section 2). |
 | `storage` | The database file or the platform failed: SQLite reported an error, the platform's storage could not be read or written, or the file does not hold what the core wrote. The message says what failed. |
+
+## 11. Upsert and bulk writes
+
+- An **upsert** takes a record with its key. If the device holds no live record with that key, it is an insert (section 5). Otherwise it is an update of the fields the record gives (section 6.3): fields it leaves out keep their values, and a counter or a set in it fails with `invalidValue`, as in any update. An upsert without a key fails with `invalidValue`. An upsert that gives only the key of a live record writes nothing.
+- A **bulk insert, upsert or delete** takes a list of records (of keys, for a delete) and makes one write per item, in list order, in one transaction. Each item has its own result: its key, or the error that left it out.
+  - An item that fails a check (`invalidValue`, `required`, `exists`, `notFound`, `counterOverflow`) is left out, and the others go on. Each item is checked against the state the items before it left, so a key given twice in one bulk insert fails the second time with `exists`.
+  - The items that pass are stored together, as one transaction.
+  - A failure of the storage itself (`storage`, `storageFull`) fails the whole call, and nothing is stored.
+  - Inside a larger transaction, the items are part of it, and an item left out does not stop the transaction from committing.
+
+## 12. Export and import
+
+An **export** writes the records of a database, or of the collections the app chooses, as text that other programs can read. An **import** reads an export into a database. They move data between databases and apps. An export is not a backup: it holds each record's current values, not its history, conflicts or change log.
+
+An export is UTF-8 text in JSON Lines form: one JSON object per line, written as canonical JSON ([storage.md section 6.3](storage.md#63-canonical-json)), each line ended by a line feed.
+
+1. The first line is the **header**, with:
+   - `cairndbExport`: the export format, `1`;
+   - `database`: the database name;
+   - `schemaVersion`: the schema version the device ran;
+   - `collections`: the names of the exported collections, sorted by code point.
+2. Then comes one line per **record**: the header's collections in order, and each collection's records sorted by key, byte by byte. A record line has:
+   - `collection`: the collection's name;
+   - `key`: the record's key;
+   - `values`: the record's fields that have a value, except the primary key, with nested objects as objects.
+
+Each value is written in its field's form:
+
+- `string` and `boolean` as JSON strings and booleans;
+- `number` as [storage.md section 6.3](storage.md#63-canonical-json) writes numbers;
+- `integer` and `date` as exact whole numbers;
+- `bytes` as standard base64 with padding;
+- `array` as a JSON array, a set's values in set order;
+- `counter` as an exact decimal string with exactly as many decimal places as its scale (`"12.50"` at scale 2, `"7"` at scale 0).
+
+A field in conflict is exported with the value it shows ([merge-rules.md section 6](merge-rules.md#6-conflicts)). Deleted records are left out; a record kept by an open delete conflict exists and is exported. Local-only collections are exported like the others. For example:
+
+```
+{"cairndbExport":1,"collections":["notes"],"database":"shop","schemaVersion":2}
+{"collection":"notes","key":"n1","values":{"pinned":true,"stars":"4.5","title":"Hello"}}
+```
+
+An import:
+
+- inserts each record (section 5) into the collection of the same name in the database's current schema, checking it like any insert. Fields are matched by name, so the schema may differ from the exporting database's as long as each record fits it. A `number` is read as the float its text gives, as written by section 6.3 of storage.md (`1152921504606847000` is 2⁶⁰), and a counter's value is the insert's starting amount. `values` MAY give the primary key, but only with the value of `key`;
+- is one transaction: if any line fails, nothing is stored. The error's message names the line (`line 7: …`);
+- fails with `invalidValue` if the first line is not a header, the header lists a collection the schema does not have, or a line is not JSON or not a record of a listed collection; with `formatTooNew` if `cairndbExport` is higher than the newest export format the implementation knows; with `exists` if the database holds a live record with the key; and with the other errors of an insert. Blank lines are skipped.
+
+Imported records are new writes of the importing device, and sync like any others. Implementations SHOULD write and read exports as streams, so their size is not limited by memory.
+
+## 13. Logging
+
+Bindings let the app connect a **log callback**. The implementation sends it entries, each with a level (`error`, `warn`, `info` or `debug`), the database name, an event name and a message. The app chooses the most detailed level it wants.
+
+- Log entries MUST NOT hold record data: no values and no keys. Error messages, which can quote both, are left out, and an entry names only the error, unless the app turns record data on for its callback; then entries MAY hold error messages.
+- Event names are fixed words that apps can filter on, such as `opened`, `formatUpgraded`, `copied`, `deviceMoved`, `schemaMoved`, `quarantined`, `committed`, `applied`, `refused`, `writeFailed`, `exported`, `imported` and `deleted`.

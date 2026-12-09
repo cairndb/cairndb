@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Re-exports `TestPlatform`, a platform for tests whose random bytes are not secure.
+test-platform = []
+
 [dependencies]
 cairndb-core.workspace = true
 

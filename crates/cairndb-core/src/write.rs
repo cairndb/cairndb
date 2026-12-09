@@ -18,6 +18,7 @@ use crate::database::{Database, SqlTransaction, View, set_meta, write_number_to_
 use crate::derive;
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::live::Touched;
+use crate::log::{LogLevel, describe_error};
 use crate::merge::exchange::encode_transaction;
 use crate::platform::DeviceId;
 use crate::schema::{FieldDef, FieldType, Rule};
@@ -31,6 +32,16 @@ use crate::value::Value;
 pub(crate) const MAX_CLOCK_COUNT: i64 = 1 << 32;
 /// CBOR `null`: the value of an op 1 change that unsets a field.
 const NULL: [u8; 1] = [0xf6];
+/// An empty CBOR map: what a local-only transaction saw.
+const EMPTY_MAP: [u8; 1] = [0xa0];
+
+/// What [`Database::write`] changes once its transaction commits.
+struct Finished {
+    /// The new device id and `dev`, if the transaction moved to one (`spec/storage.md` 4.5).
+    moved: Option<(DeviceId, i64)>,
+    shared_last: u64,
+    local_last: u64,
+}
 
 /// One change of a write, before it is stored.
 pub(crate) struct Change {
@@ -40,6 +51,15 @@ pub(crate) struct Change {
     pub value: Vec<u8>,
 }
 
+/// The writes of a transaction under one device id.
+#[derive(Clone, Copy, Debug, Default)]
+struct Lane {
+    /// The row in `cairn_transactions`, once there is a write.
+    txn: Option<i64>,
+    /// How many writes it holds so far.
+    writes: u64,
+}
+
 /// An app transaction: several writes that are stored together or not at all.
 ///
 /// Get one from [`Database::write`]. Each write is checked against the database as the
@@ -47,10 +67,11 @@ pub(crate) struct Change {
 /// the whole transaction is rolled back.
 pub struct Transaction<'db> {
     pub(crate) db: &'db Database,
-    /// The transaction's row in `cairn_transactions`, once it has a write.
-    txn: Option<i64>,
-    /// How many writes it holds so far.
-    writes: u64,
+    /// Writes to collections that sync, under this device's id.
+    shared: Lane,
+    /// Writes to local-only collections, under the local id (`spec/storage.md` section 4.7).
+    /// Both are stored in one SQLite transaction, so they still commit together.
+    local: Lane,
     clock: (i64, i64),
     /// The first write that failed: a transaction with a failed write never commits.
     failed: Option<Error>,
@@ -61,7 +82,7 @@ pub struct Transaction<'db> {
 impl std::fmt::Debug for Transaction<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Transaction")
-            .field("writes", &self.writes)
+            .field("writes", &(self.shared.writes + self.local.writes))
             .finish_non_exhaustive()
     }
 }
@@ -77,16 +98,16 @@ impl Database {
         let tx = SqlTransaction::begin(&self.conn)?;
         let mut transaction = Transaction {
             db: self,
-            txn: None,
-            writes: 0,
+            shared: Lane::default(),
+            local: Lane::default(),
             clock: self.clock,
             failed: None,
             touched: Touched::default(),
         };
         let out = body(&mut transaction)?;
         let Transaction {
-            txn,
-            writes,
+            shared,
+            local,
             clock,
             failed,
             touched,
@@ -96,15 +117,112 @@ impl Database {
             // A write failed and the closure went on: nothing is stored.
             return Err(error);
         }
-        let Some(txn) = txn else {
+        if shared.txn.is_none() && local.txn.is_none() {
             tx.commit()?;
             return Ok(out);
+        }
+        let mut recorded = None;
+        let committed = self
+            .finish(shared, local, clock, &mut recorded)
+            .and_then(|done| {
+                tx.commit()?;
+                Ok(done)
+            });
+        let done = match committed {
+            Ok(done) => done,
+            Err(error) => {
+                if let Some(last) = recorded {
+                    // Give back the write numbers recorded for the failed commit, so the next
+                    // transaction need not move to a new device id (`spec/storage.md` 4.8).
+                    let _ =
+                        self.platform
+                            .compare_and_set_write_number(&self.device, last, self.held);
+                }
+                self.log(LogLevel::Error, "writeFailed", |data| {
+                    format!(
+                        "a transaction was rolled back: {}",
+                        describe_error(&error, data)
+                    )
+                });
+                return Err(error);
+            }
         };
-        let last = self.held + writes;
-        self.conn.execute(
-            "UPDATE cairn_transactions SET last = ?1 WHERE txn = ?2",
-            params![write_number_to_i64(last)?, txn],
-        )?;
+        if let Some((device, dev)) = done.moved {
+            self.device = device;
+            self.dev = dev;
+            self.log(LogLevel::Warn, "deviceMoved", |_| {
+                "another copy of this database used its write numbers: the transaction moved to a new device id"
+                    .to_owned()
+            });
+        }
+        self.held = done.shared_last;
+        self.local.held = done.local_last;
+        self.clock = clock;
+        self.log(LogLevel::Debug, "committed", |_| {
+            format!(
+                "committed a transaction of {} writes",
+                shared.writes + local.writes
+            )
+        });
+        self.notify_live(&touched);
+        Ok(out)
+    }
+
+    /// Completes the log rows of a transaction before it commits (`spec/storage.md` section
+    /// 9.1, step 4): each lane's `last` and digest, `held`, the clock, and the write-number
+    /// record, which may first move the shared lane to a new device id (section 4.5).
+    ///
+    /// `recorded` is set to the write number recorded for this device's id, once it is.
+    fn finish(
+        &self,
+        shared: Lane,
+        local: Lane,
+        clock: (i64, i64),
+        recorded: &mut Option<u64>,
+    ) -> Result<Finished> {
+        let mut done = Finished {
+            moved: None,
+            shared_last: self.held,
+            local_last: self.local.held,
+        };
+        if let Some(txn) = shared.txn {
+            let mut last = self.held + shared.writes;
+            self.conn.execute(
+                "UPDATE cairn_transactions SET last = ?1 WHERE txn = ?2",
+                params![write_number_to_i64(last)?, txn],
+            )?;
+            let mut dev = self.dev;
+            if self
+                .platform
+                .compare_and_set_write_number(&self.device, self.held, last)?
+            {
+                *recorded = Some(last);
+            } else {
+                // Another copy of this file used these write numbers.
+                let (device, new_dev) = self.move_transaction(txn, shared.writes)?;
+                done.moved = Some((device, new_dev));
+                dev = new_dev;
+                last = shared.writes;
+            }
+            self.seal(txn, dev, last)?;
+            done.shared_last = last;
+        }
+        if let Some(txn) = local.txn {
+            let last = self.local.held + local.writes;
+            self.conn.execute(
+                "UPDATE cairn_transactions SET last = ?1 WHERE txn = ?2",
+                params![write_number_to_i64(last)?, txn],
+            )?;
+            self.seal(txn, self.local.dev, last)?;
+            done.local_last = last;
+        }
+        set_meta(&self.conn, "clockWall", clock.0)?;
+        set_meta(&self.conn, "clockCount", clock.1)?;
+        Ok(done)
+    }
+
+    /// Stores a transaction's digest and its device's new `held`.
+    fn seal(&self, txn: i64, dev: i64, last: u64) -> Result<()> {
         let digest = Sha256::digest(encode_transaction(&self.conn, txn)?);
         self.conn.execute(
             "UPDATE cairn_transactions SET digest = ?1 WHERE txn = ?2",
@@ -112,16 +230,9 @@ impl Database {
         )?;
         self.conn.execute(
             "UPDATE cairn_devices SET held = ?1 WHERE dev = ?2",
-            params![write_number_to_i64(last)?, self.dev],
+            params![write_number_to_i64(last)?, dev],
         )?;
-        set_meta(&self.conn, "clockWall", clock.0)?;
-        set_meta(&self.conn, "clockCount", clock.1)?;
-        self.platform.store_write_number(&self.device, last)?;
-        tx.commit()?;
-        self.held = last;
-        self.clock = clock;
-        self.notify_live(&touched);
-        Ok(out)
+        Ok(())
     }
 
     /// Inserts a record in its own transaction and returns its key.
@@ -216,10 +327,15 @@ impl Database {
     /// What a new transaction saw: the version vector without this device, as deterministic
     /// CBOR (`spec/storage.md` section 5.4).
     fn saw(&self) -> Result<Vec<u8>> {
+        self.saw_excluding(&self.device)
+    }
+
+    /// The version vector without `device`, as deterministic CBOR.
+    pub(crate) fn saw_excluding(&self, device: &DeviceId) -> Result<Vec<u8>> {
         let vector: Vec<(DeviceId, u64)> = self
             .version_vector()?
             .into_iter()
-            .filter(|(id, _)| *id != self.device)
+            .filter(|(id, _)| id != device)
             .collect();
         let mut e = Encoder::new();
         e.map(vector.len());
@@ -319,6 +435,11 @@ fn uuid_v7(db: &Database) -> Result<String> {
 }
 
 impl Transaction<'_> {
+    /// How many writes the transaction holds so far, under both ids.
+    pub(crate) fn write_count(&self) -> u64 {
+        self.shared.writes + self.local.writes
+    }
+
     /// Remembers the first failed write, so the transaction cannot commit after it.
     pub(crate) fn guard<T>(&mut self, result: Result<T>) -> Result<T> {
         if let Err(e) = &result {
@@ -454,35 +575,43 @@ impl Transaction<'_> {
         };
         let (wall, count) = self.tick();
         let db = self.db;
-        let txn = if let Some(txn) = self.txn {
+        let local = view.def.local;
+        let (dev, held, lane) = if local {
+            (db.local.dev, db.local.held, &mut self.local)
+        } else {
+            (db.dev, db.held, &mut self.shared)
+        };
+        let txn = if let Some(txn) = lane.txn {
             txn
         } else {
-            // `last` and the digest are set when the transaction commits.
-            let first = write_number_to_i64(db.held + 1)?;
+            // `last` and the digest are set when the transaction commits. A local-only
+            // transaction saw no other device: it is never sent (`spec/storage.md` 4.7).
+            let first = write_number_to_i64(held + 1)?;
+            let saw = if local { EMPTY_MAP.to_vec() } else { db.saw()? };
             db.conn.execute(
                 "INSERT INTO cairn_transactions (dev, first, last, saw, schema, hash, digest)
                  VALUES (?1, ?2, ?2, ?3, ?4, ?5, x'')",
                 params![
-                    db.dev,
+                    dev,
                     first,
-                    db.saw()?,
+                    saw,
                     db.version,
                     db.chain.hash(db.version).to_vec()
                 ],
             )?;
             let txn = db.conn.last_insert_rowid();
-            self.txn = Some(txn);
+            lane.txn = Some(txn);
             txn
         };
-        self.writes += 1;
-        let number = write_number_to_i64(db.held + self.writes)?;
+        lane.writes += 1;
+        let number = write_number_to_i64(held + lane.writes)?;
         db.conn
             .prepare_cached(
                 "INSERT INTO cairn_writes (dev, number, txn, wall, count, kind, collection, key, onDelete)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?
             .execute(params![
-                db.dev,
+                dev,
                 number,
                 txn,
                 wall,
@@ -504,7 +633,7 @@ impl Transaction<'_> {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?
                 .execute(params![
-                    db.dev,
+                    dev,
                     number,
                     change.field,
                     change.op,
@@ -556,7 +685,7 @@ impl Transaction<'_> {
     /// - `exists` if a live record has the key;
     /// - `required` if a required field gets no value;
     /// - `counterOverflow` if a counter's starting amount does not fit 64 bits.
-    fn insert_unguarded(
+    pub(crate) fn insert_unguarded(
         &mut self,
         collection: &str,
         record: &BTreeMap<String, Value>,
@@ -664,7 +793,7 @@ impl Transaction<'_> {
     /// - `invalidValue` if a value does not fit its field, a field is unknown, the primary key,
     ///   a counter or a set is given, or `values` is empty;
     /// - `required` if a required field is unset.
-    fn update_unguarded(
+    pub(crate) fn update_unguarded(
         &mut self,
         collection: &str,
         key: &str,
@@ -723,7 +852,7 @@ impl Transaction<'_> {
     /// # Errors
     ///
     /// `notFound` if there is no such record.
-    fn delete_unguarded(&mut self, collection: &str, key: &str) -> Result<()> {
+    pub(crate) fn delete_unguarded(&mut self, collection: &str, key: &str) -> Result<()> {
         let view = self.db.view(collection)?;
         self.must_exist(&view, key)?;
         self.push(&view, kind::DELETE, key, Vec::new())
@@ -763,7 +892,8 @@ impl Transaction<'_> {
         let units = counter_units(amount, def.scale, field)?;
         self.must_exist(&view, key)?;
         let totals = counter_totals(db, view.id, key, id)?;
-        let own = totals.get(&db.dev).copied().unwrap_or(0);
+        let own_dev = if view.def.local { db.local.dev } else { db.dev };
+        let own = totals.get(&own_dev).copied().unwrap_or(0);
         let new_own = own + i128::from(units);
         if i64::try_from(new_own).is_err() {
             return err(

@@ -33,15 +33,34 @@ pub enum Value {
 impl Value {
     /// Converts JSON without a schema: whole numbers that fit 64 bits become
     /// [`Value::Integer`], other numbers [`Value::Number`], `null` becomes [`Value::Null`].
+    ///
+    /// A whole number beyond 64 bits is never rounded (`spec/data-model.md` section 6.2): one
+    /// that a 64-bit float holds exactly becomes that [`Value::Number`]; any other becomes a
+    /// [`Value::Decimal`] with scale 0, which every field type refuses (or a NaN, refused too,
+    /// beyond 128 bits).
     #[must_use]
     pub fn from_json(json: &serde_json::Value) -> Self {
         match json {
             serde_json::Value::Null => Self::Null,
             serde_json::Value::Bool(b) => Self::Bool(*b),
-            serde_json::Value::Number(n) => match n.as_i64() {
-                Some(i) => Self::Integer(i),
-                None => Self::Number(n.as_f64().unwrap_or(f64::NAN)),
-            },
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    return Self::Integer(i);
+                }
+                let text = n.to_string();
+                let float = n.as_f64().unwrap_or(f64::NAN);
+                if text.contains(['.', 'e', 'E']) {
+                    return Self::Number(float);
+                }
+                // A whole number beyond 64 bits, as written: exact as a float, or refused.
+                if float.is_finite() && format!("{float:.0}") == text {
+                    return Self::Number(float);
+                }
+                match text.parse::<i128>() {
+                    Ok(units) => Self::Decimal(Decimal { units, scale: 0 }),
+                    Err(_) => Self::Number(f64::NAN),
+                }
+            }
             serde_json::Value::String(s) => Self::String(s.clone()),
             serde_json::Value::Array(items) => {
                 Self::Array(items.iter().map(Self::from_json).collect())
@@ -228,6 +247,25 @@ mod tests {
         ] {
             assert_eq!(Decimal::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn whole_json_numbers_beyond_64_bits_stay_exact() {
+        let exact: serde_json::Value = serde_json::from_str("9223372036854775808").unwrap();
+        assert_eq!(
+            Value::from_json(&exact),
+            Value::Number(9_223_372_036_854_775_808.0)
+        );
+        let inexact: serde_json::Value = serde_json::from_str("18446744073709551617").unwrap();
+        assert_eq!(
+            Value::from_json(&inexact),
+            Value::Decimal(Decimal::new(18_446_744_073_709_551_617, 0).unwrap())
+        );
+        let huge: serde_json::Value =
+            serde_json::from_str("1000000000000000000000000000000000000000001").unwrap();
+        assert!(matches!(Value::from_json(&huge), Value::Number(n) if n.is_nan()));
+        let max: serde_json::Value = serde_json::from_str("9223372036854775807").unwrap();
+        assert_eq!(Value::from_json(&max), Value::Integer(i64::MAX));
     }
 
     #[test]

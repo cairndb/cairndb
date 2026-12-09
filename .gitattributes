@@ -2,3 +2,4 @@
 *.png binary
 *.jpg binary
 *.wasm binary
+*.sqlite binary

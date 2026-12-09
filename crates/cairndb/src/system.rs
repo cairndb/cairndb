@@ -3,19 +3,22 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cairndb_core::{DeviceId, Error, ErrorKind, Platform, Result};
+use cairndb_core::{DeviceId, Error, ErrorKind, Logger, Platform, Result};
 
 /// The platform for native programs.
 ///
 /// Write-number records (`spec/storage.md` section 4.5) are kept as one small file per device
 /// id in `folder`. Choose a folder that is **not** copied, synced or backed up together with the
 /// database files, such as a per-machine application data folder: if it travelled with them, a
-/// copied database could not notice it was copied.
+/// copied database could not notice it was copied. Each record has a lock file beside it, so
+/// that copies of one database open in several processes update it one at a time.
 #[derive(Clone, Debug)]
 pub struct SystemPlatform {
     folder: PathBuf,
+    logger: Option<Arc<Logger>>,
 }
 
 impl SystemPlatform {
@@ -27,7 +30,17 @@ impl SystemPlatform {
     pub fn new(folder: impl Into<PathBuf>) -> Result<Self> {
         let folder = folder.into();
         std::fs::create_dir_all(&folder).map_err(|e| storage(&folder, &e))?;
-        Ok(Self { folder })
+        Ok(Self {
+            folder,
+            logger: None,
+        })
+    }
+
+    /// Sends the core's log entries to `logger`.
+    #[must_use]
+    pub fn with_logger(mut self, logger: Logger) -> Self {
+        self.logger = Some(Arc::new(logger));
+        self
     }
 
     fn file(&self, device: &DeviceId) -> PathBuf {
@@ -40,7 +53,22 @@ impl SystemPlatform {
 }
 
 fn storage(path: &Path, error: &std::io::Error) -> Error {
-    Error::new(ErrorKind::Storage, format!("{}: {error}", path.display()))
+    // A full disk is `storageFull`, as for the database itself (`spec/storage.md` 4.8).
+    let kind = if error.kind() == std::io::ErrorKind::StorageFull {
+        ErrorKind::StorageFull
+    } else {
+        ErrorKind::Storage
+    };
+    Error::new(kind, format!("{}: {error}", path.display()))
+}
+
+/// Removes a file; one that does not exist is not an error.
+fn remove(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(storage(path, &e)),
+    }
 }
 
 impl Platform for SystemPlatform {
@@ -79,12 +107,48 @@ impl Platform for SystemPlatform {
             .and_then(|()| file.sync_all())
             .map_err(|e| storage(&temporary, &e))?;
         drop(file);
+        // On Windows the rename can fail while another process has the record open for
+        // reading; the write then fails with `storage` and the transaction is rolled back.
         std::fs::rename(&temporary, &path).map_err(|e| storage(&path, &e))?;
         #[cfg(unix)]
         std::fs::File::open(&self.folder)
             .and_then(|folder| folder.sync_all())
             .map_err(|e| storage(&self.folder, &e))?;
         Ok(())
+    }
+
+    fn compare_and_set_write_number(
+        &self,
+        device: &DeviceId,
+        expected: u64,
+        number: u64,
+    ) -> Result<bool> {
+        // An exclusive lock on a file beside the record, held until `lock` is dropped, makes
+        // the read and the write one step for every process on this machine.
+        let path = self.file(device).with_extension("lock");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| storage(&path, &e))?;
+        lock.lock().map_err(|e| storage(&path, &e))?;
+        if self.load_write_number(device)? != Some(expected) {
+            return Ok(false);
+        }
+        self.store_write_number(device, number)?;
+        drop(lock);
+        Ok(true)
+    }
+
+    fn remove_write_number(&self, device: &DeviceId) -> Result<()> {
+        let path = self.file(device);
+        remove(&path)?;
+        remove(&path.with_extension("lock"))
+    }
+
+    fn logger(&self) -> Option<&Logger> {
+        self.logger.as_deref()
     }
 }
 
@@ -114,6 +178,24 @@ mod tests {
         platform.fill_random(&mut b).unwrap();
         assert_ne!(a, b);
         assert!(platform.now() > 1_700_000_000_000);
+        assert!(
+            platform
+                .compare_and_set_write_number(&device, 42, 43)
+                .unwrap()
+        );
+        assert!(
+            !platform
+                .compare_and_set_write_number(&device, 42, 44)
+                .unwrap()
+        );
+        assert_eq!(platform.load_write_number(&device).unwrap(), Some(43));
+        assert!(
+            !platform
+                .compare_and_set_write_number(&[8u8; 16], 0, 1)
+                .unwrap()
+        );
+        platform.remove_write_number(&device).unwrap();
+        assert_eq!(platform.load_write_number(&device).unwrap(), None);
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

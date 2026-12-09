@@ -17,7 +17,7 @@ use crate::error::Result;
 use crate::json::base64_decode;
 use crate::schema::{FieldDef, FieldType, ItemType};
 use crate::storage;
-use crate::typed::{coerce, coerce_set_item, total_bytes};
+use crate::typed::{coerce, coerce_set_item, exact_integer, total_bytes};
 use crate::value::{Decimal, Value};
 
 /// The alias of the record table in compiled SQL.
@@ -567,6 +567,8 @@ fn counter_value(json: &Json, scale: u8) -> Option<i128> {
             .as_i64()
             .map(i128::from)
             .or_else(|| n.as_u64().map(i128::from))
+            // A whole float such as `12.0`, as writes take it.
+            .or_else(|| n.as_f64().and_then(exact_integer).map(i128::from))
             .and_then(|i| Decimal::new(i, 0))?,
         Json::String(s) => Decimal::parse(s)?,
         _ => return None,
@@ -722,6 +724,8 @@ mod tests {
         assert_eq!(counter_value(&Json::from(3), 2), Some(300));
         assert_eq!(counter_value(&Json::from("1.005"), 2), None);
         assert_eq!(counter_value(&Json::from(1.5), 2), None);
+        assert_eq!(counter_value(&Json::from(12.0), 2), Some(1200));
+        assert_eq!(counter_value(&Json::from(-3.0), 0), Some(-3));
         assert_eq!(
             counter_value(&Json::from("170141183460469231731687303715884105727"), 0),
             Some(i128::MAX)

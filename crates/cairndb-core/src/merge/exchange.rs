@@ -205,7 +205,7 @@ impl Database {
     pub fn entries_since(&self, vector: &BTreeMap<DeviceId, u64>) -> Result<Vec<Entry>> {
         let mut statement = self.conn.prepare_cached(
             "SELECT t.txn, t.last, t.digest, d.id FROM cairn_transactions t
-             JOIN cairn_devices d ON d.dev = t.dev ORDER BY t.txn",
+             JOIN cairn_devices d ON d.dev = t.dev WHERE d.local = 0 ORDER BY t.txn",
         )?;
         let rows = statement
             .query_map([], |r| {
@@ -252,11 +252,37 @@ impl Database {
     /// Live queries get at most one update for the whole call, after the entries are in.
     pub fn apply(&mut self, entries: &[Entry]) -> Result<ApplyReport> {
         let report = self.apply_entries(entries);
+        if let Ok(report) = &report {
+            self.log_apply(report);
+        }
         // Live queries are told once for the whole call, even if it failed part way
         // (`spec/query.md` section 11).
         let touched = std::mem::take(&mut self.live.pending);
         self.notify_live(&touched);
         report
+    }
+
+    fn log_apply(&self, report: &ApplyReport) {
+        use crate::log::{LogLevel, describe_error};
+        self.log(LogLevel::Debug, "applied", |_| {
+            format!(
+                "applied {} entries; {} held already, {} held back, {} refused",
+                report.applied,
+                report.already_held,
+                report.held_back,
+                report.refused.len()
+            )
+        });
+        if !report.refused.is_empty() {
+            self.log(LogLevel::Warn, "refused", |data| {
+                let errors: Vec<String> = report
+                    .refused
+                    .iter()
+                    .map(|(_, e)| describe_error(e, data))
+                    .collect();
+                format!("refused {} entries: {}", errors.len(), errors.join(", "))
+            });
+        }
     }
 
     fn apply_entries(&mut self, entries: &[Entry]) -> Result<ApplyReport> {
@@ -300,6 +326,19 @@ impl Database {
             .optional()?;
         let (sender_dev, held, refused) =
             sender.map_or((None, 0, false), |(d, h, r)| (Some(d), h, r));
+        // The local id never leaves this device (`spec/storage.md` section 4.7): a transaction
+        // under it, or one that saw it, was not made by a device with this database.
+        if received.device == self.local.id {
+            return Ok(Outcome::Refused(Error::new(
+                ErrorKind::WriteIdReused,
+                "a transaction under this device's local id",
+            )));
+        }
+        if received.saw.iter().any(|(id, _)| *id == self.local.id) {
+            return Ok(Outcome::Refused(encoding(
+                "`saw` holds this device's local id",
+            )));
+        }
         if received.first <= held {
             let same: Option<(i64, Vec<u8>)> = self
                 .conn
@@ -393,6 +432,14 @@ impl Database {
             let Some(view) = self.view_by_id(write.collection) else {
                 continue;
             };
+            if view.def.local {
+                // Writes to a local-only collection never leave their device
+                // (`spec/storage.md` section 4.7).
+                return Err(invalid(format!(
+                    "a write to the local-only collection `{}`",
+                    view.name
+                )));
+            }
             for change in &write.changes {
                 let def = view
                     .ids

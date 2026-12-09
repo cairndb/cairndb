@@ -351,6 +351,13 @@ fn check_change(
                 "collection `{name}`: the primary key field cannot change"
             ));
         }
+        if collection.local != old_collection.local {
+            // Its records were kept on this device, or already sent to others
+            // (`spec/data-model.md` section 3.1).
+            return refuse(format!(
+                "collection `{name}`: `local` cannot change; add a new collection and move the data"
+            ));
+        }
         for (path, field_id) in new_paths {
             let field = &collection.fields[path];
             let what = format!("field `{path}` of collection `{name}`");

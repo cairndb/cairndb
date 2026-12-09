@@ -1,0 +1,138 @@
+//! Deleting a whole database (`spec/data-model.md` section 2): its file, SQLite's journal files
+//! beside it, and the platform's write-number record of its device id.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+use crate::database::Database;
+use crate::error::{Error, ErrorKind, Result, err};
+use crate::log::{LogLevel, log_to};
+use crate::platform::{DeviceId, Platform};
+
+/// The files of a database at `path`: the file itself, then SQLite's journal files.
+fn files(path: &Path) -> Vec<PathBuf> {
+    let mut out = vec![path.to_owned()];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = OsString::from(path.as_os_str());
+        name.push(suffix);
+        out.push(PathBuf::from(name));
+    }
+    out
+}
+
+fn remove_files(platform: &dyn Platform, path: &Path) -> Result<()> {
+    for file in files(path) {
+        platform.remove_file(&file)?;
+    }
+    Ok(())
+}
+
+impl Database {
+    /// Closes the database and deletes it: its file and SQLite's journal files beside it, and
+    /// the platform's write-number record of its device id. A database in memory is closed.
+    ///
+    /// Deleting removes this copy only. Other devices keep their copies, and this device can
+    /// sync again into a new database.
+    ///
+    /// # Errors
+    ///
+    /// `storage` if SQLite cannot close the database or a file cannot be removed. Files already
+    /// removed stay removed; calling [`Database::delete_database_file`] finishes the work.
+    pub fn delete_database(self) -> Result<()> {
+        let Self {
+            conn,
+            platform,
+            path,
+            device,
+            name,
+            ..
+        } = self;
+        conn.close().map_err(|(_, e)| Error::from(e))?;
+        if let Some(path) = &path {
+            remove_files(platform.as_ref(), path)?;
+        }
+        platform.remove_write_number(&device)?;
+        log_to(platform.as_ref(), &name, LogLevel::Info, "deleted", |_| {
+            "deleted the database".to_owned()
+        });
+        Ok(())
+    }
+
+    /// Deletes the database file at `path` without opening it as a database, for example when
+    /// it cannot be opened. The platform removes the files and the write-number record. A path
+    /// with no file is not an error.
+    ///
+    /// # Errors
+    ///
+    /// - `databaseLocked` if the database is open, in this process or another;
+    /// - `invalidValue` if the file is not a CairnDB database;
+    /// - `storage` if SQLite fails or a file cannot be removed.
+    pub fn delete_database_file(path: &Path, platform: &dyn Platform) -> Result<()> {
+        let conn = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+            Ok(conn) => conn,
+            // No file: nothing to delete, but journal files may be left from a crash.
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::CannotOpen =>
+            {
+                return remove_files(platform, path);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        // A write lock fails at once if another connection holds the database.
+        conn.execute_batch("BEGIN EXCLUSIVE").map_err(|e| {
+            let not_a_database = e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase);
+            let e = Error::from(e);
+            if e.kind() == ErrorKind::DatabaseLocked {
+                Error::new(ErrorKind::DatabaseLocked, "the database is open")
+            } else if not_a_database {
+                not_cairndb()
+            } else {
+                e
+            }
+        })?;
+        let device = own_device(&conn).map_err(|e| {
+            if e.message().contains("file is not a database") {
+                not_cairndb()
+            } else {
+                e
+            }
+        })?;
+        conn.execute_batch("COMMIT")?;
+        conn.close().map_err(|(_, e)| Error::from(e))?;
+        remove_files(platform, path)?;
+        platform.remove_write_number(&device)
+    }
+}
+
+fn not_cairndb() -> Error {
+    Error::new(
+        ErrorKind::InvalidValue,
+        "the file is not a CairnDB database; it was left as it is",
+    )
+}
+
+/// The device id of the database open on `conn`, which must be a CairnDB database.
+fn own_device(conn: &Connection) -> Result<DeviceId> {
+    let has_meta: bool = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'cairn_meta'",
+        [],
+        |r| r.get::<_, i64>(0).map(|n| n > 0),
+    )?;
+    if !has_meta {
+        return Err(not_cairndb());
+    }
+    let id: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT d.id FROM cairn_devices d JOIN cairn_meta m ON m.name = 'device' AND m.value = d.dev",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match id.map(DeviceId::try_from) {
+        Some(Ok(id)) => Ok(id),
+        _ => err(ErrorKind::Storage, "the database has no device id"),
+    }
+}

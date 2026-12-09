@@ -1,0 +1,282 @@
+//! Export and import as JSON lines (`spec/data-model.md` section 12).
+
+use std::collections::BTreeMap;
+use std::io::Cursor as Bytes;
+use std::sync::Arc;
+
+use cairndb_core::{Database, ErrorKind, Location, Query, Schema, TestPlatform, Value};
+use serde_json::{Value as Json, json};
+
+fn schemas() -> Vec<Schema> {
+    let v1 = json!({ "version": 1, "collections": {
+        "items": { "primaryKey": "id", "fields": {
+            "id": { "type": "string" },
+            "name": { "type": "string", "required": true },
+            "price": { "type": "number" },
+            "qty": { "type": "integer", "default": 1 },
+            "seen": { "type": "date" },
+            "ok": { "type": "boolean" },
+            "data": { "type": "bytes" },
+            "list": { "type": "array", "items": "integer" },
+            "blobs": { "type": "array", "items": "bytes" },
+            "tags": { "type": "array", "items": "string", "conflicts": "set" },
+            "stock": { "type": "counter" },
+            "money": { "type": "counter", "scale": 2 },
+            "address": { "type": "object", "fields": {
+                "city": { "type": "string" },
+                "geo": { "type": "object", "fields": { "lat": { "type": "number" } } }
+            } }
+        } },
+        "notes": { "primaryKey": "id", "fields": {
+            "id": { "type": "string" }, "text": { "type": "string" }
+        } },
+        "drafts": { "primaryKey": "id", "local": true, "fields": {
+            "id": { "type": "string" }, "text": { "type": "string" }
+        } }
+    } });
+    vec![Schema::from_json(&v1).unwrap()]
+}
+
+fn record(json: &Json) -> BTreeMap<String, Value> {
+    match Value::from_json(json) {
+        Value::Object(map) => map,
+        _ => panic!("a record is an object"),
+    }
+}
+
+fn open(seed: u64) -> Database {
+    Database::open(
+        Location::Memory,
+        "shop",
+        &schemas(),
+        Box::new(Arc::new(TestPlatform::new(1_000, seed))),
+    )
+    .unwrap()
+}
+
+fn export(db: &Database, collections: Option<&[&str]>) -> String {
+    let mut out = Vec::new();
+    db.export(collections, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn import(db: &mut Database, text: &str) -> cairndb_core::Result<u64> {
+    db.import(&mut Bytes::new(text.as_bytes()))
+        .map(|report| report.records)
+}
+
+/// A database with every type, nested objects, a conflict, a deleted record and local data.
+fn filled() -> Database {
+    let mut db = open(1);
+    let mut first = record(&json!({
+        "id": "r1", "name": "Tea \u{1F375} \"green\"", "price": 2.5, "seen": 1_700_000_000_000_i64,
+        "ok": true, "list": [3, 1, 3], "tags": ["b", "a"], "stock": 12, "money": "10.5",
+        "address": { "city": "Leeds", "geo": { "lat": 53.8 } }
+    }));
+    first.insert("data".into(), Value::Bytes(vec![0, 1, 255]));
+    first.insert(
+        "blobs".into(),
+        Value::Array(vec![Value::Bytes(vec![9]), Value::Bytes(vec![])]),
+    );
+    db.insert("items", &first).unwrap();
+    db.add("items", "r1", "money", &Value::from("-0.25"))
+        .unwrap();
+    db.insert(
+        "items",
+        &record(&json!({ "id": "r2", "name": "Mug", "price": -0.0 })),
+    )
+    .unwrap();
+    db.insert("items", &record(&json!({ "id": "gone", "name": "Gone" })))
+        .unwrap();
+    db.delete("items", "gone").unwrap();
+    // Large floats are written in their shortest form, which import must read as floats.
+    db.insert(
+        "items",
+        &record(&json!({ "id": "r3", "name": "Big", "price": 1_152_921_504_606_846_976_u64 })),
+    )
+    .unwrap();
+    db.insert(
+        "items",
+        &record(&json!({ "id": "r4", "name": "Bigger", "price": 1e19 })),
+    )
+    .unwrap();
+    db.insert(
+        "notes",
+        &record(&json!({ "id": "n1", "text": "line\nbreak" })),
+    )
+    .unwrap();
+    db.insert("drafts", &record(&json!({ "id": "d1", "text": "unsent" })))
+        .unwrap();
+    // A conflict on `price`: the export holds the value it shows.
+    let mut other = open(2);
+    other
+        .apply(&db.entries_since(&BTreeMap::new()).unwrap())
+        .unwrap();
+    other
+        .update("items", "r2", &record(&json!({ "price": 4.0 })))
+        .unwrap();
+    db.update("items", "r2", &record(&json!({ "price": 5.0 })))
+        .unwrap();
+    db.apply(&other.entries_since(&db.version_vector().unwrap()).unwrap())
+        .unwrap();
+    assert!(db.get("items", "r2").unwrap().unwrap().in_conflict);
+    db
+}
+
+#[test]
+fn export_then_import_gives_an_equal_database() {
+    let db = filled();
+    let text = export(&db, None);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[0],
+        r#"{"cairndbExport":1,"collections":["drafts","items","notes"],"database":"shop","schemaVersion":1}"#
+    );
+    assert_eq!(lines.len(), 7);
+    assert!(
+        lines[4].contains(r#""price":1152921504606847000"#),
+        "{}",
+        lines[4]
+    );
+    assert!(
+        lines[5].contains(r#""price":10000000000000000000"#),
+        "{}",
+        lines[5]
+    );
+    assert_eq!(
+        lines[2],
+        concat!(
+            r#"{"collection":"items","key":"r1","values":{"address":{"city":"Leeds","geo":{"lat":53.8}},"#,
+            r#""blobs":["CQ==",""],"data":"AAH/","list":[3,1,3],"money":"10.25","name":"Tea 🍵 \"green\"","#,
+            r#""ok":true,"price":2.5,"qty":1,"seen":1700000000000,"stock":"12","tags":["a","b"]}}"#
+        )
+    );
+    let mut copy = open(3);
+    assert_eq!(import(&mut copy, &text).unwrap(), 6);
+    assert_eq!(export(&copy, None), text);
+    for collection in ["items", "notes", "drafts"] {
+        let all = Query::parse("{}").unwrap();
+        let values = |db: &Database| -> Vec<_> {
+            db.find(collection, &all)
+                .unwrap()
+                .records
+                .into_iter()
+                .map(|r| (r.key, r.values))
+                .collect()
+        };
+        assert_eq!(values(&db), values(&copy), "{collection}");
+    }
+    copy.check_derived_tables().unwrap();
+    // Imported records are ordinary writes; local-only ones stay local.
+    assert_eq!(copy.entries_since(&BTreeMap::new()).unwrap().len(), 1);
+}
+
+#[test]
+fn chosen_collections_are_exported() {
+    let db = filled();
+    let text = export(&db, Some(&["notes", "notes"]));
+    assert_eq!(text.lines().count(), 2);
+    assert!(text.starts_with(r#"{"cairndbExport":1,"collections":["notes"]"#));
+    let mut out = Vec::new();
+    assert_eq!(
+        db.export(Some(&["nope"]), &mut out).unwrap_err().kind(),
+        ErrorKind::InvalidValue
+    );
+}
+
+#[test]
+fn import_checks_every_record_and_stores_all_or_nothing() {
+    let db = filled();
+    let text = export(&db, Some(&["notes"]));
+    let mut copy = open(3);
+    copy.insert(
+        "notes",
+        &record(&json!({ "id": "n0", "text": "here first" })),
+    )
+    .unwrap();
+    let with_duplicate = format!(
+        "{text}{}\n",
+        r#"{"collection":"notes","key":"n0","values":{"text":"again"}}"#
+    );
+    let error = import(&mut copy, &with_duplicate).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Exists);
+    assert!(error.message().starts_with("line 3: "), "{error}");
+    assert!(copy.get("notes", "n1").unwrap().is_none());
+
+    let header = r#"{"cairndbExport":1,"collections":["notes"]}"#;
+    let cases = [
+        ("", ErrorKind::InvalidValue),
+        ("not json\n", ErrorKind::InvalidValue),
+        ("{\"rows\": []}\n", ErrorKind::InvalidValue),
+        (
+            "{\"cairndbExport\":2,\"collections\":[]}\n",
+            ErrorKind::FormatTooNew,
+        ),
+        (
+            "{\"cairndbExport\":1,\"collections\":[\"nope\"]}\n",
+            ErrorKind::InvalidValue,
+        ),
+        (
+            &format!(
+                "{header}\n{}\n",
+                r#"{"collection":"items","key":"x","values":{}}"#
+            ),
+            ErrorKind::InvalidValue,
+        ),
+        (
+            &format!(
+                "{header}\n{}\n",
+                r#"{"collection":"notes","key":"x","values":{"title":"no such field"}}"#
+            ),
+            ErrorKind::InvalidValue,
+        ),
+        (
+            &format!(
+                "{header}\n{}\n",
+                r#"{"collection":"notes","key":"x","values":{"text":7}}"#
+            ),
+            ErrorKind::InvalidValue,
+        ),
+        (
+            &format!("{header}\n{}\n", r#"{"collection":"notes","values":{}}"#),
+            ErrorKind::InvalidValue,
+        ),
+        (
+            &format!(
+                "{header}\n{}\n",
+                r#"{"collection":"notes","key":"x","values":{"id":"y"}}"#
+            ),
+            ErrorKind::InvalidValue,
+        ),
+    ];
+    for (text, expected) in cases {
+        let mut fresh = open(4);
+        assert_eq!(
+            import(&mut fresh, text).unwrap_err().kind(),
+            expected,
+            "{text}"
+        );
+    }
+    // Blank lines are skipped.
+    let mut fresh = open(5);
+    assert_eq!(import(&mut fresh, &format!("{header}\n\n")).unwrap(), 0);
+}
+
+#[test]
+fn large_exports_stream_record_by_record() {
+    let mut db = open(6);
+    let records: Vec<_> = (0..3_000)
+        .map(|i| record(&json!({ "id": format!("k{i:05}"), "text": "x".repeat(100) })))
+        .collect();
+    assert!(
+        db.bulk_insert("notes", &records)
+            .unwrap()
+            .iter()
+            .all(Result::is_ok)
+    );
+    let text = export(&db, Some(&["notes"]));
+    assert_eq!(text.lines().count(), 3_001);
+    let mut copy = open(7);
+    assert_eq!(import(&mut copy, &text).unwrap(), 3_000);
+    assert_eq!(export(&copy, Some(&["notes"])), text);
+}

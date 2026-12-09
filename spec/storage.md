@@ -11,7 +11,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 Each CairnDB database is one SQLite database. It holds three parts:
 
 1. **Metadata and schema** (section 4): the device id, the clock, the schema versions, and the ids given to collections and fields.
-2. **The change log** (section 5): every write this device made or received, with what it saw. The log is the source of truth. Sync sends it, and merging, conflicts and history are computed from it. In format 1 nothing is ever removed from the log (section 12).
+2. **The change log** (section 5): every write this device made or received, with what it saw. The log is the source of truth. Sync sends it, and merging, conflicts and history are computed from it. In formats 1 and 2 nothing is ever removed from the log (section 12).
 3. **Derived tables** (sections 7, 8 and 13): one record table per collection with the value each field shows now, the open conflicts, counter totals, and the shapes of writes translated by migrations. Queries read these.
 
 The derived tables are a function of the log: two devices that hold the same writes, run the same chain of schema versions (section 4.3) and have the same custom rules and migration functions registered MUST hold the same derived tables, whatever order the writes arrived in. An implementation MUST be able to rebuild them from the log and the schema chain, and a rebuild MUST give the tables it already holds. This is the main test of an implementation of this document. The columns and rows of removed fields and the tables of removed collections are no longer derived tables (section 10): a rebuild leaves them out.
@@ -32,7 +32,7 @@ Only the core writes to the database ([ADR 0006](../decisions/0006-records-and-q
 - Tables are created as SQLite `STRICT` tables, so a column holds only its declared type.
 - Text columns use SQLite's default `BINARY` collation. It compares UTF-8 bytes, which is the code-point order of [query.md section 4.1](query.md#41-strings).
 - Implementations SHOULD use the write-ahead log journal mode (`PRAGMA journal_mode = WAL`), so that queries can read while a write runs.
-- The storage format has a version, kept in `cairn_meta` as `format`. This document describes format 1. A core MUST refuse with `formatTooNew` to open a database whose format is higher than the newest it knows. A core that knows a newer format MAY upgrade an older database in one transaction.
+- The storage format has a version, kept in `cairn_meta` as `format`. This document describes format 2. A core MUST refuse with `formatTooNew` to open a database whose format is higher than the newest it knows, and MUST upgrade a database in an older format it knows, in one transaction, as section 4.6 says.
 
 ## 4. Metadata and schema
 
@@ -46,7 +46,8 @@ CREATE TABLE cairn_devices (
   dev  INTEGER PRIMARY KEY,   -- local number for the device, never sent
   id   BLOB NOT NULL UNIQUE,  -- the 16-byte device id
   held INTEGER NOT NULL,      -- highest write number held from this device
-  refused INTEGER NOT NULL DEFAULT 0  -- 1 once a transaction of this id was refused with writeIdReused
+  refused INTEGER NOT NULL DEFAULT 0,  -- 1 once a transaction of this id was refused with writeIdReused
+  local INTEGER NOT NULL DEFAULT 0     -- 1 for the local id of local-only collections (section 4.7)
 ) STRICT;
 
 CREATE TABLE cairn_schemas (
@@ -84,7 +85,7 @@ CREATE TABLE cairn_rules (
 
 | `name` | `value` |
 |---|---|
-| `format` | The storage format, `1`. |
+| `format` | The storage format, `2` (section 4.6). |
 | `database` | The database name ([data-model.md section 2](data-model.md#2-database)), recorded when the database is created. A later opening does not compare it with the name the app gives. |
 | `device` | The `dev` number of this device in `cairn_devices`. |
 | `clockWall`, `clockCount` | The device's last clock reading (*l*, *c*) ([merge-rules.md section 3.2](merge-rules.md#32-hybrid-logical-clock)). |
@@ -96,9 +97,9 @@ The device's own write counter is its `held` value in `cairn_devices`: its last 
 
 ### 4.2 Devices
 
-`cairn_devices` gives each device a small local number, `dev`, used in every other table in place of the 16-byte id. These numbers differ from device to device and MUST NOT be sent. A row is added the first time a device id appears, in a transaction or in a version vector. This device's own row is added when the database is created, with `held` 0.
+`cairn_devices` gives each device a small local number, `dev`, used in every other table in place of the 16-byte id. These numbers differ from device to device and MUST NOT be sent. A row is added the first time a device id appears, in a transaction or in a version vector. This device's own row is added when the database is created, with `held` 0, and so is the row of its local id, with `local` 1 (section 4.7).
 
-`held` is the highest write number held from that device. A device always holds a contiguous run of each device's writes, from write 1 to `held` (section 5.5). So the `held` column, read across all rows, is the device's **version vector**: what it has seen.
+`held` is the highest write number held from that device. A device always holds a contiguous run of each device's writes, from write 1 to `held` (section 5.5). So the `held` column, read across all rows but the local id's, is the device's **version vector**: what it has seen.
 
 ### 4.3 Schema versions and ids
 
@@ -128,6 +129,7 @@ Every other field path gets the next unused id of its collection, in order of pa
 - `collections`: an object from collection name to an object with exactly these keys:
   - `primaryKey`: the name of the primary key field;
   - `onDelete`: the delete rule, `"keepBoth"` when not set;
+  - `local`: only when the collection is local-only ([data-model.md section 3.1](data-model.md#31-local-only-collections)), `true`;
   - `history`: the history setting, `{"days":90}` when not set;
   - `indexes`: the declared indexes, each a list of field paths in its declared order, the list sorted by the canonical JSON of each index; `[]` when there are none;
   - `fields`: an object from field path to an object. There is one entry for every path of the collection, nested fields and `object` fields included, as for field ids above. Each entry has:
@@ -171,6 +173,38 @@ A crash between recording and committing leaves the record ahead of the file, so
 - If the record holds anything else, another copy has used write numbers of this device id. The core MUST NOT commit the transaction under that id. It takes a new device id, as above, and does steps 2 and 3 of section 9.1 again under the new id: the writes get write numbers from 1, and the transaction's `saw` gains the old id with the `held` the device had under it, so the writes still show that they saw this device's earlier writes. Then it computes the digest (section 5.6) and records the transaction's `last` for the new id, all before the transaction commits.
 
 So two copies on one machine never commit writes under the same write ids; the second to commit moves to a new id.
+
+### 4.6 Storage format upgrades
+
+The format number changes only when the layout this document describes changes in a way an older core would misread. A core knows every format from 1 up to the newest it writes. When it opens a database:
+
+1. If `format` is higher than the newest it knows, opening MUST fail with `formatTooNew`, and nothing in the file changes.
+2. If `format` is lower, the core MUST upgrade the database to its newest format before the steps of section 4.4: in one SQLite transaction, one format at a time (from 1 to 2, then from 2 to 3, and so on), setting `format` last. If a step fails, the transaction is rolled back, the database keeps its old format, and opening fails with the step's error.
+
+An upgrade is one way: an upgraded database refuses older cores with `formatTooNew`. An upgrade changes how the device stores what it holds, never the log's content: transactions keep their canonical encoding and digest (section 5.6), the derived tables keep their values, and other devices see no difference.
+
+| Format | Changes from the format before |
+|---|---|
+| 1 | The first format. |
+| 2 | Adds the `local` column of `cairn_devices` and the row of the local id (section 4.7). |
+
+### 4.7 Local-only collections
+
+Writes to a local-only collection ([data-model.md section 3.1](data-model.md#31-local-only-collections)) are stored like any others, in the log and the derived tables, but under the database's **local id**: a second device id of 16 random bytes, chosen when the database is created or upgraded to format 2. Its row in `cairn_devices` has `local` 1, and it numbers its writes from 1, apart from the device's own id.
+
+- An app transaction that writes to local-only collections and to others is stored as two transactions in the log, one under each id, in one SQLite transaction (section 9.1): both are stored, or neither. A transaction under the local id saw nothing (`saw` is the empty map): it depends on no other device's writes, and its own earlier writes it saw as any device does (section 5.4).
+- Transactions under the local id MUST NOT be sent to other devices. The local id is never part of the version vector the device sends, nor of any `saw`, and its write numbers are not recorded in the platform's storage (section 4.5): no other device can ever hold them.
+- A received transaction with a write to a collection that the device's schema marks local-only is refused with `invalidValue` (section 5.5). A device with the same schema never sends one.
+- A received transaction made under this device's local id is refused with `writeIdReused`, and one whose `saw` names the local id with `invalidEncoding` (section 5.5). The app can see the local id in history, so a faulty device could send one.
+- A copied or restored database keeps its local id. Its writes never leave the device, so another copy's writes under the same id can never meet them.
+
+### 4.8 A full storage
+
+When the device's storage is full (SQLite reports `SQLITE_FULL`, for example because the disk or the web browser's quota for the site is used up), the operation that needed the space fails with `storageFull`:
+
+- The whole SQLite transaction is rolled back, as when a check fails (section 9.1): nothing of it is stored, live queries are not told, and the device's `held` and clock stay as they were. A received transaction that fails so is not taken in, and is not refused: the sender sends it again later.
+- If the core had already recorded the transaction's `last` in the platform's storage (section 4.5), it puts back the number it replaced, with the same compare-and-set, so the next transaction need not take a new device id. If that fails too, the next opening takes a new id, which is safe.
+- The database stays open and usable: reads work, and writes work again once there is space.
 
 ## 5. The change log
 
@@ -282,7 +316,7 @@ Nothing arrives while a transaction runs, so one vector is exact for all its wri
 A device applies another device's transaction only if it does not hold it yet and holds everything it saw:
 
 - **Held already.** If the transaction's `first` is at most the device's `held` for the sending device, it holds those write numbers already. If it holds a transaction with the same device and `first`, and with the same `last` and digest (section 5.6), the arriving one is that transaction sent again, and it is ignored. Otherwise the device MUST refuse it with `writeIdReused` and report it to the app: two different transactions use the same write ids, as happens when a database was copied or restored without taking a new device id (section 4.5). It then sets `refused` on that device's row and MUST refuse every later transaction of that device id with `writeIdReused` too: its later writes may have seen the other copy of those write numbers, so taking them in could make devices disagree without notice. Telling the device that made them, so it takes a new id, is the sync protocol's job (phase 2).
-- **This device's own id.** If the transaction was made under this device's own id and the device does not hold it, the device MUST refuse it with `writeIdReused` and report it to the app. Only a copy of this database can have made it (section 4.5). In this case, and in the one above for its own id, the device does not set `refused` on its own row: its own writes stay its own.
+- **This device's own id.** If the transaction was made under this device's own id and the device does not hold it, or under its local id (section 4.7), the device MUST refuse it with `writeIdReused` and report it to the app. A transaction whose `saw` names the local id MUST be refused with `invalidEncoding`. Only a copy of this database can have made it (section 4.5). In this case, and in the one above for its own id, the device does not set `refused` on its own row: its own writes stay its own.
 - **Gap.** If its `first` is not `held` + 1, it is not applied yet.
 - **Waiting.** If, for some device in `saw`, this device's `held` is lower than the vector's number, it is not applied yet.
 
@@ -292,7 +326,7 @@ A transaction that passes these tests is still **refused**, and nothing of it is
 
 1. **Encoding** (`invalidEncoding`): `saw` and every value are well-formed CBOR in the deterministic encoding of section 6.1, and every text string in them is valid UTF-8. `saw` is a map from 16-byte byte strings to whole numbers of at least 1, with no key twice, and without the sending device's own id. The transaction has `last` − `first` + 1 writes.
 2. **Schema** (`schemaMismatch`): if the device holds the transaction's schema version, the transaction's hash equals the device's chained hash for that version (section 4.3). Otherwise the two devices run different schemas under the same version number.
-3. **Values** (`invalidValue`): each write's `kind` and `onDelete` are numbers from section 5.2, and its key is a valid primary key ([data-model.md section 5](data-model.md#5-primary-keys)). For each change to a field the device's schema knows:
+3. **Values** (`invalidValue`): each write's `kind` and `onDelete` are numbers from section 5.2, and its key is a valid primary key ([data-model.md section 5](data-model.md#5-primary-keys)). No write is to a collection the device's schema marks local-only (section 4.7). For each change to a field the device's schema knows:
    - the op fits the field: op 2 only on `counter` fields; op 3 and 4 only on sets; op 1 on a set only in an insert; op 1 never on a `counter` field;
    - `rule` is set exactly where section 5.3 says, and is not `counter`, `set` or `text`;
    - the value fits the field's type and range ([data-model.md section 6.2](data-model.md#62-types)): for example, a `number` is a finite float, an `integer` and a counter amount fit 64 bits, a string has no U+0000 and is at most 1 MiB, and `null` appears only as an op 1 value of a field that is neither a counter nor a set;
@@ -476,9 +510,9 @@ CREATE TABLE cairn_counters (
 
 Each app transaction is one SQLite transaction (`BEGIN IMMEDIATE`). In it, the core:
 
-1. **Checks** each write, in order, against the device's state including the transaction's earlier writes: values against the schema (`invalidValue`, section 5.3), `exists`, `notFound`, `required`, `noConflict`, `counterOverflow`. If any check fails, the whole transaction is rolled back and nothing is written.
+1. **Checks** each write, in order, against the device's state including the transaction's earlier writes: values against the schema (`invalidValue`, section 5.3), `exists`, `notFound`, `required`, `noConflict`, `counterOverflow`. If any check fails, the whole transaction is rolled back and nothing is written. A bulk write ([data-model.md section 11](data-model.md#11-upsert-and-bulk-writes)) instead leaves out an item that fails a check, before anything of the item is written, and goes on.
 2. **Numbers** the writes: write numbers from `held` + 1, and a clock reading for each.
-3. **Adds to the log:** one `cairn_transactions` row, with the device's version vector at the start as `saw` and the transaction's digest (section 5.6); then a `cairn_writes` row and its `cairn_changes` rows for each write.
+3. **Adds to the log:** one `cairn_transactions` row, with the device's version vector at the start as `saw` and the transaction's digest (section 5.6); then a `cairn_writes` row and its `cairn_changes` rows for each write. Writes to local-only collections go in a second `cairn_transactions` row, under the local id (section 4.7).
 4. **Updates** `held` for this device and the clock in `cairn_meta`, and records the transaction's `last` in local storage with the compare-and-set of section 4.5, which may first move the transaction to a new device id.
 5. **Updates the derived tables** for each record the transaction touched: counter totals, conflicts, delete conflicts, then the record row.
 6. **Commits.** Live queries are told after the commit ([query.md section 11](query.md#11-live-queries)).
@@ -538,17 +572,17 @@ A device can receive writes made under a schema version newer than its own ([dat
 - Changes to field ids the device's schema does not know are stored in `cairn_changes` like any other, with their value bytes unchanged. They have no column, so queries and reads never show them, and the app cannot write them. They still count as edits against a delete (section 9.3).
 - Their values are checked for their encoding on receipt, and against their field's type when the device moves to the version that knows them. A transaction whose values fail then is quarantined (section 5.7).
 - Writes to a collection id the device does not know are stored in the log; there is no record table for them yet.
-- They are sent on to other devices as they arrived. Like every log entry in format 1, they are never removed (section 12).
+- They are sent on to other devices as they arrived. Like every log entry in formats 1 and 2, they are never removed (section 12).
 - A change whose `rule` is a `custom:<name>` the app has not registered is merged as `keepBoth` until the app registers it (section 9.3).
 - When the device moves to the version that knows them, section 10 step 7 builds their columns and tables from the log.
 
 ## 12. History
 
-History is read from the log: a record's writes and their changes, in write order, each with its kind (section 5.2), device and time, and each in its shape at the device's version (section 13). There is no separate history table. The author is not stored in format 1; it is always unknown (`null`) until the shared spaces add-on.
+History is read from the log: a record's writes and their changes, in write order, each with its kind (section 5.2), device and time, and each in its shape at the device's version (section 13). There is no separate history table. The author is not stored in formats 1 and 2; it is always unknown (`null`) until the shared spaces add-on.
 
 ### 12.1 The history setting
 
-The collection's `history` setting ([data-model.md section 8.2](data-model.md#82-how-long-it-is-kept)) limits what history reads return. It removes nothing: in format 1, no change, write row or transaction row is ever removed from the log. A write the setting does not keep is **expired**. History reads leave it out, but it stays in the log, is sent to other devices, and merging uses it like any other write.
+The collection's `history` setting ([data-model.md section 8.2](data-model.md#82-how-long-it-is-kept)) limits what history reads return. It removes nothing: in formats 1 and 2, no change, write row or transaction row is ever removed from the log. A write the setting does not keep is **expired**. History reads leave it out, but it stays in the log, is sent to other devices, and merging uses it like any other write.
 
 - An **entry**, for the setting, is one write with all its changes. `{ changes: n }` keeps the record's *n* latest writes in write order ([merge-rules.md section 3.3](merge-rules.md#33-write-order)), whatever their kind.
 - `{ days: n }` keeps the writes whose `wall` is at most *n* × 86 400 000 milliseconds before the device's current time.
@@ -609,7 +643,7 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 
 | Error | When |
 |---|---|
-| `formatTooNew` | The database was written in a storage format newer than the core knows (section 3). |
+| `formatTooNew` | The database was written in a storage format newer than the core knows (sections 3 and 4.6). |
 | `schemaTooOld` | The database holds a schema version newer than the newest the app gives (section 4.4). |
 | `invalidSchema` | The app's list of schema versions does not start at 1 or has a gap, or a `renamedFrom` names no field or the same field twice (section 4.3). Other cases are in [data-model.md section 3](data-model.md#3-collection) and [migrations.md section 3.2](migrations.md#32-what-is-allowed). |
 | `schemaChangeNotAllowed` | A schema version the database holds has another chained hash than the app's version with that number (section 4.4), or a change is not allowed ([data-model.md section 9.1](data-model.md#91-allowed-changes)). |
@@ -618,6 +652,7 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 | `invalidValue` | A value does not fit its field, a string holds U+0000, or an update gives a counter or set field (section 5.3). A received transaction with such a value, with a change that does not fit its field, with a write whose changes do not fit its kind, or with a clock reading out of range, is not taken in (section 5.5), or is quarantined when the device moves up (section 5.7). Other cases are in [data-model.md section 10](data-model.md#10-errors). |
 | `writeIdReused` | A received transaction uses write ids this device already holds for a different transaction, or comes from a device whose earlier transaction was refused so, or was made under this device's own id and is not held by it (section 5.5). It is not taken in, and the app is told. |
 | `counterOverflow` | A device's own counter total would leave 64 bits (section 8). |
+| `storageFull` | The device's storage is full. The transaction is rolled back, and the database stays usable (section 4.8). |
 | `migrationFailed` | In development mode, a migration function failed while the database moved to a new version; opening fails and the database stays on the version it had (section 10, [migrations.md section 4.4](migrations.md#44-when-a-function-fails)). Outside development mode, the same name is an event, and opening goes on. |
 
 ## 15. Left to later phases
@@ -637,6 +672,9 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 ## 16. Checklist for implementations
 
 - The derived tables are a function of the log: a rebuild gives the same tables (section 1).
+- A database in an older storage format is upgraded on opening, in one transaction; a newer one is refused with `formatTooNew`, untouched (section 4.6).
+- Writes to local-only collections are logged under the local id, which is never sent, never in a version vector or a `saw`, and never recorded outside the file (section 4.7).
+- A full storage fails with `storageFull`, rolls the transaction back and leaves the database usable (section 4.8).
 - Field and collection ids come from walking the full list of schema versions, from version 1 with no gap; `renamedFrom` comes before same-path matching (section 4.3).
 - The schema hash is chained over the resolved forms of every version; every transaction carries it. A received transaction under a held version with another hash is refused; one found on moving up is quarantined with its dependents, and the database opens (sections 4.3, 4.4, 5.5 and 5.7).
 - A copied or restored database takes a new device id, and so does a copy on the same machine whose write numbers another copy has used (a compare-and-set before each commit); a transaction that reuses write ids with another digest, or comes under the device's own id, is refused with `writeIdReused` (sections 4.5, 5.5 and 5.6).
@@ -647,5 +685,5 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 - Each write records its delete rule and each change its merge rule; the recorded rules win over the device's schema (sections 5.2 and 5.3).
 - Every write but a delete is an edit; an edit keeps a record if any open delete did not see it; the delete rule is chosen from the competing writes, like a merge rule (section 9.3).
 - A base that is not one write's value is stored by value (section 8).
-- The history setting only hides expired writes from history reads; format 1 removes nothing from the log (section 12).
+- The history setting only hides expired writes from history reads; formats 1 and 2 remove nothing from the log (section 12).
 - Migrations write nothing: writes made under older versions are read in their translated shapes, kept as derived tables; moving to a version with migration steps is one transaction at the end, with batches before it allowed (sections 10 and 13).

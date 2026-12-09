@@ -41,6 +41,61 @@ pub trait Platform: Send {
     ///
     /// When the platform's storage cannot be written. The transaction is then rolled back.
     fn store_write_number(&self, device: &DeviceId, number: u64) -> Result<()>;
+
+    /// Records `number` as the highest write number used by `device`, but only if the record
+    /// still holds `expected`, as one atomic step: no other copy of the database on this machine
+    /// may change the record in between (`spec/storage.md` section 4.5). Returns whether it
+    /// recorded `number`. A missing record does not hold `expected`.
+    ///
+    /// The core calls it before each local transaction commits, with `expected` the write number
+    /// the device had before the transaction.
+    ///
+    /// # Errors
+    ///
+    /// When the platform's storage cannot be read or written. The transaction is then rolled
+    /// back.
+    fn compare_and_set_write_number(
+        &self,
+        device: &DeviceId,
+        expected: u64,
+        number: u64,
+    ) -> Result<bool>;
+
+    /// Removes the write-number record of `device`, when its database is deleted. The default
+    /// does nothing: a record left behind costs a few bytes and is never read again.
+    ///
+    /// # Errors
+    ///
+    /// When the platform's storage cannot be written.
+    fn remove_write_number(&self, device: &DeviceId) -> Result<()> {
+        let _ = device;
+        Ok(())
+    }
+
+    /// Removes one file of a database being deleted: the database file itself, or SQLite's
+    /// journal files beside it. A file that does not exist is not an error. The default uses
+    /// the standard library's file system; a platform whose files live elsewhere (the web)
+    /// replaces it.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the file exists and cannot be removed.
+    fn remove_file(&self, path: &std::path::Path) -> Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(crate::error::Error::new(
+                crate::error::ErrorKind::Storage,
+                format!("cannot remove {}: {e}", path.display()),
+            )),
+        }
+    }
+
+    /// Where the core sends its log entries, if anywhere (`spec/data-model.md` section 13).
+    /// The default sends them nowhere.
+    fn logger(&self) -> Option<&crate::log::Logger> {
+        None
+    }
 }
 
 /// A platform for tests and in-memory databases: a clock the caller sets, a seeded random
@@ -53,6 +108,7 @@ pub struct TestPlatform {
     seed: Mutex<u64>,
     first_random_byte: Mutex<Option<u8>>,
     write_numbers: Mutex<HashMap<DeviceId, u64>>,
+    logger: Option<crate::log::Logger>,
 }
 
 impl TestPlatform {
@@ -64,7 +120,15 @@ impl TestPlatform {
             seed: Mutex::new(seed),
             first_random_byte: Mutex::new(None),
             write_numbers: Mutex::new(HashMap::new()),
+            logger: None,
         }
+    }
+
+    /// Sends the core's log entries to `logger`.
+    #[must_use]
+    pub fn with_logger(mut self, logger: crate::log::Logger) -> Self {
+        self.logger = Some(logger);
+        self
     }
 
     /// Makes the first byte of the next random fill `byte`: a database created next gets a
@@ -122,6 +186,29 @@ impl Platform for TestPlatform {
         lock(&self.write_numbers).insert(*device, number);
         Ok(())
     }
+
+    fn compare_and_set_write_number(
+        &self,
+        device: &DeviceId,
+        expected: u64,
+        number: u64,
+    ) -> Result<bool> {
+        let mut records = lock(&self.write_numbers);
+        if records.get(device) != Some(&expected) {
+            return Ok(false);
+        }
+        records.insert(*device, number);
+        Ok(true)
+    }
+
+    fn remove_write_number(&self, device: &DeviceId) -> Result<()> {
+        lock(&self.write_numbers).remove(device);
+        Ok(())
+    }
+
+    fn logger(&self) -> Option<&crate::log::Logger> {
+        self.logger.as_ref()
+    }
 }
 
 /// Sharing one platform between several databases (each database owns a `Box<dyn Platform>`).
@@ -140,5 +227,26 @@ impl<P: Platform + Sync + ?Sized> Platform for std::sync::Arc<P> {
 
     fn store_write_number(&self, device: &DeviceId, number: u64) -> Result<()> {
         (**self).store_write_number(device, number)
+    }
+
+    fn compare_and_set_write_number(
+        &self,
+        device: &DeviceId,
+        expected: u64,
+        number: u64,
+    ) -> Result<bool> {
+        (**self).compare_and_set_write_number(device, expected, number)
+    }
+
+    fn remove_write_number(&self, device: &DeviceId) -> Result<()> {
+        (**self).remove_write_number(device)
+    }
+
+    fn remove_file(&self, path: &std::path::Path) -> Result<()> {
+        (**self).remove_file(path)
+    }
+
+    fn logger(&self) -> Option<&crate::log::Logger> {
+        (**self).logger()
     }
 }

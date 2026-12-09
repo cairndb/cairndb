@@ -1,4 +1,4 @@
-//! The SQLite layout of storage format 1 (`spec/storage.md` sections 3 to 8): the fixed tables,
+//! The SQLite layout of storage format 2 (`spec/storage.md` sections 3 to 8): the fixed tables,
 //! and the names and columns of record tables and their indexes.
 
 use std::fmt::Write as _;
@@ -6,8 +6,9 @@ use std::fmt::Write as _;
 use crate::chain::{CollectionId, FieldId};
 use crate::schema::{FieldDef, FieldType};
 
-/// The storage format this core writes and the newest it reads.
-pub const FORMAT: i64 = 1;
+/// The storage format this core writes and the newest it reads. Older formats are upgraded on
+/// opening ([`crate::format`]).
+pub const FORMAT: i64 = 2;
 
 /// The fixed tables, created with a new database.
 pub const CREATE_TABLES: &str = "
@@ -20,7 +21,8 @@ CREATE TABLE cairn_devices (
   dev  INTEGER PRIMARY KEY,
   id   BLOB NOT NULL UNIQUE,
   held INTEGER NOT NULL,
-  refused INTEGER NOT NULL DEFAULT 0
+  refused INTEGER NOT NULL DEFAULT 0,
+  local INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE cairn_schemas (

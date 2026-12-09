@@ -315,6 +315,9 @@ pub struct CollectionDef {
     pub indexes: Vec<Vec<String>>,
     /// Every field path, nested ones and objects included.
     pub fields: BTreeMap<String, FieldDef>,
+    /// Whether the collection is local-only: its records never leave this device
+    /// (`spec/data-model.md` section 3.1).
+    pub local: bool,
 }
 
 impl CollectionDef {
@@ -325,6 +328,9 @@ impl CollectionDef {
             "onDelete".to_owned(),
             Json::Str(self.on_delete.name().into()),
         );
+        if self.local {
+            map.insert("local".to_owned(), Json::Bool(true));
+        }
         if with_local_settings {
             map.insert("history".to_owned(), self.history.to_json());
             let indexes = self
@@ -499,9 +505,20 @@ fn parse_collection(
             "history",
             "indexes",
             "fields",
+            "local",
         ],
         &what,
     )?;
+    let local = match object.get("local") {
+        None => false,
+        Some(JsonValue::Bool(local)) => *local,
+        Some(_) => {
+            return err(
+                ErrorKind::InvalidSchema,
+                format!("{what}: `local` is true or false"),
+            );
+        }
+    };
     let primary_key = object
         .get("primaryKey")
         .and_then(JsonValue::as_str)
@@ -575,6 +592,7 @@ fn parse_collection(
         history,
         indexes,
         fields,
+        local,
     })
 }
 
