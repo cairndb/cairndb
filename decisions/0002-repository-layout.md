@@ -1,0 +1,47 @@
+# 0002. One repository for code, spec, decisions and docs
+
+- **Status:** accepted
+- **Date:** 2026-12-09
+- **Decided by:** maintainers
+
+## Context
+
+CairnDB has a Rust core, three language bindings, a relay, a protocol spec, documentation and examples. If they live apart, docs and bindings drift from the code they describe.
+
+## Decision
+
+One repository holds everything:
+
+```
+crates/        Rust: the public facade crate `cairndb`, the core, and one crate per add-on
+bindings/      js (npm `cairndb`), swift (`CairnDB`), kotlin (`cairndb`)
+integrations/  framework helpers, such as React hooks
+relay/         server/ (self-hosted) and cloudflare/
+spec/          the rules, with test vectors every binding runs
+decisions/     ADRs
+site/          the documentation site
+examples/      small complete apps, built in CI
+bench/         benchmarks and recorded results
+scripts/       release, checks, code generation
+```
+
+Rules:
+
+- A behaviour change updates code, `spec/` and its vectors, and the docs page in the same pull request.
+- Every crate and package has a README: what it does, what it depends on, how to test it.
+- Crates depend only downwards: add-ons use the core, never the reverse.
+- Folder names say what is inside. No `utils`, `misc` or `common`.
+- Every entity has the same name on every platform: `Database`, `Schema`, `Collection`, `Record`, `Query`, `LiveQuery`, `Space`, `Member`, `Invite`, `File`. No product prefix in code.
+- Add-ons switch on the same way everywhere: cargo features in Rust, subpath entry points in JavaScript (`cairndb/sync-relay`), products in Swift, modules in Kotlin.
+
+The documentation site is built from `site/` and deployed on every merge to `main`. Every code sample on it comes from a file that CI compiles or runs.
+
+## Consequences
+
+- One pull request can change the core, the bindings, the spec and the docs together.
+- CI must build every language, which makes it slower; caching and per-folder triggers keep it reasonable.
+
+## Options considered
+
+- **A separate docs repository.** Docs drift from code and need a second review. Rejected.
+- **One repository per language.** Bindings drift apart and the spec has no single home. Rejected.

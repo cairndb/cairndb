@@ -1,0 +1,24 @@
+# Security policy
+
+CairnDB protects private data, so security reports are taken seriously.
+
+## Reporting a vulnerability
+
+Report it privately through GitHub's **"Report a vulnerability"** button on this repository's Security tab. Do not open a public issue, discussion or pull request.
+
+Include what is affected, how to reproduce it, and what an attacker could do with it. You will get an answer within 7 days. Once a fix is released, the report is published as a security advisory, with credit to you if you want it.
+
+## What counts
+
+- Anything that lets the relay, the network or another person read, change or forge data they should not.
+- Ways around access rules in shared spaces: a removed member still reading or writing, a viewer writing.
+- Key handling problems: keys written to logs or disk unprotected, weak randomness, reuse of nonces.
+- Ways to crash or corrupt a device's database from data received over sync.
+
+## Supported versions
+
+Before 1.0, only the latest release gets security fixes. After 1.0, the latest minor release and, for 6 months after its successor ships, the one before it.
+
+## What the encryption claims
+
+The exact claims, and what they do not cover, will be written in the documentation's Security section before the first release that includes sync.

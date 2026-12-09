@@ -1,0 +1,14 @@
+# Roadmap
+
+Each phase ends with something that works. Dates are added when a phase starts.
+
+| Phase | Result | State |
+|---|---|---|
+| 0. Design | The records-and-queries foundation chosen; the data model, merge rules and query format written in [`spec/`](spec/) | in progress |
+| 1. Local database | Rust core on SQLite: collections, schemas, indexes, queries, live queries, transactions, files; the JavaScript package. **First alpha.** | — |
+| 2. Sync and encryption | Sync through a relay that sees only encrypted bytes; encryption on disk | — |
+| 3. Direct sync | Devices sync directly when they can reach each other; the relay remains the fallback | — |
+| 4. Collaboration | Shared spaces, invites, roles, removal, presence | — |
+| 5. Mobile and release | Swift and Kotlin packages, the documentation site, examples, publishing | — |
+
+1.0 follows once the API and wire format are stable.

@@ -1,0 +1,18 @@
+## What
+
+<!-- What this pull request changes, in a few lines. -->
+
+## Why
+
+<!-- The problem it solves. Link the issue or ADR. -->
+
+## How it was tested
+
+<!-- The checks you ran and what they showed. -->
+
+## Checklist
+
+- [ ] Tests added or updated
+- [ ] `spec/` and its vectors updated, if behaviour changed
+- [ ] Docs updated, if anything a user sees changed
+- [ ] `CHANGELOG.md` updated under Unreleased

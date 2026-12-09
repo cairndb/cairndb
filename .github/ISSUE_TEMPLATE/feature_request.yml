@@ -1,0 +1,21 @@
+name: Feature request
+description: Something CairnDB should do. Start with the problem, not the solution.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to build, and what stops you today?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: An idea for solving it
+      description: Optional. How you imagine it working.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried instead
+      description: Optional. Workarounds or other tools.

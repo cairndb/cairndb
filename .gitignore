@@ -1,0 +1,28 @@
+# Rust
+/target/
+**/target/
+
+# JavaScript
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Swift and Kotlin
+.build/
+.swiftpm/
+DerivedData/
+.gradle/
+build/
+local.properties
+
+# Editors and systems
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
+
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+*.local.md

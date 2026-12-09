@@ -1,0 +1,10 @@
+# Changelog
+
+Every notable change to CairnDB. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). All crates and packages share one version number.
+
+## [Unreleased]
+
+### Added
+
+- Repository layout, licenses, contribution and security policies.
+- Decisions 0001 to 0005: scope, repository layout, license, one version, field merge rules.

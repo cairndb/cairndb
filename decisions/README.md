@@ -1,0 +1,11 @@
+# Decisions
+
+Architecture decision records: one decision per file, numbered, never rewritten once accepted. How to propose one: [CONTRIBUTING.md](../CONTRIBUTING.md#3-decisions-adrs). Start from [template.md](template.md).
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-scope.md) | Scope: what CairnDB is for, and what it is not | accepted |
+| [0002](0002-repository-layout.md) | One repository for code, spec, decisions and docs | accepted |
+| [0003](0003-license.md) | Dual license, MIT or Apache-2.0 | accepted |
+| [0004](0004-one-version.md) | One version number for every crate and package | accepted |
+| [0005](0005-field-merge-rules.md) | Merge rules per field; keep both values by default | accepted |
