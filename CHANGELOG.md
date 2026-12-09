@@ -8,3 +8,4 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 
 - Repository layout, licenses, contribution and security policies.
 - Decisions 0001 to 0005: scope, repository layout, license, one version, field merge rules.
+- Commit conventions: Conventional Commits, squash merges, changelog drafted with git-cliff.

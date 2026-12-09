@@ -1,3 +1,5 @@
+<!-- Title: type(area): what changed, for example "fix(sync): resend after a lost reply". See CONTRIBUTING.md section 7. -->
+
 ## What
 
 <!-- What this pull request changes, in a few lines. -->

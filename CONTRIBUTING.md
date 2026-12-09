@@ -14,7 +14,10 @@ Thank you for helping. This file says how work is done here. It applies to peopl
 - One topic per pull request. Small is better.
 - The description says what changed, why, and how it was tested.
 - Code, tests, spec and docs change together: a pull request that changes behaviour updates `spec/`, its test vectors and the docs page in the same pull request.
+- Work on a branch named after the task (`query/range-scans`, `fix/sync-resend`), never directly on `main`.
+- Link the issue in the description (`Closes #12`).
 - All checks must pass. A maintainer approves before merge.
+- Pull requests are **squash merged**: `main` gets one commit per pull request, titled with the pull request's title and number (section 7).
 - `main` history is never rewritten.
 
 ## 3. Decisions (ADRs)
@@ -47,10 +50,39 @@ Decisions that shape the project are recorded in [`decisions/`](decisions/), one
 
 ## 7. Commits
 
-- Present tense, a short summary line, then the why if it is not obvious.
-- Form: `area: what changed`, for example `query: plan range scans on compound indexes`.
+Pull request titles, and so the commits on `main`, follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
 
-## 8. What we do not do
+```
+type(area): what changed, in the present tense (#PR)
+```
+
+| Type | For | Version effect |
+|---|---|---|
+| `feat` | a new feature or ability | minor |
+| `fix` | a bug fix | patch |
+| `perf` | faster or smaller, same behaviour | patch |
+| `docs` | documentation only | none |
+| `test` | tests only | none |
+| `refactor` | code change with no behaviour change | none |
+| `ci` | checks and workflows | none |
+| `build` | build setup, dependencies | none |
+| `chore` | anything else that users do not see | none |
+
+- **Area** is the part touched: `core`, `query`, `merge`, `crypto`, `sync`, `direct`, `relay`, `collab`, `presence`, `files`, `js`, `swift`, `kotlin`, `spec`, `site`, `repo`.
+- **Breaking changes** add `!` after the area and a `BREAKING CHANGE:` line in the body saying what users must change: `feat(query)!: queries return records, not rows`.
+- The body says why, when that is not obvious.
+
+Examples: `feat(query): range scans on compound indexes (#12)`, `fix(sync): resend after a lost reply (#15)`, `docs(site): conflict resolution guide (#18)`.
+
+Commits inside a branch may be written freely; only the squashed commit on `main` must follow this form.
+
+## 8. Changelog and releases
+
+- At release time, `git-cliff` drafts the changelog from the commits on `main` since the last tag, grouped by type, breaking changes first.
+- A maintainer edits the draft into plain sentences for users and moves it into `CHANGELOG.md`.
+- The types decide the next version: a breaking change is a major bump after 1.0 (a minor bump before 1.0), `feat` is minor, `fix` and `perf` are patch.
+
+## 9. What we do not do
 
 - No telemetry or network calls the app developer did not ask for.
 - No server that can read user data. The relay stores and forwards encrypted bytes only.
