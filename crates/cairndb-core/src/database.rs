@@ -53,6 +53,8 @@ pub struct Database {
     pub(crate) query_options: crate::query::QueryOptions,
     /// The live queries subscribed (`spec/query.md` section 11).
     pub(crate) live: crate::live::Live,
+    /// Migration functions, settings and reports (`spec/migrations.md`).
+    pub(crate) migrations: crate::migrate::State,
     /// The database's name, as the app gave it when opening.
     pub(crate) name: String,
     /// The database file, or `None` in memory.
@@ -200,6 +202,32 @@ impl Database {
         schemas: &[Schema],
         platform: Box<dyn Platform>,
     ) -> Result<Self> {
+        Self::open_with(
+            location,
+            name,
+            schemas,
+            platform,
+            crate::migrate::OpenOptions::default(),
+        )
+    }
+
+    /// Opens the database as [`Database::open`] does, with the app's migration functions and
+    /// settings (`spec/migrations.md`). Moving to a version with migration steps translates
+    /// the writes made under older versions before this returns.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::open`], and:
+    /// - `invalidSchema` if a migration step names a function `options` does not register;
+    /// - `migrationFailed` in development mode, if a migration function fails while the
+    ///   database moves to a new version. It then stays on the version it had.
+    pub fn open_with(
+        location: Location<'_>,
+        name: &str,
+        schemas: &[Schema],
+        platform: Box<dyn Platform>,
+        options: crate::migrate::OpenOptions,
+    ) -> Result<Self> {
         check_database_name(name)?;
         let chain = Chain::build(schemas)?;
         let conn = match location {
@@ -259,6 +287,7 @@ impl Database {
             quarantine_reports: Vec::new(),
             query_options: crate::query::QueryOptions::default(),
             live: crate::live::Live::default(),
+            migrations: crate::migrate::State::new(options),
             name: name.to_owned(),
             path: match location {
                 Location::Memory => None,
@@ -266,6 +295,7 @@ impl Database {
             },
             local,
         };
+        db.migrations.check(&db.chain)?;
         db.version = u32::try_from(meta_i64(&db.conn, "schemaVersion")?)
             .map_err(|_| Error::new(ErrorKind::Storage, "a schema version beyond 32 bits"))?;
         db.clock = (
@@ -273,9 +303,11 @@ impl Database {
             meta_i64(&db.conn, "clockCount")?,
         );
         db.check_copied()?;
+        db.check_pending()?;
         for version in db.version + 1..=db.chain.newest() {
             db.move_to(version)?;
         }
+        db.check_functions_build()?;
         db.log(LogLevel::Info, "opened", |_| {
             format!("opened at schema version {}", db.version)
         });
@@ -291,9 +323,11 @@ impl Database {
     pub fn migrate(&mut self, schemas: &[Schema]) -> Result<()> {
         let chain = Chain::build(schemas)?;
         check_held_versions(&self.conn, &chain)?;
+        self.migrations.check(&chain)?;
         // The new list holds every version the database has, unchanged, so it can replace the
         // old one before the moves: a move that fails leaves the database on the version before.
         self.chain = chain;
+        self.check_pending()?;
         let before = self.version;
         let mut moved = Ok(());
         for version in self.version + 1..=self.chain.newest() {
@@ -432,9 +466,23 @@ impl Database {
         Ok(())
     }
 
-    /// Moves the database to the next schema version, in one SQLite transaction
-    /// (`spec/storage.md` section 10).
+    /// Moves the database to the next schema version (`spec/storage.md` section 10): writes
+    /// with migration steps to translate are translated in batches first, then one SQLite
+    /// transaction makes the move.
     fn move_to(&mut self, version: u32) -> Result<()> {
+        let reported = self.migrations.reported.get();
+        let failures = self.migrations.failures.borrow().len();
+        let moved = self
+            .translate_ahead(version)
+            .and_then(|()| self.move_in_one_transaction(version, reported));
+        if let Err(error) = &moved {
+            self.abandon_move(error, failures);
+        }
+        moved
+    }
+
+    /// The move's last transaction.
+    fn move_in_one_transaction(&mut self, version: u32, reported: u64) -> Result<()> {
         let chain = &self.chain;
         let schema = chain.schema(version);
         let ids = chain.version_ids(version);
@@ -508,7 +556,9 @@ impl Database {
         };
         let old_version = self.version;
         self.version = version;
-        let refreshed = self.refresh_after_move(old_version, &refresh, set_aside.touched);
+        let refreshed = self
+            .refresh_after_move(old_version, &refresh, set_aside.touched)
+            .and_then(|()| self.finish_move(reported));
         if let Err(e) = refreshed {
             self.version = old_version;
             return Err(e);
@@ -567,7 +617,12 @@ impl Database {
         for record in statement.query_map([old_version], |r| Ok((r.get(0)?, r.get(1)?)))? {
             records.insert(record?);
         }
-        derive::recompute(self, records)
+        // The records with writes to translate reuse the batches' rows, and run again the steps
+        // that failed, to report them with what went wrong.
+        let translate = self.records_to_translate(self.version)?;
+        records.retain(|record| !translate.contains(record));
+        derive::recompute(self, records)?;
+        derive::recompute_with(self, translate, crate::migrate::Reuse::Succeeded)
     }
 
     /// The quarantines found by schema moves since the last call: one for each move that set

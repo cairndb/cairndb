@@ -104,19 +104,25 @@ impl Database {
     /// Computes again every record that has a change merged by `rule`.
     fn recompute_rule(&self, rule: &str) -> Result<()> {
         let mut statement = self.conn.prepare(
-            "SELECT DISTINCT w.collection, w.key FROM cairn_changes c
+            "SELECT w.collection, w.key FROM cairn_changes c
              JOIN cairn_rules r ON r.rule = c.rule
              JOIN cairn_writes w ON w.dev = c.dev AND w.number = c.number
-             WHERE r.name = ?1",
+             WHERE r.name = ?1
+             UNION
+             SELECT w.collection, w.key FROM cairn_migrated_changes c
+             JOIN cairn_rules r ON r.rule = c.rule
+             JOIN cairn_writes w ON w.dev = c.dev AND w.number = c.number
+             WHERE r.name = ?1 AND c.shape <= ?2",
         )?;
         let records = statement
-            .query_map([rule], |r| {
+            .query_map(rusqlite::params![rule, self.version], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
         let tx = crate::database::SqlTransaction::begin(&self.conn)?;
-        derive::recompute(self, records)?;
+        // A step's input may read a field the rule merges: translations too are computed again.
+        derive::recompute_with(self, records, crate::migrate::Reuse::None)?;
         tx.commit()
     }
 }

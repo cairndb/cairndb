@@ -20,6 +20,11 @@ pub(crate) struct LogChange {
     pub rule: Option<String>,
     /// The value, deterministic CBOR, as stored.
     pub value: Vec<u8>,
+    /// The schema version the change counts as made under: its transaction's, or a
+    /// migration step's (`spec/storage.md` section 13).
+    pub made: u32,
+    /// For a step's output: the step's version and its place in that version's `migrate` list.
+    pub step: Option<(u32, u32)>,
 }
 
 /// One write of a record.
@@ -34,8 +39,11 @@ pub(crate) struct LogWrite {
     /// Its clock reading.
     pub wall: i64,
     pub count: i64,
-    /// Its kind (`storage::kind`).
+    /// Its kind (`storage::kind`): as stored, or in its shape at a newer version, translated by
+    /// migrations (kinds 6 to 8).
     pub kind: i64,
+    /// Its kind as `cairn_writes` stores it.
+    pub stored_kind: i64,
     /// The delete rule its schema version gave the collection (1, 2 or 3).
     pub on_delete: i64,
     /// The schema version its transaction was made under.
@@ -137,6 +145,7 @@ impl RecordLog {
                 wall: row.get(2)?,
                 count: row.get(3)?,
                 kind: row.get(4)?,
+                stored_kind: row.get(4)?,
                 on_delete: row.get(5)?,
                 schema: u32::try_from(schema)
                     .map_err(|_| corrupt("a schema version beyond 32 bits"))?,
@@ -158,12 +167,15 @@ impl RecordLog {
                 .get(&(row.get(0)?, row.get(1)?))
                 .copied()
                 .ok_or_else(|| corrupt("a change without its write"))?;
+            let made = writes[at].schema;
             writes[at].changes.insert(
                 row.get(2)?,
                 LogChange {
                     op: row.get(3)?,
                     rule: row.get(4)?,
                     value: row.get(5)?,
+                    made,
+                    step: None,
                 },
             );
         }

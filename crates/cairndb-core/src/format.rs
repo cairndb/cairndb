@@ -49,15 +49,69 @@ pub(crate) fn check_and_upgrade(
     Ok(())
 }
 
+/// The part of the step from format 1 to 2 for data migrations: the three tables of section 13,
+/// and `cairn_conflicts` made again with role 4 allowed, its rows kept.
+const MIGRATIONS_1_TO_2: &str = "
+CREATE TABLE cairn_migrated (
+  dev    INTEGER NOT NULL,
+  number INTEGER NOT NULL,
+  shape  INTEGER NOT NULL,
+  kind   INTEGER NOT NULL,
+  PRIMARY KEY (dev, number, shape)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_migrated_changes (
+  dev    INTEGER NOT NULL,
+  number INTEGER NOT NULL,
+  shape  INTEGER NOT NULL,
+  field  INTEGER NOT NULL,
+  rule   INTEGER NOT NULL,
+  value  BLOB NOT NULL,
+  made   INTEGER NOT NULL,
+  step   INTEGER NOT NULL,
+  PRIMARY KEY (dev, number, shape, field)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_migration_failures (
+  dev     INTEGER NOT NULL,
+  number  INTEGER NOT NULL,
+  shape   INTEGER NOT NULL,
+  version INTEGER NOT NULL,
+  step    INTEGER NOT NULL,
+  PRIMARY KEY (dev, number, shape, version, step)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_conflicts_2 (
+  collection INTEGER NOT NULL,
+  key        TEXT NOT NULL,
+  field      INTEGER NOT NULL,
+  role       INTEGER NOT NULL,
+  dev        INTEGER,
+  number     INTEGER,
+  value      BLOB,
+  CHECK ((role IN (1, 2) AND dev IS NOT NULL AND number IS NOT NULL AND value IS NULL)
+      OR (role = 3 AND dev IS NULL AND number IS NULL AND value IS NOT NULL)
+      OR (role = 4 AND dev IS NOT NULL AND number IS NOT NULL AND value IS NOT NULL))
+) STRICT;
+INSERT INTO cairn_conflicts_2 SELECT collection, key, field, role, dev, number, value
+  FROM cairn_conflicts;
+DROP TABLE cairn_conflicts;
+ALTER TABLE cairn_conflicts_2 RENAME TO cairn_conflicts;
+CREATE INDEX cairn_conflicts_record ON cairn_conflicts (collection, key, field);
+";
+
 /// One step: from format `from` to the next.
 fn upgrade_from(conn: &Connection, platform: &dyn Platform, from: i64) -> Result<()> {
     match from {
-        // Format 2 adds the local id of local-only collections (section 4.7).
+        // Format 2 adds the local id of local-only collections (section 4.7), and the tables
+        // of migrated writes with computed versions in `cairn_conflicts` (section 13).
         1 => {
             conn.execute_batch(
                 "ALTER TABLE cairn_devices ADD COLUMN local INTEGER NOT NULL DEFAULT 0",
             )?;
-            crate::local::add_local_device(conn, platform)
+            crate::local::add_local_device(conn, platform)?;
+            conn.execute_batch(MIGRATIONS_1_TO_2)?;
+            Ok(())
         }
         _ => err(
             ErrorKind::Storage,

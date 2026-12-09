@@ -186,7 +186,7 @@ An upgrade is one way: an upgraded database refuses older cores with `formatTooN
 | Format | Changes from the format before |
 |---|---|
 | 1 | The first format. |
-| 2 | Adds the `local` column of `cairn_devices` and the row of the local id (section 4.7). |
+| 2 | Adds the `local` column of `cairn_devices` and the row of the local id (section 4.7), the tables of migrated writes (section 13), and role 4 of `cairn_conflicts` (section 8). Rows of `cairn_conflicts` are kept. |
 
 ### 4.7 Local-only collections
 

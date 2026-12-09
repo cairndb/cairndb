@@ -93,20 +93,16 @@ fn write_info(conn: &Connection, dev: i64, number: i64) -> Result<WriteInfo> {
     })
 }
 
-/// The value a write sets a field to.
+/// The value a write sets a field to, in its shape at the device's version (`spec/storage.md`
+/// section 8).
 fn change_value(
-    conn: &Connection,
+    db: &Database,
     dev: i64,
     number: i64,
     field: FieldId,
     def: &FieldDef,
 ) -> Result<Value> {
-    let bytes: Option<Vec<u8>> = conn
-        .prepare_cached(
-            "SELECT value FROM cairn_changes WHERE dev = ?1 AND number = ?2 AND field = ?3 AND op = 1",
-        )?
-        .query_row(params![dev, number, field], |r| r.get(0))
-        .optional()?;
+    let bytes = crate::migrate::translate::change_bytes(db, dev, number, field)?;
     let Some(bytes) = bytes else {
         return Ok(Value::Null);
     };
@@ -209,10 +205,14 @@ impl Database {
                 provisional: Value::Null,
             });
             match (row_role, dev, number) {
-                (role::VERSION, Some(dev), Some(number)) => {
+                (role::VERSION | role::COMPUTED, Some(dev), Some(number)) => {
                     let info = write_info(&self.conn, dev, number)?;
+                    let value = match value {
+                        Some(bytes) if row_role == role::COMPUTED => decode_value(&bytes, def)?,
+                        _ => change_value(self, dev, number, field, def)?,
+                    };
                     entry.versions.push(Version {
-                        value: change_value(&self.conn, dev, number, field, def)?,
+                        value,
                         author: None,
                         device: info.device,
                         time: info.wall,
@@ -225,7 +225,7 @@ impl Database {
                     ));
                 }
                 (role::BASE_WRITE, Some(dev), Some(number)) => {
-                    entry.base = change_value(&self.conn, dev, number, field, def)?;
+                    entry.base = change_value(self, dev, number, field, def)?;
                 }
                 (role::BASE_VALUE, _, _) => {
                     entry.base = decode_value(&value.unwrap_or_default(), def)?;
@@ -306,7 +306,7 @@ fn has_field_conflict(db: &Database, view: &View<'_>, key: &str, field: FieldId)
     Ok(db
         .conn
         .prepare_cached(
-            "SELECT 1 FROM cairn_conflicts WHERE collection = ?1 AND key = ?2 AND field = ?3 AND role = 2",
+            "SELECT 1 FROM cairn_conflicts WHERE collection = ?1 AND key = ?2 AND field = ?3 AND role IN (2, 4)",
         )?
         .query_row(params![view.id, key, field], |_| Ok(()))
         .optional()?

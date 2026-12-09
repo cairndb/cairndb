@@ -315,6 +315,8 @@ pub struct CollectionDef {
     pub indexes: Vec<Vec<String>>,
     /// Every field path, nested ones and objects included.
     pub fields: BTreeMap<String, FieldDef>,
+    /// The migration steps from the version before (`spec/migrations.md` section 3).
+    pub migrate: Vec<crate::migrate::Step>,
     /// Whether the collection is local-only: its records never leave this device
     /// (`spec/data-model.md` section 3.1).
     pub local: bool,
@@ -346,6 +348,12 @@ impl CollectionDef {
             .map(|(path, f)| (path.clone(), f.to_json()))
             .collect();
         map.insert("fields".to_owned(), Json::Object(fields));
+        if !self.migrate.is_empty() {
+            map.insert(
+                "migrate".to_owned(),
+                crate::migrate::steps::resolved(&self.migrate),
+            );
+        }
         Json::Object(map)
     }
 }
@@ -489,6 +497,10 @@ fn optional_rule(object: &Map<String, JsonValue>, key: &str, what: &str) -> Resu
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one check after another on the keys of a collection, in their order"
+)]
 fn parse_collection(
     name: &str,
     json: &JsonValue,
@@ -505,6 +517,7 @@ fn parse_collection(
             "history",
             "indexes",
             "fields",
+            "migrate",
             "local",
         ],
         &what,
@@ -586,12 +599,17 @@ fn parse_collection(
         }
     }
     let indexes = parse_indexes(object.get("indexes"), &primary_key, &fields, &what)?;
+    let migrate = match object.get("migrate") {
+        Some(json) => crate::migrate::steps::parse(json, name)?,
+        None => Vec::new(),
+    };
     Ok(CollectionDef {
         primary_key,
         on_delete,
         history,
         indexes,
         fields,
+        migrate,
         local,
     })
 }
@@ -849,7 +867,7 @@ fn set_default(field: &mut FieldDef, json: &JsonValue, what: &str) -> Result<()>
     Ok(())
 }
 
-fn bytes_as_base64(json: &JsonValue, field: &FieldDef) -> Option<Value> {
+pub(crate) fn bytes_as_base64(json: &JsonValue, field: &FieldDef) -> Option<Value> {
     let decode =
         |json: &JsonValue| -> Option<Value> { Some(Value::Bytes(base64_decode(json.as_str()?)?)) };
     match (field.ty, field.items, json) {

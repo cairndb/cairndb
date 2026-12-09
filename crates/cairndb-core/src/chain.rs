@@ -118,6 +118,7 @@ impl Chain {
             if let Some((old, old_ids)) = previous {
                 check_change(old, old_ids, schema, &ids)?;
             }
+            crate::migrate::steps::check(previous.map(|(old, _)| old), schema)?;
             let mut hasher = Sha256::new();
             if let Some(hash) = previous_hash {
                 hasher.update(hash);

@@ -44,6 +44,7 @@ mod live;
 mod local;
 mod log;
 mod merge;
+mod migrate;
 mod platform;
 mod query;
 mod schema;
@@ -63,6 +64,10 @@ pub use merge::custom::{CustomInput, RuleFailure, RuleFunction, Version};
 pub use merge::exchange::{ApplyReport, Entry};
 pub use merge::history::{HistoryChange, HistoryEntry, HistoryKind};
 pub use merge::quarantine::QuarantineReport;
+pub use migrate::{
+    MigrationFailure, MigrationFunction, MigrationProgress, Migrations, OpenOptions,
+    ProgressHandler,
+};
 pub use platform::{DeviceId, Platform, TestPlatform};
 pub use query::{
     Cursor, Explanation, Found, Query, QueryOptions, Read, SlowQuery, SlowQueryHandler,

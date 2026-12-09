@@ -32,6 +32,10 @@ pub use cairndb_core::{
     QuarantineReport, Query, QueryOptions, Read, Record, Result, RuleFailure, RuleFunction, Schema,
     SlowQuery, SlowQueryHandler, Transaction, Value, Version, WriteId,
 };
+pub use cairndb_core::{
+    MigrationFailure, MigrationFunction, MigrationProgress, Migrations, OpenOptions,
+    ProgressHandler,
+};
 
 /// A platform for tests: a clock the test sets and random bytes that are **not** secure. Only
 /// with the `test-platform` feature, so that an app cannot use it by mistake.

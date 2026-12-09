@@ -44,6 +44,9 @@ pub enum ErrorKind {
     InvalidQuery,
     /// `requireIndex` is on and no index is usable for a query (`spec/query.md` section 10.3).
     NoIndex,
+    /// In development mode, a migration function failed while the database moved to a new
+    /// version (`spec/migrations.md` section 4.4).
+    MigrationFailed,
     /// The device's storage is full; the transaction was rolled back (`spec/storage.md`
     /// section 4.8).
     StorageFull,
@@ -74,6 +77,7 @@ impl ErrorKind {
             Self::WriteIdReused => "writeIdReused",
             Self::InvalidQuery => "invalidQuery",
             Self::NoIndex => "noIndex",
+            Self::MigrationFailed => "migrationFailed",
             Self::StorageFull => "storageFull",
             Self::DatabaseLocked => "databaseLocked",
         }
@@ -133,6 +137,9 @@ impl ErrorKind {
             }
             Self::DatabaseLocked => {
                 "Close the other connection to this database first: a database file is open once at a time."
+            }
+            Self::MigrationFailed => {
+                "Fix the migration function the message names, or its examples; in release builds the step's outputs keep older values until a retry succeeds."
             }
         }
     }

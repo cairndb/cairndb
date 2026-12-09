@@ -5,6 +5,7 @@
 //! local or received, computes the records it touched again from the log, so the derived tables
 //! are always a function of the log (`spec/storage.md` section 1).
 
+use crate::migrate::Reuse;
 use std::collections::BTreeMap;
 
 use rusqlite::types::Value as SqlValue;
@@ -25,7 +26,18 @@ pub(crate) mod role {
     pub const VERSION: i64 = 2;
     /// The base, by value.
     pub const BASE_VALUE: i64 = 3;
+    /// A computed version of one migration step (`spec/migrations.md` section 4.5).
+    pub const COMPUTED: i64 = 4;
 }
+
+/// A `cairn_migrated` row: write (`dev`, number), shape, kind (`spec/storage.md` section 13).
+pub(crate) type MigratedRow = (i64, i64, u32, i64);
+
+/// A `cairn_migrated_changes` row: write, shape, field, rule name, value, made, step.
+pub(crate) type MigratedChange = (i64, i64, u32, FieldId, String, Vec<u8>, u32, u32);
+
+/// A `cairn_migration_failures` row: write, shape, version, step.
+pub(crate) type FailureRow = (i64, i64, u32, u32, u32);
 
 /// One `cairn_conflicts` row of a record.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,7 +50,7 @@ pub(crate) struct ConflictRow {
 }
 
 /// A record's derived rows.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default)]
 pub(crate) struct Derived {
     /// The record row's columns, by field id; `None` if the record has no row.
     pub row: Option<BTreeMap<FieldId, SqlValue>>,
@@ -50,15 +62,44 @@ pub(crate) struct Derived {
     pub conflicts: Vec<ConflictRow>,
     /// The open deletes of a delete conflict, as (`dev`, write number), sorted.
     pub delete_conflicts: Vec<(i64, i64)>,
+    /// The shapes of its writes that migrations translated, sorted (`spec/storage.md`
+    /// section 13).
+    pub migrated: Vec<MigratedRow>,
+    /// The changes migration steps made in those shapes, sorted.
+    pub migrated_changes: Vec<MigratedChange>,
+    /// The translations whose step failed, sorted.
+    pub failures: Vec<FailureRow>,
+    /// What went wrong in each failure, by write, version and step. Not a derived table: only
+    /// for the reports to the app.
+    pub failure_messages: BTreeMap<(i64, i64, u32, u32), String>,
+}
+
+impl PartialEq for Derived {
+    fn eq(&self, other: &Self) -> bool {
+        self.row == other.row
+            && self.conflict == other.conflict
+            && self.counters == other.counters
+            && self.conflicts == other.conflicts
+            && self.delete_conflicts == other.delete_conflicts
+            && self.migrated == other.migrated
+            && self.migrated_changes == other.migrated_changes
+            && self.failures == other.failures
+    }
 }
 
 fn corrupt(what: &str) -> Error {
     Error::new(ErrorKind::Storage, format!("the change log holds {what}"))
 }
 
-/// Computes one record from its writes in the log.
+/// Computes one record from its writes in the log, reusing the translations the database
+/// holds (`spec/storage.md` section 13).
 pub(crate) fn compute(db: &Database, view: &View<'_>, key: &str) -> Result<Derived> {
-    crate::merge::record::compute(db, view, key)
+    crate::migrate::compute(db, view, key, Reuse::All)
+}
+
+/// Computes one record from its writes in the log, translating every write again.
+pub(crate) fn compute_fresh(db: &Database, view: &View<'_>, key: &str) -> Result<Derived> {
+    crate::migrate::compute(db, view, key, Reuse::None)
 }
 
 /// The derived rows the database holds for one record.
@@ -122,12 +163,18 @@ fn held(db: &Database, view: &View<'_>, key: &str) -> Result<Derived> {
     let delete_conflicts = statement
         .query_map(params![view.id, key], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let (migrated, migrated_changes, failures) =
+        crate::migrate::held_rows(db, view.id, key, db.version)?;
     Ok(Derived {
         row,
         conflict,
         counters,
         conflicts,
         delete_conflicts,
+        migrated,
+        migrated_changes,
+        failures,
+        failure_messages: BTreeMap::new(),
     })
 }
 
@@ -173,6 +220,7 @@ pub(crate) fn write(db: &Database, view: &View<'_>, key: &str, derived: &Derived
     for (dev, number) in &derived.delete_conflicts {
         insert_delete.execute(params![view.id, key, dev, number])?;
     }
+    crate::migrate::write_rows(db, view, key, derived)?;
     let Some(columns) = &derived.row else {
         db.conn
             .execute(&format!("DELETE FROM {table} WHERE key = ?1"), [key])?;
@@ -222,6 +270,22 @@ pub(crate) fn recompute(
     Ok(())
 }
 
+/// As [`recompute`], reusing the translations the database holds as `reuse` says: for when a
+/// function's result may have changed (`spec/storage.md` section 13).
+pub(crate) fn recompute_with(
+    db: &Database,
+    records: impl IntoIterator<Item = (CollectionId, String)>,
+    reuse: Reuse,
+) -> Result<()> {
+    for (collection, key) in records {
+        if let Some(view) = db.view_by_id(collection) {
+            let derived = crate::migrate::compute(db, &view, &key, reuse)?;
+            write(db, &view, &key, &derived)?;
+        }
+    }
+    Ok(())
+}
+
 /// Computes every record of a collection again and writes it.
 pub(crate) fn refresh_collection(db: &Database, view: &View<'_>) -> Result<()> {
     for key in keys(db, view)? {
@@ -250,7 +314,7 @@ pub(crate) fn check_collection(db: &Database, view: &View<'_>) -> Result<()> {
         );
     }
     for key in keys(db, view)? {
-        let expected = compute(db, view, &key)?;
+        let expected = compute_fresh(db, view, &key)?;
         let actual = held(db, view, &key)?;
         if expected != actual {
             return err(

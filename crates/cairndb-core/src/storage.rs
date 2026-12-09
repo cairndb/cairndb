@@ -108,7 +108,8 @@ CREATE TABLE cairn_conflicts (
   number     INTEGER,
   value      BLOB,
   CHECK ((role IN (1, 2) AND dev IS NOT NULL AND number IS NOT NULL AND value IS NULL)
-      OR (role = 3 AND dev IS NULL AND number IS NULL AND value IS NOT NULL))
+      OR (role = 3 AND dev IS NULL AND number IS NULL AND value IS NOT NULL)
+      OR (role = 4 AND dev IS NOT NULL AND number IS NOT NULL AND value IS NOT NULL))
 ) STRICT;
 
 CREATE INDEX cairn_conflicts_record ON cairn_conflicts (collection, key, field);
@@ -130,6 +131,35 @@ CREATE TABLE cairn_counters (
   PRIMARY KEY (collection, key, field, dev)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE cairn_migrated (
+  dev    INTEGER NOT NULL,
+  number INTEGER NOT NULL,
+  shape  INTEGER NOT NULL,
+  kind   INTEGER NOT NULL,
+  PRIMARY KEY (dev, number, shape)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_migrated_changes (
+  dev    INTEGER NOT NULL,
+  number INTEGER NOT NULL,
+  shape  INTEGER NOT NULL,
+  field  INTEGER NOT NULL,
+  rule   INTEGER NOT NULL,
+  value  BLOB NOT NULL,
+  made   INTEGER NOT NULL,
+  step   INTEGER NOT NULL,
+  PRIMARY KEY (dev, number, shape, field)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_migration_failures (
+  dev     INTEGER NOT NULL,
+  number  INTEGER NOT NULL,
+  shape   INTEGER NOT NULL,
+  version INTEGER NOT NULL,
+  step    INTEGER NOT NULL,
+  PRIMARY KEY (dev, number, shape, version, step)
+) STRICT, WITHOUT ROWID;
+
 INSERT INTO cairn_rules (rule, name) VALUES (1, 'keepBoth'), (2, 'lastWins');
 ";
 
@@ -146,6 +176,22 @@ pub mod kind {
     pub const RESOLVE: i64 = 4;
     /// `resolveDelete(true)`.
     pub const KEEP: i64 = 5;
+    /// An insert that a migration made a migration delete (`spec/storage.md` section 13).
+    pub const MIGRATION_INSERT_DELETE: i64 = 6;
+    /// Any other write that a migration made a migration delete.
+    pub const MIGRATION_DELETE: i64 = 7;
+    /// A migration keep.
+    pub const MIGRATION_KEEP: i64 = 8;
+
+    /// Whether a write of this kind is a delete: a user's or a migration's.
+    pub fn is_delete(kind: i64) -> bool {
+        matches!(kind, DELETE | MIGRATION_INSERT_DELETE | MIGRATION_DELETE)
+    }
+
+    /// Whether a write of this kind starts a new life of its record.
+    pub fn is_insert(kind: i64) -> bool {
+        matches!(kind, INSERT | MIGRATION_INSERT_DELETE)
+    }
 }
 
 /// Change operations (`spec/storage.md` section 5.3).

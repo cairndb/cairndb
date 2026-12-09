@@ -227,3 +227,95 @@ fn a_failed_upgrade_leaves_format_1() {
         .unwrap();
     assert_eq!(columns, 0, "the added column was rolled back");
 }
+
+/// The tables and indexes of a database file, with their columns, as SQLite reports them.
+fn layout(path: &Path) -> Vec<(String, Vec<String>)> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE name LIKE 'cairn_%' AND type IN ('table', 'index')
+             ORDER BY name",
+        )
+        .unwrap();
+    let names: Vec<String> = statement
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    names
+        .into_iter()
+        .map(|name| {
+            let mut columns = conn
+                .prepare("SELECT name, type, \"notnull\", pk FROM pragma_table_xinfo(?1)")
+                .unwrap();
+            let columns: Vec<String> = columns
+                .query_map([&name], |r| {
+                    Ok(format!(
+                        "{} {} {} {}",
+                        r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            (name, columns)
+        })
+        .collect()
+}
+
+#[test]
+fn an_upgraded_database_has_the_tables_of_a_new_one_and_translates_old_writes() {
+    let path = copy_of_fixture("tables");
+    let platform = Arc::new(TestPlatform::new(10_000, 9));
+    // Version 3 copies each note's text into a new field with a migration step.
+    let mut list = schemas();
+    let v3 = json!({ "version": 3, "collections": {
+        "products": products(3, "title", false),
+        "notes": { "primaryKey": "id", "fields": {
+            "id": { "type": "string" }, "text": { "type": "string" }, "loud": { "type": "string" }
+        }, "migrate": [ { "from": ["text"], "set": { "loud": { "upper": "text" } } } ] }
+    } });
+    list.push(Schema::from_json(&v3).unwrap());
+    let db = Database::open(
+        Location::File(&path),
+        "fixture",
+        &list,
+        Box::new(Arc::clone(&platform)),
+    )
+    .unwrap();
+    assert_eq!(
+        db.get("notes", "n1").unwrap().unwrap().values["loud"],
+        Value::from("HELLO")
+    );
+    db.check_derived_tables().unwrap();
+    db.close().unwrap();
+
+    let fresh = std::env::temp_dir().join(format!(
+        "cairndb-format-upgrade-{}-fresh.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&fresh);
+    Database::open(
+        Location::File(&fresh),
+        "fresh",
+        &list,
+        Box::new(TestPlatform::new(10_000, 9)),
+    )
+    .unwrap()
+    .close()
+    .unwrap();
+    assert_eq!(layout(&path), layout(&fresh));
+    // Computed versions of migration steps fit in the upgraded cairn_conflicts.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO cairn_conflicts (collection, key, field, role, dev, number, value)
+             VALUES (1, 'x', 1, 4, 1, 1, x'f6')",
+            [],
+        )
+        .unwrap();
+    let _ = std::fs::remove_file(&fresh);
+}

@@ -80,9 +80,11 @@ fn history_kind(write_kind: i64) -> Result<HistoryKind> {
     Ok(match write_kind {
         kind::INSERT => HistoryKind::Insert,
         kind::UPDATE => HistoryKind::Update,
-        kind::DELETE => HistoryKind::Delete,
+        kind::DELETE | kind::MIGRATION_INSERT_DELETE | kind::MIGRATION_DELETE => {
+            HistoryKind::Delete
+        }
         kind::RESOLVE => HistoryKind::Resolve,
-        kind::KEEP => HistoryKind::Keep,
+        kind::KEEP | kind::MIGRATION_KEEP => HistoryKind::Keep,
         _ => return Err(corrupt("an unknown write kind")),
     })
 }
@@ -149,7 +151,9 @@ impl Database {
     /// `invalidValue` if there is no such collection; `storage` if SQLite fails.
     pub fn history(&self, collection: &str, key: &str) -> Result<Vec<HistoryEntry>> {
         let view = self.view(collection)?;
-        let log = RecordLog::load(&self.conn, view.id, key)?;
+        let mut log = RecordLog::load(&self.conn, view.id, key)?;
+        // Each write in its shape at this version (`spec/migrations.md` section 6).
+        crate::migrate::translate::apply_held_shapes(self, &mut log, view.id, key)?;
         let times: Vec<i64> = log.writes.iter().map(|w| w.wall).collect();
         let keep = kept(view.def.history, &times, self.platform.now());
         let paths: BTreeMap<FieldId, &String> = view.ids.iter().map(|(p, &id)| (id, p)).collect();
@@ -231,20 +235,22 @@ fn old_value(
         );
     }
     let number = i64::try_from(write.number).map_err(|_| not_found())?;
-    let bytes: Option<Vec<u8>> = db
+    let dev: Option<i64> = db
         .conn
         .prepare_cached(
-            "SELECT c.value FROM cairn_changes c
-             JOIN cairn_writes w ON w.dev = c.dev AND w.number = c.number
-             JOIN cairn_devices d ON d.dev = c.dev
-             WHERE d.id = ?1 AND c.number = ?2 AND c.field = ?3 AND c.op = 1
-               AND w.collection = ?4 AND w.key = ?5",
+            "SELECT w.dev FROM cairn_writes w JOIN cairn_devices d ON d.dev = w.dev
+             WHERE d.id = ?1 AND w.number = ?2 AND w.collection = ?3 AND w.key = ?4",
         )?
-        .query_row(
-            params![write.device.to_vec(), number, field, view.id, key],
-            |r| r.get(0),
-        )
+        .query_row(params![write.device.to_vec(), number, view.id, key], |r| {
+            r.get(0)
+        })
         .optional()?;
+    // The value in the write's shape at this version: a migration step's output if it has one
+    // (`spec/data-model.md` section 8.3).
+    let bytes = match dev {
+        Some(dev) => crate::migrate::translate::change_bytes(db, dev, number, field)?,
+        None => None,
+    };
     let item = decode(&bytes.ok_or_else(not_found)?)?;
     Ok(to_value(decode_field(&item, def), def))
 }
