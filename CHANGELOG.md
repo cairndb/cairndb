@@ -10,3 +10,5 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 - Decisions 0001 to 0007: scope, repository layout, license, one version, field merge rules, our own engine on SQLite (a change log plus tables), keys, counters, history and merge-rule changes.
 - Commit conventions: Conventional Commits, squash merges, changelog drafted with git-cliff.
 - Spec: data model and merge rules, with 59 merge test cases.
+- Spec: query format (conditions, comparison by code point, sorting, cursors, counting, indexes, live queries), with 97 query test cases.
+- Tooling: Rust and JavaScript workspaces with placeholder `cairndb` crate and package, `scripts/check.sh` running every check, CI on Linux, macOS and Windows, Renovate.
