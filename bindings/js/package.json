@@ -5,21 +5,45 @@
   "description": "A local-first database: records stay on the device and sync with merge rules per field.",
   "license": "MIT OR Apache-2.0",
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
+      "node": {
+        "types": "./dist/node.d.ts",
+        "default": "./dist/node.js"
+      },
+      "default": {
+        "types": "./dist/browser.d.ts",
+        "default": "./dist/browser.js"
+      }
+    },
+    "./testing": {
+      "node": {
+        "types": "./dist/testing-node.d.ts",
+        "default": "./dist/testing-node.js"
+      },
+      "default": {
+        "types": "./dist/testing-browser.d.ts",
+        "default": "./dist/testing-browser.js"
+      }
     }
   },
   "files": [
     "dist"
   ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test \"src/**/*.test.ts\""
+    "build:wasm": "node scripts/build-wasm.ts",
+    "build": "tsc -p tsconfig.build.json && node scripts/copy-wasm.ts",
+    "build:browser-test": "tsc -p tsconfig.browser-test.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "test:browser": "playwright test"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.2",
     "@types/node": "22.20.7",
     "typescript": "7.0.2"
   }

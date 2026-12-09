@@ -6,6 +6,11 @@
 node_modules/
 dist/
 *.tsbuildinfo
+# The wasm build and the browser test build of the npm package, and Playwright's output
+bindings/js/src/wasm/
+bindings/js/browser-test/build/
+test-results/
+playwright-report/
 
 # Swift and Kotlin
 .build/

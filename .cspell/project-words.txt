@@ -1,4 +1,5 @@
 # Words the spell check accepts in this repository. One per line, sorted.
+bindgen
 cairndb
 CBOR
 clippy

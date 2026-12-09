@@ -1,0 +1,235 @@
+/**
+ * Schemas in the form of `spec/data-model.md`, and the TypeScript types of records derived from
+ * them. Declare collections with `as const` or pass them straight to `addCollections`, and every
+ * record's fields are typed:
+ *
+ * | Field type | Read as | Written as |
+ * |---|---|---|
+ * | `string` | `string` | `string` |
+ * | `number` | `number` | `number` |
+ * | `integer` | `bigint` | `bigint`, or a `number` that is a safe integer |
+ * | `date` | `bigint` (milliseconds since 1970) | `bigint`, `number` or `Date` |
+ * | `boolean` | `boolean` | `boolean` |
+ * | `bytes` | `Uint8Array` | `Uint8Array` |
+ * | `counter`, scale 0 | `bigint` | `bigint`, `number` or a decimal string |
+ * | `counter`, scale above 0 | decimal string, `"12.50"` | decimal string, `bigint` or `number` (whole) |
+ * | `array` | a list of the item type | a list |
+ * | `object` | nested fields | nested fields |
+ */
+
+/** A merge rule (`spec/merge-rules.md`). A custom rule is `custom:<name>`. */
+export type Rule = "keepBoth" | "lastWins" | "counter" | "set" | "text" | `custom:${string}`;
+
+/** The item types of an `array` field. */
+export type ItemType = "string" | "number" | "integer" | "boolean" | "date" | "bytes";
+
+interface ValueFieldBase {
+  readonly required?: boolean;
+  readonly default?: unknown;
+  readonly conflicts?: Rule;
+  readonly renamedFrom?: string;
+}
+
+/** A field of a collection. */
+export type FieldSchema =
+  | (ValueFieldBase & {
+      readonly type: "string" | "number" | "integer" | "boolean" | "date" | "bytes" | "text";
+    })
+  | (ValueFieldBase & { readonly type: "counter"; readonly scale?: number })
+  | (ValueFieldBase & { readonly type: "array"; readonly items: ItemType })
+  | {
+      readonly type: "object";
+      readonly fields: { readonly [name: string]: FieldSchema };
+      readonly conflicts?: Rule;
+      readonly renamedFrom?: string;
+    };
+
+/** How long a collection keeps history (`spec/data-model.md` section 8). */
+export type HistorySetting =
+  | "forever"
+  | "off"
+  | { readonly days: number }
+  | { readonly changes: number };
+
+/** A collection in one schema version. */
+export interface CollectionSchema {
+  readonly primaryKey: string;
+  readonly fields: { readonly [name: string]: FieldSchema };
+  readonly indexes?: readonly (readonly string[])[];
+  readonly conflicts?: Rule;
+  readonly onDelete?: "keepBoth" | "editWins" | "deleteWins";
+  readonly history?: HistorySetting;
+  readonly renamedFrom?: string;
+  readonly migrate?: readonly unknown[];
+}
+
+/** One schema version of a database: the form the core and the test vectors use. */
+export interface SchemaVersion {
+  readonly version: number;
+  readonly collections: { readonly [name: string]: CollectionSchema };
+  readonly conflicts?: Rule;
+}
+
+/** What `addCollections` takes: each collection's schema, by name. */
+export interface CollectionsInput {
+  readonly [name: string]: { readonly schema: CollectionSchema };
+}
+
+type ItemValue<I> = I extends "string"
+  ? string
+  : I extends "number"
+    ? number
+    : I extends "integer" | "date"
+      ? bigint
+      : I extends "boolean"
+        ? boolean
+        : I extends "bytes"
+          ? Uint8Array
+          : unknown;
+
+type CounterValue<F> = F extends { readonly scale: infer S }
+  ? S extends 0
+    ? bigint
+    : number extends S
+      ? bigint | string
+      : string
+  : bigint;
+
+/** The value of field schema `F` as reads give it. */
+export type FieldValue<F> = F extends { readonly type: "string" | "text" }
+  ? string
+  : F extends { readonly type: "number" }
+    ? number
+    : F extends { readonly type: "integer" | "date" }
+      ? bigint
+      : F extends { readonly type: "boolean" }
+        ? boolean
+        : F extends { readonly type: "bytes" }
+          ? Uint8Array
+          : F extends { readonly type: "counter" }
+            ? CounterValue<F>
+            : F extends { readonly type: "array"; readonly items: infer I }
+              ? ItemValue<I>[]
+              : F extends { readonly type: "object"; readonly fields: infer Fs }
+                ? FieldsValue<Fs, never>
+                : unknown;
+
+/** Fields that always have a value when read: counters, sets, required fields. */
+type AlwaysSet<F> = F extends { readonly type: "counter" }
+  ? true
+  : F extends { readonly conflicts: "set" }
+    ? true
+    : F extends { readonly required: true }
+      ? true
+      : false;
+
+type Simplify<T> = { [K in keyof T]: T[K] } & {};
+
+type FieldsValue<Fs, Key> = Simplify<
+  {
+    -readonly [K in keyof Fs as K extends Key
+      ? K
+      : AlwaysSet<Fs[K]> extends true
+        ? K
+        : never]: FieldValue<Fs[K]>;
+  } & {
+    -readonly [K in keyof Fs as K extends Key
+      ? never
+      : AlwaysSet<Fs[K]> extends true
+        ? never
+        : K]?: FieldValue<Fs[K]>;
+  }
+>;
+
+/** A record of collection schema `S`, as reads give it. */
+export type RecordOf<S> = S extends {
+  readonly fields: infer Fs;
+  readonly primaryKey: infer Key;
+}
+  ? FieldsValue<Fs, Key>
+  : Record<string, unknown>;
+
+type ItemInput<I> = I extends "integer"
+  ? bigint | number
+  : I extends "date"
+    ? bigint | number | Date
+    : ItemValue<I>;
+
+/** The value of field schema `F` as writes take it. */
+export type FieldInput<F> = F extends { readonly type: "integer" }
+  ? bigint | number
+  : F extends { readonly type: "date" }
+    ? bigint | number | Date
+    : F extends { readonly type: "counter" }
+      ? bigint | number | string
+      : F extends { readonly type: "array"; readonly items: infer I }
+        ? ItemInput<I>[]
+        : F extends { readonly type: "object"; readonly fields: infer Fs }
+          ? FieldsInput<Fs, never>
+          : FieldValue<F>;
+
+type NeedsInput<F> = F extends { readonly required: true }
+  ? F extends { readonly default: unknown }
+    ? false
+    : true
+  : false;
+
+type FieldsInput<Fs, Key> = Simplify<
+  {
+    -readonly [K in keyof Fs as K extends Key
+      ? never
+      : NeedsInput<Fs[K]> extends true
+        ? K
+        : never]: FieldInput<Fs[K]>;
+  } & {
+    -readonly [K in keyof Fs as K extends Key
+      ? K
+      : NeedsInput<Fs[K]> extends true
+        ? never
+        : K]?: FieldInput<Fs[K]> | null;
+  }
+>;
+
+/** What an insert into a collection of schema `S` takes. The key may be left out. */
+export type InsertOf<S> = S extends {
+  readonly fields: infer Fs;
+  readonly primaryKey: infer Key;
+}
+  ? FieldsInput<Fs, Key>
+  : Record<string, unknown>;
+
+/**
+ * What an update takes: fields by name, nested objects as objects, or field paths such as
+ * `"address.city"`. `null` unsets a field.
+ */
+export type UpdateOf<S> = S extends {
+  readonly fields: infer Fs;
+  readonly primaryKey: infer Key;
+}
+  ? { -readonly [K in Exclude<keyof Fs, Key>]?: FieldInput<Fs[K]> | null } & {
+      readonly [path: string]: unknown;
+    }
+  : Record<string, unknown>;
+
+/** The record and input types of each collection in `C`. */
+export type Shapes<C extends CollectionsInput> = {
+  [K in keyof C]: {
+    record: RecordOf<C[K]["schema"]>;
+    insert: InsertOf<C[K]["schema"]>;
+    update: UpdateOf<C[K]["schema"]>;
+  };
+};
+
+/** The shape of a collection whose schema is not known to TypeScript. */
+export interface AnyShape {
+  record: Record<string, unknown>;
+  insert: Record<string, unknown>;
+  update: Record<string, unknown>;
+}
+
+/** One collection's types. */
+export interface Shape {
+  record: object;
+  insert: object;
+  update: object;
+}

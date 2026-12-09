@@ -1,0 +1,369 @@
+//! Values between the core and JavaScript, in their exact form.
+//!
+//! | Core value | JavaScript |
+//! |---|---|
+//! | no value ([`Value::Null`]) | `undefined` |
+//! | `integer`, `date` ([`Value::Integer`]) | `bigint` |
+//! | `number` | `number` |
+//! | `bytes` | `Uint8Array` |
+//! | counter with scale 0 | `bigint` (exact to 128 bits) |
+//! | counter with a scale above 0 | decimal string with exactly that many places, `"12.50"` |
+//!
+//! From JavaScript, a `number` that is a safe integer is read as an integer and any other
+//! `number` as a float; the core then checks it against the field's type. A `bigint` must fit
+//! 64 bits. A `Date` is read as its milliseconds. Object properties whose value is `undefined`
+//! are left out, as JSON leaves them out.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use cairndb::{
+    Conflicts, DeviceId, Error, ErrorKind, HistoryChange, HistoryEntry, HistoryKind, Record, Value,
+    Version, WriteId,
+};
+use js_sys::{Array, BigInt, Object, Reflect, Uint8Array};
+use wasm_bindgen::{JsCast, JsValue};
+
+/// An error as JavaScript receives it: `{ code, message }`, where `code` is the spec's name.
+#[must_use]
+pub fn error_to_js(error: &Error) -> JsValue {
+    error_object(error.name(), error.message())
+}
+
+/// An error object with the spec name `code`.
+#[must_use]
+pub fn error_object(code: &str, message: &str) -> JsValue {
+    let object = Object::new();
+    set(&object, "code", &JsValue::from_str(code));
+    set(&object, "message", &JsValue::from_str(message));
+    object.into()
+}
+
+/// An `invalidValue` error for a value JavaScript gave.
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidValue, message)
+}
+
+/// Sets `object[name] = value`. Setting a property of a plain object cannot fail.
+pub(crate) fn set(object: &Object, name: &str, value: &JsValue) {
+    let _ = Reflect::set(object, &JsValue::from_str(name), value);
+}
+
+/// Reads `object[name]`; `undefined` if it is missing or `object` is not an object.
+pub(crate) fn get(object: &JsValue, name: &str) -> JsValue {
+    Reflect::get(object, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
+}
+
+/// A device id as 32 lower-case hex digits.
+#[must_use]
+pub fn device_hex(device: &DeviceId) -> String {
+    let mut out = String::with_capacity(32);
+    for byte in device {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// A device id from 32 hex digits.
+///
+/// # Errors
+///
+/// `invalidValue` if the text is not 32 hex digits.
+pub fn device_from_hex(text: &str) -> Result<DeviceId, Error> {
+    let bad = || invalid(format!("`{text}` is not a device id (32 hex digits)"));
+    if text.len() != 32 || !text.is_ascii() {
+        return Err(bad());
+    }
+    let mut device = [0u8; 16];
+    for (i, byte) in device.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(device)
+}
+
+/// A `bigint` from a whole number of any size.
+fn bigint(value: i128) -> JsValue {
+    // `BigInt(string)` is exact for every i128; the constructor cannot fail on digits.
+    BigInt::new(&JsValue::from_str(&value.to_string())).map_or(JsValue::UNDEFINED, Into::into)
+}
+
+/// A core value as JavaScript reads it.
+#[must_use]
+pub fn value_to_js(value: &Value) -> JsValue {
+    match value {
+        Value::Null => JsValue::UNDEFINED,
+        Value::Bool(b) => JsValue::from_bool(*b),
+        Value::Integer(i) => bigint(i128::from(*i)),
+        Value::Number(n) => JsValue::from_f64(*n),
+        Value::String(s) => JsValue::from_str(s),
+        Value::Bytes(bytes) => Uint8Array::from(bytes.as_slice()).into(),
+        Value::Array(items) => items.iter().map(value_to_js).collect::<Array>().into(),
+        Value::Object(fields) => object_to_js(fields).into(),
+        Value::Decimal(d) if d.scale() == 0 => bigint(d.units()),
+        Value::Decimal(d) => JsValue::from_str(&d.to_string()),
+    }
+}
+
+/// Fields as a plain JavaScript object; fields with no value are left out.
+#[must_use]
+pub fn object_to_js(fields: &BTreeMap<String, Value>) -> Object {
+    let object = Object::new();
+    for (name, value) in fields {
+        if *value != Value::Null {
+            set(&object, name, &value_to_js(value));
+        }
+    }
+    object
+}
+
+/// A JavaScript value as a core value.
+///
+/// # Errors
+///
+/// `invalidValue` for a value with no CairnDB form: a `bigint` beyond 64 bits, a symbol, a
+/// function, an invalid `Date`, or an object that is not a plain object, an array, a
+/// `Uint8Array` or a `Date`.
+pub fn value_from_js(value: &JsValue) -> Result<Value, Error> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(Value::Null);
+    }
+    if let Some(b) = value.as_bool() {
+        return Ok(Value::Bool(b));
+    }
+    if let Some(n) = value.as_f64() {
+        return Ok(number(n));
+    }
+    if value.is_bigint() {
+        let text = value
+            .dyn_ref::<BigInt>()
+            .and_then(|b| b.to_string(10).ok())
+            .map(String::from)
+            .unwrap_or_default();
+        return text
+            .parse::<i64>()
+            .map(Value::Integer)
+            .map_err(|_| invalid(format!("{text} does not fit 64 bits")));
+    }
+    if let Some(s) = value.as_string() {
+        return Ok(Value::String(s));
+    }
+    if let Some(bytes) = value.dyn_ref::<Uint8Array>() {
+        return Ok(Value::Bytes(bytes.to_vec()));
+    }
+    if let Some(date) = value.dyn_ref::<js_sys::Date>() {
+        let ms = date.get_time();
+        return if ms.is_finite() {
+            Ok(number(ms))
+        } else {
+            Err(invalid("an invalid Date"))
+        };
+    }
+    if Array::is_array(value) {
+        let array: &Array = value.unchecked_ref();
+        return array
+            .iter()
+            .map(|item| value_from_js(&item))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array);
+    }
+    if is_plain_object(value) {
+        return object_from_js(value).map(Value::Object);
+    }
+    Err(invalid(
+        "a value CairnDB cannot store (use strings, numbers, bigints, booleans, Uint8Array, Date, arrays and plain objects)",
+    ))
+}
+
+/// Whether `value` is a plain object: made by `{}` or `Object.create(null)`, not a `Map`, a
+/// class instance or another built-in, whose contents would be lost.
+fn is_plain_object(value: &JsValue) -> bool {
+    if !value.is_object() || value.is_function() || Array::is_array(value) {
+        return false;
+    }
+    let prototype = Object::get_prototype_of(value);
+    prototype.is_null() || Object::get_prototype_of(&prototype).is_null()
+}
+
+/// A float that holds a whole number in the safe range is an integer.
+fn number(n: f64) -> Value {
+    const SAFE: f64 = 9_007_199_254_740_991.0;
+    if n.fract() == 0.0 && n.abs() <= SAFE {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "a whole float within ±(2^53 − 1) converts exactly"
+        )]
+        return Value::Integer(n as i64);
+    }
+    Value::Number(n)
+}
+
+/// A plain object's own properties as fields. Properties whose value is `undefined` are left
+/// out.
+///
+/// # Errors
+///
+/// As [`value_from_js`], for any property.
+pub fn object_from_js(value: &JsValue) -> Result<BTreeMap<String, Value>, Error> {
+    if !is_plain_object(value) {
+        return Err(invalid("expected a plain object"));
+    }
+    let mut fields = BTreeMap::new();
+    let object: &Object = value.unchecked_ref();
+    for name in Object::keys::<JsValue>(object).iter() {
+        let item = Reflect::get(value, &name).unwrap_or(JsValue::UNDEFINED);
+        if item.is_undefined() {
+            continue;
+        }
+        let name = name.as_string().unwrap_or_default();
+        let converted =
+            value_from_js(&item).map_err(|e| invalid(format!("{name}: {}", e.message())))?;
+        fields.insert(name, converted);
+    }
+    Ok(fields)
+}
+
+/// A write id as `{ device, number }`.
+fn write_to_js(write: &WriteId) -> JsValue {
+    let object = Object::new();
+    set(
+        &object,
+        "device",
+        &JsValue::from_str(&device_hex(&write.device)),
+    );
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "write numbers stay far below 2^53 in practice"
+    )]
+    set(&object, "number", &JsValue::from_f64(write.number as f64));
+    object.into()
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "times are milliseconds since 1970, well below 2^53"
+)]
+fn time_to_js(time: i64) -> JsValue {
+    JsValue::from_f64(time as f64)
+}
+
+fn author_to_js(author: Option<&String>) -> JsValue {
+    author.map_or(JsValue::UNDEFINED, |a| JsValue::from_str(a))
+}
+
+/// One version of a field in conflict, or given to a custom rule.
+fn version_to_js(version: &Version) -> JsValue {
+    let object = Object::new();
+    set(&object, "value", &value_to_js(&version.value));
+    set(&object, "author", &author_to_js(version.author.as_ref()));
+    set(
+        &object,
+        "device",
+        &JsValue::from_str(&device_hex(&version.device)),
+    );
+    set(&object, "time", &time_to_js(version.time));
+    set(&object, "write", &write_to_js(&version.write));
+    object.into()
+}
+
+/// The versions of a custom rule's input.
+pub(crate) fn versions_to_js(versions: &[Version]) -> Array {
+    versions.iter().map(version_to_js).collect()
+}
+
+/// A record's conflicts: `{ fields: { path: { base, versions, provisional } }, delete }`.
+#[must_use]
+pub fn conflicts_to_js(conflicts: &Conflicts) -> JsValue {
+    let fields = Object::new();
+    for (path, conflict) in &conflicts.fields {
+        let field = Object::new();
+        set(&field, "base", &value_to_js(&conflict.base));
+        set(&field, "versions", &versions_to_js(&conflict.versions));
+        set(&field, "provisional", &value_to_js(&conflict.provisional));
+        set(&fields, path, &field);
+    }
+    let object = Object::new();
+    set(&object, "fields", &fields);
+    if let Some(delete) = &conflicts.delete {
+        let deletes: Array = delete
+            .deletes
+            .iter()
+            .map(|d| {
+                let item = Object::new();
+                set(&item, "author", &author_to_js(d.author.as_ref()));
+                set(&item, "device", &JsValue::from_str(&device_hex(&d.device)));
+                set(&item, "time", &time_to_js(d.time));
+                set(&item, "write", &write_to_js(&d.write));
+                JsValue::from(item)
+            })
+            .collect();
+        let delete_object = Object::new();
+        set(&delete_object, "deletes", &deletes);
+        set(&object, "delete", &delete_object);
+    }
+    object.into()
+}
+
+/// A record: `{ key, values, inConflict, conflicts }` (`conflicts` only when in conflict).
+#[must_use]
+pub fn record_to_js(record: &Record) -> JsValue {
+    let object = Object::new();
+    set(&object, "key", &JsValue::from_str(&record.key));
+    set(&object, "values", &object_to_js(&record.values));
+    set(
+        &object,
+        "inConflict",
+        &JsValue::from_bool(record.in_conflict),
+    );
+    if let Some(conflicts) = &record.conflicts {
+        set(&object, "conflicts", &conflicts_to_js(conflicts));
+    }
+    object.into()
+}
+
+/// Records as an array.
+#[must_use]
+pub fn records_to_js(records: &[Record]) -> Array {
+    records.iter().map(record_to_js).collect()
+}
+
+/// A record's history.
+#[must_use]
+pub fn history_to_js(entries: &[HistoryEntry]) -> Array {
+    entries
+        .iter()
+        .map(|entry| {
+            let object = Object::new();
+            set(&object, "write", &write_to_js(&entry.write));
+            let kind = match entry.kind {
+                HistoryKind::Insert => "insert",
+                HistoryKind::Update => "update",
+                HistoryKind::Delete => "delete",
+                HistoryKind::Resolve => "resolve",
+                HistoryKind::Keep => "keep",
+            };
+            set(&object, "kind", &JsValue::from_str(kind));
+            set(&object, "author", &author_to_js(entry.author.as_ref()));
+            set(
+                &object,
+                "device",
+                &JsValue::from_str(&device_hex(&entry.device)),
+            );
+            set(&object, "time", &time_to_js(entry.time));
+            let changes = Object::new();
+            for (path, change) in &entry.changes {
+                let (name, value) = match change {
+                    HistoryChange::Set(v) => ("set", v),
+                    HistoryChange::Add(v) => ("add", v),
+                    HistoryChange::SetAdd(v) => ("setAdd", v),
+                    HistoryChange::SetRemove(v) => ("setRemove", v),
+                };
+                let item = Object::new();
+                set(&item, "op", &JsValue::from_str(name));
+                set(&item, "value", &value_to_js(value));
+                set(&changes, path, &item);
+            }
+            set(&object, "changes", &changes);
+            JsValue::from(object)
+        })
+        .collect()
+}

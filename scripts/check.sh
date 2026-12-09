@@ -44,36 +44,79 @@ rust_checks() {
   fi
 }
 
-# Skips the wasm build, or fails it when REQUIRE_WASM is set (as CI does).
+# Skips a wasm step, or fails it when REQUIRE_WASM is set (as CI does).
 wasm_unavailable() {
   if [ -n "${REQUIRE_WASM:-}" ]; then
-    printf '\n== rust: wasm build\n-- %s\n-- rust: wasm build: FAILED\n' "$1"
-    failed+=("rust: wasm build")
+    printf '\n== %s\n-- %s\n-- %s: FAILED\n' "$1" "$2" "$1"
+    failed+=("$1")
   else
-    skip "rust: wasm build" "$1"
+    skip "$1" "$2"
   fi
 }
 
-# The core must build for the web: wasm32-unknown-unknown, with SQLite's C source compiled by
-# clang. CLANG_DIR picks the clang; by default the one on PATH, then LLVM's Windows install folder.
-wasm_build() {
+# Finds the wasm toolchain: the Rust target, and a clang with its llvm-ar for SQLite's C source.
+# Sets CLANG and AR, or prints why not and returns 1. CLANG_DIR picks the clang; by default the
+# one on PATH, then LLVM's Windows install folder.
+wasm_toolchain() {
   if ! rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown; then
-    wasm_unavailable "target not installed (rustup target add wasm32-unknown-unknown)"
-    return
+    wasm_reason="target not installed (rustup target add wasm32-unknown-unknown)"
+    return 1
   fi
-  local clang ar
   if [ -n "${CLANG_DIR:-}" ]; then
-    clang="$CLANG_DIR/clang" ar="$CLANG_DIR/llvm-ar"
+    CLANG="$CLANG_DIR/clang" AR="$CLANG_DIR/llvm-ar"
   elif command -v clang >/dev/null 2>&1; then
-    clang=clang ar=llvm-ar
+    CLANG=clang AR=llvm-ar
   elif [ -x "/c/Program Files/LLVM/bin/clang.exe" ]; then
-    clang="C:/Program Files/LLVM/bin/clang.exe" ar="C:/Program Files/LLVM/bin/llvm-ar.exe"
+    CLANG="C:/Program Files/LLVM/bin/clang.exe" AR="C:/Program Files/LLVM/bin/llvm-ar.exe"
   else
-    wasm_unavailable "clang not found (install LLVM or set CLANG_DIR)"
+    wasm_reason="clang not found (install LLVM or set CLANG_DIR)"
+    return 1
+  fi
+}
+
+# The crates must build for the web: wasm32-unknown-unknown. The wasm crate (empty on other
+# targets) gets its own clippy run there.
+wasm_build() {
+  if ! wasm_toolchain; then
+    wasm_unavailable "rust: wasm build" "$wasm_reason"
     return
   fi
-  step "rust: wasm build" env CC_wasm32_unknown_unknown="$clang" AR_wasm32_unknown_unknown="$ar" \
-    cargo build -p cairndb-core -p cairndb --target wasm32-unknown-unknown
+  step "rust: wasm build" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
+    cargo build -p cairndb-core -p cairndb -p cairndb-wasm --target wasm32-unknown-unknown
+  step "rust: wasm clippy" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
+    cargo clippy -p cairndb-wasm --target wasm32-unknown-unknown -- -D warnings
+}
+
+# The npm package's wasm file: the wasm crate built for release, then wasm-bindgen's glue.
+js_wasm_build() {
+  if ! wasm_toolchain; then
+    wasm_unavailable "js: wasm build" "$wasm_reason"
+  elif ! command -v wasm-bindgen >/dev/null 2>&1; then
+    wasm_unavailable "js: wasm build" \
+      "wasm-bindgen not found (cargo install wasm-bindgen-cli --version 0.2.129 --locked)"
+  else
+    step "js: wasm build" env CLANG_DIR="${CLANG_DIR:-}" node bindings/js/scripts/build-wasm.ts
+  fi
+}
+
+# The package in Chromium, Firefox and WebKit through Playwright, headless. Skipped when the
+# browsers are not installed, unless REQUIRE_BROWSERS is set (as CI does).
+js_browser_tests() {
+  if [ ! -f bindings/js/src/wasm/cairndb_wasm_bg.wasm ]; then
+    skip "js: browser tests" "no wasm build"
+    return
+  fi
+  if ! (cd bindings/js && node scripts/browsers-installed.ts); then
+    if [ -n "${REQUIRE_BROWSERS:-}" ]; then
+      printf '\n== js: browser tests\n-- browsers not installed\n-- js: browser tests: FAILED\n'
+      failed+=("js: browser tests")
+    else
+      skip "js: browser tests" "browsers not installed (pnpm --filter cairndb exec playwright install)"
+    fi
+    return
+  fi
+  step "js: browser test build" "${PNPM[@]}" --filter cairndb run build:browser-test
+  step "js: browser tests" "${PNPM[@]}" --filter cairndb run test:browser
 }
 
 js_checks() {
@@ -83,8 +126,10 @@ js_checks() {
   step "js: lint and format" "${PNPM[@]}" exec biome ci .
   step "js: typecheck scripts" "${PNPM[@]}" exec tsc -p tsconfig.json
   step "js: typecheck packages" "${PNPM[@]}" -r run typecheck
+  js_wasm_build
   step "js: tests" "${PNPM[@]}" -r run test
   step "js: build" "${PNPM[@]}" -r run build
+  js_browser_tests
 }
 
 repo_checks() {

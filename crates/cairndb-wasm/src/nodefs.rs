@@ -1,0 +1,214 @@
+//! A SQLite file system for Node: every file operation is a synchronous call to
+//! `globalThis.__cairndbNodeFs`, which the package fills with `node:fs` functions before it
+//! installs this file system.
+//!
+//! Locks are no-ops: `node:fs` has none. The core opens every database with
+//! `locking_mode=EXCLUSIVE` and one connection, and the package keeps a lock file so that only
+//! one process opens a database file at a time.
+
+use std::cell::Cell;
+
+use rsqlite_vfs::{
+    AccessMode, LockLevel, OpenOptions, OpenRequest, OpenedFile, SQLiteIoMethods, SQLiteVfs,
+    SyncOptions, VfsError, VfsErrorCode, VfsFile, VfsResult, VfsStore, register_vfs,
+};
+use sqlite_wasm_rs::WasmOsCallback;
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = open)]
+    fn fs_open(path: &str, create: bool, exclusive: bool) -> i32;
+    #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = close)]
+    fn fs_close(fd: i32);
+    #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = read)]
+    fn fs_read(fd: i32, buf: &mut [u8], offset: f64) -> i32;
+    #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = write)]
+    fn fs_write(fd: i32, buf: &[u8], offset: f64) -> bool;
+    #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = truncate)]
+    fn fs_truncate(fd: i32, size: f64) -> bool;
+    #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = sync)]
+    fn fs_sync(fd: i32) -> bool;
+    #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = size)]
+    fn fs_size(fd: i32) -> f64;
+    #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = exists)]
+    fn fs_exists(path: &str) -> bool;
+    #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = unlink)]
+    fn fs_unlink(path: &str);
+    #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = tempPath)]
+    fn fs_temp_path(n: u32) -> String;
+}
+
+/// Offsets and sizes cross into JavaScript as floats; files stay far below 2^53 bytes.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "file offsets stay far below 2^53 bytes"
+)]
+fn float(n: u64) -> f64 {
+    n as f64
+}
+
+fn io_error(code: VfsErrorCode, what: &'static str) -> VfsError {
+    VfsError::new(code, what.into())
+}
+
+pub struct NodeFile {
+    fd: i32,
+    path: String,
+}
+
+impl VfsFile for NodeFile {
+    fn read(&mut self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        // The bytes read, or -1 when the read failed.
+        usize::try_from(fs_read(self.fd, buf, float(offset)))
+            .map_err(|_| io_error(VfsErrorCode::IoRead, "read failed"))
+    }
+
+    fn write(&mut self, buf: &[u8], offset: u64) -> VfsResult<()> {
+        if fs_write(self.fd, buf, float(offset)) {
+            Ok(())
+        } else {
+            Err(io_error(VfsErrorCode::IoWrite, "write failed"))
+        }
+    }
+
+    fn truncate(&mut self, size: u64) -> VfsResult<()> {
+        if fs_truncate(self.fd, float(size)) {
+            Ok(())
+        } else {
+            Err(io_error(VfsErrorCode::IoTruncate, "truncate failed"))
+        }
+    }
+
+    fn sync(&mut self, _options: SyncOptions) -> VfsResult<()> {
+        if fs_sync(self.fd) {
+            Ok(())
+        } else {
+            Err(io_error(VfsErrorCode::IoSync, "fsync failed"))
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a file size from fstat is a whole, non-negative number below 2^53"
+    )]
+    fn size(&self) -> VfsResult<u64> {
+        // The size, or -1 when fstat failed.
+        let size = fs_size(self.fd);
+        if size < 0.0 {
+            return Err(io_error(VfsErrorCode::IoStat, "fstat failed"));
+        }
+        Ok(size as u64)
+    }
+
+    fn lock(&mut self, _level: LockLevel) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn unlock(&mut self, _level: LockLevel) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn check_reserved_lock(&self) -> VfsResult<bool> {
+        Ok(false)
+    }
+}
+
+#[derive(Default)]
+pub struct AppData {
+    temp: Cell<u32>,
+}
+
+pub struct Store;
+
+impl VfsStore for Store {
+    type File = NodeFile;
+    type AppData = AppData;
+
+    fn open_file(data: &AppData, request: OpenRequest<'_>) -> VfsResult<OpenedFile<NodeFile>> {
+        let options = request.options;
+        let path = if let Some(name) = request.filename {
+            name.path().to_owned()
+        } else {
+            data.temp.set(data.temp.get() + 1);
+            fs_temp_path(data.temp.get())
+        };
+        let create = options.create() || request.filename.is_none();
+        let fd = fs_open(&path, create, options.exclusive());
+        if fd < 0 {
+            return Err(VfsError::new(
+                VfsErrorCode::CantOpen,
+                format!("cannot open {path}").into(),
+            ));
+        }
+        Ok(OpenedFile {
+            file: NodeFile { fd, path },
+            access: options.access(),
+        })
+    }
+
+    fn close_file(
+        _data: &AppData,
+        _name: Option<&str>,
+        file: NodeFile,
+        options: OpenOptions,
+    ) -> VfsResult<()> {
+        fs_close(file.fd);
+        if options.delete_on_close() {
+            fs_unlink(&file.path);
+        }
+        Ok(())
+    }
+
+    fn access(_data: &AppData, name: &str, _mode: AccessMode) -> VfsResult<bool> {
+        Ok(fs_exists(name))
+    }
+
+    fn full_pathname(_data: &AppData, name: &str) -> VfsResult<String> {
+        Ok(name.to_owned())
+    }
+
+    fn delete_file(_data: &AppData, name: &str, _sync_dir: bool) -> VfsResult<()> {
+        fs_unlink(name);
+        Ok(())
+    }
+}
+
+pub struct Io;
+
+impl SQLiteIoMethods for Io {
+    type Store = Store;
+}
+
+pub struct Vfs;
+
+static OS: WasmOsCallback = WasmOsCallback;
+
+impl SQLiteVfs<Io> for Vfs {
+    type Os = WasmOsCallback;
+
+    fn os(_data: &AppData) -> &WasmOsCallback {
+        &OS
+    }
+}
+
+thread_local! {
+    static INSTALLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Registers the file system as SQLite's default, once per wasm instance.
+pub fn install() -> Result<(), String> {
+    if INSTALLED.with(Cell::get) {
+        return Ok(());
+    }
+    // SAFETY: `register_vfs` hands SQLite a pointer to the VFS it allocates. It is sound as long
+    // as the VFS stays registered while SQLite may use it: it is never unregistered, so it lives
+    // as long as the wasm instance, and wasm here is single-threaded.
+    #[allow(unsafe_code, reason = "registering a SQLite VFS is an FFI call")]
+    let _registration =
+        unsafe { register_vfs::<Io, Vfs>("cairndb-nodefs", AppData::default(), true) }
+            .map_err(|e| format!("{e:?}"))?;
+    INSTALLED.with(|i| i.set(true));
+    Ok(())
+}

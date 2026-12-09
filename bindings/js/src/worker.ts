@@ -1,0 +1,350 @@
+/**
+ * The dedicated Worker of one database in one tab.
+ *
+ * Only one Worker at a time can hold a database's files in OPFS, so the tabs of a site share it:
+ *
+ * - **One leader.** Each tab's Worker asks for the Web Lock `cairndb:<name>`. The one that holds
+ *   it is the leader: it opens the database and serves every tab.
+ * - **Followers forward.** The other tabs send their requests to the leader on the
+ *   BroadcastChannel `cairndb:<name>`, and receive replies and live updates on it.
+ * - **Hand-over.** When the leader's tab closes, the browser gives the lock to a waiting tab. It
+ *   opens the database (waiting while the closed tab's file handles are released), says it leads,
+ *   and the other tabs send it again what they had in flight, their schemas and their live
+ *   queries.
+ * - **No write twice.** A forwarded write carries a request id, which the leader stores with the
+ *   transaction (`crates/cairndb-wasm/src/platform.rs`). A write sent again after a hand-over is
+ *   answered from that record if it was already stored.
+ *
+ * A database in memory is this tab's alone: no lock, no channel.
+ */
+
+import { Engine, type RuleFunction } from "./engine.ts";
+import { type ErrorData, toErrorData } from "./errors.ts";
+import type { ConnectOptions, EngineEvent, Request } from "./protocol.ts";
+import { importGlue, type WasmModule, wasmFileUrl } from "./wasm.ts";
+
+/** What the page sends this Worker. */
+export type ToWorker =
+  | { kind: "init"; options: Omit<ConnectOptions, "rules"> & { rules?: string | undefined } }
+  | { kind: "request"; id: number; request: Request }
+  | { kind: "close"; id: number };
+
+/** What this Worker sends the page. */
+export type FromWorker =
+  | { kind: "ready" }
+  | { kind: "failed"; error: ErrorData }
+  | { kind: "response"; id: number; ok: true; value: unknown }
+  | { kind: "response"; id: number; ok: false; error: ErrorData }
+  | { kind: "event"; event: EngineEvent }
+  | { kind: "restart"; subscription: number };
+
+/** What the tabs' Workers send each other on the channel. */
+type Peer =
+  | { type: "hello"; from: string }
+  | { type: "leader"; from: string }
+  | { type: "request"; from: string; id: string; request: Request }
+  | { type: "reply"; to: string; id: string; ok: true; value: unknown }
+  | { type: "reply"; to: string; id: string; ok: false; error: ErrorData }
+  | { type: "event"; to: string; event: EngineEvent }
+  | { type: "closed"; from: string };
+
+/** The parts of a dedicated Worker's global scope used here. */
+interface WorkerScope {
+  postMessage(message: FromWorker): void;
+  onmessage: ((event: MessageEvent<ToWorker>) => void) | null;
+}
+
+const scope = globalThis as unknown as WorkerScope;
+const tab = crypto.randomUUID();
+
+/** The database file and the write-number record in the database's OPFS directory. */
+const DATABASE_FILE = "/database.sqlite";
+const RECORD_FILE = "/device.sqlite";
+
+let options: (ToWorker & { kind: "init" })["options"];
+let wasm: WasmModule;
+let rules: Record<string, RuleFunction> | undefined;
+let channel: BroadcastChannel | undefined;
+let engine: Engine | undefined;
+/** Set when this tab could not open the database as leader; every request fails with it. */
+let fatal: ErrorData | undefined;
+/** The tab that leads, as far as this tab knows. */
+let leader: string | undefined;
+let releaseLock: (() => void) | undefined;
+let closing = false;
+
+/** This tab's last `schemas` request, sent again to each new leader. */
+let schemasRequest: Request | undefined;
+/** This tab's live queries, started again with each new leader. */
+const subscriptions = new Map<number, Request>();
+/** Requests forwarded to the leader and not answered yet, by request id. */
+const inFlight = new Map<
+  string,
+  { request: Request; resolve: (value: unknown) => void; reject: (error: ErrorData) => void }
+>();
+let nextRequest = 1;
+/** Sessions of other tabs the leader watches, to forget them when their tab closes. */
+const watched = new Set<string>();
+
+function post(message: FromWorker): void {
+  scope.postMessage(message);
+}
+
+function send(message: Peer): void {
+  channel?.postMessage(message);
+}
+
+/** Delivers an engine event to the session it concerns. */
+function emit(session: string, event: EngineEvent): void {
+  if (session === tab) post({ kind: "event", event });
+  else send({ type: "event", to: session, event });
+}
+
+/** As leader: when another tab's Worker ends, forget its live queries. */
+function watch(session: string): void {
+  if (session === tab || watched.has(session) || !navigator.locks) return;
+  watched.add(session);
+  navigator.locks
+    .request(`cairndb:${options.name}:tab:${session}`, () => {
+      watched.delete(session);
+      engine?.dropSession(session);
+    })
+    .catch(() => {});
+}
+
+/** Runs a request as leader. */
+function serve(session: string, request: Request): unknown {
+  if (!engine) throw fatal ?? { code: "storage", message: "the database is closed" };
+  return engine.handle(session, request);
+}
+
+/** Sends a request to the leader; resolves with its reply. */
+function forward(request: Request): Promise<unknown> {
+  const id = `${tab}:${nextRequest++}`;
+  // A write carries its request id, so that it is stored once even if it is sent twice.
+  const sent: Request = request.op === "write" ? { ...request, request: id } : request;
+  return new Promise((resolve, reject) => {
+    inFlight.set(id, { request: sent, resolve, reject });
+    if (leader !== undefined) send({ type: "request", from: tab, id, request: sent });
+  });
+}
+
+/** Keeps what a new leader must be told again: schemas and live queries. */
+function remember(request: Request): void {
+  if (request.op === "schemas") schemasRequest = request;
+  else if (request.op === "subscribe") subscriptions.set(request.subscription, request);
+  else if (request.op === "unsubscribe") subscriptions.delete(request.subscription);
+}
+
+async function handleLocal(id: number, request: Request): Promise<void> {
+  remember(request);
+  try {
+    if (fatal) throw fatal;
+    const value = engine ? serve(tab, request) : await forward(request);
+    post({ kind: "response", id, ok: true, value });
+  } catch (error) {
+    if (request.op === "subscribe") subscriptions.delete(request.subscription);
+    post({ kind: "response", id, ok: false, error: toErrorData(error) });
+  }
+}
+
+/** A new leader took over: send it again what it must know. */
+function followNewLeader(from: string): void {
+  if (from === leader) return;
+  leader = from;
+  // The schemas and live queries, unless a request in flight carries them already.
+  const carried = new Set<Request>([...inFlight.values()].map((entry) => entry.request));
+  if (schemasRequest && !carried.has(schemasRequest)) forward(schemasRequest).catch(() => {});
+  for (const [subscription, request] of subscriptions) {
+    // Still in flight: its first answer is yet to come, so nothing restarts.
+    if (carried.has(request)) continue;
+    post({ kind: "restart", subscription });
+    forward(request).catch((error: unknown) => {
+      // The new leader refused the live query: end it, as a failed subscribe would.
+      subscriptions.delete(subscription);
+      post({ kind: "event", event: { type: "ended", subscription, error: toErrorData(error) } });
+    });
+  }
+  // Requests in flight go again, and settle with the new leader's answer.
+  for (const [id, entry] of inFlight) {
+    send({ type: "request", from: tab, id, request: entry.request });
+  }
+}
+
+function onPeer(message: Peer): void {
+  switch (message.type) {
+    case "hello":
+      if (engine) send({ type: "leader", from: tab });
+      return;
+    case "leader":
+      if (message.from !== tab) followNewLeader(message.from);
+      return;
+    case "request": {
+      if (!engine) return;
+      watch(message.from);
+      try {
+        const value = serve(message.from, message.request);
+        send({ type: "reply", to: message.from, id: message.id, ok: true, value });
+      } catch (error) {
+        send({
+          type: "reply",
+          to: message.from,
+          id: message.id,
+          ok: false,
+          error: toErrorData(error),
+        });
+      }
+      return;
+    }
+    case "reply": {
+      if (message.to !== tab) return;
+      const entry = inFlight.get(message.id);
+      if (!entry) return;
+      inFlight.delete(message.id);
+      if (message.ok) entry.resolve(message.value);
+      else entry.reject(message.error);
+      return;
+    }
+    case "event":
+      if (message.to === tab) post({ kind: "event", event: message.event });
+      return;
+    case "closed":
+      engine?.dropSession(message.from);
+      return;
+  }
+}
+
+/** Opens the database as leader and serves what this tab had in flight. */
+async function lead(): Promise<void> {
+  const memory = options.storage === "memory";
+  if (!memory) await wasm.installOpfs(`cairndb/${options.name}`);
+  engine = new Engine(
+    (config) => new wasm.Db(config),
+    {
+      name: options.name,
+      path: memory ? undefined : DATABASE_FILE,
+      recordPath: memory ? undefined : RECORD_FILE,
+      test: options.test,
+      requireIndex: options.requireIndex,
+      development: options.development,
+      rules,
+    },
+    emit,
+  );
+  leader = tab;
+  // This tab's requests that waited for a leader run here now, and settle with their own
+  // answer; a write already stored by the previous leader is recognised by its request id.
+  const carried = new Set<Request>([...inFlight.values()].map((entry) => entry.request));
+  if (schemasRequest && !carried.has(schemasRequest)) {
+    try {
+      serve(tab, schemasRequest);
+    } catch {
+      // The request that sent it reported its error when it was first served.
+    }
+  }
+  for (const [subscription, request] of subscriptions) {
+    // Still in flight: its first answer is yet to come, so nothing restarts.
+    if (carried.has(request)) continue;
+    post({ kind: "restart", subscription });
+    try {
+      serve(tab, request);
+    } catch (error) {
+      subscriptions.delete(subscription);
+      post({ kind: "event", event: { type: "ended", subscription, error: toErrorData(error) } });
+    }
+  }
+  for (const [id, entry] of inFlight) {
+    inFlight.delete(id);
+    try {
+      entry.resolve(serve(tab, entry.request));
+    } catch (error) {
+      entry.reject(toErrorData(error));
+    }
+  }
+  send({ type: "leader", from: tab });
+}
+
+async function init(message: ToWorker & { kind: "init" }): Promise<void> {
+  options = message.options;
+  wasm = await importGlue();
+  await wasm.default({ module_or_path: wasmFileUrl });
+  if (options.rules) {
+    const module = (await import(options.rules)) as {
+      rules?: Record<string, RuleFunction>;
+      default?: Record<string, RuleFunction>;
+    };
+    rules = module.rules ?? module.default;
+  }
+  if (options.storage === "memory") {
+    await lead();
+    return;
+  }
+  if (!navigator.locks || typeof BroadcastChannel === "undefined") {
+    throw { code: "storage", message: "this browser lacks Web Locks or BroadcastChannel" };
+  }
+  channel = new BroadcastChannel(`cairndb:${options.name}`);
+  channel.onmessage = (event: MessageEvent<Peer>) => onPeer(event.data);
+  // Held while this Worker lives, so the leader learns when this tab closes.
+  navigator.locks
+    .request(`cairndb:${options.name}:tab:${tab}`, () => new Promise<void>(() => {}))
+    .catch(() => {});
+  send({ type: "hello", from: tab });
+  navigator.locks
+    .request(`cairndb:${options.name}`, async () => {
+      if (closing) return;
+      try {
+        await lead();
+      } catch (error) {
+        fatal = toErrorData(error);
+        for (const entry of inFlight.values()) entry.reject(fatal);
+        inFlight.clear();
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+    })
+    .catch(() => {});
+}
+
+function close(id: number): void {
+  closing = true;
+  const closed = { code: "storage", message: "the database is closed" };
+  for (const entry of inFlight.values()) entry.reject(closed);
+  inFlight.clear();
+  try {
+    if (engine) {
+      engine.close();
+      // Release the files before the lock, so the next tab opens them without waiting.
+      if (options.storage !== "memory") wasm.releaseOpfs();
+    } else {
+      send({ type: "closed", from: tab });
+    }
+  } catch (error) {
+    post({ kind: "response", id, ok: false, error: toErrorData(error) });
+    return;
+  } finally {
+    engine = undefined;
+    releaseLock?.();
+    channel?.close();
+  }
+  post({ kind: "response", id, ok: true, value: undefined });
+}
+
+scope.onmessage = (event: MessageEvent<ToWorker>) => {
+  const message = event.data;
+  switch (message.kind) {
+    case "init":
+      init(message).then(
+        () => post({ kind: "ready" }),
+        (error: unknown) => post({ kind: "failed", error: toErrorData(error) }),
+      );
+      return;
+    case "request":
+      void handleLocal(message.id, message.request);
+      return;
+    case "close":
+      close(message.id);
+      return;
+  }
+};

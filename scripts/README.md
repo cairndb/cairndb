@@ -12,8 +12,8 @@ Repository scripts: checks now; release and code generation later.
 
 | Group | Checks |
 |---|---|
-| `rust` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, crate layers, a build of the core for `wasm32-unknown-unknown`, `cargo deny check` (licenses and advisories, settings in `deny.toml`) |
-| `js` | Biome lint and format, TypeScript type checks, tests, build |
+| `rust` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, crate layers, a build of the crates for `wasm32-unknown-unknown` with clippy for the wasm crate, `cargo deny check` (licenses and advisories, settings in `deny.toml`) |
+| `js` | Biome lint and format, TypeScript type checks, the npm package's wasm build, tests (with the query and merge vectors), build, and the browser tests in Chromium, Firefox and WebKit |
 | `repo` | Spelling of every Markdown file (cSpell, British English; add words to `.cspell/project-words.txt`), `actionlint` for workflows, `shellcheck` for shell scripts |
 
 ## What you need
@@ -22,6 +22,8 @@ Repository scripts: checks now; release and code generation later.
 - Node 22.18 or later, and pnpm through Corepack: run `corepack enable` once (it may need administrator rights). Without it, `check.sh` uses `corepack pnpm`.
 - `pnpm install` once, for the JavaScript tools.
 - For the wasm build: `rustup target add wasm32-unknown-unknown` and LLVM clang with the wasm32 target (on PATH, in `C:/Program Files/LLVM/bin`, or named by `CLANG_DIR`).
-- Optional: `cargo install cargo-deny --locked`, `actionlint` and `shellcheck`. Checks whose tool is missing are skipped and listed at the end; CI always runs them.
+- For the npm package's wasm build, also `cargo install wasm-bindgen-cli --version 0.2.129 --locked`.
+- For the browser tests: `pnpm --filter cairndb exec playwright install chromium-headless-shell firefox webkit`.
+- Optional: `cargo install cargo-deny --locked`, `actionlint` and `shellcheck`. Checks whose tool is missing are skipped and listed at the end; CI always runs them (it sets `REQUIRE_WASM` and `REQUIRE_BROWSERS`, which turn those skips into failures).
 
 The scripts are written in Bash and TypeScript. On Windows, run them from Git Bash.

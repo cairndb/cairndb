@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "test/vectors",
+    "outDir": "browser-test/build",
+    "declaration": false,
+    "sourceMap": false
+  },
+  "include": ["test/vectors"]
+}
