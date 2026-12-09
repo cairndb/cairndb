@@ -107,6 +107,13 @@ pub struct Explanation {
     pub plan: Vec<String>,
 }
 
+/// What one read gives, for live queries: the records of `find` or `findOne` (at most one),
+/// or the number `count` gives.
+pub(crate) enum ReadOutput {
+    Records(Vec<Record>),
+    Count(u64),
+}
+
 /// A query checked and compiled for one read.
 struct Prepared<'v> {
     columns: Columns<'v>,
@@ -136,6 +143,7 @@ impl Database {
     pub fn find(&self, collection: &str, query: &Query) -> Result<Found> {
         let view = self.view(collection)?;
         let prepared = self.prepare(&view, query, Read::Find)?;
+        self.warn(&prepared);
         self.run_find(&prepared)
     }
 
@@ -147,6 +155,7 @@ impl Database {
     pub fn find_one(&self, collection: &str, query: &Query) -> Result<Option<Record>> {
         let view = self.view(collection)?;
         let prepared = self.prepare(&view, query, Read::FindOne)?;
+        self.warn(&prepared);
         Ok(self.run_find(&prepared)?.records.into_iter().next())
     }
 
@@ -160,12 +169,28 @@ impl Database {
         let view = self.view(collection)?;
         let prepared = self.prepare(&view, query, Read::Count)?;
         self.warn(&prepared);
-        let n: i64 = self.conn.query_row(
-            &prepared.sql.text,
-            rusqlite::params_from_iter(&prepared.sql.params),
-            |r| r.get(0),
-        )?;
-        u64::try_from(n).map_err(|_| Error::new(ErrorKind::Storage, "a negative count"))
+        self.run_count(&prepared)
+    }
+
+    /// Runs `read` as [`Database::find`], [`Database::find_one`] or [`Database::count`] do,
+    /// giving the `slowQuery` warning only if `warn` is set. Live queries warn when they are
+    /// subscribed, not on every update.
+    pub(crate) fn run_read(
+        &self,
+        collection: &str,
+        query: &Query,
+        read: Read,
+        warn: bool,
+    ) -> Result<ReadOutput> {
+        let view = self.view(collection)?;
+        let prepared = self.prepare(&view, query, read)?;
+        if warn {
+            self.warn(&prepared);
+        }
+        Ok(match read {
+            Read::Count => ReadOutput::Count(self.run_count(&prepared)?),
+            Read::Find | Read::FindOne => ReadOutput::Records(self.run_find(&prepared)?.records),
+        })
     }
 
     /// Checks and compiles `query` for `read` without running it, and gives its SQL, SQLite's
@@ -293,8 +318,16 @@ impl Database {
         }
     }
 
+    fn run_count(&self, prepared: &Prepared<'_>) -> Result<u64> {
+        let n: i64 = self.conn.query_row(
+            &prepared.sql.text,
+            rusqlite::params_from_iter(&prepared.sql.params),
+            |r| r.get(0),
+        )?;
+        u64::try_from(n).map_err(|_| Error::new(ErrorKind::Storage, "a negative count"))
+    }
+
     fn run_find(&self, prepared: &Prepared<'_>) -> Result<Found> {
-        self.warn(prepared);
         let mut statement = self.conn.prepare_cached(&prepared.sql.text)?;
         let width = 2 + prepared.columns.fields.len();
         let rows = statement

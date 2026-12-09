@@ -84,7 +84,9 @@ impl Database {
             );
         }
         self.rules.insert(name.to_owned(), Arc::new(function));
-        self.recompute_rule(&format!("custom:{name}"))
+        self.recompute_rule(&format!("custom:{name}"))?;
+        self.notify_live(&crate::live::Touched::everything());
+        Ok(())
     }
 
     /// The custom rule failures found since the last call, oldest first.

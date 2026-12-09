@@ -8,9 +8,11 @@
 //!   log entries between the listed devices until none lacks any. The read runs on the first
 //!   device. Every record returned in conflict must carry its conflicts (`spec/query.md`
 //!   section 9).
-//! - Live vectors run their query once, then after each step run it again: the result must equal
-//!   the update the vector gives, or the result before when it gives none. Delivering updates
-//!   to subscribers waits for live queries.
+//! - Live vectors subscribe to their query. The first result delivered must be the vector's
+//!   `expect`. After each step, the subscriber must have received nothing if the step gives no
+//!   update, else exactly one update, equal to the step's; every update must differ from the one
+//!   before it, its changes must turn the previous result into it, and the last result
+//!   delivered must equal a fresh run of the query.
 //! - `text` fields are not supported yet (decision 24). The products dataset has one, read only
 //!   through `$contains`; the runner declares it a `string`, which queries the same way.
 
@@ -25,7 +27,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cairndb_core::{
-    Database, Location, Query, QueryOptions, Read, Record, Schema, TestPlatform, Value,
+    Database, LiveChange, LiveEvent, LiveResult, Location, Query, QueryOptions, Read, Record,
+    Schema, TestPlatform, Value,
 };
 use serde_json::Value as Json;
 
@@ -249,6 +252,84 @@ fn result(db: &Database, read: Read, collection: &str, query: &Json) -> Json {
     }
 }
 
+/// A live result in the vector form.
+fn live_json(result: &LiveResult, read: Read) -> Json {
+    match result {
+        LiveResult::Count(n) => serde_json::json!({ "count": n }),
+        LiveResult::Records(records) => {
+            assert!(read != Read::FindOne || records.len() <= 1);
+            serde_json::json!({
+                "keys": records.iter().map(|r| r.key.clone()).collect::<Vec<_>>(),
+                "records": records.iter().map(record_json).collect::<Vec<_>>(),
+            })
+        }
+    }
+}
+
+/// Applies an update's changes to the previous records, by the steps `LiveChange` describes.
+fn apply_changes(old: &[Record], changes: &[LiveChange]) -> Vec<Record> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut inserts = Vec::new();
+    for change in changes {
+        match change {
+            LiveChange::Removed { key, .. } => {
+                out.insert(key.clone());
+            }
+            LiveChange::Moved { key, from, to } => {
+                out.insert(key.clone());
+                inserts.push((*to, old[*from].clone()));
+            }
+            LiveChange::Added { index, record } => inserts.push((*index, record.clone())),
+            LiveChange::Changed { .. } => {}
+        }
+    }
+    let mut list: Vec<Record> = old
+        .iter()
+        .filter(|r| !out.contains(&r.key))
+        .cloned()
+        .collect();
+    inserts.sort_by_key(|(index, _)| *index);
+    for (index, record) in inserts {
+        list.insert(index, record);
+    }
+    for change in changes {
+        if let LiveChange::Changed { index, record } = change {
+            list[*index] = record.clone();
+        }
+    }
+    list
+}
+
+/// Takes the updates delivered so far, checking each against the one before it (`None` before
+/// the first result).
+fn take_updates(
+    id: &str,
+    events: &std::sync::mpsc::Receiver<LiveEvent>,
+    previous: &mut Option<LiveResult>,
+) -> Vec<LiveResult> {
+    let mut updates = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        let LiveEvent::Update(update) = event else {
+            panic!("{id}: the live query ended: {event:?}");
+        };
+        assert_ne!(
+            Some(&update.result),
+            previous.as_ref(),
+            "{id}: an update equal to the one before"
+        );
+        let old = match &*previous {
+            Some(LiveResult::Records(old)) => old.as_slice(),
+            _ => &[],
+        };
+        if let LiveResult::Records(new) = &update.result {
+            assert_eq!(&apply_changes(old, &update.changes), new, "{id}: changes");
+        }
+        *previous = Some(update.result.clone());
+        updates.push(update.result);
+    }
+    updates
+}
+
 fn matches(actual: &Json, expect: &Json) -> bool {
     expect
         .as_object()
@@ -371,20 +452,48 @@ fn run_vector(vector: &Json, datasets: &BTreeMap<String, Json>, text: &mut Vec<S
     let Some(live) = vector.get("live").and_then(Json::as_array) else {
         return Outcome::Passed { index_checked };
     };
-    let mut previous = actual;
+    let parsed = Query::from_json(query).expect("a live query is valid");
+    let (_, events) = devices
+        .get_mut(&first)
+        .expect("the first device")
+        .db
+        .subscribe_channel(collection, &parsed, read)
+        .expect("subscribing");
+    let mut previous = None;
+    let firsts = take_updates(id, &events, &mut previous);
+    assert_eq!(firsts.len(), 1, "{id}: one first result");
+    let first_json = live_json(previous.as_ref().expect("a result delivered"), read);
+    assert!(
+        matches(&first_json, &vector["expect"]),
+        "{id}: first result {first_json}"
+    );
     for (i, entry) in live.iter().enumerate() {
         run_step(&mut devices, &entry["step"]);
-        let now = result(&devices[&first].db, read, collection, query);
-        let expected = if entry["expect"].is_null() {
-            &previous
+        let updates = take_updates(id, &events, &mut previous);
+        if entry["expect"].is_null() {
+            assert!(
+                updates.is_empty(),
+                "{id}: after live step {i}: got {updates:?}"
+            );
         } else {
-            &entry["expect"]
-        };
+            assert_eq!(updates.len(), 1, "{id}: after live step {i}: one update");
+            let got = live_json(previous.as_ref().expect("a result delivered"), read);
+            assert!(
+                matches(&got, &entry["expect"]),
+                "{id}: after live step {i}: got {got}, expected {}",
+                entry["expect"]
+            );
+        }
+        // Settling: the last result delivered equals a fresh run.
+        let fresh = result(&devices[&first].db, read, collection, query);
         assert!(
-            matches(&now, expected),
-            "{id}: after live step {i}: got {now}, expected {expected}"
+            matches(
+                &live_json(previous.as_ref().expect("a result delivered"), read),
+                &fresh
+            ),
+            "{id}: after live step {i}: delivered {} but a fresh run gives {fresh}",
+            live_json(previous.as_ref().expect("a result delivered"), read)
         );
-        previous = now;
     }
     Outcome::LivePassed
 }
@@ -430,7 +539,7 @@ fn query_vectors() {
         indexed.join(", ")
     );
     println!(
-        "live, query results passed (delivery to subscribers waits for core-live): {} ({})",
+        "live, delivered to a subscriber: {} ({})",
         live.len(),
         live.join(", ")
     );

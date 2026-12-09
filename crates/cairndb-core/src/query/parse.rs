@@ -170,6 +170,31 @@ pub(crate) struct After {
 }
 
 impl Query {
+    /// The field paths the query reads: in `where`, `sort` and `select`. The result of a query
+    /// can change only when one of these fields, or a record's existence or conflicts, changes.
+    pub(crate) fn paths(&self) -> BTreeSet<&str> {
+        fn walk<'q>(filter: &'q Where, out: &mut BTreeSet<&'q str>) {
+            for cond in &filter.0 {
+                match cond {
+                    Cond::Field { path, .. } => {
+                        out.insert(path);
+                    }
+                    Cond::And(items) | Cond::Or(items) => {
+                        for item in items {
+                            walk(item, out);
+                        }
+                    }
+                    Cond::Not(inner) => walk(inner, out),
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        walk(&self.filter, &mut out);
+        out.extend(self.sort.iter().map(|entry| entry.path.as_str()));
+        out.extend(self.select.iter().flatten().map(String::as_str));
+        out
+    }
+
     /// Reads a query from its JSON text.
     ///
     /// # Errors

@@ -5,7 +5,7 @@
 //! into the change log and, in the same SQLite transaction, into the record tables, as
 //! `spec/storage.md` (storage format 1) lays them out. Devices exchange log entries and merge
 //! them by the rules of `spec/merge-rules.md`: conflicts, their resolution, delete conflicts
-//! and history.
+//! and history. Queries and live queries follow `spec/query.md`.
 //!
 //! Apps use the `cairndb` crate, which re-exports this API.
 //!
@@ -35,6 +35,7 @@ mod database;
 mod derive;
 mod error;
 mod json;
+mod live;
 mod merge;
 mod platform;
 mod query;
@@ -46,6 +47,7 @@ mod write;
 
 pub use database::{Database, Location};
 pub use error::{Error, ErrorKind, Result};
+pub use live::{LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate};
 pub use merge::WriteId;
 pub use merge::conflicts::{Conflicts, DeleteConflict, Deletion, FieldConflict};
 pub use merge::custom::{CustomInput, RuleFailure, RuleFunction, Version};

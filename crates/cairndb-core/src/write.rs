@@ -17,6 +17,7 @@ use crate::chain::{CollectionId, FieldId};
 use crate::database::{Database, SqlTransaction, View, set_meta, write_number_to_i64};
 use crate::derive;
 use crate::error::{Error, ErrorKind, Result, err};
+use crate::live::Touched;
 use crate::merge::exchange::encode_transaction;
 use crate::platform::DeviceId;
 use crate::schema::{FieldDef, FieldType, Rule};
@@ -53,6 +54,8 @@ pub struct Transaction<'db> {
     clock: (i64, i64),
     /// The first write that failed: a transaction with a failed write never commits.
     failed: Option<Error>,
+    /// The records and fields its writes touched, for live queries.
+    touched: Touched,
 }
 
 impl std::fmt::Debug for Transaction<'_> {
@@ -78,6 +81,7 @@ impl Database {
             writes: 0,
             clock: self.clock,
             failed: None,
+            touched: Touched::default(),
         };
         let out = body(&mut transaction)?;
         let Transaction {
@@ -85,6 +89,7 @@ impl Database {
             writes,
             clock,
             failed,
+            touched,
             ..
         } = transaction;
         if let Some(error) = failed {
@@ -115,6 +120,7 @@ impl Database {
         tx.commit()?;
         self.held = last;
         self.clock = clock;
+        self.notify_live(&touched);
         Ok(out)
     }
 
@@ -434,6 +440,18 @@ impl Transaction<'_> {
         mut changes: Vec<Change>,
     ) -> Result<()> {
         changes.sort_by_key(|c| c.field);
+        // A local update sees every write the device holds: it changes the values and conflicts
+        // of the fields it writes, and the record's existence only through an open delete
+        // (its `onDelete` can differ from theirs), which is checked after it is computed.
+        let edit = matches!(write_kind, kind::UPDATE | kind::RESOLVE);
+        let existed = if edit {
+            self.touched
+                .fields(view.id, key, changes.iter().map(|c| c.field));
+            Some(self.exists(view, key)?)
+        } else {
+            self.touched.whole(view.id, key);
+            None
+        };
         let (wall, count) = self.tick();
         let db = self.db;
         let txn = if let Some(txn) = self.txn {
@@ -495,7 +513,13 @@ impl Transaction<'_> {
                 ])?;
         }
         let derived = derive::compute(db, view, key)?;
-        derive::write(db, view, key, &derived)
+        derive::write(db, view, key, &derived)?;
+        if let Some(before) = existed
+            && before != self.exists(view, key)?
+        {
+            self.touched.whole(view.id, key);
+        }
+        Ok(())
     }
 
     pub(crate) fn exists(&self, view: &View<'_>, key: &str) -> Result<bool> {

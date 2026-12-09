@@ -49,6 +49,8 @@ pub struct Database {
     /// Quarantines not yet taken by the app.
     pub(crate) quarantine_reports: Vec<QuarantineReport>,
     pub(crate) query_options: crate::query::QueryOptions,
+    /// The live queries subscribed (`spec/query.md` section 11).
+    pub(crate) live: crate::live::Live,
 }
 
 impl std::fmt::Debug for Database {
@@ -240,6 +242,7 @@ impl Database {
             rule_failures: RefCell::new(Vec::new()),
             quarantine_reports: Vec::new(),
             query_options: crate::query::QueryOptions::default(),
+            live: crate::live::Live::default(),
         };
         db.version = u32::try_from(meta_i64(&db.conn, "schemaVersion")?)
             .map_err(|_| Error::new(ErrorKind::Storage, "a schema version beyond 32 bits"))?;
@@ -266,10 +269,19 @@ impl Database {
         // The new list holds every version the database has, unchanged, so it can replace the
         // old one before the moves: a move that fails leaves the database on the version before.
         self.chain = chain;
+        let before = self.version;
+        let mut moved = Ok(());
         for version in self.version + 1..=self.chain.newest() {
-            self.move_to(version)?;
+            moved = self.move_to(version);
+            if moved.is_err() {
+                break;
+            }
         }
-        Ok(())
+        if self.version != before {
+            // Every result can change, and a live query can become invalid.
+            self.notify_live(&crate::live::Touched::everything());
+        }
+        moved
     }
 
     /// Closes the database.

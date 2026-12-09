@@ -3,8 +3,9 @@
 //!
 //! This crate is the public facade: it re-exports the core's API and adds a platform for
 //! native programs, [`SystemPlatform`]. Devices of one database exchange log entries
-//! ([`Database::entries_since`], [`Database::apply`]) and merge them by each field's rule;
-//! queries, live queries and network sync follow (see the repository's `ROADMAP.md`).
+//! ([`Database::entries_since`], [`Database::apply`]) and merge them by each field's rule.
+//! Queries run once ([`Database::find`]) or live ([`Database::subscribe`]); network sync
+//! follows (see the repository's `ROADMAP.md`).
 //!
 //! ```no_run
 //! use std::collections::BTreeMap;
@@ -26,9 +27,10 @@
 pub use cairndb_core::{
     ApplyReport, Conflicts, Cursor, CustomInput, Database, Decimal, DeleteConflict, Deletion,
     DeviceId, Entry, Error, ErrorKind, Explanation, FieldConflict, FieldType, Found, HistoryChange,
-    HistoryEntry, HistoryKind, ItemType, Location, Platform, QuarantineReport, Query, QueryOptions,
-    Read, Record, Result, RuleFailure, RuleFunction, Schema, SlowQuery, SlowQueryHandler,
-    TestPlatform, Transaction, Value, Version, WriteId,
+    HistoryEntry, HistoryKind, ItemType, LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate,
+    Location, Platform, QuarantineReport, Query, QueryOptions, Read, Record, Result, RuleFailure,
+    RuleFunction, Schema, SlowQuery, SlowQueryHandler, TestPlatform, Transaction, Value, Version,
+    WriteId,
 };
 
 #[cfg(not(target_family = "wasm"))]

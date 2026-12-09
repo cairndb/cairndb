@@ -248,7 +248,18 @@ impl Database {
     ///
     /// `storage` if SQLite or the platform fails. A refused entry is not an error of this call:
     /// it is listed in the report.
+    ///
+    /// Live queries get at most one update for the whole call, after the entries are in.
     pub fn apply(&mut self, entries: &[Entry]) -> Result<ApplyReport> {
+        let report = self.apply_entries(entries);
+        // Live queries are told once for the whole call, even if it failed part way
+        // (`spec/query.md` section 11).
+        let touched = std::mem::take(&mut self.live.pending);
+        self.notify_live(&touched);
+        report
+    }
+
+    fn apply_entries(&mut self, entries: &[Entry]) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
         let mut pending: Vec<usize> = (0..entries.len()).collect();
         loop {
@@ -485,9 +496,13 @@ impl Database {
         )?;
         set_meta(&self.conn, "clockWall", clock.0)?;
         set_meta(&self.conn, "clockCount", clock.1)?;
-        derive::recompute(self, touched)?;
+        derive::recompute(self, touched.iter().cloned())?;
         tx.commit()?;
         self.clock = clock;
+        // A received write can change anything in its record, even bring it back.
+        for (collection, key) in &touched {
+            self.live.pending.whole(*collection, key);
+        }
         Ok(())
     }
 }
