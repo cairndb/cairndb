@@ -26,3 +26,6 @@ Thumbs.db
 .env.*
 !.env.example
 *.local.md
+
+# Claude Code local settings
+.claude/settings.local.json
