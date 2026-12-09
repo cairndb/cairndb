@@ -20,5 +20,11 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 - Core (Rust): `find`, `findOne` and `count` compiled to SQL over the record tables, with index checks and slow-query warnings.
 - Core (Rust): exchanging and merging transactions between devices by the field rules, conflicts, resolving, history and restore, custom rules, quarantine.
 - Core (Rust): live queries, updated after each committed transaction, local or received.
+- Core (Rust): upsert and bulk writes, local-only collections, several open databases and deleting a database, `storageFull`, storage format 2 with an upgrade from format 1, JSON Lines export and import, a fix hint on every error, a log callback.
+
 - CI builds the core for the web (wasm32) on every runner.
 - Tooling: Rust and JavaScript workspaces with placeholder `cairndb` crate and package, `scripts/check.sh` running every check, CI on Linux, macOS and Windows, Renovate.
+
+### Changed
+
+- **Breaking:** `Platform` gains a required method for the write-number check before each commit; `TestPlatform` is exported only with the `test-platform` feature.
