@@ -30,7 +30,18 @@ jobs:
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-deny
+      # The wasm build needs a clang that can target wasm32 and its llvm-ar: the runner's LLVM on
+      # Linux, Homebrew's on macOS (Apple's clang cannot), and the preinstalled one on Windows.
+      - name: Find LLVM for the wasm build
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) echo "CLANG_DIR=$(dirname "$(readlink -f "$(command -v clang)")")" >> "$GITHUB_ENV" ;;
+            macOS) echo "CLANG_DIR=$(brew --prefix llvm)/bin" >> "$GITHUB_ENV" ;;
+          esac
       - run: bash scripts/check.sh rust
+        env:
+          REQUIRE_WASM: "1"
 
   js:
     name: JavaScript and repository

@@ -44,11 +44,21 @@ rust_checks() {
   fi
 }
 
+# Skips the wasm build, or fails it when REQUIRE_WASM is set (as CI does).
+wasm_unavailable() {
+  if [ -n "${REQUIRE_WASM:-}" ]; then
+    printf '\n== rust: wasm build\n-- %s\n-- rust: wasm build: FAILED\n' "$1"
+    failed+=("rust: wasm build")
+  else
+    skip "rust: wasm build" "$1"
+  fi
+}
+
 # The core must build for the web: wasm32-unknown-unknown, with SQLite's C source compiled by
 # clang. CLANG_DIR picks the clang; by default the one on PATH, then LLVM's Windows install folder.
 wasm_build() {
   if ! rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown; then
-    skip "rust: wasm build" "target not installed (rustup target add wasm32-unknown-unknown)"
+    wasm_unavailable "target not installed (rustup target add wasm32-unknown-unknown)"
     return
   fi
   local clang ar
@@ -59,7 +69,7 @@ wasm_build() {
   elif [ -x "/c/Program Files/LLVM/bin/clang.exe" ]; then
     clang="C:/Program Files/LLVM/bin/clang.exe" ar="C:/Program Files/LLVM/bin/llvm-ar.exe"
   else
-    skip "rust: wasm build" "clang not found (install LLVM or set CLANG_DIR)"
+    wasm_unavailable "clang not found (install LLVM or set CLANG_DIR)"
     return
   fi
   step "rust: wasm build" env CC_wasm32_unknown_unknown="$clang" AR_wasm32_unknown_unknown="$ar" \
