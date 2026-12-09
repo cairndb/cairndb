@@ -281,7 +281,7 @@ A live query is a `find`, `findOne` or `count` that keeps its result up to date.
 |---|---|
 | `invalidQuery` | The query's shape is wrong, a path does not name a field, an operator does not fit the field's type, a value does not fit the field, or a cursor does not fit the sort. |
 | `noIndex` | `requireIndex` is on and no index is usable (section 10.3). |
-| `invalidSchema` | An index names a field that cannot be indexed, or repeats an index (section 10.1). |
+| `invalidSchema` | An index names a field that cannot be indexed, or repeats an index (section 10.1). The general rule is in [data-model.md section 3](data-model.md#3-collection). |
 
 The error SHOULD say which part of the query is wrong.
 

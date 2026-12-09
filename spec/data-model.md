@@ -30,7 +30,10 @@ A collection holds records of one shape. It has:
 - **fields** (section 6);
 - an optional default merge rule (`conflicts`) for its fields;
 - a **delete rule** (`onDelete`): `keepBoth` (the default), `editWins` or `deleteWins` ([merge-rules.md section 8](merge-rules.md#8-deleted-on-one-device-edited-on-another));
-- a **history** setting (section 8).
+- a **history** setting (section 8);
+- optional **indexes** (`indexes`), lists of field paths that queries use ([query.md section 10](query.md#10-indexes)).
+
+A schema that breaks a rule of this document or of [query.md section 10.1](query.md#101-declaring-indexes), such as a name, type, primary key or index that is not allowed, MUST be rejected with `invalidSchema`, and nothing in it is applied. A change from one valid schema to another that section 9 does not allow fails with `schemaChangeNotAllowed` instead.
 
 ## 4. Record
 
@@ -167,6 +170,7 @@ The schema is versioned. Each change raises the database's schema version by one
 | Change a merge rule | Allowed between `keepBoth`, `lastWins` and custom rules (section 9.2). |
 | Change `onDelete` or `history` | Allowed. Applies from the new version on. |
 | Add or remove a collection | Allowed. A removed collection's records stay stored, as for a removed field. |
+| Add or remove an index | Allowed. Changes no data, and does not affect other devices ([query.md section 10.1](query.md#101-declaring-indexes)). |
 
 These changes MUST be rejected with `schemaChangeNotAllowed`:
 

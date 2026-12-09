@@ -93,7 +93,7 @@ Devices insert and delete characters. Edits from all devices combine; there is n
 1. Every inserted character appears exactly once, unless a delete that saw it removed it.
 2. A delete removes only characters its device held; text inserted elsewhere at the same time stays.
 3. Text inserted in one run by one device stays together: two devices inserting at the same place MUST NOT have their runs interleaved character by character.
-4. Where two devices insert at the same place, the order of their runs MUST be the same on every device. Which run comes first is set by the text algorithm, which the engine decision fixes. Test cases therefore accept either order.
+4. Where two devices insert at the same place, the order of their runs MUST be the same on every device. Which run comes first is set by the text algorithm. [ADR 0006](../decisions/0006-records-and-queries-foundation.md) leaves that algorithm to a later decision, so test cases accept either order.
 
 Positions are counted in Unicode scalar values (code points).
 

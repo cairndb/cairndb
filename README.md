@@ -84,9 +84,10 @@ await db.addCollections({
       fields: {
         id:          { type: "string" },
         name:        { type: "string" },                       // keepBoth: conflicts are kept
-        stock:       { type: "number", conflicts: "counter" }, // tills add and subtract
+        stock:       { type: "counter" },                      // tills add and subtract
         description: { type: "text" },                         // edited together
       },
+      indexes: [["stock"]],                                    // for the low-stock query
     },
   },
 });
