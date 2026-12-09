@@ -13,6 +13,10 @@
 //! `number` as a float; the core then checks it against the field's type. A `bigint` must fit
 //! 64 bits. A `Date` is read as its milliseconds. Object properties whose value is `undefined`
 //! are left out, as JSON leaves them out.
+//!
+//! What a custom migration function returns is read in its exact form instead
+//! ([`exact_value_from_js`], `spec/migrations.md` section 3.4): a `number` is always a float, and
+//! only a `bigint` is an integer.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -124,6 +128,21 @@ pub fn object_to_js(fields: &BTreeMap<String, Value>) -> Object {
 /// function, an invalid `Date`, or an object that is not a plain object, an array, a
 /// `Uint8Array` or a `Date`.
 pub fn value_from_js(value: &JsValue) -> Result<Value, Error> {
+    from_js(value, false)
+}
+
+/// A JavaScript value as a core value, in the exact form of `spec/migrations.md` section 3.4: a
+/// `number` is a float even when it is whole, so an `integer` or `date` must be a `bigint`, and a
+/// `Date` is an integer.
+///
+/// # Errors
+///
+/// As [`value_from_js`].
+pub fn exact_value_from_js(value: &JsValue) -> Result<Value, Error> {
+    from_js(value, true)
+}
+
+fn from_js(value: &JsValue, exact: bool) -> Result<Value, Error> {
     if value.is_undefined() || value.is_null() {
         return Ok(Value::Null);
     }
@@ -131,7 +150,7 @@ pub fn value_from_js(value: &JsValue) -> Result<Value, Error> {
         return Ok(Value::Bool(b));
     }
     if let Some(n) = value.as_f64() {
-        return Ok(number(n));
+        return Ok(if exact { Value::Number(n) } else { number(n) });
     }
     if value.is_bigint() {
         let text = value
@@ -153,6 +172,7 @@ pub fn value_from_js(value: &JsValue) -> Result<Value, Error> {
     if let Some(date) = value.dyn_ref::<js_sys::Date>() {
         let ms = date.get_time();
         return if ms.is_finite() {
+            // Milliseconds of a valid Date are whole and within ±8.64e15.
             Ok(number(ms))
         } else {
             Err(invalid("an invalid Date"))
@@ -162,12 +182,12 @@ pub fn value_from_js(value: &JsValue) -> Result<Value, Error> {
         let array: &Array = value.unchecked_ref();
         return array
             .iter()
-            .map(|item| value_from_js(&item))
+            .map(|item| from_js(&item, exact))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array);
     }
     if is_plain_object(value) {
-        return object_from_js(value).map(Value::Object);
+        return fields_from_js(value, exact).map(Value::Object);
     }
     Err(invalid(
         "a value CairnDB cannot store (use strings, numbers, bigints, booleans, Uint8Array, Date, arrays and plain objects)",
@@ -204,6 +224,10 @@ fn number(n: f64) -> Value {
 ///
 /// As [`value_from_js`], for any property.
 pub fn object_from_js(value: &JsValue) -> Result<BTreeMap<String, Value>, Error> {
+    fields_from_js(value, false)
+}
+
+fn fields_from_js(value: &JsValue, exact: bool) -> Result<BTreeMap<String, Value>, Error> {
     if !is_plain_object(value) {
         return Err(invalid("expected a plain object"));
     }
@@ -216,7 +240,7 @@ pub fn object_from_js(value: &JsValue) -> Result<BTreeMap<String, Value>, Error>
         }
         let name = name.as_string().unwrap_or_default();
         let converted =
-            value_from_js(&item).map_err(|e| invalid(format!("{name}: {}", e.message())))?;
+            from_js(&item, exact).map_err(|e| invalid(format!("{name}: {}", e.message())))?;
         fields.insert(name, converted);
     }
     Ok(fields)
@@ -366,4 +390,24 @@ pub fn history_to_js(entries: &[HistoryEntry]) -> Array {
             JsValue::from(object)
         })
         .collect()
+}
+
+/// JSON as JavaScript reads it: numbers, strings, booleans, `null`, arrays and plain objects.
+#[must_use]
+pub fn json_to_js(json: &serde_json::Value) -> JsValue {
+    use serde_json::Value as Json;
+    match json {
+        Json::Null => JsValue::NULL,
+        Json::Bool(b) => JsValue::from_bool(*b),
+        Json::Number(n) => n.as_f64().map_or(JsValue::NULL, JsValue::from_f64),
+        Json::String(s) => JsValue::from_str(s),
+        Json::Array(items) => items.iter().map(json_to_js).collect::<Array>().into(),
+        Json::Object(fields) => {
+            let object = Object::new();
+            for (name, value) in fields {
+                set(&object, name, &json_to_js(value));
+            }
+            object.into()
+        }
+    }
 }

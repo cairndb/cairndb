@@ -2,28 +2,35 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use cairndb::{
     CustomInput, Database, Entry, Error, ErrorKind, LiveChange, LiveEvent, LiveQuery, LiveResult,
-    Location, Query, QueryOptions, Read, Schema, SlowQuery, TestPlatform, Value,
+    Location, LogEntry, LogLevel, Logger, MigrationFailure, MigrationProgress, Migrations,
+    OpenOptions, Query, QueryOptions, Read, Schema, SlowQuery, TestPlatform, Value,
 };
 use js_sys::{Array, Function, Object, Uint8Array};
 use serde_json::Value as Json;
 use wasm_bindgen::prelude::*;
 
 use crate::convert::{
-    device_from_hex, device_hex, error_to_js, get, object_from_js, record_to_js, records_to_js,
-    set, value_from_js, value_to_js, versions_to_js,
+    device_from_hex, device_hex, error_to_js, exact_value_from_js, get, json_to_js, object_from_js,
+    record_to_js, records_to_js, set, value_from_js, value_to_js, versions_to_js,
 };
-use crate::platform::WebPlatform;
+use crate::platform::{TestHost, WebPlatform};
 
 thread_local! {
     /// Custom rules by database and name. The core's rule functions must be `Send`, which a
     /// JavaScript function is not, so the core gets a closure that looks the function up here.
     static RULES: RefCell<BTreeMap<(u32, String), Function>> = const { RefCell::new(BTreeMap::new()) };
+    /// Custom migration functions by database and name, looked up as custom rules are.
+    static MIGRATIONS: RefCell<BTreeMap<(u32, String), Function>> = const { RefCell::new(BTreeMap::new()) };
+    /// The function each database tells its log entries and migration progress at once, by
+    /// database: they happen while the database opens, before any request returns.
+    static NOTIFY: RefCell<BTreeMap<u32, Function>> = const { RefCell::new(BTreeMap::new()) };
     /// `slowQuery` warnings not yet taken, by database.
     static SLOW: RefCell<Vec<(u32, SlowQuery)>> = const { RefCell::new(Vec::new()) };
     /// The next database number in this wasm instance.
@@ -56,6 +63,172 @@ enum Platforms {
     Web(Arc<WebPlatform>),
     /// Test runs (`cairndb/testing`): a clock the test sets and seeded device ids.
     Test(Arc<TestPlatform>),
+}
+
+/// Forgets what the thread-locals hold for database `id`.
+fn forget(id: u32) {
+    RULES.with(|rules| rules.borrow_mut().retain(|(db, _), _| *db != id));
+    MIGRATIONS.with(|m| m.borrow_mut().retain(|(db, _), _| *db != id));
+    NOTIFY.with(|n| n.borrow_mut().remove(&id));
+    SLOW.with(|s| s.borrow_mut().retain(|(db, _)| *db != id));
+}
+
+/// Tells database `id`'s `notify` function `event`. A function that throws is ignored: a log or
+/// progress listener cannot stop the database.
+fn notify(id: u32, event: &JsValue) {
+    let function = NOTIFY.with(|n| n.borrow().get(&id).cloned());
+    if let Some(function) = function {
+        let _ = function.call1(&JsValue::UNDEFINED, event);
+    }
+}
+
+fn log_level(name: &str) -> Result<LogLevel, Error> {
+    match name {
+        "error" => Ok(LogLevel::Error),
+        "warn" => Ok(LogLevel::Warn),
+        "info" => Ok(LogLevel::Info),
+        "debug" => Ok(LogLevel::Debug),
+        other => Err(invalid(format!(
+            "`{other}` is not a log level: error, warn, info or debug"
+        ))),
+    }
+}
+
+/// The logger of database `id`, from `log: { level, recordData }`, or none.
+fn logger(id: u32, log: &JsValue) -> Result<Option<Logger>, Error> {
+    if !log.is_object() {
+        return Ok(None);
+    }
+    let level = match get(log, "level").as_string() {
+        Some(name) => log_level(&name)?,
+        None => LogLevel::Info,
+    };
+    let record_data = get(log, "recordData").as_bool().unwrap_or(false);
+    let logger = Logger::new(level, move |entry: &LogEntry<'_>| {
+        notify(id, &log_event(entry));
+    });
+    Ok(Some(logger.with_record_data(record_data)))
+}
+
+/// A log entry as JavaScript receives it.
+fn log_event(entry: &LogEntry<'_>) -> JsValue {
+    let object = Object::new();
+    set(&object, "type", &JsValue::from_str("log"));
+    set(&object, "level", &JsValue::from_str(entry.level.name()));
+    set(&object, "database", &JsValue::from_str(entry.database));
+    set(&object, "event", &JsValue::from_str(entry.event));
+    set(&object, "message", &JsValue::from_str(entry.message));
+    object.into()
+}
+
+/// A move's progress as JavaScript receives it.
+fn progress_event(progress: &MigrationProgress) -> JsValue {
+    let object = Object::new();
+    set(&object, "type", &JsValue::from_str("migrationProgress"));
+    set(
+        &object,
+        "version",
+        &JsValue::from_f64(f64::from(progress.version)),
+    );
+    set(
+        &object,
+        "translated",
+        &JsValue::from_f64(float(progress.translated)),
+    );
+    set(&object, "total", &JsValue::from_f64(float(progress.total)));
+    object.into()
+}
+
+/// A failed translation as JavaScript receives it (`migrationFailed`).
+fn failure_event(failure: &MigrationFailure) -> JsValue {
+    let object = Object::new();
+    set(&object, "type", &JsValue::from_str("migrationFailed"));
+    set(
+        &object,
+        "version",
+        &JsValue::from_f64(f64::from(failure.version)),
+    );
+    set(
+        &object,
+        "collection",
+        &JsValue::from_str(&failure.collection),
+    );
+    set(&object, "key", &JsValue::from_str(&failure.key));
+    set(&object, "step", &JsValue::from_f64(f64::from(failure.step)));
+    let write = Object::new();
+    set(
+        &write,
+        "device",
+        &JsValue::from_str(&device_hex(&failure.write.device)),
+    );
+    set(
+        &write,
+        "number",
+        &JsValue::from_f64(float(failure.write.number)),
+    );
+    set(&object, "write", &write);
+    set(&object, "message", &JsValue::from_str(&failure.message));
+    object.into()
+}
+
+/// Calls the custom migration function `name` of database `id` (`spec/migrations.md` section
+/// 3.4): its input as an object keyed by field path, with exact types, and its result read
+/// back exactly.
+fn call_migration(id: u32, name: &str, input: &BTreeMap<String, Value>) -> Result<Value, String> {
+    let function = MIGRATIONS.with(|m| m.borrow().get(&(id, name.to_owned())).cloned());
+    let function = function.ok_or_else(|| format!("the function `{name}` is not registered"))?;
+    let object = Object::new();
+    // A field with no value is absent from the input (`spec/migrations.md` section 3.1).
+    for (path, value) in input.iter().filter(|(_, v)| !matches!(v, Value::Null)) {
+        set(&object, path, &value_to_js(value));
+    }
+    let output = function
+        .call1(&JsValue::UNDEFINED, &object)
+        .map_err(|e| thrown(&e))?;
+    exact_value_from_js(&output).map_err(|e| e.message().to_owned())
+}
+
+/// The message of something JavaScript threw.
+fn thrown(error: &JsValue) -> String {
+    error.dyn_ref::<js_sys::Error>().map_or_else(
+        || {
+            error
+                .as_string()
+                .unwrap_or_else(|| "the function threw".to_owned())
+        },
+        |e| String::from(e.message()),
+    )
+}
+
+/// The options of opening: the custom migration functions (`migrations`, an object of
+/// functions by name), `functionsBuild`, `development`, and progress through `notify`.
+fn open_options(id: u32, config: &JsValue) -> Result<OpenOptions, Error> {
+    let mut migrations = Migrations::new();
+    let given = get(config, "migrations");
+    if given.is_object() {
+        for name in Object::keys(given.unchecked_ref::<Object>()).iter() {
+            let name = name.as_string().unwrap_or_default();
+            let function: Function = get(&given, &name)
+                .dyn_into()
+                .map_err(|_| invalid(format!("the migration `{name}` is not a function")))?;
+            MIGRATIONS.with(|m| m.borrow_mut().insert((id, name.clone()), function));
+            let key = name.clone();
+            migrations = migrations.with(&name, move |input: &BTreeMap<String, Value>| {
+                call_migration(id, &key, input)
+            });
+        }
+    }
+    Ok(OpenOptions {
+        migrations,
+        functions_build: get(config, "functionsBuild")
+            .as_string()
+            .unwrap_or_default(),
+        development: get(config, "development").as_bool().unwrap_or(false),
+        on_progress: Some(Box::new(move |progress: &MigrationProgress| {
+            notify(id, &progress_event(progress));
+        })),
+        ..OpenOptions::default()
+    })
 }
 
 /// Reads a list of schema versions, oldest first, from JSON.
@@ -232,12 +405,8 @@ impl Db {
             .ok_or_else(|| Error::new(ErrorKind::Storage, "the database is closed"))
     }
 
-    /// Runs `ops` in one transaction; the result of each is its key for an insert, else null.
-    fn run_write(
-        &mut self,
-        ops: &JsValue,
-        request: Option<&str>,
-    ) -> Result<Vec<Option<String>>, Error> {
+    /// Runs `ops` in one transaction; the result of each is as [`run_op`] gives it.
+    fn run_write(&mut self, ops: &JsValue, request: Option<&str>) -> Result<Vec<Json>, Error> {
         if !Array::is_array(ops) {
             return Err(invalid("a transaction is a list of writes"));
         }
@@ -286,38 +455,108 @@ impl Db {
     }
 }
 
-/// Runs one write of a transaction.
-fn run_op(tx: &mut cairndb::Transaction<'_>, op: &JsValue) -> Result<Option<String>, Error> {
+/// A key as a write's result.
+fn key_json(key: String) -> Json {
+    Json::String(key)
+}
+
+/// One item's result of a bulk write: `{ key }`, or `{ error: { code, message } }`.
+fn item_json(result: Result<String, Error>) -> Json {
+    match result {
+        Ok(key) => serde_json::json!({ "key": key }),
+        Err(error) => serde_json::json!({
+            "error": { "code": error.name(), "message": error.message() }
+        }),
+    }
+}
+
+/// The records of a bulk insert or upsert: `records`, a list of plain objects.
+fn records_of(op: &JsValue) -> Result<Vec<BTreeMap<String, Value>>, Error> {
+    let records = get(op, "records");
+    if !Array::is_array(&records) {
+        return Err(invalid("`records` must be a list of records"));
+    }
+    Array::from(&records)
+        .iter()
+        .enumerate()
+        .map(|(i, record)| {
+            object_from_js(&record)
+                .map_err(|e| invalid(format!("record {}: {}", i + 1, e.message())))
+        })
+        .collect()
+}
+
+/// The keys of a bulk delete: `keys`, a list of strings.
+fn keys_of(op: &JsValue) -> Result<Vec<String>, Error> {
+    let keys = get(op, "keys");
+    if !Array::is_array(&keys) {
+        return Err(invalid("`keys` must be a list of keys"));
+    }
+    Array::from(&keys)
+        .iter()
+        .map(|key| {
+            key.as_string()
+                .ok_or_else(|| invalid("a key must be a string"))
+        })
+        .collect()
+}
+
+/// Runs one write of a transaction. Its result is the key of an insert or upsert, a list of
+/// item results for a bulk write, else `null`.
+fn run_op(tx: &mut cairndb::Transaction<'_>, op: &JsValue) -> Result<Json, Error> {
     let kind = string(op, "op")?;
     let collection = string(op, "collection")?;
     let key = || string(op, "key");
     let field = || string(op, "field");
     let value = |name: &str| value_from_js(&get(op, name));
+    let none = |()| Json::Null;
     match kind.as_str() {
         "insert" => tx
             .insert(&collection, &object_from_js(&get(op, "values"))?)
-            .map(Some),
+            .map(key_json),
+        "upsert" => tx
+            .upsert(&collection, &object_from_js(&get(op, "values"))?)
+            .map(key_json),
         "update" => tx
             .update(&collection, &key()?, &object_from_js(&get(op, "values"))?)
-            .map(|()| None),
-        "delete" => tx.delete(&collection, &key()?).map(|()| None),
+            .map(none),
+        "delete" => tx.delete(&collection, &key()?).map(none),
         "add" => tx
             .add(&collection, &key()?, &field()?, &value("amount")?)
-            .map(|()| None),
+            .map(none),
         "setAdd" => tx
             .set_add(&collection, &key()?, &field()?, &value("value")?)
-            .map(|()| None),
+            .map(none),
         "setRemove" => tx
             .set_remove(&collection, &key()?, &field()?, &value("value")?)
-            .map(|()| None),
+            .map(none),
         "resolve" => tx
             .resolve(&collection, &key()?, &field()?, &value("value")?)
-            .map(|()| None),
+            .map(none),
         "resolveDelete" => {
             let keep = get(op, "keep")
                 .as_bool()
                 .ok_or_else(|| invalid("`keep` must be true or false"))?;
-            tx.resolve_delete(&collection, &key()?, keep).map(|()| None)
+            tx.resolve_delete(&collection, &key()?, keep).map(none)
+        }
+        "bulkInsert" => {
+            let results = tx.bulk_insert(&collection, &records_of(op)?)?;
+            Ok(Json::Array(results.into_iter().map(item_json).collect()))
+        }
+        "bulkUpsert" => {
+            let results = tx.bulk_upsert(&collection, &records_of(op)?)?;
+            Ok(Json::Array(results.into_iter().map(item_json).collect()))
+        }
+        "bulkDelete" => {
+            let keys = keys_of(op)?;
+            let results = tx.bulk_delete(&collection, &keys)?;
+            Ok(Json::Array(
+                results
+                    .into_iter()
+                    .zip(keys)
+                    .map(|(result, key)| item_json(result.map(|()| key)))
+                    .collect(),
+            ))
         }
         other => Err(invalid(format!("`{other}` is not a write"))),
     }
@@ -327,49 +566,70 @@ fn run_op(tx: &mut cairndb::Transaction<'_>, op: &JsValue) -> Result<Option<Stri
 impl Db {
     /// Opens or creates a database.
     ///
-    /// `config` is `{ name, schemas, path?, recordPath?, test? }`:
+    /// `config` is `{ name, schemas, path?, recordPath?, test?, migrations?, functionsBuild?,
+    /// development?, log?, notify? }`:
     ///
     /// - `name`: the database name;
     /// - `schemas`: the app's schema versions, oldest first, as JSON text;
     /// - `path`: the database file in the installed file system; without it, in memory;
     /// - `recordPath`: the write-number record's file; without it, the record is in memory;
     /// - `test`: `{ time, seed, deviceByte }` for test runs: a settable clock and a device id
-    ///   starting with `deviceByte`, from a random source that is not secure.
+    ///   starting with `deviceByte`, from a random source that is not secure;
+    /// - `migrations`: the custom migration functions by name, synchronous (`spec/migrations.md`
+    ///   section 3.4). Their examples run while opening;
+    /// - `functionsBuild`: the app's functions build (section 4.4);
+    /// - `development`: development mode, in which a failed migration fails the move;
+    /// - `log`: `{ level, recordData }` to send log entries to `notify`;
+    /// - `notify`: a function told, as they happen, `{ type: "log", level, database, event,
+    ///   message }` and `{ type: "migrationProgress", version, translated, total }`.
     ///
     /// # Errors
     ///
     /// `{ code, message }` with the core's errors of opening (`invalidSchema`,
-    /// `schemaChangeNotAllowed`, `schemaTooOld`, `formatTooNew`, `invalidValue`, `storage`).
+    /// `schemaChangeNotAllowed`, `schemaTooOld`, `formatTooNew`, `invalidValue`,
+    /// `databaseLocked`, `migrationFailed`, `storage`).
     #[wasm_bindgen(constructor)]
     pub fn open(config: &JsValue) -> JsResult<Db> {
-        Self::open_inner(config).map_err(|e| js(&e))
-    }
-
-    fn open_inner(config: &JsValue) -> Result<Db, Error> {
-        let name = string(config, "name")?;
-        let schemas = schemas_from_json(&string(config, "schemas")?)?;
-        let path = get(config, "path").as_string();
-        let record_path = get(config, "recordPath").as_string();
-        let test = get(config, "test");
         let id = NEXT_ID.with(|n| {
             let id = *n.borrow();
             *n.borrow_mut() = id + 1;
             id
         });
+        Self::open_inner(id, config).map_err(|e| {
+            forget(id);
+            js(&e)
+        })
+    }
+
+    fn open_inner(id: u32, config: &JsValue) -> Result<Db, Error> {
+        let name = string(config, "name")?;
+        let schemas = schemas_from_json(&string(config, "schemas")?)?;
+        let path = get(config, "path").as_string();
+        let record_path = get(config, "recordPath").as_string();
+        let test = get(config, "test");
+        if let Ok(function) = get(config, "notify").dyn_into::<Function>() {
+            NOTIFY.with(|n| n.borrow_mut().insert(id, function));
+        }
+        let logger = logger(id, &get(config, "log"))?;
         let (platform, boxed): (Platforms, Box<dyn cairndb::Platform>) = if test.is_object() {
             let time = whole(&get(&test, "time"), "test.time")?;
             let seed = whole(&get(&test, "seed"), "test.seed")?;
             let byte = u8::try_from(whole(&get(&test, "deviceByte"), "test.deviceByte")?)
                 .map_err(|_| invalid("test.deviceByte must be 0 to 255"))?;
-            let platform = Arc::new(
-                TestPlatform::new(i64::try_from(time).unwrap_or(i64::MAX), seed)
-                    .with_device_byte(byte),
-            );
-            (Platforms::Test(Arc::clone(&platform)), Box::new(platform))
+            let mut platform = TestPlatform::new(i64::try_from(time).unwrap_or(i64::MAX), seed)
+                .with_device_byte(byte);
+            if let Some(logger) = logger {
+                platform = platform.with_logger(logger);
+            }
+            let platform = Arc::new(platform);
+            (
+                Platforms::Test(Arc::clone(&platform)),
+                Box::new(TestHost(platform)),
+            )
         } else {
             let platform = Arc::new(match &record_path {
-                Some(p) => WebPlatform::in_file(Path::new(p))?,
-                None => WebPlatform::in_memory(),
+                Some(p) => WebPlatform::in_file(Path::new(p), logger)?,
+                None => WebPlatform::in_memory(logger),
             });
             (Platforms::Web(Arc::clone(&platform)), Box::new(platform))
         };
@@ -377,7 +637,8 @@ impl Db {
             Some(p) => Location::File(Path::new(p)),
             None => Location::Memory,
         };
-        let mut db = Database::open(location, &name, &schemas, boxed)?;
+        let options = open_options(id, config)?;
+        let mut db = Database::open_with(location, &name, &schemas, boxed, options)?;
         db.set_query_options(slow_query_options(id, false, false));
         Ok(Db {
             inner: Some(db),
@@ -437,9 +698,11 @@ impl Db {
     }
 
     /// Runs a list of writes in one transaction: all are stored, or none. Each write is
-    /// `{ op, collection, key?, values?, field?, value?, amount?, keep? }`, with `op` one of
-    /// `insert`, `update`, `delete`, `add`, `setAdd`, `setRemove`, `resolve`, `resolveDelete`.
-    /// Returns, for each write, the key of an insert, else `null`.
+    /// `{ op, collection, key?, values?, field?, value?, amount?, keep?, records?, keys? }`, with
+    /// `op` one of `insert`, `upsert`, `update`, `delete`, `add`, `setAdd`, `setRemove`,
+    /// `resolve`, `resolveDelete`, `bulkInsert`, `bulkUpsert`, `bulkDelete`.
+    /// Returns, for each write, the key of an insert or upsert, for a bulk write a list of
+    /// `{ key }` or `{ error }` per item (`spec/data-model.md` section 11), else `null`.
     ///
     /// `request` names a write forwarded from another tab. If the database already stored it,
     /// its result is returned and nothing is written again.
@@ -455,10 +718,7 @@ impl Db {
         let results = self
             .run_write(ops, request.as_deref())
             .map_err(|e| js(&e))?;
-        Ok(results
-            .into_iter()
-            .map(|r| r.map_or(JsValue::NULL, |k| JsValue::from_str(&k)))
-            .collect())
+        Ok(results.iter().map(json_to_js).collect())
     }
 
     /// The record `key` of `collection`, or `undefined`.
@@ -590,8 +850,8 @@ impl Db {
 
     /// The events since the last call, in order: live updates (`{ type: "live", subscription,
     /// records | count, changes }`), ended live queries (`{ type: "ended", subscription, error
-    /// }`), custom rule failures (`ruleFailure`), quarantines (`quarantine`) and `slowQuery`
-    /// warnings.
+    /// }`), custom rule failures (`ruleFailure`), quarantines (`quarantine`), failed migration
+    /// translations (`migrationFailed`) and `slowQuery` warnings.
     #[wasm_bindgen(js_name = takeEvents)]
     pub fn take_events(&mut self) -> Array {
         let events = Array::new();
@@ -637,6 +897,9 @@ impl Db {
                 );
                 set(&object, "own", &JsValue::from_bool(report.own));
                 events.push(&object);
+            }
+            for failure in db.take_migration_failures() {
+                events.push(&failure_event(&failure));
             }
         }
         let id = self.id;
@@ -843,14 +1106,117 @@ impl Db {
             .map_err(|e| js(&e))
     }
 
+    /// Translates again every record with a failed migration translation (`spec/migrations.md`
+    /// section 4.4). Failures that remain are not reported again.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    #[wasm_bindgen(js_name = retryMigrations)]
+    pub fn retry_migrations(&mut self) -> JsResult<()> {
+        self.db_mut()
+            .and_then(Database::retry_migrations)
+            .map_err(|e| js(&e))
+    }
+
+    /// Writes the records of `collections` (a list of names), or of every collection when it is
+    /// `undefined`, as JSON lines (`spec/data-model.md` section 12). The text goes to `sink` in
+    /// chunks of UTF-8 bytes (`Uint8Array`) as it is written. Returns how many records it wrote.
+    ///
+    /// # Errors
+    ///
+    /// `invalidValue` for an unknown collection, `storage` if SQLite fails or `sink` throws.
+    pub fn export(&self, collections: &JsValue, sink: &Function) -> JsResult<f64> {
+        let names: Option<Vec<String>> = if collections.is_undefined() || collections.is_null() {
+            None
+        } else if Array::is_array(collections) {
+            Some(
+                Array::from(collections)
+                    .iter()
+                    .map(|n| {
+                        n.as_string()
+                            .ok_or_else(|| js(&invalid("a collection name must be a string")))
+                    })
+                    .collect::<JsResult<_>>()?,
+            )
+        } else {
+            return Err(js(&invalid("`collections` must be a list of names")));
+        };
+        let names: Option<Vec<&str>> = names
+            .as_ref()
+            .map(|n| n.iter().map(String::as_str).collect());
+        let mut out = Sink {
+            function: sink,
+            buffer: Vec::with_capacity(CHUNK),
+        };
+        let count = self
+            .db()
+            .and_then(|db| db.export(names.as_deref(), &mut out))
+            .map_err(|e| js(&e))?;
+        out.flush().map_err(|e| {
+            js(&Error::new(
+                ErrorKind::Storage,
+                format!("cannot write the export: {e}"),
+            ))
+        })?;
+        Ok(float(count))
+    }
+
+    /// Reads an export (`spec/data-model.md` section 12) from `chunks`, a list of `Uint8Array`
+    /// holding its UTF-8 text in order, into the database, as one transaction. Returns how many
+    /// records it inserted.
+    ///
+    /// # Errors
+    ///
+    /// The first failing line's error, naming the line: `invalidValue`, `exists`, `required`,
+    /// `formatTooNew`, `storage`. Nothing is stored.
+    pub fn import(&mut self, chunks: &JsValue) -> JsResult<f64> {
+        if !Array::is_array(chunks)
+            || !Array::from(chunks).every(&mut |c, _, _| c.is_instance_of::<Uint8Array>())
+        {
+            return Err(js(&invalid("an import reads a list of Uint8Array")));
+        }
+        let mut input = BufReader::new(Chunks {
+            list: Array::from(chunks),
+            next: 0,
+            current: Vec::new(),
+            at: 0,
+        });
+        self.db_mut()
+            .and_then(|db| db.import(&mut input))
+            .map(|report| float(report.records))
+            .map_err(|e| js(&e))
+    }
+
+    /// Closes the database and deletes it: its file, SQLite's files beside it and its
+    /// write-number record (`spec/data-model.md` section 2). A database in memory is closed.
+    /// Later calls fail with `storage`.
+    ///
+    /// # Errors
+    ///
+    /// `storage` if a file cannot be removed.
+    #[wasm_bindgen(js_name = deleteDatabase)]
+    pub fn delete_database(&mut self) -> JsResult<()> {
+        self.subscriptions.clear();
+        // Forgotten after deleting, so the core's `deleted` log entry still reaches `notify`.
+        let result = match self.inner.take() {
+            Some(db) => db.delete_database().map_err(|e| js(&e)),
+            None => Err(js(&Error::new(
+                ErrorKind::Storage,
+                "the database is closed",
+            ))),
+        };
+        forget(self.id);
+        result
+    }
+
     /// Closes the database. Later calls fail with `storage`.
     ///
     /// # Errors
     ///
     /// `storage` if SQLite cannot close it cleanly.
     pub fn close(&mut self) -> JsResult<()> {
-        let id = self.id;
-        RULES.with(|rules| rules.borrow_mut().retain(|(db, _), _| *db != id));
+        forget(self.id);
         self.subscriptions.clear();
         match self.inner.take() {
             Some(db) => db.close().map_err(|e| js(&e)),
@@ -876,4 +1242,128 @@ fn slow_query_options(id: u32, require_index: bool, development: bool) -> QueryO
             SLOW.with(|s| s.borrow_mut().push((id, warning.clone())));
         })),
     }
+}
+
+/// How many bytes of an export go to JavaScript at a time.
+const CHUNK: usize = 64 * 1024;
+
+/// Export text on its way to a JavaScript function, in chunks of about [`CHUNK`] bytes.
+struct Sink<'a> {
+    function: &'a Function,
+    buffer: Vec<u8>,
+}
+
+impl Sink<'_> {
+    fn send(&mut self) -> std::io::Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let chunk = Uint8Array::from(self.buffer.as_slice());
+        self.buffer.clear();
+        self.function
+            .call1(&JsValue::UNDEFINED, &chunk)
+            .map(|_| ())
+            .map_err(|e| std::io::Error::other(thrown(&e)))
+    }
+}
+
+impl Write for Sink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.buffer.extend_from_slice(bytes);
+        if self.buffer.len() >= CHUNK {
+            self.send()?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send()
+    }
+}
+
+/// Import text read from a list of `Uint8Array`, copied into wasm one chunk at a time.
+struct Chunks {
+    list: Array,
+    next: u32,
+    current: Vec<u8>,
+    at: usize,
+}
+
+impl std::io::Read for Chunks {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.at == self.current.len() {
+            if self.next >= self.list.length() {
+                return Ok(0);
+            }
+            self.current = Uint8Array::new(&self.list.get(self.next)).to_vec();
+            self.next += 1;
+            self.at = 0;
+        }
+        let n = out.len().min(self.current.len() - self.at);
+        out[..n].copy_from_slice(&self.current[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// Deletes the database file at `path` without opening it, with its write-number record in the
+/// file `recordPath` (or none). A path with no file is nothing to delete.
+///
+/// # Errors
+///
+/// `databaseLocked` if the database is open, `invalidValue` if the file is not a CairnDB
+/// database, `storage`.
+#[wasm_bindgen(js_name = deleteDatabaseFile)]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "wasm-bindgen passes optional strings from JavaScript by value"
+)]
+pub fn delete_database_file(path: &str, record_path: Option<String>) -> JsResult<()> {
+    let platform = match &record_path {
+        Some(record) => WebPlatform::in_file(Path::new(record), None).map_err(|e| js(&e))?,
+        None => WebPlatform::in_memory(None),
+    };
+    Database::delete_database_file(Path::new(path), &platform).map_err(|e| js(&e))
+}
+
+/// Every error name of the core, with its hint and docs anchor (`spec/data-model.md` section
+/// 10): `[{ code, hint, docsAnchor }]`. The package keeps its own copy; its tests compare them.
+#[wasm_bindgen(js_name = errorKinds)]
+#[must_use]
+pub fn error_kinds() -> Array {
+    [
+        ErrorKind::FormatTooNew,
+        ErrorKind::SchemaTooOld,
+        ErrorKind::InvalidSchema,
+        ErrorKind::SchemaChangeNotAllowed,
+        ErrorKind::InvalidValue,
+        ErrorKind::Required,
+        ErrorKind::Exists,
+        ErrorKind::NotFound,
+        ErrorKind::CounterOverflow,
+        ErrorKind::NotSupported,
+        ErrorKind::Storage,
+        ErrorKind::NoConflict,
+        ErrorKind::SchemaMismatch,
+        ErrorKind::InvalidEncoding,
+        ErrorKind::WriteIdReused,
+        ErrorKind::InvalidQuery,
+        ErrorKind::NoIndex,
+        ErrorKind::MigrationFailed,
+        ErrorKind::StorageFull,
+        ErrorKind::DatabaseLocked,
+    ]
+    .iter()
+    .map(|kind| {
+        let object = Object::new();
+        set(&object, "code", &JsValue::from_str(kind.name()));
+        set(&object, "hint", &JsValue::from_str(kind.hint()));
+        set(
+            &object,
+            "docsAnchor",
+            &JsValue::from_str(&kind.docs_anchor()),
+        );
+        JsValue::from(object)
+    })
+    .collect()
 }

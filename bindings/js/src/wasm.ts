@@ -16,6 +16,10 @@ export interface WasmModule {
   installOpfs(directory: string): Promise<number>;
   opfsCapacity(): number;
   releaseOpfs(): void;
+  /** Deletes a database file that is not open, and its write-number record. */
+  deleteDatabaseFile(path: string, recordPath?: string): void;
+  /** Every error code of the core with its hint and docs anchor. */
+  errorKinds(): { code: string; hint: string; docsAnchor: string }[];
   version(): string;
 }
 

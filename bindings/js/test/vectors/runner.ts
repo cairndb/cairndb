@@ -9,10 +9,9 @@
  *   one before, its changes must turn the previous result into it, and the last one delivered
  *   must equal a fresh run. Reads an index is usable for must be served by one in SQLite's plan.
  * - Merge vectors: devices write and sync; every device must show the expected state, and no
- *   record that is not listed. Two groups are reported as skipped: vectors with `text` fields
- *   wait for collaborative text (decision 24), and vectors whose schemas declare a data
- *   migration (`migrate-*`) wait for the package to bind the core's migration-function
- *   registry, which these vectors' named migrations need.
+ *   record that is not listed. The data migration vectors (`migrate-*`) move devices to schema
+ *   versions with `migrate` steps through `addSchemaVersion`. Vectors with `text` fields are
+ *   reported as skipped: they wait for collaborative text (decision 24).
  */
 
 /** What the runner needs from `cairndb` and `cairndb/testing`. */
@@ -373,16 +372,8 @@ function keyOf(db: Db, collection: string, record: Record<string, unknown>): unk
   return record[primaryKey];
 }
 
-function usesMigrations(vector: Obj): boolean {
-  const declares = (schema: Json | undefined) =>
-    isObj(schema) &&
-    isObj(schema.collections) &&
-    Object.values(schema.collections).some((c) => isObj(c) && c.migrate !== undefined);
-  return declares(vector.schema) || ((vector.steps ?? []) as Obj[]).some((s) => declares(s.schema));
-}
-
 /** The outcome of one vector. */
-export type Outcome = "passed" | "live" | "text" | "migrations";
+export type Outcome = "passed" | "live" | "text";
 
 /** Runs one merge vector. */
 export async function runMergeVector(api: Api, vector: Obj): Promise<Outcome> {
@@ -393,7 +384,6 @@ export async function runMergeVector(api: Api, vector: Obj): Promise<Outcome> {
   ) {
     return "text";
   }
-  if (usesMigrations(vector)) return "migrations";
   const devices = await openDevices(api, [vector.schema as Json], vector.devices as string[]);
   try {
     for (const [index, step] of (vector.steps as Obj[]).entries()) {
@@ -654,7 +644,6 @@ export interface Summary {
   passed: string[];
   live: string[];
   text: string[];
-  migrations: string[];
   failed: { id: string; message: string }[];
 }
 
@@ -670,7 +659,6 @@ export async function runAll(
     passed: [],
     live: [],
     text: [],
-    migrations: [],
     failed: [],
   };
   for (const vector of vectors) {

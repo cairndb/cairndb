@@ -6,7 +6,7 @@
  */
 
 import type { ErrorData } from "./errors.ts";
-import type { EngineEvent, Request } from "./protocol.ts";
+import type { EngineEvent, LogLevel, Request } from "./protocol.ts";
 
 /** The wasm database (`crates/cairndb-wasm`, class `Db`). */
 export interface WasmDb {
@@ -31,6 +31,10 @@ export interface WasmDb {
   apply(entries: Uint8Array[]): unknown;
   setTestTime(time: number): void;
   checkDerivedTables(): void;
+  retryMigrations(): void;
+  export(collections: string[] | undefined, sink: (chunk: Uint8Array) => void): number;
+  import(chunks: Uint8Array[]): number;
+  deleteDatabase(): void;
   close(): void;
   free(): void;
 }
@@ -42,7 +46,20 @@ export interface WasmOpenConfig {
   path?: string | undefined;
   recordPath?: string | undefined;
   test?: { time: number; seed: number; deviceByte: number } | undefined;
+  migrations?: Record<string, MigrationFunction> | undefined;
+  functionsBuild?: string | undefined;
+  development?: boolean | undefined;
+  log?: { level: LogLevel; recordData: boolean } | undefined;
+  /** Told log entries and migration progress as they happen, even while opening. */
+  notify?: ((event: EngineEvent) => void) | undefined;
 }
+
+/**
+ * A custom migration function (`spec/migrations.md` section 3.4): synchronous and deterministic.
+ * It gets the step's input fields by path, `integer` and `date` values as `bigint`, and returns
+ * an object of the step's outputs (a value step) or `true` or `false` (a delete step).
+ */
+export type MigrationFunction = (input: Record<string, unknown>) => unknown;
 
 /** A custom merge rule: synchronous, deterministic, reading nothing but its input. */
 export type RuleFunction = (input: RuleInput) => unknown;
@@ -58,7 +75,7 @@ export interface RuleInput {
 }
 
 /** How the engine opens its database. */
-export interface EngineConfig extends Omit<WasmOpenConfig, "schemas"> {
+export interface EngineConfig extends Omit<WasmOpenConfig, "schemas" | "notify"> {
   requireIndex: boolean;
   development: boolean;
   rules?: Record<string, RuleFunction> | undefined;
@@ -87,6 +104,8 @@ export class Engine {
   readonly #owners = new Map<number, Owner>();
   /** Every session that has made a request, for events that concern them all. */
   readonly #sessions = new Set<string>();
+  /** Set once the database was deleted, or deleting it failed: every later request fails. */
+  #gone: ErrorData | undefined;
 
   constructor(
     open: (config: WasmOpenConfig) => WasmDb,
@@ -142,11 +161,17 @@ export class Engine {
   }
 
   #database(): WasmDb {
-    if (!this.#db) throw noDatabase();
+    if (!this.#db) throw this.#gone ?? noDatabase();
     return this.#db;
   }
 
+  /** Sends an event to every session. */
+  #broadcast(event: EngineEvent): void {
+    for (const session of this.#sessions) this.#emit(session, event);
+  }
+
   #run(session: string, request: Request): unknown {
+    if (this.#gone && request.op !== "close") throw this.#gone;
     if (request.op === "schemas") return this.#schemasRequest(request.schemas);
     if (request.op === "close") {
       this.dropSession(session);
@@ -200,6 +225,32 @@ export class Engine {
         return undefined;
       case "explain":
         return db.explain(request.collection, request.query, request.read);
+      case "retryMigrations":
+        db.retryMigrations();
+        return undefined;
+      case "export":
+        return db.export(request.collections, (chunk) =>
+          this.#emit(session, { type: "exportChunk", stream: request.stream, chunk }),
+        );
+      case "import":
+        return db.import(request.chunks);
+      case "deleteDatabase":
+        this.#db = undefined;
+        this.#owners.clear();
+        try {
+          db.deleteDatabase();
+          this.#gone = { code: "storage", message: "the database was deleted" };
+        } catch (error) {
+          const message = (error as { message?: string }).message ?? String(error);
+          this.#gone = {
+            code: "storage",
+            message: `the database is closed; deleting it failed (${message}): delete it by name to finish`,
+          };
+          throw error;
+        } finally {
+          db.free();
+        }
+        return undefined;
     }
   }
 
@@ -216,7 +267,12 @@ export class Engine {
   #schemasRequest(schemas: string): number {
     if (!this.#db) {
       const { requireIndex, development, rules, ...open } = this.#config;
-      const db = this.#open({ ...open, schemas });
+      const db = this.#open({
+        ...open,
+        schemas,
+        development,
+        notify: (event) => this.#broadcast(event),
+      });
       try {
         db.setQueryOptions(requireIndex, development);
         for (const [name, rule] of Object.entries(rules ?? {})) {
@@ -247,7 +303,7 @@ export class Engine {
         if (event.type === "ended") this.#owners.delete(event.subscription);
         this.#emit(owner.session, { ...event, subscription: owner.subscription });
       } else {
-        for (const session of this.#sessions) this.#emit(session, event);
+        this.#broadcast(event);
       }
     }
   }

@@ -8,7 +8,9 @@ import type { ErrorData } from "./errors.ts";
 
 /** One write of a transaction. */
 export type WriteOp =
-  | { op: "insert"; collection: string; values: object }
+  | { op: "insert" | "upsert"; collection: string; values: object }
+  | { op: "bulkInsert" | "bulkUpsert"; collection: string; records: object[] }
+  | { op: "bulkDelete"; collection: string; keys: string[] }
   | { op: "update"; collection: string; key: string; values: object }
   | { op: "delete"; collection: string; key: string }
   | { op: "add"; collection: string; key: string; field: string; amount: unknown }
@@ -36,7 +38,17 @@ export type Request =
   | { op: "apply"; entries: Uint8Array[] }
   | { op: "setTestTime"; time: number }
   | { op: "explain"; collection: string; query: string; read: ReadKind }
+  | { op: "retryMigrations" }
+  /** Sends the export's text as `exportChunk` events of stream `stream`; answers the count. */
+  | { op: "export"; collections?: string[] | undefined; stream: number }
+  /** Reads an export's UTF-8 text, given in order; answers the number of records. */
+  | { op: "import"; chunks: Uint8Array[] }
+  /** Closes the database and deletes it. */
+  | { op: "deleteDatabase" }
   | { op: "close" };
+
+/** The result of one item of a bulk write: its key, or the error that left it out. */
+export type BulkItemData = { key: string } | { error: ErrorData };
 
 /** A write id: the device and its write number (`spec/merge-rules.md` section 3.1). */
 export interface WriteId {
@@ -117,6 +129,24 @@ export type EngineEvent =
       message: string;
     }
   | { type: "quarantine"; version: number; transactions: number; own: boolean }
+  | { type: "migrationProgress"; version: number; translated: number; total: number }
+  | {
+      type: "migrationFailed";
+      version: number;
+      collection: string;
+      key: string;
+      step: number;
+      write: WriteId;
+      message: string;
+    }
+  | {
+      type: "log";
+      level: LogLevel;
+      database: string;
+      event: string;
+      message: string;
+    }
+  | { type: "exportChunk"; stream: number; chunk: Uint8Array }
   | {
       type: "slowQuery";
       collection: string;
@@ -124,6 +154,9 @@ export type EngineEvent =
       suggestedIndex: string[];
       message: string;
     };
+
+/** The levels of log entries, most important first (`spec/data-model.md` section 13). */
+export type LogLevel = "error" | "warn" | "info" | "debug";
 
 /** How the API reaches an engine: in the same process, or through a Worker. */
 export interface Connection {
@@ -140,9 +173,19 @@ export interface Connection {
   close(): Promise<void>;
 }
 
-/** How a platform opens a connection. */
+/** How a platform opens a connection, and deletes a database that is not open. */
 export interface Connector {
   connect(options: ConnectOptions): Promise<Connection>;
+  /** Deletes the database these options name, without opening it. */
+  deleteDatabase(options: DeleteOptions): Promise<void>;
+}
+
+/** What a connector needs to delete a database. */
+export interface DeleteOptions {
+  name: string;
+  storage: "opfs" | "file" | "memory";
+  path?: string | undefined;
+  deviceFolder?: string | undefined;
 }
 
 /** What a connector needs to open a database. */
@@ -152,6 +195,11 @@ export interface ConnectOptions {
   path?: string | undefined;
   deviceFolder?: string | undefined;
   rules?: unknown;
+  /** Custom migration functions: an object of functions (Node), or a module URL. */
+  migrations?: unknown;
+  functionsBuild?: string | undefined;
+  /** The engine's log entries, up to `level`; without it, none are made. */
+  log?: { level: LogLevel; recordData: boolean } | undefined;
   requireIndex: boolean;
   development: boolean;
   /** Test databases: a clock the test sets, and a device id starting with `deviceByte`. */

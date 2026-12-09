@@ -14,6 +14,7 @@ import {
 } from "./errors.ts";
 import { toJson } from "./json.ts";
 import type {
+  BulkItemData,
   ChangeData,
   ConflictsData,
   Connection,
@@ -21,9 +22,11 @@ import type {
   DeletionData,
   EngineEvent,
   FieldConflictData,
+  LogLevel,
   ReadKind,
   RecordData,
   Request,
+  WriteId,
   WriteOp,
 } from "./protocol.ts";
 import type {
@@ -71,10 +74,110 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput> 
    * browsers every tab must give the same rules: the tab that holds the database uses its own.
    */
   rules?: Record<string, (input: never) => unknown> | URL | string;
+  /**
+   * Custom migration functions by name, for the `run` and `delete` steps of the schemas'
+   * `migrate` lists (`spec/migrations.md` section 3.4). In Node, an object of functions or the
+   * URL of a module exporting `migrations`; in browsers, the URL of such a module, which the
+   * database's Worker imports. Each is synchronous and deterministic: it gets the step's input
+   * fields by path, with `integer` and `date` values as `bigint` and `number` values as
+   * numbers, and returns an object of the step's outputs (a value step) or `true` or `false` (a
+   * delete step). Results are read the same way: an `integer` output must be a `bigint`. The
+   * examples of every step run when the database opens. In browsers every tab must give the
+   * same functions: the tab that holds the database uses its own.
+   */
+  migrations?: Record<string, (input: Record<string, unknown>) => unknown> | URL | string;
+  /**
+   * The app's **functions build**: change it whenever the custom migration functions or merge
+   * rules change. Opening with another build tries the failed translations again
+   * (`spec/migrations.md` section 4.4).
+   */
+  functionsBuild?: string;
   /** Queries with conditions or a sort fail with `noIndex` when no index is usable. */
   requireIndex?: boolean;
-  /** Development mode: queries with no usable index give `slowQuery` warnings. */
+  /**
+   * Development mode: queries with no usable index give `slowQuery` warnings, and a migration
+   * function that fails while the database moves to a new schema version makes opening fail
+   * with `migrationFailed` (the database stays on the version it had). Never turn it on in
+   * release builds.
+   */
   development?: boolean;
+  /** A log callback (`spec/data-model.md` section 13). Without it, nothing is logged. */
+  log?: LogOptions;
+  /**
+   * Event listeners, connected before the database opens, so that events of opening are not
+   * missed: `migrationProgress` while a move translates, `migrationFailed`, `quarantine`.
+   * {@link Database.on} adds more later.
+   */
+  on?: { [K in keyof DatabaseEvents]?: (event: DatabaseEvents[K]) => void };
+}
+
+/** One log entry. It holds no record data unless `recordData` is on. */
+export interface LogEntry {
+  level: LogLevel;
+  /** The database's name. */
+  database: string;
+  /** What happened, as a fixed word to filter on, such as `opened` or `committed`. */
+  event: string;
+  /** What happened, for people. */
+  message: string;
+}
+
+/** The log settings of a database. */
+export interface LogOptions {
+  /** Gets each entry, as it happens in Node and browsers alike. It must not throw. */
+  callback: (entry: LogEntry) => void;
+  /**
+   * The most detailed level wanted: `"error"`, `"warn"`, `"info"` (the default) or `"debug"`,
+   * which adds every transaction and exchange of entries. In browsers every tab should give the
+   * same level: the tab that holds the database decides which entries are made.
+   */
+  level?: LogLevel;
+  /**
+   * Lets entries quote error messages, which can hold keys and values. Off by default; turn it
+   * on only where logs are as private as the database.
+   */
+  recordData?: boolean;
+}
+
+/** The levels of log entries, most important first. */
+const LOG_LEVELS: readonly LogLevel[] = ["error", "warn", "info", "debug"];
+
+/** What one item of a bulk write gives: its key, or the error that left it out. */
+export type BulkResult = { ok: true; key: string } | { ok: false; error: CairnDBError };
+
+/** What one write of a transaction gives: an insert's or upsert's key, a bulk write's results. */
+export type WriteResult = string | undefined | BulkResult[];
+
+/** What an export or import goes through: text, bytes, or a stream of either. */
+export type ImportInput =
+  | string
+  | Uint8Array
+  | Blob
+  | ReadableStream<Uint8Array | string>
+  | AsyncIterable<Uint8Array | string>;
+
+/** Options of {@link Database.export}. */
+export interface ExportOptions {
+  /** The collections to export; every collection when left out. */
+  collections?: readonly string[];
+}
+
+/** What an import stored. */
+export interface ImportReport {
+  /** How many records it inserted. */
+  records: number;
+}
+
+/** Options of `deleteDatabase`: the database's location, as `createDatabase` takes it. */
+export interface DeleteDatabaseOptions {
+  /** The database name. In browsers it names the database's storage. */
+  name: string;
+  /** As in `createDatabase`. */
+  storage?: StorageKind;
+  /** Node: the database file. */
+  path?: string;
+  /** Node: the folder of the write-number records, if `createDatabase` was given one. */
+  deviceFolder?: string;
 }
 
 /** One field's open conflict, as a record shows it. */
@@ -175,11 +278,38 @@ export interface DatabaseEvents {
   quarantine: { version: number; transactions: number; own: boolean };
   /** Development mode: a query read the whole collection. */
   slowQuery: { collection: string; fields: string[]; suggestedIndex: string[]; message: string };
+  /**
+   * A move to a schema version with migration steps progressed: `translated` of `total` writes
+   * are translated (`spec/migrations.md` section 5.2). In browsers the events arrive while the
+   * database opens; in Node, where opening blocks the thread, they arrive once it has opened.
+   */
+  migrationProgress: { version: number; translated: number; total: number };
+  /**
+   * A migration step failed on a write: its outputs keep older values for that record until a
+   * retry succeeds ({@link Database.retryMigrations}, or opening with another `functionsBuild`).
+   * Each failure is reported once.
+   */
+  migrationFailed: {
+    /** The schema version of the step. */
+    version: number;
+    collection: string;
+    /** The record's key. */
+    key: string;
+    /** The step's place in that version's `migrate` list, from 0. */
+    step: number;
+    /** The write whose translation failed. */
+    write: WriteId;
+    message: string;
+  };
 }
 
 /** The writes of a transaction on one collection. Each is stored when the transaction commits. */
 export interface TransactionCollection<S extends Shape = AnyShape> {
   insert(values: S["insert"]): void;
+  upsert(record: UpsertOf<S>): void;
+  bulkInsert(records: readonly S["insert"][]): void;
+  bulkUpsert(records: readonly UpsertOf<S>[]): void;
+  bulkDelete(keys: readonly string[]): void;
   update(key: string, values: S["update"]): void;
   delete(key: string): void;
   add(key: string, field: string, amount: bigint | number | string): void;
@@ -188,6 +318,12 @@ export interface TransactionCollection<S extends Shape = AnyShape> {
   resolve(key: string, field: string, value: unknown): void;
   resolveDelete(key: string, keep: boolean): void;
 }
+
+/**
+ * What an upsert takes: a record with its key. A new record needs what an insert needs; for a
+ * record that exists, the fields given change and the others keep their values.
+ */
+export type UpsertOf<S extends Shape> = S["insert"] | S["update"];
 
 /** The collections of a transaction, by name. */
 export type Transaction<Shapes extends Record<string, Shape>> = {
@@ -352,6 +488,10 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   readonly #live = new Map<number, LiveState>();
   #nextSubscription = 1;
   readonly #listeners = new Map<keyof DatabaseEvents, Set<(event: never) => void>>();
+  /** Exports under way, by stream number. */
+  readonly #exports = new Map<number, ReadableStreamDefaultController<Uint8Array>>();
+  #nextStream = 1;
+  readonly #log: LogOptions | undefined;
   #development: boolean;
   #closed = false;
 
@@ -361,11 +501,13 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     connection: Connection,
     rules: string | undefined,
     development: boolean,
+    log?: LogOptions,
   ) {
     this.name = name;
     this.#connection = connection;
     this.#rules = rules;
     this.#development = development;
+    this.#log = log;
     connection.listen((event) => this.#onEvent(event));
     connection.onRestart((subscription) => {
       const state = this.#live.get(subscription);
@@ -474,7 +616,8 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   /**
    * Runs writes as one transaction: all are stored, or none. `body` lists the writes; it must
    * be synchronous, and it cannot read. Resolves with each write's result in order: the key of
-   * an insert, else `undefined`.
+   * an insert or upsert, a bulk write's results, else `undefined`. An item a bulk write leaves
+   * out does not stop the transaction (`spec/data-model.md` section 11).
    *
    * ```ts
    * const [orderKey] = await db.transaction((tx) => {
@@ -485,7 +628,7 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
    *
    * @throws the first failing write's error, naming its place in the list.
    */
-  async transaction(body: (tx: Transaction<S>) => void): Promise<(string | undefined)[]> {
+  async transaction(body: (tx: Transaction<S>) => void): Promise<WriteResult[]> {
     const ops: WriteOp[] = [];
     const tx = { collection: (name: string) => transactionCollection(name, ops) };
     for (const name of this.#collections.keys()) {
@@ -507,9 +650,85 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   }
 
   /** @internal Runs writes in one transaction. */
-  async write(ops: WriteOp[]): Promise<(string | undefined)[]> {
-    const results = (await this.#request({ op: "write", ops })) as (string | null)[];
-    return results.map((r) => r ?? undefined);
+  async write(ops: WriteOp[]): Promise<WriteResult[]> {
+    const results = (await this.#request({ op: "write", ops })) as (
+      | string
+      | null
+      | BulkItemData[]
+    )[];
+    return results.map((r) => (Array.isArray(r) ? r.map(bulkResult) : (r ?? undefined)));
+  }
+
+  /**
+   * Writes the records of the database, or of the chosen collections, as JSON Lines
+   * (`spec/data-model.md` section 12): UTF-8 text, a header line, then one line per record with
+   * its current values. Local-only collections are included. The text comes in chunks as the
+   * database writes it.
+   *
+   * ```ts
+   * const text = await new Response(db.export()).text();
+   * ```
+   *
+   * The stream fails with {@link InvalidValueError} for an unknown collection.
+   */
+  export(options: ExportOptions = {}): ReadableStream<Uint8Array> {
+    const stream = this.#nextStream++;
+    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const readable = new ReadableStream<Uint8Array>({
+      start: (c) => {
+        controller = c;
+      },
+    });
+    const c = controller as ReadableStreamDefaultController<Uint8Array>;
+    this.#exports.set(stream, c);
+    const collections = options.collections ? [...options.collections] : undefined;
+    this.#request({ op: "export", collections, stream }).then(
+      () => {
+        this.#exports.delete(stream);
+        c.close();
+      },
+      (error: unknown) => {
+        this.#exports.delete(stream);
+        c.error(error);
+      },
+    );
+    return readable;
+  }
+
+  /**
+   * Reads an export into the database (`spec/data-model.md` section 12), as one transaction:
+   * each record is inserted into the collection of the same name, checked like any insert. If
+   * any line fails, nothing is stored, and the error's message names the line.
+   *
+   * @throws {ExistsError} if the database holds a record with a key the export has.
+   * @throws {InvalidValueError} if the input is not an export of collections the schema has.
+   * @throws {FormatTooNewError} if the export was written in a newer format.
+   */
+  async import(input: ImportInput): Promise<ImportReport> {
+    const chunks = await readChunks(input);
+    const records = (await this.#request({ op: "import", chunks })) as number;
+    return { records };
+  }
+
+  /**
+   * Translates again every record whose migration step failed (`spec/migrations.md` section
+   * 4.4), for example once the app has fixed a function. A result replaces a failure; a step
+   * that still fails is not reported again.
+   */
+  async retryMigrations(): Promise<void> {
+    await this.#request({ op: "retryMigrations" });
+  }
+
+  /**
+   * Closes the database and deletes this device's copy: its storage and its write-number record
+   * (`spec/data-model.md` section 2). Other devices keep their copies. Opening it again creates
+   * a new, empty database.
+   *
+   * @throws {DatabaseLockedError} in browsers, if another tab has the database open.
+   */
+  async deleteDatabase(): Promise<void> {
+    await this.#request({ op: "deleteDatabase" });
+    await this.close();
   }
 
   /** Turns on or off `requireIndex` and development mode (`spec/query.md` section 10.3). */
@@ -541,6 +760,9 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     if (this.#closed) return;
     this.#closed = true;
     this.#live.clear();
+    const closed = toError({ code: "storage", message: "the database is closed" });
+    for (const controller of this.#exports.values()) controller.error(closed);
+    this.#exports.clear();
     await this.#connection.close();
   }
 
@@ -641,6 +863,27 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
       if (state) this.#fail(state, event.error);
       return;
     }
+    if (event.type === "exportChunk") {
+      this.#exports.get(event.stream)?.enqueue(event.chunk);
+      return;
+    }
+    if (event.type === "log") {
+      const log = this.#log;
+      if (!log || LOG_LEVELS.indexOf(event.level) > LOG_LEVELS.indexOf(log.level ?? "info")) {
+        return;
+      }
+      try {
+        log.callback({
+          level: event.level,
+          database: event.database,
+          event: event.event,
+          message: event.message,
+        });
+      } catch (e) {
+        reportListenerError(e);
+      }
+      return;
+    }
     const { type, ...data } = event;
     const listeners = this.#listeners.get(type);
     if (type === "slowQuery" && !listeners?.size && this.#development) {
@@ -656,10 +899,70 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   }
 }
 
+/** A bulk item's result as the API gives it. */
+function bulkResult(item: BulkItemData): BulkResult {
+  return "key" in item ? { ok: true, key: item.key } : { ok: false, error: toError(item.error) };
+}
+
+/** A view that covers only part of its buffer, copied, so that sending it copies no more. */
+function own(chunk: Uint8Array): Uint8Array {
+  return chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
+    ? chunk
+    : chunk.slice();
+}
+
+/** An import's input as a list of UTF-8 chunks, in order. */
+async function readChunks(input: ImportInput): Promise<Uint8Array[]> {
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  const take = (chunk: unknown) => {
+    if (typeof chunk === "string") chunks.push(encoder.encode(chunk));
+    else if (chunk instanceof Uint8Array) chunks.push(own(chunk));
+    else {
+      throw new InvalidValueError(
+        "invalidValue",
+        "an import reads text: strings or Uint8Array chunks",
+      );
+    }
+  };
+  if (typeof input === "string" || input instanceof Uint8Array) {
+    take(input);
+  } else if (typeof Blob !== "undefined" && input instanceof Blob) {
+    take(new Uint8Array(await input.arrayBuffer()));
+  } else if (typeof ReadableStream !== "undefined" && input instanceof ReadableStream) {
+    const reader = (input as ReadableStream<Uint8Array | string>).getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      take(value);
+    }
+  } else if (typeof input === "object" && input !== null && Symbol.asyncIterator in input) {
+    for await (const chunk of input as AsyncIterable<Uint8Array | string>) take(chunk);
+  } else {
+    throw new InvalidValueError(
+      "invalidValue",
+      "an import reads a string, a Uint8Array, a Blob, a ReadableStream or an async iterable",
+    );
+  }
+  return chunks;
+}
+
 function transactionCollection(name: string, ops: WriteOp[]): TransactionCollection {
   return {
     insert: (values) => {
       ops.push({ op: "insert", collection: name, values });
+    },
+    upsert: (values) => {
+      ops.push({ op: "upsert", collection: name, values });
+    },
+    bulkInsert: (records) => {
+      ops.push({ op: "bulkInsert", collection: name, records: [...records] });
+    },
+    bulkUpsert: (records) => {
+      ops.push({ op: "bulkUpsert", collection: name, records: [...records] });
+    },
+    bulkDelete: (keys) => {
+      ops.push({ op: "bulkDelete", collection: name, keys: [...keys] });
     },
     update: (key, values) => {
       ops.push({ op: "update", collection: name, key, values });
@@ -855,7 +1158,7 @@ export class Collection<S extends Shape = AnyShape> {
     this.name = name;
   }
 
-  async #one(op: WriteOp): Promise<string | undefined> {
+  async #one(op: WriteOp): Promise<WriteResult> {
     const [result] = await this.database.write([op]);
     return result;
   }
@@ -863,6 +1166,39 @@ export class Collection<S extends Shape = AnyShape> {
   /** Inserts a record and returns its key. A key left out is generated (a UUIDv7). */
   async insert(values: S["insert"]): Promise<string> {
     return (await this.#one({ op: "insert", collection: this.name, values })) as string;
+  }
+
+  /**
+   * Inserts a record, or, if a record with its key exists, changes the fields it gives; the
+   * fields it leaves out keep their values (`spec/data-model.md` section 11). Returns the key.
+   *
+   * @throws {InvalidValueError} if the record has no key, or gives a counter or a set for a
+   * record that exists (they change only by additions).
+   */
+  async upsert(record: UpsertOf<S>): Promise<string> {
+    return (await this.#one({ op: "upsert", collection: this.name, values: record })) as string;
+  }
+
+  /**
+   * Inserts each record, in order, in one transaction. Each gets its own result: its key, or
+   * the error that left it out (`exists`, `invalidValue`, `required`, …); the others are stored
+   * together. Only a failure of the storage itself fails the whole call.
+   */
+  async bulkInsert(records: readonly S["insert"][]): Promise<BulkResult[]> {
+    const op: WriteOp = { op: "bulkInsert", collection: this.name, records: [...records] };
+    return (await this.#one(op)) as BulkResult[];
+  }
+
+  /** Upserts each record, as {@link Collection.bulkInsert} inserts them. */
+  async bulkUpsert(records: readonly UpsertOf<S>[]): Promise<BulkResult[]> {
+    const op: WriteOp = { op: "bulkUpsert", collection: this.name, records: [...records] };
+    return (await this.#one(op)) as BulkResult[];
+  }
+
+  /** Deletes the record of each key, as {@link Collection.bulkInsert} inserts records. */
+  async bulkDelete(keys: readonly string[]): Promise<BulkResult[]> {
+    const op: WriteOp = { op: "bulkDelete", collection: this.name, keys: [...keys] };
+    return (await this.#one(op)) as BulkResult[];
   }
 
   /**
@@ -971,17 +1307,33 @@ export async function openDatabase<const C extends CollectionsInput>(
       : typeof options.rules === "string"
         ? options.rules
         : undefined;
+  const log = options.log;
+  if (log !== undefined && typeof log.callback !== "function") {
+    throw new InvalidValueError("invalidValue", "`log.callback` must be a function");
+  }
+  if (log?.level !== undefined && !LOG_LEVELS.includes(log.level)) {
+    throw new InvalidValueError(
+      "invalidValue",
+      `\`${log.level}\` is not a log level: error, warn, info or debug`,
+    );
+  }
   const connection = await connector.connect({
     name: options.name,
     storage,
     path: options.path,
     deviceFolder: options.deviceFolder,
     rules: options.rules,
+    migrations: options.migrations,
+    functionsBuild: options.functionsBuild,
+    log: log ? { level: log.level ?? "info", recordData: log.recordData ?? false } : undefined,
     requireIndex: options.requireIndex ?? false,
     development: options.development ?? false,
     test,
   });
-  const db = new Database(options.name, connection, rules, options.development ?? false);
+  const db = new Database(options.name, connection, rules, options.development ?? false, log);
+  for (const [type, listener] of Object.entries(options.on ?? {})) {
+    if (listener) db.on(type as "quarantine", listener as (event: unknown) => void);
+  }
   try {
     if (options.schemas) await db.setSchemas(options.schemas);
     else if (options.collections) await db.addCollections(options.collections);
@@ -990,4 +1342,32 @@ export async function openDatabase<const C extends CollectionsInput>(
     throw error;
   }
   return db as unknown as DatabaseWith<Shapes<C>>;
+}
+
+/** Database names (`spec/data-model.md` section 2). */
+const DATABASE_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
+
+/** Deletes a database that is not open through `connector`. Used by each platform. */
+export async function removeDatabase(
+  options: DeleteDatabaseOptions,
+  connector: Connector,
+  defaultStorage: StorageKind,
+): Promise<void> {
+  if (typeof options.name !== "string" || !DATABASE_NAME.test(options.name)) {
+    throw new InvalidValueError(
+      "invalidValue",
+      `\`${String(options.name)}\` is not a database name: 1 to 64 of a-z, 0-9, - and _, starting with a letter`,
+    );
+  }
+  const storage = options.storage ?? (options.path !== undefined ? "file" : defaultStorage);
+  try {
+    await connector.deleteDatabase({
+      name: options.name,
+      storage,
+      path: options.path,
+      deviceFolder: options.deviceFolder,
+    });
+  } catch (error) {
+    typed(error);
+  }
 }

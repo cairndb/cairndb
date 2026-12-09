@@ -16,22 +16,36 @@
  *   answered from that record if it was already stored.
  *
  * A database in memory is this tab's alone: no lock, no channel.
+ *
+ * **Deleting.** A tab deletes the database only when no other tab has it open (each tab's Worker
+ * holds the Web Lock `cairndb:<name>:tab:<id>` while it lives); otherwise `databaseLocked`. The
+ * leader deletes the files through the core, then removes the database's OPFS directory. A
+ * database that is not open is deleted by a Worker of its own (`kind: "delete"`), which takes the
+ * database's lock only if it is free.
  */
 
-import { Engine, type RuleFunction } from "./engine.ts";
+import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { type ErrorData, toErrorData } from "./errors.ts";
-import type { ConnectOptions, EngineEvent, Request } from "./protocol.ts";
+import type { ConnectOptions, DeleteOptions, EngineEvent, Request } from "./protocol.ts";
 import { importGlue, type WasmModule, wasmFileUrl } from "./wasm.ts";
 
 /** What the page sends this Worker. */
 export type ToWorker =
-  | { kind: "init"; options: Omit<ConnectOptions, "rules"> & { rules?: string | undefined } }
+  | {
+      kind: "init";
+      options: Omit<ConnectOptions, "rules" | "migrations"> & {
+        rules?: string | undefined;
+        migrations?: string | undefined;
+      };
+    }
   | { kind: "request"; id: number; request: Request }
-  | { kind: "close"; id: number };
+  | { kind: "close"; id: number }
+  | { kind: "delete"; options: DeleteOptions };
 
 /** What this Worker sends the page. */
 export type FromWorker =
   | { kind: "ready" }
+  | { kind: "deleted" }
   | { kind: "failed"; error: ErrorData }
   | { kind: "response"; id: number; ok: true; value: unknown }
   | { kind: "response"; id: number; ok: false; error: ErrorData }
@@ -64,6 +78,7 @@ const RECORD_FILE = "/device.sqlite";
 let options: (ToWorker & { kind: "init" })["options"];
 let wasm: WasmModule;
 let rules: Record<string, RuleFunction> | undefined;
+let migrations: Record<string, MigrationFunction> | undefined;
 let channel: BroadcastChannel | undefined;
 let engine: Engine | undefined;
 /** Set when this tab could not open the database as leader; every request fails with it. */
@@ -136,10 +151,96 @@ function remember(request: Request): void {
   else if (request.op === "unsubscribe") subscriptions.delete(request.subscription);
 }
 
+function databaseLocked(): ErrorData {
+  return { code: "databaseLocked", message: "the database is open in another tab" };
+}
+
+/** Removes the OPFS directory of database `name`, with the pool's files. */
+async function removeDirectory(name: string): Promise<void> {
+  try {
+    const root = await navigator.storage.getDirectory();
+    const parent = await root.getDirectoryHandle("cairndb");
+    await parent.removeEntry(name, { recursive: true });
+  } catch {
+    // The core has removed the database's files already; an empty pool left behind holds no
+    // data, and opening the name again reuses it.
+  }
+}
+
+/** Deletes the database this tab holds, if no other tab has it open. */
+async function deleteHeld(request: Request): Promise<void> {
+  if (options.storage === "memory") {
+    serve(tab, request);
+    return;
+  }
+  if (!engine) throw databaseLocked();
+  const own = `cairndb:${options.name}:tab:${tab}`;
+  const prefix = `cairndb:${options.name}:tab:`;
+  const locks = await navigator.locks.query();
+  if ((locks.held ?? []).some((l) => l.name?.startsWith(prefix) && l.name !== own)) {
+    throw databaseLocked();
+  }
+  let failure: unknown;
+  try {
+    serve(tab, request);
+  } catch (error) {
+    failure = error;
+  }
+  // Deleted or not, the engine has closed the database: this tab gives it up.
+  engine = undefined;
+  fatal = failure
+    ? {
+        code: "storage",
+        message: `the database is closed; deleting it failed (${toErrorData(failure).message}): delete it by name to finish`,
+      }
+    : { code: "storage", message: "the database was deleted" };
+  releaseFiles();
+  if (!failure) await removeDirectory(options.name);
+  releaseLock?.();
+  channel?.close();
+  channel = undefined;
+  if (failure) throw failure;
+}
+
+/** Releases the OPFS files. A failure leaves nothing to undo: the database is closed already. */
+function releaseFiles(): void {
+  try {
+    wasm.releaseOpfs();
+  } catch {
+    // Nothing more to release.
+  }
+}
+
+/**
+ * The error for a request that must not go to a new leader: an export would repeat chunks the
+ * stream holds already, and an import may have been stored by the old leader.
+ */
+function notRepeated(request: Request): ErrorData | undefined {
+  if (request.op === "export") {
+    return {
+      code: "storage",
+      message: "the tab holding the database closed during the export; export again",
+    };
+  }
+  if (request.op === "import") {
+    return {
+      code: "storage",
+      message:
+        "the tab holding the database closed during the import; it may have been stored, so check before importing again",
+    };
+  }
+  return undefined;
+}
+
 async function handleLocal(id: number, request: Request): Promise<void> {
   remember(request);
   try {
     if (fatal) throw fatal;
+    if (request.op === "deleteDatabase") {
+      await deleteHeld(request);
+      post({ kind: "response", id, ok: true, value: undefined });
+      return;
+    }
     const value = engine ? serve(tab, request) : await forward(request);
     post({ kind: "response", id, ok: true, value });
   } catch (error) {
@@ -167,7 +268,13 @@ function followNewLeader(from: string): void {
   }
   // Requests in flight go again, and settle with the new leader's answer.
   for (const [id, entry] of inFlight) {
-    send({ type: "request", from: tab, id, request: entry.request });
+    const error = notRepeated(entry.request);
+    if (error) {
+      inFlight.delete(id);
+      entry.reject(error);
+    } else {
+      send({ type: "request", from: tab, id, request: entry.request });
+    }
   }
 }
 
@@ -228,6 +335,9 @@ async function lead(): Promise<void> {
       requireIndex: options.requireIndex,
       development: options.development,
       rules,
+      migrations,
+      functionsBuild: options.functionsBuild,
+      log: options.log,
     },
     emit,
   );
@@ -255,6 +365,11 @@ async function lead(): Promise<void> {
   }
   for (const [id, entry] of inFlight) {
     inFlight.delete(id);
+    const error = notRepeated(entry.request);
+    if (error) {
+      entry.reject(error);
+      continue;
+    }
     try {
       entry.resolve(serve(tab, entry.request));
     } catch (error) {
@@ -274,6 +389,12 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
       default?: Record<string, RuleFunction>;
     };
     rules = module.rules ?? module.default;
+  }
+  if (options.migrations) {
+    const module = (await import(options.migrations)) as {
+      migrations?: Record<string, MigrationFunction>;
+    };
+    migrations = module.migrations;
   }
   if (options.storage === "memory") {
     await lead();
@@ -305,6 +426,27 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
       });
     })
     .catch(() => {});
+}
+
+/** Deletes a database no tab has open: with its lock, if the lock is free. */
+async function deleteClosed(target: DeleteOptions): Promise<void> {
+  wasm = await importGlue();
+  await wasm.default({ module_or_path: wasmFileUrl });
+  if (target.storage === "memory") return;
+  await navigator.locks.request(
+    `cairndb:${target.name}`,
+    { ifAvailable: true },
+    async (lock: Lock | null) => {
+      if (!lock) throw { code: "databaseLocked", message: "the database is open in a tab" };
+      await wasm.installOpfs(`cairndb/${target.name}`);
+      try {
+        wasm.deleteDatabaseFile(DATABASE_FILE, RECORD_FILE);
+      } finally {
+        releaseFiles();
+      }
+      await removeDirectory(target.name);
+    },
+  );
 }
 
 function close(id: number): void {
@@ -345,6 +487,12 @@ scope.onmessage = (event: MessageEvent<ToWorker>) => {
       return;
     case "close":
       close(message.id);
+      return;
+    case "delete":
+      deleteClosed(message.options).then(
+        () => post({ kind: "deleted" }),
+        (error: unknown) => post({ kind: "failed", error: toErrorData(error) }),
+      );
       return;
   }
 };

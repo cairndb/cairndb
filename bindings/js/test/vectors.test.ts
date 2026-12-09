@@ -50,8 +50,11 @@ test("query vectors", { skip: wasmMissing() }, async () => {
 
 test("merge vectors", { skip: wasmMissing() }, async () => {
   const summary = await runAll(api, "merge", load(`${vectors}merge`) as never);
+  const migrations = summary.passed.filter((id) => id.startsWith("migrate-")).length;
+  assert.equal(migrations, 24, "every migrate vector passes");
   console.log(
-    `merge vectors: ${summary.files} files; passed ${summary.passed.length}, skipped: text ${summary.text.length}, migrations ${summary.migrations.length}; failed ${summary.failed.length}`,
+    `merge vectors: ${summary.files} files; passed ${summary.passed.length} (migrate ${migrations}), skipped: text ${summary.text.length}; failed ${summary.failed.length}`,
   );
   assert.deepEqual(summary.failed, []);
+  assert.equal(summary.passed.length + summary.text.length, summary.files);
 });

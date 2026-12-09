@@ -51,6 +51,49 @@ export type HistorySetting =
   | { readonly days: number }
   | { readonly changes: number };
 
+/** An expression of a built-in value step (`spec/migrations.md` section 3.3). */
+export type MigrateExpression =
+  | { readonly copy: string }
+  | { readonly value: unknown }
+  | { readonly split: string; readonly by: string; readonly part: 0 | 1 }
+  | { readonly join: readonly string[]; readonly by: string }
+  | { readonly concat: readonly MigrateExpression[] }
+  | { readonly trim: string }
+  | { readonly lower: string }
+  | { readonly upper: string }
+  | { readonly number: string };
+
+/**
+ * An example of a custom step: an input and the output the function must give for it (an object
+ * of outputs, or `true` or `false`), in the form of schema defaults. Large integers may be
+ * `bigint`.
+ */
+export interface MigrationExample {
+  readonly input: { readonly [path: string]: unknown };
+  readonly output: unknown;
+}
+
+/** One step of a collection's `migrate` list (`spec/migrations.md` section 3). */
+export type MigrateStep =
+  | {
+      readonly from: readonly string[];
+      readonly set: { readonly [output: string]: MigrateExpression };
+    }
+  | { readonly from: readonly string[]; readonly deleteIf: { readonly [field: string]: unknown } }
+  | {
+      readonly from: readonly string[];
+      readonly to: readonly string[];
+      /** The name of a function given in `migrations`. */
+      readonly run: string;
+      readonly examples: readonly MigrationExample[];
+    }
+  | {
+      readonly from: readonly string[];
+      /** The name of a function given in `migrations`, which returns `true` to delete. */
+      readonly delete: string;
+      readonly examples: readonly MigrationExample[];
+    };
+
 /** A collection in one schema version. */
 export interface CollectionSchema {
   readonly primaryKey: string;
@@ -60,7 +103,16 @@ export interface CollectionSchema {
   readonly onDelete?: "keepBoth" | "editWins" | "deleteWins";
   readonly history?: HistorySetting;
   readonly renamedFrom?: string;
-  readonly migrate?: readonly unknown[];
+  /**
+   * Local-only: the collection's records stay on this device and never sync
+   * (`spec/data-model.md` section 3.1). It cannot change between schema versions.
+   */
+  readonly local?: boolean;
+  /**
+   * How records of the version before become records of this version (`spec/migrations.md`).
+   * Not in version 1, nor in a collection new in this version.
+   */
+  readonly migrate?: readonly MigrateStep[];
 }
 
 /** One schema version of a database: the form the core and the test vectors use. */

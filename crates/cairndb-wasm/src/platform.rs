@@ -10,12 +10,15 @@
 //! request id of each, with its write number and result, stored before the transaction commits.
 //! A tab that resends a write after the tab holding the database closed can then learn whether
 //! it was stored, so no write is stored twice.
+//!
+//! Files are removed through SQLite's default file system ([`remove_file`]), which is OPFS in a
+//! browser Worker and `node:fs` in Node: `std::fs` does not exist on this target.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use cairndb::{DeviceId, Error, ErrorKind, Platform, Result};
+use cairndb::{DeviceId, Error, ErrorKind, Logger, Platform, Result, TestPlatform};
 use rusqlite::{Connection, OptionalExtension, params};
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -51,6 +54,7 @@ enum Store {
 /// The platform of a database opened by the JavaScript package.
 pub(crate) struct WebPlatform {
     store: Mutex<Store>,
+    logger: Option<Logger>,
     /// The forwarded request the running transaction belongs to, and its result as JSON. It is
     /// recorded with the write number, just before the transaction commits.
     pending: Mutex<Option<(String, String)>>,
@@ -67,8 +71,15 @@ fn storage(message: impl std::fmt::Display) -> Error {
     )
 }
 
+/// A SQLite error of the record database. A full disk is `storageFull`, as in the database
+/// itself (`spec/storage.md` section 4.8): the record is written first, before each commit.
 fn sqlite(error: &rusqlite::Error) -> Error {
-    storage(format!("SQLite: {error}"))
+    let kind = if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        ErrorKind::StorageFull
+    } else {
+        ErrorKind::Storage
+    };
+    Error::new(kind, format!("the write-number record: SQLite: {error}"))
 }
 
 fn to_i64(n: u64) -> Result<i64> {
@@ -81,18 +92,19 @@ fn to_u64(n: i64) -> Result<u64> {
 
 impl WebPlatform {
     /// A platform whose record is kept in memory, for a database in memory.
-    pub fn in_memory() -> Self {
+    pub fn in_memory(logger: Option<Logger>) -> Self {
         Self {
             store: Mutex::new(Store::Memory {
                 numbers: HashMap::new(),
                 forwarded: BTreeMap::new(),
             }),
+            logger,
             pending: Mutex::new(None),
         }
     }
 
     /// A platform whose record is the SQLite database at `path`, created if missing.
-    pub fn in_file(path: &Path) -> Result<Self> {
+    pub fn in_file(path: &Path, logger: Option<Logger>) -> Result<Self> {
         let conn = Connection::open(path).map_err(|e| sqlite(&e))?;
         conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))
             .map_err(|e| sqlite(&e))?;
@@ -108,6 +120,7 @@ impl WebPlatform {
         .map_err(|e| sqlite(&e))?;
         Ok(Self {
             store: Mutex::new(Store::File(conn)),
+            logger,
             pending: Mutex::new(None),
         })
     }
@@ -274,6 +287,14 @@ impl Platform for WebPlatform {
         }
     }
 
+    fn remove_file(&self, path: &Path) -> Result<()> {
+        remove_file(path)
+    }
+
+    fn logger(&self) -> Option<&Logger> {
+        self.logger.as_ref()
+    }
+
     fn remove_write_number(&self, device: &DeviceId) -> Result<()> {
         match &mut *lock(&self.store) {
             Store::Memory { numbers, .. } => {
@@ -288,5 +309,83 @@ impl Platform for WebPlatform {
                 .map(|_| ())
                 .map_err(|e| sqlite(&e)),
         }
+    }
+}
+
+/// Removes the file at `path` through SQLite's default file system, the one the databases are
+/// opened through. A file that does not exist is not an error.
+pub(crate) fn remove_file(path: &Path) -> Result<()> {
+    use rusqlite::ffi;
+    let failed = |what: &str| {
+        Error::new(
+            ErrorKind::Storage,
+            format!("cannot remove {}: {what}", path.display()),
+        )
+    };
+    let name = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| failed("the path holds a NUL"))?;
+    // SAFETY: `sqlite3_vfs_find(NULL)` returns SQLite's default file system, which stays
+    // registered while the wasm instance lives (`storage.rs`), or NULL. Its `xDelete` takes the
+    // file system itself and a NUL-terminated path that lives through the call. Wasm here is
+    // single-threaded, so nothing unregisters it meanwhile.
+    #[allow(
+        unsafe_code,
+        reason = "removing a file is a call into SQLite's file system"
+    )]
+    let code = unsafe {
+        let vfs = ffi::sqlite3_vfs_find(std::ptr::null());
+        match vfs.as_ref().and_then(|v| v.xDelete) {
+            Some(delete) => delete(vfs, name.as_ptr(), 0),
+            None => return Err(failed("no SQLite file system is installed")),
+        }
+    };
+    if code == ffi::SQLITE_OK || code == ffi::SQLITE_IOERR_DELETE_NOENT {
+        Ok(())
+    } else {
+        Err(failed(&format!("SQLite error {code}")))
+    }
+}
+
+/// The platform of test databases (`cairndb/testing`): the core's [`TestPlatform`], with files
+/// removed through SQLite's default file system.
+pub(crate) struct TestHost(pub std::sync::Arc<TestPlatform>);
+
+impl Platform for TestHost {
+    fn now(&self) -> i64 {
+        self.0.now()
+    }
+
+    fn fill_random(&self, bytes: &mut [u8]) -> Result<()> {
+        self.0.fill_random(bytes)
+    }
+
+    fn load_write_number(&self, device: &DeviceId) -> Result<Option<u64>> {
+        self.0.load_write_number(device)
+    }
+
+    fn store_write_number(&self, device: &DeviceId, number: u64) -> Result<()> {
+        self.0.store_write_number(device, number)
+    }
+
+    fn compare_and_set_write_number(
+        &self,
+        device: &DeviceId,
+        expected: u64,
+        number: u64,
+    ) -> Result<bool> {
+        self.0
+            .compare_and_set_write_number(device, expected, number)
+    }
+
+    fn remove_write_number(&self, device: &DeviceId) -> Result<()> {
+        self.0.remove_write_number(device)
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<()> {
+        remove_file(path)
+    }
+
+    fn logger(&self) -> Option<&Logger> {
+        self.0.logger()
     }
 }

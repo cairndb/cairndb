@@ -81,6 +81,9 @@ impl Database {
             Err(e) => return Err(e.into()),
         };
         conn.busy_timeout(std::time::Duration::ZERO)?;
+        // Before any read, as when opening: a database in WAL mode can be read on a file system
+        // without shared memory (the web's) only in exclusive locking mode.
+        conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
         // A write lock fails at once if another connection holds the database.
         conn.execute_batch("BEGIN EXCLUSIVE").map_err(|e| {
             let not_a_database = e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase);

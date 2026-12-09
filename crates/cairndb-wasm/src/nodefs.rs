@@ -24,11 +24,11 @@ extern "C" {
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = read)]
     fn fs_read(fd: i32, buf: &mut [u8], offset: f64) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = write)]
-    fn fs_write(fd: i32, buf: &[u8], offset: f64) -> bool;
+    fn fs_write(fd: i32, buf: &[u8], offset: f64) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = truncate)]
     fn fs_truncate(fd: i32, size: f64) -> bool;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = sync)]
-    fn fs_sync(fd: i32) -> bool;
+    fn fs_sync(fd: i32) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = size)]
     fn fs_size(fd: i32) -> f64;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = exists)]
@@ -52,6 +52,20 @@ fn io_error(code: VfsErrorCode, what: &'static str) -> VfsError {
     VfsError::new(code, what.into())
 }
 
+/// What the host's `write` and `sync` return: done, failed, or failed because the disk is full.
+const FS_OK: i32 = 0;
+const FS_FULL: i32 = 2;
+
+/// The result of a `write` or `sync`: a full disk is `SQLITE_FULL`, which the core reports as
+/// `storageFull` (`spec/storage.md` section 4.8).
+fn io_result(code: i32, otherwise: VfsErrorCode, what: &'static str) -> VfsResult<()> {
+    match code {
+        FS_OK => Ok(()),
+        FS_FULL => Err(io_error(VfsErrorCode::Full, "the disk is full")),
+        _ => Err(io_error(otherwise, what)),
+    }
+}
+
 pub struct NodeFile {
     fd: i32,
     path: String,
@@ -65,11 +79,11 @@ impl VfsFile for NodeFile {
     }
 
     fn write(&mut self, buf: &[u8], offset: u64) -> VfsResult<()> {
-        if fs_write(self.fd, buf, float(offset)) {
-            Ok(())
-        } else {
-            Err(io_error(VfsErrorCode::IoWrite, "write failed"))
-        }
+        io_result(
+            fs_write(self.fd, buf, float(offset)),
+            VfsErrorCode::IoWrite,
+            "write failed",
+        )
     }
 
     fn truncate(&mut self, size: u64) -> VfsResult<()> {
@@ -81,11 +95,7 @@ impl VfsFile for NodeFile {
     }
 
     fn sync(&mut self, _options: SyncOptions) -> VfsResult<()> {
-        if fs_sync(self.fd) {
-            Ok(())
-        } else {
-            Err(io_error(VfsErrorCode::IoSync, "fsync failed"))
-        }
+        io_result(fs_sync(self.fd), VfsErrorCode::IoSync, "fsync failed")
     }
 
     #[allow(

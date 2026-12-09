@@ -7,21 +7,39 @@
  * this tab's memory instead, gone when it is closed.
  */
 
-import { type DatabaseOptions, type DatabaseWith, openDatabase, setConnector } from "./database.ts";
+import {
+  type DatabaseOptions,
+  type DatabaseWith,
+  type DeleteDatabaseOptions,
+  openDatabase,
+  removeDatabase,
+  setConnector,
+} from "./database.ts";
 import { type ErrorData, InvalidValueError } from "./errors.ts";
-import type { Connection, ConnectOptions, Connector, EngineEvent } from "./protocol.ts";
+import type {
+  Connection,
+  ConnectOptions,
+  Connector,
+  DeleteOptions,
+  EngineEvent,
+} from "./protocol.ts";
 import type { CollectionsInput, Shapes } from "./schema.ts";
 import type { FromWorker, ToWorker } from "./worker.ts";
 
 /** Opens databases in a dedicated Worker per database. */
 export const browserConnector: Connector = {
   async connect(options: ConnectOptions): Promise<Connection> {
-    const { rules, ...rest } = options;
-    if (rules !== undefined && !(rules instanceof URL) && typeof rules !== "string") {
-      throw new InvalidValueError(
-        "invalidValue",
-        "in browsers, rules are the URL of a module that exports them: functions cannot reach the database's Worker",
-      );
+    const { rules, migrations, ...rest } = options;
+    for (const [name, given] of [
+      ["rules", rules],
+      ["migrations", migrations],
+    ] as const) {
+      if (given !== undefined && !(given instanceof URL) && typeof given !== "string") {
+        throw new InvalidValueError(
+          "invalidValue",
+          `in browsers, \`${name}\` is the URL of a module that exports them: functions cannot reach the database's Worker`,
+        );
+      }
     }
     if (rest.storage === "file") {
       throw new InvalidValueError(
@@ -47,6 +65,8 @@ export const browserConnector: Connector = {
       switch (message.kind) {
         case "ready":
           ready?.resolve();
+          return;
+        case "deleted":
           return;
         case "failed":
           ready?.reject(message.error);
@@ -86,7 +106,11 @@ export const browserConnector: Connector = {
           options: {
             ...rest,
             // A relative URL is the page's, not the Worker's.
-            rules: rules === undefined ? undefined : new URL(rules, location.href).href,
+            rules: rules === undefined ? undefined : new URL(rules as string, location.href).href,
+            migrations:
+              migrations === undefined
+                ? undefined
+                : new URL(migrations as string, location.href).href,
           },
         });
       });
@@ -120,6 +144,34 @@ export const browserConnector: Connector = {
       },
     };
   },
+
+  async deleteDatabase(options: DeleteOptions): Promise<void> {
+    if (options.storage === "file") {
+      throw new InvalidValueError(
+        "invalidValue",
+        'storage "file" is for Node: use "opfs" or "memory" in browsers',
+      );
+    }
+    // A database in memory is gone once it is closed.
+    if (options.storage === "memory") return;
+    const worker = new Worker(new URL("./worker.js", import.meta.url), {
+      type: "module",
+      name: `cairndb:${options.name}:delete`,
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        worker.onmessage = (event: MessageEvent<FromWorker>) => {
+          if (event.data.kind === "deleted") resolve();
+          else if (event.data.kind === "failed") reject(event.data.error);
+        };
+        worker.onerror = (event) =>
+          reject({ code: "storage", message: `the database's Worker failed: ${event.message}` });
+        worker.postMessage({ kind: "delete", options } satisfies ToWorker);
+      });
+    } finally {
+      worker.terminate();
+    }
+  },
 };
 
 setConnector(browserConnector);
@@ -136,6 +188,16 @@ export function createDatabase<const C extends CollectionsInput = Record<never, 
   options: DatabaseOptions<C>,
 ): Promise<DatabaseWith<Shapes<C>>> {
   return openDatabase(options, browserConnector, "opfs");
+}
+
+/**
+ * Deletes a database that no tab has open: its storage in OPFS and its write-number record
+ * (`spec/data-model.md` section 2). To delete an open database, use its `deleteDatabase` method.
+ *
+ * @throws {DatabaseLockedError} if a tab has the database open.
+ */
+export function deleteDatabase(options: DeleteDatabaseOptions): Promise<void> {
+  return removeDatabase(options, browserConnector, "opfs");
 }
 
 export * from "./index.ts";

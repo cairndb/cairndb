@@ -13,6 +13,7 @@
 
 import {
   type Database,
+  type DatabaseOptions,
   type DatabaseWith,
   getConnector,
   internal,
@@ -43,6 +44,16 @@ export interface TestDatabaseOptions<C extends CollectionsInput> {
   schemas?: readonly SchemaVersion[];
   /** Custom merge rules, as `createDatabase` takes them. */
   rules?: Record<string, (input: never) => unknown> | URL | string;
+  /** Custom migration functions, as `createDatabase` takes them. */
+  migrations?: DatabaseOptions["migrations"];
+  /** As `createDatabase` takes it. */
+  functionsBuild?: string;
+  /** Development mode, as `createDatabase` takes it. */
+  development?: boolean;
+  /** A log callback, as `createDatabase` takes it. */
+  log?: DatabaseOptions["log"];
+  /** Event listeners connected before the database opens, as `createDatabase` takes them. */
+  on?: DatabaseOptions["on"];
 }
 
 let seed = 1;
@@ -60,6 +71,11 @@ export function createTestDatabase<const C extends CollectionsInput = Record<nev
       ...(options.collections ? { collections: options.collections } : {}),
       ...(options.schemas ? { schemas: options.schemas } : {}),
       ...(options.rules ? { rules: options.rules } : {}),
+      ...(options.migrations ? { migrations: options.migrations } : {}),
+      ...(options.functionsBuild !== undefined ? { functionsBuild: options.functionsBuild } : {}),
+      ...(options.development !== undefined ? { development: options.development } : {}),
+      ...(options.log ? { log: options.log } : {}),
+      ...(options.on ? { on: options.on } : {}),
     },
     getConnector(),
     "memory",

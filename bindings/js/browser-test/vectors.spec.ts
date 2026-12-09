@@ -70,16 +70,18 @@ for (const kind of ["query", "merge"] as const) {
           files: s.files,
           passed: s.passed.length,
           live: s.live.length,
+          migrate: s.passed.filter((id: string) => id.startsWith("migrate-")).length,
           text: s.text.length,
-          migrations: s.migrations.length,
           failed: s.failed,
         };
       },
       { kind, files, datasets, opfs },
     );
-    const line = `${info.project.name} (${opfs ? "OPFS" : "memory"}): ${kind} vectors: ${summary.files} files; passed ${summary.passed}, live ${summary.live}, skipped text ${summary.text}, migrations ${summary.migrations}; failed ${summary.failed.map((f: { id: string }) => f.id).join(", ") || "none"}`;
+    const line = `${info.project.name} (${opfs ? "OPFS" : "memory"}): ${kind} vectors: ${summary.files} files; passed ${summary.passed} (migrate ${summary.migrate}), live ${summary.live}, skipped text ${summary.text}; failed ${summary.failed.map((f: { id: string }) => f.id).join(", ") || "none"}`;
     console.log(line);
     info.annotations.push({ type: "result", description: line });
     expect(summary.failed).toEqual([]);
+    expect(summary.passed + summary.live + summary.text).toBe(summary.files);
+    if (kind === "merge") expect(summary.migrate).toBe(24);
   });
 }
