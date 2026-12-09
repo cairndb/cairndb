@@ -1,0 +1,4 @@
+{
+  "description": "Workspace crates by layer, lowest first. A crate may depend only on crates in lower layers. Every workspace crate must be listed.",
+  "layers": [["cairndb"]]
+}

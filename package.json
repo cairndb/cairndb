@@ -1,0 +1,28 @@
+{
+  "name": "cairndb-workspace",
+  "private": true,
+  "description": "Workspace root: JavaScript packages and the repository checks. Not published.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@11.29.0",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "check": "bash scripts/check.sh",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "spell": "cspell --no-progress --gitignore \"**/*.md\"",
+    "typecheck": "tsc -p tsconfig.json && pnpm -r run typecheck",
+    "test": "pnpm -r run test",
+    "build": "pnpm -r run build",
+    "layers": "node scripts/check-crate-layers.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10",
+    "@cspell/dict-en-gb": "5.0.38",
+    "@types/node": "22.20.7",
+    "cspell": "10.7.0",
+    "typescript": "7.0.2"
+  }
+}

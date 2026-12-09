@@ -34,6 +34,7 @@ Decisions that shape the project are recorded in [`decisions/`](decisions/), one
 
 ## 5. Code
 
+- **Checks:** `scripts/check.sh` runs every check that CI runs ([scripts/README.md](scripts/README.md)). Run it before opening a pull request.
 - **Rust:** `cargo fmt`, `cargo clippy -- -D warnings`, tests beside the code. No `unsafe` without a comment saying why it is sound.
 - **TypeScript:** strict mode, the repository's lint and format settings, tests beside the code (`*.test.ts`).
 - **Dependencies:** exact versions, added on purpose with a reason in the pull request. Licenses must be compatible with MIT and Apache-2.0.

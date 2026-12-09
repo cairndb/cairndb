@@ -1,0 +1,12 @@
+[package]
+name = "cairndb"
+description = "A local-first database: records stay on the device and sync with merge rules per field."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

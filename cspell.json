@@ -1,0 +1,37 @@
+{
+  "$schema": "https://raw.githubusercontent.com/streetsidesoftware/cspell/main/cspell.schema.json",
+  "version": "0.2",
+  "language": "en-GB",
+  "import": ["@cspell/dict-en-gb/cspell-ext.json"],
+  "dictionaryDefinitions": [
+    {
+      "name": "project-words",
+      "path": "./.cspell/project-words.txt",
+      "addWords": true
+    }
+  ],
+  "dictionaries": ["project-words", "softwareTerms"],
+  "ignorePaths": [
+    "node_modules",
+    "target",
+    "dist",
+    "pnpm-lock.yaml",
+    ".cspell/project-words.txt",
+    "CODE_OF_CONDUCT.md"
+  ],
+  "flagWords": [
+    "behavior",
+    "behaviors",
+    "color",
+    "colors",
+    "favor",
+    "favorite",
+    "center",
+    "centers",
+    "gray",
+    "catalog",
+    "analyze",
+    "analyzed"
+  ],
+  "ignoreRegExpList": ["<[^>]+>"]
+}

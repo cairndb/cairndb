@@ -1,0 +1,4 @@
+# Clippy runs with `-D warnings` (scripts/check.sh). Lint levels are set in Cargo.toml.
+msrv = "1.99"
+# Words that are not code, so doc comments need no backticks around them.
+doc-valid-idents = ["CairnDB", ".."]

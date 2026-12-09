@@ -1,0 +1,9 @@
+# Words the spell check accepts in this repository. One per line, sorted.
+cairndb
+clippy
+collab
+keepboth
+OPFS
+rustup
+shellcheck
+unsets

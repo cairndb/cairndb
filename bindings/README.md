@@ -4,8 +4,8 @@ The packages for other languages, each a thin layer over the Rust core:
 
 | Folder | Package |
 |---|---|
-| `js/` | npm `cairndb` |
+| [`js/`](js/) | npm `cairndb` (placeholder) |
 | `swift/` | Swift package `CairnDB` |
 | `kotlin/` | Maven `cairndb` |
 
-Nothing here yet.
+Swift and Kotlin arrive in phase 5.
