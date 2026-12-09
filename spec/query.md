@@ -271,14 +271,20 @@ A query (including `count`) that has conditions in `where` or a sort, but no usa
 
 A live query is a `find`, `findOne` or `count` that keeps its result up to date. The app **subscribes** to it and receives results until it unsubscribes.
 
-- **The first result** is delivered as soon as it is ready, and is the same as running the query once.
+- **The first result** is delivered as soon as it is ready, and is the same as running the query once. An implementation MAY deliver it before subscribing returns.
 - **After each committed transaction** that changes the result, a new result is delivered. Local writes and writes received from other devices are treated the same. An implementation SHOULD apply each batch received from another device in one transaction, so a batch gives at most one new result.
-- **The result changes** when the records returned, their order, any value returned (after `select`), or any returned record's conflicts change. For `count`, when the number changes.
+- **The result changes** when the records returned, their order, any value returned (after `select`), or any returned record's conflicts change. For `count`, when the number changes. A live `find` result carries no cursor (section 6.2): a cursor holds sort values that may not be returned, so it would give updates when nothing the app sees has changed. An app that pages takes a cursor from a one-time `find`.
 - **No empty updates.** A result equal to the previous one MUST NOT be delivered.
 - **Batching.** One transaction gives at most one new result. An implementation MAY combine the changes of several transactions that commit close together into one result. Each result delivered MUST be the query's result at some committed state, and results MUST be delivered in commit order.
 - **Settling.** Once no more transactions commit, the last result delivered MUST equal the result of running the query once.
-- **What the subscriber receives.** Every update carries the whole result. Bindings MAY also give the changes since the previous result (records added, removed, moved and changed). Those changes MUST describe exactly the difference between the two whole results.
-- **Errors.** A live query that is not valid fails when it is subscribed, with the same errors as running it once. If a schema change makes a running live query invalid, the subscriber receives the error and the subscription ends.
+- **What the subscriber receives.** Every update carries the whole result. Bindings MAY also give the changes since the previous result (records added, removed, moved and changed). Those changes MUST describe exactly the difference between the two whole results:
+  - **added**: a record in the new result and not in the previous one, with its position in the new result;
+  - **removed**: a record in the previous result and not in the new one;
+  - **moved**: a record in both whose place relative to the other records in both changed. The records in both that are not listed as moved MUST keep their previous order; an implementation SHOULD list as few records as moved as it can;
+  - **changed**: a record in both whose returned values or conflicts changed, with its position in the new result; it may also be listed as moved.
+
+  To apply them: take out every removed and moved record, the rest keeping their order; put every added and moved record in at its position in the new result, from the lowest position to the highest; replace every changed record. This gives the new result. The first result's changes list every record as added.
+- **Errors.** A live query that is not valid fails when it is subscribed, with the same errors as running it once. If running the query again fails for any reason, for example a schema change that makes it invalid, the subscriber receives the error and the subscription ends. A warning such as `slowQuery` (section 10.3) is given once, when subscribing.
 
 ## 12. Errors
 
