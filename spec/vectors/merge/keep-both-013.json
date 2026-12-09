@@ -1,0 +1,98 @@
+{
+  "id": "keep-both-013",
+  "description": "Unsetting a field competes like any value; here the later version is the unset one, so the field reads as absent.",
+  "spec": [
+    "merge-rules.md#51-keepboth",
+    "data-model.md#4-record"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea"
+      }
+    },
+    {
+      "device": "A",
+      "time": 2200,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": null
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1"
+        },
+        "conflicts": {
+          "name": {
+            "base": "Tea",
+            "versions": [
+              {
+                "value": "Black tea",
+                "device": "B",
+                "time": 2100
+              },
+              {
+                "value": null,
+                "device": "A",
+                "time": 2200
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

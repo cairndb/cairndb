@@ -1,0 +1,113 @@
+{
+  "id": "keep-both-015",
+  "description": "Changes to the same field of a nested object conflict at that field's path.",
+  "spec": [
+    "data-model.md#63-nested-objects",
+    "merge-rules.md#51-keepboth"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "address": {
+            "type": "object",
+            "fields": {
+              "city": {
+                "type": "string"
+              },
+              "street": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "address": {
+          "city": "York",
+          "street": "Main St"
+        }
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "address.city": "Leeds"
+      }
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "address.city": "Hull"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "address": {
+            "city": "Hull",
+            "street": "Main St"
+          }
+        },
+        "conflicts": {
+          "address.city": {
+            "base": "York",
+            "versions": [
+              {
+                "value": "Leeds",
+                "device": "A",
+                "time": 2000
+              },
+              {
+                "value": "Hull",
+                "device": "B",
+                "time": 2100
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

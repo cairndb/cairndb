@@ -1,0 +1,77 @@
+{
+  "id": "insert-003",
+  "description": "Inserting a key again after deleting it starts a new record: earlier values do not return.",
+  "spec": [
+    "merge-rules.md#9-inserts",
+    "data-model.md#7-deletion"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea",
+        "price": 3
+      }
+    },
+    {
+      "device": "A",
+      "time": 1100,
+      "op": "delete",
+      "collection": "items",
+      "key": "r1"
+    },
+    {
+      "device": "A",
+      "time": 1200,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Oolong"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Oolong"
+        }
+      }
+    }
+  }
+}

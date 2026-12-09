@@ -1,0 +1,71 @@
+{
+  "id": "keep-both-017",
+  "description": "Resolving a field with no open conflict fails and writes nothing.",
+  "spec": [
+    "merge-rules.md#7-resolving-a-conflict"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2000,
+      "op": "resolve",
+      "collection": "items",
+      "key": "r1",
+      "field": "name",
+      "value": "Oolong",
+      "expectError": "noConflict"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Tea"
+        }
+      }
+    }
+  }
+}

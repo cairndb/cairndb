@@ -1,0 +1,70 @@
+{
+  "id": "delete-009",
+  "description": "Resolving a delete conflict that does not exist fails and writes nothing.",
+  "spec": [
+    "merge-rules.md#8-deleted-on-one-device-edited-on-another"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2000,
+      "op": "resolveDelete",
+      "collection": "items",
+      "key": "r1",
+      "keep": true,
+      "expectError": "noConflict"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Tea"
+        }
+      }
+    }
+  }
+}

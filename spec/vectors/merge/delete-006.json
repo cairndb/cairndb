@@ -1,0 +1,72 @@
+{
+  "id": "delete-006",
+  "description": "Two devices delete the same record: deleted, no conflict.",
+  "spec": [
+    "merge-rules.md#8-deleted-on-one-device-edited-on-another"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "delete",
+      "collection": "items",
+      "key": "r1"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "delete",
+      "collection": "items",
+      "key": "r1"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "exists": false
+      }
+    }
+  }
+}

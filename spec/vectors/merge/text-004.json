@@ -1,0 +1,81 @@
+{
+  "id": "text-004",
+  "description": "Text inserted inside a range another device deletes at the same time stays.",
+  "spec": [
+    "merge-rules.md#55-text"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "notes": {
+            "type": "text"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "notes": "abcdef"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "textDelete",
+      "collection": "items",
+      "key": "r1",
+      "field": "notes",
+      "index": 1,
+      "length": 3
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "textInsert",
+      "collection": "items",
+      "key": "r1",
+      "field": "notes",
+      "index": 2,
+      "text": "Z"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "notes": "aZef"
+        }
+      }
+    }
+  }
+}

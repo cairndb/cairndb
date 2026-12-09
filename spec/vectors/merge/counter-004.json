@@ -1,0 +1,72 @@
+{
+  "id": "counter-004",
+  "description": "Two devices insert the same key: their counter values add up, and equal names do not conflict.",
+  "spec": [
+    "merge-rules.md#53-counter",
+    "merge-rules.md#9-inserts"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "counter"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea",
+        "stock": 12
+      }
+    },
+    {
+      "device": "B",
+      "time": 1100,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea",
+        "stock": 12
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Tea",
+          "stock": 24
+        }
+      }
+    }
+  }
+}

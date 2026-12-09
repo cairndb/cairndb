@@ -1,0 +1,82 @@
+{
+  "id": "counter-006",
+  "description": "Inserting a key again after deleting it starts the counter afresh.",
+  "spec": [
+    "merge-rules.md#53-counter",
+    "merge-rules.md#9-inserts"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "counter"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "stock": 10
+      }
+    },
+    {
+      "device": "A",
+      "time": 1100,
+      "op": "add",
+      "collection": "items",
+      "key": "r1",
+      "field": "stock",
+      "amount": 5
+    },
+    {
+      "device": "A",
+      "time": 1200,
+      "op": "delete",
+      "collection": "items",
+      "key": "r1"
+    },
+    {
+      "device": "A",
+      "time": 1300,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "stock": 1
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "stock": 1
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,107 @@
+{
+  "id": "levels-001",
+  "description": "A field's own rule overrides the database default.",
+  "spec": [
+    "merge-rules.md#2-choosing-a-fields-rule"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number",
+            "conflicts": "keepBoth"
+          }
+        }
+      }
+    },
+    "conflicts": "lastWins"
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea",
+        "price": 3
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Green tea",
+        "price": 4
+      }
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea",
+        "price": 5
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Black tea",
+          "price": 5
+        },
+        "conflicts": {
+          "price": {
+            "base": 3,
+            "versions": [
+              {
+                "value": 4,
+                "device": "A",
+                "time": 2000
+              },
+              {
+                "value": 5,
+                "device": "B",
+                "time": 2100
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

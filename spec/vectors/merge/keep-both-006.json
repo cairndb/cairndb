@@ -1,0 +1,117 @@
+{
+  "id": "keep-both-006",
+  "description": "Three devices change the same field: three versions in write order.",
+  "spec": [
+    "merge-rules.md#51-keepboth",
+    "merge-rules.md#63-more-than-two-versions"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Green tea"
+      }
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea"
+      }
+    },
+    {
+      "device": "C",
+      "time": 2050,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "White tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Black tea"
+        },
+        "conflicts": {
+          "name": {
+            "base": "Tea",
+            "versions": [
+              {
+                "value": "Green tea",
+                "device": "A",
+                "time": 2000
+              },
+              {
+                "value": "White tea",
+                "device": "C",
+                "time": 2050
+              },
+              {
+                "value": "Black tea",
+                "device": "B",
+                "time": 2100
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

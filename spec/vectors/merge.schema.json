@@ -1,0 +1,293 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cairndb.dev/spec/vectors/merge.schema.json",
+  "title": "CairnDB merge test vector",
+  "type": "object",
+  "required": ["id", "description", "spec", "schema", "devices", "steps", "expect"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z]+(-[a-z]+)*-[0-9]{3}$" },
+    "description": { "type": "string", "minLength": 1 },
+    "spec": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "pattern": "^(data-model|merge-rules)\\.md#[a-z0-9-]+$" }
+    },
+    "schema": { "$ref": "#/$defs/schema" },
+    "devices": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[A-Z]$" }
+    },
+    "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/step" } },
+    "expect": { "$ref": "#/$defs/state" }
+  },
+  "$defs": {
+    "name": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$" },
+    "path": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)*$" },
+    "rule": {
+      "type": "string",
+      "pattern": "^(keepBoth|lastWins|counter|set|text|custom:[a-zA-Z0-9_.]+)$"
+    },
+    "schema": {
+      "type": "object",
+      "required": ["version", "collections"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "type": "integer", "minimum": 1 },
+        "conflicts": { "$ref": "#/$defs/rule" },
+        "collections": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/name" },
+          "additionalProperties": { "$ref": "#/$defs/collection" }
+        }
+      }
+    },
+    "collection": {
+      "type": "object",
+      "required": ["primaryKey", "fields"],
+      "additionalProperties": false,
+      "properties": {
+        "primaryKey": { "$ref": "#/$defs/name" },
+        "conflicts": { "$ref": "#/$defs/rule" },
+        "onDelete": { "enum": ["keepBoth", "editWins", "deleteWins"] },
+        "fields": { "$ref": "#/$defs/fields" }
+      }
+    },
+    "fields": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/name" },
+      "additionalProperties": { "$ref": "#/$defs/field" }
+    },
+    "field": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": ["string", "number", "integer", "boolean", "date", "bytes", "object", "array", "text", "counter", "fileRef"]
+        },
+        "required": { "type": "boolean" },
+        "default": {},
+        "conflicts": { "$ref": "#/$defs/rule" },
+        "scale": { "type": "integer", "minimum": 0, "maximum": 9 },
+        "items": { "enum": ["string", "number", "integer", "boolean", "date", "bytes", "fileRef"] },
+        "fields": { "$ref": "#/$defs/fields" },
+        "renamedFrom": { "$ref": "#/$defs/name" }
+      }
+    },
+    "device": { "type": "string", "pattern": "^[A-Z]$" },
+    "time": { "type": "integer", "minimum": 0 },
+    "write": {
+      "required": ["device", "time", "op", "collection", "key"],
+      "properties": {
+        "device": { "$ref": "#/$defs/device" },
+        "time": { "$ref": "#/$defs/time" },
+        "collection": { "$ref": "#/$defs/name" },
+        "key": { "type": "string", "minLength": 1 },
+        "expectError": { "type": "string" }
+      }
+    },
+    "step": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["sync"],
+          "additionalProperties": false,
+          "properties": {
+            "sync": { "type": "array", "minItems": 2, "uniqueItems": true, "items": { "$ref": "#/$defs/device" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["check", "expect"],
+          "additionalProperties": false,
+          "properties": {
+            "check": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/device" } },
+            "expect": { "$ref": "#/$defs/state" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["device", "op", "schema"],
+          "additionalProperties": false,
+          "properties": {
+            "device": { "$ref": "#/$defs/device" },
+            "op": { "const": "migrate" },
+            "schema": { "$ref": "#/$defs/schema" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["device", "time", "op", "collection", "values"],
+          "additionalProperties": false,
+          "properties": {
+            "device": { "$ref": "#/$defs/device" },
+            "time": { "$ref": "#/$defs/time" },
+            "op": { "const": "insert" },
+            "collection": { "$ref": "#/$defs/name" },
+            "values": { "type": "object" },
+            "expectError": { "type": "string" }
+          }
+        },
+        {
+          "$ref": "#/$defs/write",
+          "type": "object",
+          "required": ["values"],
+          "additionalProperties": false,
+          "properties": {
+            "device": true, "time": true, "collection": true, "key": true, "expectError": true,
+            "op": { "const": "update" },
+            "values": { "type": "object", "minProperties": 1, "propertyNames": { "$ref": "#/$defs/path" } }
+          }
+        },
+        {
+          "$ref": "#/$defs/write",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "device": true, "time": true, "collection": true, "key": true, "expectError": true,
+            "op": { "const": "delete" }
+          }
+        },
+        {
+          "$ref": "#/$defs/write",
+          "type": "object",
+          "required": ["field", "value"],
+          "additionalProperties": false,
+          "properties": {
+            "device": true, "time": true, "collection": true, "key": true, "expectError": true,
+            "op": { "const": "resolve" },
+            "field": { "$ref": "#/$defs/path" },
+            "value": {}
+          }
+        },
+        {
+          "$ref": "#/$defs/write",
+          "type": "object",
+          "required": ["keep"],
+          "additionalProperties": false,
+          "properties": {
+            "device": true, "time": true, "collection": true, "key": true, "expectError": true,
+            "op": { "const": "resolveDelete" },
+            "keep": { "type": "boolean" }
+          }
+        },
+        {
+          "$ref": "#/$defs/write",
+          "type": "object",
+          "required": ["field", "amount"],
+          "additionalProperties": false,
+          "properties": {
+            "device": true, "time": true, "collection": true, "key": true, "expectError": true,
+            "op": { "const": "add" },
+            "field": { "$ref": "#/$defs/path" },
+            "amount": { "$ref": "#/$defs/counterValue" }
+          }
+        },
+        {
+          "$ref": "#/$defs/write",
+          "type": "object",
+          "required": ["field", "value"],
+          "additionalProperties": false,
+          "properties": {
+            "device": true, "time": true, "collection": true, "key": true, "expectError": true,
+            "op": { "enum": ["setAdd", "setRemove"] },
+            "field": { "$ref": "#/$defs/path" },
+            "value": { "type": ["string", "integer"] }
+          }
+        },
+        {
+          "$ref": "#/$defs/write",
+          "type": "object",
+          "required": ["field", "index", "text"],
+          "additionalProperties": false,
+          "properties": {
+            "device": true, "time": true, "collection": true, "key": true, "expectError": true,
+            "op": { "const": "textInsert" },
+            "field": { "$ref": "#/$defs/path" },
+            "index": { "type": "integer", "minimum": 0 },
+            "text": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "$ref": "#/$defs/write",
+          "type": "object",
+          "required": ["field", "index", "length"],
+          "additionalProperties": false,
+          "properties": {
+            "device": true, "time": true, "collection": true, "key": true, "expectError": true,
+            "op": { "const": "textDelete" },
+            "field": { "$ref": "#/$defs/path" },
+            "index": { "type": "integer", "minimum": 0 },
+            "length": { "type": "integer", "minimum": 1 }
+          }
+        }
+      ]
+    },
+    "counterValue": {
+      "oneOf": [
+        { "type": "integer" },
+        { "type": "string", "pattern": "^-?[0-9]+(\\.[0-9]{1,9})?$" }
+      ]
+    },
+    "state": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/name" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": { "$ref": "#/$defs/record" }
+      }
+    },
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exists": { "type": "boolean" },
+        "values": { "type": "object" },
+        "valuesOneOf": { "type": "array", "minItems": 2, "items": { "type": "object" } },
+        "conflicts": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/path" },
+          "additionalProperties": { "$ref": "#/$defs/conflict" }
+        },
+        "deleteConflict": {
+          "type": "object",
+          "required": ["device", "time"],
+          "additionalProperties": false,
+          "properties": { "device": { "$ref": "#/$defs/device" }, "time": { "$ref": "#/$defs/time" } }
+        }
+      },
+      "if": { "properties": { "exists": { "const": false } }, "required": ["exists"] },
+      "then": { "maxProperties": 1 },
+      "else": {
+        "oneOf": [
+          { "required": ["values"], "not": { "required": ["valuesOneOf"] } },
+          { "required": ["valuesOneOf"], "not": { "required": ["values"] } }
+        ]
+      }
+    },
+    "conflict": {
+      "type": "object",
+      "required": ["base", "versions"],
+      "additionalProperties": false,
+      "properties": {
+        "base": {},
+        "versions": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "required": ["value", "device", "time"],
+            "additionalProperties": false,
+            "properties": { "value": {}, "device": { "$ref": "#/$defs/device" }, "time": { "$ref": "#/$defs/time" } }
+          }
+        }
+      }
+    }
+  }
+}

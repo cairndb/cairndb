@@ -1,0 +1,140 @@
+{
+  "id": "schema-001",
+  "description": "Changing a field from keepBoth to lastWins leaves an open conflict open.",
+  "spec": [
+    "data-model.md#92-changing-a-merge-rule"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Green tea"
+      }
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "items": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string",
+                "conflicts": "lastWins"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "B",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "items": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string",
+                "conflicts": "lastWins"
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Black tea"
+        },
+        "conflicts": {
+          "name": {
+            "base": "Tea",
+            "versions": [
+              {
+                "value": "Green tea",
+                "device": "A",
+                "time": 2000
+              },
+              {
+                "value": "Black tea",
+                "device": "B",
+                "time": 2100
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

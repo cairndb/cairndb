@@ -1,0 +1,123 @@
+{
+  "id": "keep-both-009",
+  "description": "Two devices resolve the same conflict differently at the same time: a new conflict whose base is the old provisional value.",
+  "spec": [
+    "merge-rules.md#7-resolving-a-conflict",
+    "merge-rules.md#62-the-base"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Green tea"
+      }
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 3000,
+      "op": "resolve",
+      "collection": "items",
+      "key": "r1",
+      "field": "name",
+      "value": "Green tea"
+    },
+    {
+      "device": "B",
+      "time": 3100,
+      "op": "resolve",
+      "collection": "items",
+      "key": "r1",
+      "field": "name",
+      "value": "Oolong"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Oolong"
+        },
+        "conflicts": {
+          "name": {
+            "base": "Black tea",
+            "versions": [
+              {
+                "value": "Green tea",
+                "device": "A",
+                "time": 3000
+              },
+              {
+                "value": "Oolong",
+                "device": "B",
+                "time": 3100
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

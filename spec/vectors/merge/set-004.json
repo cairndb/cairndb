@@ -1,0 +1,86 @@
+{
+  "id": "set-004",
+  "description": "Two devices remove the same value: it is removed once.",
+  "spec": [
+    "merge-rules.md#54-set"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": "string",
+            "conflicts": "set"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "tags": [
+          "a",
+          "b"
+        ]
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "setRemove",
+      "collection": "items",
+      "key": "r1",
+      "field": "tags",
+      "value": "a"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "setRemove",
+      "collection": "items",
+      "key": "r1",
+      "field": "tags",
+      "value": "a"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "tags": [
+            "b"
+          ]
+        }
+      }
+    }
+  }
+}

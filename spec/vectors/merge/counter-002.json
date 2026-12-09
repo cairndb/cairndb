@@ -1,0 +1,79 @@
+{
+  "id": "counter-002",
+  "description": "A counter may go below zero.",
+  "spec": [
+    "merge-rules.md#53-counter"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "counter"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "stock": 1
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "add",
+      "collection": "items",
+      "key": "r1",
+      "field": "stock",
+      "amount": -1
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "add",
+      "collection": "items",
+      "key": "r1",
+      "field": "stock",
+      "amount": -1
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "stock": -1
+        }
+      }
+    }
+  }
+}

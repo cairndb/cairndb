@@ -1,0 +1,83 @@
+{
+  "id": "insert-001",
+  "description": "Two devices insert the same key with different values: a conflict with no base.",
+  "spec": [
+    "merge-rules.md#9-inserts",
+    "merge-rules.md#62-the-base"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Green tea"
+      }
+    },
+    {
+      "device": "B",
+      "time": 1100,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Black tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Black tea"
+        },
+        "conflicts": {
+          "name": {
+            "base": null,
+            "versions": [
+              {
+                "value": "Green tea",
+                "device": "A",
+                "time": 1000
+              },
+              {
+                "value": "Black tea",
+                "device": "B",
+                "time": 1100
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,87 @@
+{
+  "id": "set-001",
+  "description": "Concurrent additions combine.",
+  "spec": [
+    "merge-rules.md#54-set"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": "string",
+            "conflicts": "set"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "tags": [
+          "a"
+        ]
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "setAdd",
+      "collection": "items",
+      "key": "r1",
+      "field": "tags",
+      "value": "b"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "setAdd",
+      "collection": "items",
+      "key": "r1",
+      "field": "tags",
+      "value": "c"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "tags": [
+            "a",
+            "b",
+            "c"
+          ]
+        }
+      }
+    }
+  }
+}

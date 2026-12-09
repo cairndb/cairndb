@@ -1,0 +1,100 @@
+{
+  "id": "counter-005",
+  "description": "Additions passed on through another device are counted once.",
+  "spec": [
+    "merge-rules.md#53-counter",
+    "merge-rules.md#1-the-goal"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "counter"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "stock": 10
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "add",
+      "collection": "items",
+      "key": "r1",
+      "field": "stock",
+      "amount": 1
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "sync": [
+        "B",
+        "C"
+      ]
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "add",
+      "collection": "items",
+      "key": "r1",
+      "field": "stock",
+      "amount": 2
+    },
+    {
+      "sync": [
+        "A",
+        "B",
+        "C"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "stock": 13
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,88 @@
+{
+  "id": "set-005",
+  "description": "A set of integers reads from smallest to largest.",
+  "spec": [
+    "merge-rules.md#54-set",
+    "data-model.md#64-arrays"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "sizes": {
+            "type": "array",
+            "items": "integer",
+            "conflicts": "set"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "sizes": [
+          5
+        ]
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "setAdd",
+      "collection": "items",
+      "key": "r1",
+      "field": "sizes",
+      "value": 10
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "setAdd",
+      "collection": "items",
+      "key": "r1",
+      "field": "sizes",
+      "value": 2
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "sizes": [
+            2,
+            5,
+            10
+          ]
+        }
+      }
+    }
+  }
+}

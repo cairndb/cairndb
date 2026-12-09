@@ -1,0 +1,143 @@
+{
+  "id": "schema-004",
+  "description": "A renamed field keeps its values: a device on the old schema writes the old name, one on the new schema reads the new name.",
+  "spec": [
+    "data-model.md#93-renaming-a-field"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "title": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "items": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string",
+                "renamedFrom": "title"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "B",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "title": "Black tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "check": [
+        "B"
+      ],
+      "expect": {
+        "items": {
+          "r1": {
+            "values": {
+              "id": "r1",
+              "title": "Black tea"
+            }
+          }
+        }
+      }
+    },
+    {
+      "check": [
+        "A"
+      ],
+      "expect": {
+        "items": {
+          "r1": {
+            "values": {
+              "id": "r1",
+              "name": "Black tea"
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "B",
+      "op": "migrate",
+      "schema": {
+        "version": 2,
+        "collections": {
+          "items": {
+            "primaryKey": "id",
+            "fields": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string",
+                "renamedFrom": "title"
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Black tea"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "id": "set-003",
+  "description": "A removal that saw the addition removes the value; an empty set reads as an empty list.",
+  "spec": [
+    "merge-rules.md#54-set",
+    "data-model.md#64-arrays"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": "string",
+            "conflicts": "set"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "tags": [
+          "a"
+        ]
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2000,
+      "op": "setRemove",
+      "collection": "items",
+      "key": "r1",
+      "field": "tags",
+      "value": "a"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "tags": []
+        }
+      }
+    }
+  }
+}

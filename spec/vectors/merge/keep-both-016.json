@@ -1,0 +1,119 @@
+{
+  "id": "keep-both-016",
+  "description": "An array without the set rule is one value: concurrent changes conflict.",
+  "spec": [
+    "data-model.md#64-arrays",
+    "merge-rules.md#51-keepboth"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "tags": [
+          "a"
+        ]
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "tags": [
+          "a",
+          "b"
+        ]
+      }
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "tags": [
+          "a",
+          "c"
+        ]
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "tags": [
+            "a",
+            "c"
+          ]
+        },
+        "conflicts": {
+          "tags": {
+            "base": [
+              "a"
+            ],
+            "versions": [
+              {
+                "value": [
+                  "a",
+                  "b"
+                ],
+                "device": "A",
+                "time": 2000
+              },
+              {
+                "value": [
+                  "a",
+                  "c"
+                ],
+                "device": "B",
+                "time": 2100
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

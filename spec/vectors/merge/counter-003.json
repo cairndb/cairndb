@@ -1,0 +1,99 @@
+{
+  "id": "counter-003",
+  "description": "A counter with scale 2 adds decimal amounts exactly.",
+  "spec": [
+    "merge-rules.md#53-counter",
+    "data-model.md#65-counters"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "balance": {
+            "type": "counter",
+            "scale": 2
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "balance": "10.00"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "add",
+      "collection": "items",
+      "key": "r1",
+      "field": "balance",
+      "amount": "2.50"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "add",
+      "collection": "items",
+      "key": "r1",
+      "field": "balance",
+      "amount": "-0.75"
+    },
+    {
+      "device": "B",
+      "time": 2200,
+      "op": "add",
+      "collection": "items",
+      "key": "r1",
+      "field": "balance",
+      "amount": "0.10"
+    },
+    {
+      "device": "A",
+      "time": 2300,
+      "op": "add",
+      "collection": "items",
+      "key": "r1",
+      "field": "balance",
+      "amount": "0.20"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "balance": "12.05"
+        }
+      }
+    }
+  }
+}

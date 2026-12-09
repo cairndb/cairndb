@@ -1,0 +1,178 @@
+# Merge rules
+
+- **Status:** draft (phase 0)
+- **Covers:** what "at the same time" means, each merge rule, conflicts, resolving them, delete against edit, concurrent inserts.
+- **Related:** [data-model.md](data-model.md), [ADR 0005](../decisions/0005-field-merge-rules.md). Test cases: [`vectors/merge/`](vectors/merge/).
+
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
+
+## 1. The goal
+
+Devices change data while apart and exchange their writes later. The rules below MUST give this result: **two devices that hold the same set of writes show the same data**, whatever order the writes arrived in. This is called **convergence**. It holds for values, conflicts, provisional values and history.
+
+No rule here depends on a server. Each device merges on its own.
+
+## 2. Choosing a field's rule
+
+Each field has exactly one rule. It is taken from the first of these that sets one:
+
+1. the field's own `conflicts`;
+2. the enclosing object fields' `conflicts`, innermost first ([data-model.md section 6.3](data-model.md#63-nested-objects));
+3. the collection's `conflicts`;
+4. the database's `conflicts`;
+5. `keepBoth`.
+
+Fields of type `text` always use `text`, and fields of type `counter` always use `counter`; a schema that sets another rule on them MUST be rejected. The rule `set` MAY be set only on `array` fields whose items are `string` or `integer`.
+
+| Rule | Field types | Can conflict |
+|---|---|---|
+| `keepBoth` | all except `text` and `counter` | yes |
+| `lastWins` | all except `text` and `counter` | no |
+| `counter` | `counter` | no |
+| `set` | `array` of `string` or `integer` | no |
+| `text` | `text` | no |
+| custom | all except `text` and `counter` | no |
+
+## 3. Clocks and order
+
+### 3.1 Write ids
+
+Every write carries a **write id**: the device id and that device's write number (1, 2, 3, …). Write ids are unique.
+
+### 3.2 Hybrid logical clock
+
+Every write also carries a **clock reading**, from a hybrid logical clock: a pair (*wall*, *count*), where *wall* is milliseconds since 1970-01-01T00:00:00Z and *count* is a whole number. Each device keeps its last reading (*l*, *c*), starting at (0, 0).
+
+- **On a local write**, with the device's current time *now*: if *now* > *l*, set (*l*, *c*) to (*now*, 0); otherwise set *c* to *c* + 1. The write gets the new (*l*, *c*).
+- **On receiving a write** with reading (*l*′, *c*′): if *l*′ > *l*, set (*l*, *c*) to (*l*′, *c*′); if *l*′ = *l*, set *c* to the larger of *c* and *c*′; otherwise change nothing.
+
+So a write that follows another, on any device, always has a larger reading, even if the device's own clock is behind. The *wall* part stays close to real time and is what apps see as a write's time.
+
+### 3.3 Write order
+
+Writes are put in one fixed order, the same on every device: by *wall*, then *count*, then device id (byte by byte). "Later" in this document means later in this order.
+
+## 4. What "at the same time" means
+
+A write **saw** another write if the device that made it held that other write at the time. Seeing passes on: if C saw B and B saw A, then C saw A.
+
+Two writes to the same field are **concurrent** if neither saw the other. Writes to different fields never compete.
+
+Implementations MUST track what each write saw exactly. A version vector (for each device, the highest write number held) recorded with each write is enough, because a device always holds a contiguous run of each device's writes. Implementations MUST NOT decide concurrency from clock readings: clocks say which write is later, not whether one saw the other.
+
+The **current versions** of a field are its writes that no other write to the field saw. If there is one, that is the field's value. If there are several, they are concurrent, and the field's rule decides what to show.
+
+Two current versions with equal values count as one (section 10).
+
+## 5. The rules
+
+### 5.1 `keepBoth`
+
+If a field has two or more current versions with different values:
+
+- the record is **in conflict**, and the field has a conflict (section 6);
+- the field shows its **provisional value**: the value of the latest current version (section 3.3). Every device shows the same provisional value;
+- the conflict stays open until a write that saw all its versions replaces them (section 7).
+
+### 5.2 `lastWins`
+
+The field shows the value of the latest current version. There is never a conflict. The other values stay in history.
+
+### 5.3 `counter`
+
+The field's value is the sum of every addition made to it since the record was created ([data-model.md section 6.5](data-model.md#65-counters)). Additions never compete.
+
+### 5.4 `set`
+
+Devices add and remove single values. A value is in the set if some addition of it was not seen by any removal of it. So when one device adds a value and another removes it at the same time, the value stays: an addition wins over a removal it did not see.
+
+### 5.5 `text`
+
+Devices insert and delete characters. Edits from all devices combine; there is never a conflict. Implementations MUST meet these requirements:
+
+1. Every inserted character appears exactly once, unless a delete that saw it removed it.
+2. A delete removes only characters its device held; text inserted elsewhere at the same time stays.
+3. Text inserted in one run by one device stays together: two devices inserting at the same place MUST NOT have their runs interleaved character by character.
+4. Where two devices insert at the same place, the order of their runs MUST be the same on every device. Which run comes first is set by the text algorithm, which the engine decision fixes. Test cases therefore accept either order.
+
+Positions are counted in Unicode scalar values (code points).
+
+### 5.6 Custom
+
+A custom rule is a function the app registers under a name and names in the schema. When a field has two or more current versions, the field shows the function's result:
+
+- input: the base (section 6.2) and the current versions, ordered by write order, each with value, author, device and time;
+- output: one value of the field's type.
+
+The function MUST be deterministic: same input, same output, on every device and platform. It MUST NOT read the time, random numbers, or anything outside its input. Its result is computed on read and is never stored as a write, so devices never race to write it. There is never a conflict.
+
+If the function fails or returns a value of the wrong type, the field MUST be treated as `keepBoth` until a later write replaces the versions, and the failure MUST be reported to the app.
+
+## 6. Conflicts
+
+### 6.1 What the app sees
+
+A record is in conflict while any of its fields has an open conflict, or while it has a delete conflict (section 8). For each field in conflict the app can read:
+
+```text
+field:    "price"
+base:     12.00                 the value before the competing changes
+versions:                       ordered by write order, latest last
+  - value: 12.50, author: …, device: …, time: 1765274400000
+  - value: 13.00, author: …, device: …, time: 1765274460000
+provisional: 13.00              the latest version's value
+```
+
+The query flag `hasConflicts` finds records in conflict (query format: `spec/query.md`).
+
+### 6.2 The base
+
+The **base** is the value the field showed just before the competing changes: the provisional value of the field when counted with only the writes that every version saw. If no such write exists (for example, the field was first set by the competing writes), the base is absent.
+
+### 6.3 More than two versions
+
+Three or more devices can conflict at once. All their versions are shown, ordered by write order.
+
+## 7. Resolving a conflict
+
+`resolve(field, value)` writes `value` to the field on the device where it is called. Because that write saw every version the device held, it replaces them all, and the conflict closes on every device that receives it.
+
+- The value MAY be one of the versions or a new value.
+- `resolve` MUST fail with `noConflict` if the field has no open conflict on that device. This stops a device with a stale screen from overwriting a resolution it has just received.
+- Any ordinary write to the field, by a device that holds all the versions, also closes the conflict. `resolve` is the same write, with the check above and the history kind `resolve`.
+- If a write arrives that the resolution did not see, it is concurrent with the resolution, and the conflict opens again with the resolution and the new write as versions.
+- **Two resolutions at the same time** are concurrent writes. With different values they form a new conflict: its versions are the two resolutions, and its base is the provisional value of the conflict they both resolved. With equal values there is no conflict (section 10).
+
+## 8. Deleted on one device, edited on another
+
+A delete and a write to the record's fields are concurrent if neither saw the other. Each collection's `onDelete` setting decides the result:
+
+| `onDelete` | Result |
+|---|---|
+| `keepBoth` (default) | The record stays, showing its fields' values, and has a **delete conflict**: the app can read who deleted it, from which device and when. The app resolves it with `resolveDelete(keep)`: `true` keeps the record, `false` deletes it. |
+| `editWins` | The record stays, showing its fields' values, including those set before the delete. No conflict. |
+| `deleteWins` | The record stays deleted. The edits stay in history. |
+
+`resolveDelete` MUST fail with `noConflict` if the record has no delete conflict on that device. `resolveDelete(true)` is a write that saw the delete, so later syncs do not delete the record again. `resolveDelete(false)` is a delete that saw the edits.
+
+Two concurrent deletes of the same record give a deleted record, with no conflict. A delete that saw every edit deletes the record, with no conflict.
+
+## 9. Inserts
+
+An insert writes every field of the record: the values given, defaults for fields left out, and "unset" for the rest. An insert after a delete it saw starts a new record: nothing the insert saw carries over, counters and sets included.
+
+Two inserts with the same key that did not see each other are concurrent writes to every field. They merge field by field like any concurrent writes: fields with equal values agree; `keepBoth` fields with different values conflict; counters add both inserts' values; sets keep both inserts' values.
+
+## 10. Equal values
+
+Two versions are equal if their values are equal: same type and same content, compared exactly (strings byte by byte, numbers by value with `-0` equal to `0`, objects field by field, arrays item by item). Equal versions count as one, so two devices that make the same change at the same time do not conflict. The one shown in history and in a conflict's versions is the latest of them.
+
+## 11. Checklist for implementations
+
+- Same writes, same result, in any arrival order (section 1).
+- Concurrency from what writes saw, never from clocks (section 4).
+- Write order by hybrid clock, then device id (section 3).
+- Provisional value: the latest version (section 5.1).
+- Base: the value before the competing changes (section 6.2).
+- Custom functions: deterministic, computed on read (section 5.6).
+- Every testable rule here has a case in [`vectors/merge/`](vectors/merge/), described in [`vectors/README.md`](vectors/README.md).
