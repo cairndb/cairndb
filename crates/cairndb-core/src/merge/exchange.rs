@@ -739,9 +739,11 @@ impl Walker<'_> {
     /// Skips one whole data item.
     fn skip(&mut self) -> Result<()> {
         let (major, n) = self.head()?;
-        let n_usize = usize::try_from(n).map_err(|_| encoding("length too large"))?;
         match major {
+            // Only a string's argument is a length in bytes. Other arguments, such as a date or a
+            // clock reading, may not fit a 32-bit usize and must not be converted.
             2 | 3 => {
+                let n_usize = usize::try_from(n).map_err(|_| encoding("length too large"))?;
                 self.at = self
                     .at
                     .checked_add(n_usize)
@@ -890,4 +892,33 @@ pub(crate) fn check_change(
         _ => return wrong("an unknown operation"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod walker_tests {
+    use super::Walker;
+
+    #[test]
+    fn skips_integers_beyond_32_bits() {
+        // 0x1b: an unsigned integer with an 8-byte argument (2^40), then a 1-byte text "a".
+        let bytes = [0x1b, 0, 0, 1, 0, 0, 0, 0, 0, 0x61, b'a'];
+        let mut w = Walker {
+            bytes: &bytes,
+            at: 0,
+        };
+        w.skip().unwrap();
+        assert_eq!(w.at, 9);
+        w.skip().unwrap();
+        assert_eq!(w.at, bytes.len());
+    }
+
+    #[test]
+    fn refuses_a_string_longer_than_the_bytes() {
+        let bytes = [0x7b, 0, 0, 1, 0, 0, 0, 0, 0];
+        let mut w = Walker {
+            bytes: &bytes,
+            at: 0,
+        };
+        assert!(w.skip().is_err());
+    }
 }
