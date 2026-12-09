@@ -11,3 +11,4 @@ Architecture decision records: one decision per file, numbered, never rewritten 
 | [0005](0005-field-merge-rules.md) | Merge rules per field; keep both values by default | accepted |
 | [0006](0006-records-and-queries-foundation.md) | Our own engine on SQLite: a change log plus tables | accepted |
 | [0007](0007-keys-counters-history-rule-changes.md) | Keys, counters, history and changing a merge rule | accepted |
+| [0008](0008-attachments.md) | Attachments: files belong to records, in an optional add-on | accepted |

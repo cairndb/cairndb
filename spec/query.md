@@ -106,7 +106,6 @@ An empty `where` matches every record.
 | `string`, `text` | all except `$has` |
 | `number`, `integer`, `date`, `counter`, `boolean`, `bytes` | `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$exists` |
 | `array` (as one value or as a set) | `$has`, `$exists` |
-| `fileRef` | `$exists` |
 | `object` | none: query its fields by path |
 
 An operator the field's type does not take MUST fail with `invalidQuery`.
@@ -171,7 +170,7 @@ A field has one type, so values of different types are never compared with each 
 - Values are ordered as in section 4.
 - After the listed entries, records are always ordered by primary key, smallest first (by code point), in either direction. So every query has one exact order, and two records never tie.
 - With no `sort`, records are ordered by primary key alone.
-- A field may appear in `sort` only once. Fields of type `array`, `object` and `fileRef` cannot be sorted on; trying MUST fail with `invalidQuery`. The list MUST have from 1 to 8 entries.
+- A field may appear in `sort` only once. Fields of type `array` and `object` cannot be sorted on; trying MUST fail with `invalidQuery`. The list MUST have from 1 to 8 entries.
 
 ## 6. Paging
 

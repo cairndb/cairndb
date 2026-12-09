@@ -1,6 +1,6 @@
 # crates
 
-The Rust workspace: the public facade crate `cairndb`, the core (records, queries, merging) and one crate per add-on (encryption, sync, direct sync, shared spaces, presence, files), plus the wasm and FFI builds for the other languages.
+The Rust workspace: the public facade crate `cairndb`, the core (records, queries, merging) and one crate per add-on (encryption, sync, direct sync, shared spaces, presence, attachments), plus the wasm and FFI builds for the other languages.
 
 | Crate | What it is |
 |---|---|

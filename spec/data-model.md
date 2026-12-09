@@ -85,9 +85,10 @@ Every field also has a **field id**, fixed when the field is added and never cha
 | `array` | an ordered list of values of one declared item type | Replaced as a whole, or merged as a set (section 6.4). |
 | `text` | collaborative text | Always merged with the `text` rule. |
 | `counter` | a whole number changed only by adding and subtracting | Always merged with the `counter` rule (section 6.5). |
-| `fileRef` | a reference to a file: `id`, `size` in bytes, `mediaType`, `sha256` | The file's content is handled by the files add-on, not here. |
 
 Values that do not fit the type MUST be rejected with `invalidValue`, and the write MUST NOT happen.
+
+Files are not a field type. They are attachments, which belong to a record and come with the attachments add-on ([ADR 0008](../decisions/0008-attachments.md)).
 
 ### 6.3 Nested objects
 
