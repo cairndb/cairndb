@@ -1,0 +1,33 @@
+{
+  "id": "sort-005",
+  "description": "Ascending: records with no value go first.",
+  "spec": [
+    "query.md#5-sorting"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "price": "asc"
+      }
+    ]
+  },
+  "expect": {
+    "keys": [
+      "p08",
+      "p10",
+      "p07",
+      "p03",
+      "p05",
+      "p06",
+      "p02",
+      "p01",
+      "p09",
+      "p12",
+      "p04",
+      "p11"
+    ]
+  }
+}

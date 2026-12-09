@@ -1,0 +1,22 @@
+{
+  "id": "page-007",
+  "description": "With no sort, a cursor has only a key.",
+  "spec": [
+    "query.md#62-cursors"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "after": {
+      "values": [],
+      "key": "p10"
+    }
+  },
+  "expect": {
+    "keys": [
+      "p11",
+      "p12"
+    ]
+  }
+}

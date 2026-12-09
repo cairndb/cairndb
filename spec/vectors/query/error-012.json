@@ -1,0 +1,16 @@
+{
+  "id": "error-012",
+  "description": "An unknown part of the query fails.",
+  "spec": [
+    "query.md#21-the-query-form"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "orderBy": "name"
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

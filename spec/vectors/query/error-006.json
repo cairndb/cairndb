@@ -1,0 +1,20 @@
+{
+  "id": "error-006",
+  "description": "Range operators do not take null.",
+  "spec": [
+    "query.md#32-field-operators"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "price": {
+        "$gt": null
+      }
+    }
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "id": "error-002",
+  "description": "A value of the wrong type fails.",
+  "spec": [
+    "query.md#22-field-paths-and-values"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "stock": "5"
+    }
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

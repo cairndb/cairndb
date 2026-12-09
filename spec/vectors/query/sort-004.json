@@ -1,0 +1,36 @@
+{
+  "id": "sort-004",
+  "description": "Several sort entries.",
+  "spec": [
+    "query.md#5-sorting"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "category": "asc"
+      },
+      {
+        "price": "desc"
+      }
+    ]
+  },
+  "expect": {
+    "keys": [
+      "p08",
+      "p04",
+      "p11",
+      "p05",
+      "p06",
+      "p07",
+      "p03",
+      "p10",
+      "p12",
+      "p01",
+      "p09",
+      "p02"
+    ]
+  }
+}

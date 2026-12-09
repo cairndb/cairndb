@@ -1,0 +1,31 @@
+{
+  "id": "where-023",
+  "description": "$not is exact negation and includes records with no value.",
+  "spec": [
+    "query.md#35-combining-conditions",
+    "query.md#34-fields-with-no-value"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "$not": {
+        "price": {
+          "$gt": 4
+        }
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p02",
+      "p03",
+      "p05",
+      "p06",
+      "p07",
+      "p08",
+      "p10"
+    ]
+  }
+}

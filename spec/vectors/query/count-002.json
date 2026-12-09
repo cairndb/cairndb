@@ -1,0 +1,14 @@
+{
+  "id": "count-002",
+  "description": "count with no conditions.",
+  "spec": [
+    "query.md#7-counting"
+  ],
+  "dataset": "products",
+  "read": "count",
+  "collection": "products",
+  "query": {},
+  "expect": {
+    "count": 12
+  }
+}

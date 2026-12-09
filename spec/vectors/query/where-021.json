@@ -1,0 +1,29 @@
+{
+  "id": "where-021",
+  "description": "$and.",
+  "spec": [
+    "query.md#35-combining-conditions"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "$and": [
+        {
+          "category": "tea"
+        },
+        {
+          "price": {
+            "$lt": 4
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "keys": [
+      "p02"
+    ]
+  }
+}

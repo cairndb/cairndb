@@ -1,0 +1,23 @@
+{
+  "id": "where-001",
+  "description": "A plain value is shorthand for $eq.",
+  "spec": [
+    "query.md#31-the-where-object"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "tea"
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p02",
+      "p09",
+      "p12"
+    ]
+  }
+}

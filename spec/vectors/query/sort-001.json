@@ -1,0 +1,24 @@
+{
+  "id": "sort-001",
+  "description": "With no sort, records are ordered by primary key.",
+  "spec": [
+    "query.md#5-sorting"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "cake"
+    }
+  },
+  "expect": {
+    "keys": [
+      "p04",
+      "p05",
+      "p06",
+      "p07",
+      "p11"
+    ]
+  }
+}

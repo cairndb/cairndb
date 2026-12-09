@@ -1,0 +1,27 @@
+{
+  "id": "index-003",
+  "description": "Sorting on an index's first field makes it usable.",
+  "spec": [
+    "query.md#102-when-an-index-is-usable"
+  ],
+  "dataset": "products",
+  "options": {
+    "requireIndex": true
+  },
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "name": "asc"
+      }
+    ],
+    "limit": 2
+  },
+  "expect": {
+    "keys": [
+      "p02",
+      "p06"
+    ]
+  }
+}

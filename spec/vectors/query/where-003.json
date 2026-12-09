@@ -1,0 +1,21 @@
+{
+  "id": "where-003",
+  "description": "null is shorthand for having no value.",
+  "spec": [
+    "query.md#31-the-where-object",
+    "query.md#34-fields-with-no-value"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": null
+    }
+  },
+  "expect": {
+    "keys": [
+      "p08"
+    ]
+  }
+}

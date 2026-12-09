@@ -1,0 +1,34 @@
+{
+  "id": "sort-002",
+  "description": "Sorting strings by code point.",
+  "spec": [
+    "query.md#5-sorting",
+    "query.md#41-strings"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "name": "asc"
+      }
+    ]
+  },
+  "expect": {
+    "keys": [
+      "p02",
+      "p06",
+      "p12",
+      "p01",
+      "p09",
+      "p10",
+      "p04",
+      "p03",
+      "p11",
+      "p05",
+      "p07",
+      "p08"
+    ]
+  }
+}

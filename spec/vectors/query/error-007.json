@@ -1,0 +1,20 @@
+{
+  "id": "error-007",
+  "description": "Sorting on an array fails.",
+  "spec": [
+    "query.md#5-sorting"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "tags": "asc"
+      }
+    ]
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

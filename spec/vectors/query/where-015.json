@@ -1,0 +1,28 @@
+{
+  "id": "where-015",
+  "description": "$nin matches records with no value unless the list holds null.",
+  "spec": [
+    "query.md#32-field-operators",
+    "query.md#34-fields-with-no-value"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": {
+        "$nin": [
+          "tea",
+          "cake"
+        ]
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p03",
+      "p08",
+      "p10"
+    ]
+  }
+}

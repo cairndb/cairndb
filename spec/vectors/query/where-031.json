@@ -1,0 +1,23 @@
+{
+  "id": "where-031",
+  "description": "A scaled counter compares by value, not as text.",
+  "spec": [
+    "query.md#42-numbers-dates-and-counters"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "revenue": {
+        "$gte": "100"
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p10"
+    ]
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "id": "error-010",
+  "description": "$or needs at least one entry.",
+  "spec": [
+    "query.md#35-combining-conditions"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "$or": []
+    }
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

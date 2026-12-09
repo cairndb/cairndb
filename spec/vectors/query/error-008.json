@@ -1,0 +1,16 @@
+{
+  "id": "error-008",
+  "description": "A count with a limit fails.",
+  "spec": [
+    "query.md#7-counting"
+  ],
+  "dataset": "products",
+  "read": "count",
+  "collection": "products",
+  "query": {
+    "limit": 1
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "id": "select-002",
+  "description": "A nested path returns the objects around it.",
+  "spec": [
+    "query.md#8-choosing-fields"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "juice"
+    },
+    "select": [
+      "supplier.country"
+    ]
+  },
+  "expect": {
+    "records": [
+      {
+        "id": "p03",
+        "supplier": {
+          "country": "NZ"
+        }
+      }
+    ]
+  }
+}

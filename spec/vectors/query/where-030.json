@@ -1,0 +1,22 @@
+{
+  "id": "where-030",
+  "description": "Boolean equality.",
+  "spec": [
+    "query.md#32-field-operators",
+    "query.md#43-other-types"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "active": false
+    }
+  },
+  "expect": {
+    "keys": [
+      "p04",
+      "p09"
+    ]
+  }
+}

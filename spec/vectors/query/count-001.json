@@ -1,0 +1,18 @@
+{
+  "id": "count-001",
+  "description": "count.",
+  "spec": [
+    "query.md#7-counting"
+  ],
+  "dataset": "products",
+  "read": "count",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "tea"
+    }
+  },
+  "expect": {
+    "count": 4
+  }
+}

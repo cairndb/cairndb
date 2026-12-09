@@ -1,0 +1,93 @@
+{
+  "id": "deleted-001",
+  "description": "Deleted records are never returned.",
+  "spec": [
+    "query.md#23-what-a-query-reads"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea",
+        "price": 4
+      }
+    },
+    {
+      "device": "A",
+      "time": 1100,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r2",
+        "name": "Coffee",
+        "price": 3
+      }
+    },
+    {
+      "device": "A",
+      "time": 1200,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r3",
+        "name": "Cocoa",
+        "price": 2
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2000,
+      "op": "delete",
+      "collection": "items",
+      "key": "r2"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "read": "find",
+  "collection": "items",
+  "query": {},
+  "expect": {
+    "keys": [
+      "r1",
+      "r3"
+    ]
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "id": "where-007",
+  "description": "A range on a date field compares milliseconds.",
+  "spec": [
+    "query.md#32-field-operators",
+    "query.md#42-numbers-dates-and-counters"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "added": {
+        "$gte": 1700172800000,
+        "$lte": 1700345600000
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p02",
+      "p03",
+      "p04"
+    ]
+  }
+}

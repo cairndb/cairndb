@@ -1,0 +1,28 @@
+{
+  "id": "where-016",
+  "description": "$nin with null leaves out records with no value.",
+  "spec": [
+    "query.md#32-field-operators",
+    "query.md#34-fields-with-no-value"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": {
+        "$nin": [
+          "tea",
+          "cake",
+          null
+        ]
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p03",
+      "p10"
+    ]
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "id": "where-010",
+  "description": "Strings after 'Zebra cake' by code point include lower case and accented letters.",
+  "spec": [
+    "query.md#41-strings"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "name": {
+        "$gt": "Zebra cake"
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p03",
+      "p05",
+      "p07",
+      "p08",
+      "p11"
+    ]
+  }
+}

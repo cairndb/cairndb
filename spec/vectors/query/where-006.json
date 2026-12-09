@@ -1,0 +1,28 @@
+{
+  "id": "where-006",
+  "description": "Several operators on one field must all hold; records with no value do not match a range.",
+  "spec": [
+    "query.md#31-the-where-object",
+    "query.md#34-fields-with-no-value"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "price": {
+        "$gte": 2.5,
+        "$lt": 5
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p02",
+      "p05",
+      "p06",
+      "p09"
+    ]
+  }
+}

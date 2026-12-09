@@ -1,0 +1,24 @@
+{
+  "id": "where-025",
+  "description": "A nested field with no value, including when the object has no value.",
+  "spec": [
+    "query.md#22-field-paths-and-values",
+    "query.md#34-fields-with-no-value"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "supplier.country": null
+    }
+  },
+  "expect": {
+    "keys": [
+      "p04",
+      "p07",
+      "p08",
+      "p10"
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "id": "error-003",
+  "description": "An operator the field's type does not take fails.",
+  "spec": [
+    "query.md#33-which-operators-each-type-takes"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "tags": {
+        "$gt": "a"
+      }
+    }
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

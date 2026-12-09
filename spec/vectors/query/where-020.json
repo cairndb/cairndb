@@ -1,0 +1,23 @@
+{
+  "id": "where-020",
+  "description": "Entries of a where object must all hold.",
+  "spec": [
+    "query.md#31-the-where-object"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "tea",
+      "active": true
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p02",
+      "p12"
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "id": "error-004",
+  "description": "An unknown operator fails.",
+  "spec": [
+    "query.md#32-field-operators"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "name": {
+        "$regex": "^G"
+      }
+    }
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

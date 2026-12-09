@@ -1,0 +1,62 @@
+{
+  "id": "live-003",
+  "description": "A change to a returned value gives an update; a change to a field not selected does not.",
+  "spec": [
+    "query.md#11-live-queries",
+    "query.md#8-choosing-fields"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "juice"
+    },
+    "select": [
+      "name"
+    ]
+  },
+  "expect": {
+    "records": [
+      {
+        "id": "p03",
+        "name": "apple juice"
+      }
+    ]
+  },
+  "live": [
+    {
+      "step": {
+        "device": "A",
+        "time": 50000,
+        "op": "update",
+        "collection": "products",
+        "key": "p03",
+        "values": {
+          "stock": 29
+        }
+      },
+      "expect": null
+    },
+    {
+      "step": {
+        "device": "A",
+        "time": 51000,
+        "op": "update",
+        "collection": "products",
+        "key": "p03",
+        "values": {
+          "name": "Apple juice"
+        }
+      },
+      "expect": {
+        "records": [
+          {
+            "id": "p03",
+            "name": "Apple juice"
+          }
+        ]
+      }
+    }
+  ]
+}

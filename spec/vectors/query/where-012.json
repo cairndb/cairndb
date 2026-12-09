@@ -1,0 +1,18 @@
+{
+  "id": "where-012",
+  "description": "Equality is case-sensitive.",
+  "spec": [
+    "query.md#41-strings"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "name": "green tea"
+    }
+  },
+  "expect": {
+    "keys": []
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "id": "live-008",
+  "description": "A change that moves a record within the result gives an update.",
+  "spec": [
+    "query.md#11-live-queries"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "tea"
+    },
+    "sort": [
+      {
+        "price": "asc"
+      }
+    ]
+  },
+  "expect": {
+    "keys": [
+      "p02",
+      "p01",
+      "p09",
+      "p12"
+    ]
+  },
+  "live": [
+    {
+      "step": {
+        "device": "A",
+        "time": 50000,
+        "op": "update",
+        "collection": "products",
+        "key": "p02",
+        "values": {
+          "price": 9.0
+        }
+      },
+      "expect": {
+        "keys": [
+          "p01",
+          "p09",
+          "p12",
+          "p02"
+        ]
+      }
+    }
+  ]
+}

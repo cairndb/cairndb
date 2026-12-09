@@ -1,0 +1,19 @@
+{
+  "id": "error-001",
+  "description": "A path that names no field fails.",
+  "spec": [
+    "query.md#22-field-paths-and-values",
+    "query.md#12-errors"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "colour": "red"
+    }
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

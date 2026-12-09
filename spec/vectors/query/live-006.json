@@ -1,0 +1,33 @@
+{
+  "id": "live-006",
+  "description": "A live count.",
+  "spec": [
+    "query.md#11-live-queries",
+    "query.md#7-counting"
+  ],
+  "dataset": "products",
+  "read": "count",
+  "collection": "products",
+  "query": {
+    "where": {
+      "active": false
+    }
+  },
+  "expect": {
+    "count": 2
+  },
+  "live": [
+    {
+      "step": {
+        "device": "A",
+        "time": 50000,
+        "op": "delete",
+        "collection": "products",
+        "key": "p04"
+      },
+      "expect": {
+        "count": 1
+      }
+    }
+  ]
+}

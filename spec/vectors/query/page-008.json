@@ -1,0 +1,25 @@
+{
+  "id": "page-008",
+  "description": "findOne returns the first record find would return.",
+  "spec": [
+    "query.md#21-the-query-form"
+  ],
+  "dataset": "products",
+  "read": "findOne",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "cake"
+    },
+    "sort": [
+      {
+        "price": "asc"
+      }
+    ]
+  },
+  "expect": {
+    "keys": [
+      "p07"
+    ]
+  }
+}

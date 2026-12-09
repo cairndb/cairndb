@@ -1,0 +1,30 @@
+{
+  "id": "where-004",
+  "description": "$ne also matches records with no value.",
+  "spec": [
+    "query.md#32-field-operators",
+    "query.md#34-fields-with-no-value"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": {
+        "$ne": "tea"
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p03",
+      "p04",
+      "p05",
+      "p06",
+      "p07",
+      "p08",
+      "p10",
+      "p11"
+    ]
+  }
+}

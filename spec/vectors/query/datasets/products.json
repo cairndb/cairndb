@@ -1,0 +1,269 @@
+{
+  "name": "products",
+  "schema": {
+    "version": 1,
+    "collections": {
+      "products": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "stock": {
+            "type": "integer"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "added": {
+            "type": "date"
+          },
+          "tags": {
+            "type": "array",
+            "items": "string",
+            "conflicts": "set"
+          },
+          "supplier": {
+            "type": "object",
+            "fields": {
+              "name": {
+                "type": "string"
+              },
+              "country": {
+                "type": "string"
+              }
+            }
+          },
+          "description": {
+            "type": "text"
+          },
+          "revenue": {
+            "type": "counter",
+            "scale": 2
+          }
+        },
+        "indexes": [
+          [
+            "category",
+            "price"
+          ],
+          [
+            "name"
+          ],
+          [
+            "added"
+          ]
+        ]
+      }
+    }
+  },
+  "records": {
+    "products": [
+      {
+        "id": "p01",
+        "name": "Green tea",
+        "category": "tea",
+        "price": 4.5,
+        "stock": 12,
+        "active": true,
+        "added": 1700086400000,
+        "tags": [
+          "green",
+          "hot"
+        ],
+        "supplier": {
+          "name": "Leaf Co",
+          "country": "JP"
+        },
+        "description": "Fresh leaves from Shizuoka",
+        "revenue": "120.50"
+      },
+      {
+        "id": "p02",
+        "name": "Black tea",
+        "category": "tea",
+        "price": 3.0,
+        "stock": 0,
+        "active": true,
+        "added": 1700172800000,
+        "tags": [
+          "hot"
+        ],
+        "supplier": {
+          "name": "Leaf Co",
+          "country": "IN"
+        },
+        "description": "Strong and malty",
+        "revenue": "80.00"
+      },
+      {
+        "id": "p03",
+        "name": "apple juice",
+        "category": "juice",
+        "price": 2.25,
+        "stock": 30,
+        "active": true,
+        "added": 1700259200000,
+        "tags": [
+          "cold",
+          "fruit"
+        ],
+        "supplier": {
+          "name": "Orchard",
+          "country": "NZ"
+        },
+        "description": "Pressed apples",
+        "revenue": "45.00"
+      },
+      {
+        "id": "p04",
+        "name": "Zebra cake",
+        "category": "cake",
+        "price": 6.0,
+        "stock": 3,
+        "active": false,
+        "added": 1700345600000,
+        "tags": [],
+        "supplier": {
+          "name": "Bakehouse"
+        },
+        "revenue": "0.00"
+      },
+      {
+        "id": "p05",
+        "name": "Éclair",
+        "category": "cake",
+        "price": 2.75,
+        "stock": 8,
+        "active": true,
+        "added": 1700432000000,
+        "tags": [
+          "sweet"
+        ],
+        "supplier": {
+          "name": "Bakehouse",
+          "country": "FR"
+        },
+        "description": "Choux pastry with cream",
+        "revenue": "12.10"
+      },
+      {
+        "id": "p06",
+        "name": "Éclair",
+        "category": "cake",
+        "price": 2.75,
+        "stock": 5,
+        "active": true,
+        "added": 1700518400000,
+        "tags": [
+          "sweet"
+        ],
+        "supplier": {
+          "name": "Patisserie",
+          "country": "FR"
+        },
+        "revenue": "5.50"
+      },
+      {
+        "id": "p07",
+        "name": "ﬁg roll",
+        "category": "cake",
+        "price": 1.5,
+        "stock": 20,
+        "active": true,
+        "added": 1700604800000,
+        "tags": [
+          "fruit",
+          "sweet"
+        ],
+        "revenue": "30.00"
+      },
+      {
+        "id": "p08",
+        "name": "😀 cookie",
+        "stock": 7,
+        "active": true,
+        "added": 1700691200000,
+        "tags": [
+          "sweet"
+        ],
+        "revenue": "0.00"
+      },
+      {
+        "id": "p09",
+        "name": "Mint tea",
+        "category": "tea",
+        "price": 4.5,
+        "stock": 5,
+        "active": false,
+        "added": 1700777600000,
+        "tags": [
+          "cold",
+          "green"
+        ],
+        "supplier": {
+          "name": "Leaf Co",
+          "country": "MA"
+        },
+        "description": "Fresh mint",
+        "revenue": "99.99"
+      },
+      {
+        "id": "p10",
+        "name": "Oat milk",
+        "category": "milk",
+        "stock": 15,
+        "active": true,
+        "tags": [
+          "cold"
+        ],
+        "revenue": "100.00"
+      },
+      {
+        "id": "p11",
+        "name": "zebra cake",
+        "category": "cake",
+        "price": 6.0,
+        "stock": 2,
+        "active": true,
+        "added": 1700950400000,
+        "tags": [
+          "sweet"
+        ],
+        "supplier": {
+          "name": "Bakehouse",
+          "country": "GB"
+        },
+        "revenue": "18.00"
+      },
+      {
+        "id": "p12",
+        "name": "Green Tea",
+        "category": "tea",
+        "price": 5.0,
+        "stock": 1,
+        "active": true,
+        "added": 1701036800000,
+        "tags": [
+          "green",
+          "hot"
+        ],
+        "supplier": {
+          "name": "Leaf Co",
+          "country": "JP"
+        },
+        "description": "Fresh leaves, larger tin",
+        "revenue": "64.20"
+      }
+    ]
+  }
+}

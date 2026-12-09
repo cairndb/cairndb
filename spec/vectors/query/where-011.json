@@ -1,0 +1,20 @@
+{
+  "id": "where-011",
+  "description": "Strings are not normalised: a precomposed and a decomposed letter differ.",
+  "spec": [
+    "query.md#41-strings"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "name": "Éclair"
+    }
+  },
+  "expect": {
+    "keys": [
+      "p05"
+    ]
+  }
+}

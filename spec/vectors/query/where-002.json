@@ -1,0 +1,23 @@
+{
+  "id": "where-002",
+  "description": "$eq on an integer field.",
+  "spec": [
+    "query.md#32-field-operators"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "stock": {
+        "$eq": 5
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p06",
+      "p09"
+    ]
+  }
+}

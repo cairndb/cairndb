@@ -1,0 +1,36 @@
+{
+  "id": "sort-006",
+  "description": "empty: last puts records with no value at the end.",
+  "spec": [
+    "query.md#5-sorting"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "price": {
+          "order": "asc",
+          "empty": "last"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "keys": [
+      "p07",
+      "p03",
+      "p05",
+      "p06",
+      "p02",
+      "p01",
+      "p09",
+      "p12",
+      "p04",
+      "p11",
+      "p08",
+      "p10"
+    ]
+  }
+}

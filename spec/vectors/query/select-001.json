@@ -1,0 +1,28 @@
+{
+  "id": "select-001",
+  "description": "select returns only the chosen fields and the primary key.",
+  "spec": [
+    "query.md#8-choosing-fields"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "id": "p05"
+    },
+    "select": [
+      "name",
+      "price"
+    ]
+  },
+  "expect": {
+    "records": [
+      {
+        "id": "p05",
+        "name": "Éclair",
+        "price": 2.75
+      }
+    ]
+  }
+}

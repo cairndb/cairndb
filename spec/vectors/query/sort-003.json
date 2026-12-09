@@ -1,0 +1,33 @@
+{
+  "id": "sort-003",
+  "description": "Descending: records with no value go last; ties are ordered by primary key, smallest first.",
+  "spec": [
+    "query.md#5-sorting"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "price": "desc"
+      }
+    ]
+  },
+  "expect": {
+    "keys": [
+      "p04",
+      "p11",
+      "p12",
+      "p01",
+      "p09",
+      "p02",
+      "p05",
+      "p06",
+      "p03",
+      "p07",
+      "p08",
+      "p10"
+    ]
+  }
+}

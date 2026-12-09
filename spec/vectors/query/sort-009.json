@@ -1,0 +1,34 @@
+{
+  "id": "sort-009",
+  "description": "empty: first with descending order.",
+  "spec": [
+    "query.md#5-sorting"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": {
+        "$in": [
+          "milk",
+          "juice"
+        ]
+      }
+    },
+    "sort": [
+      {
+        "price": {
+          "order": "desc",
+          "empty": "first"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "keys": [
+      "p10",
+      "p03"
+    ]
+  }
+}

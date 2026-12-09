@@ -1,0 +1,51 @@
+{
+  "id": "live-001",
+  "description": "Inserting a matching record gives a new result.",
+  "spec": [
+    "query.md#11-live-queries"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "tea"
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p02",
+      "p09",
+      "p12"
+    ]
+  },
+  "live": [
+    {
+      "step": {
+        "device": "A",
+        "time": 50000,
+        "op": "insert",
+        "collection": "products",
+        "values": {
+          "id": "p13",
+          "name": "Earl Grey",
+          "category": "tea",
+          "stock": 9,
+          "active": true,
+          "tags": [],
+          "revenue": "0"
+        }
+      },
+      "expect": {
+        "keys": [
+          "p01",
+          "p02",
+          "p09",
+          "p12",
+          "p13"
+        ]
+      }
+    }
+  ]
+}

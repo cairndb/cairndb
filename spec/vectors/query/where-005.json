@@ -1,0 +1,31 @@
+{
+  "id": "where-005",
+  "description": "$ne null is the same as $exists true.",
+  "spec": [
+    "query.md#32-field-operators"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "price": {
+        "$ne": null
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p02",
+      "p03",
+      "p04",
+      "p05",
+      "p06",
+      "p07",
+      "p09",
+      "p11",
+      "p12"
+    ]
+  }
+}

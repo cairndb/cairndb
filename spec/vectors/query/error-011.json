@@ -1,0 +1,22 @@
+{
+  "id": "error-011",
+  "description": "A whole object cannot be compared.",
+  "spec": [
+    "query.md#33-which-operators-each-type-takes"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "supplier": {
+        "$eq": {
+          "name": "Leaf Co"
+        }
+      }
+    }
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "id": "sort-008",
+  "description": "A scaled counter sorts by value.",
+  "spec": [
+    "query.md#5-sorting",
+    "query.md#42-numbers-dates-and-counters"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "revenue": "desc"
+      }
+    ],
+    "limit": 3
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p10",
+      "p09"
+    ]
+  }
+}

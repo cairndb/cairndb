@@ -1,0 +1,33 @@
+{
+  "id": "index-005",
+  "description": "An $or whose branches each use an index is usable.",
+  "spec": [
+    "query.md#102-when-an-index-is-usable"
+  ],
+  "dataset": "products",
+  "options": {
+    "requireIndex": true
+  },
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "$or": [
+        {
+          "category": "juice"
+        },
+        {
+          "name": {
+            "$startsWith": "Z"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "keys": [
+      "p03",
+      "p04"
+    ]
+  }
+}

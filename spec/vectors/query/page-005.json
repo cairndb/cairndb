@@ -1,0 +1,31 @@
+{
+  "id": "page-005",
+  "description": "A cursor with no value for the sort field.",
+  "spec": [
+    "query.md#62-cursors"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "price": "asc"
+      }
+    ],
+    "after": {
+      "values": [
+        null
+      ],
+      "key": "p08"
+    },
+    "limit": 3
+  },
+  "expect": {
+    "keys": [
+      "p10",
+      "p07",
+      "p03"
+    ]
+  }
+}

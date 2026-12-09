@@ -1,0 +1,126 @@
+{
+  "id": "conflict-003",
+  "description": "hasConflicts true finds field conflicts and delete conflicts.",
+  "spec": [
+    "query.md#9-conflicts-in-queries",
+    "query.md#23-what-a-query-reads"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea",
+        "price": 4
+      }
+    },
+    {
+      "device": "A",
+      "time": 1100,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r2",
+        "name": "Coffee",
+        "price": 3
+      }
+    },
+    {
+      "device": "A",
+      "time": 1200,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r3",
+        "name": "Cocoa",
+        "price": 2
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Green tea"
+      }
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea"
+      }
+    },
+    {
+      "device": "B",
+      "time": 2200,
+      "op": "delete",
+      "collection": "items",
+      "key": "r3"
+    },
+    {
+      "device": "A",
+      "time": 2300,
+      "op": "update",
+      "collection": "items",
+      "key": "r3",
+      "values": {
+        "price": 5
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "read": "find",
+  "collection": "items",
+  "query": {
+    "hasConflicts": true
+  },
+  "expect": {
+    "keys": [
+      "r1",
+      "r3"
+    ]
+  }
+}

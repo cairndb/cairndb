@@ -1,0 +1,44 @@
+{
+  "id": "live-004",
+  "description": "With a limit, a record can push another out of the result.",
+  "spec": [
+    "query.md#11-live-queries"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "price": "desc"
+      }
+    ],
+    "limit": 2
+  },
+  "expect": {
+    "keys": [
+      "p04",
+      "p11"
+    ]
+  },
+  "live": [
+    {
+      "step": {
+        "device": "A",
+        "time": 50000,
+        "op": "update",
+        "collection": "products",
+        "key": "p12",
+        "values": {
+          "price": 7.0
+        }
+      },
+      "expect": {
+        "keys": [
+          "p12",
+          "p04"
+        ]
+      }
+    }
+  ]
+}

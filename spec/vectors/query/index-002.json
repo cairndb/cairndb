@@ -1,0 +1,27 @@
+{
+  "id": "index-002",
+  "description": "A top-level condition on an index's first field makes it usable.",
+  "spec": [
+    "query.md#102-when-an-index-is-usable"
+  ],
+  "dataset": "products",
+  "options": {
+    "requireIndex": true
+  },
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "tea",
+      "stock": {
+        "$lt": 5
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p02",
+      "p12"
+    ]
+  }
+}

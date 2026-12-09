@@ -1,0 +1,25 @@
+{
+  "id": "select-004",
+  "description": "Fields with no value are left out.",
+  "spec": [
+    "query.md#8-choosing-fields"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "id": "p08"
+    },
+    "select": [
+      "category"
+    ]
+  },
+  "expect": {
+    "records": [
+      {
+        "id": "p08"
+      }
+    ]
+  }
+}

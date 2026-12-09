@@ -1,0 +1,32 @@
+{
+  "id": "where-022",
+  "description": "$or.",
+  "spec": [
+    "query.md#35-combining-conditions"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "$or": [
+        {
+          "category": "juice"
+        },
+        {
+          "stock": {
+            "$lt": 3
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "keys": [
+      "p02",
+      "p03",
+      "p11",
+      "p12"
+    ]
+  }
+}

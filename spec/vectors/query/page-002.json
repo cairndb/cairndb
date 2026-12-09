@@ -1,0 +1,26 @@
+{
+  "id": "page-002",
+  "description": "skip, then limit.",
+  "spec": [
+    "query.md#61-limit-and-skip"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "name": "asc"
+      }
+    ],
+    "skip": 3,
+    "limit": 3
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p09",
+      "p10"
+    ]
+  }
+}

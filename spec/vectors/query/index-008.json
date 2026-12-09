@@ -1,0 +1,17 @@
+{
+  "id": "index-008",
+  "description": "A count with no conditions needs no index.",
+  "spec": [
+    "query.md#102-when-an-index-is-usable"
+  ],
+  "dataset": "products",
+  "options": {
+    "requireIndex": true
+  },
+  "read": "count",
+  "collection": "products",
+  "query": {},
+  "expect": {
+    "count": 12
+  }
+}

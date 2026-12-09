@@ -1,0 +1,16 @@
+{
+  "id": "page-006",
+  "description": "limit 0 returns nothing.",
+  "spec": [
+    "query.md#61-limit-and-skip"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "limit": 0
+  },
+  "expect": {
+    "keys": []
+  }
+}

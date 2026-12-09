@@ -1,0 +1,25 @@
+{
+  "id": "where-028",
+  "description": "$contains on a text field.",
+  "spec": [
+    "query.md#32-field-operators",
+    "query.md#33-which-operators-each-type-takes"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "description": {
+        "$contains": "Fresh"
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p09",
+      "p12"
+    ]
+  }
+}

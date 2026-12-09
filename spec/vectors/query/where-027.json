@@ -1,0 +1,21 @@
+{
+  "id": "where-027",
+  "description": "$startsWith with the wrong case matches nothing.",
+  "spec": [
+    "query.md#32-field-operators",
+    "query.md#41-strings"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "name": {
+        "$startsWith": "green"
+      }
+    }
+  },
+  "expect": {
+    "keys": []
+  }
+}

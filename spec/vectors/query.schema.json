@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cairndb.dev/spec/vectors/query.schema.json",
+  "title": "CairnDB query test vector or dataset",
+  "oneOf": [{ "$ref": "#/$defs/vector" }, { "$ref": "#/$defs/dataset" }],
+  "$defs": {
+    "vector": {
+      "type": "object",
+      "required": ["id", "description", "spec", "read", "collection", "query", "expect"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z]+(-[a-z]+)*-[0-9]{3}$" },
+        "description": { "type": "string", "minLength": 1 },
+        "spec": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^(query|data-model|merge-rules)\\.md#[a-z0-9-]+$" }
+        },
+        "dataset": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+        "schema": { "$ref": "#/$defs/schema" },
+        "devices": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "merge.schema.json#/$defs/device" }
+        },
+        "steps": { "type": "array", "items": { "$ref": "merge.schema.json#/$defs/step" } },
+        "options": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "requireIndex": { "type": "boolean" } }
+        },
+        "read": { "enum": ["find", "findOne", "count"] },
+        "collection": { "$ref": "merge.schema.json#/$defs/name" },
+        "query": { "type": "object" },
+        "expect": { "$ref": "#/$defs/result" },
+        "live": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["step", "expect"],
+            "additionalProperties": false,
+            "properties": {
+              "step": { "$ref": "merge.schema.json#/$defs/step" },
+              "expect": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/result" }] }
+            }
+          }
+        }
+      },
+      "oneOf": [
+        { "required": ["dataset"], "not": { "required": ["schema"] } },
+        { "required": ["schema", "devices", "steps"], "not": { "required": ["dataset"] } }
+      ]
+    },
+    "result": {
+      "oneOf": [
+        {
+          "type": "object", "required": ["keys"], "additionalProperties": false,
+          "properties": { "keys": { "type": "array", "items": { "type": "string", "minLength": 1 } } }
+        },
+        {
+          "type": "object", "required": ["records"], "additionalProperties": false,
+          "properties": { "records": { "type": "array", "items": { "type": "object" } } }
+        },
+        {
+          "type": "object", "required": ["count"], "additionalProperties": false,
+          "properties": { "count": { "type": "integer", "minimum": 0 } }
+        },
+        {
+          "type": "object", "required": ["error"], "additionalProperties": false,
+          "properties": { "error": { "enum": ["invalidQuery", "noIndex"] } }
+        }
+      ]
+    },
+    "dataset": {
+      "type": "object",
+      "required": ["name", "schema", "records"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+        "schema": { "$ref": "#/$defs/schema" },
+        "records": {
+          "type": "object",
+          "propertyNames": { "$ref": "merge.schema.json#/$defs/name" },
+          "additionalProperties": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    "schema": {
+      "type": "object",
+      "required": ["version", "collections"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "type": "integer", "minimum": 1 },
+        "conflicts": { "$ref": "merge.schema.json#/$defs/rule" },
+        "collections": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "merge.schema.json#/$defs/name" },
+          "additionalProperties": { "$ref": "#/$defs/collection" }
+        }
+      }
+    },
+    "collection": {
+      "type": "object",
+      "required": ["primaryKey", "fields"],
+      "additionalProperties": false,
+      "properties": {
+        "primaryKey": { "$ref": "merge.schema.json#/$defs/name" },
+        "conflicts": { "$ref": "merge.schema.json#/$defs/rule" },
+        "onDelete": { "enum": ["keepBoth", "editWins", "deleteWins"] },
+        "fields": { "$ref": "merge.schema.json#/$defs/fields" },
+        "indexes": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "uniqueItems": true,
+            "items": { "$ref": "merge.schema.json#/$defs/path" }
+          }
+        }
+      }
+    }
+  }
+}

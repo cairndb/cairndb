@@ -1,0 +1,73 @@
+{
+  "id": "live-005",
+  "description": "Writes from another device arrive in one sync and give one update.",
+  "spec": [
+    "query.md#11-live-queries"
+  ],
+  "dataset": "products",
+  "devices": [
+    "A",
+    "B"
+  ],
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "tea"
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p02",
+      "p09",
+      "p12"
+    ]
+  },
+  "live": [
+    {
+      "step": {
+        "device": "B",
+        "time": 50000,
+        "op": "update",
+        "collection": "products",
+        "key": "p03",
+        "values": {
+          "category": "tea"
+        }
+      },
+      "expect": null
+    },
+    {
+      "step": {
+        "device": "B",
+        "time": 51000,
+        "op": "update",
+        "collection": "products",
+        "key": "p10",
+        "values": {
+          "category": "tea"
+        }
+      },
+      "expect": null
+    },
+    {
+      "step": {
+        "sync": [
+          "A",
+          "B"
+        ]
+      },
+      "expect": {
+        "keys": [
+          "p01",
+          "p02",
+          "p03",
+          "p09",
+          "p10",
+          "p12"
+        ]
+      }
+    }
+  ]
+}

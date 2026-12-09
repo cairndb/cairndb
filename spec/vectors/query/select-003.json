@@ -1,0 +1,28 @@
+{
+  "id": "select-003",
+  "description": "An object path returns the whole object.",
+  "spec": [
+    "query.md#8-choosing-fields"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "id": "p04"
+    },
+    "select": [
+      "supplier"
+    ]
+  },
+  "expect": {
+    "records": [
+      {
+        "id": "p04",
+        "supplier": {
+          "name": "Bakehouse"
+        }
+      }
+    ]
+  }
+}

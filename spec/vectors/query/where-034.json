@@ -1,0 +1,27 @@
+{
+  "id": "where-034",
+  "description": "$contains with an empty string matches every record where the field has a value.",
+  "spec": [
+    "query.md#32-field-operators"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "description": {
+        "$contains": ""
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p02",
+      "p03",
+      "p05",
+      "p09",
+      "p12"
+    ]
+  }
+}

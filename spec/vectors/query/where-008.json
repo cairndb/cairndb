@@ -1,0 +1,23 @@
+{
+  "id": "where-008",
+  "description": "String ranges compare by code point: upper case comes before lower case.",
+  "spec": [
+    "query.md#41-strings"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "name": {
+        "$gte": "Z",
+        "$lt": "a"
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p04"
+    ]
+  }
+}

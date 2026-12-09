@@ -1,0 +1,26 @@
+{
+  "id": "where-013",
+  "description": "$in matches any value in the list.",
+  "spec": [
+    "query.md#32-field-operators"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": {
+        "$in": [
+          "juice",
+          "milk"
+        ]
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p03",
+      "p10"
+    ]
+  }
+}

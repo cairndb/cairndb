@@ -1,0 +1,24 @@
+{
+  "id": "where-026",
+  "description": "$startsWith is case-sensitive.",
+  "spec": [
+    "query.md#32-field-operators",
+    "query.md#41-strings"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "name": {
+        "$startsWith": "Green"
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p12"
+    ]
+  }
+}

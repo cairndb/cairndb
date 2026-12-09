@@ -1,0 +1,23 @@
+{
+  "id": "where-009",
+  "description": "Code points above U+FFFF sort after U+FB01, unlike UTF-16 order.",
+  "spec": [
+    "query.md#41-strings"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "name": {
+        "$gt": "ﬁ"
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p07",
+      "p08"
+    ]
+  }
+}

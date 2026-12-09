@@ -1,0 +1,31 @@
+{
+  "id": "page-004",
+  "description": "A cursor that matches no record still marks a position; the key breaks ties.",
+  "spec": [
+    "query.md#62-cursors"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "price": "asc"
+      }
+    ],
+    "after": {
+      "values": [
+        4.5
+      ],
+      "key": "p05"
+    }
+  },
+  "expect": {
+    "keys": [
+      "p09",
+      "p12",
+      "p04",
+      "p11"
+    ]
+  }
+}

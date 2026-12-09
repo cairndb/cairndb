@@ -1,0 +1,29 @@
+{
+  "id": "index-007",
+  "description": "The primary key counts as an index.",
+  "spec": [
+    "query.md#102-when-an-index-is-usable"
+  ],
+  "dataset": "products",
+  "options": {
+    "requireIndex": true
+  },
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "id": {
+        "$in": [
+          "p01",
+          "p03"
+        ]
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p03"
+    ]
+  }
+}

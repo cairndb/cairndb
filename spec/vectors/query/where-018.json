@@ -1,0 +1,23 @@
+{
+  "id": "where-018",
+  "description": "$exists false.",
+  "spec": [
+    "query.md#32-field-operators"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "price": {
+        "$exists": false
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p08",
+      "p10"
+    ]
+  }
+}

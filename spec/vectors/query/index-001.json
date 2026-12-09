@@ -1,0 +1,23 @@
+{
+  "id": "index-001",
+  "description": "With requireIndex, a condition on a field with no index fails.",
+  "spec": [
+    "query.md#103-queries-with-no-usable-index"
+  ],
+  "dataset": "products",
+  "options": {
+    "requireIndex": true
+  },
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "stock": {
+        "$lt": 5
+      }
+    }
+  },
+  "expect": {
+    "error": "noIndex"
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "id": "index-004",
+  "description": "An $or with an unindexed branch has no usable index.",
+  "spec": [
+    "query.md#102-when-an-index-is-usable",
+    "query.md#103-queries-with-no-usable-index"
+  ],
+  "dataset": "products",
+  "options": {
+    "requireIndex": true
+  },
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "$or": [
+        {
+          "category": "juice"
+        },
+        {
+          "stock": {
+            "$lt": 3
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "error": "noIndex"
+  }
+}

@@ -5,6 +5,7 @@ Test vectors are test cases written as data, so that every implementation and ev
 | Folder | Tests | Format |
 |---|---|---|
 | [`merge/`](merge/) | [merge-rules.md](../merge-rules.md) and the merging parts of [data-model.md](../data-model.md) | [`merge.schema.json`](merge.schema.json) |
+| [`query/`](query/) | [query.md](../query.md) | [`query.schema.json`](query.schema.json) |
 
 ## Merge vectors
 
@@ -83,3 +84,49 @@ Every vector MUST be valid against [`merge.schema.json`](merge.schema.json) (JSO
 - Generated keys: they are random. The format rule is in [data-model.md section 5](../data-model.md#5-primary-keys).
 - Value validation errors (`invalidValue`, `required`, `counterOverflow`) and rejected schema changes: these are local checks, tested per binding.
 - History removal: it is local to each device ([data-model.md section 8.2](../data-model.md#82-how-long-it-is-kept)).
+
+## Query vectors
+
+A query vector sets up a device, runs one query on it, and gives the result the device MUST return. A live vector then makes more writes and gives the update the subscriber MUST receive after each.
+
+```json
+{
+  "id": "where-001",
+  "description": "A plain value is shorthand for $eq.",
+  "spec": ["query.md#31-the-where-object"],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": { "where": { "category": "tea" } },
+  "expect": { "keys": ["p01", "p02", "p09", "p12"] }
+}
+```
+
+### Fields
+
+- `id`, `description`, `spec`: as for merge vectors.
+- **Setup**, one of:
+  - `dataset`: the name of a file in [`query/datasets/`](query/datasets/). Device `A` inserts its records in the listed order, each in its own transaction, at times 1000, 2000, 3000 and so on. If `devices` lists more devices, they then sync. `steps`, if given, run after that.
+  - `schema`, `devices` and `steps`: as for merge vectors.
+- `options`: database options. `requireIndex` is the only one so far ([query.md section 10.3](../query.md#103-queries-with-no-usable-index)).
+- `read`: `find`, `findOne` or `count`.
+- `collection` and `query`: the query, in the form of [query.md](../query.md). It runs on the first device in `devices` (`A` for a dataset).
+- `expect`: the result (below).
+- `live`: optional. The query is subscribed instead of run once; `expect` is the first result. Then each entry's `step` runs (a step in the merge vector form), and its `expect` is the last update the subscriber MUST have received after that step, or `null` if it MUST have received none.
+
+Datasets hold a `name`, a `schema` (the merge vector form, plus `indexes` per collection) and `records`: a list of records per collection, in the record's shape.
+
+### Results
+
+| Result | Meaning |
+|---|---|
+| `{"keys": [...]}` | The primary keys of the records returned, in order. For `findOne`, one key or none. |
+| `{"records": [...]}` | The records returned, in order, with exactly the values listed (used with `select`). |
+| `{"count": n}` | The number `count` returns. |
+| `{"error": "..."}` | The read MUST fail with this error. |
+
+Values are written as in merge vectors: scaled counters as decimal strings with exactly the scale's decimal places.
+
+### Checks
+
+Every query vector and dataset MUST be valid against [`query.schema.json`](query.schema.json) (JSON Schema 2020-12). It refers to definitions in `merge.schema.json`, so a validator needs both files.

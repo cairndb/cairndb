@@ -1,0 +1,38 @@
+{
+  "id": "live-002",
+  "description": "A write that does not change the result gives no update.",
+  "spec": [
+    "query.md#11-live-queries"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "category": "tea"
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p02",
+      "p09",
+      "p12"
+    ]
+  },
+  "live": [
+    {
+      "step": {
+        "device": "A",
+        "time": 50000,
+        "op": "update",
+        "collection": "products",
+        "key": "p03",
+        "values": {
+          "stock": 29
+        }
+      },
+      "expect": null
+    }
+  ]
+}

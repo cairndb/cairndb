@@ -1,0 +1,21 @@
+{
+  "id": "where-024",
+  "description": "Nested fields are queried by path.",
+  "spec": [
+    "query.md#22-field-paths-and-values"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "supplier.country": "FR"
+    }
+  },
+  "expect": {
+    "keys": [
+      "p05",
+      "p06"
+    ]
+  }
+}

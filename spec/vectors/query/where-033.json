@@ -1,0 +1,30 @@
+{
+  "id": "where-033",
+  "description": "An empty where matches every record, ordered by primary key.",
+  "spec": [
+    "query.md#31-the-where-object",
+    "query.md#5-sorting"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {}
+  },
+  "expect": {
+    "keys": [
+      "p01",
+      "p02",
+      "p03",
+      "p04",
+      "p05",
+      "p06",
+      "p07",
+      "p08",
+      "p09",
+      "p10",
+      "p11",
+      "p12"
+    ]
+  }
+}

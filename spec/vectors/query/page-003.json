@@ -1,0 +1,31 @@
+{
+  "id": "page-003",
+  "description": "A cursor continues after the last record of a page.",
+  "spec": [
+    "query.md#62-cursors"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "name": "asc"
+      }
+    ],
+    "after": {
+      "values": [
+        "Green tea"
+      ],
+      "key": "p01"
+    },
+    "limit": 3
+  },
+  "expect": {
+    "keys": [
+      "p09",
+      "p10",
+      "p04"
+    ]
+  }
+}

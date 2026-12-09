@@ -1,0 +1,21 @@
+{
+  "id": "where-032",
+  "description": "A scaled counter value with fewer decimal places is equal.",
+  "spec": [
+    "query.md#42-numbers-dates-and-counters",
+    "query.md#22-field-paths-and-values"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "revenue": "100.0"
+    }
+  },
+  "expect": {
+    "keys": [
+      "p10"
+    ]
+  }
+}

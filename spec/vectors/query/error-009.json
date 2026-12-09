@@ -1,0 +1,24 @@
+{
+  "id": "error-009",
+  "description": "A cursor must have one value per sort entry.",
+  "spec": [
+    "query.md#62-cursors"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "sort": [
+      {
+        "name": "asc"
+      }
+    ],
+    "after": {
+      "values": [],
+      "key": "p01"
+    }
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

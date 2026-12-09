@@ -1,0 +1,34 @@
+{
+  "id": "index-011",
+  "description": "A condition inside a top-level $and counts.",
+  "spec": [
+    "query.md#102-when-an-index-is-usable"
+  ],
+  "dataset": "products",
+  "options": {
+    "requireIndex": true
+  },
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "$and": [
+        {
+          "added": {
+            "$lt": 1700259200000
+          }
+        },
+        {
+          "stock": {
+            "$gt": 0
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "keys": [
+      "p01"
+    ]
+  }
+}

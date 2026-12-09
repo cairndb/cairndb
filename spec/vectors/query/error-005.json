@@ -1,0 +1,18 @@
+{
+  "id": "error-005",
+  "description": "A counter value with more decimal places than the scale fails.",
+  "spec": [
+    "query.md#22-field-paths-and-values"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "revenue": "1.005"
+    }
+  },
+  "expect": {
+    "error": "invalidQuery"
+  }
+}

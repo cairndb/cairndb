@@ -1,0 +1,25 @@
+{
+  "id": "where-029",
+  "description": "$has on a set.",
+  "spec": [
+    "query.md#32-field-operators",
+    "query.md#33-which-operators-each-type-takes"
+  ],
+  "dataset": "products",
+  "read": "find",
+  "collection": "products",
+  "query": {
+    "where": {
+      "tags": {
+        "$has": "cold"
+      }
+    }
+  },
+  "expect": {
+    "keys": [
+      "p03",
+      "p09",
+      "p10"
+    ]
+  }
+}
