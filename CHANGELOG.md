@@ -15,4 +15,10 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 - Spec: query format (conditions, comparison by code point, sorting, cursors, counting, indexes, live queries), with 97 query test cases.
 - Spec: storage format 1 (the SQLite layout, the change log, value encoding, chained schema hashes, quarantine, receipt checks).
 - Core (Rust): schemas with chained hashes and ids, schema changes, records, counters and sets, all-or-nothing transactions, the change log in storage format 1, copy and restore detection.
+- Decision 0010 and spec: data migrations translate old writes on read, with built-in steps and custom steps checked by examples; 24 migration test cases.
+- Spec: an error table (data-model section 10), settled rules for counters, primary keys, index use, `null` on arrays and received transactions; live query changes defined. Merge test cases now 90, query test cases 110.
+- Core (Rust): `find`, `findOne` and `count` compiled to SQL over the record tables, with index checks and slow-query warnings.
+- Core (Rust): exchanging and merging transactions between devices by the field rules, conflicts, resolving, history and restore, custom rules, quarantine.
+- Core (Rust): live queries, updated after each committed transaction, local or received.
+- CI builds the core for the web (wasm32) on every runner.
 - Tooling: Rust and JavaScript workspaces with placeholder `cairndb` crate and package, `scripts/check.sh` running every check, CI on Linux, macOS and Windows, Renovate.
