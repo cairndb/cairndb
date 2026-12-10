@@ -144,6 +144,31 @@ impl DeviceList {
         }
     }
 
+    /// The identity's fingerprint, as given when the list was made.
+    #[must_use]
+    pub fn identity(&self) -> Fingerprint {
+        self.identity
+    }
+
+    /// Whether `maker` may grant `recipient` the key of `epoch` (`spec/encryption.md` section
+    /// 8.3 step 4): it is the identity, or a device that was current at an entry that starts
+    /// the epoch, at the entry that added the recipient (for an epoch already started there),
+    /// or, when `missing` (the recipient lacks the epoch's key and asks for it), now. `None`
+    /// when no entry held starts the epoch: the grant waits for it.
+    #[must_use]
+    pub fn may_grant(
+        &self,
+        maker: &Fingerprint,
+        recipient: &Fingerprint,
+        epoch: u32,
+        missing: bool,
+    ) -> Option<bool> {
+        if *maker == self.identity {
+            return self.graph.starts_epoch(epoch).then_some(true);
+        }
+        self.graph.may_grant(maker, recipient, epoch, missing)
+    }
+
     /// The state of the entries held (6.4, 6.5).
     #[must_use]
     pub fn state(&self) -> &State {

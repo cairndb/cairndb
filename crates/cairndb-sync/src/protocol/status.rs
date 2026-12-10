@@ -1,0 +1,149 @@
+//! Sync status for the app (`spec/sync.md` section 15), as data. CairnDB decides nothing the
+//! person sees: the app reads this and chooses what, if anything, to show.
+
+use crate::device_list::{DeviceId, Fingerprint, Hash};
+
+use super::codes::ErrorCode;
+use super::events::QuarantineReason;
+
+/// The sync status of one database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Status {
+    /// Where sync of the database is.
+    pub state: State,
+    /// This device's own transactions not yet acknowledged by the relay: gathered, sealed or
+    /// sent.
+    pub pending_up: usize,
+    /// Batches the relay announced that this device does not hold yet.
+    pub pending_down: u64,
+    /// Transactions held back until others arrive (7.6), and the device ids they come from.
+    pub waiting_for: WaitingFor,
+    /// The time of the last exchange that succeeded.
+    pub last_exchange: Option<u64>,
+    /// The last error, and when the device will try again, if it will.
+    pub error: Option<StatusError>,
+    /// Notices, each until the app clears it.
+    pub notices: Vec<Notice>,
+    /// The devices of the list.
+    pub devices: Vec<DeviceStatus>,
+}
+
+/// Where sync of a database is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum State {
+    /// Sync is off or paused.
+    Off,
+    /// Joining: catching up before the database opens for writing (7.3).
+    Joining,
+    /// Connecting or logging in.
+    Connecting,
+    /// Exchanging with the relay.
+    Syncing,
+    /// Nothing is due.
+    UpToDate,
+    /// Waiting before connecting again (backoff, or no network).
+    Waiting,
+    /// Stopped until the app changes something; [`Status::error`] says why.
+    Stopped,
+}
+
+/// Transactions held back, with the device ids that made them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaitingFor {
+    /// How many transactions.
+    pub transactions: usize,
+    /// The device ids of those transactions, sorted.
+    pub device_ids: Vec<DeviceId>,
+}
+
+/// An error, with the name of `spec/sync.md` section 13 or `spec/encryption.md` section 12.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusError {
+    /// The error's name.
+    pub name: &'static str,
+    /// The relay's code, when the relay gave the error.
+    pub code: Option<ErrorCode>,
+    /// When the device will try again, if it will.
+    pub retry_at: Option<u64>,
+}
+
+/// A notice for the app (section 15), until the app clears it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Notice {
+    /// This device was removed; sync for the database stops.
+    DeviceRemoved,
+    /// No device is current; only the recovery words can go on (7.8).
+    NeedsReset,
+    /// Devices removed each other, or a device signed two histories (6.4 step 9).
+    ResetAdvised,
+    /// The relay holds other bytes under this device's batch number (7.5).
+    BatchConflict {
+        /// The device id.
+        device_id: DeviceId,
+        /// The batch number.
+        number: u64,
+    },
+    /// A device's keys signed two different batches under one number (6.6).
+    Equivocation {
+        /// The device id.
+        device_id: DeviceId,
+        /// The batch number.
+        number: u64,
+    },
+    /// The relay seems to show this device another history than it showed the report's
+    /// device (8.1).
+    ForkSuspected {
+        /// The report's device.
+        device: Fingerprint,
+    },
+    /// The relay answered `conflict` for an own batch with bytes no holder of the epoch's key
+    /// made for that number (7.5): this device keeps its keys and tries again later.
+    RelayFault {
+        /// The device id.
+        device_id: DeviceId,
+        /// The batch number.
+        number: u64,
+    },
+    /// A received batch failed its checks; the error's name says how.
+    BatchRefused {
+        /// The device id the batch's header names.
+        device_id: DeviceId,
+        /// Its number.
+        number: u64,
+        /// The error's name.
+        error: &'static str,
+    },
+    /// Transactions were set aside, as `spec/storage.md` section 5.7 says.
+    Quarantined {
+        /// How many.
+        transactions: usize,
+        /// Why.
+        reason: QuarantineReason,
+    },
+    /// A device list entry failed its checks.
+    InvalidEntry {
+        /// The entry's hash, if it could be read.
+        hash: Option<Hash>,
+        /// The error's name.
+        error: &'static str,
+    },
+    /// Another device uses a newer protocol, entry kind or suite; this app needs updating.
+    UnsupportedVersion,
+}
+
+/// A device of the list, as the app sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeviceStatus {
+    /// Its fingerprint.
+    pub fingerprint: Fingerprint,
+    /// Its device ids.
+    pub device_ids: Vec<DeviceId>,
+    /// Whether it is this device.
+    pub this_device: bool,
+    /// Whether it is current (else removed).
+    pub current: bool,
+}

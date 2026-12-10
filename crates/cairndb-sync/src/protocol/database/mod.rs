@@ -1,0 +1,1073 @@
+//! One database's sync on a connection (`spec/sync.md` sections 7.2 to 7.6): what it holds of
+//! the device list, keys and batches, and the exchange with the relay, one request at a time.
+//!
+//! - this file: the state, creating, joining and resuming, the next request of an exchange,
+//!   heads and status.
+//! - `receive`: entries, grants and batches from the relay, and taking transactions in (7.4,
+//!   7.6).
+//! - `send`: the device's own transactions, gathered, sealed and sent (7.5).
+
+mod receive;
+mod send;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use cairndb_crypto::{Key, PrivateKeys, RandomSource, database_key_check, make_grant};
+
+use super::codes::{ErrorCode, Handling};
+use super::events::{Action, Unacknowledged};
+use super::message::{
+    Body, DatabaseHeads, MAX_APPEND_ENTRIES, MAX_APPEND_GRANTS, MAX_FETCH_BYTES, MAX_FETCH_HASHES,
+    Outcome, Value,
+};
+use super::options::SyncOptions;
+use super::status::{DeviceStatus, Notice, State, Status, StatusError, WaitingFor};
+use crate::batch::{Gatherer, Header, Link, OwnChain};
+use crate::device_list::{
+    Body as EntryBody, DeviceId, DeviceList, Entry, Fingerprint, Hash, KeyBytes, Kind, SyncId,
+    device_id,
+};
+use crate::error::Error;
+use crate::keys::EpochKeys;
+
+use receive::{Pending, WaitingBatch};
+use send::OwnBatch;
+
+pub(crate) use send::MAX_RETRY_WAIT;
+
+/// The most notices kept for the app. When they are all taken, a notice about one entry,
+/// batch or set of transactions gives way to one about the database; later ones of the same
+/// kind are dropped until the app clears them.
+const MAX_NOTICES: usize = 64;
+
+/// The wait before a database tries again a request the relay refused with an error to fix or
+/// to report for one item, or with a retry error that gave no time (section 13).
+pub(crate) const RETRY_LATER: u64 = 60_000;
+
+/// What a database needs to be created and synced for the first time (7.2).
+#[derive(Debug)]
+pub struct NewDatabase<'a> {
+    /// A random sync id.
+    pub sync_id: SyncId,
+    /// The identity's keys, derived from the recovery root. Used here to sign the `create` and
+    /// the identity's grant, then forgotten unless the app keeps them.
+    pub identity: &'a PrivateKeys,
+    /// This device's new keys for this database.
+    pub device: PrivateKeys,
+    /// The device ids the database's log already uses (the core's), listed in the `create`
+    /// (6.1): at least one, in increasing order.
+    pub device_ids: Vec<DeviceId>,
+    /// A random key for epoch 1.
+    pub epoch_key: Key,
+    /// The app's admission value for the relay's policy.
+    pub admission: Option<Vec<u8>>,
+}
+
+/// What a device needs to join a database that already syncs (7.3), once a current device has
+/// added it and granted it the epochs' keys (pairing, section 9).
+#[derive(Debug)]
+pub struct Joining {
+    /// The database's sync id.
+    pub sync_id: SyncId,
+    /// The identity's fingerprint, as the pairing partner gave it.
+    pub identity: Fingerprint,
+    /// This device's keys for this database, which the partner's `addDevice` names.
+    pub device: PrivateKeys,
+    /// The partner's batch vector: the device is joining until it has processed every batch
+    /// up to it.
+    pub target: BTreeMap<DeviceId, u64>,
+}
+
+/// What the device stored of a database that synced before, from the actions it carried out,
+/// to go on after the app starts again. Own transactions not sealed yet are not here: the
+/// caller gives them again with [`Event::Transactions`](super::Event::Transactions), every
+/// own transaction of the core after each chain's `last_write`.
+#[derive(Debug)]
+pub struct Stored {
+    /// The database's sync id.
+    pub sync_id: SyncId,
+    /// The identity's fingerprint.
+    pub identity: Fingerprint,
+    /// This device's keys for this database.
+    pub device: PrivateKeys,
+    /// This device's ids in the database (the core's), in increasing order.
+    pub device_ids: Vec<DeviceId>,
+    /// The device list entries of [`Action::StoreEntry`], in the order stored.
+    pub entries: Vec<Vec<u8>>,
+    /// The grants of [`Action::StoreGrant`].
+    pub grants: Vec<Vec<u8>>,
+    /// The batches of [`Action::StoreBatch`], as their device id, number and link.
+    pub batches: Vec<(DeviceId, u64, Link)>,
+    /// The core's version vector now.
+    pub version_vector: BTreeMap<DeviceId, u64>,
+    /// The chains of [`Action::RecordOwnBatch`], the last of each device id.
+    pub chains: Vec<OwnChain>,
+    /// The own batches recorded and not acknowledged, in any order.
+    pub unacknowledged: Vec<Unacknowledged>,
+    /// Whether [`Action::Created`] came, for a database this device created; `true` for one
+    /// it joined.
+    pub created: bool,
+    /// The admission value, for a database not created yet.
+    pub admission: Option<Vec<u8>>,
+    /// The partner's batch vector, while the device is still joining.
+    pub target: Option<BTreeMap<DeviceId, u64>>,
+    /// The entries of the last [`Action::Outbox`], parents first.
+    pub outbox_entries: Vec<Vec<u8>>,
+    /// The grants of the last [`Action::Outbox`].
+    pub outbox_grants: Vec<Vec<u8>>,
+}
+
+/// What a request was, to read its reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Requested {
+    Create,
+    Login,
+    Heads,
+    Append {
+        entries: usize,
+        grants: usize,
+    },
+    Entries,
+    Grants,
+    Batches,
+    Put(Vec<(DeviceId, u64)>),
+    /// The relay's bytes under an own batch's number, after `conflict` (7.5).
+    Conflict(DeviceId, u64),
+}
+
+/// Where the database's session with the relay is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Session {
+    /// Not logged in.
+    Closed,
+    /// Logged in: requests may go.
+    Open,
+    /// Stopped until the app asks again (`syncNow`).
+    Stopped,
+}
+
+/// One database's sync on a connection: its device list, keys, the batches it holds and
+/// processed, the transactions waiting for the core, and its own batches waiting for the relay.
+#[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // each flag is one independent step of the exchange
+pub struct DatabaseSync {
+    sync_id: SyncId,
+    device: PrivateKeys,
+    fingerprint: Fingerprint,
+    own_ids: Vec<DeviceId>,
+    list: DeviceList,
+    keys: EpochKeys,
+    /// The SHA-256 of the grants to this device read (opened or refused): `have`.
+    grants_seen: BTreeSet<Hash>,
+    /// The batches held, by device id and number.
+    held: BTreeMap<(DeviceId, u64), Link>,
+    /// The fetched vector: stored or kept waiting, every batch up to it.
+    fetched: BTreeMap<DeviceId, u64>,
+    /// The batch vector: processed, every batch up to it.
+    processed: BTreeMap<DeviceId, u64>,
+    /// Batches processed above the batch vector.
+    done: BTreeSet<(DeviceId, u64)>,
+    /// Batches waiting for a key or an entry.
+    waiting: Vec<WaitingBatch>,
+    /// Batches taken in whose transactions the core has not all taken yet.
+    pending: BTreeMap<(DeviceId, u64), Pending>,
+    /// Device ids with transactions the core held back at the last `Applied`: they wait for
+    /// other device ids' batches, which are fetched first.
+    stalled: BTreeSet<DeviceId>,
+    /// The transactions of the last `Apply`, by place: (device id, batch number, index).
+    handed: Vec<(DeviceId, u64, usize)>,
+    /// Whether an `Apply` waits for the caller's `Applied`.
+    applying: bool,
+    /// Whether transactions came while an `Apply` waited.
+    apply_again: bool,
+    /// The core's version vector, as the caller last gave it.
+    core_vector: BTreeMap<DeviceId, u64>,
+    gatherer: Gatherer,
+    /// Groups of own transactions not sealed yet (no current key, the list needs a rotation,
+    /// or the group could not be signed), in order.
+    unsealed: VecDeque<Vec<Vec<u8>>>,
+    chains: BTreeMap<DeviceId, OwnChain>,
+    /// Own sealed batches the relay has not acknowledged, in the order they were sealed.
+    unacked: VecDeque<OwnBatch>,
+    /// Own device ids whose batches are not sent until this time (`u64::MAX`: not in this
+    /// session).
+    blocked: BTreeMap<DeviceId, u64>,
+    /// Not before this time is `putBatches` sent again (`rateLimited`); 0 when free.
+    put_after: u64,
+    /// Not before this time is any request sent (an error to fix or retry); 0 when free.
+    hold: u64,
+    /// Not before this time is the outbox sent again (an item refused for a while).
+    append_after: u64,
+    /// Own batches the relay answered `conflict` for, whose relay bytes are to be fetched and
+    /// judged (7.5).
+    conflicts: BTreeSet<(DeviceId, u64)>,
+    create: Option<Body>,
+    outbox_entries: VecDeque<Vec<u8>>,
+    outbox_grants: VecDeque<Vec<u8>>,
+    /// Actions made outside an event (at creation), given with the next event's.
+    queued: Vec<Action>,
+    target: Option<BTreeMap<DeviceId, u64>>,
+    relay: Option<DatabaseHeads>,
+    session: Session,
+    in_flight: bool,
+    heads_due: bool,
+    entries_due: bool,
+    grants_due: bool,
+    batches_due: bool,
+    exchanging: bool,
+    last_exchange: Option<u64>,
+    error: Option<StatusError>,
+    notices: Vec<Notice>,
+    options: SyncOptions,
+}
+
+impl DatabaseSync {
+    /// A database that starts syncing (7.2): the identity signs a `create` naming this device's
+    /// keys and device ids, with the identity's grant of epoch 1, and the device grants itself
+    /// epoch 1. The first exchange sends `createDatabase`, then logs in. The first event's
+    /// actions store the `create` and the grant.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidValue`] when `options` are not valid or the device ids are none or not
+    /// in increasing order; the random source's error when it has no random bytes to give.
+    pub fn create<R: RandomSource + ?Sized>(
+        new: NewDatabase<'_>,
+        options: SyncOptions,
+        random: &R,
+    ) -> Result<Self, crate::SendError<R::Error>> {
+        let refused = crate::SendError::Refused;
+        options.check().map_err(refused)?;
+        let NewDatabase {
+            sync_id,
+            identity,
+            device,
+            device_ids,
+            epoch_key,
+            admission,
+        } = new;
+        check_device_ids(&device_ids).map_err(refused)?;
+        let rand = crate::SendError::Random;
+        let identity_grant = make_grant(
+            &sync_id,
+            1,
+            &epoch_key,
+            identity.public_keys(),
+            identity,
+            random,
+        )
+        .map_err(rand)?;
+        let body = EntryBody {
+            sync_id,
+            number: 1,
+            parents: Vec::new(),
+            signer: identity.public_keys().fingerprint(),
+            kind: Kind::Create {
+                suite: 1,
+                identity_keys: KeyBytes::of(identity.public_keys()),
+                device_keys: KeyBytes::of(device.public_keys()),
+                device_ids: device_ids.clone(),
+                key_check: database_key_check(&epoch_key, &sync_id, 1),
+                identity_grant,
+            },
+        };
+        let entry = Entry::sign(body, identity, random).map_err(rand)?.encode();
+        let own_grant = make_grant(
+            &sync_id,
+            1,
+            &epoch_key,
+            device.public_keys(),
+            &device,
+            random,
+        )
+        .map_err(rand)?;
+        let mut list = DeviceList::new(sync_id, identity.public_keys().fingerprint());
+        list.receive(&entry).map_err(refused)?;
+        let mut keys = EpochKeys::new(sync_id);
+        keys.insert(1, epoch_key);
+        let mut sync =
+            Self::new(sync_id, device, device_ids, list, keys, options).map_err(refused)?;
+        sync.queued = vec![
+            Action::StoreEntry {
+                sync_id,
+                entry: entry.clone(),
+            },
+            Action::StoreGrant {
+                sync_id,
+                grant: own_grant.clone(),
+            },
+        ];
+        sync.create = Some(Body::CreateDatabase {
+            sync_id,
+            entry,
+            grants: vec![own_grant],
+            admission,
+        });
+        Ok(sync)
+    }
+
+    /// A database that joins one that already syncs (7.3), with an empty database. It is
+    /// [`State::Joining`] until it has processed every batch up to the partner's batch vector.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidValue`] when `options` are not valid.
+    pub fn join(joining: Joining, options: SyncOptions) -> Result<Self, Error> {
+        let Joining {
+            sync_id,
+            identity,
+            device,
+            target,
+        } = joining;
+        let id = device_id(&sync_id, &device.public_keys().fingerprint());
+        let list = DeviceList::new(sync_id, identity);
+        let keys = EpochKeys::new(sync_id);
+        let mut sync = Self::new(sync_id, device, vec![id], list, keys, options)?;
+        sync.target = Some(target);
+        Ok(sync)
+    }
+
+    /// A database that synced before, from what the device stored (after a restart). Batches
+    /// held whose transactions the core does not all hold yet are fetched and taken in again;
+    /// own batches not acknowledged are sent again as the same bytes; own chains go on from
+    /// where they were.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidValue`] when `options` or the device ids are not valid, or an own batch
+    /// is not one of this device's; an entry's refusal by the list's checks (6.2).
+    pub fn resume(stored: Stored, options: SyncOptions) -> Result<Self, Error> {
+        let Stored {
+            sync_id,
+            identity,
+            device,
+            device_ids,
+            entries,
+            grants,
+            batches,
+            version_vector,
+            chains,
+            unacknowledged,
+            created,
+            admission,
+            target,
+            outbox_entries,
+            outbox_grants,
+        } = stored;
+        check_device_ids(&device_ids)?;
+        let mut list = DeviceList::new(sync_id, identity);
+        for entry in &entries {
+            list.receive(entry)?;
+        }
+        let keys = EpochKeys::new(sync_id);
+        let mut sync = Self::new(sync_id, device, device_ids, list, keys, options)?;
+        sync.take_grants(&grants, true, &mut Vec::new());
+        sync.core_vector = version_vector;
+        for chain in chains {
+            sync.fetched.insert(chain.device_id, chain.number);
+            sync.processed.insert(chain.device_id, chain.number);
+            sync.chains.insert(chain.device_id, chain);
+        }
+        sync.restore_held(batches);
+        for batch in unacknowledged {
+            let header = Header::read(&batch.object)?;
+            // An own batch above its stored chain means the chain was lost: going on would
+            // sign a second batch under a number already used.
+            let chain = sync.chains.get(&header.device_id).map_or(0, |c| c.number);
+            if header.sync_id != sync_id
+                || !sync.own_ids.contains(&header.device_id)
+                || header.number > chain
+            {
+                return Err(Error::InvalidValue);
+            }
+            // Its hash, to tell it from the relay's bytes after a `conflict` (7.5).
+            let hash = match crate::batch::open(&batch.object, &sync.keys, &sync.list) {
+                Ok(crate::batch::Received::Ready(opened)) => Some(opened.hash),
+                _ => None,
+            };
+            sync.unacked.push_back(OwnBatch::new(
+                header.device_id,
+                header.number,
+                batch.object,
+                batch.transactions,
+                hash,
+            ));
+        }
+        sync.unacked.make_contiguous().sort_by_key(OwnBatch::number);
+        if !created {
+            let entry = entries.first().cloned().ok_or(Error::InvalidValue)?;
+            sync.create = Some(Body::CreateDatabase {
+                sync_id,
+                entry,
+                grants,
+                admission,
+            });
+        }
+        sync.target = target;
+        sync.outbox_entries = outbox_entries.into();
+        sync.outbox_grants = outbox_grants.into();
+        Ok(sync)
+    }
+
+    /// The batches stored: those whose transactions the core holds (or that were quarantined)
+    /// with no hole from the first are processed; the others are fetched and taken in again.
+    fn restore_held(&mut self, batches: Vec<(DeviceId, u64, Link)>) {
+        let links: BTreeMap<(DeviceId, u64), Link> = batches
+            .into_iter()
+            .map(|(id, number, link)| ((id, number), link))
+            .collect();
+        let ids: BTreeSet<DeviceId> = links.keys().map(|&(id, _)| id).collect();
+        for id in ids {
+            let held = self.core_vector.get(&id).copied().unwrap_or(0);
+            let mut number = 0;
+            while let Some(link) = links.get(&(id, number + 1)) {
+                if !link.quarantined && link.last_write > held {
+                    break;
+                }
+                number += 1;
+            }
+            self.processed.insert(id, number);
+            self.fetched.insert(id, number);
+        }
+        self.held = links
+            .into_iter()
+            .filter(|((id, number), _)| *number <= self.processed.get(id).copied().unwrap_or(0))
+            .collect();
+    }
+
+    fn new(
+        sync_id: SyncId,
+        device: PrivateKeys,
+        own_ids: Vec<DeviceId>,
+        list: DeviceList,
+        keys: EpochKeys,
+        options: SyncOptions,
+    ) -> Result<Self, Error> {
+        options.check()?;
+        let fingerprint = device.public_keys().fingerprint();
+        Ok(Self {
+            sync_id,
+            fingerprint,
+            device,
+            own_ids,
+            list,
+            keys,
+            grants_seen: BTreeSet::new(),
+            held: BTreeMap::new(),
+            fetched: BTreeMap::new(),
+            processed: BTreeMap::new(),
+            done: BTreeSet::new(),
+            waiting: Vec::new(),
+            pending: BTreeMap::new(),
+            stalled: BTreeSet::new(),
+            handed: Vec::new(),
+            applying: false,
+            apply_again: false,
+            core_vector: BTreeMap::new(),
+            gatherer: Gatherer::new(options.gather())?,
+            unsealed: VecDeque::new(),
+            chains: BTreeMap::new(),
+            unacked: VecDeque::new(),
+            blocked: BTreeMap::new(),
+            put_after: 0,
+            hold: 0,
+            append_after: 0,
+            conflicts: BTreeSet::new(),
+            create: None,
+            outbox_entries: VecDeque::new(),
+            outbox_grants: VecDeque::new(),
+            queued: Vec::new(),
+            target: None,
+            relay: None,
+            session: Session::Closed,
+            in_flight: false,
+            heads_due: false,
+            entries_due: false,
+            grants_due: false,
+            batches_due: false,
+            exchanging: false,
+            last_exchange: None,
+            error: None,
+            notices: Vec::new(),
+            options,
+        })
+    }
+
+    /// The database's sync id.
+    #[must_use]
+    pub fn sync_id(&self) -> SyncId {
+        self.sync_id
+    }
+
+    /// The device list held.
+    #[must_use]
+    pub fn device_list(&self) -> &DeviceList {
+        &self.list
+    }
+
+    /// The batch vector: for each device id, every batch up to this number is processed.
+    #[must_use]
+    pub fn batch_vector(&self) -> &BTreeMap<DeviceId, u64> {
+        &self.processed
+    }
+
+    /// This device's ids in the database, to keep for [`Stored::device_ids`].
+    #[must_use]
+    pub fn device_ids(&self) -> &[DeviceId] {
+        &self.own_ids
+    }
+
+    /// The device's keys for this database.
+    pub(crate) fn device_keys(&self) -> &PrivateKeys {
+        &self.device
+    }
+
+    /// Actions made outside an event, to give with the next event's.
+    pub(crate) fn take_queued(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.queued)
+    }
+
+    /// The `createDatabase` to send before logging in, if the database is new.
+    pub(crate) fn create_request(&self) -> Option<Body> {
+        self.create.clone()
+    }
+
+    /// Whether `createDatabase` may go now: not while held back after an error.
+    pub(crate) fn wants_create(&self, now: u64) -> bool {
+        now >= self.hold
+    }
+
+    /// The relay stored the database, or already held it (`databaseExists` after a reply that
+    /// was lost): log in now.
+    pub(crate) fn created(&mut self, out: &mut Vec<Action>) {
+        if self.create.take().is_some() {
+            out.push(Action::Created {
+                sync_id: self.sync_id,
+            });
+        }
+    }
+
+    /// Whether the database should log in on the connection now: not while it is held back
+    /// (a joining device the relay does not know yet).
+    pub(crate) fn wants_login(&self, now: u64) -> bool {
+        self.session == Session::Closed && self.create.is_none() && now >= self.hold
+    }
+
+    /// Whether the database is joining and the relay may not know it yet (`notDevice` is then
+    /// retried, `spec/sync.md` section 13).
+    pub(crate) fn is_joining(&self) -> bool {
+        self.target.is_some()
+    }
+
+    /// The session opened: ask for the heads, then exchange.
+    pub(crate) fn logged_in(&mut self) {
+        self.session = Session::Open;
+        self.hold = 0;
+        self.heads_due = true;
+        self.grants_due = true;
+        self.error = None;
+    }
+
+    /// The connection closed: requests in flight are lost, and the next connection logs in.
+    pub(crate) fn connection_closed(&mut self) {
+        if self.session == Session::Open {
+            self.session = Session::Closed;
+        }
+        self.in_flight = false;
+        self.exchanging = false;
+        self.hold = 0;
+    }
+
+    /// Stops the database until the app asks again, with the relay's `code`.
+    pub(crate) fn stop(&mut self, code: ErrorCode) {
+        self.session = Session::Stopped;
+        self.in_flight = false;
+        self.set_error(code.name(), Some(code), None);
+        if code == ErrorCode::DeviceRemoved {
+            self.notice(Notice::DeviceRemoved);
+        }
+    }
+
+    /// Holds every request back until `until` (an error to fix, or to retry later).
+    pub(crate) fn hold_until(&mut self, until: u64) {
+        self.hold = self.hold.max(until);
+    }
+
+    /// Records the last error for the status.
+    pub(crate) fn set_error(
+        &mut self,
+        name: &'static str,
+        code: Option<ErrorCode>,
+        retry_at: Option<u64>,
+    ) {
+        self.error = Some(StatusError {
+            name,
+            code,
+            retry_at,
+        });
+    }
+
+    /// Adds a notice, unless the same one waits already. When [`MAX_NOTICES`] wait, a notice
+    /// about the database takes the place of the oldest about one item; otherwise it is
+    /// dropped.
+    pub(crate) fn notice(&mut self, notice: Notice) {
+        if self.notices.contains(&notice) {
+            return;
+        }
+        if self.notices.len() >= MAX_NOTICES {
+            let minor = |n: &Notice| {
+                matches!(
+                    n,
+                    Notice::InvalidEntry { .. }
+                        | Notice::BatchRefused { .. }
+                        | Notice::Quarantined { .. }
+                )
+            };
+            if minor(&notice) {
+                return;
+            }
+            let Some(place) = self.notices.iter().position(minor) else {
+                return;
+            };
+            self.notices.remove(place);
+        }
+        self.notices.push(notice);
+    }
+
+    /// The app read the notices.
+    pub(crate) fn clear_notices(&mut self) {
+        self.notices.clear();
+    }
+
+    /// Asks the relay for news at the next chance (the interval).
+    pub(crate) fn ask_for_heads(&mut self) {
+        if self.session == Session::Open {
+            self.heads_due = true;
+        }
+    }
+
+    /// The app asks for an exchange now (`syncNow`): a stopped database logs in again, unless
+    /// this device was removed, and one held back after an error tries at once.
+    pub(crate) fn sync_now(&mut self) {
+        let removed = self.list.state().removed().contains(&self.fingerprint);
+        if self.session == Session::Stopped && !removed {
+            self.session = Session::Closed;
+        }
+        self.hold = 0;
+        self.put_after = 0;
+        self.blocked.clear();
+        self.ask_for_heads();
+    }
+
+    /// The relay's heads for this database (7.4). With `act`, what is due follows from them;
+    /// without (a push in `interval` or `manual` mode), they only count for the status.
+    pub(crate) fn on_heads(&mut self, heads: DatabaseHeads, act: bool) {
+        if act {
+            let own: BTreeSet<&Hash> = self.list.state().heads().iter().collect();
+            let theirs: BTreeSet<&Hash> = heads.entry_heads.iter().collect();
+            if own != theirs || !self.list.missing_parents().is_empty() {
+                self.entries_due = true;
+            }
+            if self.relay_has_more(&heads) {
+                self.batches_due = true;
+            }
+        }
+        self.relay = Some(heads);
+    }
+
+    fn relay_has_more(&self, heads: &DatabaseHeads) -> bool {
+        heads
+            .batch_heads
+            .iter()
+            .any(|(id, &n)| n > self.fetched.get(id).copied().unwrap_or(0))
+    }
+
+    /// Entries and grants made on this device (an `addDevice` and its grants, from pairing),
+    /// to take into the list, store, and send with `appendEntries`, parents first.
+    ///
+    /// # Errors
+    ///
+    /// The first entry's refusal by the list's checks (6.2); entries after it are not taken.
+    pub(crate) fn append(
+        &mut self,
+        entries: Vec<Vec<u8>>,
+        grants: Vec<Vec<u8>>,
+        out: &mut Vec<Action>,
+    ) -> Result<(), Error> {
+        for entry in &entries {
+            self.list.receive(entry)?;
+            out.push(Action::StoreEntry {
+                sync_id: self.sync_id,
+                entry: entry.clone(),
+            });
+        }
+        self.outbox_entries.extend(entries);
+        self.outbox_grants.extend(grants);
+        self.keep_outbox(out);
+        self.after_list_change();
+        Ok(())
+    }
+
+    fn keep_outbox(&self, out: &mut Vec<Action>) {
+        out.push(Action::Outbox {
+            sync_id: self.sync_id,
+            entries: self.outbox_entries.iter().cloned().collect(),
+            grants: self.outbox_grants.iter().cloned().collect(),
+        });
+    }
+
+    /// The relay's `results` for an `appendEntries` of the first `entries` entries and
+    /// `grants` grants of the outbox, entries first. Those stored leave the outbox; those
+    /// refused with an error to fix or retry stay, and the database waits before sending them
+    /// again; those refused for good leave it with a notice.
+    pub(crate) fn appended(
+        &mut self,
+        entries: usize,
+        grants: usize,
+        results: &[Outcome],
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        let sent_entries: Vec<Vec<u8>> = self
+            .outbox_entries
+            .drain(..entries.min(self.outbox_entries.len()))
+            .collect();
+        let sent_grants: Vec<Vec<u8>> = self
+            .outbox_grants
+            .drain(..grants.min(self.outbox_grants.len()))
+            .collect();
+        let mut again_entries = Vec::new();
+        let mut again_grants = Vec::new();
+        let mut wait = 0;
+        for (place, outcome) in results.iter().enumerate() {
+            if outcome.code == 0 {
+                continue;
+            }
+            let code = ErrorCode::from_code(outcome.code).unwrap_or(ErrorCode::Internal);
+            let item = if place < entries {
+                sent_entries.get(place)
+            } else {
+                sent_grants.get(place - entries)
+            };
+            let Some(item) = item.cloned() else {
+                continue;
+            };
+            match code.handling() {
+                Handling::Retry | Handling::Fix | Handling::Login => {
+                    let this_wait = match (code.handling(), &outcome.value) {
+                        (Handling::Retry, Value::Uint(wait)) => (*wait).clamp(1, MAX_RETRY_WAIT),
+                        _ => RETRY_LATER,
+                    };
+                    wait = wait.max(this_wait);
+                    self.set_error(code.name(), Some(code), Some(now.saturating_add(wait)));
+                    if place < entries {
+                        again_entries.push(item);
+                    } else {
+                        again_grants.push(item);
+                    }
+                }
+                Handling::Report | Handling::Drop => {
+                    if place < entries {
+                        let hash = Entry::decode(&item).ok().map(|entry| entry.hash());
+                        self.notice(Notice::InvalidEntry {
+                            hash,
+                            error: code.name(),
+                        });
+                    } else {
+                        self.set_error(code.name(), Some(code), None);
+                    }
+                }
+            }
+        }
+        for entry in again_entries.into_iter().rev() {
+            self.outbox_entries.push_front(entry);
+        }
+        for grant in again_grants.into_iter().rev() {
+            self.outbox_grants.push_front(grant);
+        }
+        if wait > 0 {
+            // Only the outbox waits: fetching goes on.
+            self.append_after = self.append_after.max(now.saturating_add(wait));
+        }
+        self.keep_outbox(out);
+    }
+
+    /// The next request of the exchange, if any is due and none is in flight (7.4, 7.5): heads,
+    /// then entries and grants to send, entries, grants and batches to fetch, then own batches
+    /// to send. `None` when nothing is due: the exchange ends.
+    pub(crate) fn next_request(&mut self, now: u64) -> Option<(Body, Requested)> {
+        if self.session != Session::Open || self.in_flight {
+            return None;
+        }
+        if now < self.hold {
+            return None;
+        }
+        self.hold = 0;
+        let request = self.choose_request(now);
+        match &request {
+            Some(_) => {
+                self.in_flight = true;
+                self.exchanging = true;
+            }
+            None if self.exchanging => {
+                // The exchange ended: entries kept aside count it (6.2). An error the device
+                // was to retry is over when nothing waits for its retry.
+                self.exchanging = false;
+                self.last_exchange = Some(now);
+                self.list.end_exchange();
+                if self.blocked.is_empty()
+                    && self.put_after == 0
+                    && self.append_after == 0
+                    && self.error.is_some_and(|error| error.retry_at.is_some())
+                {
+                    self.error = None;
+                }
+            }
+            None => {}
+        }
+        request
+    }
+
+    fn choose_request(&mut self, now: u64) -> Option<(Body, Requested)> {
+        let sync_id = self.sync_id;
+        if self.heads_due {
+            self.heads_due = false;
+            let body = Body::GetHeads {
+                sync_ids: vec![sync_id],
+            };
+            return Some((body, Requested::Heads));
+        }
+        if (!self.outbox_entries.is_empty() || !self.outbox_grants.is_empty())
+            && now >= self.append_after
+        {
+            self.append_after = 0;
+            return Some(self.append_request());
+        }
+        if self.entries_due {
+            let heads = self
+                .list
+                .state()
+                .heads()
+                .iter()
+                .take(MAX_FETCH_HASHES)
+                .copied()
+                .collect();
+            let want = self
+                .list
+                .missing_parents()
+                .into_iter()
+                .take(MAX_FETCH_HASHES)
+                .collect();
+            let body = Body::FetchEntries {
+                sync_id,
+                heads,
+                want,
+            };
+            return Some((body, Requested::Entries));
+        }
+        if self.grants_due && self.lacks_a_key() {
+            let have = self.grants_seen.iter().copied().collect();
+            return Some((Body::FetchGrants { sync_id, have }, Requested::Grants));
+        }
+        self.grants_due = false;
+        if self.batches_due
+            && let Some(request) = self.fetch_batches()
+        {
+            return Some(request);
+        }
+        // Kept until its reply is judged, so a lost reply asks again.
+        if let Some(&(device_id, number)) = self.conflicts.first() {
+            return Some(self.conflict_request(device_id, number));
+        }
+        if now >= self.put_after {
+            self.put_after = 0;
+            self.blocked.retain(|_, until| *until > now);
+            return self.put_request();
+        }
+        None
+    }
+
+    fn append_request(&self) -> (Body, Requested) {
+        let entries: Vec<Vec<u8>> = self
+            .outbox_entries
+            .iter()
+            .take(MAX_APPEND_ENTRIES)
+            .cloned()
+            .collect();
+        let grants: Vec<Vec<u8>> = self
+            .outbox_grants
+            .iter()
+            .take(MAX_APPEND_GRANTS)
+            .cloned()
+            .collect();
+        let requested = Requested::Append {
+            entries: entries.len(),
+            grants: grants.len(),
+        };
+        let body = Body::AppendEntries {
+            sync_id: self.sync_id,
+            entries,
+            grants,
+        };
+        (body, requested)
+    }
+
+    /// A `fetchBatches` with what is left of `catchUpMemory`. When the memory is taken by
+    /// transactions the core held back, the highest of their batches are dropped to make room
+    /// (fetched again later); and while other device ids have batches to fetch, the stalled
+    /// ones are left out, as their transactions wait for those batches.
+    fn fetch_batches(&mut self) -> Option<(Body, Requested)> {
+        if self.room() == 0 {
+            let memory = self.options.catch_up_memory;
+            self.drop_held_back(memory - memory / 4);
+        }
+        let room = self.room();
+        if room == 0 {
+            return None;
+        }
+        let mut since = self.fetched.clone();
+        if let Some(relay) = &self.relay {
+            let others_due = relay.batch_heads.iter().any(|(id, &n)| {
+                !self.stalled.contains(id) && n > self.fetched.get(id).copied().unwrap_or(0)
+            });
+            if others_due {
+                for id in &self.stalled {
+                    if let Some(&head) = relay.batch_heads.get(id) {
+                        let at = since.entry(*id).or_insert(0);
+                        *at = (*at).max(head);
+                    }
+                }
+            }
+        }
+        let body = Body::FetchBatches {
+            sync_id: self.sync_id,
+            since,
+            max_bytes: room,
+        };
+        Some((body, Requested::Batches))
+    }
+
+    /// Whether the list holds an epoch entry whose key this device lacks.
+    fn lacks_a_key(&self) -> bool {
+        (1..=self.list.state().highest_epoch()).any(|epoch| {
+            self.keys
+                .lacks_one_of(epoch, &self.list.epoch_key_checks(epoch))
+        })
+    }
+
+    /// The bytes of batches to ask for: what is left of `catchUpMemory`, at most 4 MiB.
+    fn room(&self) -> u64 {
+        let used = self.memory_used();
+        let left = self.options.catch_up_memory.saturating_sub(used);
+        u64::try_from(left).unwrap_or(u64::MAX).min(MAX_FETCH_BYTES)
+    }
+
+    /// The reply to a request came: the next one may go.
+    pub(crate) fn reply_came(&mut self) {
+        self.in_flight = false;
+    }
+
+    /// When the database wants to be woken: the end of the batching window, or, while logged
+    /// in, the time requests or `putBatches` may go again.
+    pub(crate) fn wakes_at(&self) -> Option<u64> {
+        let open = self.session == Session::Open;
+        // Held back while logged in, or before logging in (joining); cleared when the
+        // connection closes.
+        let hold = (self.hold > 0 && self.session != Session::Stopped).then_some(self.hold);
+        let put =
+            (open && self.put_after > 0 && !self.unacked.is_empty()).then_some(self.put_after);
+        let append = (open && self.append_after > 0).then_some(self.append_after);
+        let blocked = self
+            .blocked
+            .values()
+            .copied()
+            .filter(|&until| open && until < u64::MAX)
+            .min();
+        [self.gatherer.wakes_at(), hold, put, append, blocked]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// The database's status for the app (section 15), given the connection's state.
+    pub(crate) fn status(&self, connection: State) -> Status {
+        let state = match self.session {
+            Session::Stopped => State::Stopped,
+            _ if self.target.is_some() && connection != State::Off => State::Joining,
+            Session::Open if self.in_flight || self.exchanging => State::Syncing,
+            Session::Open => State::UpToDate,
+            Session::Closed => connection,
+        };
+        let state_of = self.list.state();
+        let devices = state_of
+            .known_device_ids()
+            .iter()
+            .map(|(fingerprint, ids)| DeviceStatus {
+                fingerprint: *fingerprint,
+                device_ids: ids.iter().copied().collect(),
+                this_device: *fingerprint == self.fingerprint,
+                current: state_of.is_current(fingerprint),
+            })
+            .collect();
+        let pending_down = self.relay.as_ref().map_or(0, |relay| {
+            relay
+                .batch_heads
+                .iter()
+                .map(|(id, &n)| n.saturating_sub(self.fetched.get(id).copied().unwrap_or(0)))
+                .sum()
+        });
+        Status {
+            state,
+            pending_up: self.pending_up(),
+            pending_down,
+            waiting_for: self.waiting_for(),
+            last_exchange: self.last_exchange,
+            error: self.error,
+            notices: self.notices.clone(),
+            devices,
+        }
+    }
+
+    fn waiting_for(&self) -> WaitingFor {
+        let mut device_ids = BTreeSet::new();
+        let mut transactions = 0;
+        for pending in self.pending.values() {
+            for transaction in &pending.transactions {
+                if !self.is_done(transaction) {
+                    transactions += 1;
+                    device_ids.insert(transaction.device_id);
+                }
+            }
+        }
+        WaitingFor {
+            transactions,
+            device_ids: device_ids.into_iter().collect(),
+        }
+    }
+
+    /// After the list changed: notices from its state, batches waiting for an entry or key
+    /// tried again by the caller, grants asked for, own transactions sealed if they waited.
+    fn after_list_change(&mut self) {
+        let state = self.list.state();
+        let removed = state.removed().contains(&self.fingerprint);
+        let (needs_reset, reset_advised) = (state.needs_reset(), state.reset_advised());
+        if removed {
+            self.stop(ErrorCode::DeviceRemoved);
+        }
+        if needs_reset {
+            self.notice(Notice::NeedsReset);
+        }
+        if reset_advised {
+            self.notice(Notice::ResetAdvised);
+        }
+        self.grants_due = true;
+    }
+}
+
+/// The device ids of a `create`, or of a device resuming: at least one, in increasing order.
+fn check_device_ids(ids: &[DeviceId]) -> Result<(), Error> {
+    if ids.is_empty() || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(Error::InvalidValue);
+    }
+    Ok(())
+}

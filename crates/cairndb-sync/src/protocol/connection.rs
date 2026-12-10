@@ -1,0 +1,851 @@
+//! A device's state machine for one relay connection (`spec/sync.md` section 12.1), carrying
+//! every database the device syncs there. It takes [`Event`]s with the time and gives
+//! [`Action`]s: it opens no socket, reads no clock and starts no thread, so every transport
+//! and storage can drive it (ADR 0012, and the flexibility rule of the project).
+//!
+//! The transport is a WebSocket (section 4.2): the relay pushes a `challenge` on opening, and
+//! `heads` and `ping` at any time.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use cairndb_crypto::RandomSource;
+
+use super::codes::{ErrorCode, Handling};
+use super::database::{DatabaseSync, RETRY_LATER, Requested};
+use super::events::{Action, Event, Failed};
+use super::login::login;
+use super::message::{Body, Message, Value};
+use super::options::{SyncOptions, When};
+use super::status::{State as StatusState, Status};
+use crate::device_list::SyncId;
+
+/// A device sends `ping` after this long without sending (4.2).
+const KEEPALIVE: u64 = 25_000;
+/// A connection with nothing from the relay for this long is dead (4.2).
+const DEAD_AFTER: u64 = 60_000;
+/// A request with no reply after this long: the connection is closed and opened again, as the
+/// relay may have lost it.
+const REPLY_TIMEOUT: u64 = 60_000;
+/// How long the first login waits for the challenge the relay pushes on opening before it asks
+/// for one.
+const CHALLENGE_WAIT: u64 = 10_000;
+/// The first backoff, and the one after a connection lasted [`STEADY`] (4.2).
+const FIRST_BACKOFF: u64 = 1_000;
+/// The longest backoff (4.2).
+const MAX_BACKOFF: u64 = 60_000;
+/// A connection that lasted this long resets the backoff (4.2).
+const STEADY: u64 = 60_000;
+/// A challenge's nonce is valid for 60 seconds; one older than this is not used.
+const NONCE_LIFETIME: u64 = 55_000;
+/// The most requests waiting for replies on the connection (section 14).
+const MAX_WAITING_REQUESTS: usize = 32;
+/// The wait before a joining database logs in again after `notDevice` or `unknownDatabase`.
+const JOIN_RETRY: u64 = 5_000;
+/// The longest wait a relay's retry time may set: 24 hours (section 14).
+const MAX_RETRY_WAIT: u64 = 24 * 60 * 60 * 1000;
+
+/// Where the connection is (`spec/sync.md` section 12.1). Each database may also be stopped,
+/// which its [`Status`] says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConnectionState {
+    /// Sync is off.
+    Off,
+    /// The connection is being opened.
+    Connecting,
+    /// Open; a database is logging in.
+    LoggingIn,
+    /// Open; requests of an exchange are in flight.
+    CatchingUp,
+    /// Open; nothing is due.
+    Live,
+    /// Waiting before connecting again.
+    Waiting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Off,
+    Connecting,
+    Open,
+    Waiting,
+}
+
+/// What a request waiting for its reply was: a database's, or the connection's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Request {
+    Database(SyncId, Requested),
+    Challenge,
+    Ping,
+}
+
+/// A device's state machine for one relay: the databases it syncs there, their sessions, and
+/// the connection's keepalive and backoff.
+#[derive(Debug)]
+pub struct Connection {
+    origin: String,
+    options: SyncOptions,
+    phase: Phase,
+    databases: BTreeMap<SyncId, DatabaseSync>,
+    /// Requests waiting for their replies, by id, with the time each was sent.
+    requests: BTreeMap<u32, (Request, u64)>,
+    next_id: u32,
+    nonce: Option<([u8; 32], u64)>,
+    challenge_asked: bool,
+    login_queue: VecDeque<SyncId>,
+    logging_in: Option<SyncId>,
+    creating: BTreeSet<SyncId>,
+    backoff: u64,
+    retry_at: u64,
+    least_retry_at: u64,
+    connected_at: u64,
+    last_sent: u64,
+    last_received: u64,
+    next_heads_at: u64,
+}
+
+impl Connection {
+    /// A machine for the relay at `origin`, off until [`Event::Start`]. The origin is the one
+    /// the login signs (7.1), so it must be in the form of RFC 6454 section 6.2, as the relay
+    /// states its own: `https://` or `http://`, a lowercase host, a port only when not the
+    /// scheme's default, and nothing after it (for example `https://relay.example.org`).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::InvalidValue`] when `options` are not valid or `origin` is not in that
+    /// form.
+    pub fn new(origin: &str, options: SyncOptions) -> Result<Self, crate::Error> {
+        options.check()?;
+        if !is_serialized_origin(origin) {
+            return Err(crate::Error::InvalidValue);
+        }
+        Ok(Self {
+            origin: origin.to_owned(),
+            options,
+            phase: Phase::Off,
+            databases: BTreeMap::new(),
+            requests: BTreeMap::new(),
+            next_id: 1,
+            nonce: None,
+            challenge_asked: false,
+            login_queue: VecDeque::new(),
+            logging_in: None,
+            creating: BTreeSet::new(),
+            backoff: FIRST_BACKOFF,
+            retry_at: 0,
+            least_retry_at: 0,
+            connected_at: 0,
+            last_sent: 0,
+            last_received: 0,
+            next_heads_at: 0,
+        })
+    }
+
+    /// Adds a database to sync on this connection. It logs in (or is created) at the next
+    /// chance.
+    pub fn add(&mut self, database: DatabaseSync) {
+        self.databases.insert(database.sync_id(), database);
+    }
+
+    /// A database synced on this connection.
+    #[must_use]
+    pub fn database(&self, sync_id: &SyncId) -> Option<&DatabaseSync> {
+        self.databases.get(sync_id)
+    }
+
+    /// Where the connection is.
+    #[must_use]
+    pub fn state(&self) -> ConnectionState {
+        match self.phase {
+            Phase::Off => ConnectionState::Off,
+            Phase::Connecting => ConnectionState::Connecting,
+            Phase::Waiting => ConnectionState::Waiting,
+            Phase::Open if self.logging_in.is_some() || !self.login_queue.is_empty() => {
+                ConnectionState::LoggingIn
+            }
+            Phase::Open
+                if self
+                    .requests
+                    .values()
+                    .any(|(r, _)| matches!(r, Request::Database(..))) =>
+            {
+                ConnectionState::CatchingUp
+            }
+            Phase::Open => ConnectionState::Live,
+        }
+    }
+
+    /// The sync status of a database (section 15).
+    #[must_use]
+    pub fn status(&self, sync_id: &SyncId) -> Option<Status> {
+        let connection = match self.state() {
+            ConnectionState::Off => StatusState::Off,
+            ConnectionState::Connecting | ConnectionState::LoggingIn => StatusState::Connecting,
+            ConnectionState::Waiting => StatusState::Waiting,
+            ConnectionState::CatchingUp | ConnectionState::Live => StatusState::Syncing,
+        };
+        self.databases.get(sync_id).map(|db| db.status(connection))
+    }
+
+    /// When the caller should give [`Event::Timer`]: the next keepalive, deadline, retry,
+    /// batching window or interval. `None` when nothing is timed.
+    #[must_use]
+    pub fn wakes_at(&self) -> Option<u64> {
+        let connection = match self.phase {
+            Phase::Waiting => vec![self.retry_at],
+            Phase::Open => {
+                let mut times = vec![
+                    self.last_sent.saturating_add(KEEPALIVE),
+                    self.last_received.saturating_add(DEAD_AFTER),
+                ];
+                if let Some(oldest) = self.requests.values().map(|&(_, at)| at).min() {
+                    times.push(oldest.saturating_add(REPLY_TIMEOUT));
+                }
+                if self.challenge_asked && !self.challenge_in_flight() {
+                    times.push(self.connected_at.saturating_add(CHALLENGE_WAIT));
+                }
+                if self.options.when == When::Interval {
+                    times.push(self.next_heads_at);
+                }
+                times
+            }
+            Phase::Off | Phase::Connecting => Vec::new(),
+        };
+        let databases = self.databases.values().filter_map(DatabaseSync::wakes_at);
+        connection.into_iter().chain(databases).min()
+    }
+
+    /// Takes in one event at `now` (milliseconds) and returns what the caller does, in order.
+    ///
+    /// # Errors
+    ///
+    /// [`Failed`] when the random source has no random bytes to give (for a login, a
+    /// signature or a seal): it holds the actions of the event up to that point, which the
+    /// caller still carries out. The machine's state is whole, and the step that failed is
+    /// tried again at the next event.
+    pub fn handle<R: RandomSource + ?Sized>(
+        &mut self,
+        event: Event<'_>,
+        now: u64,
+        random: &R,
+    ) -> Result<Vec<Action>, Failed<R::Error>> {
+        let mut out = Vec::new();
+        for db in self.databases.values_mut() {
+            out.extend(db.take_queued());
+        }
+        match self.take_event(event, now, random, &mut out) {
+            Ok(()) => Ok(out),
+            Err(error) => Err(Failed {
+                actions: out,
+                error,
+            }),
+        }
+    }
+
+    fn take_event<R: RandomSource + ?Sized>(
+        &mut self,
+        event: Event<'_>,
+        now: u64,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) -> Result<(), R::Error> {
+        match event {
+            Event::Start => {
+                if self.phase == Phase::Off {
+                    self.connect(out);
+                }
+            }
+            Event::Stop => {
+                if matches!(self.phase, Phase::Open | Phase::Connecting) {
+                    out.push(Action::Close);
+                }
+                self.forget_connection();
+                self.phase = Phase::Off;
+            }
+            Event::Connected => {
+                if self.phase == Phase::Connecting {
+                    self.opened(now);
+                }
+            }
+            Event::Closed => self.closed(now, random),
+            Event::Received(bytes) => {
+                if self.phase == Phase::Open {
+                    self.last_received = now;
+                    self.received(bytes, now, random, out);
+                }
+            }
+            Event::Timer => {}
+            Event::Transactions {
+                sync_id,
+                transactions,
+            } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.own_transactions(transactions, now, random, out)?;
+                }
+            }
+            Event::Applied {
+                sync_id,
+                version_vector,
+                refused,
+            } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.applied(version_vector, &refused, out);
+                }
+            }
+            Event::Flush { sync_id } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.poll_window(now, true, random, out)?;
+                }
+            }
+            Event::SyncNow => {
+                for db in self.databases.values_mut() {
+                    db.sync_now();
+                }
+                if self.phase == Phase::Waiting {
+                    self.connect(out);
+                }
+            }
+            Event::ClearNotices { sync_id } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.clear_notices();
+                }
+            }
+            Event::AppendEntries {
+                sync_id,
+                entries,
+                grants,
+            } => {
+                if let Some(db) = self.databases.get_mut(&sync_id)
+                    && let Err(error) = db.append(entries, grants, out)
+                {
+                    db.set_error(error.name(), None, None);
+                }
+            }
+        }
+        self.tick(now, random, out)?;
+        self.pump(now, random, out)
+    }
+
+    fn connect(&mut self, out: &mut Vec<Action>) {
+        self.phase = Phase::Connecting;
+        out.push(Action::Connect);
+    }
+
+    fn opened(&mut self, now: u64) {
+        self.phase = Phase::Open;
+        // The relay sends a challenge on opening a WebSocket (4.2): the first login waits for
+        // it, for a while, rather than asking for another.
+        self.challenge_asked = true;
+        self.connected_at = now;
+        self.last_sent = now;
+        self.last_received = now;
+        self.next_heads_at = now.saturating_add(self.options.interval);
+    }
+
+    /// The connection closed: requests in flight are lost; the machine waits a random time up
+    /// to the backoff, at least what the relay asked, and connects again (4.2). Without random
+    /// bytes it waits the whole backoff.
+    fn closed<R: RandomSource + ?Sized>(&mut self, now: u64, random: &R) {
+        if !matches!(self.phase, Phase::Open | Phase::Connecting) {
+            return;
+        }
+        if self.phase == Phase::Open && now.saturating_sub(self.connected_at) >= STEADY {
+            self.backoff = FIRST_BACKOFF;
+        }
+        let mut bytes = [0; 8];
+        let wait = match random.fill_random(&mut bytes) {
+            Ok(()) => u64::from_le_bytes(bytes) % (self.backoff + 1),
+            Err(_) => self.backoff,
+        };
+        self.retry_at = now.saturating_add(wait).max(self.least_retry_at);
+        self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
+        self.forget_connection();
+        self.phase = Phase::Waiting;
+    }
+
+    fn forget_connection(&mut self) {
+        self.requests.clear();
+        self.nonce = None;
+        self.challenge_asked = false;
+        self.login_queue.clear();
+        self.logging_in = None;
+        self.creating.clear();
+        for db in self.databases.values_mut() {
+            db.connection_closed();
+        }
+    }
+
+    /// Closes the connection after a fault, and waits before connecting again.
+    fn fail<R: RandomSource + ?Sized>(&mut self, now: u64, random: &R, out: &mut Vec<Action>) {
+        out.push(Action::Close);
+        self.closed(now, random);
+    }
+
+    fn challenge_in_flight(&self) -> bool {
+        self.requests
+            .values()
+            .any(|(r, _)| matches!(r, Request::Challenge))
+    }
+
+    /// Timers: connecting again after the backoff, keepalive, a dead connection or a reply
+    /// that never came, the pushed challenge that never came, the batching windows, and the
+    /// interval.
+    fn tick<R: RandomSource + ?Sized>(
+        &mut self,
+        now: u64,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) -> Result<(), R::Error> {
+        for db in self.databases.values_mut() {
+            db.poll_window(now, false, random, out)?;
+        }
+        let timed_out = self
+            .requests
+            .values()
+            .any(|&(_, at)| now >= at.saturating_add(REPLY_TIMEOUT));
+        match self.phase {
+            Phase::Waiting if now >= self.retry_at => self.connect(out),
+            Phase::Open if now >= self.last_received.saturating_add(DEAD_AFTER) || timed_out => {
+                self.fail(now, random, out);
+            }
+            Phase::Open => {
+                if self.challenge_asked
+                    && !self.challenge_in_flight()
+                    && now >= self.connected_at.saturating_add(CHALLENGE_WAIT)
+                {
+                    self.send(Body::GetChallenge, Request::Challenge, now, out);
+                }
+                if now >= self.last_sent.saturating_add(KEEPALIVE) {
+                    self.send(Body::Ping, Request::Ping, now, out);
+                }
+                if self.options.when == When::Interval && now >= self.next_heads_at {
+                    self.next_heads_at = now.saturating_add(self.options.interval);
+                    for db in self.databases.values_mut() {
+                        db.ask_for_heads();
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Sends what is due: `createDatabase` for new databases, logins, and each open
+    /// database's next request.
+    fn pump<R: RandomSource + ?Sized>(
+        &mut self,
+        now: u64,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) -> Result<(), R::Error> {
+        if self.phase != Phase::Open {
+            return Ok(());
+        }
+        let mut creates = Vec::new();
+        for (sync_id, db) in &self.databases {
+            if let Some(body) = db.create_request() {
+                if !self.creating.contains(sync_id) && db.wants_create(now) {
+                    creates.push((*sync_id, body));
+                }
+            } else if db.wants_login(now)
+                && self.logging_in != Some(*sync_id)
+                && !self.login_queue.contains(sync_id)
+            {
+                self.login_queue.push_back(*sync_id);
+            }
+        }
+        for (sync_id, body) in creates {
+            self.creating.insert(sync_id);
+            self.send(
+                body,
+                Request::Database(sync_id, Requested::Create),
+                now,
+                out,
+            );
+        }
+        self.try_login(now, random, out)?;
+        let ids: Vec<SyncId> = self.databases.keys().copied().collect();
+        for sync_id in ids {
+            if self.requests.len() >= MAX_WAITING_REQUESTS {
+                break;
+            }
+            let db = self.databases.get_mut(&sync_id).expect("listed");
+            db.seal(random, out)?;
+            if let Some((body, requested)) = db.next_request(now) {
+                self.send(body, Request::Database(sync_id, requested), now, out);
+            }
+        }
+        Ok(())
+    }
+
+    /// Logs the next database in, with the challenge's nonce, or asks for a fresh challenge:
+    /// one login per nonce (7.1).
+    fn try_login<R: RandomSource + ?Sized>(
+        &mut self,
+        now: u64,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) -> Result<(), R::Error> {
+        if self.logging_in.is_some() {
+            return Ok(());
+        }
+        let Some(&sync_id) = self.login_queue.front() else {
+            return Ok(());
+        };
+        // A connection has one nonce at a time, and `getChallenge` replaces it: while one is
+        // asked for, the nonce held may be stale already.
+        if self.challenge_asked {
+            return Ok(());
+        }
+        match self.nonce {
+            Some((nonce, at)) if now.saturating_sub(at) < NONCE_LIFETIME => {
+                let db = &self.databases[&sync_id];
+                let body = login(db.device_keys(), &self.origin, &nonce, sync_id, random)?;
+                self.nonce = None;
+                self.login_queue.pop_front();
+                self.logging_in = Some(sync_id);
+                self.send(body, Request::Database(sync_id, Requested::Login), now, out);
+            }
+            _ => {
+                self.nonce = None;
+                self.challenge_asked = true;
+                self.send(Body::GetChallenge, Request::Challenge, now, out);
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, body: Body, request: Request, now: u64, out: &mut Vec<Action>) {
+        let id = self.request_id();
+        self.requests.insert(id, (request, now));
+        out.push(Action::Send(Message::new(id, body).encode()));
+        self.last_sent = now;
+    }
+
+    /// A request id not used by a request still waiting: from 1 to 2³² − 1.
+    fn request_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_id;
+            self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+            if !self.requests.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    /// A message from the relay.
+    fn received<R: RandomSource + ?Sized>(
+        &mut self,
+        bytes: &[u8],
+        now: u64,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) {
+        let Ok(Message { request_id, body }) = Message::decode(bytes) else {
+            return self.fail(now, random, out);
+        };
+        // A `ping` from the relay carries the relay's own id, which may equal one of the
+        // device's (5.1): it is echoed and matches no request.
+        if body == Body::Ping {
+            out.push(Action::Send(Message::new(request_id, Body::Pong).encode()));
+            self.last_sent = now;
+            return;
+        }
+        let request = if request_id == 0 {
+            None
+        } else {
+            self.requests
+                .remove(&request_id)
+                .map(|(request, _)| request)
+        };
+        match (request, body) {
+            (request @ (None | Some(Request::Challenge)), Body::Challenge { version, nonce }) => {
+                if version != 1 {
+                    return self.fail(now, random, out);
+                }
+                // A challenge pushed while the device's own `getChallenge` waits is replaced
+                // by its reply: the device logs in only after that (7.1).
+                if request.is_some() || !self.challenge_in_flight() {
+                    self.challenge_asked = false;
+                }
+                self.nonce = Some((nonce, now));
+            }
+            (None, Body::Heads { databases }) => {
+                // A push starts an exchange only in `live` mode; otherwise the heads count
+                // for the status, and the interval or the app starts the exchange.
+                let live = self.options.when == When::Live;
+                for heads in databases {
+                    if let Some(db) = self.databases.get_mut(&heads.sync_id) {
+                        db.on_heads(heads, live);
+                    }
+                }
+            }
+            (None, Body::Goodbye { retry_after, .. }) => {
+                self.least_retry_at = now.saturating_add(retry_after.min(MAX_RETRY_WAIT));
+                self.fail(now, random, out);
+            }
+            (Some(Request::Database(sync_id, requested)), body) => {
+                self.reply(sync_id, requested, body, now, random, out);
+            }
+            // A pong, a reply to a request no longer waiting (sent before a login again), or
+            // a push this version does not expect: nothing to do.
+            (Some(Request::Ping), Body::Pong) | (None, _) => {}
+            // A reply of the wrong type for its request.
+            (Some(_), _) => self.fail(now, random, out),
+        }
+    }
+
+    /// A reply to a database's request.
+    fn reply<R: RandomSource + ?Sized>(
+        &mut self,
+        sync_id: SyncId,
+        requested: Requested,
+        body: Body,
+        now: u64,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(db) = self.databases.get_mut(&sync_id) else {
+            return;
+        };
+        if !matches!(requested, Requested::Create | Requested::Login) {
+            db.reply_came();
+        }
+        match (requested, body) {
+            (Requested::Create, Body::Ok) => {
+                db.created(out);
+                self.creating.remove(&sync_id);
+            }
+            (Requested::Create, Body::Error { code, .. })
+                if code == ErrorCode::DatabaseExists.code() =>
+            {
+                // Stored by an earlier request whose reply was lost; the login tells.
+                db.created(out);
+                self.creating.remove(&sync_id);
+            }
+            (Requested::Login, Body::LoginResult { results, .. }) => {
+                self.logging_in = None;
+                match results.get(&sync_id) {
+                    Some(0) => db.logged_in(),
+                    Some(&code) => self.login_failed(sync_id, code, now, random, out),
+                    None => self.fail(now, random, out),
+                }
+            }
+            (Requested::Login, Body::Error { code, .. }) => {
+                self.logging_in = None;
+                self.login_failed(sync_id, code, now, random, out);
+            }
+            (Requested::Heads, Body::Heads { databases }) => {
+                for heads in databases {
+                    if heads.sync_id == sync_id {
+                        db.on_heads(heads, true);
+                    }
+                }
+            }
+            (Requested::Append { entries, grants }, Body::Results { results })
+                if results.len() == entries + grants =>
+            {
+                db.appended(entries, grants, &results, now, out);
+            }
+            (
+                Requested::Entries,
+                Body::Entries {
+                    sync_id: id,
+                    entries,
+                    more,
+                },
+            ) if id == sync_id => db.on_entries(&entries, more, out),
+            (
+                Requested::Grants,
+                Body::Grants {
+                    sync_id: id,
+                    grants,
+                    more,
+                },
+            ) if id == sync_id => db.on_grants(&grants, more, out),
+            (
+                Requested::Batches,
+                Body::Batches {
+                    sync_id: id,
+                    batches,
+                    more,
+                },
+            ) if id == sync_id => db.on_batches(batches, more, out),
+            (Requested::Put(sent), Body::Results { results }) if results.len() == sent.len() => {
+                db.on_put_results(&sent, &results, now, out);
+            }
+            (
+                Requested::Conflict(device_id, number),
+                Body::Batches {
+                    sync_id: id,
+                    batches,
+                    ..
+                },
+            ) if id == sync_id => db.on_conflict_batches(device_id, number, &batches, now, out),
+            (requested, Body::Error { code, value }) => {
+                match requested {
+                    // Sent again by `pump` once the hold is over.
+                    Requested::Create => {
+                        self.creating.remove(&sync_id);
+                    }
+                    // Asked again after the hold: nothing else would ask.
+                    Requested::Heads => db.ask_for_heads(),
+                    _ => {}
+                }
+                self.request_failed(sync_id, code, &value, now, random, out);
+            }
+            _ => self.fail(now, random, out),
+        }
+    }
+
+    /// A login refused for one database (7.1): `notDevice` and `unknownDatabase` while joining
+    /// are tried again a little later, by that database alone (the partner's `createDatabase`
+    /// or entry may not be stored yet);
+    /// codes to log in again or retry close the connection and wait; other codes stop the
+    /// database until the app asks again.
+    fn login_failed<R: RandomSource + ?Sized>(
+        &mut self,
+        sync_id: SyncId,
+        code: u64,
+        now: u64,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) {
+        let code = ErrorCode::from_code(code).unwrap_or(ErrorCode::Internal);
+        let db = self
+            .databases
+            .get_mut(&sync_id)
+            .expect("a database's request");
+        if matches!(code, ErrorCode::NotDevice | ErrorCode::UnknownDatabase) && db.is_joining() {
+            // Only this database waits: the connection, shared with others, stays open.
+            let retry_at = now.saturating_add(JOIN_RETRY);
+            db.hold_until(retry_at);
+            db.set_error(code.name(), Some(code), Some(retry_at));
+            return;
+        }
+        match code.handling() {
+            Handling::Login | Handling::Retry => {
+                self.fail(now, random, out);
+                let retry_at = self.retry_at;
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.set_error(code.name(), Some(code), Some(retry_at));
+                }
+            }
+            _ => db.stop(code),
+        }
+    }
+
+    /// An `error` reply to a database's request (section 13). `unauthenticated` and
+    /// `sessionExpired` log in again; a retry code holds that database back for the time given
+    /// (the connection, shared with other databases, stays open); a code to fix, or to report
+    /// for one item, holds it back and tries again later; a code that is about the whole
+    /// database stops it until the app asks again.
+    fn request_failed<R: RandomSource + ?Sized>(
+        &mut self,
+        sync_id: SyncId,
+        code: u64,
+        value: &Value,
+        now: u64,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) {
+        let code = ErrorCode::from_code(code).unwrap_or(ErrorCode::Internal);
+        if code.handling() == Handling::Login {
+            return self.fail(now, random, out);
+        }
+        let Some(db) = self.databases.get_mut(&sync_id) else {
+            return;
+        };
+        let wait = match (code.handling(), value) {
+            (Handling::Retry, Value::Uint(wait)) => (*wait).clamp(1, MAX_RETRY_WAIT),
+            _ => RETRY_LATER,
+        };
+        if stops_the_database(code) {
+            db.stop(code);
+        } else {
+            let until = now.saturating_add(wait);
+            db.hold_until(until);
+            db.set_error(code.name(), Some(code), Some(until));
+        }
+    }
+}
+
+/// Whether `origin` is an origin as RFC 6454 section 6.2 serialises it: scheme, lowercase
+/// host, a port that is not the scheme's default, and no path.
+fn is_serialized_origin(origin: &str) -> bool {
+    let (rest, default_port) = if let Some(rest) = origin.strip_prefix("https://") {
+        (rest, "443")
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        (rest, "80")
+    } else {
+        return false;
+    };
+    // An IPv6 host is in brackets, and holds colons of its own.
+    let (host, port) = if rest.starts_with('[') {
+        let Some(close) = rest.find(']') else {
+            return false;
+        };
+        let (host, after) = rest.split_at(close + 1);
+        match after.strip_prefix(':') {
+            Some(port) => (host, Some(port)),
+            None if after.is_empty() => (host, None),
+            None => return false,
+        }
+    } else {
+        match rest.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (rest, None),
+        }
+    };
+    let port_ok = port.is_none_or(|port| {
+        port != default_port && !port.starts_with('0') && port.parse::<u16>().is_ok()
+    });
+    let host_ok = !host.is_empty()
+        && host.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'.' | b'-' | b'[' | b']' | b':')
+        });
+    host_ok && port_ok
+}
+
+#[cfg(test)]
+#[test]
+fn origins_must_be_serialised() {
+    for good in [
+        "https://relay.example.org",
+        "http://localhost:8080",
+        "https://[::1]:8443",
+        "https://10.0.0.1",
+    ] {
+        assert!(is_serialized_origin(good), "{good}");
+    }
+    for bad in [
+        "https://Relay.example.org",
+        "https://relay.example.org/",
+        "https://relay.example.org:443",
+        "http://relay.example.org:80",
+        "wss://relay.example.org",
+        "https://",
+        "https://relay.example.org:x",
+        "https://relay.example.org:080",
+    ] {
+        assert!(!is_serialized_origin(bad), "{bad}");
+    }
+}
+
+/// Whether an error is about the database as a whole, not one request or item: the device
+/// cannot go on with it until the app changes something (section 13, "report").
+fn stops_the_database(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::BadLogin
+            | ErrorCode::NotDevice
+            | ErrorCode::DeviceRemoved
+            | ErrorCode::UnknownDatabase
+            | ErrorCode::AdmissionRefused
+            | ErrorCode::QuotaExceeded
+            | ErrorCode::UnsupportedVersion
+            | ErrorCode::UnsupportedSuite
+    )
+}

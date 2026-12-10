@@ -282,7 +282,7 @@ A device also keeps every entry it has held; a relay that later serves fewer can
 
 ### 7.1 Logging in
 
-1. The relay sends `challenge` with a fresh random `nonce` (on a WebSocket, at once; over HTTPS, in reply to `getChallenge`). A nonce is valid for 60 seconds and for one `login`.
+1. The relay sends `challenge` with a fresh random `nonce` (on a WebSocket, at once; over HTTPS, in reply to `getChallenge`). A nonce is valid for 60 seconds and for one `login`. A connection has one nonce at a time, and a `getChallenge` replaces it: a `login` does not name its nonce, so the relay checks it against the last one it sent. A device therefore logs in with the nonce of the last `challenge` it received, and not while its own `getChallenge` waits for its reply.
 2. The device sends `login` with a fresh random `clientNonce`, its fingerprint as `signer` (or the identity's), the sync ids it opens (sorted; exactly one for a device, at most 256 for the identity), the suite of its signature, and a hybrid signature over
 
    `"cairndb/s1/login" || 0x00 || suite (u16) || SHA-256(origin) || nonce || clientNonce || signer || SHA-256(CBOR of syncIds)`
@@ -593,7 +593,7 @@ The documentation states these limits plainly:
 |---|---|---|
 | `off` | Sync is off or paused for every database here | `connecting` when the app starts sync |
 | `connecting` | Opening the WebSocket (or, for HTTPS and stores, the first request) | `loggingIn`; `waiting` on failure |
-| `loggingIn` | `challenge`, `login` (7.1) | `catchingUp`; `waiting` on a network failure; per database `stopped` on `notDevice`, `deviceRemoved`, `badLogin`, `unknownDatabase` |
+| `loggingIn` | `challenge`, `login` (7.1) | `catchingUp`; `waiting` on a network failure; per database, retried a little later on `notDevice` or `unknownDatabase` while joining (section 13), and `stopped` on `notDevice`, `deviceRemoved`, `badLogin`, `unknownDatabase` otherwise |
 | `catchingUp` | For each database: entries and grants, batches while `more`, taking in, then sending what waits (7.4 to 7.6) | `live` when nothing is due; `waiting` on failure |
 | `live` | Waiting for `heads` (or the timer), the batching window, or the app; each runs the steps of `catchingUp` for that database | `catchingUp`; `waiting` on failure; `off` when the app stops |
 | `waiting` | Backoff (4.2) before connecting again; with no network, until the platform says it is back | `connecting` |
@@ -622,7 +622,7 @@ Each error has a code, a name, the `value` it carries, and what a device does ab
 | 4 | `badLogin` | null | The login signature does not check | report |
 | 5 | `notDevice` | null | The signer is not a device of the database | retry while joining (9.1); report otherwise |
 | 6 | `deviceRemoved` | null | The signer was removed | report: this device is removed |
-| 7 | `unknownDatabase` | null | No database has this sync id | report |
+| 7 | `unknownDatabase` | null | No database has this sync id | retry while joining (the partner's `createDatabase` may not have reached the relay yet); report otherwise |
 | 8 | `databaseExists` | null | `createDatabase` for a sync id in use | report (a new sync id is random, so this is a bug) |
 | 9 | `admissionRefused` | null | The relay's admission policy said no | report |
 | 10 | `gap` | uint: number expected | A batch number leaves a gap, or a snapshot's frontier names a batch above what the relay holds (8.4) | fix: send from that number; for a snapshot, take a frontier the relay holds |
@@ -711,6 +711,7 @@ On a removed device, making a pairing code and removing a device fail with `devi
 | `forkSuspected` | the report's device | The relay seems to show this device another history (6.8, 8.1) |
 | `relayFault` | the device id and batch number | The relay answered `conflict` with bytes that no holder of the epoch's key made (7.5); this device keeps its keys and tries again |
 | `quarantined` | how many transactions, why (`removed`, `late`, `schemaMismatch`, `invalidValue`) | Writes were set aside, as storage.md section 5.7 says |
+| `batchRefused` | device id, batch number, the error's name | A batch the relay sent failed the checks of [encryption.md section 9.4](encryption.md#94-taking-in-a-batch); the device does not take it in, and fetches it again at the next exchange |
 | `invalidEntry` | the entry's hash | A device list entry failed its checks |
 | `unsupportedVersion` | — | Another device uses a newer protocol or entry kind; this app needs updating |
 
@@ -733,6 +734,8 @@ Every trade-off is an option with a default ([ADR 0012](../decisions/0012-sync-p
 | `reportInterval` | milliseconds, at least 10,000 | 60,000 |
 | `compaction` | `on`, `off` | `on` |
 | `connection` | `shared` (one per relay), `perDatabase` | `shared` |
+
+In every `when` mode the connection stays open while sync runs, the device's own batches go once sealed, and the app can ask for an exchange (`syncNow`). In `live` a `heads` push starts an exchange; in `interval` the interval does, and in `manual` only the app; there a push only updates the status (section 15).
 
 Relay operator settings (not app options): its public origin (7.1), admission policy, quotas, the snapshot grace period (default 30 days), the race window (default 10 minutes, 6.7), device list entry limits (6.7), rate limits below section 14's, allowed origins for browsers (CORS).
 

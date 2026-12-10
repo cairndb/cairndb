@@ -205,6 +205,56 @@ impl Graph {
         self.all.get_or_init(|| self.compute(&self.everything()))
     }
 
+    /// Whether `maker`, a device, may grant `recipient` the key of `epoch`
+    /// (`spec/encryption.md` section 8.3 step 4): it was current at an entry held that starts
+    /// the epoch; or at an entry that added `recipient`, for an epoch that entry's state had
+    /// started; or, when `missing` (the recipient lacks the epoch's key, so the grant may answer
+    /// its `missing`), it is current now. `None` when the entry the check needs is not held (no
+    /// entry that starts the epoch, or none that adds the recipient): the grant waits for it.
+    pub(crate) fn may_grant(
+        &self,
+        maker: &Fingerprint,
+        recipient: &Fingerprint,
+        epoch: u32,
+        missing: bool,
+    ) -> Option<bool> {
+        let at = |i: usize| self.compute(&self.closure(&[i]));
+        let starts: Vec<usize> = (0..self.held.len())
+            .filter(|&i| self.held[i].node.action.epoch() == Some(epoch))
+            .collect();
+        if starts.is_empty() {
+            return None;
+        }
+        // A maker no held entry added was never current: answered without computing a state
+        // (grant headers are not signed, so a relay can name any maker).
+        if !(0..self.held.len()).any(|i| self.held[i].node.action.added() == Some(maker)) {
+            return Some(false);
+        }
+        if (missing && self.state().is_current(maker))
+            || starts.iter().any(|&i| at(i).is_current(maker))
+        {
+            return Some(true);
+        }
+        let adds: Vec<usize> = (0..self.held.len())
+            .filter(|&i| self.held[i].node.action.added() == Some(recipient))
+            .collect();
+        if adds.is_empty() {
+            // The entry the check needs is not held yet: the grant waits (8.3 step 4).
+            return None;
+        }
+        Some(adds.into_iter().any(|i| {
+            let state = at(i);
+            epoch <= state.highest_epoch() && state.is_current(maker)
+        }))
+    }
+
+    /// Whether a held entry starts `epoch`.
+    pub(crate) fn starts_epoch(&self, epoch: u32) -> bool {
+        self.held
+            .iter()
+            .any(|held| held.node.action.epoch() == Some(epoch))
+    }
+
     /// The state of every entry held, computed in full, for the tests to compare with the state
     /// moved on entry by entry.
     #[cfg(test)]
@@ -723,5 +773,93 @@ impl Marks {
 
     fn has(&self, i: usize) -> bool {
         self.marked.get(i) == Some(&self.walk)
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{Action, Graph, Node, Signer};
+    use crate::device_list::entry::LastBatch;
+
+    fn node(n: u8, parent: Option<u8>, signer: Signer, action: Action) -> Node {
+        Node {
+            hash: [n; 32],
+            number: u64::from(n),
+            parents: parent.map(|p| vec![[p; 32]]).unwrap_or_default(),
+            signer,
+            action,
+        }
+    }
+
+    /// Device 1 creates, adds 2, 2 adds 3, then 1 removes 2 and starts epoch 2.
+    #[test]
+    fn a_maker_must_have_been_current_where_the_grant_counts() {
+        let (one, two, three) = ([1; 32], [2; 32], [3; 32]);
+        let mut graph = Graph::default();
+        let nodes = [
+            node(
+                1,
+                None,
+                Signer::Identity,
+                Action::Create {
+                    device: one,
+                    ids: vec![[1; 16]],
+                },
+            ),
+            node(
+                2,
+                Some(1),
+                Signer::Device(one),
+                Action::AddDevice {
+                    device: two,
+                    ids: vec![[2; 16]],
+                },
+            ),
+            node(
+                3,
+                Some(2),
+                Signer::Device(two),
+                Action::AddDevice {
+                    device: three,
+                    ids: vec![[3; 16]],
+                },
+            ),
+            node(
+                4,
+                Some(3),
+                Signer::Device(one),
+                Action::RemoveDevice {
+                    device: two,
+                    cutoffs: BTreeMap::from([(
+                        [2; 16],
+                        LastBatch {
+                            number: 0,
+                            hash: None,
+                        },
+                    )]),
+                    epoch: Some(2),
+                },
+            ),
+        ];
+        for node in nodes {
+            graph.insert(node, true).expect("authorised");
+        }
+        // Current when epoch 2 started.
+        assert_eq!(graph.may_grant(&one, &three, 2, false), Some(true));
+        // Removed when epoch 2 started, and not current at 3's adding for epoch 2.
+        assert_eq!(graph.may_grant(&two, &three, 2, true), Some(false));
+        // Current when it added 3, for epoch 1: a removed device's grants of its epochs stand.
+        assert_eq!(graph.may_grant(&two, &three, 1, false), Some(true));
+        // Current now: only for a key the recipient lacks (its `missing`).
+        assert_eq!(graph.may_grant(&three, &one, 1, false), Some(false));
+        assert_eq!(graph.may_grant(&three, &one, 1, true), Some(true));
+        // Never in the list.
+        assert_eq!(graph.may_grant(&[9; 32], &one, 1, true), Some(false));
+        // Not current where it counts, and the recipient's add is not held: the grant waits.
+        assert_eq!(graph.may_grant(&two, &[8; 32], 2, false), None);
+        // No entry starts epoch 3 yet: the grant waits.
+        assert_eq!(graph.may_grant(&one, &three, 3, true), None);
     }
 }

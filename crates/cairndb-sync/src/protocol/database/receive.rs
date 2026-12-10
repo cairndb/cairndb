@@ -1,0 +1,570 @@
+//! Taking in what the relay sends (`spec/sync.md` sections 7.4 and 7.6): device list entries,
+//! grants and sealed batches, and the transactions of batches handed to the core until each is
+//! held or refused.
+//!
+//! The core takes a device id's transactions in the order of their write numbers, so a
+//! transaction is held once the core's version vector reaches its last write number: the
+//! caller gives that vector back after each `Apply`, with the places of the transactions the
+//! core refused.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use cairndb_crypto::{GrantHeader, open_grant};
+use sha2::{Digest, Sha256};
+
+use super::DatabaseSync;
+use crate::batch::{Header, Received, Waiting, span, take_in};
+use crate::device_list::{DeviceId, Entry, Hash};
+use crate::error::Error;
+use crate::protocol::events::{Action, QuarantineReason};
+use crate::protocol::status::Notice;
+
+/// The most grants remembered as read, so the `have` of `fetchGrants` stays small: only grants
+/// to this device are remembered, a few per epoch.
+const MAX_GRANTS_SEEN: usize = 16_384;
+
+/// A batch kept until a key or an entry arrives (7.6 step 3).
+#[derive(Debug)]
+pub(super) struct WaitingBatch {
+    object: Vec<u8>,
+    device_id: DeviceId,
+    number: u64,
+}
+
+/// A batch taken in whose transactions the core has not all taken yet.
+#[derive(Debug)]
+pub(super) struct Pending {
+    pub(super) transactions: Vec<PendingTransaction>,
+}
+
+/// One transaction of a pending batch.
+#[derive(Debug)]
+pub(super) struct PendingTransaction {
+    bytes: Vec<u8>,
+    pub(super) device_id: DeviceId,
+    last: u64,
+    refused: bool,
+}
+
+/// What became of a batch given to [`DatabaseSync::take`].
+enum Taking {
+    /// Stored, or held already: the fetched vector may move past it.
+    Kept,
+    /// It failed its checks: the fetched vector stays below it, so it is fetched again later.
+    Refused,
+    /// It waits for a key or an entry.
+    Waits(WaitingBatch),
+}
+
+impl DatabaseSync {
+    /// The relay's `entries`: each taken into the list with the checks of 6.2, stored if kept,
+    /// and a notice for each refused.
+    pub(crate) fn on_entries(&mut self, entries: &[Vec<u8>], more: bool, out: &mut Vec<Action>) {
+        let mut changed = false;
+        for bytes in entries {
+            match self.list.receive(bytes) {
+                Ok(receipt) => {
+                    for hash in &receipt.kept {
+                        if let Some(entry) = self.list.entry(hash) {
+                            out.push(Action::StoreEntry {
+                                sync_id: self.sync_id,
+                                entry: entry.encode(),
+                            });
+                            changed = true;
+                        }
+                    }
+                    for (hash, error) in receipt.refused {
+                        self.refused_entry(Some(hash), error);
+                    }
+                }
+                Err(error) => {
+                    let hash = Entry::decode(bytes).ok().map(|entry| entry.hash());
+                    self.refused_entry(hash, error);
+                }
+            }
+        }
+        self.entries_due = more;
+        if changed {
+            self.after_list_change();
+            self.retry_waiting(out);
+        }
+    }
+
+    fn refused_entry(&mut self, hash: Option<Hash>, error: Error) {
+        if matches!(error, Error::UnsupportedVersion | Error::UnsupportedSuite) {
+            self.notice(Notice::UnsupportedVersion);
+        }
+        self.notice(Notice::InvalidEntry {
+            hash,
+            error: error.name(),
+        });
+    }
+
+    /// The relay's `grants`: each one for this device opened with the checks of
+    /// `spec/encryption.md` section 8.3, and its key kept. Grants to another device are skipped
+    /// and not remembered; a grant whose epoch entry is not in the list yet is not remembered
+    /// either, so it comes again.
+    pub(crate) fn on_grants(&mut self, grants: &[Vec<u8>], more: bool, out: &mut Vec<Action>) {
+        self.take_grants(grants, false, out);
+        self.grants_due = more;
+    }
+
+    /// Opens `grants` to this device. `trusted` grants were stored after they passed the
+    /// maker's check of 8.3 step 4, and only steps 5 to 7 are checked again (at resume).
+    pub(super) fn take_grants(&mut self, grants: &[Vec<u8>], trusted: bool, out: &mut Vec<Action>) {
+        let mut opened = false;
+        let mut answers = BTreeMap::new();
+        for grant in grants {
+            let hash: Hash = Sha256::digest(grant).into();
+            if self.grants_seen.contains(&hash) {
+                continue;
+            }
+            let Ok(header) = GrantHeader::read(grant) else {
+                continue;
+            };
+            if header.sync_id != self.sync_id || header.recipient != self.fingerprint {
+                continue;
+            }
+            let checks = self.list.epoch_key_checks(header.epoch);
+            let missing = self.keys.lacks_one_of(header.epoch, &checks);
+            let allowed = if trusted {
+                // Read before, when it passed step 4: a device removed since still made
+                // valid grants for its epochs (8.3).
+                Some(true)
+            } else {
+                // Each maker and epoch is judged once per reply: the check computes states.
+                *answers
+                    .entry((header.maker, header.epoch, missing))
+                    .or_insert_with(|| {
+                        self.list
+                            .may_grant(&header.maker, &self.fingerprint, header.epoch, missing)
+                    })
+            };
+            match (allowed, self.list.public_keys(&header.maker)) {
+                (None, _) | (Some(true), None) => continue,
+                (Some(true), Some(maker)) if !checks.is_empty() => {
+                    if let Ok((key, _)) = open_grant(grant, &self.device, maker, &checks) {
+                        self.keys.insert(header.epoch, key);
+                        out.push(Action::StoreGrant {
+                            sync_id: self.sync_id,
+                            grant: grant.clone(),
+                        });
+                        opened = true;
+                    }
+                }
+                // A maker that may not give this key (8.3 step 4, `badSignature`), or an epoch
+                // with no entry that is not void: the grant is read and set aside.
+                _ => {}
+            }
+            if self.grants_seen.len() < MAX_GRANTS_SEEN {
+                self.grants_seen.insert(hash);
+            }
+        }
+        if opened {
+            self.retry_waiting(out);
+        }
+    }
+
+    /// The relay's `batches`: each taken in with every check of `spec/encryption.md` 9.4. A
+    /// batch that waits is kept while the waiting batches take at most half of
+    /// `catchUpMemory`, and all held batches at most all of it; beyond that, it and the later
+    /// batches of its device id in this reply are dropped and fetched again. A batch that fails
+    /// its checks stops its device id the same way, and is fetched again at the next exchange.
+    pub(crate) fn on_batches(&mut self, batches: Vec<Vec<u8>>, more: bool, out: &mut Vec<Action>) {
+        let mut dropped: BTreeSet<DeviceId> = BTreeSet::new();
+        for object in batches {
+            let Ok(header) = Header::read(&object) else {
+                continue;
+            };
+            let (device_id, number) = (header.device_id, header.number);
+            if header.sync_id != self.sync_id || dropped.contains(&device_id) {
+                continue;
+            }
+            if self.held.contains_key(&(device_id, number)) || self.is_waiting(device_id, number) {
+                self.advance_fetched(device_id, number);
+                continue;
+            }
+            match self.take(object, &header, out) {
+                Taking::Kept => self.advance_fetched(device_id, number),
+                Taking::Refused => {
+                    dropped.insert(device_id);
+                }
+                Taking::Waits(batch) => {
+                    let size = batch.object.len();
+                    let memory = self.options.catch_up_memory;
+                    if self.memory_used() + size > memory
+                        || self.waiting_bytes() + size > memory / 2
+                    {
+                        dropped.insert(device_id);
+                    } else {
+                        self.waiting.push(batch);
+                        self.advance_fetched(device_id, number);
+                    }
+                }
+            }
+        }
+        self.batches_due = more;
+        self.hand_to_core(out);
+        self.drop_held_back(self.options.catch_up_memory);
+    }
+
+    /// Takes one sealed batch in (9.4); stores it, quarantines it, or keeps its transactions
+    /// for the core.
+    fn take(&mut self, object: Vec<u8>, header: &Header, out: &mut Vec<Action>) -> Taking {
+        let (device_id, number) = (header.device_id, header.number);
+        match take_in(&object, &self.keys, &self.list, &self.held) {
+            Ok(Received::Ready(taken)) => {
+                self.held.insert((device_id, number), taken.link);
+                out.push(Action::StoreBatch {
+                    sync_id: self.sync_id,
+                    device_id,
+                    number,
+                    object,
+                    link: taken.link,
+                });
+                let transactions = taken.batch.into_transactions();
+                if taken.quarantined {
+                    self.notice(Notice::Quarantined {
+                        transactions: transactions.len(),
+                        reason: QuarantineReason::Removed,
+                    });
+                    out.push(Action::Quarantine {
+                        sync_id: self.sync_id,
+                        transactions,
+                        reason: QuarantineReason::Removed,
+                    });
+                    self.mark_done(device_id, number);
+                } else {
+                    let transactions = transactions
+                        .into_iter()
+                        .filter_map(|bytes| {
+                            let span = span(&bytes)?;
+                            Some(PendingTransaction {
+                                device_id: span.device_id,
+                                last: span.last,
+                                refused: false,
+                                bytes,
+                            })
+                        })
+                        .collect();
+                    self.pending
+                        .insert((device_id, number), Pending { transactions });
+                }
+                Taking::Kept
+            }
+            Ok(Received::Waiting(why)) => {
+                match why {
+                    Waiting::Key { .. } => self.grants_due = true,
+                    Waiting::Device { .. } => self.entries_due = true,
+                }
+                Taking::Waits(WaitingBatch {
+                    object,
+                    device_id,
+                    number,
+                })
+            }
+            Err(error) => {
+                self.notice(if error == Error::BrokenChain {
+                    Notice::Equivocation { device_id, number }
+                } else {
+                    Notice::BatchRefused {
+                        device_id,
+                        number,
+                        error: error.name(),
+                    }
+                });
+                Taking::Refused
+            }
+        }
+    }
+
+    /// Tries the waiting batches again, after an entry or a key arrived.
+    pub(super) fn retry_waiting(&mut self, out: &mut Vec<Action>) {
+        let waiting = std::mem::take(&mut self.waiting);
+        let mut any = false;
+        for batch in waiting {
+            let Ok(header) = Header::read(&batch.object) else {
+                continue;
+            };
+            match self.take(batch.object, &header, out) {
+                Taking::Kept => any = true,
+                // Fetched again: the fetched vector moves below it.
+                Taking::Refused => self.lower_fetched(batch.device_id, batch.number),
+                Taking::Waits(batch) => self.waiting.push(batch),
+            }
+        }
+        if any {
+            self.hand_to_core(out);
+        }
+    }
+
+    fn is_waiting(&self, device_id: DeviceId, number: u64) -> bool {
+        self.waiting
+            .iter()
+            .any(|batch| batch.device_id == device_id && batch.number == number)
+    }
+
+    /// Moves the fetched vector past batch `number` of `device_id` if it is the next one, and
+    /// past the batches after it that are stored or waiting.
+    fn advance_fetched(&mut self, device_id: DeviceId, number: u64) {
+        let fetched = self.fetched.entry(device_id).or_insert(0);
+        if number != *fetched + 1 {
+            return;
+        }
+        *fetched = number;
+        let mut next = number + 1;
+        while self.held.contains_key(&(device_id, next))
+            || self
+                .waiting
+                .iter()
+                .any(|b| b.device_id == device_id && b.number == next)
+        {
+            next += 1;
+        }
+        self.fetched.insert(device_id, next - 1);
+    }
+
+    /// Hands the core every transaction of the pending batches that it does not hold yet, as
+    /// one `Apply`, unless one waits for its `Applied`.
+    fn hand_to_core(&mut self, out: &mut Vec<Action>) {
+        if self.applying {
+            self.apply_again = true;
+            return;
+        }
+        let mut handed = Vec::new();
+        let mut transactions = Vec::new();
+        for (&(device_id, number), pending) in &self.pending {
+            for (index, transaction) in pending.transactions.iter().enumerate() {
+                if !self.is_done(transaction) {
+                    handed.push((device_id, number, index));
+                    transactions.push(transaction.bytes.clone());
+                }
+            }
+        }
+        if transactions.is_empty() {
+            self.finish_batches();
+            return;
+        }
+        self.handed = handed;
+        self.applying = true;
+        out.push(Action::Apply {
+            sync_id: self.sync_id,
+            transactions,
+        });
+    }
+
+    /// The core took the last `Apply`: `version_vector` is its version vector now, `refused`
+    /// the places, in that `Apply`, of the transactions it refused. Batches whose every
+    /// transaction is held or refused are processed, and the batch vector moves.
+    pub(crate) fn applied(
+        &mut self,
+        version_vector: BTreeMap<DeviceId, u64>,
+        refused: &[usize],
+        out: &mut Vec<Action>,
+    ) {
+        if !self.applying {
+            return;
+        }
+        self.applying = false;
+        self.core_vector = version_vector;
+        for &place in refused {
+            if let Some(&(device_id, number, index)) = self.handed.get(place)
+                && let Some(transaction) = self
+                    .pending
+                    .get_mut(&(device_id, number))
+                    .and_then(|pending| pending.transactions.get_mut(index))
+            {
+                transaction.refused = true;
+            }
+        }
+        self.handed.clear();
+        self.finish_batches();
+        self.stalled = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.transactions.iter().any(|t| !self.is_done(t)))
+            .map(|(&(device_id, _), _)| device_id)
+            .collect();
+        if std::mem::take(&mut self.apply_again) {
+            self.hand_to_core(out);
+        }
+        self.drop_held_back(self.options.catch_up_memory);
+        if self
+            .relay
+            .as_ref()
+            .is_some_and(|relay| self.relay_has_more(relay))
+        {
+            self.batches_due = true;
+        }
+    }
+
+    fn finish_batches(&mut self) {
+        let finished: Vec<(DeviceId, u64)> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.transactions.iter().all(|t| self.is_done(t)))
+            .map(|(&key, _)| key)
+            .collect();
+        for (device_id, number) in finished {
+            self.pending.remove(&(device_id, number));
+            self.mark_done(device_id, number);
+        }
+        if let Some(target) = &self.target
+            && target
+                .iter()
+                .all(|(id, &n)| self.processed.get(id).copied().unwrap_or(0) >= n)
+        {
+            self.target = None;
+        }
+    }
+
+    /// Whether the core holds the transaction, or refused it.
+    pub(super) fn is_done(&self, transaction: &PendingTransaction) -> bool {
+        transaction.refused
+            || self
+                .core_vector
+                .get(&transaction.device_id)
+                .is_some_and(|&held| held >= transaction.last)
+    }
+
+    /// Batch `number` of `device_id` is processed; the batch vector moves past every processed
+    /// batch that follows it with no hole.
+    pub(super) fn mark_done(&mut self, device_id: DeviceId, number: u64) {
+        self.done.insert((device_id, number));
+        let processed = self.processed.entry(device_id).or_insert(0);
+        while self.done.remove(&(device_id, *processed + 1)) {
+            *processed += 1;
+        }
+    }
+
+    /// The bytes held in memory for batches that wait: kept back for a key or an entry, or
+    /// with transactions the core has not taken yet (7.6 step 3).
+    pub(super) fn memory_used(&self) -> usize {
+        let pending: usize = self
+            .pending
+            .values()
+            .flat_map(|p| &p.transactions)
+            .map(|t| t.bytes.len())
+            .sum();
+        self.waiting_bytes() + pending
+    }
+
+    fn waiting_bytes(&self) -> usize {
+        self.waiting.iter().map(|b| b.object.len()).sum()
+    }
+
+    /// Drops batches held in memory until they take at most `limit` bytes: first those waiting
+    /// for a key or an entry, then those of stalled device ids, then any, the highest numbers
+    /// first. Each is fetched again later with a `since` just below it; the core skips the
+    /// transactions of it that it holds.
+    pub(super) fn drop_held_back(&mut self, limit: usize) {
+        while self.memory_used() > limit {
+            let highest = |batches: &mut dyn Iterator<Item = (DeviceId, u64)>| {
+                batches.max_by_key(|&(_, number)| number)
+            };
+            let waiting = highest(&mut self.waiting.iter().map(|b| (b.device_id, b.number)));
+            let stalled = highest(
+                &mut self
+                    .pending
+                    .keys()
+                    .copied()
+                    .filter(|(id, _)| self.stalled.contains(id)),
+            );
+            let any = highest(&mut self.pending.keys().copied());
+            let (device_id, number) = if let Some(batch) = waiting {
+                self.waiting.retain(|b| (b.device_id, b.number) != batch);
+                batch
+            } else if let Some(batch) = stalled.or(any) {
+                self.pending.remove(&batch);
+                self.held.remove(&batch);
+                batch
+            } else {
+                break;
+            };
+            self.lower_fetched(device_id, number);
+            self.batches_due = true;
+        }
+    }
+
+    /// Batch `number` of `device_id` is to be fetched again: the fetched vector goes below it.
+    fn lower_fetched(&mut self, device_id: DeviceId, number: u64) {
+        let fetched = self.fetched.entry(device_id).or_insert(0);
+        *fetched = (*fetched).min(number.saturating_sub(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    #[cfg(target_family = "wasm")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    use cairndb_crypto::{PrivateKeys, Seeds};
+
+    use super::{Pending, PendingTransaction};
+    use crate::protocol::database::{DatabaseSync, Joining};
+    use crate::protocol::message::{Body, DatabaseHeads};
+    use crate::protocol::options::{MIN_CATCH_UP_MEMORY, SyncOptions};
+    use crate::testing::Counter;
+
+    const STALLED: [u8; 16] = [0xa1; 16];
+    const OTHER: [u8; 16] = [0xb2; 16];
+
+    /// The memory is full of one device id's batches, whose transactions the core held back:
+    /// the fetch drops the highest of them and asks for the other device id's batches first.
+    #[test]
+    fn held_back_batches_give_way_to_the_ones_they_wait_for() {
+        let random = Counter::new();
+        let seeds = Seeds::generate(&random).unwrap();
+        let options = SyncOptions {
+            catch_up_memory: MIN_CATCH_UP_MEMORY,
+            ..SyncOptions::default()
+        };
+        let joining = Joining {
+            sync_id: [9; 16],
+            identity: [1; 32],
+            device: PrivateKeys::from_seeds(&seeds),
+            target: BTreeMap::new(),
+        };
+        let mut sync = DatabaseSync::join(joining, options).unwrap();
+        for number in 1..=4 {
+            let transaction = PendingTransaction {
+                bytes: vec![0; MIN_CATCH_UP_MEMORY / 4],
+                device_id: STALLED,
+                last: number,
+                refused: false,
+            };
+            let pending = Pending {
+                transactions: vec![transaction],
+            };
+            sync.pending.insert((STALLED, number), pending);
+        }
+        sync.fetched.insert(STALLED, 4);
+        sync.stalled.insert(STALLED);
+        sync.relay = Some(DatabaseHeads {
+            sync_id: [9; 16],
+            batch_heads: BTreeMap::from([(STALLED, 9), (OTHER, 3)]),
+            entry_heads: Vec::new(),
+            reports: 0,
+            snapshot: None,
+        });
+        assert_eq!(sync.room(), 0, "the memory is full");
+        let (body, _) = sync.fetch_batches().expect("room was made");
+        let Body::FetchBatches {
+            since, max_bytes, ..
+        } = body
+        else {
+            panic!("fetchBatches");
+        };
+        assert!(max_bytes > 0);
+        assert_eq!(since[&STALLED], 9, "the stalled device id is left out");
+        assert_eq!(since.get(&OTHER), None, "the other's batches come");
+        assert!(
+            !sync.pending.contains_key(&(STALLED, 4)),
+            "the highest dropped"
+        );
+        assert!(sync.pending.contains_key(&(STALLED, 1)));
+        assert_eq!(sync.fetched[&STALLED], 3, "and fetched again later");
+    }
+}

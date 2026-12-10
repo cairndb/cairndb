@@ -11,8 +11,12 @@
 //!   sealing, taking one in with every check of 9.4, and gathering a device's transactions into
 //!   batches by the batching window (7.5).
 //! - [`report`]: reports (8.1) and stability (8.2).
+//! - [`protocol`]: the protocol's messages (section 5) and a device's state machine for one
+//!   relay (12.1): logging in, creating and joining a database, learning what is new, sending
+//!   and taking in batches, with the status (15), options (16) and error codes (13).
 //!
-//! The protocol's messages, compaction, snapshots and the relay come later.
+//! Reports in the protocol, removal, reset, compaction, snapshots, pairing and the relay come
+//! later.
 
 pub mod batch;
 mod cbor;
@@ -20,6 +24,7 @@ pub mod device_list;
 mod error;
 pub mod keys;
 mod padded;
+pub mod protocol;
 pub mod report;
 #[cfg(test)]
 mod testing;

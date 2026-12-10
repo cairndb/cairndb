@@ -1,0 +1,565 @@
+//! Tests of the connection's state machine on its own: the order of creating and logging in,
+//! keepalive, backoff, `goodbye`, refused messages, and the results of `putBatches`. The
+//! property test in `tests/protocol.rs` runs whole devices against a relay.
+
+use std::collections::BTreeMap;
+
+#[cfg(target_family = "wasm")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+use cairndb_crypto::{Key, PrivateKeys, Seeds};
+
+use super::{
+    Action, Body, Connection, ConnectionState, DatabaseHeads, DatabaseSync, Event, Message,
+    NewDatabase, Notice, Outcome, SyncOptions, Value, check_login,
+};
+use crate::batch::test_transaction;
+use crate::testing::Counter;
+
+const ORIGIN: &str = "https://relay.example.org";
+const SYNC_ID: [u8; 16] = [9; 16];
+const DEVICE_ID: [u8; 16] = [0xa1; 16];
+
+/// A connection for one new database, its device's keys, and a random source.
+struct Fixture {
+    random: Counter,
+    connection: Connection,
+    device: PrivateKeys,
+    now: u64,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let random = Counter::new();
+        let identity = PrivateKeys::from_seeds(&Seeds::generate(&random).unwrap());
+        let seeds = Seeds::generate(&random).unwrap();
+        let options = SyncOptions::default();
+        let db = DatabaseSync::create(
+            NewDatabase {
+                sync_id: SYNC_ID,
+                identity: &identity,
+                device: PrivateKeys::from_seeds(&seeds),
+                device_ids: vec![DEVICE_ID],
+                epoch_key: Key::from_bytes([1; 32]),
+                admission: None,
+            },
+            options,
+            &random,
+        )
+        .unwrap();
+        let mut connection = Connection::new(ORIGIN, options).unwrap();
+        connection.add(db);
+        Self {
+            random,
+            connection,
+            device: PrivateKeys::from_seeds(&seeds),
+            now: 1_000_000,
+        }
+    }
+
+    fn handle(&mut self, event: Event<'_>) -> Vec<Action> {
+        self.connection
+            .handle(event, self.now, &self.random)
+            .unwrap()
+    }
+
+    fn receive(&mut self, id: u32, body: Body) -> Vec<Action> {
+        let bytes = Message::new(id, body).encode();
+        self.handle(Event::Received(&bytes))
+    }
+
+    /// Connects, creates the database and logs it in; returns the login's request id.
+    fn logged_in(&mut self) {
+        let start = self.handle(Event::Start);
+        // The `create` and the device's grant are stored first.
+        assert!(matches!(start[0], Action::StoreEntry { .. }));
+        assert!(matches!(start[1], Action::StoreGrant { .. }));
+        assert_eq!(start[2..], [Action::Connect]);
+        let create = sent(&self.handle(Event::Connected));
+        assert!(matches!(create[0].body, Body::CreateDatabase { .. }));
+        let nonce = [5; 32];
+        assert_eq!(
+            sent(&self.receive(0, Body::Challenge { version: 1, nonce })),
+            [],
+            "no login before the database is created"
+        );
+        let created = self.receive(create[0].request_id, Body::Ok);
+        assert!(created.contains(&Action::Created { sync_id: SYNC_ID }));
+        let login = sent(&created);
+        check_login(&login[0].body, ORIGIN, &nonce, self.device.public_keys()).unwrap();
+        let heads = sent(&self.receive(
+            login[0].request_id,
+            Body::LoginResult {
+                token: [0; 32],
+                expires: u64::MAX,
+                results: BTreeMap::from([(SYNC_ID, 0)]),
+            },
+        ));
+        assert!(matches!(heads[0].body, Body::GetHeads { .. }));
+        let heads_reply = self.reply_heads(heads[0].request_id, BTreeMap::new());
+        assert_eq!(sent(&heads_reply), []);
+        assert_eq!(self.connection.state(), ConnectionState::Live);
+    }
+
+    /// Lets `ms` pass in steps, answering the keepalive's pings; returns the other messages
+    /// sent.
+    fn wait(&mut self, ms: u64) -> Vec<Message> {
+        let mut others = Vec::new();
+        let end = self.now + ms;
+        while self.now < end {
+            self.now = (self.now + 20_000).min(end);
+            for message in sent(&self.handle(Event::Timer)) {
+                if message.body == Body::Ping {
+                    self.receive(message.request_id, Body::Pong);
+                } else {
+                    others.push(message);
+                }
+            }
+        }
+        others
+    }
+
+    fn reply_heads(&mut self, id: u32, batch_heads: BTreeMap<[u8; 16], u64>) -> Vec<Action> {
+        let entry_heads = self
+            .connection
+            .database(&SYNC_ID)
+            .unwrap()
+            .device_list()
+            .state()
+            .heads()
+            .iter()
+            .copied()
+            .collect();
+        self.receive(
+            id,
+            Body::Heads {
+                databases: vec![DatabaseHeads {
+                    sync_id: SYNC_ID,
+                    batch_heads,
+                    entry_heads,
+                    reports: 0,
+                    snapshot: None,
+                }],
+            },
+        )
+    }
+}
+
+/// The messages among `actions`.
+fn sent(actions: &[Action]) -> Vec<Message> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Send(bytes) => Some(Message::decode(bytes).unwrap()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_new_database_is_created_then_logged_in() {
+    Fixture::new().logged_in();
+}
+
+#[test]
+fn the_first_login_waits_for_the_pushed_challenge() {
+    let mut f = Fixture::new();
+    f.handle(Event::Start);
+    let create = sent(&f.handle(Event::Connected));
+    // Created before the challenge pushed on opening came: the device waits for it.
+    assert_eq!(sent(&f.receive(create[0].request_id, Body::Ok)), []);
+    let pushed = Body::Challenge {
+        version: 1,
+        nonce: [1; 32],
+    };
+    let login = sent(&f.receive(0, pushed));
+    check_login(&login[0].body, ORIGIN, &[1; 32], f.device.public_keys()).unwrap();
+}
+
+#[test]
+fn a_stale_nonce_is_replaced_with_get_challenge() {
+    let mut f = Fixture::new();
+    f.handle(Event::Start);
+    let create = sent(&f.handle(Event::Connected));
+    let pushed = Body::Challenge {
+        version: 1,
+        nonce: [1; 32],
+    };
+    f.receive(0, pushed);
+    f.now += 56_000;
+    // The keepalive's ping, then a fresh challenge: the pushed one is too old.
+    let ask = sent(&f.receive(create[0].request_id, Body::Ok));
+    let ask: Vec<&Message> = ask
+        .iter()
+        .filter(|m| m.body == Body::GetChallenge)
+        .collect();
+    assert_eq!(ask.len(), 1);
+    let fresh = Body::Challenge {
+        version: 1,
+        nonce: [2; 32],
+    };
+    let login = sent(&f.receive(ask[0].request_id, fresh));
+    check_login(&login[0].body, ORIGIN, &[2; 32], f.device.public_keys()).unwrap();
+}
+
+#[test]
+fn keepalive_and_a_dead_connection() {
+    let mut f = Fixture::new();
+    f.logged_in();
+    f.now += 25_000;
+    let ping = sent(&f.handle(Event::Timer));
+    assert_eq!(ping[0].body, Body::Ping);
+    f.receive(ping[0].request_id, Body::Pong);
+    // A ping from the relay is answered with its own id, even one a request waits under.
+    let fetch = sent(&f.handle(Event::SyncNow));
+    let id = fetch[0].request_id;
+    let answer = sent(&f.receive(id, Body::Ping));
+    assert_eq!(answer, [Message::new(id, Body::Pong)]);
+    f.reply_heads(id, BTreeMap::new());
+    assert_eq!(
+        f.connection.state(),
+        ConnectionState::Live,
+        "the reply was taken"
+    );
+    f.now += 60_000;
+    assert_eq!(f.handle(Event::Timer), [Action::Close]);
+    assert_eq!(f.connection.state(), ConnectionState::Waiting);
+    let wakes = f.connection.wakes_at().unwrap();
+    assert!(
+        (f.now..=f.now + 1_000).contains(&wakes),
+        "within the first backoff"
+    );
+}
+
+#[test]
+fn backoff_doubles_up_to_a_minute() {
+    let mut f = Fixture::new();
+    f.handle(Event::Start);
+    for bound in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
+        f.handle(Event::Closed);
+        let wakes = f.connection.wakes_at().unwrap();
+        assert!(wakes <= f.now + bound, "at most {bound}");
+        f.now = wakes;
+        assert_eq!(f.handle(Event::Timer), [Action::Connect]);
+    }
+}
+
+#[test]
+fn goodbye_sets_the_least_wait() {
+    let mut f = Fixture::new();
+    f.logged_in();
+    let goodbye = Body::Goodbye {
+        code: 25,
+        retry_after: 30_000,
+    };
+    assert_eq!(f.receive(0, goodbye), [Action::Close]);
+    assert!(f.connection.wakes_at().unwrap() >= f.now + 30_000);
+}
+
+#[test]
+fn a_message_that_is_not_valid_closes_the_connection() {
+    let mut f = Fixture::new();
+    f.logged_in();
+    assert_eq!(f.handle(Event::Received(&[0x82, 0x18])), [Action::Close]);
+    let mut f = Fixture::new();
+    f.logged_in();
+    // A reply of the wrong type for its request.
+    let ping = {
+        f.now += 25_000;
+        sent(&f.handle(Event::Timer))
+    };
+    assert_eq!(f.receive(ping[0].request_id, Body::Ok), [Action::Close]);
+}
+
+#[test]
+fn own_batches_go_in_order_and_a_conflict_is_judged_from_the_relays_bytes() {
+    let mut f = Fixture::new();
+    f.logged_in();
+    let first = f.handle(Event::Transactions {
+        sync_id: SYNC_ID,
+        transactions: vec![test_transaction(DEVICE_ID, 1, 1)],
+    });
+    // Recorded before it is sent.
+    assert!(matches!(first[0], Action::RecordOwnBatch { ref chain, .. } if chain.number == 1));
+    let put = sent(&first);
+    let Body::PutBatches { ref batches, .. } = put[0].body else {
+        panic!("putBatches");
+    };
+    assert_eq!(batches.len(), 1);
+    // Acknowledged.
+    let acked = f.receive(
+        put[0].request_id,
+        Body::Results {
+            results: vec![Outcome {
+                code: 0,
+                value: Value::Uint(0),
+            }],
+        },
+    );
+    assert!(acked.contains(&Action::Acknowledged {
+        sync_id: SYNC_ID,
+        device_id: DEVICE_ID,
+        number: 1
+    }));
+    // The window: the next transaction waits for it, then goes as batch 2.
+    let waits = f.handle(Event::Transactions {
+        sync_id: SYNC_ID,
+        transactions: vec![test_transaction(DEVICE_ID, 2, 1)],
+    });
+    assert_eq!(sent(&waits), []);
+    f.now += 2_000;
+    let put = sent(&f.handle(Event::Timer));
+    let conflict = f.receive(
+        put[0].request_id,
+        Body::Results {
+            results: vec![Outcome {
+                code: 11,
+                value: Value::Bytes(vec![0; 32]),
+            }],
+        },
+    );
+    // The relay's bytes under batch 2 are fetched before anything is decided (7.5).
+    let check = sent(&conflict);
+    let Body::FetchBatches { ref since, .. } = check[0].body else {
+        panic!("fetchBatches");
+    };
+    assert_eq!(since[&DEVICE_ID], 1);
+    let Body::PutBatches { ref batches, .. } = put[0].body else {
+        panic!("putBatches");
+    };
+    let own = batches[0].clone();
+    // Junk under its number: the relay's fault; nothing goes for now, and it goes again later.
+    let mut junk = own.clone();
+    let last = junk.len() - 1;
+    junk[last] ^= 1;
+    let fault = f.receive(
+        check[0].request_id,
+        Body::Batches {
+            sync_id: SYNC_ID,
+            batches: vec![junk],
+            more: false,
+        },
+    );
+    assert_eq!(sent(&fault), []);
+    let status = f.connection.status(&SYNC_ID).unwrap();
+    assert_eq!(
+        status.notices,
+        [Notice::RelayFault {
+            device_id: DEVICE_ID,
+            number: 2
+        }]
+    );
+    assert_eq!(status.pending_up, 1);
+    let again = f.wait(60_000);
+    let Body::PutBatches { ref batches, .. } = again[0].body else {
+        panic!("sent again");
+    };
+    assert_eq!(batches[0], own);
+    // `conflict` again, and this time the relay shows its own bytes: they were stored.
+    let conflict = sent(&f.receive(
+        again[0].request_id,
+        Body::Results {
+            results: vec![Outcome {
+                code: 11,
+                value: Value::Bytes(vec![0; 32]),
+            }],
+        },
+    ));
+    let stored = f.receive(
+        conflict[0].request_id,
+        Body::Batches {
+            sync_id: SYNC_ID,
+            batches: vec![own],
+            more: false,
+        },
+    );
+    assert!(stored.contains(&Action::Acknowledged {
+        sync_id: SYNC_ID,
+        device_id: DEVICE_ID,
+        number: 2
+    }));
+    assert_eq!(f.connection.status(&SYNC_ID).unwrap().pending_up, 0);
+}
+
+#[test]
+fn a_refused_create_and_a_refused_heads_are_sent_again() {
+    let mut f = Fixture::new();
+    f.handle(Event::Start);
+    let create = sent(&f.handle(Event::Connected));
+    let busy = Body::Error {
+        code: 21,
+        value: Value::Uint(1_000),
+    };
+    assert_eq!(sent(&f.receive(create[0].request_id, busy.clone())), []);
+    f.now += 1_000;
+    let again = sent(&f.handle(Event::Timer));
+    assert!(matches!(again[0].body, Body::CreateDatabase { .. }));
+    f.receive(
+        0,
+        Body::Challenge {
+            version: 1,
+            nonce: [4; 32],
+        },
+    );
+    let login = sent(&f.receive(again[0].request_id, Body::Ok));
+    let heads = sent(&f.receive(
+        login[0].request_id,
+        Body::LoginResult {
+            token: [0; 32],
+            expires: u64::MAX,
+            results: BTreeMap::from([(SYNC_ID, 0)]),
+        },
+    ));
+    assert_eq!(sent(&f.receive(heads[0].request_id, busy)), []);
+    f.now += 1_000;
+    let heads = sent(&f.handle(Event::Timer));
+    assert!(matches!(heads[0].body, Body::GetHeads { .. }));
+}
+
+#[test]
+fn an_error_to_fix_holds_the_database_back_and_does_not_stop_it() {
+    let mut f = Fixture::new();
+    f.logged_in();
+    let heads = sent(&f.handle(Event::SyncNow));
+    let fetch = sent(&f.reply_heads(heads[0].request_id, BTreeMap::from([([7; 16], 1)])));
+    assert!(matches!(fetch[0].body, Body::FetchBatches { .. }));
+    let error = Body::Error {
+        code: 14,
+        value: Value::Bytes(vec![0; 32]),
+    };
+    assert_eq!(sent(&f.receive(fetch[0].request_id, error)), []);
+    let status = f.connection.status(&SYNC_ID).unwrap();
+    assert_eq!(status.error.unwrap().name, "unknownParent");
+    assert_ne!(status.state, super::State::Stopped);
+    let again = f.wait(60_000);
+    assert!(
+        matches!(again[0].body, Body::FetchBatches { .. }),
+        "tried again"
+    );
+}
+
+#[test]
+fn a_push_starts_no_exchange_in_manual_mode() {
+    let mut f = Fixture::new();
+    let options = SyncOptions {
+        when: super::When::Manual,
+        ..SyncOptions::default()
+    };
+    f.connection = Connection::new(ORIGIN, options).unwrap();
+    let random = Counter::new();
+    let identity = PrivateKeys::from_seeds(&Seeds::generate(&random).unwrap());
+    let seeds = Seeds::generate(&random).unwrap();
+    f.device = PrivateKeys::from_seeds(&seeds);
+    let db = DatabaseSync::create(
+        NewDatabase {
+            sync_id: SYNC_ID,
+            identity: &identity,
+            device: PrivateKeys::from_seeds(&seeds),
+            device_ids: vec![DEVICE_ID],
+            epoch_key: Key::from_bytes([1; 32]),
+            admission: None,
+        },
+        options,
+        &random,
+    )
+    .unwrap();
+    f.connection.add(db);
+    f.logged_in();
+    let push = f.reply_heads(0, BTreeMap::from([([7; 16], 3)]));
+    assert_eq!(sent(&push), []);
+    assert_eq!(f.connection.status(&SYNC_ID).unwrap().pending_down, 3);
+    let heads = sent(&f.handle(Event::SyncNow));
+    let fetch = sent(&f.reply_heads(heads[0].request_id, BTreeMap::from([([7; 16], 3)])));
+    assert!(matches!(fetch[0].body, Body::FetchBatches { .. }));
+}
+
+#[test]
+fn a_batch_whose_reply_was_lost_goes_again_as_the_same_bytes() {
+    let mut f = Fixture::new();
+    f.logged_in();
+    let first = sent(&f.handle(Event::Transactions {
+        sync_id: SYNC_ID,
+        transactions: vec![test_transaction(DEVICE_ID, 1, 1)],
+    }));
+    let Body::PutBatches { ref batches, .. } = first[0].body else {
+        panic!("putBatches");
+    };
+    let original = batches.clone();
+    // The connection drops before the reply, and comes back.
+    f.handle(Event::Closed);
+    f.now = f.connection.wakes_at().unwrap();
+    assert_eq!(f.handle(Event::Timer), [Action::Connect]);
+    f.handle(Event::Connected);
+    let pushed = Body::Challenge {
+        version: 1,
+        nonce: [3; 32],
+    };
+    let login = sent(&f.receive(0, pushed));
+    let heads = sent(&f.receive(
+        login[0].request_id,
+        Body::LoginResult {
+            token: [0; 32],
+            expires: u64::MAX,
+            results: BTreeMap::from([(SYNC_ID, 0)]),
+        },
+    ));
+    let again = sent(&f.reply_heads(heads[0].request_id, BTreeMap::new()));
+    let Body::PutBatches { ref batches, .. } = again[0].body else {
+        panic!("putBatches");
+    };
+    assert_eq!(*batches, original, "the same sealed bytes");
+    // `gap` 1: the relay lacks it still; it goes again.
+    let after_gap = sent(&f.receive(
+        again[0].request_id,
+        Body::Results {
+            results: vec![Outcome {
+                code: 10,
+                value: Value::Uint(1),
+            }],
+        },
+    ));
+    let Body::PutBatches { ref batches, .. } = after_gap[0].body else {
+        panic!("putBatches");
+    };
+    assert_eq!(*batches, original);
+    // `gap` 2 says the relay holds batch 1: it counts as acknowledged.
+    let acked = f.receive(
+        after_gap[0].request_id,
+        Body::Results {
+            results: vec![Outcome {
+                code: 10,
+                value: Value::Uint(2),
+            }],
+        },
+    );
+    assert!(acked.contains(&Action::Acknowledged {
+        sync_id: SYNC_ID,
+        device_id: DEVICE_ID,
+        number: 1
+    }));
+    assert_eq!(f.connection.status(&SYNC_ID).unwrap().pending_up, 0);
+}
+
+#[test]
+fn a_group_that_cannot_be_signed_is_kept_not_dropped() {
+    let mut f = Fixture::new();
+    f.logged_in();
+    // Not under one of this device's ids: kept, counted, and the error is in the status.
+    let other = f.handle(Event::Transactions {
+        sync_id: SYNC_ID,
+        transactions: vec![test_transaction([0xb2; 16], 1, 1)],
+    });
+    assert_eq!(sent(&other), []);
+    let status = f.connection.status(&SYNC_ID).unwrap();
+    assert_eq!(status.pending_up, 1);
+    assert_eq!(status.error.unwrap().name, "invalidValue");
+    // The device's own transactions still go.
+    let own = f.wait(2_000);
+    assert_eq!(own, []);
+    let own = sent(&f.handle(Event::Transactions {
+        sync_id: SYNC_ID,
+        transactions: vec![test_transaction(DEVICE_ID, 1, 1)],
+    }));
+    assert!(matches!(own[0].body, Body::PutBatches { .. }));
+    assert_eq!(f.connection.status(&SYNC_ID).unwrap().pending_up, 2);
+}
