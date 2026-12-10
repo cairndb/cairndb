@@ -20,8 +20,8 @@ import {
 export const eachHookCases = {
   async "useQuery follows writes and keeps unchanged records"() {
     const db = await notesDatabase();
-    await db.notes.insert({ id: "a", title: "Apple" });
-    await db.notes.insert({ id: "b", title: "Banana" });
+    await db.collections.notes.insert({ id: "a", title: "Apple" });
+    await db.collections.notes.insert({ id: "b", title: "Banana" });
     const results: unknown[][] = [];
     const rows: Record<string, number> = {};
     const Row = memo(function Row({ note }: { note: { id: string; title: string } }) {
@@ -48,13 +48,13 @@ export const eachHookCases = {
     check(screen.getByText("loading"), "the first render shows loading");
     await waitFor(() => equal(texts("listitem"), ["Apple", "Banana"], "first result"));
 
-    await db.notes.insert({ id: "c", title: "Cherry" });
+    await db.collections.notes.insert({ id: "c", title: "Cherry" });
     await waitFor(() => equal(texts("listitem"), ["Apple", "Banana", "Cherry"], "after insert"));
-    await db.notes.update("b", { title: "Blueberry" });
+    await db.collections.notes.update("b", { title: "Blueberry" });
     await waitFor(() => equal(texts("listitem"), ["Apple", "Blueberry", "Cherry"], "after update"));
-    await db.notes.update("a", { title: "Damson" });
+    await db.collections.notes.update("a", { title: "Damson" });
     await waitFor(() => equal(texts("listitem"), ["Blueberry", "Cherry", "Damson"], "after move"));
-    await db.notes.delete("c");
+    await db.collections.notes.delete("c");
     await waitFor(() => equal(texts("listitem"), ["Blueberry", "Damson"], "after delete"));
 
     // Records that did not change keep their objects, so their rows did not render again.
@@ -67,7 +67,7 @@ export const eachHookCases = {
 
   async "useQuery does not render for writes outside its result"() {
     const db = await notesDatabase();
-    await db.notes.insert({ id: "a", title: "Apple", tag: "fruit" });
+    await db.collections.notes.insert({ id: "a", title: "Apple", tag: "fruit" });
     let renders = 0;
     function Fruit() {
       renders++;
@@ -84,19 +84,19 @@ export const eachHookCases = {
     await screen.findByText("Apple (1)");
     await settle(db);
     const before = renders;
-    await db.notes.insert({ id: "k", title: "Kale", tag: "veg" });
-    await db.notes.update("k", { title: "Curly kale" });
-    await db.notes.add("k", "views", 3);
+    await db.collections.notes.insert({ id: "k", title: "Kale", tag: "veg" });
+    await db.collections.notes.update("k", { title: "Curly kale" });
+    await db.collections.notes.add("k", "views", 3);
     await settle(db);
     equal(renders, before, "no render for writes to records outside the query");
-    await db.notes.insert({ id: "p", title: "Pear", tag: "fruit" });
+    await db.collections.notes.insert({ id: "p", title: "Pear", tag: "fruit" });
     await screen.findByText("Apple,Pear (2)");
   },
 
   async "useRecord follows one record"() {
     const db = await notesDatabase();
-    await db.notes.insert({ id: "a", title: "Apple" });
-    await db.notes.insert({ id: "b", title: "Banana" });
+    await db.collections.notes.insert({ id: "a", title: "Apple" });
+    await db.collections.notes.insert({ id: "b", title: "Banana" });
     let renders = 0;
     function Note({ id }: { id: string | undefined }) {
       renders++;
@@ -110,14 +110,14 @@ export const eachHookCases = {
       </CairnDBProvider>,
     );
     await screen.findByText("Apple 0");
-    await db.notes.add("a", "views", 2);
+    await db.collections.notes.add("a", "views", 2);
     await screen.findByText("Apple 2");
     await settle(db);
     const before = renders;
-    await db.notes.update("b", { title: "Blueberry" });
+    await db.collections.notes.update("b", { title: "Blueberry" });
     await settle(db);
     equal(renders, before, "no render for another record");
-    await db.notes.delete("a");
+    await db.collections.notes.delete("a");
     await screen.findByText("none");
     view.rerender(
       <CairnDBProvider database={db}>
@@ -150,17 +150,17 @@ export const eachHookCases = {
       tx.notes.insert({ id: "b", title: "Banana" });
     });
     await screen.findByText("2 notes");
-    await db.notes.delete("a");
+    await db.collections.notes.delete("a");
     await screen.findByText("1 notes");
   },
 
   async "useConflicts shows and resolves a conflict"() {
     const a = await notesDatabase("A");
     const b = await notesDatabase("B");
-    await a.notes.insert({ id: "n", title: "Plan" });
+    await a.collections.notes.insert({ id: "n", title: "Plan" });
     await sync(a, b);
-    await a.notes.update("n", { title: "Plan A" });
-    await b.notes.update("n", { title: "Plan B" });
+    await a.collections.notes.update("n", { title: "Plan A" });
+    await b.collections.notes.update("n", { title: "Plan B" });
     await sync(a, b);
     let renders = 0;
     function Conflicts() {
@@ -187,11 +187,11 @@ export const eachHookCases = {
     await screen.findByText("conflict: 2 versions");
     await settle(a);
     const before = renders;
-    await a.notes.add("n", "views", 1);
+    await a.collections.notes.add("n", "views", 1);
     await settle(a);
     equal(renders, before, "no render when the record changes but its conflicts do not");
     fireEvent.click(screen.getByRole("button", { name: "Resolve" }));
     await screen.findByText("no conflict");
-    equal((await a.notes.get("n"))?.title, "Plan C", "the resolved value is stored");
+    equal((await a.collections.notes.get("n"))?.title, "Plan C", "the resolved value is stored");
   },
 } satisfies Partial<Record<CaseName, () => Promise<void>>>;

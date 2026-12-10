@@ -11,7 +11,7 @@ A **database** is everything your app keeps on this device under one name: its c
 ```ts file=samples/run/database.ts region=open
 ```
 
-`createDatabase` opens the database named `shop`, or creates it the first time. It resolves once the database is ready. Each collection you declare becomes a property of the database: `db.products`.
+`createDatabase` opens the database named `shop`, or creates it the first time. It resolves once the database is ready. Each collection you declare is in `db.collections`: `db.collections.products`.
 
 The first time a database is created on a device, it gets a **device id**: a random number that tells this copy apart from copies on other devices.
 
@@ -91,9 +91,9 @@ Methods of the database:
 
 | Method | What it does |
 |---|---|
-| `db.<collection>` or `db.collection(name)` | A collection. Use `collection(name)` for a name TypeScript does not know, or one taken by a method. |
+| `db.collections.<name>` or `db.collection(name)` | A collection. Any name works in `db.collections`; use `collection(name)` for a name TypeScript does not know. |
 | `transaction(body)` | Several writes as one. See [Transactions](transactions.md). |
-| `addCollections(collections)` | Adds collections to an open database, as a new schema version. Experimental: another language may build different schema versions from the same calls. For a database that several languages open, use the `schemas` option instead (see [Schema changes](schema-changes.md#from-collections-to-schemas)). |
+| `addCollections(collections)` | Adds collections to an open database, as a new schema version, built the same way in every language (see [Schema changes](schema-changes.md#from-collections-to-schemas)). |
 | `addSchemaVersion(version)` | Moves an open database to a new schema version. |
 | `schemaVersion()` | The schema version the database runs. |
 | `export(options?)`, `import(input)` | See [Export and import](export-import.md). |

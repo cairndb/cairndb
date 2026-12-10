@@ -16,7 +16,7 @@ import {
 export const serverCases = {
   async "markup rendered without a database hydrates, then shows the data"() {
     const db = await notesDatabase();
-    await db.notes.insert({ id: "a", title: "Apple" });
+    await db.collections.notes.insert({ id: "a", title: "Apple" });
     function Page({ database }: { database: NotesDatabase | undefined }) {
       return (
         <CairnDBProvider database={database}>

@@ -29,7 +29,7 @@ It needs React 19. The packages are not on npm yet: see the [quickstart](../gett
 ```tsx file=samples/types/react.tsx region=query
 ```
 
-Each live hook returns `{ status, data, error }`: `status` is `"loading"`, `"ready"` (with `data`) or `"error"` (with `error`). A failed live query has ended; once no component uses it, the next component to mount starts it again. Write with the database from `useDatabase()`, which is `undefined` while it opens.
+Each live hook returns `{ status, data, error }`: `status` is `"loading"`, `"ready"` (with `data`) or `"error"` (with `error`). A failed live query has ended; once no component uses it, the next component to mount starts it again. When its database closes, a live hook shows `status: "error"` with a `DatabaseClosedError`. Write with the database from `useDatabase()`, which is `undefined` while it opens.
 
 - **Renders.** A component renders again only when its result changes. A record that did not change keeps its object from the result before, so rows wrapped in `memo` skip it.
 - **Sharing.** Components that ask for the same query of the same database share one live query. A query is told apart by its contents, so writing it as an object literal in the component is fine.

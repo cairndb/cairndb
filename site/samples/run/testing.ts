@@ -17,16 +17,16 @@ const collections = {
 test("sales on two devices both count", async () => {
   const till1 = await createTestDatabase({ device: "A", collections, time: 1_000 });
   const till2 = await createTestDatabase({ device: "B", collections, time: 1_000 });
-  await till1.products.insert({ id: "tea", name: "Green tea", stock: 10 });
+  await till1.collections.products.insert({ id: "tea", name: "Green tea", stock: 10 });
   await sync(till1, till2);
 
   await setTime(till2, 5_000); // the clock moves only when the test says so
-  await till1.products.add("tea", "stock", -1);
-  await till2.products.add("tea", "stock", -2);
+  await till1.collections.products.add("tea", "stock", -1);
+  await till2.collections.products.add("tea", "stock", -2);
   await sync(till1, till2);
 
-  assert.equal((await till1.products.get("tea"))?.stock, 7n);
-  assert.equal((await till2.products.get("tea"))?.stock, 7n);
+  assert.equal((await till1.collections.products.get("tea"))?.stock, 7n);
+  assert.equal((await till2.collections.products.get("tea"))?.stock, 7n);
 });
 
 // #endregion test
@@ -45,7 +45,7 @@ test("look inside a test database", async () => {
   assert.equal(plan.needsIndex, true); // hide
   assert.equal(plan.indexUsable, false); // hide
 
-  await db.products.insert({ id: "tea", name: "Green tea", stock: 10 });
+  await db.collections.products.insert({ id: "tea", name: "Green tea", stock: 10 });
   await checkDerivedTables(db); // throws if the stored records differ from what the changes give
 });
 // #endregion tools

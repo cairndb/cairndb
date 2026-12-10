@@ -31,7 +31,7 @@ CairnDB has no other dependencies. The package holds the database itself, compil
 ```
 
 - `createDatabase` opens the database named `shop`, or creates it the first time. A **database** holds collections; a **collection** holds records of one kind, like a table.
-- The **schema** declares each field and its type. TypeScript takes the record types from it, so `db.products.insert` checks your fields as you type.
+- The **schema** declares each field and its type. TypeScript takes the record types from it, so `db.collections.products.insert` checks your fields as you type.
 - `stock` is a **counter**: devices change it only by adding and subtracting, so sales made on two devices both count once devices sync (sync is planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
 - `add` changes a counter by an amount: here, one sale.
 

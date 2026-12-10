@@ -25,7 +25,7 @@ function NewTodo() {
   const add = async (event: FormEvent) => {
     event.preventDefault();
     if (!db || title.trim() === "") return;
-    await db.todos.insert({ title: title.trim(), done: false });
+    await db.collections.todos.insert({ title: title.trim(), done: false });
     setTitle("");
   };
   return (
@@ -69,11 +69,11 @@ const TodoItem = memo(function TodoItem({ todo }: { todo: Todo }) {
         <input
           type="checkbox"
           checked={todo.done}
-          onChange={() => db?.todos.update(todo.id, { done: !todo.done })}
+          onChange={() => db?.collections.todos.update(todo.id, { done: !todo.done })}
         />
         {todo.done ? <s>{todo.title}</s> : todo.title}
       </label>{" "}
-      <button type="button" onClick={() => db?.todos.delete(todo.id)}>
+      <button type="button" onClick={() => db?.collections.todos.delete(todo.id)}>
         Delete
       </button>
     </li>

@@ -1,0 +1,146 @@
+/**
+ * The file system functions the wasm file calls in Node (`crates/cairndb-wasm/src/nodefs.rs`),
+ * over `node:fs`.
+ */
+
+import { randomBytes } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  fsyncSync,
+  ftruncateSync,
+  lstatSync,
+  openSync,
+  readSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+/**
+ * What `write`, `truncate`, `sync` and `unlink` return: done, failed, or failed because the disk
+ * is full.
+ */
+export const FS_OK = 0;
+const FS_FAILED = 1;
+const FS_FULL = 2;
+
+/** A failed write, truncate or sync: a full disk or quota is `SQLITE_FULL`, so `storageFull`. */
+function fsFailure(error: unknown): number {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOSPC" || code === "EDQUOT" ? FS_FULL : FS_FAILED;
+}
+
+/**
+ * The file system functions the wasm file calls (see `crates/cairndb-wasm/src/nodefs.rs`). None
+ * may throw: an exception would pass through SQLite and Rust and leave them broken, so each
+ * failure is a return value.
+ */
+export const nodeFs = {
+  open(path: string, create: boolean, exclusive: boolean, readOnly: boolean): number {
+    try {
+      if (readOnly) return openSync(path, "r");
+      if (create && exclusive) return openSync(path, "wx+");
+      try {
+        return openSync(path, "r+");
+      } catch (error) {
+        if (create && (error as NodeJS.ErrnoException).code === "ENOENT") {
+          return openSync(path, "w+");
+        }
+        throw error;
+      }
+    } catch {
+      return -1;
+    }
+  },
+  close(fd: number): void {
+    try {
+      closeSync(fd);
+    } catch {
+      // Nothing to do: the descriptor is gone either way.
+    }
+  },
+  /** The bytes read (fewer at the end of the file), or -1. */
+  read(fd: number, buffer: Uint8Array, offset: number): number {
+    try {
+      let done = 0;
+      while (done < buffer.length) {
+        const n = readSync(fd, buffer, done, buffer.length - done, offset + done);
+        if (n === 0) break;
+        done += n;
+      }
+      return done;
+    } catch {
+      return -1;
+    }
+  },
+  write(fd: number, buffer: Uint8Array, offset: number): number {
+    try {
+      let done = 0;
+      while (done < buffer.length) {
+        done += writeSync(fd, buffer, done, buffer.length - done, offset + done);
+      }
+      return FS_OK;
+    } catch (error) {
+      return fsFailure(error);
+    }
+  },
+  truncate(fd: number, size: number): number {
+    try {
+      ftruncateSync(fd, size);
+      return FS_OK;
+    } catch (error) {
+      return fsFailure(error);
+    }
+  },
+  sync(fd: number): number {
+    try {
+      fsyncSync(fd);
+      return FS_OK;
+    } catch (error) {
+      return fsFailure(error);
+    }
+  },
+  /** The file's size, or -1. */
+  size(fd: number): number {
+    try {
+      return fstatSync(fd).size;
+    } catch {
+      return -1;
+    }
+  },
+  /** Whether a file SQLite may read is at the path, following links, as SQLite asks. */
+  exists(path: string): boolean {
+    try {
+      return existsSync(path);
+    } catch {
+      return false;
+    }
+  },
+  /**
+   * Whether anything is at the path, for deleting: 1 for a file, a folder, or a link, even one
+   * to nothing; 0 for nothing (a path under a file holds nothing); -1 if the file system cannot
+   * say.
+   */
+  present(path: string): number {
+    try {
+      return lstatSync(path, { throwIfNoEntry: false }) === undefined ? 0 : 1;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOTDIR" ? 0 : -1;
+    }
+  },
+  /** Removes a file: done (also when there is no such file) or failed. */
+  unlink(path: string): number {
+    try {
+      unlinkSync(path);
+      return FS_OK;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? FS_OK : FS_FAILED;
+    }
+  },
+  tempPath(n: number): string {
+    return join(tmpdir(), `cairndb-${process.pid}-${n}-${randomBytes(6).toString("hex")}`);
+  },
+};

@@ -17,8 +17,8 @@ import {
 export const rerenderCases = {
   async "changing a mounted query shows the new query's results only"() {
     const db = await notesDatabase();
-    await db.notes.insert({ id: "a", title: "Apple", tag: "fruit" });
-    await db.notes.insert({ id: "k", title: "Kale", tag: "veg" });
+    await db.collections.notes.insert({ id: "a", title: "Apple", tag: "fruit" });
+    await db.collections.notes.insert({ id: "k", title: "Kale", tag: "veg" });
     const shown: string[] = [];
     function Tagged({ tag }: { tag: string }) {
       const notes = useQuery("notes", { where: { tag } });
@@ -42,9 +42,9 @@ export const rerenderCases = {
       </CairnDBProvider>,
     );
     await screen.findByText("veg: Kale (1)");
-    await db.notes.insert({ id: "p", title: "Pea", tag: "veg" });
+    await db.collections.notes.insert({ id: "p", title: "Pea", tag: "veg" });
     await screen.findByText("veg: Kale,Pea (2)");
-    await db.notes.insert({ id: "b", title: "Banana", tag: "fruit" });
+    await db.collections.notes.insert({ id: "b", title: "Banana", tag: "fruit" });
     await settle(db);
     check(
       screen.getByText("veg: Kale,Pea (2)"),
@@ -57,8 +57,8 @@ export const rerenderCases = {
   async "changing the provider's database shows the new database's records only"() {
     const first = await notesDatabase();
     const second = await notesDatabase();
-    await first.notes.insert({ id: "a", title: "Apple" });
-    await second.notes.insert({ id: "b", title: "Banana" });
+    await first.collections.notes.insert({ id: "a", title: "Apple" });
+    await second.collections.notes.insert({ id: "b", title: "Banana" });
     const shown: string[] = [];
     function Notes({ label }: { label: string }) {
       const notes = useQuery("notes");
@@ -81,10 +81,10 @@ export const rerenderCases = {
       </CairnDBProvider>,
     );
     await screen.findByText("second: Banana");
-    await first.notes.insert({ id: "c", title: "Cherry" });
+    await first.collections.notes.insert({ id: "c", title: "Cherry" });
     await settle(first);
     check(screen.getByText("second: Banana"), "a write to the first database shows nothing");
-    await second.notes.insert({ id: "d", title: "Damson" });
+    await second.collections.notes.insert({ id: "d", title: "Damson" });
     await screen.findByText("second: Banana,Damson");
     const wrong = shown.filter((text) => text.startsWith("second:") && /Apple|Cherry/.test(text));
     equal(wrong, [], "no render showed the first database's records");
@@ -92,7 +92,7 @@ export const rerenderCases = {
 
   async "Strict Mode, unmounting and mounting again"() {
     const db = await notesDatabase();
-    await db.notes.insert({ id: "a", title: "Apple" });
+    await db.collections.notes.insert({ id: "a", title: "Apple" });
     function List() {
       const notes = useQuery("notes");
       if (notes.status !== "ready") return <p>{status(notes)}</p>;
@@ -120,12 +120,12 @@ export const rerenderCases = {
     await waitFor(() => equal(texts("paragraph"), ["Apple", "Apple"], "both lists"));
     fireEvent.click(screen.getByRole("button", { name: "Toggle" }));
     await settle(db);
-    await db.notes.insert({ id: "b", title: "Banana" });
+    await db.collections.notes.insert({ id: "b", title: "Banana" });
     fireEvent.click(screen.getByRole("button", { name: "Toggle" }));
     await waitFor(() =>
       equal(texts("paragraph"), ["Apple,Banana", "Apple,Banana"], "both lists again"),
     );
-    await db.notes.insert({ id: "c", title: "Cherry" });
+    await db.collections.notes.insert({ id: "c", title: "Cherry" });
     await waitFor(() =>
       equal(texts("paragraph"), ["Apple,Banana,Cherry", "Apple,Banana,Cherry"], "still live"),
     );

@@ -21,9 +21,9 @@ const db = await createDatabase({
   },
 });
 
-await db.products.insert({ id: "tea", name: "Green tea", price: 4.5 });
+await db.collections.products.insert({ id: "tea", name: "Green tea", price: 4.5 });
 // #endregion open
-assert.equal((await db.products.get("tea"))?.name, "Green tea"); // hide
+assert.equal((await db.collections.products.get("tea"))?.name, "Green tea"); // hide
 
 // #region close
 await db.close();

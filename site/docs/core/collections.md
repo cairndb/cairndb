@@ -4,7 +4,7 @@ title: Collections and writes
 
 # Collections and writes
 
-A **collection** is a group of records of the same kind, like a table: `products`, `orders`. You reach it as a property of the database (`db.products`) and use its methods to insert, change and delete records. Every write is checked against the collection's [schema](schema.md) and stored at once on the device.
+A **collection** is a group of records of the same kind, like a table: `products`, `orders`. You reach it through the database's `collections` (`db.collections.products`), or by name with `db.collection("products")`, and use its methods to insert, change and delete records. Every write is checked against the collection's [schema](schema.md) and stored at once on the device.
 
 The examples on this page use this database:
 

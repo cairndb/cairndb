@@ -10,4 +10,12 @@ export const migrations = {
     if (typeof age !== "bigint") throw new Error(`age is a ${typeof age}`);
     return { next: age + 1n };
   },
+  // Keeps the database's Worker busy for two seconds, then copies the name.
+  slow: ({ name }) => {
+    const end = Date.now() + 2000;
+    while (Date.now() < end) {
+      // Busy: the Worker answers nothing meanwhile.
+    }
+    return { first: name };
+  },
 };

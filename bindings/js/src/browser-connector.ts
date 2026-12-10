@@ -32,7 +32,7 @@ export const browserConnector: Connector = {
     refuseFileStorage(rest.storage);
     const worker = new Worker(new URL("./worker.js", import.meta.url), {
       type: "module",
-      name: `cairndb:${options.name}`,
+      name: `cairndb:${String(options.name)}`,
     });
     const send = (message: ToWorker) => worker.postMessage(message);
     const waiting = new Map<
@@ -41,7 +41,6 @@ export const browserConnector: Connector = {
     >();
     let nextId = 1;
     let listener: (event: EngineEvent) => void = () => {};
-    let restart: (subscription: number) => void = () => {};
     let ready: { resolve: () => void; reject: (error: ErrorData) => void } | undefined;
     worker.onmessage = (event: MessageEvent<FromWorker>) => {
       const message = event.data;
@@ -65,9 +64,6 @@ export const browserConnector: Connector = {
         case "event":
           listener(message.event);
           return;
-        case "restart":
-          restart(message.subscription);
-          return;
       }
     };
     worker.onerror = (event) => {
@@ -79,7 +75,16 @@ export const browserConnector: Connector = {
     const call = (message: ToWorker & { id: number }): Promise<unknown> =>
       new Promise((resolve, reject) => {
         waiting.set(message.id, { resolve, reject });
-        send(message);
+        try {
+          send(message);
+        } catch (error) {
+          // Not a value the Worker can be sent, such as a Proxy or a function.
+          waiting.delete(message.id);
+          reject({
+            code: "invalidValue",
+            message: `a value that cannot be sent to the database's Worker (${(error as Error).message}): give plain values`,
+          });
+        }
       });
     try {
       await new Promise<void>((resolve, reject) => {
@@ -109,9 +114,6 @@ export const browserConnector: Connector = {
       listen(next) {
         listener = next;
       },
-      onRestart(next) {
-        restart = next;
-      },
       async close() {
         if (closed) return;
         closed = true;
@@ -130,11 +132,10 @@ export const browserConnector: Connector = {
 
   async deleteDatabase(options: DeleteOptions): Promise<void> {
     refuseFileStorage(options.storage);
-    // A database in memory is gone once it is closed.
-    if (options.storage === "memory") return;
+    // The Worker checks the name, even for a database in memory, which is gone once closed.
     const worker = new Worker(new URL("./worker.js", import.meta.url), {
       type: "module",
-      name: `cairndb:${options.name}:delete`,
+      name: `cairndb:${String(options.name)}:delete`,
     });
     try {
       await new Promise<void>((resolve, reject) => {

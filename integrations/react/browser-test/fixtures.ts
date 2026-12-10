@@ -63,7 +63,7 @@ export function texts(role: string): string[] {
 
 /** Waits for the Worker to answer everything sent before, then for React to render. */
 export async function settle(db: NotesDatabase): Promise<void> {
-  await db.notes.count().exec();
+  await db.collections.notes.count().exec();
   await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
 }
 

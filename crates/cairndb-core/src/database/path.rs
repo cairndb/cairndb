@@ -10,6 +10,9 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
+use super::Database;
+use crate::error::{ErrorKind, Result, err};
+
 /// `path` as SQLite must be given it to open exactly that file.
 pub(super) fn sqlite_path(path: &Path) -> Cow<'_, Path> {
     if path.as_os_str().as_encoded_bytes().starts_with(b"file:") {
@@ -17,6 +20,55 @@ pub(super) fn sqlite_path(path: &Path) -> Cow<'_, Path> {
     } else {
         Cow::Borrowed(path)
     }
+}
+
+impl Database {
+    /// Checks a database path as Windows reads it: a `:` after the drive names a data stream
+    /// inside another file (`report.txt:db`, or `file:shop`), so such a path is refused. Opening
+    /// and deleting a file check it when the core is built for Windows; a binding that runs on
+    /// Windows through WebAssembly, where the core cannot tell, checks it first with this.
+    ///
+    /// # Errors
+    ///
+    /// `invalidValue` if the path has a `:` after its drive.
+    pub fn check_windows_path(path: &str) -> Result<()> {
+        if names_a_stream(path) {
+            err(
+                ErrorKind::InvalidValue,
+                format!(
+                    "`{path}` has a `:` other than the one after its drive letter, which Windows reads as a data stream inside another file: choose a file name without `:`"
+                ),
+            )
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// On Windows, refuses a path with a `:` after its drive ([`Database::check_windows_path`]).
+/// Elsewhere a `:` is an ordinary character of a file name.
+pub(super) fn check_path(path: &Path) -> Result<()> {
+    if cfg!(windows) {
+        Database::check_windows_path(&path.to_string_lossy())
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether a Windows path names a data stream: it has a `:` after its drive. The drive is a
+/// letter and `:` at the start, after a `\\?\` or `\\.\` prefix if there is one.
+fn names_a_stream(path: &str) -> bool {
+    let rest = ["\\\\?\\", "\\\\.\\", "//?/", "//./"]
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix))
+        .unwrap_or(path);
+    let bytes = rest.as_bytes();
+    let rest = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &rest[2..]
+    } else {
+        rest
+    };
+    rest.contains(':')
 }
 
 /// Opens the file at `path` with `flags`, as a file path, never as a URI.
@@ -62,7 +114,7 @@ fn immutable_uri(path: &Path) -> Option<String> {
 mod tests {
     use std::path::Path;
 
-    use super::sqlite_path;
+    use super::{names_a_stream, sqlite_path};
 
     #[test]
     fn a_path_starting_with_file_is_given_as_a_relative_path() {
@@ -78,5 +130,29 @@ mod tests {
             sqlite_path(Path::new("data/file:shop")),
             Path::new("data/file:shop")
         );
+    }
+
+    #[test]
+    fn a_colon_after_the_drive_names_a_stream() {
+        for path in [
+            "report.txt:db",
+            "file:shop",
+            r"C:\data\report.txt:db",
+            r"\\?\C:\data\a:b",
+            r"\\server\share\a:b",
+            "C:report:db",
+        ] {
+            assert!(names_a_stream(path), "{path}");
+        }
+        for path in [
+            r"C:\data\shop.sqlite",
+            "C:shop.sqlite",
+            r"\\?\C:\data\shop.sqlite",
+            r"\\.\D:\shop",
+            "data/shop",
+            r"\\server\share\shop",
+        ] {
+            assert!(!names_a_stream(path), "{path}");
+        }
     }
 }

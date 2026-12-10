@@ -4,7 +4,7 @@
  * form of `bytes`, `spec/query.md` section 2.2), and a `Date` as its milliseconds.
  */
 
-import { type ErrorCode, toError } from "./errors.ts";
+import { CairnDBError, type ErrorCode, toError } from "./errors.ts";
 
 const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -37,7 +37,16 @@ export function toJson(
   value: unknown,
   kind: Extract<ErrorCode, "invalidQuery" | "invalidSchema"> = "invalidQuery",
 ): string {
-  return write(value, "value", kind, 0, { left: MAX_VALUES });
+  try {
+    return write(value, "value", kind, 0, { left: MAX_VALUES });
+  } catch (error) {
+    if (error instanceof CairnDBError) throw error;
+    // Thrown while the value was read, such as by a Proxy.
+    throw toError({
+      code: kind,
+      message: "a value that throws when it is read, such as a Proxy: give plain values",
+    });
+  }
 }
 
 /** How deep arrays and objects may nest, as for record values. */

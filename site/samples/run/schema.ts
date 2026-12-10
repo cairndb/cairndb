@@ -32,7 +32,7 @@ const db = await createDatabase({
 // #endregion schema
 
 // #region insert
-await db.products.insert({
+await db.collections.products.insert({
   id: "tea",
   name: "Green tea",
   price: 4.5,
@@ -42,7 +42,7 @@ await db.products.insert({
   supplier: { name: "Hill Farm", country: "JP" },
 });
 
-const tea = await db.products.get("tea");
+const tea = await db.collections.products.get("tea");
 console.log(tea?.stock); // 12n: counters are bigint
 console.log(tea?.takings); // "0.00": a scaled counter is a decimal string
 console.log(tea?.added); // 1796115600000n: dates are milliseconds, as bigint

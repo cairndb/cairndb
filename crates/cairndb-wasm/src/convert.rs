@@ -27,8 +27,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use cairndb::{Conflicts, DeviceId, Error, HistoryEntry, Record, Value, Version, WriteId};
-use js_sys::{Array, BigInt, Object, Reflect, Uint8Array};
+use cairndb::{
+    Conflicts, DeleteConflict, Deletion, DeviceId, Error, FieldConflict, HistoryEntry, Record,
+    Value, Version, WriteId,
+};
+use js_sys::{Array, ArrayBuffer, BigInt, Object, Reflect, Uint8Array};
+use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 
 use crate::errors::invalid;
@@ -96,11 +100,7 @@ impl Walk {
 
     /// Counts one value read, or fails if there were too many.
     fn count(&mut self) -> Result<(), Error> {
-        self.left = self.left.checked_sub(1).ok_or_else(|| {
-            invalid(format!(
-                "a value holding more than {MAX_VALUES} values (a value held in two places counts twice): store less in one value"
-            ))
-        })?;
+        self.left = self.left.checked_sub(1).ok_or_else(too_many)?;
         Ok(())
     }
 }
@@ -114,6 +114,13 @@ impl Drop for Walk {
             }
         });
     }
+}
+
+/// The error for a value holding more than [`MAX_VALUES`] values.
+fn too_many() -> Error {
+    invalid(format!(
+        "a value holding more than {MAX_VALUES} values (a value held in two places counts twice): store less in one value"
+    ))
 }
 
 /// Sets `object[name] = value`. Setting a property of a plain object cannot fail.
@@ -218,6 +225,26 @@ fn too_deep() -> Error {
     ))
 }
 
+// The JavaScript operations the conversion uses that can throw: on a `Proxy` whose traps throw,
+// or a revoked one. Each is called so that it gives the exception back instead of throwing it
+// through the core, which would leave the database borrowed and unusable.
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(catch, js_namespace = Object, js_name = keys)]
+    fn object_keys(object: &JsValue) -> Result<Array, JsValue>;
+    #[wasm_bindgen(catch, js_namespace = Array, js_name = isArray)]
+    fn is_array(value: &JsValue) -> Result<bool, JsValue>;
+    /// A `Date`, or a value that claims to be one.
+    type MaybeDate;
+    #[wasm_bindgen(catch, method, js_name = getTime)]
+    fn time_of(date: &MaybeDate) -> Result<f64, JsValue>;
+}
+
+/// The error for a value that threw while it was read, such as a `Proxy`.
+fn unreadable(_: JsValue) -> Error {
+    invalid("a value that throws when it is read, such as a Proxy: give plain values")
+}
+
 /// `value` as a core value.
 fn from_js(value: &JsValue, exact: bool, walk: &mut Walk) -> Result<Value, Error> {
     walk.count()?;
@@ -244,11 +271,17 @@ fn from_js(value: &JsValue, exact: bool, walk: &mut Walk) -> Result<Value, Error
     if let Some(s) = value.as_string() {
         return Ok(Value::String(s));
     }
-    if let Some(bytes) = value.dyn_ref::<Uint8Array>() {
+    // `isView` reads the value itself, never a Proxy's traps.
+    if ArrayBuffer::is_view(value)
+        && let Some(bytes) = value.dyn_ref::<Uint8Array>()
+    {
         return Ok(Value::Bytes(bytes.to_vec()));
     }
     if let Some(date) = value.dyn_ref::<js_sys::Date>() {
-        let ms = date.get_time();
+        let ms = date
+            .unchecked_ref::<MaybeDate>()
+            .time_of()
+            .map_err(unreadable)?;
         return if ms.is_finite() {
             // Milliseconds of a valid Date are whole and within ±8.64e15.
             Ok(number(ms))
@@ -256,17 +289,21 @@ fn from_js(value: &JsValue, exact: bool, walk: &mut Walk) -> Result<Value, Error
             Err(invalid("an invalid Date"))
         };
     }
-    if Array::is_array(value) {
+    if let Some(length) = array_length(value)? {
+        // Refused before any item is read: an array's `length` costs nothing to make large.
+        if length as usize > walk.left {
+            return Err(too_many());
+        }
         walk.enter()?;
-        let array: &Array = value.unchecked_ref();
-        let items = array
-            .iter()
-            .map(|item| from_js(&item, exact, walk))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut items = Vec::with_capacity(length as usize);
+        for index in 0..length {
+            let item = Reflect::get_u32(value, index).map_err(unreadable)?;
+            items.push(from_js(&item, exact, walk)?);
+        }
         walk.depth -= 1;
         return Ok(Value::Array(items));
     }
-    if is_plain_object(value) {
+    if is_plain_object(value)? {
         return fields_from_js(value, exact, walk).map(Value::Object);
     }
     Err(invalid(
@@ -274,14 +311,54 @@ fn from_js(value: &JsValue, exact: bool, walk: &mut Walk) -> Result<Value, Error
     ))
 }
 
+/// The length of `value` if it is an array, read without throwing; `None` if it is not one.
+fn array_length(value: &JsValue) -> Result<Option<u32>, Error> {
+    if !is_array(value).map_err(unreadable)? {
+        return Ok(None);
+    }
+    let length = Reflect::get(value, &JsValue::from_str("length")).map_err(unreadable)?;
+    match length.as_f64() {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a whole number from 0 to 2^32 − 1 converts exactly"
+        )]
+        Some(n) if n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&n) => {
+            Ok(Some(n as u32))
+        }
+        // Only a Proxy gives an array another `length`.
+        _ => Err(invalid(
+            "an array whose `length` is not an array length, such as a Proxy: give plain values",
+        )),
+    }
+}
+
+/// The items of `value` if it is an array of at most [`MAX_VALUES`] items, read without
+/// throwing; `None` if it is not an array.
+pub(crate) fn array_items(value: &JsValue) -> Result<Option<Vec<JsValue>>, Error> {
+    let Some(length) = array_length(value)? else {
+        return Ok(None);
+    };
+    if length as usize > MAX_VALUES {
+        return Err(too_many());
+    }
+    (0..length)
+        .map(|index| Reflect::get_u32(value, index).map_err(unreadable))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
 /// Whether `value` is a plain object: made by `{}` or `Object.create(null)`, not a `Map`, a
 /// class instance or another built-in, whose contents would be lost.
-fn is_plain_object(value: &JsValue) -> bool {
-    if !value.is_object() || value.is_function() || Array::is_array(value) {
-        return false;
+fn is_plain_object(value: &JsValue) -> Result<bool, Error> {
+    if !value.is_object() || value.is_function() || is_array(value).map_err(unreadable)? {
+        return Ok(false);
     }
-    let prototype = Object::get_prototype_of(value);
-    prototype.is_null() || Object::get_prototype_of(&prototype).is_null()
+    let prototype = Reflect::get_prototype_of(value).map_err(unreadable)?;
+    Ok(prototype.is_null()
+        || Reflect::get_prototype_of(&prototype)
+            .map_err(unreadable)?
+            .is_null())
 }
 
 /// The largest whole number a JavaScript number holds exactly: 2^53 − 1.
@@ -315,14 +392,13 @@ fn fields_from_js(
     exact: bool,
     walk: &mut Walk,
 ) -> Result<BTreeMap<String, Value>, Error> {
-    if !is_plain_object(value) {
+    if !is_plain_object(value)? {
         return Err(invalid("expected a plain object"));
     }
     walk.enter()?;
     let mut fields = BTreeMap::new();
-    let object: &Object = value.unchecked_ref();
-    for name in Object::keys::<JsValue>(object).iter() {
-        let item = Reflect::get(value, &name).unwrap_or(JsValue::UNDEFINED);
+    for name in object_keys(value).map_err(unreadable)?.iter() {
+        let item = Reflect::get(value, &name).map_err(unreadable)?;
         if item.is_undefined() {
             continue;
         }
@@ -431,6 +507,101 @@ pub fn record_to_js(record: &Record) -> JsValue {
         set(&object, "conflicts", &conflicts_to_js(conflicts));
     }
     object.into()
+}
+
+/// A record as [`record_to_js`] gives it, read back, in the exact form of
+/// [`exact_value_from_js`]: for comparing two results a page was given with
+/// [`LiveChange::between`](cairndb::LiveChange::between).
+///
+/// # Errors
+///
+/// `invalidValue` if `value` is not a record in that form.
+pub(crate) fn record_from_js(value: &JsValue) -> Result<Record, Error> {
+    let key = string(value, "key")?;
+    let values = fields_from_js(&get(value, "values"), true, &mut Walk::new())?;
+    let in_conflict = get(value, "inConflict").as_bool().unwrap_or(false);
+    let conflicts = get(value, "conflicts");
+    let conflicts = if conflicts.is_undefined() {
+        None
+    } else {
+        Some(conflicts_from_js(&conflicts)?)
+    };
+    Ok(Record::new(key, values, in_conflict, conflicts))
+}
+
+/// A record's conflicts as [`conflicts_to_js`] gives them, read back.
+fn conflicts_from_js(value: &JsValue) -> Result<Conflicts, Error> {
+    let given = get(value, "fields");
+    let mut fields = BTreeMap::new();
+    for path in object_keys(&given).map_err(unreadable)?.iter() {
+        let path = path.as_string().unwrap_or_default();
+        let field = get(&given, &path);
+        let versions = list(&get(&field, "versions"), "versions")?
+            .iter()
+            .map(version_from_js)
+            .collect::<Result<Vec<_>, _>>()?;
+        let conflict = FieldConflict {
+            base: exact_value_from_js(&get(&field, "base"))?,
+            versions,
+            provisional: exact_value_from_js(&get(&field, "provisional"))?,
+        };
+        fields.insert(path, conflict);
+    }
+    let delete = get(value, "delete");
+    let delete = if delete.is_undefined() {
+        None
+    } else {
+        let deletes = list(&get(&delete, "deletes"), "deletes")?
+            .iter()
+            .map(|d| {
+                Ok(Deletion {
+                    author: get(d, "author").as_string(),
+                    device: device_from_hex(&string(d, "device")?)?,
+                    time: time_from_js(d)?,
+                    write: write_from_js(&get(d, "write"))?,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        Some(DeleteConflict { deletes })
+    };
+    Ok(Conflicts { fields, delete })
+}
+
+/// One version of a field in conflict, read back.
+fn version_from_js(value: &JsValue) -> Result<Version, Error> {
+    Ok(Version {
+        value: exact_value_from_js(&get(value, "value"))?,
+        author: get(value, "author").as_string(),
+        device: device_from_hex(&string(value, "device")?)?,
+        time: time_from_js(value)?,
+        write: write_from_js(&get(value, "write"))?,
+    })
+}
+
+/// A write id `{ device, number }`, read back.
+fn write_from_js(value: &JsValue) -> Result<WriteId, Error> {
+    Ok(WriteId {
+        device: device_from_hex(&string(value, "device")?)?,
+        number: whole(&get(value, "number"), "number")?,
+    })
+}
+
+/// The `time` of `value`: whole milliseconds since 1970.
+fn time_from_js(value: &JsValue) -> Result<i64, Error> {
+    let time = get(value, "time")
+        .as_f64()
+        .filter(|t| t.fract() == 0.0 && t.abs() <= MAX_SAFE_INTEGER)
+        .ok_or_else(|| invalid("`time` must be whole milliseconds"))?;
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "a whole float within ±(2^53 − 1) converts exactly"
+    )]
+    Ok(time as i64)
+}
+
+/// The items of the array `value`, the property `name` of a record read back.
+fn list(value: &JsValue, name: &str) -> Result<Vec<JsValue>, Error> {
+    array_items(value)?.ok_or_else(|| invalid(format!("`{name}` must be an array")))
 }
 
 /// Records as an array.

@@ -187,11 +187,6 @@ export interface Connection {
   request(request: Request): Promise<unknown>;
   /** Receives the engine's events. Called once, before any request. */
   listen(listener: (event: EngineEvent) => void): void;
-  /**
-   * Receives the subscriptions the engine started again after the tab holding the database
-   * changed. Their next result is compared with the last one delivered.
-   */
-  onRestart(listener: (subscription: number) => void): void;
   /** Closes the database and frees its resources. */
   close(): Promise<void>;
 }

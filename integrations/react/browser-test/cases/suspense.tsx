@@ -14,7 +14,7 @@ import {
 export const suspenseCases = {
   async "Suspense shows the fallback, then the result"() {
     const db = await notesDatabase();
-    await db.notes.insert({ id: "a", title: "Apple" });
+    await db.collections.notes.insert({ id: "a", title: "Apple" });
     function List() {
       const notes = useQuery("notes", undefined, { suspense: true });
       const count = useCount("notes", undefined, { suspense: true });
@@ -41,13 +41,13 @@ export const suspenseCases = {
       await later;
     });
     await screen.findByText("Apple of 1");
-    await db.notes.insert({ id: "b", title: "Banana" });
+    await db.collections.notes.insert({ id: "b", title: "Banana" });
     await screen.findByText("Apple,Banana of 2");
   },
 
   async "Suspense with an open database, not a promise, shows the result and follows writes"() {
     const db = await notesDatabase();
-    await db.notes.insert({ id: "a", title: "Apple" });
+    await db.collections.notes.insert({ id: "a", title: "Apple" });
     function List() {
       const notes = useQuery("notes", undefined, { suspense: true });
       return <p>{notes.data.map((n) => n.title).join(",")}</p>;
@@ -62,7 +62,7 @@ export const suspenseCases = {
       );
     });
     await screen.findByText("Apple");
-    await db.notes.insert({ id: "b", title: "Banana" });
+    await db.collections.notes.insert({ id: "b", title: "Banana" });
     await screen.findByText("Apple,Banana");
   },
 } satisfies Partial<Record<CaseName, () => Promise<void>>>;

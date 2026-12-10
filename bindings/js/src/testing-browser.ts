@@ -6,20 +6,20 @@
  * ```ts
  * const a = await createTestDatabase({ device: "A", collections });
  * const b = await createTestDatabase({ device: "B", collections });
- * await a.products.insert({ id: "tea", name: "Green tea" });
+ * await a.collections.products.insert({ id: "tea", name: "Green tea" });
  * await sync(a, b);
  * ```
  */
 
 import { browserConnector } from "./browser-connector.ts";
-import type { DatabaseWith } from "./database.ts";
+import type { Database } from "./database.ts";
 import type { CollectionsInput, Shapes } from "./schema.ts";
 import { openTestDatabase, type TestDatabaseOptions } from "./testing.ts";
 
 /** A database whose clock the test sets; in memory unless `storage` says otherwise. */
 export function createTestDatabase<const C extends CollectionsInput = Record<never, never>>(
   options: TestDatabaseOptions<C> = {},
-): Promise<DatabaseWith<Shapes<C>>> {
+): Promise<Database<Shapes<C>>> {
   return openTestDatabase(options, browserConnector);
 }
 

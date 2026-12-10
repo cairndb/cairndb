@@ -14,10 +14,10 @@ const db = await createDatabase({
     },
   },
 });
-await db.products.insert({ id: "tea", name: "Green tea" });
+await db.collections.products.insert({ id: "tea", name: "Green tea" });
 
 try {
-  await db.products.insert({ id: "tea", name: "Matcha" });
+  await db.collections.products.insert({ id: "tea", name: "Matcha" });
 } catch (error) {
   if (error instanceof ExistsError) {
     console.log("a product with this key exists");

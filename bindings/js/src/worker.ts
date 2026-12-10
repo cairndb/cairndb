@@ -31,6 +31,7 @@
 
 import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { type ErrorData, toErrorData } from "./errors.ts";
+import { Handover } from "./handover.ts";
 import type { ConnectOptions, DeleteOptions, EngineEvent, Request } from "./protocol.ts";
 import { importGlue, type WasmModule, wasmFileUrl } from "./wasm.ts";
 
@@ -54,8 +55,7 @@ export type FromWorker =
   | { kind: "failed"; error: ErrorData }
   | { kind: "response"; id: number; ok: true; value: unknown }
   | { kind: "response"; id: number; ok: false; error: ErrorData }
-  | { kind: "event"; event: EngineEvent }
-  | { kind: "restart"; subscription: number };
+  | { kind: "event"; event: EngineEvent };
 
 /** What the tabs' Workers send each other on the channel. */
 type Peer =
@@ -108,6 +108,8 @@ let deleting: { helloHeard: boolean } | undefined;
 let schemasRequest: Request | undefined;
 /** This tab's live queries, started again with each new leader. */
 const subscriptions = new Map<number, Request>();
+/** The last result the page got of each live query, to compare after a change of leader. */
+const handover = new Handover((before, after) => wasm.liveChanges(before, after));
 /** Requests forwarded to the leader and not answered yet, by request id. */
 const inFlight = new Map<
   string,
@@ -121,13 +123,38 @@ function post(message: FromWorker): void {
   scope.postMessage(message);
 }
 
+/**
+ * Gives an engine event to the page: after a change of leader, as the changes from the last
+ * result given (`handover.ts`). A result that cannot be compared ends its live query.
+ */
+function postEvent(event: EngineEvent): void {
+  let given: EngineEvent | undefined;
+  try {
+    given = handover.filter(event);
+  } catch (error) {
+    if (event.type !== "live") throw error;
+    subscriptions.delete(event.subscription);
+    handover.stopped(event.subscription);
+    given = { type: "ended", subscription: event.subscription, error: toErrorData(error) };
+    // The leader stops running it too.
+    const stop: Request = { op: "unsubscribe", subscription: event.subscription };
+    try {
+      if (engine) serve(tab, stop);
+      else forward(stop).catch(() => {});
+    } catch {
+      // The database is closing: the query ends with it.
+    }
+  }
+  if (given) post({ kind: "event", event: given });
+}
+
 function send(message: Peer): void {
   channel?.postMessage(message);
 }
 
 /** Delivers an engine event to the session it concerns. */
 function emit(session: string, event: EngineEvent): void {
-  if (session === tab) post({ kind: "event", event });
+  if (session === tab) postEvent(event);
   else send({ type: "event", to: session, event });
 }
 
@@ -163,8 +190,13 @@ function forward(request: Request): Promise<unknown> {
 /** Keeps what a new leader must be told again: schemas and live queries. */
 function remember(request: Request): void {
   if (request.op === "schemas") schemasRequest = request;
-  else if (request.op === "subscribe") subscriptions.set(request.subscription, request);
-  else if (request.op === "unsubscribe") subscriptions.delete(request.subscription);
+  else if (request.op === "subscribe") {
+    subscriptions.set(request.subscription, request);
+    handover.started(request.subscription);
+  } else if (request.op === "unsubscribe") {
+    subscriptions.delete(request.subscription);
+    handover.stopped(request.subscription);
+  }
 }
 
 function databaseLocked(): ErrorData {
@@ -288,7 +320,10 @@ async function handleLocal(id: number, request: Request): Promise<void> {
     const value = engine ? serve(tab, request) : await forward(request);
     post({ kind: "response", id, ok: true, value });
   } catch (error) {
-    if (request.op === "subscribe") subscriptions.delete(request.subscription);
+    if (request.op === "subscribe") {
+      subscriptions.delete(request.subscription);
+      handover.stopped(request.subscription);
+    }
     post({ kind: "response", id, ok: false, error: toErrorData(error) });
   }
 }
@@ -307,11 +342,11 @@ function followNewLeader(from: string): void {
   for (const [subscription, request] of subscriptions) {
     // Still in flight: its first answer is yet to come, so nothing restarts.
     if (carried.has(request)) continue;
-    post({ kind: "restart", subscription });
+    handover.restarted(subscription);
     forward(request).catch((error: unknown) => {
       // The new leader refused the live query: end it, as a failed subscribe would.
       subscriptions.delete(subscription);
-      post({ kind: "event", event: { type: "ended", subscription, error: toErrorData(error) } });
+      postEvent({ type: "ended", subscription, error: toErrorData(error) });
     });
   }
   // Requests in flight go again, and settle with the new leader's answer.
@@ -362,7 +397,7 @@ function onPeer(message: Peer): void {
       return;
     }
     case "event":
-      if (message.to === tab) post({ kind: "event", event: message.event });
+      if (message.to === tab) postEvent(message.event);
       return;
     case "closed":
       engine?.dropSession(message.from);
@@ -407,12 +442,12 @@ async function lead(): Promise<void> {
   for (const [subscription, request] of subscriptions) {
     // Still in flight: its first answer is yet to come, so nothing restarts.
     if (carried.has(request)) continue;
-    post({ kind: "restart", subscription });
+    handover.restarted(subscription);
     try {
       serve(tab, request);
     } catch (error) {
       subscriptions.delete(subscription);
-      post({ kind: "event", event: { type: "ended", subscription, error: toErrorData(error) } });
+      postEvent({ type: "ended", subscription, error: toErrorData(error) });
     }
   }
   for (const [id, entry] of inFlight) {
@@ -435,6 +470,8 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
   options = message.options;
   wasm = await importGlue();
   await wasm.default({ module_or_path: wasmFileUrl });
+  // Before anything is named after it: the database's OPFS directory, its locks and channel.
+  wasm.checkDatabaseName(options.name);
   if (options.rules) {
     const module = (await import(options.rules)) as {
       rules?: Record<string, RuleFunction>;
@@ -493,6 +530,7 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
 async function deleteClosed(target: DeleteOptions): Promise<void> {
   wasm = await importGlue();
   await wasm.default({ module_or_path: wasmFileUrl });
+  wasm.checkDatabaseName(target.name);
   if (target.storage === "memory") return;
   await navigator.locks.request(
     `cairndb:${target.name}`,

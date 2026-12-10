@@ -8,7 +8,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use super::Database;
 use super::open::set_exclusive;
-use super::path::open_file;
+use super::path::{check_path, open_file};
 use super::probe::{cannot_be_opened, check_file_is_cairndb, not_cairndb};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::log::{LogLevel, log_to};
@@ -83,11 +83,13 @@ impl Database {
     /// # Errors
     ///
     /// - `databaseLocked` if the database is open, in this process or another;
-    /// - `invalidValue` if the file is not a CairnDB database;
+    /// - `invalidValue` if the file is not a CairnDB database, or, on Windows, if the path has a
+    ///   `:` after its drive ([`Database::check_windows_path`]);
     /// - `storage` if something is at the path that SQLite cannot open (a file this device may
     ///   not read and write, or a folder), which is left as it is; or if SQLite fails or a file
     ///   cannot be removed.
     pub fn delete_database_file(path: &Path, platform: &dyn Platform) -> Result<()> {
+        check_path(path)?;
         // Checked first on a connection that cannot write, so that another app's database is
         // left exactly as it is.
         check_file_is_cairndb(path)?;

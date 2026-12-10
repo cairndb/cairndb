@@ -13,7 +13,7 @@ const collections = {
   },
 } as const;
 const db = await createDatabase({ name: "shop", collections });
-await db.products.insert({ id: "tea", name: "Green tea", stock: 12 });
+await db.collections.products.insert({ id: "tea", name: "Green tea", stock: 12 });
 // #endregion open
 
 // #region export-text
@@ -52,6 +52,6 @@ const report = await copy.import(createReadStream("shop.jsonl")); // or a string
 console.log(report.records); // 1
 // #endregion import
 assert.equal(report.records, 1); // hide
-assert.equal((await copy.products.get("tea"))?.stock, 12n); // hide
+assert.equal((await copy.collections.products.get("tea"))?.stock, 12n); // hide
 await db.close(); // hide
 await copy.close(); // hide

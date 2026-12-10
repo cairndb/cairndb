@@ -7,7 +7,7 @@
  *
  * ```ts
  * try {
- *   await db.products.insert({ id: "tea" });
+ *   await db.collections.products.insert({ id: "tea" });
  * } catch (error) {
  *   if (error instanceof ExistsError) { ... }   // or: error.code === "exists"
  * }
@@ -133,4 +133,18 @@ export function toErrorData(error: unknown): ErrorData {
   if (isErrorData(error)) return { code: error.code, message: error.message };
   const message = error instanceof Error ? error.message : String(error);
   return { code: "storage", message };
+}
+
+/** Rethrows anything a connection rejects with as a typed error. */
+export function typed(error: unknown): never {
+  if (error instanceof CairnDBError) throw error;
+  if (isErrorData(error)) throw toError(error);
+  throw error;
+}
+
+/** Reports an error thrown by an app's listener without breaking the database. */
+export function reportListenerError(error: unknown): void {
+  const report = (globalThis as { reportError?: (e: unknown) => void }).reportError;
+  if (report) report(error);
+  else console.error(error);
 }

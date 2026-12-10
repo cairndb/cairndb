@@ -24,51 +24,51 @@ const db = await createDatabase({
 
 // #region insert
 // with a key you choose
-await db.products.insert({ id: "tea", name: "Green tea", price: 4.5 });
+await db.collections.products.insert({ id: "tea", name: "Green tea", price: 4.5 });
 
 // with a key CairnDB makes: insert returns it
-const key = await db.products.insert({ name: "Matcha", price: 9 });
+const key = await db.collections.products.insert({ name: "Matcha", price: 9 });
 // #endregion insert
 assert.match(key, /^[0-9a-f-]{36}$/); // hide
 
 // #region get
-const tea = await db.products.get("tea"); // the record, or undefined
+const tea = await db.collections.products.get("tea"); // the record, or undefined
 console.log(tea?.name); // "Green tea"
 // #endregion get
 assert.equal(tea?.name, "Green tea"); // hide
 
 // #region update
-await db.products.update("tea", { price: 5 }); // other fields keep their values
-await db.products.update("tea", { price: null }); // null removes a value
+await db.collections.products.update("tea", { price: 5 }); // other fields keep their values
+await db.collections.products.update("tea", { price: null }); // null removes a value
 // #endregion update
-assert.equal((await db.products.get("tea"))?.price, undefined); // hide
+assert.equal((await db.collections.products.get("tea"))?.price, undefined); // hide
 
 // #region counter
-await db.products.add("tea", "stock", 12); // a delivery
-await db.products.add("tea", "stock", -1); // a sale
+await db.collections.products.add("tea", "stock", 12); // a delivery
+await db.collections.products.add("tea", "stock", -1); // a sale
 // #endregion counter
-assert.equal((await db.products.get("tea"))?.stock, 11n); // hide
+assert.equal((await db.collections.products.get("tea"))?.stock, 11n); // hide
 
 // #region set
-await db.products.setAdd("tea", "tags", "green");
-await db.products.setAdd("tea", "tags", "loose");
-await db.products.setRemove("tea", "tags", "loose");
+await db.collections.products.setAdd("tea", "tags", "green");
+await db.collections.products.setAdd("tea", "tags", "loose");
+await db.collections.products.setRemove("tea", "tags", "loose");
 // #endregion set
-assert.deepEqual((await db.products.get("tea"))?.tags, ["green"]); // hide
+assert.deepEqual((await db.collections.products.get("tea"))?.tags, ["green"]); // hide
 
 // #region upsert
 // inserts "chai", or, if it exists, changes only the fields given
-await db.products.upsert({ id: "chai", name: "Chai", price: 6 });
+await db.collections.products.upsert({ id: "chai", name: "Chai", price: 6 });
 // #endregion upsert
-assert.equal((await db.products.get("chai"))?.price, 6); // hide
+assert.equal((await db.collections.products.get("chai"))?.price, 6); // hide
 
 // #region delete
-await db.products.delete("chai");
+await db.collections.products.delete("chai");
 // #endregion delete
-assert.equal(await db.products.get("chai"), undefined); // hide
+assert.equal(await db.collections.products.get("chai"), undefined); // hide
 
 // #region bulk
-const results = await db.products.bulkInsert([
+const results = await db.collections.products.bulkInsert([
   { id: "oolong", name: "Oolong" },
   { id: "tea", name: "Green tea" }, // already exists: left out
   { id: "sencha", name: "Sencha" },

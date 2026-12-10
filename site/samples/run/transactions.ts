@@ -29,7 +29,7 @@ const db = await createDatabase({
   },
 });
 
-await db.products.insert({ id: "tea", name: "Green tea", stock: 12 });
+await db.collections.products.insert({ id: "tea", name: "Green tea", stock: 12 });
 // #endregion open
 
 // #region transaction
@@ -40,7 +40,7 @@ const [orderKey] = await db.transaction((tx) => {
 console.log("order", orderKey);
 // #endregion transaction
 assert.equal(typeof orderKey, "string"); // hide
-assert.equal((await db.products.get("tea"))?.stock, 10n); // hide
+assert.equal((await db.collections.products.get("tea"))?.stock, 10n); // hide
 
 // #region typed
 const [saleKey] = await db.transaction((tx) => {
@@ -51,7 +51,7 @@ console.log("order", saleKey); // a string, the order's key: no check needed bef
 // #endregion typed
 const typed: string = saleKey; // hide
 assert.equal(typeof typed, "string"); // hide
-assert.equal((await db.products.get("tea"))?.stock, 9n); // hide
+assert.equal((await db.collections.products.get("tea"))?.stock, 9n); // hide
 
 // #region all-or-nothing
 try {
@@ -62,7 +62,7 @@ try {
 } catch (error) {
   if (error instanceof NotFoundError) console.log(error.message);
 }
-console.log(await db.orders.count().exec()); // 2: the two orders above; the failed transaction stored none
+console.log(await db.collections.orders.count().exec()); // 2: the two orders above; the failed transaction stored none
 // #endregion all-or-nothing
-assert.equal(await db.orders.count().exec(), 2); // hide
+assert.equal(await db.collections.orders.count().exec(), 2); // hide
 await db.close(); // hide

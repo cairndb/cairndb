@@ -22,8 +22,8 @@ const db = await createDatabase({
 // #endregion open
 
 // #region read
-await db.products.insert({ id: "tea", name: "Green tea", stock: 12 });
-const tea = await db.products.get("tea");
+await db.collections.products.insert({ id: "tea", name: "Green tea", stock: 12 });
+const tea = await db.collections.products.get("tea");
 
 if (tea) {
   console.log(tea.id, tea.name); // "tea" "Green tea"
@@ -36,10 +36,10 @@ if (tea) {
 assert.deepEqual({ ...tea }, { id: "tea", name: "Green tea", stock: 12n }); // hide
 
 // #region history
-await db.products.update("tea", { price: 4.5 });
-await db.products.add("tea", "stock", -1);
+await db.collections.products.update("tea", { price: 4.5 });
+await db.collections.products.add("tea", "stock", -1);
 
-for (const entry of await db.products.history("tea")) {
+for (const entry of await db.collections.products.history("tea")) {
   console.log(entry.kind, new Date(entry.time), entry.changes);
 }
 // insert ... { name: { op: 'set', value: 'Green tea' }, price: { op: 'set', value: undefined },
@@ -47,7 +47,7 @@ for (const entry of await db.products.history("tea")) {
 // update ... { price: { op: 'set', value: 4.5 } }
 // update ... { stock: { op: 'add', value: -1n } }
 // #endregion history
-const history = await db.products.history("tea"); // hide
+const history = await db.collections.products.history("tea"); // hide
 assert.deepEqual(
   history.map((e) => e.kind),
   ["insert", "update", "update"],
@@ -56,17 +56,17 @@ assert.deepEqual(history[1]?.changes, { price: { op: "set", value: 4.5 } }); // 
 assert.deepEqual(history[2]?.changes, { stock: { op: "add", value: -1n } }); // hide
 
 // #region restore
-await db.products.update("tea", { price: 5 });
+await db.collections.products.update("tea", { price: 5 });
 
 // find the write that set the price to 4.5, and set that value again
-const entries = await db.products.history("tea");
+const entries = await db.collections.products.history("tea");
 const earlier = entries.find((entry) => entry.changes.price?.value === 4.5);
-if (earlier) await db.products.restore("tea", "price", earlier.write);
+if (earlier) await db.collections.products.restore("tea", "price", earlier.write);
 
-console.log((await db.products.get("tea"))?.price); // 4.5
+console.log((await db.collections.products.get("tea"))?.price); // 4.5
 // #endregion restore
-assert.equal((await db.products.get("tea"))?.price, 4.5); // hide
-const after = await db.products.history("tea"); // hide
+assert.equal((await db.collections.products.get("tea"))?.price, 4.5); // hide
+const after = await db.collections.products.history("tea"); // hide
 assert.equal(after.length, 5); // hide
 assert.deepEqual(after[4]?.changes, { price: { op: "set", value: 4.5 } }); // hide
 await db.close(); // hide

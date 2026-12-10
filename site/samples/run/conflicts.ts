@@ -23,20 +23,20 @@ const collections = {
 const laptop = await createTestDatabase({ device: "A", collections });
 const phone = await createTestDatabase({ device: "B", collections });
 
-await laptop.products.insert({ id: "tea", name: "Green tea", price: 4.5, stock: 10 });
+await laptop.collections.products.insert({ id: "tea", name: "Green tea", price: 4.5, stock: 10 });
 await sync(laptop, phone);
 // #endregion setup
 
 // #region edit-apart
 // while apart, both devices change the same record
-await laptop.products.update("tea", { name: "Sencha", price: 5 });
-await phone.products.update("tea", { name: "Green tea (loose)", price: 6 });
-await laptop.products.add("tea", "stock", -1);
-await phone.products.add("tea", "stock", -2);
+await laptop.collections.products.update("tea", { name: "Sencha", price: 5 });
+await phone.collections.products.update("tea", { name: "Green tea (loose)", price: 6 });
+await laptop.collections.products.add("tea", "stock", -1);
+await phone.collections.products.add("tea", "stock", -2);
 
 await sync(laptop, phone);
 
-const tea = await laptop.products.get("tea");
+const tea = await laptop.collections.products.get("tea");
 console.log(tea?.stock); // 7n: both sales count
 console.log(tea?.price); // 6: lastWins kept the later change
 console.log(tea?.inConflict); // true: "name" keeps both values
@@ -63,30 +63,30 @@ assert.deepEqual(
 ); // hide
 
 // #region find-conflicts
-const inConflict = await laptop.products.find({ hasConflicts: true }).exec();
+const inConflict = await laptop.collections.products.find({ hasConflicts: true }).exec();
 // #endregion find-conflicts
 assert.equal(inConflict.length, 1); // hide
 
 // #region resolve
 await tea?.resolve("name", "Sencha");
 await sync(laptop, phone);
-console.log((await phone.products.get("tea"))?.inConflict); // false, on both devices
+console.log((await phone.collections.products.get("tea"))?.inConflict); // false, on both devices
 // #endregion resolve
-assert.equal((await phone.products.get("tea"))?.inConflict, false); // hide
-assert.equal((await phone.products.get("tea"))?.name, "Sencha"); // hide
+assert.equal((await phone.collections.products.get("tea"))?.inConflict, false); // hide
+assert.equal((await phone.collections.products.get("tea"))?.name, "Sencha"); // hide
 
 // #region delete-conflict
-await laptop.products.delete("tea");
-await phone.products.update("tea", { price: 7 });
+await laptop.collections.products.delete("tea");
+await phone.collections.products.update("tea", { price: 7 });
 await sync(laptop, phone);
 
-const kept = await phone.products.get("tea"); // still there: an edit the delete did not see
+const kept = await phone.collections.products.get("tea"); // still there: an edit the delete did not see
 if (kept?.deleteConflict) {
   await kept.resolveDelete(false); // false: delete it after all; true: keep it
 }
 // #endregion delete-conflict
 assert.ok(kept?.deleteConflict); // hide
 await sync(laptop, phone); // hide
-assert.equal(await laptop.products.get("tea"), undefined); // hide
+assert.equal(await laptop.collections.products.get("tea"), undefined); // hide
 await laptop.close(); // hide
 await phone.close(); // hide

@@ -7,6 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::local_id::LocalDevice;
 use super::meta::{meta_i64, set_meta, to_u64};
+use super::path::check_path;
 use super::path::open_file;
 use super::probe::{check_file_is_cairndb, check_is_cairndb};
 use super::{Database, Location, SqlTransaction};
@@ -194,6 +195,7 @@ impl Database {
         }
         let chain = Chain::build(schemas)?;
         if let Location::File(path) = location {
+            check_path(path)?;
             check_file_is_cairndb(path)?;
         }
         let conn = connect(location)?;

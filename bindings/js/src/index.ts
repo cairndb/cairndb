@@ -4,43 +4,15 @@
  */
 
 export {
-  type BulkResult,
   Collection,
   type CounterOf,
-  CountQuery,
-  Database,
-  type DatabaseEvents,
-  type DatabaseOptions,
-  type DatabaseWith,
-  type DeleteConflict,
-  type DeleteDatabaseOptions,
-  type ErrorListener,
-  type ExportOptions,
-  type FieldConflict,
   type FieldOf,
-  FindOneQuery,
-  FindQuery,
   type HistoryEntry,
-  type ImportInput,
-  type ImportReport,
-  type LiveChange,
-  type LiveQuery,
-  type LogEntry,
-  type LogOptions,
-  type QueryInput,
-  type RecordMethods,
-  type RecordOf,
-  type Results,
   type SetItemOf,
   type SetOf,
-  type StorageKind,
-  type Transaction,
-  type TransactionCollection,
-  type TransactionResults,
-  type TransactionWrite,
   type UpsertOf,
-  type WriteResult,
-} from "./database.ts";
+} from "./collection.ts";
+export { type Collections, Database, type DatabaseEvents } from "./database.ts";
 export type { MigrationFunction, RuleFunction, RuleInput } from "./engine.ts";
 export {
   CairnDBError,
@@ -67,8 +39,29 @@ export {
   StorageFullError,
   WriteIdReusedError,
 } from "./errors.ts";
+export type { ErrorListener, LiveQuery } from "./live.ts";
+export type { LogEntry, LogOptions } from "./log.ts";
+export type { DatabaseOptions, DeleteDatabaseOptions, StorageKind } from "./open.ts";
 export type { DeletionData, LogLevel, VersionData, WriteId } from "./protocol.ts";
+export {
+  CountQuery,
+  FindOneQuery,
+  FindQuery,
+  type LiveChange,
+  type QueryInput,
+  type Results,
+} from "./queries.ts";
+export type { DeleteConflict, FieldConflict, RecordMethods, RecordOf } from "./record.ts";
 export type * from "./schema.ts";
+export type {
+  BulkResult,
+  Transaction,
+  TransactionCollection,
+  TransactionResults,
+  TransactionWrite,
+  WriteResult,
+} from "./transaction.ts";
+export type { ExportOptions, ImportInput, ImportReport } from "./transfer.ts";
 
 /** The version of this package, shared by every CairnDB crate and package. */
 export const VERSION = "0.1.0-alpha.1";

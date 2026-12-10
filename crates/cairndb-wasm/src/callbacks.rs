@@ -149,14 +149,18 @@ pub(crate) fn call_migration(
 
 /// The message of something JavaScript threw.
 pub(crate) fn thrown(error: &JsValue) -> String {
-    error.dyn_ref::<js_sys::Error>().map_or_else(
-        || {
-            error
-                .as_string()
-                .unwrap_or_else(|| "the function threw".to_owned())
-        },
-        |e| String::from(e.message()),
-    )
+    error_message(error).unwrap_or_else(|| {
+        error
+            .as_string()
+            .unwrap_or_else(|| "the function threw".to_owned())
+    })
+}
+
+/// The message of a thrown `Error`. Read with `Reflect`, so that a `Proxy` that throws when
+/// read gives no message instead of throwing through the core.
+fn error_message(error: &JsValue) -> Option<String> {
+    error.dyn_ref::<js_sys::Error>()?;
+    Some(get(error, "message").as_string().unwrap_or_default())
 }
 
 /// The input a custom rule's function receives.
@@ -175,9 +179,6 @@ pub(crate) fn call_rule(id: u32, name: &str, input: &CustomInput<'_>) -> Result<
     let function = function.ok_or_else(|| format!("the rule `{name}` is not registered"))?;
     let output = function
         .call1(&JsValue::UNDEFINED, &rule_input(input))
-        .map_err(|e| {
-            e.dyn_ref::<js_sys::Error>()
-                .map_or_else(|| format!("{e:?}"), |e| String::from(e.message()))
-        })?;
+        .map_err(|e| thrown(&e))?;
     value_from_js(&output).map_err(|e| e.message().to_owned())
 }

@@ -56,7 +56,10 @@ function Products() {
       {products.data.map((product) => (
         <li key={product.id}>
           {product.name}: {String(product.stock)} in stock
-          <button type="button" onClick={() => db?.products.add(product.id, "stock", -1)}>
+          <button
+            type="button"
+            onClick={() => db?.collections.products.add(product.id, "stock", -1)}
+          >
             Sell one
           </button>
         </li>

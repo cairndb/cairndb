@@ -366,14 +366,30 @@ pub(crate) fn slow_query_options(id: u32, require_index: bool, development: bool
 }
 
 /// Checks a database name (`spec/data-model.md` section 2), as opening does, so that the
-/// package can check one before it makes storage named after it.
+/// package can check one before it makes storage named after it. It takes any value, so that a
+/// name that is not a string fails the same way.
 ///
 /// # Errors
 ///
 /// `invalidValue` if `name` is not a database name.
 #[wasm_bindgen(js_name = checkDatabaseName)]
-pub fn check_database_name(name: &str) -> JsResult<()> {
-    Database::check_name(name).map_err(|e| js(&e))
+pub fn check_database_name(name: &JsValue) -> JsResult<()> {
+    let name = name
+        .as_string()
+        .ok_or_else(|| js(&invalid("a database name is a string")))?;
+    Database::check_name(&name).map_err(|e| js(&e))
+}
+
+/// Checks a database path as Windows reads it, as the core does when it is built for Windows:
+/// a `:` after the drive names a data stream inside another file. The Node connector calls it
+/// on Windows, where this WebAssembly build cannot tell which system it runs on.
+///
+/// # Errors
+///
+/// `invalidValue` if the path has a `:` after its drive.
+#[wasm_bindgen(js_name = checkWindowsPath)]
+pub fn check_windows_path(path: &str) -> JsResult<()> {
+    Database::check_windows_path(path).map_err(|e| js(&e))
 }
 
 /// Deletes the database file at `path` without opening it, with its write-number record in the

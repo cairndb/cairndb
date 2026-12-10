@@ -26,7 +26,7 @@ process.once("SIGINT", stop);
 // #endregion signals
 process.off("SIGTERM", stop); // hide
 process.off("SIGINT", stop); // hide
-await db.products.insert({ id: "tea", name: "Green tea" });
+await db.collections.products.insert({ id: "tea", name: "Green tea" });
 
 // #region delete
 // closes the database, then deletes this device's copy

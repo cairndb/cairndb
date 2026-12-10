@@ -5,16 +5,11 @@
  * test databases use a random source that is not secure.
  */
 
-import {
-  type Database,
-  type DatabaseOptions,
-  type DatabaseWith,
-  internal,
-  openDatabase,
-  type StorageKind,
-} from "./database.ts";
+import type { Database } from "./database.ts";
 import { type ErrorCode, StorageError } from "./errors.ts";
+import { internal } from "./internals.ts";
 import { toJson } from "./json.ts";
+import { type DatabaseOptions, openDatabase, type StorageKind } from "./open.ts";
 import type { Connector, ReadKind } from "./protocol.ts";
 import type { CollectionsInput, SchemaVersion, Shape, Shapes } from "./schema.ts";
 
@@ -55,7 +50,7 @@ let seed = 1;
 export function openTestDatabase<const C extends CollectionsInput>(
   options: TestDatabaseOptions<C>,
   connector: Connector,
-): Promise<DatabaseWith<Shapes<C>>> {
+): Promise<Database<Shapes<C>>> {
   const letter = options.device ?? "A";
   return openDatabase(
     {

@@ -13,7 +13,7 @@ import {
   setTime,
   sync,
 } from "../src/testing-node.ts";
-import { type Api, parseJson, runAll, testMax } from "./vectors/runner.ts";
+import { type Api, parseJson, runAll, testFail, testMax, testNone } from "./vectors/runner.ts";
 import { wasmMissing } from "./wasm-available.ts";
 
 type Obj = { [key: string]: unknown };
@@ -33,7 +33,7 @@ const api: Api = {
   setTime,
   checkDerivedTables,
   explain,
-  rules: { "test.max": testMax },
+  rules: { "test.max": testMax, "test.fail": testFail, "test.none": testNone },
 };
 
 test("query vectors", { skip: wasmMissing() }, async () => {

@@ -6,9 +6,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   type BulkResult,
+  Collection,
   type CollectionsInput,
   createDatabase,
   type Database,
+  type FindQuery,
   type RecordMethods,
   type WriteResult,
 } from "../src/node.ts";
@@ -44,7 +46,7 @@ test("types follow the schema", { skip: wasmMissing() }, async () => {
       },
     },
   });
-  const note = await db.notes.get("x");
+  const note = await db.collections.notes.get("x");
   if (note) {
     expectType<Equal<typeof note.id, string>>(true);
     expectType<Equal<typeof note.title, string>>(true);
@@ -57,32 +59,45 @@ test("types follow the schema", { skip: wasmMissing() }, async () => {
     expectType<Equal<typeof note.inConflict, boolean>>(true);
   }
   // @ts-expect-error: `title` is required.
-  void (() => db.notes.insert({ id: "a" }));
+  void (() => db.collections.notes.insert({ id: "a" }));
   // @ts-expect-error: no such field.
-  void (() => db.notes.insert({ title: "a", colour: "red" }));
+  void (() => db.collections.notes.insert({ title: "a", colour: "red" }));
   // @ts-expect-error: a string is not an integer.
-  void (() => db.notes.update("a", { size: "big" }));
-  void (() => db.notes.insert({ title: "a", size: 1, at: new Date(), total: "1.50", tags: ["x"] }));
+  void (() => db.collections.notes.update("a", { size: "big" }));
+  void (() =>
+    db.collections.notes.insert({
+      title: "a",
+      size: 1,
+      at: new Date(),
+      total: "1.50",
+      tags: ["x"],
+    }));
   // @ts-expect-error: no such collection.
-  void db.missing;
+  void db.collections.missing;
 
   // Upserts need the key; counters, sets and conflicts take their own field paths.
-  void (() => db.notes.upsert({ id: "a", title: "a" }));
-  void (() => db.notes.upsert({ id: "a", size: 2 }));
+  void (() => db.collections.notes.upsert({ id: "a", title: "a" }));
+  void (() => db.collections.notes.upsert({ id: "a", size: 2 }));
   // @ts-expect-error: an upsert needs the key.
-  void (() => db.notes.upsert({ title: "a" }));
-  void (() => db.notes.add("a", "views", 1));
-  void (() => db.notes.add("a", "meta.hits", 1));
+  void (() => db.collections.notes.upsert({ title: "a" }));
+  void (() => db.collections.notes.add("a", "views", 1));
+  void (() => db.collections.notes.add("a", "meta.hits", 1));
   // @ts-expect-error: `size` is not a counter.
-  void (() => db.notes.add("a", "size", 1));
-  void (() => db.notes.setAdd("a", "tags", "x"));
+  void (() => db.collections.notes.add("a", "size", 1));
+  void (() => db.collections.notes.setAdd("a", "tags", "x"));
   // @ts-expect-error: the set holds strings.
-  void (() => db.notes.setAdd("a", "tags", 1));
+  void (() => db.collections.notes.setAdd("a", "tags", 1));
   // @ts-expect-error: `body` is not a set.
-  void (() => db.notes.setRemove("a", "body", "x"));
-  void (() => db.notes.resolve("a", "meta.lang", "en"));
+  void (() => db.collections.notes.setRemove("a", "body", "x"));
+  void (() => db.collections.notes.resolve("a", "meta.lang", "en"));
   // @ts-expect-error: no such field.
-  void (() => db.notes.resolve("a", "colour", "red"));
+  void (() => db.collections.notes.resolve("a", "colour", "red"));
+  // None of them can be made with `new`, whatever it is given: a database comes from
+  // `createDatabase`, a collection from its database, a query from its collection.
+  type Constructible<C> = C extends new (...args: never[]) => unknown ? true : false;
+  expectType<Equal<Constructible<typeof Database>, false>>(true);
+  expectType<Equal<Constructible<typeof Collection>, false>>(true);
+  expectType<Equal<Constructible<typeof FindQuery>, false>>(true);
   // A set by its object's rule, and a schema TypeScript knows only in general.
   const more = await createDatabase({
     name: "types-more",
@@ -103,9 +118,9 @@ test("types follow the schema", { skip: wasmMissing() }, async () => {
       },
     },
   });
-  void (() => more.lists.setAdd("a", "box.labels", 3n));
+  void (() => more.collections.lists.setAdd("a", "box.labels", 3n));
   // @ts-expect-error: `plain` merges by `lastWins`, so it is not a set.
-  void (() => more.lists.setAdd("a", "plain", "x"));
+  void (() => more.collections.lists.setAdd("a", "plain", "x"));
   const general: CollectionsInput = {
     any: { schema: { primaryKey: "id", fields: { id: { type: "string" } } } },
   };
@@ -136,7 +151,7 @@ test("types follow the schema", { skip: wasmMissing() }, async () => {
   await db.close();
 });
 
-test("names that clash with the API are typed as they behave", {
+test("collections named like members are reached through db.collections", {
   skip: wasmMissing(),
 }, async () => {
   const db = await createDatabase({
@@ -155,24 +170,18 @@ test("names that clash with the API are typed as they behave", {
       },
     },
   });
+  // Every name is a collection's in `db.collections`, also those of members.
+  assert.ok(db.collections.toString instanceof Collection);
+  await db.collections.toString.insert({ id: "a" });
+  await db.collections.name.insert({ id: "a" });
+  assert.equal(await db.collections.toString.count().exec(), 1);
+  assert.equal(db.collections.name, db.collection("name"));
+  // The database's own members stay its own.
   assert.equal(db.name, "types-clash");
-  const dbName: string = db.name;
-  // @ts-expect-error: `db.name` is the database's name, not the collection.
-  void db.name.insert;
-  void dbName;
-  await db.collection("name").insert({ id: "a" });
   assert.equal(typeof `${db}`, "string");
-  // @ts-expect-error: `db.toString` is the method, not the collection.
-  void db.toString.insert;
-  // A collection TypeScript does not know gives records with every method.
-  const untyped = await db.collection("name" as string).get("a");
-  if (untyped) {
-    const flag: boolean = untyped.inConflict;
-    void [flag, untyped.resolve, untyped.conflicts];
-  }
-  // `db.export` stays the method; the collection is reached by name.
   assert.equal(typeof db.export, "function");
-  expectType<Equal<typeof db.export, Database["export"]>>(true);
+  // @ts-expect-error: `db.name` is the database's name; collections are not its properties.
+  void db.name.insert;
   const exported = db.collection("export");
   await exported.insert({ id: "a", conflicts: "none" });
   const record = await exported.get("a");

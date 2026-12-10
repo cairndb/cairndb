@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { internal } from "../src/database.ts";
+import { internal } from "../src/internals.ts";
 import { createDatabase, StorageFullError } from "../src/node.ts";
 import type { WriteOp } from "../src/protocol.ts";
 import { wasmMissing } from "./wasm-available.ts";
@@ -40,10 +40,10 @@ describe("writes sent again", { skip: wasmMissing() }, () => {
     const first = await send(db, [draft], "tab:1");
     const again = await send(db, [draft], "tab:1");
     assert.deepEqual(again, first);
-    assert.equal(await db.drafts.count().exec(), 1);
+    assert.equal(await db.collections.drafts.count().exec(), 1);
     // Another request is another write.
     await send(db, [draft], "tab:2");
-    assert.equal(await db.drafts.count().exec(), 2);
+    assert.equal(await db.collections.drafts.count().exec(), 2);
     await db.close();
   });
 
@@ -57,7 +57,7 @@ describe("writes sent again", { skip: wasmMissing() }, () => {
       deviceFolder: join(dir, "devices"),
       collections,
     });
-    await db.notes.insert({ id: "first" });
+    await db.collections.notes.insert({ id: "first" });
     // The database file fails its writes, as on a full disk; the write-number record does not.
     const fs = (
       globalThis as unknown as {
@@ -92,10 +92,10 @@ describe("writes sent again", { skip: wasmMissing() }, () => {
       fs.open = open;
     }
     // The next write takes the write numbers given back.
-    await reopened.notes.insert({ id: "next" });
+    await reopened.collections.notes.insert({ id: "next" });
     // Sent again, the failed request is stored now, not answered from the record.
     await send(reopened, [{ op: "insert", collection: "notes", values: { id: "lost" } }], "tab:9");
-    assert.ok(await reopened.notes.get("lost"));
+    assert.ok(await reopened.collections.notes.get("lost"));
     await reopened.close();
   });
 });

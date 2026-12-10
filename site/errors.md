@@ -42,7 +42,7 @@ In Node, the message can also name a **lock file** (`<path>.lock`) that a proces
 
 ### Invalid schema
 
-`invalidSchema` (`InvalidSchemaError`). A schema breaks a rule of the data model: for example a field type that does not exist, a primary key that is not a field, an index on a field that cannot be indexed, or schema versions that do not start at 1. Nothing in the schema was applied.
+`invalidSchema` (`InvalidSchemaError`). A schema breaks a rule of the data model: for example a field type that does not exist, a primary key that is not a field, an index on a field that cannot be indexed, or schema versions that do not start at 1. In JavaScript, also a schema that throws when it is read, such as a `Proxy`. Nothing in the schema was applied.
 
 **Fix:** Fix the schema as the message says; nothing in it was applied.
 
@@ -62,7 +62,7 @@ In Node, the message can also name a **lock file** (`<path>.lock`) that a proces
 
 ### Invalid value
 
-`invalidValue` (`InvalidValueError`). A value does not fit its field, or a write is malformed. For example: a string holding U+0000, a field the schema does not have, a field given twice or no field at all, a changed primary key, a counter or set given in an update, `null` for a counter or set in an insert, a collection the schema does not have, a database name of the wrong form, an upsert without a key, an import that is not an export of this schema's collections, a file to open or delete that is not a CairnDB database (it is left as it is), a transaction larger than 4 MiB less 64 bytes once encoded, or in JavaScript a value nested more than 64 levels deep, one that contains itself, or a call holding more than a million values. A received change with such a value is not taken in.
+`invalidValue` (`InvalidValueError`). A value does not fit its field, or a write is malformed. For example: a string holding U+0000, a field the schema does not have, a field given twice or no field at all, a changed primary key, a counter or set given in an update, `null` for a counter or set in an insert, a collection the schema does not have, a database name of the wrong form, an upsert without a key, an import that is not an export of this schema's collections, a file to open or delete that is not a CairnDB database (it is left as it is), on Windows a path with a `:` anywhere but right after the drive letter, a transaction larger than 4 MiB less 64 bytes once encoded, or in JavaScript a value nested more than 64 levels deep, one that contains itself, a value in a write that throws when it is read (such as a `Proxy`), or a call holding more than a million values. A received change with such a value is not taken in.
 
 **Fix:** Check the value against the field's type, and the collection and field names, in the schema.
 
@@ -114,7 +114,7 @@ In Node, the message can also name a **lock file** (`<path>.lock`) that a proces
 
 ### Invalid query
 
-`invalidQuery` (`InvalidQueryError`). The query's shape is wrong, a path does not name a field, an operator does not fit the field's type, a value does not fit the field, or a cursor does not fit the sort.
+`invalidQuery` (`InvalidQueryError`). The query's shape is wrong, a path does not name a field, an operator does not fit the field's type, a value does not fit the field, or a cursor does not fit the sort. In JavaScript, also a query that throws when it is read, such as a `Proxy`.
 
 **Fix:** Fix the part of the query the message names.
 

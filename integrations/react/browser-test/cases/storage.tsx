@@ -40,7 +40,7 @@ export const storageCases = {
           <button
             type="button"
             disabled={!db}
-            onClick={() => void db?.notes.insert({ title: `Note ${Date.now()}` })}
+            onClick={() => void db?.collections.notes.insert({ title: `Note ${Date.now()}` })}
           >
             Add
           </button>
@@ -59,6 +59,6 @@ export const storageCases = {
     await screen.findByText("1 notes");
     const db = await opening;
     opened.push(db);
-    equal(await db.notes.count().exec(), 1, "the note is stored");
+    equal(await db.collections.notes.count().exec(), 1, "the note is stored");
   },
 } satisfies Partial<Record<CaseName, () => Promise<void>>>;

@@ -11,7 +11,7 @@ In Node 22.18 or later, CairnDB runs in your app's own process. A database is ke
 ```ts file=samples/run/node.ts region=file
 ```
 
-With a `path`, the database is kept in that file; without one, in memory, gone when the process ends. The folder that holds the file must exist: CairnDB creates the file, and a lock file beside it, but not the folder.
+With a `path`, the database is kept in that file; without one, in memory, gone when the process ends. The folder that holds the file must exist: CairnDB creates the file, and a lock file beside it, but not the folder. On Windows, a path with a `:` anywhere but right after the drive letter, such as `report.txt:db`, is refused with `InvalidValueError`: Windows reads it as a hidden stream inside another file.
 
 ## The device folder
 

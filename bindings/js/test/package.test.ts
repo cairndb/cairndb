@@ -80,6 +80,6 @@ test("a database's internal members are not reachable", { skip: wasmMissing() },
   for (const member of ["request", "write", "subscribe", "setSchemas"]) {
     assert.equal(member in db, false, member);
   }
-  assert.equal("database" in db.notes, false);
+  assert.equal("database" in db.collections.notes, false);
   await db.close();
 });

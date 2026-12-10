@@ -29,7 +29,9 @@
 
 import { randomBytes } from "node:crypto";
 import {
+  accessSync,
   closeSync,
+  constants,
   linkSync,
   openSync,
   readFileSync,
@@ -39,6 +41,7 @@ import {
   writeSync,
 } from "node:fs";
 import { hostname } from "node:os";
+import { dirname } from "node:path";
 import { DatabaseLockedError, StorageError } from "./errors.ts";
 
 /** A lock this process holds. */
@@ -60,12 +63,17 @@ export async function takeLock(path: string): Promise<HeldLock> {
   const lock = `${path}.lock`;
   const token = randomBytes(16).toString("hex");
   const text = `${process.pid}\n${token}\n${HOST}\n${SPACE}\n`;
+  const marker = `${lock}.break`;
   for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+    if (attempt === ATTEMPTS - 1) {
+      refused.delete(lock);
+      refused.delete(marker);
+    }
     if (create(lock, text, token)) {
       held.set(lock, token);
       return { path: lock, release: () => release(lock, token) };
     }
-    const found = read(lock);
+    const found = read(lock, RACING);
     // Removed meanwhile: try again.
     if (found === undefined) continue;
     const owner = parse(found);
@@ -97,6 +105,16 @@ export async function takeLock(path: string): Promise<HeldLock> {
     }
     // Left by a process that ended without closing the database.
     await takeOver(lock, found, token);
+  }
+  const error = refused.get(lock) ?? refused.get(marker);
+  refused.delete(lock);
+  refused.delete(marker);
+  if (error !== undefined) {
+    // Refused at every try, not only while another process removed it.
+    throw new StorageError(
+      "storage",
+      `cannot take the lock file ${lock} (${(error as Error).message}): another program, such as an antivirus or backup tool, may hold it, or this account may lack the rights to it`,
+    );
   }
   throw new DatabaseLockedError(
     "databaseLocked",
@@ -150,7 +168,7 @@ function create(lock: string, text: string, token: string): boolean {
   } catch (error) {
     if (code(error) === "EEXIST") return false;
     // No hard links on this file system: create, then write.
-    return createFile(lock, text);
+    return createFile(lock, text, RACING);
   } finally {
     try {
       unlinkSync(draft);
@@ -161,15 +179,21 @@ function create(lock: string, text: string, token: string): boolean {
 }
 
 /**
+ * Passed for a file that other processes race to create and remove (the lock, and the marker
+ * of a take-over), where on Windows a refusal may be a race lost ({@link isBeingRemoved}).
+ */
+const RACING = true;
+
+/**
  * Creates the file `path` holding `text`; false if it exists. A file this call created but
  * could not write (a full disk) is removed, so it never stays behind empty.
  */
-function createFile(path: string, text: string): boolean {
+function createFile(path: string, text: string, racing = false): boolean {
   let fd: number;
   try {
     fd = openSync(path, "wx");
   } catch (error) {
-    if (code(error) === "EEXIST") return false;
+    if (code(error) === "EEXIST" || (racing && isBeingRemoved(error, path))) return false;
     throw cannotCreate(path, error);
   }
   try {
@@ -207,7 +231,7 @@ function createFile(path: string, text: string): boolean {
  */
 async function takeOver(lock: string, text: string, token: string): Promise<void> {
   const marker = `${lock}.break`;
-  if (!createFile(marker, token)) {
+  if (!createFile(marker, token, RACING)) {
     if (isStale(marker)) {
       throw new DatabaseLockedError(
         "databaseLocked",
@@ -218,7 +242,7 @@ async function takeOver(lock: string, text: string, token: string): Promise<void
     return;
   }
   try {
-    if (read(lock) === text) remove(lock);
+    if (read(lock, RACING) === text) remove(lock, RACING);
   } finally {
     // Only this process removes its marker, so the marker there is this one.
     remove(marker);
@@ -258,11 +282,11 @@ function parse(
 }
 
 /** The text of `path`, or `undefined` if it does not exist. */
-function read(path: string): string | undefined {
+function read(path: string, racing = false): string | undefined {
   try {
     return readFileSync(path, "utf8");
   } catch (error) {
-    if (code(error) === "ENOENT") return undefined;
+    if (code(error) === "ENOENT" || (racing && isBeingRemoved(error, path))) return undefined;
     throw new StorageError(
       "storage",
       `cannot read the lock file ${path} (${(error as Error).message}): check that it can be read`,
@@ -270,11 +294,11 @@ function read(path: string): string | undefined {
   }
 }
 
-function remove(path: string): void {
+function remove(path: string, racing = false): void {
   try {
     unlinkSync(path);
   } catch (error) {
-    if (code(error) !== "ENOENT") {
+    if (code(error) !== "ENOENT" && !(racing && isBeingRemoved(error, path))) {
       throw new StorageError(
         "storage",
         `cannot remove the lock file ${path} (${(error as Error).message}): check that its folder can be written`,
@@ -290,6 +314,35 @@ function isRunning(pid: number): boolean {
   } catch (error) {
     return code(error) === "EPERM";
   }
+}
+
+/**
+ * The last error {@link isBeingRemoved} took for a race lost, by file: if the last try to take
+ * a lock ends so, the error is reported as it is.
+ */
+const refused = new Map<string, unknown>();
+
+/**
+ * Whether `error`, from opening or removing the file `path`, may mean that another process is
+ * removing a file of that name: on Windows a deleted file stays until every process has closed
+ * it, and meanwhile opening, creating or removing one of its name fails with `EPERM` (sometimes
+ * `EACCES` or `EBUSY`). The lock and its take-over marker are removed by the processes that race
+ * for them, so this is taken for a race lost. A folder that is missing or marked read-only is
+ * not a race; Windows cannot tell a race from a lack of rights otherwise, so a lock still
+ * refused at the last try is reported as the error it is (`takeLock`).
+ */
+function isBeingRemoved(error: unknown, path: string): boolean {
+  const kind = code(error);
+  if (process.platform !== "win32") return false;
+  if (kind !== "EPERM" && kind !== "EACCES" && kind !== "EBUSY") return false;
+  try {
+    // On Windows this checks that the folder exists and is not read-only, not its rights.
+    accessSync(dirname(path), constants.W_OK);
+  } catch {
+    return false;
+  }
+  refused.set(path, error);
+  return true;
 }
 
 function code(error: unknown): string | undefined {

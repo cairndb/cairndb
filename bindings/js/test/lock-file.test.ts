@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import { DatabaseLockedError } from "../src/errors.ts";
+import { DatabaseLockedError, StorageError } from "../src/errors.ts";
 import { HOST, SPACE, takeLock } from "../src/lock-file.ts";
 import { createDatabase } from "../src/node.ts";
 import { deviceId } from "../src/testing-node.ts";
@@ -189,6 +189,21 @@ describe("lock files", () => {
       );
     } finally {
       child.kill();
+    }
+  });
+
+  test("on Windows, a lock file this account may not read is a storage error, not a race", {
+    skip: process.platform !== "win32" && "Windows only",
+  }, async () => {
+    const dir = tempDir();
+    const path = join(dir, "db");
+    writeFileSync(`${path}.lock`, `${endedProcess()}\n${"0".repeat(32)}\n${HOST}\n${SPACE}\n`);
+    const user = process.env.USERNAME ?? "";
+    spawnSync("icacls", [`${path}.lock`, "/deny", `${user}:(R)`]);
+    try {
+      await assert.rejects(takeLock(path), (e: unknown) => e instanceof StorageError);
+    } finally {
+      spawnSync("icacls", [`${path}.lock`, "/remove:d", user]);
     }
   });
 

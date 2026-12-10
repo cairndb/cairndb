@@ -224,6 +224,25 @@ pub struct Record {
     pub conflicts: Option<crate::merge::conflicts::Conflicts>,
 }
 
+impl Record {
+    /// A record from its parts, for a binding that reads back a record it was given, to compare
+    /// two results with [`LiveChange::between`](crate::LiveChange::between).
+    #[must_use]
+    pub fn new(
+        key: String,
+        values: BTreeMap<String, Value>,
+        in_conflict: bool,
+        conflicts: Option<crate::merge::conflicts::Conflicts>,
+    ) -> Self {
+        Self {
+            key,
+            values,
+            in_conflict,
+            conflicts,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

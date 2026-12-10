@@ -4,7 +4,7 @@
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
-import { hasOpfs, PAGE } from "./support.ts";
+import { hasOpfs, PAGE } from "./page.ts";
 
 const folder = new URL("../../../spec/vectors/storage/", import.meta.url);
 

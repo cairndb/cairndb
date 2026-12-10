@@ -1,4 +1,4 @@
-// The custom merge rule the merge vectors use, as a module a database's Worker imports.
+// The custom merge rules the merge vectors use, as a module a database's Worker imports.
 export const rules = {
   "test.max": ({ versions }) => {
     let best;
@@ -9,4 +9,8 @@ export const rules = {
     if (best === undefined) throw new Error("test.max needs numbers");
     return typeof best === "bigint" ? Number(best) : best;
   },
+  "test.fail": () => {
+    throw new Error("test.fail always fails");
+  },
+  "test.none": () => null,
 };

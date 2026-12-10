@@ -15,7 +15,7 @@ With `schemas` instead of `collections`, you give the full list of versions, old
 
 ## From collections to schemas
 
-An app that started with `collections` already has version 1: `createDatabase({ collections })` is the same as `createDatabase({ schemas: [{ version: 1, collections: { ... } }] })`, with each collection's `schema` as its entry. Each `addCollections` call adds one more version, holding every collection so far. `addCollections` is experimental: another language may build different versions from the same calls, so a database that several languages open uses `schemas`. To change a schema, write those versions out in `schemas`, unchanged, and add the next one after them.
+An app that started with `collections` already has version 1: `createDatabase({ collections })` is the same as `createDatabase({ schemas: [{ version: 1, collections: { ... } }] })`, with each collection's `schema` as its entry. Each `addCollections` call adds one more version, holding every collection so far, without their `migrate` lists, and the newest version's `conflicts` setting; every language builds the same versions. To change a schema, write those versions out in `schemas`, unchanged, and add the next one after them.
 
 ## Add a field
 

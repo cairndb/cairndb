@@ -99,13 +99,13 @@ const db = await createDatabase({
 });
 
 // insert records, typed by the schema; the first time only, as the browser keeps them
-if ((await db.products.count().exec()) === 0) {
-  await db.products.insert({ id: "tea", name: "Green tea", stock: 12 });
-  await db.products.insert({ id: "matcha", name: "Matcha", stock: 3 });
+if ((await db.collections.products.count().exec()) === 0) {
+  await db.collections.products.insert({ id: "tea", name: "Green tea", stock: 12 });
+  await db.collections.products.insert({ id: "matcha", name: "Matcha", stock: 3 });
 }
 
 // a sale: counters add, so sales on two devices both count
-await db.products.add("tea", "stock", -1);
+await db.collections.products.add("tea", "stock", -1);
 ```
 
 Where the data lives: in browsers, the origin private file system (OPFS), so it is still there after a reload; in Node, memory, unless `path` names a file. With Vite, set `worker: { format: "es" }` in `vite.config.ts`: the database runs in a module Worker.
@@ -113,7 +113,7 @@ Where the data lives: in browsers, the origin private file system (OPFS), so it 
 #### Query data once
 
 ```ts
-const lowStock = await db.products
+const lowStock = await db.collections.products
   .find({ where: { stock: { $lt: 5 } }, sort: [{ name: "asc" }] })
   .exec();
 ```
@@ -121,7 +121,7 @@ const lowStock = await db.products
 #### Observe a query
 
 ```ts
-const reorder = db.products
+const reorder = db.collections.products
   .find({ where: { stock: { $lt: 5 } } })
   .subscribe((products) => console.log("reorder:", products.map((p) => p.name)));
 

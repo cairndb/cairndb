@@ -8,13 +8,13 @@
  */
 
 import { browserConnector } from "./browser-connector.ts";
+import type { Database } from "./database.ts";
 import {
   type DatabaseOptions,
-  type DatabaseWith,
   type DeleteDatabaseOptions,
   openDatabase,
   removeDatabase,
-} from "./database.ts";
+} from "./open.ts";
 import type { CollectionsInput, Shapes } from "./schema.ts";
 
 /**
@@ -27,7 +27,7 @@ import type { CollectionsInput, Shapes } from "./schema.ts";
  */
 export function createDatabase<const C extends CollectionsInput = Record<never, never>>(
   options: DatabaseOptions<C>,
-): Promise<DatabaseWith<Shapes<C>>> {
+): Promise<Database<Shapes<C>>> {
   return openDatabase(options, browserConnector, "opfs");
 }
 

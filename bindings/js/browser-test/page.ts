@@ -1,8 +1,20 @@
-/** Helpers shared by the browser tests. */
+/** The test page the browser tests load, the package's paths on the test server, and OPFS. */
 import type { Page } from "@playwright/test";
 
 /** The page every test loads the package from. */
 export const PAGE = "/bindings/js/browser-test/index.html";
+
+/** The package on the test server: a path, so TypeScript must not resolve it. */
+export const PACKAGE = "/bindings/js/dist/browser.js";
+
+/** `cairndb/testing` on the test server. */
+export const TESTING = "/bindings/js/dist/testing-browser.js";
+
+/** Loads the test page; gives the storage databases there can use: OPFS if it works. */
+export async function storage(page: Page): Promise<"opfs" | "memory"> {
+  await page.goto(PAGE);
+  return (await hasOpfs(page)) ? "opfs" : "memory";
+}
 
 /**
  * Whether the browser can keep databases in OPFS: a Worker opens a file there with a sync

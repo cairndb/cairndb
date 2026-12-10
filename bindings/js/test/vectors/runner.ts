@@ -639,6 +639,16 @@ export function testMax(input: { versions: { value: unknown }[] }): unknown {
   return typeof best === "bigint" ? Number(best) : best;
 }
 
+/** `test.fail`, a custom rule of the merge vectors: it always fails. */
+export function testFail(): unknown {
+  throw new Error("test.fail always fails");
+}
+
+/** `test.none`, a custom rule of the merge vectors: it gives no value. */
+export function testNone(): unknown {
+  return null;
+}
+
 /** The summary of a whole run. */
 export interface Summary {
   files: number;

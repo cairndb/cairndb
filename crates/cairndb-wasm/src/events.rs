@@ -8,10 +8,10 @@ use js_sys::{Array, Object};
 use wasm_bindgen::prelude::*;
 
 use crate::callbacks::failure_event;
-use crate::convert::{error_to_js, record_to_js, records_to_js, set};
+use crate::convert::{array_items, error_to_js, record_to_js, records_to_js, set};
 use crate::convert::{float, usize_float};
 use crate::database::{Subscription, WasmDatabase};
-use crate::errors::{JsResult, js};
+use crate::errors::{JsResult, invalid, js};
 use crate::ops::{query_from_json, read_from};
 
 thread_local! {
@@ -50,6 +50,44 @@ pub(crate) fn live_event_to_js(subscription: u32, event: &LiveEvent) -> JsValue 
         _ => set(&object, "type", &JsValue::from_str("unknown")),
     }
     object.into()
+}
+
+/// The changes from one result of a live `find` or `findOne` to the next (`spec/query.md`
+/// section 11), as the core computes them: for a tab whose live query a new leading tab started
+/// again, between the last result the page got and the first from the new tab. Both are lists
+/// of records as live events give them; an added or changed record is the one `after` holds.
+/// No change means the two results are the same.
+///
+/// # Errors
+///
+/// `invalidValue` if either list is not a list of records in that form.
+#[wasm_bindgen(js_name = liveChanges)]
+pub fn live_changes(before: &JsValue, after: &JsValue) -> JsResult<Array> {
+    let read = |list: &JsValue| -> Result<(Vec<JsValue>, Vec<cairndb::Record>), cairndb::Error> {
+        let items = array_items(list)?.ok_or_else(|| invalid("a result must be an array"))?;
+        let records = items
+            .iter()
+            .map(crate::convert::record_from_js)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((items, records))
+    };
+    let (_, old) = read(before).map_err(|e| js(&e))?;
+    let (given, new) = read(after).map_err(|e| js(&e))?;
+    Ok(LiveChange::between(&old, &new)
+        .iter()
+        .map(|change| {
+            let object = change_to_js(change);
+            // The record as the page was given it, not as read back.
+            if let LiveChange::Added { index, .. } | LiveChange::Changed { index, .. } = change {
+                set(
+                    object.unchecked_ref(),
+                    "record",
+                    given.get(*index).unwrap_or(&JsValue::UNDEFINED),
+                );
+            }
+            object
+        })
+        .collect())
 }
 
 pub(crate) fn change_to_js(change: &LiveChange) -> JsValue {

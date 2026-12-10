@@ -62,7 +62,7 @@ describe("values", { skip }, () => {
   test("exact values round trip", async () => {
     const db = await createDatabase({ name: "values", collections });
     const added = new Date(Date.UTC(2026, 0, 2));
-    await db.products.insert({
+    await db.collections.products.insert({
       id: "tea",
       name: "Green tea",
       stock: 9_007_199_254_740_993n,
@@ -72,7 +72,7 @@ describe("values", { skip }, () => {
       added,
       photo: new Uint8Array([1, 2, 3]),
     });
-    const tea = await db.products.get("tea");
+    const tea = await db.collections.products.get("tea");
     assert.ok(tea);
     assert.equal(tea.stock, 9_007_199_254_740_993n);
     assert.equal(tea.price, 4.5);
@@ -93,9 +93,9 @@ describe("values", { skip }, () => {
       "stock",
       "tags",
     ]);
-    await db.products.add("tea", "sold", 3);
-    await db.products.add("tea", "revenue", "0.05");
-    const after = await db.products.get("tea");
+    await db.collections.products.add("tea", "sold", 3);
+    await db.collections.products.add("tea", "revenue", "0.05");
+    const after = await db.collections.products.get("tea");
     assert.equal(after?.sold, 3n);
     assert.equal(after?.revenue, "12.35");
     await db.close();
@@ -104,9 +104,11 @@ describe("values", { skip }, () => {
   test("strings sort by code point", async () => {
     const db = await createDatabase({ name: "order", collections });
     for (const name of ["b", "a", "\u{1F600}", "\uFFFD", "B"]) {
-      await db.products.insert({ name });
+      await db.collections.products.insert({ name });
     }
-    const names = (await db.products.find({ sort: [{ name: "asc" }] }).exec()).map((r) => r.name);
+    const names = (await db.collections.products.find({ sort: [{ name: "asc" }] }).exec()).map(
+      (r) => r.name,
+    );
     assert.deepEqual(names, ["B", "a", "b", "\uFFFD", "\u{1F600}"]);
     await db.close();
   });
@@ -114,7 +116,10 @@ describe("values", { skip }, () => {
   test("objects that are not plain are refused", async () => {
     const db = await createDatabase({ name: "plain", collections });
     for (const tags of [new Map([["a", 1]]), new Set(["a"]), new (class Tag {})()]) {
-      await assert.rejects(db.products.insert({ name: "x", tags } as never), InvalidValueError);
+      await assert.rejects(
+        db.collections.products.insert({ name: "x", tags } as never),
+        InvalidValueError,
+      );
     }
     await db.close();
   });
@@ -129,7 +134,7 @@ describe("values", { skip }, () => {
     list.push(list);
     for (const tags of [deep, cycle, list]) {
       await assert.rejects(
-        db.products.insert({ name: "x", tags } as never),
+        db.collections.products.insert({ name: "x", tags } as never),
         (error: unknown) =>
           error instanceof InvalidValueError && /nested more than 64 levels/.test(error.message),
       );
@@ -139,47 +144,100 @@ describe("values", { skip }, () => {
     for (let i = 0; i < 40; i++) shared = [shared, shared];
     const started = Date.now();
     await assert.rejects(
-      db.products.insert({ name: "x", tags: shared } as never),
+      db.collections.products.insert({ name: "x", tags: shared } as never),
       (error: unknown) =>
         error instanceof InvalidValueError && /1000000 values/.test(error.message),
     );
     await assert.rejects(
-      db.products.find({ where: { tags: shared } }).exec(),
+      db.collections.products.find({ where: { tags: shared } }).exec(),
       (error: unknown) =>
         error instanceof InvalidQueryError && /1000000 values/.test(error.message),
     );
     // A sparse array is counted by its length.
     await assert.rejects(
-      db.products.find({ where: { tags: { $in: new Array(4_000_000_000) } } }).exec(),
+      db.collections.products.find({ where: { tags: { $in: new Array(4_000_000_000) } } }).exec(),
       (error: unknown) =>
         error instanceof InvalidQueryError && /1000000 values/.test(error.message),
     );
     // Holes count too, however the arrays are split.
     const holes = Array.from({ length: 50 }, () => new Array(999_000));
     await assert.rejects(
-      db.products.find({ where: { tags: { $in: holes } } }).exec(),
+      db.collections.products.find({ where: { tags: { $in: holes } } }).exec(),
       (error: unknown) =>
         error instanceof InvalidQueryError && /1000000 values/.test(error.message),
     );
     // One write's values share the limit: many references to one large record.
     const big = { name: "x", tags: Array<string>(200_000).fill("x") };
     await assert.rejects(
-      db.products.bulkInsert(Array(10).fill(big)),
+      db.collections.products.bulkInsert(Array(10).fill(big)),
       (error: unknown) =>
         error instanceof InvalidValueError && /1000000 values/.test(error.message),
     );
     assert.ok(Date.now() - started < 20_000);
     // The database is still usable.
-    await db.products.insert({ id: "tea", name: "Tea" });
-    assert.equal(await db.products.count().exec(), 1);
+    await db.collections.products.insert({ id: "tea", name: "Tea" });
+    assert.equal(await db.collections.products.count().exec(), 1);
+    await db.close();
+  });
+
+  test("a value that throws when read fails the one write, and the database stays usable", async () => {
+    const db = await createDatabase({ name: "proxies", collections });
+    const products = db.collections.products;
+    const throwing = (trap: keyof ProxyHandler<object>) =>
+      new Proxy(
+        {},
+        {
+          [trap]: () => {
+            throw new Error(`${trap} throws`);
+          },
+        },
+      );
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    const values: unknown[] = [
+      throwing("ownKeys"),
+      throwing("getPrototypeOf"),
+      throwing("get"),
+      revoked.proxy,
+      new Proxy([1, 2], {
+        get: () => {
+          throw new Error("get throws");
+        },
+      }),
+      new Proxy(new Date(), {}),
+      new Proxy(new Uint8Array(2), {}),
+    ];
+    for (const tags of values) {
+      await assert.rejects(products.insert({ name: "x", tags } as never), InvalidValueError);
+    }
+    // An array whose `length` is huge is refused before its items are read.
+    const huge: unknown[] = [];
+    huge.length = 2 ** 32 - 1;
+    const endless = new Proxy([], {
+      get: (t, k) => (k === "length" ? Infinity : Reflect.get(t, k)),
+    });
+    for (const tags of [huge, endless]) {
+      await assert.rejects(products.insert({ name: "x", tags } as never), InvalidValueError);
+    }
+    // In a query, the query's error.
+    await assert.rejects(
+      products.find({ where: { name: throwing("get") } } as never).exec(),
+      (e: unknown) => e instanceof CairnDBError && e.code === "invalidQuery",
+    );
+    await assert.rejects(
+      products.find(throwing("ownKeys") as never).exec(),
+      (e: unknown) => e instanceof CairnDBError && e.code === "invalidQuery",
+    );
+    await products.insert({ id: "tea", name: "Tea" });
+    assert.equal(await products.count().exec(), 1);
     await db.close();
   });
 
   test("insert makes a key when none is given", async () => {
     const db = await createDatabase({ name: "keys", collections });
-    const key = await db.products.insert({ name: "Black tea" });
+    const key = await db.collections.products.insert({ name: "Black tea" });
     assert.match(key, /^[0-9A-Za-z_-]+$/);
-    assert.equal((await db.products.get(key))?.name, "Black tea");
+    assert.equal((await db.collections.products.get(key))?.name, "Black tea");
     await db.close();
   });
 });
@@ -187,20 +245,23 @@ describe("values", { skip }, () => {
 describe("errors", { skip }, () => {
   test("errors are typed classes with the spec's names", async () => {
     const db = await createDatabase({ name: "errors", collections });
-    await assert.rejects(db.products.insert({ id: "x" } as never), (e: unknown) => {
+    await assert.rejects(db.collections.products.insert({ id: "x" } as never), (e: unknown) => {
       assert.ok(e instanceof RequiredError);
       assert.ok(e instanceof CairnDBError);
       assert.equal(e.code, "required");
       assert.equal(e.name, "RequiredError");
       return true;
     });
-    await assert.rejects(db.products.update("missing", { name: "x" }), NotFoundError);
-    await assert.rejects(db.products.add("missing", "stock" as never, 1), CairnDBError);
+    await assert.rejects(db.collections.products.update("missing", { name: "x" }), NotFoundError);
+    await assert.rejects(db.collections.products.add("missing", "stock" as never, 1), CairnDBError);
     await assert.rejects(db.addCollections({ products: collections.products }), InvalidSchemaError);
     await db.setQueryOptions({ requireIndex: true });
-    await assert.rejects(db.products.find({ where: { stock: 1 } }).exec(), NoIndexError);
+    await assert.rejects(
+      db.collections.products.find({ where: { stock: 1 } }).exec(),
+      NoIndexError,
+    );
     await db.close();
-    await assert.rejects(db.products.get("x"), CairnDBError);
+    await assert.rejects(db.collections.products.get("x"), CairnDBError);
   });
 
   test("a schema that is not JSON is invalidSchema, a query invalidQuery", async () => {
@@ -212,12 +273,12 @@ describe("errors", { skip }, () => {
     const cycle: Record<string, unknown> = {};
     cycle.self = cycle;
     await assert.rejects(
-      db.products.find({ where: { price: Infinity } }).exec(),
+      db.collections.products.find({ where: { price: Infinity } }).exec(),
       InvalidQueryError,
     );
-    await assert.rejects(db.products.find({ where: cycle }).exec(), InvalidQueryError);
+    await assert.rejects(db.collections.products.find({ where: cycle }).exec(), InvalidQueryError);
     // Still open, with the collections it had.
-    assert.equal(await db.products.count().exec(), 0);
+    assert.equal(await db.collections.products.count().exec(), 0);
     await db.close();
   });
 });
@@ -225,24 +286,27 @@ describe("errors", { skip }, () => {
 describe("history", { skip }, () => {
   test("a field is restored to the value a write in its history gave it", async () => {
     const db = await createDatabase({ name: "restore", collections });
-    await db.products.insert({ id: "tea", name: "Tea", price: 3 });
-    await db.products.update("tea", { price: 4 });
-    await db.products.update("tea", { price: 5 });
-    const history = await db.products.history("tea");
+    await db.collections.products.insert({ id: "tea", name: "Tea", price: 3 });
+    await db.collections.products.update("tea", { price: 4 });
+    await db.collections.products.update("tea", { price: 5 });
+    const history = await db.collections.products.history("tea");
     const first = history[0];
     assert.ok(first);
-    await db.products.restore("tea", "price", first.write);
-    assert.equal((await db.products.get("tea"))?.price, 3);
+    await db.collections.products.restore("tea", "price", first.write);
+    assert.equal((await db.collections.products.get("tea"))?.price, 3);
     // In a transaction too, and the restore is itself in the history.
     const second = history[1];
     assert.ok(second);
     await db.transaction((tx) => [tx.products.restore("tea", "price", second.write)]);
-    assert.equal((await db.products.get("tea"))?.price, 4);
-    assert.equal((await db.products.history("tea")).length, 5);
+    assert.equal((await db.collections.products.get("tea"))?.price, 4);
+    assert.equal((await db.collections.products.history("tea")).length, 5);
     // A write that did not set the field: the update set only the price.
-    await assert.rejects(db.products.restore("tea", "name", second.write), NotFoundError);
     await assert.rejects(
-      db.products.restore("tea", "price", { device: "00", number: 1 }),
+      db.collections.products.restore("tea", "name", second.write),
+      NotFoundError,
+    );
+    await assert.rejects(
+      db.collections.products.restore("tea", "price", { device: "00", number: 1 }),
       InvalidValueError,
     );
     await db.close();
@@ -252,24 +316,24 @@ describe("history", { skip }, () => {
 describe("closing", { skip }, () => {
   test("calls still running or made after closing fail with DatabaseClosedError", async () => {
     const db = await createDatabase({ name: "closing-calls", collections });
-    const running = db.products.get("x");
+    const running = db.collections.products.get("x");
     await db.close();
     await assert.rejects(running, DatabaseClosedError);
-    await assert.rejects(db.products.get("x"), DatabaseClosedError);
+    await assert.rejects(db.collections.products.get("x"), DatabaseClosedError);
   });
 
   test("live queries end with an error when their database closes", async () => {
     const db = await createDatabase({ name: "closing", collections });
     const ended: unknown[] = [];
     const first = new Promise<void>((resolve) => {
-      db.products.find().subscribe(
+      db.collections.products.find().subscribe(
         () => resolve(),
         (e) => ended.push(e),
       );
     });
     await first;
     // A live query without an error listener ends quietly.
-    db.products.count().subscribe(() => {});
+    db.collections.products.count().subscribe(() => {});
     await db.close();
     assert.equal(ended.length, 1);
     assert.ok(ended[0] instanceof DatabaseClosedError);
@@ -282,12 +346,12 @@ describe("query options", { skip }, () => {
     const unindexed = { where: { stock: 1 } };
     const live = await createDatabase({ name: "first-live", collections, requireIndex: true });
     const failed = await new Promise<unknown>((resolve) => {
-      live.products.find(unindexed).subscribe(() => resolve("started"), resolve);
+      live.collections.products.find(unindexed).subscribe(() => resolve("started"), resolve);
     });
     assert.ok(failed instanceof NoIndexError);
     await live.close();
     const once = await createDatabase({ name: "first-find", collections, requireIndex: true });
-    await assert.rejects(once.products.find(unindexed).exec(), NoIndexError);
+    await assert.rejects(once.collections.products.find(unindexed).exec(), NoIndexError);
     await once.close();
   });
 
@@ -300,28 +364,28 @@ describe("query options", { skip }, () => {
       on: { slowQuery: (w) => warnings.push(w.collection) },
     });
     const unindexed = { where: { stock: 1 } };
-    await assert.rejects(db.products.count(unindexed).exec(), NoIndexError);
+    await assert.rejects(db.collections.products.count(unindexed).exec(), NoIndexError);
     // Turning on development mode leaves requireIndex on.
     await db.setQueryOptions({ development: true });
-    await assert.rejects(db.products.find(unindexed).exec(), NoIndexError);
+    await assert.rejects(db.collections.products.find(unindexed).exec(), NoIndexError);
     await db.setQueryOptions({ requireIndex: false });
-    assert.equal(await db.products.count(unindexed).exec(), 0);
+    assert.equal(await db.collections.products.count(unindexed).exec(), 0);
     assert.deepEqual(warnings, ["products"]);
     // A live query started under requireIndex is refused; turning it off lets the next start.
     await db.setQueryOptions({ requireIndex: true });
     const failed = await new Promise<unknown>((resolve) => {
-      db.products.find(unindexed).subscribe(() => resolve("started"), resolve);
+      db.collections.products.find(unindexed).subscribe(() => resolve("started"), resolve);
     });
     assert.ok(failed instanceof NoIndexError);
     await db.setQueryOptions({ requireIndex: false });
     const started = await new Promise<unknown>((resolve) => {
-      db.products.find(unindexed).subscribe(() => resolve("started"), resolve);
+      db.collections.products.find(unindexed).subscribe(() => resolve("started"), resolve);
     });
     assert.equal(started, "started");
     // Turned on again, requireIndex leaves the running live query alone, after any read.
     let ended: unknown;
     let updates = 0;
-    db.products.find(unindexed).subscribe(
+    db.collections.products.find(unindexed).subscribe(
       () => updates++,
       (e) => {
         ended = e;
@@ -329,13 +393,13 @@ describe("query options", { skip }, () => {
     );
     await settle(db);
     await db.setQueryOptions({ requireIndex: true });
-    await assert.rejects(db.products.find(unindexed).exec(), NoIndexError);
-    await db.products.insert({ id: "tea", name: "Tea", stock: 1 });
+    await assert.rejects(db.collections.products.find(unindexed).exec(), NoIndexError);
+    await db.collections.products.insert({ id: "tea", name: "Tea", stock: 1 });
     await settle(db);
     assert.equal(ended, undefined);
     assert.equal(updates, 2);
     // A schema move re-runs it too.
-    await assert.rejects(db.products.find(unindexed).exec(), NoIndexError);
+    await assert.rejects(db.collections.products.find(unindexed).exec(), NoIndexError);
     await db.addCollections({
       other: { schema: { primaryKey: "id", fields: { id: { type: "string" } } } },
     });
@@ -354,7 +418,7 @@ describe("transactions", { skip }, () => {
       tx.products.update("a", { price: 2 });
     });
     assert.deepEqual(keys, ["a", "b", undefined]);
-    assert.equal(await db.products.count().exec(), 2);
+    assert.equal(await db.collections.products.count().exec(), 2);
     await assert.rejects(
       db.transaction((tx) => {
         tx.products.insert({ id: "c", name: "C" });
@@ -362,7 +426,7 @@ describe("transactions", { skip }, () => {
       }),
       NotFoundError,
     );
-    assert.equal(await db.products.get("c"), undefined);
+    assert.equal(await db.collections.products.get("c"), undefined);
     await assert.rejects(db.transaction((async () => {}) as never), InvalidValueError);
 
     // A body that returns a list of its writes gets just their results, in the list's order.
@@ -373,7 +437,7 @@ describe("transactions", { skip }, () => {
     });
     assert.equal(updated, undefined);
     assert.equal(inserted, "d");
-    assert.equal((await db.products.get("e"))?.name, "E");
+    assert.equal((await db.collections.products.get("e"))?.name, "E");
     // A list with no write in it is ignored: every write's result, as with no list.
     const all = await db.transaction((tx) =>
       // biome-ignore lint/suspicious/useIterableCallbackReturn: a body that returns no writes.
@@ -382,7 +446,7 @@ describe("transactions", { skip }, () => {
       }),
     );
     assert.deepEqual(all, ["g", "h"]);
-    await db.products.bulkDelete(["g", "h"]);
+    await db.collections.products.bulkDelete(["g", "h"]);
     // A list of writes holding anything else, or another transaction's write, is refused
     // before writing.
     let other: unknown;
@@ -395,8 +459,8 @@ describe("transactions", { skip }, () => {
         InvalidValueError,
       );
     }
-    assert.equal(await db.products.get("f"), undefined);
-    assert.equal(await db.products.count().exec(), 3);
+    assert.equal(await db.collections.products.get("f"), undefined);
+    assert.equal(await db.collections.products.count().exec(), 3);
     await db.close();
   });
 });
@@ -406,7 +470,7 @@ describe("live queries", { skip }, () => {
     const db = await createDatabase({ name: "live", collections });
     const updates: { names: string[]; changes: { type: string; index?: number }[] }[] = [];
     const counts: number[] = [];
-    const subscription = db.products
+    const subscription = db.collections.products
       .find({ where: { category: "tea" }, sort: [{ price: "asc" }] })
       .subscribe((records, changes) =>
         updates.push({
@@ -414,7 +478,7 @@ describe("live queries", { skip }, () => {
           changes: changes as { type: string; index?: number }[],
         }),
       );
-    db.products.count({ where: { category: "tea" } }).subscribe((n) => counts.push(n));
+    db.collections.products.count({ where: { category: "tea" } }).subscribe((n) => counts.push(n));
     await settle(db);
     assert.deepEqual([...updates], [{ names: [], changes: [] }]);
     await db.transaction((tx) => {
@@ -431,15 +495,15 @@ describe("live queries", { skip }, () => {
         ["added", 1],
       ],
     );
-    await db.products.update("a", { price: 0.5 });
+    await db.collections.products.update("a", { price: 0.5 });
     await settle(db);
     assert.deepEqual(updates[2]?.names, ["A", "B"]);
     // A write that leaves the result unchanged gives no update.
-    await db.products.insert({ id: "c", name: "C", category: "coffee" });
+    await db.collections.products.insert({ id: "c", name: "C", category: "coffee" });
     await settle(db);
     assert.equal(updates.length, 3);
     subscription.unsubscribe();
-    await db.products.delete("a");
+    await db.collections.products.delete("a");
     await settle(db);
     assert.equal(updates.length, 3);
     assert.deepEqual(counts, [0, 2, 1]);
@@ -449,11 +513,11 @@ describe("live queries", { skip }, () => {
   test("findOne gives the record or undefined", async () => {
     const db = await createDatabase({ name: "one", collections });
     const seen: (string | undefined)[] = [];
-    db.products.findOne({ where: { id: "x" } }).subscribe((r) => seen.push(r?.name));
+    db.collections.products.findOne({ where: { id: "x" } }).subscribe((r) => seen.push(r?.name));
     await settle(db);
-    await db.products.insert({ id: "x", name: "X" });
+    await db.collections.products.insert({ id: "x", name: "X" });
     await settle(db);
-    await db.products.delete("x");
+    await db.collections.products.delete("x");
     await settle(db);
     assert.deepEqual(seen, [undefined, "X", undefined]);
     await db.close();
@@ -463,14 +527,15 @@ describe("live queries", { skip }, () => {
 describe("paging", { skip }, () => {
   test("a cursor continues after the last record", async () => {
     const db = await createDatabase({ name: "paging", collections });
-    for (let i = 0; i < 5; i++) await db.products.insert({ id: `p${i}`, name: `N${i}` });
-    const first = await db.products.find({ sort: [{ name: "asc" }], limit: 2 }).exec();
+    for (let i = 0; i < 5; i++)
+      await db.collections.products.insert({ id: `p${i}`, name: `N${i}` });
+    const first = await db.collections.products.find({ sort: [{ name: "asc" }], limit: 2 }).exec();
     assert.deepEqual(
       first.map((r) => r.id),
       ["p0", "p1"],
     );
     assert.equal(Object.keys(first).includes("cursor"), false);
-    const next = await db.products
+    const next = await db.collections.products
       .find({ sort: [{ name: "asc" }], limit: 2, after: first.cursor })
       .exec();
     assert.deepEqual(
@@ -485,16 +550,16 @@ describe("conflicts and sync", { skip }, () => {
   test("concurrent edits conflict, and resolving ends the conflict on both", async () => {
     const a = await createTestDatabase({ device: "A", collections, time: 1000 });
     const b = await createTestDatabase({ device: "B", collections, time: 1000 });
-    await a.products.insert({ id: "tea", name: "Tea", price: 1 });
+    await a.collections.products.insert({ id: "tea", name: "Tea", price: 1 });
     await sync(a, b);
     await setTime(a, 2000);
     await setTime(b, 2000);
-    await a.products.update("tea", { price: 2 });
-    await b.products.update("tea", { price: 3 });
-    await a.products.add("tea", "sold", 1);
-    await b.products.add("tea", "sold", 2);
+    await a.collections.products.update("tea", { price: 2 });
+    await b.collections.products.update("tea", { price: 3 });
+    await a.collections.products.add("tea", "sold", 1);
+    await b.collections.products.add("tea", "sold", 2);
     await sync(a, b);
-    const tea = await a.products.get("tea");
+    const tea = await a.collections.products.get("tea");
     assert.ok(tea);
     assert.equal(tea.inConflict, true);
     assert.equal(tea.sold, 3n);
@@ -504,17 +569,17 @@ describe("conflicts and sync", { skip }, () => {
     assert.deepEqual(conflict.versions.map((v) => v.value).sort(), [2, 3]);
     assert.equal(tea.price, 3, "the provisional value is the later device's");
     assert.deepEqual(
-      (await a.products.find({ hasConflicts: true }).exec()).map((r) => r.id),
+      (await a.collections.products.find({ hasConflicts: true }).exec()).map((r) => r.id),
       ["tea"],
     );
     await tea.resolve("price", 2.5);
     await sync(a, b);
     for (const db of [a, b]) {
-      const resolved = await db.products.get("tea");
+      const resolved = await db.collections.products.get("tea");
       assert.equal(resolved?.price, 2.5);
       assert.equal(resolved?.inConflict, false);
     }
-    const history = await a.products.history("tea");
+    const history = await a.collections.products.history("tea");
     assert.equal(history[0]?.kind, "insert");
     assert.equal(history.at(-1)?.kind, "resolve");
     await a.close();
@@ -534,13 +599,13 @@ describe("conflicts and sync", { skip }, () => {
     };
     const a = await createTestDatabase({ device: "A", collections, rules });
     const b = await createTestDatabase({ device: "B", collections, rules });
-    await a.products.insert({ id: "x", name: "X", best: 1 });
+    await a.collections.products.insert({ id: "x", name: "X", best: 1 });
     await sync(a, b);
-    await a.products.update("x", { best: 7 });
-    await b.products.update("x", { best: 4 });
+    await a.collections.products.update("x", { best: 7 });
+    await b.collections.products.update("x", { best: 4 });
     await sync(a, b);
     for (const db of [a, b]) {
-      const x = await db.products.get("x");
+      const x = await db.collections.products.get("x");
       assert.equal(x?.best, 7n);
       assert.equal(x?.inConflict, false);
     }
@@ -565,12 +630,12 @@ describe("conflicts and sync", { skip }, () => {
     const b = await createTestDatabase({ device: "B", collections, rules });
     const failures: string[] = [];
     a.on("ruleFailure", (f) => failures.push(`${f.key}.${f.field}`));
-    await a.products.insert({ id: "x", name: "X", best: 1 });
+    await a.collections.products.insert({ id: "x", name: "X", best: 1 });
     await sync(a, b);
-    await a.products.update("x", { best: 7 });
-    await b.products.update("x", { best: 4 });
+    await a.collections.products.update("x", { best: 7 });
+    await b.collections.products.update("x", { best: 4 });
     await sync(a, b);
-    assert.equal((await a.products.get("x"))?.inConflict, true);
+    assert.equal((await a.collections.products.get("x"))?.inConflict, true);
     assert.deepEqual(failures, ["x.best"]);
     await a.close();
     await b.close();
@@ -584,13 +649,13 @@ describe("files", { skip }, () => {
       const path = join(dir, "shop.cairndb");
       const options = { name: "shop", path, deviceFolder: join(dir, "devices"), collections };
       const db = await createDatabase(options);
-      await db.products.insert({ id: "tea", name: "Tea", sold: 2 });
+      await db.collections.products.insert({ id: "tea", name: "Tea", sold: 2 });
       await assert.rejects(createDatabase(options), CairnDBError);
       await db.close();
       const again = await createDatabase(options);
-      assert.equal((await again.products.get("tea"))?.sold, 2n);
-      await again.products.add("tea", "sold", 1);
-      assert.equal((await again.products.get("tea"))?.sold, 3n);
+      assert.equal((await again.collections.products.get("tea"))?.sold, 2n);
+      await again.collections.products.add("tea", "sold", 1);
+      assert.equal((await again.collections.products.get("tea"))?.sold, 3n);
       await again.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

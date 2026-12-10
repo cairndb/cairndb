@@ -28,11 +28,11 @@ const laptop = await createTestDatabase({ device: "A", collections, rules });
 const phone = await createTestDatabase({ device: "B", collections, rules });
 // #endregion custom
 
-await laptop.products.insert({ id: "tea", price: 4.5 }); // hide
+await laptop.collections.products.insert({ id: "tea", price: 4.5 }); // hide
 await sync(laptop, phone); // hide
-await laptop.products.update("tea", { price: 6 }); // hide
-await phone.products.update("tea", { price: 5 }); // hide
+await laptop.collections.products.update("tea", { price: 6 }); // hide
+await phone.collections.products.update("tea", { price: 5 }); // hide
 await sync(laptop, phone); // hide
-const tea = await phone.products.get("tea"); // hide
+const tea = await phone.collections.products.get("tea"); // hide
 assert.equal(tea?.price, 6); // hide
 assert.equal(tea?.inConflict, false); // hide

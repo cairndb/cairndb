@@ -21,9 +21,9 @@ const db = await createDatabase({
   },
 });
 
-await db.settings.upsert({ id: "display", theme: "dark" });
+await db.collections.settings.upsert({ id: "display", theme: "dark" });
 // #endregion local
-assert.equal((await db.settings.get("display"))?.theme, "dark"); // hide
+assert.equal((await db.collections.settings.get("display"))?.theme, "dark"); // hide
 await db.close(); // hide
 
 // The claim of the page: local records stay on their device. // hide
@@ -33,6 +33,6 @@ const collections = {
 } as const; // hide
 const a = await createTestDatabase({ device: "A", collections }); // hide
 const b = await createTestDatabase({ device: "B", collections }); // hide
-await a.settings.insert({ id: "display" }); // hide
+await a.collections.settings.insert({ id: "display" }); // hide
 await sync(a, b); // hide
-assert.equal(await b.settings.count().exec(), 0); // hide
+assert.equal(await b.collections.settings.count().exec(), 0); // hide

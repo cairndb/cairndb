@@ -36,7 +36,7 @@ const stop = db.on("slowQuery", (warning) => {
   slow.push(warning.suggestedIndex); // hide
 });
 
-await db.products.find({ where: { price: { $lt: 5 } } }).exec(); // no index on price
+await db.collections.products.find({ where: { price: { $lt: 5 } } }).exec(); // no index on price
 stop(); // stops listening
 // #endregion on
 await db.schemaVersion(); // hide

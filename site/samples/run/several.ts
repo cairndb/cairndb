@@ -12,9 +12,9 @@ const products = {
 const shop = await createDatabase({ name: "shop", collections: { products } });
 const catalogue = await createDatabase({ name: "catalogue", collections: { products } });
 
-await shop.products.insert({ id: "tea", name: "Green tea" });
-console.log(await catalogue.products.count().exec()); // 0: each database has its own records
+await shop.collections.products.insert({ id: "tea", name: "Green tea" });
+console.log(await catalogue.collections.products.count().exec()); // 0: each database has its own records
 // #endregion several
-assert.equal(await catalogue.products.count().exec(), 0);
+assert.equal(await catalogue.collections.products.count().exec(), 0);
 await shop.close();
 await catalogue.close();

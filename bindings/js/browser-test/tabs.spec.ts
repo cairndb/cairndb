@@ -6,11 +6,7 @@
  * is skipped where the browser lacks it (WebKit on Windows).
  */
 import { expect, type Page, test } from "@playwright/test";
-import { hasOpfs, PAGE } from "./support.ts";
-
-/** Paths on the test server, so TypeScript must not resolve them. */
-const PACKAGE = "/bindings/js/dist/browser.js";
-const TESTING = "/bindings/js/dist/testing-browser.js";
+import { hasOpfs, PACKAGE, PAGE, TESTING } from "./page.ts";
 
 /** Opens the database `name` (`tabs` by default) in a page and keeps it as `window.db`. */
 async function open(page: Page, name = "tabs"): Promise<void> {
@@ -62,13 +58,13 @@ test("tabs share a database and hand it over", async ({ context, page, browserNa
     const db = (globalThis as unknown as { db: Db }).db;
     const seen: string[][] = [];
     (globalThis as unknown as { seen: string[][] }).seen = seen;
-    db.notes
+    db.collections.notes
       .find({ sort: [{ id: "asc" }] })
       .subscribe((r: { id: string }[]) => seen.push(r.map((x) => x.id)));
   });
   await first.evaluate(async () => {
     const db = (globalThis as unknown as { db: Db }).db;
-    await db.notes.insert({ id: "a", text: "from the first tab" });
+    await db.collections.notes.insert({ id: "a", text: "from the first tab" });
   });
   await expect
     .poll(() => second.evaluate(() => (globalThis as unknown as { seen: string[][] }).seen.at(-1)))
@@ -78,16 +74,16 @@ test("tabs share a database and hand it over", async ({ context, page, browserNa
   await second.evaluate(() => {
     const db = (globalThis as unknown as { db: Db }).db;
     (globalThis as unknown as { pending: Promise<unknown> }).pending = Promise.all(
-      Array.from({ length: 20 }, () => db.notes.add("a", "n", 1)),
+      Array.from({ length: 20 }, () => db.collections.notes.add("a", "n", 1)),
     );
   });
   await first.close();
   await second.evaluate(() => (globalThis as unknown as { pending: Promise<unknown> }).pending);
   const after = await second.evaluate(async () => {
     const db = (globalThis as unknown as { db: Db }).db;
-    await db.notes.insert({ id: "b", text: "after the hand-over" });
-    const a = await db.notes.get("a");
-    return { n: String(a.n), count: await db.notes.count().exec() };
+    await db.collections.notes.insert({ id: "b", text: "after the hand-over" });
+    const a = await db.collections.notes.get("a");
+    return { n: String(a.n), count: await db.collections.notes.count().exec() };
   });
   expect(after).toEqual({ n: "20", count: 2 });
   // The live query kept going across the hand-over.
@@ -101,7 +97,7 @@ test("tabs share a database and hand it over", async ({ context, page, browserNa
   await open(second);
   const reloaded = await second.evaluate(async () => {
     const db = (globalThis as unknown as { db: Db }).db;
-    return (await db.notes.find({ sort: [{ id: "asc" }] }).exec()).map(
+    return (await db.collections.notes.find({ sort: [{ id: "asc" }] }).exec()).map(
       (r: { id: string; n: bigint }) => `${r.id}:${r.n}`,
     );
   });
@@ -129,7 +125,7 @@ test("a following tab's live query repeats nothing after a hand-over", async ({
     const db = (globalThis as unknown as { db: Db }).db;
     const seen: Update[] = [];
     (globalThis as unknown as { seen: Update[] }).seen = seen;
-    db.notes
+    db.collections.notes
       .find({ sort: [{ id: "asc" }] })
       .subscribe((r: { id: string }[], changes: { type: string; record?: { id: string } }[]) =>
         seen.push({
@@ -139,7 +135,7 @@ test("a following tab's live query repeats nothing after a hand-over", async ({
       );
   });
   await page.evaluate(() =>
-    (globalThis as unknown as { db: Db }).db.notes.insert({ id: "a", text: "first" }),
+    (globalThis as unknown as { db: Db }).db.collections.notes.insert({ id: "a", text: "first" }),
   );
   const last = () =>
     third.evaluate(() => (globalThis as unknown as { seen: Update[] }).seen.at(-1)?.records);
@@ -147,11 +143,11 @@ test("a following tab's live query repeats nothing after a hand-over", async ({
   await page.close();
   // The second tab leads now; the third sends it its live query again.
   await second.evaluate(() =>
-    (globalThis as unknown as { db: Db }).db.notes.insert({ id: "b", text: "second" }),
+    (globalThis as unknown as { db: Db }).db.collections.notes.insert({ id: "b", text: "second" }),
   );
   await expect.poll(last).toEqual(["a", "b"]);
   await third.evaluate(() =>
-    (globalThis as unknown as { db: Db }).db.notes.insert({ id: "c", text: "third" }),
+    (globalThis as unknown as { db: Db }).db.collections.notes.insert({ id: "c", text: "third" }),
   );
   await expect.poll(last).toEqual(["a", "b", "c"]);
   // No update repeats the one before it, or adds a record the one before it had
@@ -200,7 +196,7 @@ test("each tab's query options apply to its own reads", async ({ context, page, 
     tab.evaluate(async () => {
       const db = (globalThis as unknown as { db: Db }).db;
       try {
-        return await db.notes.count({ where: { text: "x" } }).exec();
+        return await db.collections.notes.count({ where: { text: "x" } }).exec();
       } catch (error) {
         return (error as { code?: string }).code;
       }
@@ -259,15 +255,15 @@ test("a follower tab that closes without closing its database is let go", async 
   // The follower has a live query and a write served by the leader, then its tab closes.
   await follower.evaluate(async () => {
     const db = (globalThis as unknown as { db: Db }).db;
-    db.notes.find().subscribe(() => {});
-    await db.notes.insert({ id: "f", text: "from the follower" });
+    db.collections.notes.find().subscribe(() => {});
+    await db.collections.notes.insert({ id: "f", text: "from the follower" });
   });
   await follower.close();
   // The leader goes on, and once the follower's tab lock is gone it may delete the database.
   const result = await page.evaluate(async () => {
     const db = (globalThis as unknown as { db: Db }).db;
-    await db.notes.insert({ id: "l", text: "from the leader" });
-    const count = await db.notes.count().exec();
+    await db.collections.notes.insert({ id: "l", text: "from the leader" });
+    const count = await db.collections.notes.count().exec();
     for (let attempt = 0; ; attempt++) {
       try {
         await db.deleteDatabase();
@@ -301,13 +297,18 @@ test("a leading tab that closes during its writes leaves a whole database", asyn
     const db = (globalThis as unknown as { db: Db }).db;
     (async () => {
       for (let i = 0; i < 2000; i++) {
-        await db.notes.insert({ id: String(i).padStart(4, "0"), text: "x".repeat(500) });
+        await db.collections.notes.insert({
+          id: String(i).padStart(4, "0"),
+          text: "x".repeat(500),
+        });
       }
     })().catch(() => {});
   });
   await expect
     .poll(() =>
-      survivor.evaluate(() => (globalThis as unknown as { db: Db }).db.notes.count().exec()),
+      survivor.evaluate(() =>
+        (globalThis as unknown as { db: Db }).db.collections.notes.count().exec(),
+      ),
     )
     .toBeGreaterThan(20);
   await page.close({ runBeforeUnload: false });
@@ -316,8 +317,8 @@ test("a leading tab that closes during its writes leaves a whole database", asyn
   const result = await survivor.evaluate(async (TESTING) => {
     const { checkDerivedTables } = await import(TESTING);
     const db = (globalThis as unknown as { db: Db }).db;
-    await db.notes.insert({ id: "after", text: "after the close" });
-    const ids = (await db.notes.find({ sort: [{ id: "asc" }] }).exec()).map(
+    await db.collections.notes.insert({ id: "after", text: "after the close" });
+    const ids = (await db.collections.notes.find({ sort: [{ id: "asc" }] }).exec()).map(
       (r: { id: string }) => r.id,
     );
     await checkDerivedTables(db);
@@ -344,7 +345,10 @@ test("a tab that opens while another deletes the database loses nothing", async 
     const name = `race-${round}`;
     await open(page, name);
     await page.evaluate(() =>
-      (globalThis as unknown as { db: Db }).db.notes.insert({ id: "old", text: "before" }),
+      (globalThis as unknown as { db: Db }).db.collections.notes.insert({
+        id: "old",
+        text: "before",
+      }),
     );
     const late = await context.newPage();
     await late.goto(PAGE);
@@ -363,8 +367,8 @@ test("a tab that opens while another deletes the database loses nothing", async 
         await open(late, name);
         return late.evaluate(async () => {
           const db = (globalThis as unknown as { db: Db }).db;
-          await db.notes.insert({ id: "new", text: "while deleting" });
-          return (await db.notes.find({ sort: [{ id: "asc" }] }).exec()).map(
+          await db.collections.notes.insert({ id: "new", text: "while deleting" });
+          return (await db.collections.notes.find({ sort: [{ id: "asc" }] }).exec()).map(
             (r: { id: string }) => r.id,
           );
         });
@@ -375,7 +379,7 @@ test("a tab that opens while another deletes the database loses nothing", async 
     // Still there a moment later, after the delete has finished either way.
     await page.waitForTimeout(500);
     const later = await late.evaluate(async () =>
-      (globalThis as unknown as { db: Db }).db.notes.get("new"),
+      (globalThis as unknown as { db: Db }).db.collections.notes.get("new"),
     );
     expect(later?.id).toBe("new");
     if (deleted === "deleted") expect(written).toEqual(["new"]);
