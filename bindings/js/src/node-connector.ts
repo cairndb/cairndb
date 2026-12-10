@@ -15,6 +15,7 @@ import {
   fstatSync,
   fsyncSync,
   ftruncateSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -128,11 +129,24 @@ const nodeFs = {
       return -1;
     }
   },
+  /** Whether a file SQLite may read is at the path, following links, as SQLite asks. */
   exists(path: string): boolean {
     try {
       return existsSync(path);
     } catch {
       return false;
+    }
+  },
+  /**
+   * Whether anything is at the path, for deleting: 1 for a file, a folder, or a link, even one
+   * to nothing; 0 for nothing (a path under a file holds nothing); -1 if the file system cannot
+   * say.
+   */
+  present(path: string): number {
+    try {
+      return lstatSync(path, { throwIfNoEntry: false }) === undefined ? 0 : 1;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOTDIR" ? 0 : -1;
     }
   },
   /** Removes a file: done (also when there is no such file) or failed. */

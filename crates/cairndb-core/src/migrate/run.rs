@@ -52,7 +52,9 @@ fn expression(
     Ok(match expr {
         Expr::Copy(field) => input.get(field).filter(|v| **v != Value::Null).cloned(),
         Expr::Value(json) => match (json, output) {
-            (JsonValue::Null, _) => None,
+            // No value for an output; inside `concat`, `null` is not a string and fails like
+            // any other value that is not one (`spec/migrations.md` section 3.3).
+            (JsonValue::Null, Some(_)) => None,
             (_, Some(def)) => {
                 let value = bytes_as_base64(json, def)
                     .ok_or_else(|| "a `value` does not fit its output".to_owned())?;
@@ -374,7 +376,9 @@ mod tests {
             ),
             Ok(Some(s("x-")))
         );
+        // Inside `concat`, a `value` that is not a string fails, `null` included.
         assert!(eval(r#"{"concat": [{"value": 3}]}"#, &[], "string").is_err());
+        assert!(eval(r#"{"concat": [{"value": null}]}"#, &[], "string").is_err());
         assert_eq!(
             eval(r#"{"value": 3}"#, &[], "integer"),
             Ok(Some(Value::Integer(3)))

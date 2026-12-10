@@ -1,11 +1,12 @@
-//! CairnDB: a local-first database. Records live on the device, sync between devices, and merge
-//! with a rule per field.
+//! CairnDB: a local-first database. Records live on the device and merge with a rule per field;
+//! sync between devices is planned.
 //!
 //! This crate is the public facade: it re-exports the core's API and adds a platform for
-//! native programs, [`SystemPlatform`]. Devices of one database exchange log entries
-//! ([`Database::entries_since`], [`Database::apply`]) and merge them by each field's rule.
-//! Queries run once ([`Database::find`]) or live ([`Database::subscribe`]); network sync
-//! follows (see the repository's `ROADMAP.md`).
+//! native programs, [`SystemPlatform`]. Queries run once ([`Database::find`]) or live
+//! ([`Database::subscribe`]). Network sync follows (see the repository's `ROADMAP.md`); until
+//! then, [`Database::entries_since`] and [`Database::apply`] exchange log entries between
+//! databases for tests. They are **unstable**, as are [`Database::version_vector`],
+//! [`Database::check_derived_tables`] and [`Database::explain`]: each may change or go in any version, without notice.
 //!
 //! ```no_run
 //! use std::collections::BTreeMap;
@@ -24,21 +25,20 @@
 //! # Ok::<(), cairndb::Error>(())
 //! ```
 
+pub use cairndb_core::serde_json;
 pub use cairndb_core::{
     ApplyReport, Conflicts, Cursor, CustomInput, Database, Decimal, DeleteConflict, Deletion,
     DeviceId, EXPORT_FORMAT, Entry, Error, ErrorKind, Explanation, FieldConflict, FieldType, Found,
     HistoryChange, HistoryEntry, HistoryKind, ImportReport, ItemType, LiveChange, LiveEvent,
     LiveQuery, LiveResult, LiveUpdate, Location, LogCallback, LogEntry, LogLevel, Logger, Platform,
-    QuarantineReport, Query, QueryOptions, Read, Record, Result, RuleFailure, RuleFunction, Schema,
-    SlowQuery, SlowQueryHandler, Transaction, Value, Version, WriteId,
+    QuarantineReport, Query, QueryOptions, Read, Record, Result, RuleFailure, RuleFunction, Rules,
+    Schema, SlowQuery, SlowQueryHandler, Transaction, Value, Version, WriteId,
 };
 pub use cairndb_core::{
     MigrationFailure, MigrationFunction, MigrationProgress, Migrations, OpenOptions,
     ProgressHandler,
 };
 
-/// A platform for tests: a clock the test sets and random bytes that are **not** secure. Only
-/// with the `test-platform` feature, so that an app cannot use it by mistake.
 #[cfg(feature = "test-platform")]
 pub use cairndb_core::TestPlatform;
 

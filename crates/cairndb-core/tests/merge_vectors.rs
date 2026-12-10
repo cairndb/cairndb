@@ -3,7 +3,8 @@
 //! Each device is a database in memory. The runner plays the steps in order; a `sync` step
 //! exchanges log entries between the listed devices until none of them lacks any. Every step
 //! must behave as the vector says, and after each step the record tables must equal what the
-//! change log gives. Vectors with `text` fields are skipped (decision 24).
+//! change log gives. Vectors with `text` fields are skipped: `text` is not offered yet
+//! (`spec/data-model.md` section 6.2, `spec/merge-rules.md` section 5.5).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -170,6 +171,17 @@ fn test_max(input: &CustomInput<'_>) -> Result<Value, String> {
         .ok_or_else(|| "test.max needs numbers".to_owned())
 }
 
+/// `test.fail`: always fails (`spec/vectors/README.md`).
+fn test_fail(_: &CustomInput<'_>) -> Result<Value, String> {
+    Err("test.fail always fails".to_owned())
+}
+
+/// `test.none`: no value (`spec/vectors/README.md`).
+#[expect(clippy::unnecessary_wraps, reason = "the type of a custom rule")]
+fn test_none(_: &CustomInput<'_>) -> Result<Value, String> {
+    Ok(Value::Null)
+}
+
 /// Exchanges entries between the listed devices until none of them lacks any.
 fn sync(id: &str, devices: &mut BTreeMap<String, Device>, names: &[String]) {
     loop {
@@ -262,6 +274,10 @@ fn run_vector(vector: &Json) -> Outcome {
         .unwrap_or_else(|e| panic!("{id}: device {name} does not open: {e}"));
         db.register_rule("test.max", test_max)
             .expect("registering test.max");
+        db.register_rule("test.fail", test_fail)
+            .expect("registering test.fail");
+        db.register_rule("test.none", test_none)
+            .expect("registering test.none");
         assert_eq!(
             db.device_id()[0],
             name.as_bytes()[0],
@@ -350,7 +366,7 @@ fn merge_vectors() {
     println!("merge vectors: {} files", files.len());
     println!("passed: {}", passed.len());
     println!(
-        "skipped, text fields not supported yet (decision 24): {}",
+        "skipped, text fields not offered yet (spec/vectors/README.md): {}",
         text.join(", ")
     );
     println!(

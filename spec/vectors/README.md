@@ -76,6 +76,8 @@ Vectors that test custom rules use functions every test runner MUST provide:
 | Name | Result |
 |---|---|
 | `test.max` | The greatest of the versions' values (numbers). |
+| `test.fail` | Always fails. |
+| `test.none` | No value (`null`). |
 
 ### Migration steps
 
@@ -95,6 +97,8 @@ Every vector MUST be valid against [`merge.schema.json`](merge.schema.json) (JSO
 - Generated keys: they are random. The format rule is in [data-model.md section 5](../data-model.md#5-primary-keys).
 - Value validation errors (`invalidValue`, `required`, `counterOverflow`) and rejected schema changes: these are local checks, tested per binding.
 - The history setting: it only limits what history reads return, and format 1 removes nothing from the log ([data-model.md section 8.2](../data-model.md#82-how-long-it-is-kept), [ADR 0009](../../decisions/0009-format-1-keeps-the-whole-log.md)). Merge vectors check merged state, not history reads.
+- Readings beyond the clock ceiling ([merge-rules.md section 3.2](../merge-rules.md#32-hybrid-logical-clock)): an honest device gets there only after 2³² writes in one millisecond at the ceiling, and a vector cannot send a reading of its own. The refusal of a reading more than one past what it follows is tested in the Rust core. Nor can a vector make two writes of one device with the same reading, which the write-number tie-break of section 3.3 decides between.
+- The `text` vectors (`text-001` to `text-004`) describe collaborative text, which is not offered yet ([data-model.md section 6.2](../data-model.md#62-types)): a schema with a `text` field is refused today. Runners skip them until `text` fields are offered.
 
 ## Query vectors
 

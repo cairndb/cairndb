@@ -13,6 +13,7 @@ import {
   readFileSync,
   rmdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -395,6 +396,54 @@ describe("deleting a database", { skip }, () => {
     await empty.deleteDatabase();
     const memory = await createDatabase({ name: "memory" });
     await memory.deleteDatabase();
+  });
+
+  test("deleting where nothing is removes leftovers; a folder there is left as it is", async () => {
+    const dir = tempDir();
+    const path = join(dir, "gone.cairndb");
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      writeFileSync(`${path}${suffix}`, "old");
+    }
+    await deleteDatabase({ name: "gone", path });
+    assert.deepEqual(readdirSync(dir), []);
+    // Something there that cannot be opened: refused, and nothing beside it is removed.
+    mkdirSync(path);
+    writeFileSync(`${path}-wal`, "another app's log");
+    await assert.rejects(
+      deleteDatabase({ name: "gone", path }),
+      (error: unknown) => error instanceof StorageError && error.message.includes("left as it is"),
+    );
+    assert.equal(readFileSync(`${path}-wal`, "utf8"), "another app's log");
+    assert.equal(existsSync(path), true);
+  });
+
+  test("a link to nothing: beside a database it is no journal; at the path it is kept", async (t) => {
+    const dir = tempDir();
+    const path = join(dir, "linked.cairndb");
+    const link = (at: string): boolean => {
+      try {
+        symlinkSync(join(dir, "nowhere"), at);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const db = await createDatabase({ name: "linked", path, collections: shop });
+    await db.products.insert({ id: "tea", name: "Tea" });
+    await db.close();
+    if (!link(`${path}-journal`)) {
+      t.skip("this user may not make links here");
+      return;
+    }
+    // SQLite follows the link and finds no journal: the database opens as before.
+    const again = await createDatabase({ name: "linked", path, collections: shop });
+    assert.equal((await again.products.get("tea"))?.name, "Tea");
+    await again.close();
+    // A link to nothing where the database would be is something there: left as it is.
+    const other = join(dir, "other.cairndb");
+    link(other);
+    await assert.rejects(deleteDatabase({ name: "other", path: other }), StorageError);
+    assert.equal(readdirSync(dir).includes("other.cairndb"), true);
   });
 
   test("a file that cannot be removed fails the delete, which can be done again", async () => {

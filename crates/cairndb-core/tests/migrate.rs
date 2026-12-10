@@ -496,7 +496,7 @@ fn history_and_restore_use_the_translated_writes() {
 }
 
 #[test]
-fn a_delete_step_deletes_and_a_later_edit_keeps_the_record() {
+fn a_delete_step_deletes_only_the_records_it_matches() {
     let v2 = schema(&json!({ "version": 2, "collections": { "people": {
         "primaryKey": "id",
         "fields": {
@@ -905,4 +905,178 @@ fn local_only_collections_and_exports_use_the_translated_writes() {
     let text = String::from_utf8(out).expect("UTF-8");
     assert!(text.contains("\"name\":\"Ada Lovelace\""), "{text}");
     assert!(!text.contains("first"), "{text}");
+}
+
+/// Version 2 with two built-in steps, in the order given: `join` sets `name`, `copy` sets
+/// `surname`.
+fn v2_two_steps(join_first: bool) -> Schema {
+    let join = json!({ "from": ["first", "last"], "set": { "name": { "join": ["first", "last"], "by": " " } } });
+    let copy = json!({ "from": ["last"], "set": { "surname": { "copy": "last" } } });
+    let steps = if join_first {
+        vec![join, copy]
+    } else {
+        vec![copy, join]
+    };
+    schema(&json!({ "version": 2, "collections": { "people": {
+        "primaryKey": "id",
+        "history": "forever",
+        "fields": {
+            "id": { "type": "string" },
+            "name": { "type": "string" },
+            "surname": { "type": "string" }
+        },
+        "migrate": steps
+    } } }))
+}
+
+#[test]
+fn steps_written_in_another_order_are_the_same_steps() {
+    let path = file("reorder");
+    fill(&path, &[("p1", "Ada", "Lovelace")]);
+    let mut a = open(Location::File(&path), &[v1()], OpenOptions::default()).expect("opens");
+    // Two devices on version 1 change different inputs of `join` at the same time.
+    let other = |letter: u8| {
+        let platform = TestPlatform::new(2_000, u64::from(letter)).with_device_byte(letter);
+        let mut db =
+            Database::open(Location::Memory, "test", &[v1()], Box::new(platform)).expect("opens");
+        let entries = a.entries_since(&BTreeMap::new()).expect("entries");
+        db.apply(&entries).expect("applies");
+        db
+    };
+    let mut b = other(b'B');
+    let mut c = other(b'C');
+    b.update(
+        "people",
+        "p1",
+        &BTreeMap::from([("first".to_owned(), Value::from("Augusta"))]),
+    )
+    .expect("updates");
+    c.update(
+        "people",
+        "p1",
+        &BTreeMap::from([("last".to_owned(), Value::from("King"))]),
+    )
+    .expect("updates");
+    for device in [&b, &c] {
+        let entries = device
+            .entries_since(&a.version_vector().expect("vector"))
+            .expect("entries");
+        assert_eq!(a.apply(&entries).expect("applies").applied, 1);
+    }
+    a.migrate(&[v1(), v2_two_steps(false)]).expect("moves up");
+    assert_eq!(name(&a, "p1"), Some(Value::from("Augusta King")));
+    drop(a);
+    // The same version with its steps in the other order: the same schema hash, so the
+    // database opens, and the stored translations still mean the same steps.
+    let a = open(
+        Location::File(&path),
+        &[v1(), v2_two_steps(true)],
+        OpenOptions::default(),
+    )
+    .expect("opens");
+    assert_eq!(name(&a, "p1"), Some(Value::from("Augusta King")));
+    a.check_derived_tables().expect("derived tables match");
+    drop(a);
+    remove(&path);
+}
+
+/// Joins the names; panics for a first name `Bad`, as a broken function might, so that
+/// opening stops half way (after the examples, which it passes).
+fn join_panics(input: &BTreeMap<String, Value>) -> Result<Value, String> {
+    assert_ne!(text(input, "first"), "Bad", "a broken function");
+    join_all(input)
+}
+
+#[test]
+fn a_new_build_whose_retry_stops_is_retried_at_the_next_opening() {
+    let path = file("build-retry");
+    fill(&path, &[("p2", "Bad", "Name")]);
+    let options = |function: fn(&BTreeMap<String, Value>) -> Result<Value, String>, build: &str| {
+        OpenOptions {
+            migrations: Migrations::new().with("app.join", function),
+            functions_build: build.to_owned(),
+            ..OpenOptions::default()
+        }
+    };
+    drop(
+        open(
+            Location::File(&path),
+            &[v1(), v2_custom()],
+            options(join, "1"),
+        )
+        .expect("opens"),
+    );
+    // Build 2 stops while it tries the failed translation again.
+    let stopped = std::panic::catch_unwind(|| {
+        open(
+            Location::File(&path),
+            &[v1(), v2_custom()],
+            options(join_panics, "2"),
+        )
+    });
+    assert!(stopped.is_err());
+    // Build 2 again, fixed: the retry runs, as the build was not recorded.
+    let db = open(
+        Location::File(&path),
+        &[v1(), v2_custom()],
+        options(join_all, "2"),
+    )
+    .expect("opens");
+    assert_eq!(name(&db, "p2"), Some(Value::from("Bad Name")));
+    db.check_derived_tables().expect("derived tables match");
+    drop(db);
+    remove(&path);
+}
+
+/// Version 2 with a `copy` step first and the custom `join` second, as written. In resolved
+/// order the custom step comes first: its canonical form starts with `examples`.
+fn v2_copy_then_custom() -> Schema {
+    schema(&json!({ "version": 2, "collections": { "people": {
+        "primaryKey": "id",
+        "history": "forever",
+        "fields": {
+            "id": { "type": "string" },
+            "name": { "type": "string" },
+            "surname": { "type": "string" }
+        },
+        "migrate": [
+            { "from": ["last"], "set": { "surname": { "copy": "last" } } },
+            { "from": ["first", "last"], "to": ["name"], "run": "app.join",
+              "examples": [ { "input": { "first": "Ada", "last": "Lovelace" },
+                              "output": { "name": "Ada Lovelace" } } ] }
+        ]
+    } } }))
+}
+
+#[test]
+fn a_failing_step_is_named_by_its_place_as_written() {
+    // In development mode, the error names the step as written.
+    let path = file("written-place-dev");
+    fill(&path, &[("p1", "Bad", "Name")]);
+    let options = OpenOptions::default()
+        .with_migrations(Migrations::new().with("app.join", join))
+        .with_development(true);
+    let e = open(
+        Location::File(&path),
+        &[v1(), v2_copy_then_custom()],
+        options,
+    )
+    .expect_err("fails");
+    assert!(e.to_string().contains("step 1:"), "{e}");
+    remove(&path);
+    // Otherwise, the failure the database reports names it so too.
+    let path = file("written-place");
+    fill(&path, &[("p1", "Bad", "Name")]);
+    let options = OpenOptions::default().with_migrations(Migrations::new().with("app.join", join));
+    let db = open(
+        Location::File(&path),
+        &[v1(), v2_copy_then_custom()],
+        options,
+    )
+    .expect("opens");
+    let failures = db.take_migration_failures();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].step, 1);
+    drop(db);
+    remove(&path);
 }

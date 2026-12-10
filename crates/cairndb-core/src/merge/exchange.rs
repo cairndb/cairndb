@@ -8,7 +8,7 @@
 //! idempotent and does not depend on the order the entries come in. This is the interface sync
 //! will use; framing, signing and sending them is the wire format's job (phase 2).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -24,6 +24,8 @@ use crate::storage::{kind, op};
 use crate::typed::{MAX_VALUE_BYTES, check_key};
 
 /// One transaction of the change log, in its canonical encoding (`spec/storage.md` section 5.6).
+///
+/// **Unstable**, as [`Database::entries_since`] and [`Database::apply`] are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     bytes: Vec<u8>,
@@ -51,7 +53,10 @@ impl Entry {
 }
 
 /// What applying a list of entries did.
+///
+/// **Unstable**, as [`Database::apply`] is.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ApplyReport {
     /// Entries taken in.
     pub applied: usize,
@@ -97,6 +102,126 @@ struct Received {
     hash: [u8; 32],
     digest: [u8; 32],
     writes: Vec<Write>,
+}
+
+/// The entries of one `apply` call and what they wait for.
+struct Queue {
+    /// This device's `held`, by device, as read or as taken in during the call.
+    held: HashMap<DeviceId, i64>,
+    /// Whether this device refuses each sender, as read.
+    refused: HashMap<DeviceId, bool>,
+    /// Each entry's needs: its sender's write before it, then what its `saw` names.
+    needs: Vec<Vec<(DeviceId, i64)>>,
+    /// The first need of each entry not yet known to be held.
+    next: Vec<usize>,
+    /// Whether each entry is in, or has been through, `ready`.
+    queued: Vec<bool>,
+    /// By device, then by write number: the entries waiting for that write.
+    waiting: HashMap<DeviceId, BTreeMap<i64, Vec<usize>>>,
+    /// By sender: its entries not ready, which a refusal of the sender makes ready.
+    unready: HashMap<DeviceId, Vec<usize>>,
+    /// The entries to try, in order.
+    ready: VecDeque<usize>,
+}
+
+impl Queue {
+    fn new(entries: usize) -> Self {
+        Self {
+            held: HashMap::new(),
+            refused: HashMap::new(),
+            needs: vec![Vec::new(); entries],
+            next: vec![0; entries],
+            queued: vec![false; entries],
+            waiting: HashMap::new(),
+            unready: HashMap::new(),
+            ready: VecDeque::new(),
+        }
+    }
+
+    /// The order entry `index` is tried in among others ready at once: by sender, then by
+    /// `first`, then by its place in the list, which decides only between two entries of one
+    /// sender with the same `first` (a fork: the first one taken in stays, `spec/storage.md`
+    /// section 5.5). Its first need is its sender's write before it.
+    fn order(&self, index: usize) -> (DeviceId, i64, usize) {
+        let (device, before) = self.needs[index][0];
+        (device, before, index)
+    }
+
+    /// Takes out the entries waiting for writes of `device` up to `last`, now held.
+    fn met(&mut self, device: DeviceId, last: i64) -> Vec<usize> {
+        let Some(by_number) = self.waiting.get_mut(&device) else {
+            return Vec::new();
+        };
+        let later = by_number.split_off(&last.saturating_add(1));
+        let met = std::mem::replace(by_number, later);
+        met.into_values().flatten().collect()
+    }
+}
+
+/// The walls at or above the clock ceiling of the writes this device holds, by device, as
+/// the running largest up to each write number: read once per device in an `apply` call,
+/// and only for a reading beyond the ceiling, so that its check costs a lookup, not a scan
+/// of the log, per entry.
+///
+/// Walls below the ceiling are left out: a reading beyond the ceiling is refused unless what
+/// it follows is at least the ceiling, so below it the largest wall decides nothing. So the
+/// cache holds only the few writes a clock at its end made, not a device's whole log.
+#[derive(Default)]
+struct WallCache(HashMap<DeviceId, Vec<(i64, i64)>>);
+
+impl WallCache {
+    /// The largest wall of the writes `received` follows: those its `saw` names, and the
+    /// sender's earlier writes. A transaction is taken in only once all of them are held
+    /// (`spec/storage.md` section 5.5), so every device computes the same.
+    fn causal_wall(&mut self, conn: &Connection, received: &Received) -> Result<i64> {
+        let mut wall = self.largest(conn, received.device, received.first - 1)?;
+        for (device, number) in &received.saw {
+            wall = wall.max(self.largest(conn, *device, *number)?);
+        }
+        Ok(wall)
+    }
+
+    /// The largest wall at or above the ceiling of `device`'s writes numbered up to `up_to`,
+    /// or 0 if there is none.
+    fn largest(&mut self, conn: &Connection, device: DeviceId, up_to: i64) -> Result<i64> {
+        let running = match self.0.entry(device) {
+            std::collections::hash_map::Entry::Occupied(found) => found.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let mut statement = conn.prepare_cached(
+                    "SELECT w.number, w.wall FROM cairn_writes w
+                     JOIN cairn_devices d ON d.dev = w.dev
+                     WHERE d.id = ?1 AND w.wall >= ?2 ORDER BY w.number",
+                )?;
+                let mut running = Vec::new();
+                let mut largest = 0;
+                let rows = statement
+                    .query_map(params![device.to_vec(), crate::write::WALL_CEILING], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                for row in rows {
+                    let (number, wall): (i64, i64) = row?;
+                    largest = largest.max(wall);
+                    running.push((number, largest));
+                }
+                slot.insert(running)
+            }
+        };
+        let at = running.partition_point(|(number, _)| *number <= up_to);
+        Ok(if at == 0 { 0 } else { running[at - 1].1 })
+    }
+
+    /// Adds the writes of a transaction just taken in, for a device already read.
+    fn taken_in(&mut self, received: &Received) {
+        if let Some(running) = self.0.get_mut(&received.device) {
+            let mut largest = running.last().map_or(0, |(_, wall)| *wall);
+            for (number, write) in (received.first..).zip(&received.writes) {
+                if write.wall >= crate::write::WALL_CEILING {
+                    largest = largest.max(write.wall);
+                    running.push((number, largest));
+                }
+            }
+        }
+    }
 }
 
 /// The records a taken-in entry touched.
@@ -203,6 +328,9 @@ impl Database {
     /// The log entries this device holds that a device with `vector` lacks, in an order in which
     /// they can be applied (each after every entry it saw).
     ///
+    /// **Unstable**: for tests and experiments, until sync between devices is built in a
+    /// later version. It may change or go in any version, without notice.
+    ///
     /// # Errors
     ///
     /// `storage` if SQLite fails or the log does not match its stored digests.
@@ -248,6 +376,9 @@ impl Database {
     /// stored; entries that fail a check are refused (`spec/storage.md` section 5.5). The order
     /// of `entries` does not matter: entries held back by others in the list are tried again
     /// once those are in.
+    ///
+    /// **Unstable**: for tests and experiments, until sync between devices is built in a
+    /// later version. It may change or go in any version, without notice.
     ///
     /// # Errors
     ///
@@ -358,42 +489,171 @@ impl Database {
         touched: &mut Vec<Touched>,
     ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
-        let mut pending: Vec<usize> = (0..entries.len()).collect();
-        loop {
-            let mut progress = false;
-            let mut still = Vec::new();
-            for index in pending {
-                let reports = self.report_counts();
-                let outcome = self.apply_one(&entries[index].bytes).inspect_err(|_| {
-                    // The entry's savepoint was rolled back, and with it what it reported.
-                    self.drop_reports_since(reports);
-                })?;
-                match outcome {
-                    Outcome::Applied(records) => {
-                        touched.push(records);
-                        report.applied += 1;
-                        progress = true;
-                    }
-                    Outcome::AlreadyHeld => report.already_held += 1,
-                    Outcome::HeldBack => still.push(index),
-                    Outcome::Refused(error) => report.refused.push((index, error)),
+        // Each entry needs the writes before it: its sender's earlier writes and those its
+        // `saw` names. An entry is tried once, when this device holds all of them, and each
+        // sender's entries in the order of their write numbers. An entry waits for one need
+        // at a time, and is looked at again only when that need is met, where it goes on from
+        // the next need; so the work and the memory grow with the size of the list, whatever
+        // order it comes in. Only the needs are kept from this first decoding; an entry is
+        // decoded again when it is tried, so that at most one decoded entry is held at a time.
+        //
+        // An entry refused whatever else this device holds (a transaction it holds already
+        // or under ids it holds, one of a refused sender, under this device's own or local
+        // id, or whose `saw` names the local id) is tried at once, so that it is refused, not
+        // held back, in the order of the checks of `spec/storage.md` section 5.5.
+        let mut queue = Queue::new(entries.len());
+        let mut undecodable = 0;
+        let mut first_ready = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let received = match decode(&entry.bytes) {
+                Ok(received) => received,
+                Err(error) => {
+                    report.refused.push((index, error));
+                    undecodable += 1;
+                    continue;
                 }
-            }
-            pending = still;
-            if !progress || pending.is_empty() {
-                break;
+            };
+            let refused_anyway = received.first
+                <= self.held_number(&mut queue.held, received.device)?
+                || received.device == self.local.id
+                || received.device == self.device
+                || received.saw.iter().any(|(id, _)| *id == self.local.id)
+                || self.sender_refused(&mut queue.refused, received.device)?;
+            queue.needs[index] = std::iter::once((received.device, received.first - 1))
+                .chain(received.saw.iter().copied())
+                .collect();
+            if refused_anyway || self.next_need(&mut queue, index)? {
+                queue.queued[index] = true;
+                first_ready.push((received.device, received.first, index));
+            } else {
+                queue
+                    .unready
+                    .entry(received.device)
+                    .or_default()
+                    .push(index);
             }
         }
-        report.held_back = pending.len();
+        first_ready.sort_unstable();
+        queue
+            .ready
+            .extend(first_ready.into_iter().map(|(_, _, index)| index));
+        let mut walls = WallCache::default();
+        let mut tried = 0;
+        while let Some(index) = queue.ready.pop_front() {
+            tried += 1;
+            queue.needs[index] = Vec::new();
+            #[cfg(test)]
+            self.apply_tries.set(self.apply_tries.get() + 1);
+            let reports = self.report_counts();
+            // It decoded in the first pass, so this cannot fail.
+            let received = decode(&entries[index].bytes)?;
+            let outcome = self.apply_one(&received, &mut walls).inspect_err(|_| {
+                // The entry's savepoint was rolled back, and with it what it reported.
+                self.drop_reports_since(reports);
+            })?;
+            match outcome {
+                Outcome::Applied(records) => {
+                    touched.push(records);
+                    report.applied += 1;
+                    walls.taken_in(&received);
+                    queue.held.insert(received.device, received.last);
+                    // The entries waiting for these writes go on to their next need.
+                    let met = queue.met(received.device, received.last);
+                    let mut woken = Vec::new();
+                    for waiter in met {
+                        if !queue.queued[waiter] && self.next_need(&mut queue, waiter)? {
+                            queue.queued[waiter] = true;
+                            woken.push(waiter);
+                        }
+                    }
+                    // In write-number order, as in the first pass: an entry that reuses write
+                    // ids is refused before a later one of the same sender is tried, wherever
+                    // each is in the list.
+                    woken.sort_unstable_by_key(|i| queue.order(*i));
+                    queue.ready.extend(woken);
+                }
+                Outcome::AlreadyHeld => report.already_held += 1,
+                // Its needs met, it is still held back if an entry of the list overlapped its
+                // writes without being taken in; it waits for a later call.
+                Outcome::HeldBack => report.held_back += 1,
+                Outcome::Refused(error) => {
+                    // A sender that reused write ids is refused for good, and so are its
+                    // entries that still wait: they are tried now, to be refused too.
+                    if error.kind() == ErrorKind::WriteIdReused
+                        && let Some(later) = queue.unready.remove(&received.device)
+                    {
+                        let mut woken: Vec<usize> =
+                            later.into_iter().filter(|i| !queue.queued[*i]).collect();
+                        for waiter in &woken {
+                            queue.queued[*waiter] = true;
+                        }
+                        woken.sort_unstable_by_key(|i| queue.order(*i));
+                        queue.ready.extend(woken);
+                    }
+                    report.refused.push((index, error));
+                }
+            }
+        }
+        // The entries never tried still wait for writes this device lacks.
+        report.held_back += entries.len() - tried - undecodable;
         report.refused.sort_by_key(|(index, _)| *index);
         Ok(report)
     }
 
-    fn apply_one(&mut self, bytes: &[u8]) -> Result<Outcome> {
-        let received = match decode(bytes) {
-            Ok(received) => received,
-            Err(error) => return Ok(Outcome::Refused(error)),
-        };
+    /// Moves entry `index` past the needs this device holds. Returns whether it has none
+    /// left; otherwise it waits for the first it lacks.
+    fn next_need(&self, queue: &mut Queue, index: usize) -> Result<bool> {
+        while let Some(&(device, number)) = queue.needs[index].get(queue.next[index]) {
+            if self.held_number(&mut queue.held, device)? < number {
+                queue
+                    .waiting
+                    .entry(device)
+                    .or_default()
+                    .entry(number)
+                    .or_default()
+                    .push(index);
+                return Ok(false);
+            }
+            queue.next[index] += 1;
+        }
+        Ok(true)
+    }
+
+    /// Whether this device refuses every transaction of `device`, which reused write ids.
+    fn sender_refused(
+        &self,
+        refused: &mut HashMap<DeviceId, bool>,
+        device: DeviceId,
+    ) -> Result<bool> {
+        if let Some(known) = refused.get(&device) {
+            return Ok(*known);
+        }
+        let flag: bool = self
+            .conn
+            .prepare_cached("SELECT refused FROM cairn_devices WHERE id = ?1")?
+            .query_row([device.to_vec()], |r| r.get::<_, i64>(0))
+            .optional()?
+            .is_some_and(|f| f != 0);
+        refused.insert(device, flag);
+        Ok(flag)
+    }
+
+    /// This device's `held` for `device`: the highest of its write numbers held, or 0.
+    fn held_number(&self, held: &mut HashMap<DeviceId, i64>, device: DeviceId) -> Result<i64> {
+        if let Some(number) = held.get(&device) {
+            return Ok(*number);
+        }
+        let number: i64 = self
+            .conn
+            .prepare_cached("SELECT held FROM cairn_devices WHERE id = ?1")?
+            .query_row([device.to_vec()], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        held.insert(device, number);
+        Ok(number)
+    }
+
+    fn apply_one(&mut self, received: &Received, walls: &mut WallCache) -> Result<Outcome> {
         let sender: Option<(i64, i64, bool)> = self
             .conn
             .prepare_cached("SELECT dev, held, refused FROM cairn_devices WHERE id = ?1")?
@@ -482,15 +742,21 @@ impl Database {
                 ),
             )));
         }
-        if let Err(error) = self.check_values(&received) {
+        if let Err(error) = self.check_values(received, walls) {
             return Ok(Outcome::Refused(error));
         }
-        let touched = self.take_in(&received)?;
+        let touched = self.take_in(received)?;
         Ok(Outcome::Applied(touched))
     }
 
     /// Check 3 of `spec/storage.md` section 5.5, on the fields this device's schema knows.
-    fn check_values(&self, received: &Received) -> Result<()> {
+    fn check_values(&self, received: &Received, walls: &mut WallCache) -> Result<()> {
+        // The largest wall each write follows: of the writes the transaction saw and the
+        // sender's earlier writes (read only when a write is beyond the ceiling, which an
+        // honest device's writes never are), and of the transaction's earlier writes
+        // (`spec/merge-rules.md` section 3.2).
+        let mut before: Option<i64> = None;
+        let mut earlier = 0;
         for write in &received.writes {
             if !(kind::INSERT..=kind::KEEP).contains(&write.kind) {
                 return Err(invalid(format!("unknown write kind {}", write.kind)));
@@ -504,6 +770,21 @@ impl Database {
             if write.wall < 0 || !(0..crate::write::MAX_CLOCK_COUNT).contains(&write.count) {
                 return Err(invalid("a clock reading out of range"));
             }
+            // Above the ceiling, a reading must be at most one past the largest wall the
+            // transaction follows. That depends only on writes every device taking the
+            // transaction in holds, so every device decides the same.
+            if write.wall > crate::write::WALL_CEILING {
+                let causal = match before {
+                    Some(wall) => wall,
+                    None => *before.insert(walls.causal_wall(&self.conn, received)?),
+                };
+                if write.wall > causal.max(earlier).saturating_add(1) {
+                    return Err(invalid(
+                        "a clock reading beyond the ceiling more than one past the readings it follows",
+                    ));
+                }
+            }
+            earlier = earlier.max(write.wall);
             check_kind(write)?;
             check_key(&write.key)?;
             let Some(view) = self.view_by_id(write.collection) else {
@@ -658,12 +939,23 @@ impl Drop for Savepoint<'_> {
     }
 }
 
+/// The largest entry taken in: 4 MiB, the largest canonical transaction there may be
+/// (`spec/sync.md` section 14). A larger one is refused before it is decoded, so that its
+/// decoded form, some 32 bytes for each byte of a flat array, is never built.
+pub(crate) const MAX_ENTRY_BYTES: usize = 4 << 20;
+
 /// Decodes an entry and checks its encoding (check 1 of `spec/storage.md` section 5.5).
 #[expect(
     clippy::too_many_lines,
     reason = "one pass over the canonical encoding, part by part"
 )]
 fn decode(bytes: &[u8]) -> Result<Received> {
+    if bytes.len() > MAX_ENTRY_BYTES {
+        return Err(encoding(format!(
+            "an entry of {} bytes, larger than the largest transaction ({MAX_ENTRY_BYTES} bytes)",
+            bytes.len()
+        )));
+    }
     let item = cbor::decode(bytes).map_err(|e| encoding(format!("not deterministic CBOR: {e}")))?;
     let Item::Array(parts) = item else {
         return Err(encoding("a transaction is a CBOR array"));
@@ -1208,5 +1500,103 @@ mod apply_tests {
             ["SEARCH cairn_writes USING INDEX cairn_writes_txn (txn=?)"],
             "{plan:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::database::{Database, Location};
+    use crate::merge::exchange::Entry;
+    use crate::schema::Schema;
+    use crate::test_platform::TestPlatform;
+    use crate::value::Value;
+
+    fn open(letter: u8) -> Database {
+        let schema = Schema::parse(
+            r#"{"version": 1, "collections": {"items": {"primaryKey": "id",
+                "fields": {"id": {"type": "string"}}}}}"#,
+        )
+        .expect("schema");
+        let platform = TestPlatform::new(1000, u64::from(letter)).with_device_byte(letter);
+        Database::open(Location::Memory, "test", &[schema], Box::new(platform)).expect("opens")
+    }
+
+    #[test]
+    fn a_chain_of_devices_sent_backwards_is_taken_in_with_one_try_per_entry() {
+        // Each device takes in everything before it, then writes: each entry saw all the
+        // devices before it, and the last saw them all. Their ids fall as the chain grows, so
+        // that neither the list's order nor the ids' order is the order they need.
+        const DEVICES: u8 = 12;
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut previous: Option<Database> = None;
+        for letter in 0..DEVICES {
+            let mut device = open(b'z' - letter);
+            if let Some(before) = &previous {
+                let held = before.entries_since(&BTreeMap::new()).expect("entries");
+                device.apply(&held).expect("applies");
+            }
+            let id = format!("r{letter}");
+            device
+                .insert(
+                    "items",
+                    &BTreeMap::from([("id".to_owned(), Value::from(id))]),
+                )
+                .expect("insert");
+            entries = device.entries_since(&BTreeMap::new()).expect("entries");
+            previous = Some(device);
+        }
+        assert_eq!(entries.len(), usize::from(DEVICES));
+        entries.reverse();
+        let mut receiver = open(b'a');
+        let report = receiver.apply(&entries).expect("applies");
+        assert_eq!(report.applied, usize::from(DEVICES), "{report:?}");
+        assert_eq!(receiver.apply_tries.get(), usize::from(DEVICES));
+        // Without the entry they all follow from, none is tried.
+        let mut other = open(b'b');
+        let report = other.apply(&entries[..entries.len() - 1]).expect("applies");
+        assert_eq!(report.held_back, usize::from(DEVICES) - 1, "{report:?}");
+        assert_eq!(other.apply_tries.get(), 0);
+    }
+
+    #[test]
+    fn a_lane_whose_walls_go_down_is_taken_in_with_one_try_per_entry() {
+        const WRITES: u8 = 20;
+        let mut sender = open(b'A');
+        for n in 0..WRITES {
+            let id = format!("r{n}");
+            sender
+                .insert(
+                    "items",
+                    &BTreeMap::from([("id".to_owned(), Value::from(id))]),
+                )
+                .expect("insert");
+        }
+        // Write n of the lane is read at (1000, n); give it wall 2000 - n instead, so that
+        // the lane's walls go down as its write numbers go up.
+        let mut entries: Vec<Entry> = sender
+            .entries_since(&BTreeMap::new())
+            .expect("entries")
+            .into_iter()
+            .zip(0..WRITES)
+            .map(|(entry, n)| {
+                let mut bytes = entry.into_bytes();
+                let from = [0x19, 0x03, 0xe8, n, 0x01];
+                let wall = (2000 - u16::from(n)).to_be_bytes();
+                let to = [0x19, wall[0], wall[1], 0x00, 0x01];
+                let at = bytes
+                    .windows(from.len())
+                    .position(|w| w == from)
+                    .expect("the reading is in the entry");
+                bytes[at..at + from.len()].copy_from_slice(&to);
+                Entry::from_bytes(bytes)
+            })
+            .collect();
+        entries.reverse();
+        let mut receiver = open(b'B');
+        let report = receiver.apply(&entries).expect("applies");
+        assert_eq!(report.applied, usize::from(WRITES), "{report:?}");
+        assert_eq!(receiver.apply_tries.get(), usize::from(WRITES));
     }
 }

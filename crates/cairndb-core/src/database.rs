@@ -68,6 +68,9 @@ pub struct Database {
     /// How many local edits took the shortcut of `spec/storage.md` section 9.1, for tests.
     #[cfg(test)]
     pub(crate) local_edits: std::cell::Cell<u64>,
+    /// How many times `apply` tried an entry, for tests.
+    #[cfg(test)]
+    pub(crate) apply_tries: std::cell::Cell<usize>,
 }
 
 impl std::fmt::Debug for Database {
@@ -145,6 +148,247 @@ impl Drop for SqlTransaction<'_> {
     }
 }
 
+/// Opens a SQLite connection to `location` with the settings every database uses.
+fn connect(location: Location<'_>) -> Result<Connection> {
+    let conn = match location {
+        Location::Memory => Connection::open_in_memory()?,
+        Location::File(path) => Connection::open(path)?,
+    };
+    // A database file open in another connection is refused at once, not waited for
+    // (`spec/data-model.md` section 2).
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    // Exclusive locking first, before any read: WAL on the web needs it.
+    conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
+    // SQLite's temporary tables (for `IN (SELECT ...)`, sorting and the like) are small
+    // here; in memory they cost a few microseconds, in a file tens.
+    conn.execute_batch("PRAGMA temp_store = MEMORY")?;
+    // A write uses more statements than rusqlite's default cache of 16 holds; with it,
+    // statements would be prepared again on every write.
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+    Ok(conn)
+}
+
+/// What a SQLite file holds, for opening and deleting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileKind {
+    /// A CairnDB database: it has `cairn_meta`.
+    CairnDb,
+    /// Another app's database: tables, or an application id or user version, but no
+    /// `cairn_meta`.
+    Foreign,
+    /// Nothing yet: a new file, which may become a CairnDB database.
+    Empty,
+}
+
+/// What the database open on `conn` holds.
+fn file_kind(conn: &Connection) -> rusqlite::Result<FileKind> {
+    let (exists, objects, application, version): (i64, i64, i64, i64) = conn.query_row(
+        "SELECT (SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'cairn_meta'),
+                (SELECT count(*) FROM sqlite_master),
+                (SELECT application_id FROM pragma_application_id),
+                (SELECT user_version FROM pragma_user_version)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    Ok(if exists > 0 {
+        FileKind::CairnDb
+    } else if objects > 0 || application != 0 || version != 0 {
+        FileKind::Foreign
+    } else {
+        FileKind::Empty
+    })
+}
+
+/// The error of reading a file to see what it holds: `invalidValue` if it is not SQLite,
+/// `databaseLocked` if another connection holds it.
+fn kind_error(e: rusqlite::Error) -> Error {
+    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) {
+        return not_cairndb();
+    }
+    let e = Error::from(e);
+    if e.kind() == ErrorKind::DatabaseLocked {
+        Error::new(
+            ErrorKind::DatabaseLocked,
+            "the database is open in another connection",
+        )
+    } else {
+        e
+    }
+}
+
+/// Whether the database open on `conn` is a CairnDB database, or a new, empty file it may
+/// become: refuses with `invalidValue` a file that is not SQLite, and another app's SQLite
+/// database (`spec/data-model.md` section 2): adding CairnDB's tables to it would mix the
+/// two, and deleting the database would then delete the other app's data too. Returns
+/// whether `cairn_meta` is there.
+pub(crate) fn check_is_cairndb(conn: &Connection) -> Result<bool> {
+    match file_kind(conn).map_err(kind_error)? {
+        FileKind::CairnDb => Ok(true),
+        FileKind::Foreign => Err(not_cairndb()),
+        FileKind::Empty => Ok(false),
+    }
+}
+
+/// Checks the file at `path` as [`check_is_cairndb`] does, without changing it or adding a
+/// file beside it, before a connection that may write opens it: closing that connection
+/// would take another app's log into its file. A path with no file passes.
+///
+/// The file is read as immutable, which reads the main file only, takes no lock and makes
+/// no file. CairnDB makes its tables before it turns WAL mode on, so its main file always
+/// shows them. A main file that shows nothing while a WAL log with writes lies beside it
+/// belongs to another app, whose tables are all in that log.
+pub(crate) fn check_file_is_cairndb(path: &Path) -> Result<()> {
+    match read_immutable(path)? {
+        Probe::Missing | Probe::Kind(FileKind::CairnDb) => Ok(()),
+        Probe::Kind(FileKind::Foreign) | Probe::NotSqlite => Err(not_cairndb()),
+        Probe::Kind(FileKind::Empty) => {
+            let mut log = path.as_os_str().to_owned();
+            log.push("-wal");
+            // A log with writes is no SQLite database; a missing or empty one holds nothing.
+            match read_immutable(Path::new(&log))? {
+                Probe::NotSqlite => Err(not_cairndb()),
+                _ => Ok(()),
+            }
+        }
+    }
+}
+
+/// What reading a file as immutable found.
+enum Probe {
+    /// No file.
+    Missing,
+    /// A file that is not a SQLite database.
+    NotSqlite,
+    /// A SQLite database.
+    Kind(FileKind),
+}
+
+/// Reads the file at `path` as immutable: the file only, with no lock and no file made
+/// beside it. A path that is not UTF-8 cannot be written as a URI, so it is read read-only
+/// instead, which in WAL mode may make the shared-memory file beside it.
+fn read_immutable(path: &Path) -> Result<Probe> {
+    let opened = match immutable_uri(path) {
+        Some(uri) => Connection::open_with_flags(
+            &uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        ),
+        None => open_read_only(path),
+    };
+    let conn = match opened {
+        Ok(conn) => conn,
+        Err(e) if cannot_open(&e) => return missing(path),
+        Err(e) => return Err(open_error(e)),
+    };
+    let probe = match file_kind(&conn) {
+        Ok(kind) => Probe::Kind(kind),
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) => {
+            Probe::NotSqlite
+        }
+        Err(e) if not_read(&e) => return Err(cannot_be_opened(&e)),
+        Err(e) => return Err(kind_error(e)),
+    };
+    conn.close().map_err(|(_, e)| Error::from(e))?;
+    Ok(probe)
+}
+
+/// Whether SQLite opened a file but could not read it, as with a folder on some systems,
+/// which it reads at once or at the first query.
+fn not_read(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, _)
+            if f.extended_code == rusqlite::ffi::SQLITE_IOERR_READ
+                || f.extended_code == rusqlite::ffi::SQLITE_IOERR_SHORT_READ
+    )
+}
+
+/// The error for a failed open of a file being checked.
+fn open_error(e: rusqlite::Error) -> Error {
+    if not_read(&e) {
+        cannot_be_opened(&e)
+    } else {
+        e.into()
+    }
+}
+
+/// Whether SQLite could not open a file, as it says for one that does not exist.
+fn cannot_open(e: &rusqlite::Error) -> bool {
+    e.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
+}
+
+/// What to make of a file the immutable read could not open. It is missing only if a plain
+/// open of the same path fails too; a file there that the URI did not reach (a path the URI
+/// changed, or one a file system reads otherwise) cannot be checked, and is refused.
+///
+/// Opening without a query changes nothing: SQLite reads only the file's header, and takes
+/// no lock and makes no file beside it until it is queried (though a file system may open it
+/// for writing). A file that neither open reaches may also be one this device may not read and write:
+/// deleting asks the platform whether anything is there (`delete_database.rs`).
+fn missing(path: &Path) -> Result<Probe> {
+    match open_read_only(path) {
+        Ok(conn) => {
+            drop(conn);
+            Err(Error::new(
+                ErrorKind::InvalidValue,
+                "the file could not be checked to be a CairnDB database, and was left as it \
+                 is; give a path without unusual characters",
+            ))
+        }
+        Err(e) if cannot_open(&e) => Ok(Probe::Missing),
+        Err(e) => Err(open_error(e)),
+    }
+}
+
+fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+/// `path` as a SQLite URI that opens it immutable, or `None` if it is not UTF-8. The path is
+/// kept as it is, every character but the plainest percent-encoded, so that SQLite gives the
+/// file system the same path as a plain open would: `file:C:%5Cdata%5Ca.sqlite` on Windows,
+/// `file:///home/a.sqlite` for an absolute path (an empty authority, so that a path starting
+/// with `//` is not read as one).
+fn immutable_uri(path: &Path) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let text = path.to_str()?;
+    let mut uri = String::from("file:");
+    if text.starts_with('/') {
+        uri.push_str("//");
+    }
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri.push_str("?immutable=1");
+    Some(uri)
+}
+
+/// The error for something at a database's path that SQLite cannot open or read: a file this
+/// device may not read and write, or a folder. Opening and deleting leave it as it is.
+pub(crate) fn cannot_be_opened(cause: &dyn std::fmt::Display) -> Error {
+    Error::new(
+        ErrorKind::Storage,
+        format!(
+            "a file of the database could not be opened ({cause}), and was left as it is; check \
+             that it is a file this device may read and write"
+        ),
+    )
+}
+
+/// The error for a file that is not a CairnDB database, which opening and deleting leave as
+/// they find it.
+pub(crate) fn not_cairndb() -> Error {
+    Error::new(
+        ErrorKind::InvalidValue,
+        "the file is not a CairnDB database, and was left as it is; give the path of a CairnDB \
+         database, or of a file that does not exist yet",
+    )
+}
+
 /// Checks a database name: 1 to 64 characters from `a-z`, `0-9`, `-` and `_`, starting with a
 /// letter (`spec/data-model.md` section 2).
 fn check_database_name(name: &str) -> Result<()> {
@@ -218,7 +462,10 @@ impl Database {
     ///   change between versions is not allowed;
     /// - `schemaTooOld` if the database holds a version newer than the newest in `schemas`;
     /// - `formatTooNew` if the database was written by a newer storage format;
-    /// - `invalidValue` if `name` is not a valid database name;
+    /// - `invalidValue` if `name` is not a valid database name, or the file exists and is not
+    ///   a CairnDB database (another app's SQLite database is left as it is);
+    /// - `databaseLocked` if the file is open in another connection, in this process or
+    ///   another;
     /// - `storage` if SQLite or the platform fails.
     pub fn open(
         location: Location<'_>,
@@ -243,6 +490,7 @@ impl Database {
     ///
     /// As [`Database::open`], and:
     /// - `invalidSchema` if a migration step names a function `options` does not register;
+    /// - `invalidValue` if a rule in `options` has a name that is not a valid rule name;
     /// - `migrationFailed` in development mode, if a migration function fails while the
     ///   database moves to a new version. It then stays on the version it had.
     pub fn open_with(
@@ -250,43 +498,20 @@ impl Database {
         name: &str,
         schemas: &[Schema],
         platform: Box<dyn Platform>,
-        options: crate::migrate::OpenOptions,
+        mut options: crate::migrate::OpenOptions,
     ) -> Result<Self> {
         check_database_name(name)?;
+        let rules = std::mem::take(&mut options.rules).functions;
+        for name in rules.keys() {
+            crate::merge::custom::check_rule_name(name)?;
+        }
         let chain = Chain::build(schemas)?;
-        let conn = match location {
-            Location::Memory => Connection::open_in_memory()?,
-            Location::File(path) => Connection::open(path)?,
-        };
-        // A database file open in another connection is refused at once, not waited for
-        // (`spec/data-model.md` section 2).
-        conn.busy_timeout(std::time::Duration::ZERO)?;
-        // Exclusive locking first, before any read: WAL on the web needs it.
-        conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
-        // SQLite's temporary tables (for `IN (SELECT ...)`, sorting and the like) are small
-        // here; in memory they cost a few microseconds, in a file tens.
-        conn.execute_batch("PRAGMA temp_store = MEMORY")?;
-        // A write uses more statements than rusqlite's default cache of 16 holds; with it,
-        // statements would be prepared again on every write.
-        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
-        let exists: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'cairn_meta'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| {
-                let e = Error::from(e);
-                if e.kind() == ErrorKind::DatabaseLocked {
-                    Error::new(
-                        ErrorKind::DatabaseLocked,
-                        "the database is open in another connection",
-                    )
-                } else {
-                    e
-                }
-            })?;
-        if exists == 0 {
+        if let Location::File(path) = location {
+            check_file_is_cairndb(path)?;
+        }
+        let conn = connect(location)?;
+        let exists = check_is_cairndb(&conn)?;
+        if !exists {
             create(&conn, name, platform.as_ref())?;
         }
         crate::format::check_and_upgrade(&conn, platform.as_ref(), name)?;
@@ -312,7 +537,7 @@ impl Database {
             dev,
             held: to_u64(held)?,
             clock: (0, 0),
-            rules: BTreeMap::new(),
+            rules,
             rule_failures: RefCell::new(Vec::new()),
             quarantine_reports: Vec::new(),
             query_options: crate::query::QueryOptions::default(),
@@ -326,6 +551,8 @@ impl Database {
             local,
             #[cfg(test)]
             local_edits: std::cell::Cell::new(0),
+            #[cfg(test)]
+            apply_tries: std::cell::Cell::new(0),
         };
         db.migrations.check(&db.chain)?;
         db.version = u32::try_from(meta_i64(&db.conn, "schemaVersion")?)
@@ -398,6 +625,9 @@ impl Database {
 
     /// The device's version vector: for each device whose writes it holds, the highest write
     /// number held.
+    ///
+    /// **Unstable**: for tests and experiments, until sync between devices is built in a
+    /// later version. It may change or go in any version, without notice.
     ///
     /// # Errors
     ///
@@ -485,6 +715,8 @@ impl Database {
     /// Computes every record again from the change log and compares the result with the
     /// record tables and counter totals the database holds. The two must always be equal
     /// (`spec/storage.md` section 1).
+    ///
+    /// **Unstable**: a check for tests, which reads every record. It may change or go in any version, without notice.
     ///
     /// # Errors
     ///

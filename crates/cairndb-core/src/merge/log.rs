@@ -55,9 +55,18 @@ pub(crate) struct LogWrite {
 }
 
 impl LogWrite {
-    /// The write order of `spec/merge-rules.md` section 3.3: clock reading, then device id.
+    /// The write order of `spec/merge-rules.md` section 3.3: clock reading, then device id,
+    /// then write number.
     pub fn order(&self, other: &Self) -> Ordering {
-        (self.wall, self.count, self.device).cmp(&(other.wall, other.count, other.device))
+        // A device's writes have increasing readings, but a faulty one could send two with the
+        // same reading: the write number then decides, the same on every device, rather than
+        // the order SQLite gives the rows in.
+        (self.wall, self.count, self.device, self.number).cmp(&(
+            other.wall,
+            other.count,
+            other.device,
+            other.number,
+        ))
     }
 }
 

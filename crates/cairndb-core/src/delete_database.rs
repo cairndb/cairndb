@@ -6,25 +6,36 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
-use crate::database::Database;
+use crate::database::{Database, cannot_be_opened, not_cairndb};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::log::{LogLevel, log_to};
 use crate::platform::{DeviceId, Platform};
 
-/// The files of a database at `path`: the file itself, then SQLite's journal files.
+/// The files of a database at `path`: SQLite's journal files, then the file itself. The
+/// journals go first: if removing one fails after the file is gone, a new database made at
+/// the path could take in the old one's log.
 fn files(path: &Path) -> Vec<PathBuf> {
-    let mut out = vec![path.to_owned()];
+    let mut out = Vec::new();
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut name = OsString::from(path.as_os_str());
         name.push(suffix);
         out.push(PathBuf::from(name));
     }
+    out.push(path.to_owned());
     out
 }
 
 fn remove_files(platform: &dyn Platform, path: &Path) -> Result<()> {
     for file in files(path) {
         platform.remove_file(&file)?;
+    }
+    Ok(())
+}
+
+/// Removes SQLite's journal files beside `path`, where there is no database file.
+fn remove_side_files(platform: &dyn Platform, path: &Path) -> Result<()> {
+    for file in files(path).iter().filter(|file| file.as_path() != path) {
+        platform.remove_file(file)?;
     }
     Ok(())
 }
@@ -39,7 +50,9 @@ impl Database {
     /// # Errors
     ///
     /// `storage` if SQLite cannot close the database or a file cannot be removed. Files already
-    /// removed stay removed; calling [`Database::delete_database_file`] finishes the work.
+    /// removed stay removed. Calling [`Database::delete_database_file`] removes the files left
+    /// while the database file is still there; once it is gone, the write-number record of
+    /// its device id is left behind (a few bytes, never read again).
     pub fn delete_database(self) -> Result<()> {
         let Self {
             conn,
@@ -61,22 +74,42 @@ impl Database {
     }
 
     /// Deletes the database file at `path` without opening it as a database, for example when
-    /// it cannot be opened. The platform removes the files and the write-number record. A path
-    /// with no file is not an error.
+    /// it fails to open. The platform removes the files and the write-number record. A path
+    /// with nothing at it is not an error: SQLite's journal files left beside it are removed.
     ///
     /// # Errors
     ///
     /// - `databaseLocked` if the database is open, in this process or another;
     /// - `invalidValue` if the file is not a CairnDB database;
-    /// - `storage` if SQLite fails or a file cannot be removed.
+    /// - `storage` if something is at the path that SQLite cannot open (a file this device may
+    ///   not read and write, or a folder), which is left as it is; or if SQLite fails or a file cannot be
+    ///   removed.
     pub fn delete_database_file(path: &Path, platform: &dyn Platform) -> Result<()> {
+        // Checked first on a connection that cannot write, so that another app's database is
+        // left exactly as it is.
+        crate::database::check_file_is_cairndb(path)?;
         let conn = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
             Ok(conn) => conn,
-            // No file: nothing to delete, but journal files may be left from a crash.
+            // SQLite says the same for no file as for one it may not open, which may be
+            // another app's: the platform tells them apart.
             Err(rusqlite::Error::SqliteFailure(e, _))
                 if e.code == rusqlite::ErrorCode::CannotOpen =>
             {
-                return remove_files(platform, path);
+                if platform.file_exists(path)? {
+                    return Err(cannot_be_opened(&e));
+                }
+                // Nothing to delete, but files a crash left beside it go, so that a new
+                // database made at the path cannot take in an old log.
+                remove_side_files(platform, path)?;
+                // A database made at the path meanwhile may have lost its journal: say so.
+                if platform.file_exists(path)? {
+                    return Err(Error::new(
+                        ErrorKind::Storage,
+                        "a database was made at the path while it was being deleted; close it \
+                         and delete it again",
+                    ));
+                }
+                return Ok(());
             }
             Err(e) => return Err(e.into()),
         };
@@ -108,13 +141,6 @@ impl Database {
         remove_files(platform, path)?;
         platform.remove_write_number(&device)
     }
-}
-
-fn not_cairndb() -> Error {
-    Error::new(
-        ErrorKind::InvalidValue,
-        "the file is not a CairnDB database; it was left as it is",
-    )
 }
 
 /// The device id of the database open on `conn`, which must be a CairnDB database.

@@ -37,9 +37,33 @@ pub struct QueryOptions {
     pub require_index: bool,
     /// Development mode: a query with no usable index gives a [`SlowQuery`] warning.
     pub development: bool,
-    /// Where `slowQuery` warnings go in development mode. With none, they are written to
-    /// standard error.
+    /// Where `slowQuery` warnings go in development mode. With none, they go to the
+    /// platform's logger as `warn` entries with the event `slowQuery`, and are dropped if the
+    /// platform has no logger.
     pub on_slow_query: Option<SlowQueryHandler>,
+}
+
+impl QueryOptions {
+    /// Makes a query with conditions or a sort but no usable index fail with `noIndex`.
+    #[must_use]
+    pub fn with_require_index(mut self, on: bool) -> Self {
+        self.require_index = on;
+        self
+    }
+
+    /// Sets development mode.
+    #[must_use]
+    pub fn with_development(mut self, on: bool) -> Self {
+        self.development = on;
+        self
+    }
+
+    /// Sends `slowQuery` warnings to `handler`.
+    #[must_use]
+    pub fn with_slow_query_handler(mut self, handler: SlowQueryHandler) -> Self {
+        self.on_slow_query = Some(handler);
+        self
+    }
 }
 
 impl fmt::Debug for QueryOptions {
@@ -196,6 +220,9 @@ impl Database {
     /// Checks and compiles `query` for `read` without running it, and gives its SQL, SQLite's
     /// plan and whether an index is usable. It neither fails with `noIndex` nor warns.
     ///
+    /// **Unstable**: for tests and for finding slow queries. The SQL and the plan show how the
+    /// core stores records, so this may change or go in any version, without notice.
+    ///
     /// # Errors
     ///
     /// `invalidQuery`, `invalidValue` and `storage` as [`Database::find`].
@@ -313,7 +340,10 @@ impl Database {
         if let (true, Some(warning)) = (options.development, &prepared.slow) {
             match &options.on_slow_query {
                 Some(handler) => handler(warning),
-                None => eprintln!("cairndb: {warning}"),
+                // The core writes nothing itself: the platform's logger, if any, gets it.
+                None => self.log(crate::log::LogLevel::Warn, "slowQuery", |_| {
+                    warning.to_string()
+                }),
             }
         }
     }

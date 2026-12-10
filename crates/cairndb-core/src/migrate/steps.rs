@@ -18,6 +18,10 @@ pub struct Step {
     pub action: Action,
     /// The step in its resolved form (`spec/storage.md` section 4.3).
     pub(crate) form: Json,
+    /// The step's place in the `migrate` list as written, from 0, for messages to the app. The
+    /// list itself is kept in resolved order, and a step's place in it is what the core stores
+    /// (`spec/migrations.md` section 4.5).
+    pub(crate) written: usize,
 }
 
 /// What a step does.
@@ -452,8 +456,16 @@ pub(crate) fn parse(json: &JsonValue, collection: &str) -> Result<Vec<Step>> {
                 }
             }
         }
-        steps.push(Step { from, action, form });
+        steps.push(Step {
+            from,
+            action,
+            form,
+            written: index,
+        });
     }
+    // Resolved order: the order of the resolved form, which the schema hash covers, so that a
+    // step's place does not change when the list is written in another order.
+    steps.sort_by_cached_key(|step| step.form.to_canonical());
     Ok(steps)
 }
 
@@ -484,8 +496,8 @@ pub(crate) fn check(old: Option<&Schema>, new: &Schema) -> Result<()> {
             |rule: Option<&Rule>| !matches!(rule, Some(Rule::Counter | Rule::Set | Rule::Text));
         let mut outputs = BTreeSet::new();
         let mut deletes = 0;
-        for (index, step) in collection.migrate.iter().enumerate() {
-            let what = format!("{what}, step {index}");
+        for step in &collection.migrate {
+            let what = format!("{what}, step {}", step.written);
             for path in &step.from {
                 let readable = path == &old_collection.primary_key
                     || old_collection.fields.get(path).is_some_and(|f| {

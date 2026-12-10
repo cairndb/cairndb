@@ -1,0 +1,171 @@
+{
+  "id": "clock-001",
+  "description": "A device whose clock reads past the ceiling writes at the ceiling, and a device that takes that write in follows it: its next write sorts later, though its own clock is far behind. A third device that took in the ceiling write early, and the rest only at the end, comes to the same state.",
+  "spec": [
+    "merge-rules.md#32-hybrid-logical-clock",
+    "merge-rules.md#33-write-order"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B",
+    "C"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Green tea"
+      }
+    },
+    {
+      "device": "B",
+      "time": 4611687117939015680,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "sync": [
+        "B",
+        "C"
+      ]
+    },
+    {
+      "check": [
+        "A",
+        "B"
+      ],
+      "expect": {
+        "items": {
+          "r1": {
+            "values": {
+              "id": "r1",
+              "name": "Black tea"
+            },
+            "conflicts": {
+              "name": {
+                "base": "Tea",
+                "versions": [
+                  {
+                    "value": "Green tea",
+                    "device": "A",
+                    "time": 2000
+                  },
+                  {
+                    "value": "Black tea",
+                    "device": "B",
+                    "time": 4611686018427387904
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "A",
+      "time": 3000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Oolong"
+      }
+    },
+    {
+      "device": "B",
+      "time": 4611687117939015680,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Earl Grey"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "sync": [
+        "A",
+        "C"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Earl Grey"
+        },
+        "conflicts": {
+          "name": {
+            "base": "Black tea",
+            "versions": [
+              {
+                "value": "Oolong",
+                "device": "A",
+                "time": 4611686018427387904
+              },
+              {
+                "value": "Earl Grey",
+                "device": "B",
+                "time": 4611686018427387904
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

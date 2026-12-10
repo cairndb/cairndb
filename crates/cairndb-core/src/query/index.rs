@@ -135,7 +135,9 @@ fn op_uses_index(op: &Op) -> bool {
 pub struct SlowQuery {
     /// The collection the query read.
     pub collection: String,
-    /// The fields the query's conditions and sort name, in the order they first appear.
+    /// The fields the query's conditions name, then those only its sort names. A query object
+    /// keeps no key order, so the fields of one object of conditions come in alphabetical
+    /// order; `$and` and `$or` lists keep theirs.
     pub fields: Vec<String>,
     /// An index that would serve the query: equality fields first, then the range field, then
     /// the sort fields. Empty when no index can serve its conditions (such as `$contains`).

@@ -8,7 +8,7 @@
 //!
 //! Run: `cargo bench -p cairndb --bench slow_spots`. See `benches/README.md`.
 
-mod common;
+mod workload;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,7 +18,7 @@ use cairndb::{Database, Schema, Value};
 use criterion::{BatchSize, Bencher, BenchmarkId, Criterion, criterion_group, criterion_main};
 use serde_json::json;
 
-use common::{
+use workload::{
     fill, items_v1, items_v2_with_default, open_memory, plain_fill, plain_open, price_update,
 };
 
@@ -58,7 +58,7 @@ fn record_with_history(n: usize) -> Database {
     let mut db = open_memory(1, &[items_v1("forever")]);
     fill(&mut db, 0, 1);
     for j in 1..n {
-        db.update("items", &common::key(0), &price_update(whole(j)))
+        db.update("items", &workload::key(0), &price_update(whole(j)))
             .expect("updates");
     }
     db
@@ -79,7 +79,7 @@ fn write_with_history(c: &mut Criterion) {
                 window,
                 |db| {
                     next += 1;
-                    db.update("items", &common::key(0), &price_update(whole(next)))
+                    db.update("items", &workload::key(0), &price_update(whole(next)))
                         .expect("updates");
                 },
             );
@@ -104,14 +104,14 @@ fn insert_by_size(c: &mut Criterion) {
                     let mut db = open_memory(1, &[items_v1("forever")]);
                     // One record per transaction, as the timed inserts are.
                     for i in 0..n {
-                        db.insert("items", &common::item(i)).expect("inserts");
+                        db.insert("items", &workload::item(i)).expect("inserts");
                     }
                     db
                 },
                 window,
                 |db| {
                     next += 1;
-                    db.insert("items", &common::item(next)).expect("inserts");
+                    db.insert("items", &workload::item(next)).expect("inserts");
                 },
             );
         });
@@ -127,7 +127,7 @@ fn entries_to_send(c: &mut Criterion) {
     for n in [1_000, 10_000] {
         let mut db = open_memory(1, &[items_v1("forever")]);
         for i in 0..n {
-            db.insert("items", &common::item(i)).expect("inserts");
+            db.insert("items", &workload::item(i)).expect("inserts");
         }
         group.bench_function(BenchmarkId::from_parameter(n), |b| {
             b.iter(|| {
@@ -208,7 +208,7 @@ impl Pair {
 
     fn round(&mut self) {
         self.round += 1;
-        let key = common::key(0);
+        let key = workload::key(0);
         self.a
             .update("items", &key, &price_update(whole(self.round)))
             .expect("updates");
@@ -295,7 +295,7 @@ fn translate_records(c: &mut Criterion) {
                 || {
                     let mut db = open_memory(1, &[people_v1()]);
                     let people: Vec<_> = (0..n).map(|i| person(i, "Ada")).collect();
-                    for chunk in people.chunks(common::FILL_BATCH) {
+                    for chunk in people.chunks(workload::FILL_BATCH) {
                         db.bulk_insert("people", chunk).expect("inserts");
                     }
                     db

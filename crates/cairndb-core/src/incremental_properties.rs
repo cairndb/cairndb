@@ -6,46 +6,18 @@
 //! against the full computation after each write it makes.
 //!
 //! The number of cases and the seed come from `CAIRNDB_INCREMENTAL_CASES` (default 1000) and
-//! `CAIRNDB_PROPERTY_SEED` (default a fixed seed). A failing case prints its own seed;
-//! `CAIRNDB_PROPERTY_CASE=<seed>` runs that case alone.
+//! `CAIRNDB_INCREMENTAL_SEED` (default a fixed seed). A failing case prints its own seed;
+//! `CAIRNDB_INCREMENTAL_CASE=<seed>` runs that case alone.
 
+use crate::test_random as random;
+
+use random::Random;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::json;
 
 use crate::{Database, ErrorKind, Location, Schema, TestPlatform, Value};
-
-/// splitmix64: a small, seeded random source, so a case can be run again from its seed.
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        usize::try_from(self.next() % n as u64).expect("small")
-    }
-
-    fn chance(&mut self, percent: u64) -> bool {
-        self.next() % 100 < percent
-    }
-
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        &items[self.below(items.len())]
-    }
-
-    fn shuffle<T>(&mut self, items: &mut [T]) {
-        for i in (1..items.len()).rev() {
-            items.swap(i, self.below(i + 1));
-        }
-    }
-}
 
 const KEYS: [&str; 2] = ["k1", "k2"];
 const NAMES: [&str; 3] = ["Tea", "Coffee", "Cocoa"];
@@ -372,21 +344,12 @@ fn run_case(seed: u64, reached: &mut Reached) {
 
 #[test]
 fn local_edits_by_the_shortcut_equal_the_full_computation() {
-    if let Some(case) = std::env::var("CAIRNDB_PROPERTY_CASE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-    {
+    if let Some(case) = random::optional_setting("INCREMENTAL", "CASE") {
         run_case(case, &mut Reached::default());
         return;
     }
-    let cases: u64 = std::env::var("CAIRNDB_INCREMENTAL_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1000);
-    let seed: u64 = std::env::var("CAIRNDB_PROPERTY_SEED")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0x1c4e_3e17);
+    let cases: u64 = random::setting("INCREMENTAL", "CASES", 1000);
+    let seed: u64 = random::setting("INCREMENTAL", "SEED", 0x1c4e_3e17);
     let mut seeds = Random(seed);
     let mut reached = Reached::default();
     for _ in 0..cases {

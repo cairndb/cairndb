@@ -34,9 +34,9 @@ export function createDatabase<const C extends CollectionsInput = Record<never, 
 
 /**
  * Deletes a database that is not open: its file, SQLite's files beside it, and its write-number
- * record (`spec/data-model.md` section 2). It does not open it, so a database that cannot be
- * opened can still be deleted. A path with no database is nothing to delete. To delete an open
- * database, use its `deleteDatabase` method.
+ * record (`spec/data-model.md` section 2). It does not open it as a database, so a database that
+ * fails to open can still be deleted. A path with nothing at it is nothing to delete; files
+ * SQLite left beside it are removed. To delete an open database, use its `deleteDatabase` method.
  *
  * ```ts
  * await deleteDatabase({ name: "shop", path: "shop.cairndb" });
@@ -44,6 +44,8 @@ export function createDatabase<const C extends CollectionsInput = Record<never, 
  *
  * @throws {DatabaseLockedError} if the database is open, in this process or another.
  * @throws {InvalidValueError} if the file is not a CairnDB database; it is left as it is.
+ * @throws {StorageError} if something at the path cannot be opened, such as a file this user may
+ *   not read and write, or a folder; it is left as it is.
  */
 export function deleteDatabase(options: DeleteDatabaseOptions): Promise<void> {
   return removeDatabase(options, nodeConnector, "memory");

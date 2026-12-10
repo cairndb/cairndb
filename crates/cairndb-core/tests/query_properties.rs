@@ -10,6 +10,11 @@
     reason = "short names for compared pairs; test sizes are small"
 )]
 
+// The random source is shared with the property tests inside the crate.
+#[path = "../src/test_random.rs"]
+mod random;
+
+use random::Random;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,31 +24,6 @@ use cairndb_core::{
     Value,
 };
 use serde_json::{Value as Json, json};
-
-/// A small random generator (`SplitMix64`), so the test needs no dependency.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        usize::try_from(self.next() % n as u64).expect("small")
-    }
-
-    fn chance(&mut self, percent: u64) -> bool {
-        self.next() % 100 < percent
-    }
-
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        &items[self.below(items.len())]
-    }
-}
 
 const SCHEMA: &str = r#"{"version": 1, "collections": {"items": {
     "primaryKey": "id",
@@ -131,7 +111,7 @@ const DATES: [i64; 4] = [0, 1_700_000_000_000, 1_700_000_000_001, -5];
 const BYTES: [&[u8]; 6] = [&[], &[0], &[0, 1], &[1], &[255], &[0, 0]];
 const UNITS: [i64; 7] = [0, 1, -1, 1250, -1250, 100, 99_999];
 
-fn random_value(rng: &mut Rng, ty: Ty) -> Value {
+fn random_value(rng: &mut Random, ty: Ty) -> Value {
     match ty {
         Ty::Key => Value::from(*rng.pick(&KEYS)),
         Ty::Str => Value::from(*rng.pick(&STRINGS)),
@@ -160,7 +140,7 @@ fn query_json(value: &Value) -> Json {
 
 /// Writes random records: inserts, updates that set or unset fields, counter additions, set
 /// changes and deletes.
-fn fill(db: &mut Database, platform: &TestPlatform, rng: &mut Rng) {
+fn fill(db: &mut Database, platform: &TestPlatform, rng: &mut Random) {
     let mut time = 1000;
     for _ in 0..60 {
         time += 10;
@@ -213,11 +193,47 @@ fn fill(db: &mut Database, platform: &TestPlatform, rng: &mut Rng) {
     }
 }
 
+/// A database filled by random writes, its own and those of a second device writing at the
+/// same time, so that records have conflicts and delete conflicts, which queries read too.
+fn filled(schema: &Schema, round: u64, rng: &mut Random) -> Database {
+    let device = |seed: u64, byte: u8| {
+        let platform = Arc::new(TestPlatform::new(1000, seed).with_device_byte(byte));
+        let db = Database::open(
+            Location::Memory,
+            "props",
+            std::slice::from_ref(schema),
+            Box::new(Arc::clone(&platform)),
+        )
+        .expect("open");
+        (db, platform)
+    };
+    let (mut db, platform) = device(round + 1, 0x01);
+    let (mut other, other_platform) = device(round + 101, 0xff);
+    fill(&mut db, &platform, rng);
+    send(&db, &mut other);
+    fill(&mut db, &platform, rng);
+    fill(&mut other, &other_platform, rng);
+    send(&other, &mut db);
+    db
+}
+
+/// Gives `to` every write of `from` it lacks.
+fn send(from: &Database, to: &mut Database) {
+    let entries = from
+        .entries_since(&to.version_vector().expect("vector"))
+        .expect("entries");
+    let report = to.apply(&entries).expect("apply");
+    assert!(
+        report.refused.is_empty() && report.held_back == 0,
+        "{report:?}"
+    );
+}
+
 // ---- Random queries ----
 
-fn random_field_cond(rng: &mut Rng) -> (String, Json) {
+fn random_field_cond(rng: &mut Random) -> (String, Json) {
     let (path, ty) = *rng.pick(&FIELDS);
-    let value = |rng: &mut Rng| query_json(&random_value(rng, ty));
+    let value = |rng: &mut Random| query_json(&random_value(rng, ty));
     let op: Json = match ty {
         Ty::Set | Ty::Arr => match rng.below(3) {
             0 => json!({ "$exists": rng.chance(50) }),
@@ -251,7 +267,7 @@ fn random_field_cond(rng: &mut Rng) -> (String, Json) {
     (path.to_owned(), op)
 }
 
-fn random_where(rng: &mut Rng, depth: usize) -> Json {
+fn random_where(rng: &mut Random, depth: usize) -> Json {
     let mut object = serde_json::Map::new();
     for _ in 0..rng.below(3) {
         let choice = if depth >= 3 { 0 } else { rng.below(6) };
@@ -280,7 +296,7 @@ fn random_where(rng: &mut Rng, depth: usize) -> Json {
     Json::Object(object)
 }
 
-fn random_query(rng: &mut Rng, records: &[Record]) -> Json {
+fn random_query(rng: &mut Random, records: &[Record]) -> Json {
     let mut query = serde_json::Map::new();
     if rng.chance(85) {
         query.insert("where".into(), random_where(rng, 0));
@@ -616,28 +632,18 @@ fn selected(record: &Record, select: &[&str]) -> BTreeMap<String, Value> {
 
 #[test]
 fn random_queries_agree_with_the_evaluator() {
-    let seed = std::env::var("CAIRNDB_QUERY_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(20_261_209_u64);
-    let mut rng = Rng(seed);
+    let seed = random::setting("QUERY", "SEED", 20_261_209_u64);
+    let mut rng = Random(seed);
     let schema = Schema::parse(SCHEMA).expect("the test schema");
-    let (mut queries, mut nonempty, mut usable) = (0, 0, 0);
+    let (mut queries, mut nonempty, mut usable, mut in_conflict) = (0, 0, 0, 0);
     for round in 0..8 {
-        let platform = Arc::new(TestPlatform::new(1000, round + 1));
-        let mut db = Database::open(
-            Location::Memory,
-            "props",
-            std::slice::from_ref(&schema),
-            Box::new(Arc::clone(&platform)),
-        )
-        .expect("open");
-        fill(&mut db, &platform, &mut rng);
+        let db = filled(&schema, round, &mut rng);
         // The evaluator reads records with `get`, so the two read paths check each other.
         let records: Vec<Record> = KEYS
             .iter()
             .filter_map(|key| db.get("items", key).expect("get"))
             .collect();
+        in_conflict += records.iter().filter(|r| r.in_conflict).count();
         let all = db.find("items", &Query::default()).expect("find all");
         let mut sorted = records.clone();
         sorted.sort_by(|a, b| a.key.as_bytes().cmp(b.key.as_bytes()));
@@ -707,8 +713,11 @@ fn random_queries_agree_with_the_evaluator() {
             usable += usize::from(explained.index_usable);
         }
     }
-    println!("{queries} random queries, {nonempty} with results, {usable} with a usable index");
+    println!(
+        "{queries} random queries, {nonempty} with results, {usable} with a usable index; {in_conflict} records in conflict"
+    );
     assert!(nonempty > queries / 4, "too few queries match anything");
+    assert!(in_conflict > 0, "no record was in conflict");
 }
 
 #[test]
@@ -721,7 +730,7 @@ fn every_operator_on_every_type_is_checked() {
         Box::new(TestPlatform::new(1000, 1)),
     )
     .unwrap();
-    let mut rng = Rng(7);
+    let mut rng = Random(7);
     for (path, ty) in FIELDS {
         let value = query_json(&random_value(&mut rng, ty));
         for op in [

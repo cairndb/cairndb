@@ -48,7 +48,7 @@ In Node, it is the file, and the device folder if `createDatabase` was given one
 ```ts file=samples/run/node.ts region=delete-closed
 ```
 
-A database that is open anywhere, in this tab or process too, cannot be deleted this way: use `db.deleteDatabase()` on an open one. Deleting it fails with [`databaseLocked`](../generated/errors.md#database-locked), and nothing is deleted. Deleting a location that holds no database succeeds and does nothing. Deleting fails with [`invalidValue`](../generated/errors.md#invalid-value), changing nothing, when the location is wrong: in Node, a file that is not a CairnDB database, or `storage: "file"` with no `path`; in browsers, `storage: "file"`.
+A database that is open anywhere, in this tab or process too, cannot be deleted this way: use `db.deleteDatabase()` on an open one. Deleting it fails with [`databaseLocked`](../generated/errors.md#database-locked), and nothing is deleted. Deleting a location that holds nothing succeeds; files SQLite left beside it are removed. Deleting fails with [`storage`](../generated/errors.md#storage), changing nothing, when something at the location cannot be opened at all: in Node, a file this user may not read and write, or a folder. Deleting fails with [`invalidValue`](../generated/errors.md#invalid-value), changing nothing, when the location is wrong: in Node, a file that is not a CairnDB database, or `storage: "file"` with no `path`; in browsers, `storage: "file"`.
 
 ## Copy or restore a database file
 

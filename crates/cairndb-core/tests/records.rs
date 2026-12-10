@@ -153,13 +153,13 @@ fn unset_fields_are_left_out_and_counters_and_sets_always_read() {
     let (mut db, _) = open_full();
     db.insert(
         "items",
-        &record(&json!({ "id": "r1", "name": "Tea", "qty": null })),
+        &record(&json!({ "id": "r1", "name": "Tea", "price": null })),
     )
     .unwrap();
     let got = values(&db, "r1").unwrap();
     assert_eq!(
         got.keys().collect::<Vec<_>>(),
-        ["id", "money", "name", "stock", "tags"]
+        ["id", "money", "name", "qty", "stock", "tags"]
     );
     assert_eq!(got["tags"], Value::Array(vec![]));
     assert_eq!(
@@ -883,6 +883,12 @@ impl Platform for FailingPlatform {
         self.0
             .compare_and_set_write_number(device, expected, number)
     }
+    fn remove_file(&self, path: &std::path::Path) -> cairndb_core::Result<()> {
+        self.0.remove_file(path)
+    }
+    fn file_exists(&self, path: &std::path::Path) -> cairndb_core::Result<bool> {
+        self.0.file_exists(path)
+    }
 }
 
 #[test]
@@ -1334,4 +1340,68 @@ fn a_newer_database_is_schema_too_old_before_any_hash_is_compared() {
         Box::new(Arc::clone(&platform)),
     );
     assert_eq!(kind(result), ErrorKind::SchemaTooOld);
+}
+
+#[test]
+fn null_in_an_insert_is_the_same_as_leaving_the_field_out() {
+    let (mut db, _) = open(&[items_schema(
+        1,
+        &json!({
+            "id": { "type": "string" },
+            "qty": { "type": "integer", "default": 1 },
+            "size": { "type": "integer", "default": 3, "required": true }
+        }),
+    )]);
+    db.insert(
+        "items",
+        &record(&json!({ "id": "a", "qty": null, "size": null })),
+    )
+    .expect("a required field with a default takes it");
+    db.insert("items", &record(&json!({ "id": "b" })))
+        .expect("inserts");
+    assert_eq!(
+        values(&db, "a"),
+        values(&db, "b").map(|mut v| {
+            v.insert("id".to_owned(), Value::from("a"));
+            v
+        })
+    );
+    assert_eq!(values(&db, "a").expect("exists")["qty"], Value::Integer(1));
+}
+
+#[test]
+fn a_transaction_larger_than_other_devices_take_in_is_refused_when_written() {
+    let (mut db, platform) = open_full();
+    let device = db.device_id();
+    // Five names of 1 MiB each: every value fits its field, the transaction does not fit.
+    let big = "x".repeat(1 << 20);
+    let error = db
+        .write(|tx| {
+            for n in 0..5 {
+                tx.insert(
+                    "items",
+                    &record(&json!({ "id": format!("r{n}"), "name": big })),
+                )?;
+            }
+            Ok(())
+        })
+        .expect_err("too large");
+    assert_eq!(error.kind(), ErrorKind::InvalidValue);
+    assert!(values(&db, "r0").is_none());
+    // Nothing of it was recorded: the next write keeps the device id and its numbers.
+    db.insert("items", &record(&json!({ "id": "small", "name": "Tea" })))
+        .expect("inserts");
+    assert_eq!(db.device_id(), device);
+    assert_eq!(platform.load_write_number(&device).expect("reads"), Some(1));
+    // Three of them fit.
+    db.write(|tx| {
+        for n in 0..3 {
+            tx.insert(
+                "items",
+                &record(&json!({ "id": format!("r{n}"), "name": big })),
+            )?;
+        }
+        Ok(())
+    })
+    .expect("fits");
 }

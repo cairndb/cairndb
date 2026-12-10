@@ -56,6 +56,32 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
+    /// Every kind, in the order they are declared here, so that a binding can build its own
+    /// list of names, hints and anchors from the core instead of copying it. A slice, so that
+    /// a new kind changes no public type.
+    pub const ALL: &'static [Self] = &[
+        Self::FormatTooNew,
+        Self::SchemaTooOld,
+        Self::InvalidSchema,
+        Self::SchemaChangeNotAllowed,
+        Self::InvalidValue,
+        Self::Required,
+        Self::Exists,
+        Self::NotFound,
+        Self::CounterOverflow,
+        Self::NotSupported,
+        Self::Storage,
+        Self::NoConflict,
+        Self::SchemaMismatch,
+        Self::InvalidEncoding,
+        Self::WriteIdReused,
+        Self::InvalidQuery,
+        Self::NoIndex,
+        Self::MigrationFailed,
+        Self::StorageFull,
+        Self::DatabaseLocked,
+    ];
+
     /// The error's name as the spec writes it, such as `invalidValue`.
     #[must_use]
     pub fn name(self) -> &'static str {
@@ -222,9 +248,10 @@ impl From<rusqlite::Error> for Error {
             // Disk full, or the page limit reached: SQLite rolls the statement back, and the
             // caller rolls back the transaction (`spec/storage.md` section 4.8).
             Some(rusqlite::ErrorCode::DiskFull) => ErrorKind::StorageFull,
-            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
-                ErrorKind::DatabaseLocked
-            }
+            // Another connection holds the database. `SQLITE_LOCKED` is a conflict inside one
+            // connection (a table in use by a statement still running): a bug, not another
+            // connection, so it stays `storage`.
+            Some(rusqlite::ErrorCode::DatabaseBusy) => ErrorKind::DatabaseLocked,
             _ => ErrorKind::Storage,
         };
         Self::new(kind, format!("SQLite: {error}"))
@@ -241,7 +268,57 @@ pub(crate) fn err<T>(kind: ErrorKind, message: impl Into<String>) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::ErrorKind;
+    use super::{Error, ErrorKind};
+
+    #[test]
+    fn all_lists_every_kind_once() {
+        let names: std::collections::BTreeSet<&str> =
+            ErrorKind::ALL.iter().map(|k| k.name()).collect();
+        assert_eq!(names.len(), ErrorKind::ALL.len());
+        // Every kind has its place in `ALL`: a kind added to the enum but not to `ALL` fails
+        // to compile here (no wildcard arm), or fails the check below.
+        let place = |kind: ErrorKind| match kind {
+            ErrorKind::FormatTooNew => 0,
+            ErrorKind::SchemaTooOld => 1,
+            ErrorKind::InvalidSchema => 2,
+            ErrorKind::SchemaChangeNotAllowed => 3,
+            ErrorKind::InvalidValue => 4,
+            ErrorKind::Required => 5,
+            ErrorKind::Exists => 6,
+            ErrorKind::NotFound => 7,
+            ErrorKind::CounterOverflow => 8,
+            ErrorKind::NotSupported => 9,
+            ErrorKind::Storage => 10,
+            ErrorKind::NoConflict => 11,
+            ErrorKind::SchemaMismatch => 12,
+            ErrorKind::InvalidEncoding => 13,
+            ErrorKind::WriteIdReused => 14,
+            ErrorKind::InvalidQuery => 15,
+            ErrorKind::NoIndex => 16,
+            ErrorKind::MigrationFailed => 17,
+            ErrorKind::StorageFull => 18,
+            ErrorKind::DatabaseLocked => 19,
+        };
+        let places: Vec<usize> = ErrorKind::ALL.iter().map(|k| place(*k)).collect();
+        assert_eq!(places, (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn only_another_connection_is_databaselocked() {
+        let sqlite = |code: i32| {
+            Error::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+            .kind()
+        };
+        assert_eq!(
+            sqlite(rusqlite::ffi::SQLITE_BUSY),
+            ErrorKind::DatabaseLocked
+        );
+        assert_eq!(sqlite(rusqlite::ffi::SQLITE_LOCKED), ErrorKind::Storage);
+        assert_eq!(sqlite(rusqlite::ffi::SQLITE_FULL), ErrorKind::StorageFull);
+    }
 
     #[test]
     fn every_error_has_a_hint_and_an_anchor() {

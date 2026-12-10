@@ -7,7 +7,7 @@ What CairnDB costs beside plain SQLite doing the same work, as [ADR 0006](../../
 | [`compare.rs`](compare.rs) | Writes, receiving another device's transactions, queries and a live query update, each beside plain SQLite. Files on disk. |
 | [`slow_spots.rs`](slow_spots.rs) | Costs that grow: a write as its record's history grows, a commit as the log grows, listing transactions for another device, a schema move, concurrent writes on one record, migrations. In memory, so the numbers are the core's own work. |
 | [`size.rs`](size.rs) | Size on disk of 100,000 records. Prints a table; not a criterion benchmark. |
-| [`common/`](common/) | The schema, records and plain SQLite table they share. |
+| [`workload/`](workload/) | The workload they share: the schema, records, databases and plain SQLite table. |
 
 ## Running them
 

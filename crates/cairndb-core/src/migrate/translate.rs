@@ -755,6 +755,26 @@ pub(crate) fn write_rows(
     replace_rows(db, view, key, derived, Rows::InUse { reported })
 }
 
+/// A step's place in its collection's `migrate` list as the app wrote it, from its place in
+/// resolved order, which the database stores (`spec/migrations.md` sections 4.4 and 4.5).
+/// The app knows its steps by the place as written.
+pub(crate) fn written_step(
+    db: &Database,
+    version: u32,
+    collection: CollectionId,
+    step: u32,
+) -> Result<u32> {
+    db.view_at(version, collection)
+        .and_then(|v| v.def.migrate.get(step as usize).map(|s| s.written))
+        .and_then(|w| u32::try_from(w).ok())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Storage,
+                format!("a migration failure at a step version {version} does not have"),
+            )
+        })
+}
+
 /// Writes a record's rows as `rows` says.
 pub(crate) fn replace_rows(
     db: &Database,
@@ -833,11 +853,12 @@ pub(crate) fn replace_rows(
                 .query_row("SELECT id FROM cairn_devices WHERE dev = ?1", [dev], |r| {
                     r.get(0)
                 })?;
+        let written = written_step(db, version, view.id, step)?;
         db.report_migration_failure(MigrationFailure {
             version,
             collection: view.name.to_owned(),
             key: key.to_owned(),
-            step,
+            step: written,
             write: WriteId {
                 device: device
                     .try_into()

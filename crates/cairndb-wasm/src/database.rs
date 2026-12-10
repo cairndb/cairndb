@@ -1329,12 +1329,14 @@ impl std::io::Read for Chunks {
 }
 
 /// Deletes the database file at `path` without opening it, with its write-number record in the
-/// file `recordPath` (or none). A path with no file is nothing to delete.
+/// file `recordPath` (or none). A path with nothing at it is nothing to delete; files SQLite
+/// left beside it are removed.
 ///
 /// # Errors
 ///
 /// `databaseLocked` if the database is open, `invalidValue` if the file is not a CairnDB
-/// database, `storage`.
+/// database, `storage` if something at the path cannot be opened (it is left as it is) or a
+/// file cannot be removed.
 #[wasm_bindgen(js_name = deleteDatabaseFile)]
 #[allow(
     clippy::needless_pass_by_value,

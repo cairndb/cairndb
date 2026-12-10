@@ -13,8 +13,9 @@
 //!   update, else exactly one update, equal to the step's; every update must differ from the one
 //!   before it, its changes must turn the previous result into it, and the last result
 //!   delivered must equal a fresh run of the query.
-//! - `text` fields are not supported yet (decision 24). The products dataset has one, read only
-//!   through `$contains`; the runner declares it a `string`, which queries the same way.
+//! - `text` fields are not offered yet (`spec/data-model.md` section 6.2). The products
+//!   dataset has one, read only through `$contains`; the runner declares it a `string`, which
+//!   queries the same way.
 
 #![allow(
     clippy::too_many_lines,

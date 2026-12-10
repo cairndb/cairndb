@@ -20,6 +20,7 @@ const MAX_INDEX_FIELDS: usize = 8;
 
 /// A field's type (`spec/data-model.md` section 6.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FieldType {
     /// Unicode text.
     String,

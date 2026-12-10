@@ -1,6 +1,6 @@
 [package]
 name = "cairndb"
-description = "A local-first database: records stay on the device and sync with merge rules per field."
+description = "A local-first database: records stay on the device and merge with a rule per field; sync between devices is planned."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 # Re-exports `TestPlatform`, a platform for tests whose random bytes are not secure.
-test-platform = []
+test-platform = ["cairndb-core/test-platform"]
 
 [dependencies]
 cairndb-core.workspace = true
@@ -21,6 +21,8 @@ getrandom.workspace = true
 # The benchmarks: CairnDB beside plain SQLite doing the same work, and the slow spots
 # (benches/README.md). Plain SQLite is the same bundled build the core uses.
 [dev-dependencies]
+# The benchmarks use the facade's TestPlatform.
+cairndb = { path = ".", features = ["test-platform"] }
 criterion.workspace = true
 rusqlite = { workspace = true, features = ["bundled"] }
 serde_json.workspace = true

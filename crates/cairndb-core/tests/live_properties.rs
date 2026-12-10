@@ -1,5 +1,5 @@
 //! A property test of live queries (`spec/query.md` section 11): random transactions on two
-//! devices, with random live queries on both.
+//! devices, with random live queries on both, over plain and nested object fields.
 //!
 //! After every step (a transaction, a failed transaction, or receiving the other device's
 //! entries) each subscriber must have received at most one update; each update must differ
@@ -16,6 +16,11 @@
     reason = "random numbers below 10 become values"
 )]
 
+// The random source is shared with the property tests inside the crate.
+#[path = "../src/test_random.rs"]
+mod random;
+
+use random::Random;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -26,33 +31,22 @@ use cairndb_core::{
 };
 use serde_json::{Value as Json, json};
 
-/// `SplitMix64`: small, and the same on every machine.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        usize::try_from(self.next() % n as u64).expect("small")
-    }
-
-    fn chance(&mut self, percent: usize) -> bool {
-        self.below(100) < percent
-    }
-
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        &items[self.below(items.len())]
-    }
-}
-
 const KEYS: [&str; 8] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"];
 const CATEGORIES: [&str; 3] = ["a", "b", "c"];
+
+const COLOURS: [&str; 2] = ["red", "blue"];
+
+/// A value of the nested object `box`, with one or both of its fields.
+fn random_box(rng: &mut Random) -> Value {
+    let mut fields = BTreeMap::new();
+    if rng.chance(70) {
+        fields.insert("size".to_owned(), Value::Integer(rng.below(3) as i64));
+    }
+    if rng.chance(70) {
+        fields.insert("colour".to_owned(), Value::from(*rng.pick(&COLOURS)));
+    }
+    Value::Object(fields)
+}
 
 const DELETE_RULES: [&str; 3] = ["keepBoth", "editWins", "deleteWins"];
 
@@ -67,7 +61,11 @@ fn schema(version: u32, on_delete: &str) -> Schema {
             "n": { "type": "integer", "conflicts": "lastWins" },
             "price": { "type": "number" },
             "stock": { "type": "counter" },
-            "tags": { "type": "array", "items": "string", "conflicts": "set" }
+            "tags": { "type": "array", "items": "string", "conflicts": "set" },
+            "box": { "type": "object", "fields": {
+                "size": { "type": "integer" },
+                "colour": { "type": "string" }
+            } }
         },
         "indexes": [["cat", "n"]]
     } } }))
@@ -92,20 +90,22 @@ fn open(letter: u8, seed: u64, v1: &Schema) -> Device {
 }
 
 /// A random condition on one field.
-fn condition(rng: &mut Rng) -> Json {
-    match rng.below(7) {
+fn condition(rng: &mut Random) -> Json {
+    match rng.below(9) {
         0 => json!({ "cat": rng.pick(&CATEGORIES) }),
         1 => json!({ "cat": { "$in": [rng.pick(&CATEGORIES), rng.pick(&CATEGORIES)] } }),
         2 => json!({ "n": { "$gte": rng.below(5) } }),
         3 => json!({ "price": { "$lt": rng.below(10) } }),
         4 => json!({ "tags": { "$has": rng.pick(&["x", "y"]) } }),
         5 => json!({ "stock": { "$gt": 0 } }),
+        6 => json!({ "box.size": { "$gte": rng.below(3) } }),
+        7 => json!({ "box.colour": rng.pick(&COLOURS) }),
         _ => json!({ "$not": { "cat": rng.pick(&CATEGORIES) } }),
     }
 }
 
 /// A random read and query.
-fn live_query(rng: &mut Rng) -> (Read, Json) {
+fn live_query(rng: &mut Random) -> (Read, Json) {
     let read = *rng.pick(&[Read::Find, Read::Find, Read::FindOne, Read::Count]);
     let mut query = serde_json::Map::new();
     if rng.chance(70) {
@@ -124,7 +124,7 @@ fn live_query(rng: &mut Rng) -> (Read, Json) {
     }
     if read != Read::Count {
         if rng.chance(70) {
-            let field = rng.pick(&["n", "price", "cat", "stock"]);
+            let field = rng.pick(&["n", "price", "cat", "stock", "box.size"]);
             let order = rng.pick(&["asc", "desc"]);
             query.insert("sort".into(), json!([{ *field: order }]));
         }
@@ -135,7 +135,7 @@ fn live_query(rng: &mut Rng) -> (Read, Json) {
             query.insert("skip".into(), Json::from(rng.below(2)));
         }
         if rng.chance(40) {
-            let mut fields: Vec<&str> = ["cat", "n", "price", "stock", "tags"]
+            let mut fields: Vec<&str> = ["cat", "n", "price", "stock", "tags", "box", "box.colour"]
                 .into_iter()
                 .filter(|_| rng.chance(40))
                 .collect();
@@ -162,7 +162,7 @@ enum Write {
 /// A random write, chosen by whether its record exists before the transaction, so that most
 /// transactions commit. One in ten writes is chosen to fail (an insert of a key in use or a
 /// write to a missing record), which rolls its whole transaction back.
-fn random_write(rng: &mut Rng, db: &Database) -> Write {
+fn random_write(rng: &mut Random, db: &Database) -> Write {
     let key = *rng.pick(&KEYS);
     let exists = db.get("items", key).expect("reads").is_some();
     let insert = if rng.chance(10) { exists } else { !exists };
@@ -175,15 +175,22 @@ fn random_write(rng: &mut Rng, db: &Database) -> Write {
         if rng.chance(70) {
             values.insert("price".into(), Value::Number(rng.below(10) as f64));
         }
+        if rng.chance(50) {
+            values.insert("box".into(), random_box(rng));
+        }
         return Write::Insert(values);
     }
     match rng.below(10) {
         0..=5 => {
-            let (field, value) = match rng.below(4) {
+            let (field, value) = match rng.below(8) {
                 0 => ("cat", Value::from(*rng.pick(&CATEGORIES))),
                 1 => ("n", Value::Integer(rng.below(5) as i64)),
                 2 => ("price", Value::Number(rng.below(10) as f64)),
-                _ => ("price", Value::Null),
+                3 => ("price", Value::Null),
+                4 => ("box.size", Value::Integer(rng.below(3) as i64)),
+                5 => ("box.colour", Value::from(*rng.pick(&COLOURS))),
+                6 => ("box", random_box(rng)),
+                _ => ("box", Value::Null),
             };
             Write::Update(key, BTreeMap::from([(field.to_owned(), value)]))
         }
@@ -313,7 +320,7 @@ fn check(live: &mut Live, db: &Database, tally: &mut Tally, at: &str) {
 }
 
 fn run_case(seed: u64, tally: &mut Tally) {
-    let mut rng = Rng(seed);
+    let mut rng = Random(seed);
     // Each case has its own delete rules, and a device may move to version 2 part way, where
     // the rule can differ: then a local edit can decide an open delete differently.
     let v1 = schema(1, rng.pick(&DELETE_RULES));
@@ -377,14 +384,8 @@ fn run_case(seed: u64, tally: &mut Tally) {
 
 #[test]
 fn live_results_equal_fresh_runs_after_every_transaction() {
-    let cases: u64 = std::env::var("CAIRNDB_LIVE_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(200);
-    let seed: u64 = std::env::var("CAIRNDB_LIVE_SEED")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20_261_209);
+    let cases: u64 = random::setting("LIVE", "CASES", 200);
+    let seed: u64 = random::setting("LIVE", "SEED", 20_261_209);
     let mut tally = Tally::default();
     for case in 0..cases {
         run_case(seed.wrapping_add(case), &mut tally);

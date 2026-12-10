@@ -1,0 +1,99 @@
+{
+  "id": "custom-003",
+  "description": "A custom rule that fails: the field is treated as keepBoth, a conflict showing the later value.",
+  "spec": [
+    "merge-rules.md#56-custom"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number",
+            "conflicts": "custom:test.fail"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "price": 3
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "price": 5
+      }
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "price": 4
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "price": 4
+        },
+        "conflicts": {
+          "price": {
+            "base": 3,
+            "versions": [
+              {
+                "value": 5,
+                "device": "A",
+                "time": 2000
+              },
+              {
+                "value": 4,
+                "device": "B",
+                "time": 2100
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

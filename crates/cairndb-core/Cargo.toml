@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# `TestPlatform`: a platform for tests, whose clock the test sets and whose random bytes are not
+# secure. Off by default, so that an app cannot use it by mistake.
+test-platform = []
+
 [dependencies]
 sha2.workspace = true
 serde_json.workspace = true
@@ -21,6 +26,8 @@ rusqlite = { workspace = true, features = ["ffi-sqlite-wasm-rs"] }
 
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["bundled"] }
+# The crate's own tests use `TestPlatform`.
+cairndb-core = { path = ".", features = ["test-platform"] }
 
 [lints]
 workspace = true

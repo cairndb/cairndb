@@ -6,7 +6,8 @@ use std::fmt;
 /// A value of a field, as the app writes and reads it.
 ///
 /// Records are maps from field name to value, with nested objects as [`Value::Object`].
-/// [`Value::Null`] means "no value": writing it unsets a field.
+/// [`Value::Null`] means "no value": an update that writes it unsets a field, and an insert
+/// that gives it is the same as one that leaves the field out, so the field gets its default.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     /// No value.
@@ -208,6 +209,7 @@ impl fmt::Display for Decimal {
 
 /// A record as read: its primary key and the values of its fields that have one.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Record {
     /// The primary key.
     pub key: String,

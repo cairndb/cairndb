@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use cairndb::TestPlatform;
 use cairndb::{Database, Location, Schema, SystemPlatform, Value};
-use cairndb_core::TestPlatform;
 use rusqlite::{Connection, params};
 use serde_json::{Value as Json, json};
 

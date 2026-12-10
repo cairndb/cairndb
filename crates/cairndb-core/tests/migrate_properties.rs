@@ -6,9 +6,14 @@
 //! translations included, equal a fresh translation of its log.
 //!
 //! The number of cases and the seed come from `CAIRNDB_MIGRATE_CASES` (default 1000) and
-//! `CAIRNDB_PROPERTY_SEED` (default a fixed seed). A failing case prints its own seed;
-//! `CAIRNDB_PROPERTY_CASE=<seed>` runs that case alone.
+//! `CAIRNDB_MIGRATE_SEED` (default a fixed seed). A failing case prints its own seed;
+//! `CAIRNDB_MIGRATE_CASE=<seed>` runs that case alone.
 
+// The random source is shared with the property tests inside the crate.
+#[path = "../src/test_random.rs"]
+mod random;
+
+use random::Random;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -17,37 +22,6 @@ use cairndb_core::{
     Database, ErrorKind, Location, Migrations, OpenOptions, Schema, TestPlatform, Value,
 };
 use serde_json::json;
-
-/// splitmix64, as in the merge property test.
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        usize::try_from(self.next() % n as u64).expect("small")
-    }
-
-    fn chance(&mut self, percent: u64) -> bool {
-        self.next() % 100 < percent
-    }
-
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        &items[self.below(items.len())]
-    }
-
-    fn shuffle<T>(&mut self, items: &mut [T]) {
-        for i in (1..items.len()).rev() {
-            items.swap(i, self.below(i + 1));
-        }
-    }
-}
 
 const KEYS: [&str; 2] = ["k1", "k2"];
 const WORDS: [&str; 4] = ["Ada", "Bo", "Fail", "Cy"];
@@ -396,21 +370,12 @@ fn run_case(seed: u64, reached: &mut Reached) {
 
 #[test]
 fn devices_that_hold_the_same_writes_translate_them_the_same() {
-    if let Some(case) = std::env::var("CAIRNDB_PROPERTY_CASE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-    {
+    if let Some(case) = random::optional_setting("MIGRATE", "CASE") {
         run_case(case, &mut Reached::default());
         return;
     }
-    let cases: u64 = std::env::var("CAIRNDB_MIGRATE_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1000);
-    let seed: u64 = std::env::var("CAIRNDB_PROPERTY_SEED")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0x00ca_1d0b);
+    let cases: u64 = random::setting("MIGRATE", "CASES", 1000);
+    let seed: u64 = random::setting("MIGRATE", "SEED", 0x00ca_1d0b);
     let mut seeds = Random(seed);
     let mut reached = Reached::default();
     for _ in 0..cases {

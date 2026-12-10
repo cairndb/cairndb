@@ -215,6 +215,127 @@ fn received_entries_are_checked() {
     let again = b.db.apply(std::slice::from_ref(&entry)).expect("applies");
     assert_eq!((again.already_held, again.refused.len()), (1, 0));
     assert_eq!(name(&b.db, "r1"), Some(Value::from("Tea")));
+    // A later transaction with a gap before it is refused too, not held back.
+    for tea in ["Black tea", "White tea"] {
+        a.db.update("items", "r1", &record(&json!({ "name": tea })))
+            .expect("update");
+    }
+    let after_gap = entries(&a, &b).pop().expect("an entry");
+    assert_eq!(
+        refused(&mut b.db, after_gap),
+        Some(ErrorKind::WriteIdReused)
+    );
+}
+
+#[test]
+fn a_reused_write_id_is_refused_even_when_it_saw_writes_this_device_lacks() {
+    let s = items(1, &json!({}));
+    let mut a = open(b'A', std::slice::from_ref(&s));
+    // A copy of A, under the same id, that took in a write of C first.
+    let mut copy = open(b'A', std::slice::from_ref(&s));
+    let mut c = open(b'C', std::slice::from_ref(&s));
+    let mut b = open(b'B', &[s]);
+    a.db.insert("items", &record(&json!({ "id": "r1", "name": "Tea" })))
+        .expect("insert");
+    send(&a, &mut b);
+    a.db.update("items", "r1", &record(&json!({ "name": "Green tea" })))
+        .expect("update");
+    let later = entries(&a, &b).remove(0);
+    c.db.insert("items", &record(&json!({ "id": "c1", "name": "Tea" })))
+        .expect("insert");
+    send(&c, &mut copy);
+    copy.db
+        .insert("items", &record(&json!({ "id": "x1", "name": "Tea" })))
+        .expect("insert");
+    // The copy's write 1 saw C's write, which B lacks; A's write 2 follows the write 1 B holds.
+    let reused = copy
+        .db
+        .entries_since(&BTreeMap::from([(c.db.device_id(), 1)]))
+        .expect("entries")
+        .remove(0);
+    let report = b.db.apply(&[reused, later]).expect("applies");
+    assert_eq!((report.applied, report.held_back), (0, 0), "{report:?}");
+    let kinds: Vec<ErrorKind> = report.refused.iter().map(|(_, e)| e.kind()).collect();
+    assert_eq!(kinds, [ErrorKind::WriteIdReused, ErrorKind::WriteIdReused]);
+}
+
+#[test]
+fn entries_woken_together_are_tried_in_write_number_order_whatever_the_lists_order() {
+    let s = items(1, &json!({}));
+    let mut a = open(b'A', std::slice::from_ref(&s));
+    // A copy of A, under the same id, whose write 5 is not A's.
+    let mut copy = open(b'A', std::slice::from_ref(&s));
+    for (device, prefix) in [(&mut a, "a"), (&mut copy, "c")] {
+        for n in 1..=3 {
+            let id = format!("{prefix}{n}");
+            device
+                .db
+                .insert("items", &record(&json!({ "id": id, "name": "Tea" })))
+                .expect("insert");
+        }
+    }
+    let mut b = open(b'B', &[s]);
+    send(&a, &mut b);
+    // A's writes 4 and 5 in one transaction (`both`), then its write 6 (`after`).
+    a.db.write(|tx| {
+        tx.insert("items", &record(&json!({ "id": "a4", "name": "Tea" })))?;
+        tx.insert("items", &record(&json!({ "id": "a5", "name": "Tea" })))?;
+        Ok(())
+    })
+    .expect("write");
+    a.db.insert("items", &record(&json!({ "id": "a6", "name": "Tea" })))
+        .expect("insert");
+    let from_a = entries(&a, &b);
+    let (both, after) = (from_a[0].clone(), from_a[1].clone());
+    // The copy's write 5 (`reused`).
+    for n in 4..=5 {
+        let id = format!("c{n}");
+        copy.db
+            .insert("items", &record(&json!({ "id": id, "name": "Tea" })))
+            .expect("insert");
+    }
+    let reused = copy
+        .db
+        .entries_since(&BTreeMap::from([(copy.db.device_id(), 4)]))
+        .expect("entries")
+        .remove(0);
+    // Whatever the order, `both` goes in, and `reused`, then `after`, are refused.
+    for list in [
+        [after.clone(), reused.clone(), both.clone()],
+        [reused.clone(), after.clone(), both.clone()],
+    ] {
+        let mut receiver = open(b'R', &[items(1, &json!({}))]);
+        send(&b, &mut receiver);
+        let report = receiver.db.apply(&list).expect("applies");
+        assert_eq!((report.applied, report.held_back), (1, 0), "{report:?}");
+        let kinds: Vec<ErrorKind> = report.refused.iter().map(|(_, e)| e.kind()).collect();
+        assert_eq!(kinds, [ErrorKind::WriteIdReused, ErrorKind::WriteIdReused]);
+    }
+}
+
+#[test]
+fn a_reused_write_id_refuses_the_senders_later_entries_in_the_same_list() {
+    let s = items(1, &json!({}));
+    let mut a = open(b'A', std::slice::from_ref(&s));
+    let mut b = open(b'B', &[s]);
+    a.db.insert("items", &record(&json!({ "id": "r1", "name": "Tea" })))
+        .expect("insert");
+    send(&a, &mut b);
+    for tea in ["Green tea", "Black tea", "White tea"] {
+        a.db.update("items", "r1", &record(&json!({ "name": tea })))
+            .expect("update");
+    }
+    let lane = entries(&a, &b);
+    let first =
+        a.db.entries_since(&BTreeMap::new())
+            .expect("entries")
+            .remove(0);
+    let reused = patch(&first, b"\x63Tea", b"\x63Tex");
+    // The reuse and, after a gap, A's last transaction: both are refused.
+    let report = b.db.apply(&[lane[2].clone(), reused]).expect("applies");
+    assert_eq!(report.held_back, 0, "{report:?}");
+    let kinds: Vec<ErrorKind> = report.refused.iter().map(|(_, e)| e.kind()).collect();
+    assert_eq!(kinds, [ErrorKind::WriteIdReused, ErrorKind::WriteIdReused]);
 }
 
 #[test]
@@ -238,6 +359,279 @@ fn the_clock_moves_on_a_millisecond_when_its_count_is_used_up() {
         .expect("a later write still works");
     let history = b.db.history("items", "r1").expect("history");
     assert_eq!(history.last().expect("an entry").time, 1001);
+    assert_eq!(name(&b.db, "r1"), Some(Value::from("Green tea")));
+}
+
+/// The CBOR of a clock reading (wall, count) in an entry, followed by the insert kind.
+const WALL_1000_COUNT_0_INSERT: &[u8] = b"\x19\x03\xe8\x00\x01";
+/// Wall 2^62, the ceiling, and the largest count, then the insert kind.
+const CEILING_TOP_COUNT_INSERT: &[u8] =
+    b"\x1b\x40\x00\x00\x00\x00\x00\x00\x00\x1a\xff\xff\xff\xff\x01";
+
+#[test]
+fn a_received_reading_beyond_the_ceiling_is_refused_unless_it_follows_one_held() {
+    let s = items(1, &json!({}));
+    let mut a = open(b'A', std::slice::from_ref(&s));
+    let mut b = open(b'B', std::slice::from_ref(&s));
+    let mut c = open(b'C', &[s]);
+    a.db.insert("items", &record(&json!({ "id": "r1", "name": "Tea" })))
+        .expect("insert");
+    let entry = entries(&a, &b).remove(0);
+    // The largest reading there is: no device could follow it.
+    let top = patch(
+        &entry,
+        WALL_1000_COUNT_0_INSERT,
+        b"\x1b\x7f\xff\xff\xff\xff\xff\xff\xff\x1a\xff\xff\xff\xff\x01",
+    );
+    let report = b.db.apply(&[top]).expect("applies");
+    assert_eq!(report.applied, 0);
+    assert_eq!(report.refused[0].1.kind(), ErrorKind::InvalidValue);
+    // The ceiling with the largest count is taken in, and B's next write follows it, one
+    // millisecond past the ceiling.
+    let ceiling = patch(&entry, WALL_1000_COUNT_0_INSERT, CEILING_TOP_COUNT_INSERT);
+    let report = b.db.apply(std::slice::from_ref(&ceiling)).expect("applies");
+    assert_eq!(report.applied, 1, "{report:?}");
+    b.db.update("items", "r1", &record(&json!({ "name": "Green tea" })))
+        .expect("a later write still works");
+    let history = b.db.history("items", "r1").expect("history");
+    assert_eq!(history.last().expect("an entry").time, (1 << 62) + 1);
+    assert_eq!(name(&b.db, "r1"), Some(Value::from("Green tea")));
+    // C takes in B's write beyond the ceiling once it holds the reading it follows; alone, it
+    // is held back until then.
+    let from_b = entries(&b, &c);
+    assert_eq!(from_b.len(), 2);
+    let report = c.db.apply(&from_b[1..]).expect("applies");
+    assert_eq!((report.applied, report.held_back), (0, 1));
+    let report = c.db.apply(&from_b).expect("applies");
+    assert_eq!((report.applied, report.refused.len()), (2, 0), "{report:?}");
+    assert_eq!(name(&c.db, "r1"), Some(Value::from("Green tea")));
+}
+
+/// A reading beyond the ceiling as CBOR: wall 2^62 + `above`, `count`, then the insert kind.
+fn beyond_ceiling(above: u8, count: u8) -> Vec<u8> {
+    let mut bytes = b"\x1b\x40\x00\x00\x00\x00\x00\x00".to_vec();
+    bytes.extend([above, count, 0x01]);
+    bytes
+}
+
+#[test]
+fn devices_in_different_states_decide_the_same_on_a_reading_beyond_the_ceiling() {
+    let s = items(1, &json!({}));
+    let mut sender = open(b'D', std::slice::from_ref(&s));
+    let mut writer = open(b'A', std::slice::from_ref(&s));
+    let mut stranger = open(b'E', std::slice::from_ref(&s));
+    let mut ahead = open(b'B', std::slice::from_ref(&s));
+    let mut behind = open(b'C', &[s]);
+    // D writes at the ceiling with the largest count. A and B take it in; C does not yet.
+    sender
+        .db
+        .insert("items", &record(&json!({ "id": "d1", "name": "Tea" })))
+        .expect("insert");
+    let at_ceiling = patch(
+        &entries(&sender, &ahead).remove(0),
+        WALL_1000_COUNT_0_INSERT,
+        CEILING_TOP_COUNT_INSERT,
+    );
+    for receiver in [&mut writer, &mut ahead] {
+        let report = receiver
+            .db
+            .apply(std::slice::from_ref(&at_ceiling))
+            .expect("applies");
+        assert_eq!(report.applied, 1, "{report:?}");
+    }
+    // E saw nothing, so its write one past the ceiling follows nothing there: both refuse
+    // it, though B's own clock is at the ceiling.
+    stranger
+        .db
+        .insert("items", &record(&json!({ "id": "e1", "name": "Tea" })))
+        .expect("insert");
+    let unfollowed = patch(
+        &entries(&stranger, &ahead).remove(0),
+        WALL_1000_COUNT_0_INSERT,
+        &beyond_ceiling(1, 0),
+    );
+    for receiver in [&mut ahead, &mut behind] {
+        let report = receiver
+            .db
+            .apply(std::slice::from_ref(&unfollowed))
+            .expect("applies");
+        assert_eq!(report.applied, 0, "{report:?}");
+        assert_eq!(report.refused[0].1.kind(), ErrorKind::InvalidValue);
+    }
+    // A, which saw D's write, writes twice in one transaction: its clock takes it one past
+    // the ceiling, at (2^62 + 1, 0) and (2^62 + 1, 1).
+    writer
+        .db
+        .write(|tx| {
+            tx.insert("items", &record(&json!({ "id": "a1", "name": "Tea" })))?;
+            tx.insert("items", &record(&json!({ "id": "a2", "name": "Tea" })))
+        })
+        .expect("writes");
+    let entry = entries(&writer, &ahead).remove(0);
+    assert_eq!(
+        writer.db.history("items", "a1").expect("history")[0].time,
+        (1 << 62) + 1
+    );
+    // The second write at 2^62 + 2 follows the first: both devices take it in, C once it
+    // holds D's write. At 2^62 + 2 first, two past what it follows: both refuse it.
+    let stepping = patch(&entry, &beyond_ceiling(1, 1), &beyond_ceiling(2, 0));
+    let jumping = patch(&entry, &beyond_ceiling(1, 0), &beyond_ceiling(2, 0));
+    for receiver in [&mut ahead, &mut behind] {
+        let report = receiver
+            .db
+            .apply(&[at_ceiling.clone(), jumping.clone()])
+            .expect("applies");
+        assert_eq!(report.refused.len(), 1, "{report:?}");
+        assert_eq!(report.refused[0].1.kind(), ErrorKind::InvalidValue);
+        let report = receiver
+            .db
+            .apply(std::slice::from_ref(&stepping))
+            .expect("applies");
+        assert_eq!(report.applied, 1, "{report:?}");
+    }
+}
+
+/// The second write of a device, as CBOR: wall 1000, count 1, then the insert kind.
+const WALL_1000_COUNT_1_INSERT: &[u8] = b"\x19\x03\xe8\x01\x01";
+
+#[test]
+fn a_reading_beyond_the_ceiling_may_follow_the_senders_earlier_writes() {
+    let s = items(1, &json!({}));
+    let mut sender = open(b'A', std::slice::from_ref(&s));
+    let mut receiver = open(b'B', &[s]);
+    for id in ["a1", "a2"] {
+        sender
+            .db
+            .insert("items", &record(&json!({ "id": id, "name": "Tea" })))
+            .expect("insert");
+    }
+    let lane = entries(&sender, &receiver);
+    // The first at the ceiling with the largest count, the second one past it: it follows
+    // the first, though its `saw` names nothing.
+    let first = patch(&lane[0], WALL_1000_COUNT_0_INSERT, CEILING_TOP_COUNT_INSERT);
+    let second = patch(&lane[1], WALL_1000_COUNT_1_INSERT, &beyond_ceiling(1, 0));
+    let report = receiver.db.apply(&[first, second]).expect("applies");
+    assert_eq!(report.applied, 2, "{report:?}");
+}
+
+#[test]
+fn a_reading_beyond_the_ceiling_follows_only_the_writes_its_saw_names() {
+    let s = items(1, &json!({}));
+    let mut named = open(b'D', std::slice::from_ref(&s));
+    let mut writer = open(b'E', std::slice::from_ref(&s));
+    let mut holds_more = open(b'B', std::slice::from_ref(&s));
+    let mut holds_less = open(b'C', &[s]);
+    // D writes twice, the second time at the ceiling. E saw only D's first write.
+    named
+        .db
+        .insert("items", &record(&json!({ "id": "d1", "name": "Tea" })))
+        .expect("insert");
+    send(&named, &mut writer);
+    named
+        .db
+        .insert("items", &record(&json!({ "id": "d2", "name": "Tea" })))
+        .expect("insert");
+    let lane = entries(&named, &holds_more);
+    let at_ceiling = patch(&lane[1], WALL_1000_COUNT_1_INSERT, CEILING_TOP_COUNT_INSERT);
+    let report = holds_more
+        .db
+        .apply(&[lane[0].clone(), at_ceiling])
+        .expect("applies");
+    assert_eq!(report.applied, 2, "{report:?}");
+    holds_less
+        .db
+        .apply(std::slice::from_ref(&lane[0]))
+        .expect("applies");
+    // E's write one past the ceiling follows D's first write only: both devices refuse it,
+    // though one of them holds D's write at the ceiling.
+    writer
+        .db
+        .insert("items", &record(&json!({ "id": "e1", "name": "Tea" })))
+        .expect("insert");
+    let jumping = patch(
+        &entries(&writer, &holds_less)
+            .into_iter()
+            .last()
+            .expect("E's entry"),
+        WALL_1000_COUNT_1_INSERT,
+        &beyond_ceiling(1, 0),
+    );
+    for receiver in [&mut holds_more, &mut holds_less] {
+        let report = receiver
+            .db
+            .apply(std::slice::from_ref(&jumping))
+            .expect("applies");
+        assert_eq!(report.applied, 0, "{report:?}");
+        assert_eq!(report.refused[0].1.kind(), ErrorKind::InvalidValue);
+    }
+}
+
+#[test]
+fn a_write_at_the_ceiling_taken_in_counts_for_later_entries_of_the_same_list() {
+    let s = items(1, &json!({}));
+    let mut named = open(b'M', std::slice::from_ref(&s));
+    let mut early = open(b'A', std::slice::from_ref(&s));
+    let mut late = open(b'Z', std::slice::from_ref(&s));
+    let mut receiver = open(b'R', &[s]);
+    // M writes twice; the receiver holds the first. A saw only that one; Z saw both.
+    named
+        .db
+        .insert("items", &record(&json!({ "id": "m1", "name": "Tea" })))
+        .expect("insert");
+    send(&named, &mut early);
+    send(&named, &mut receiver);
+    named
+        .db
+        .insert("items", &record(&json!({ "id": "m2", "name": "Tea" })))
+        .expect("insert");
+    send(&named, &mut late);
+    for (device, id) in [(&mut early, "a1"), (&mut late, "z1")] {
+        device
+            .db
+            .insert("items", &record(&json!({ "id": id, "name": "Tea" })))
+            .expect("insert");
+    }
+    // A's write one past the ceiling, tried first (its id is the smallest), reads M's walls
+    // before M's second write is in: it is refused.
+    let from_early = patch(
+        &entries(&early, &receiver).pop().expect("A's entry"),
+        WALL_1000_COUNT_1_INSERT,
+        &beyond_ceiling(1, 0),
+    );
+    // M's second write at the ceiling, then Z's write one past it, which follows it.
+    let at_ceiling = patch(
+        &entries(&named, &receiver).remove(0),
+        WALL_1000_COUNT_1_INSERT,
+        CEILING_TOP_COUNT_INSERT,
+    );
+    let from_late = patch(
+        &entries(&late, &receiver).pop().expect("Z's entry"),
+        b"\x19\x03\xe8\x02\x01",
+        &beyond_ceiling(1, 0),
+    );
+    let report = receiver
+        .db
+        .apply(&[from_early, at_ceiling, from_late])
+        .expect("applies");
+    assert_eq!(report.applied, 2, "{report:?}");
+    assert_eq!(report.refused.len(), 1, "{report:?}");
+    assert_eq!(report.refused[0].0, 0);
+}
+
+#[test]
+fn a_clock_beyond_the_ceiling_counts_as_the_ceiling() {
+    let s = items(1, &json!({}));
+    let mut a = open(b'A', std::slice::from_ref(&s));
+    let mut b = open(b'B', &[s]);
+    a.platform.set_time(i64::MAX);
+    a.db.insert("items", &record(&json!({ "id": "r1", "name": "Tea" })))
+        .expect("insert");
+    a.db.update("items", "r1", &record(&json!({ "name": "Green tea" })))
+        .expect("update");
+    let history = a.db.history("items", "r1").expect("history");
+    assert!(history.iter().all(|h| h.time == 1 << 62));
+    // Other devices take its writes in.
+    send(&a, &mut b);
     assert_eq!(name(&b.db, "r1"), Some(Value::from("Green tea")));
 }
 
@@ -617,4 +1011,247 @@ fn a_move_quarantines_received_writes_to_a_collection_it_makes_local_only() {
     assert!(!reports[0].own);
     assert!(b.db.get("notes", "n1").expect("reads").is_none());
     b.db.check_derived_tables().expect("tables equal the log");
+}
+
+#[test]
+fn a_transaction_that_saw_the_local_id_is_refused() {
+    let mut with_settings =
+        serde_json::to_value(json!({ "version": 1, "collections": {} })).expect("json");
+    with_settings["collections"]["items"] = json!({ "primaryKey": "id", "fields": {
+        "id": { "type": "string" }, "name": { "type": "string" }, "price": { "type": "number" }
+    } });
+    with_settings["collections"]["settings"] = json!({ "primaryKey": "id", "local": true,
+        "fields": { "id": { "type": "string" }, "value": { "type": "string" } } });
+    let s = schema(&with_settings);
+    let mut a = open(b'A', std::slice::from_ref(&s));
+    let mut b = open(b'B', &[s]);
+    // B's local id, as history shows it.
+    b.db.insert(
+        "settings",
+        &record(&json!({ "id": "theme", "value": "dark" })),
+    )
+    .expect("insert");
+    let local = b.db.history("settings", "theme").expect("history")[0].device;
+    // A takes in a write of B, then writes: its transaction saw B's id.
+    b.db.insert("items", &record(&json!({ "id": "r1", "name": "Tea" })))
+        .expect("insert");
+    send(&b, &mut a);
+    a.db.update("items", "r1", &record(&json!({ "name": "Green tea" })))
+        .expect("update");
+    let entry = entries(&a, &b).remove(0);
+    let mut bytes = entry.into_bytes();
+    // [device, first, saw, ...]: `saw` is {B's id: 1} at byte 19, the id after its two heads.
+    let b_id = b.db.device_id();
+    assert_eq!(&bytes[21..37], b_id.as_slice());
+    bytes[21..37].copy_from_slice(&local);
+    // Write 1 of the local id, which B holds, and write 2, which it does not.
+    assert_eq!(bytes[37], 0x01);
+    for number in [0x01, 0x02] {
+        bytes[37] = number;
+        let report =
+            b.db.apply(&[Entry::from_bytes(bytes.clone())])
+                .expect("applies");
+        assert_eq!(report.applied, 0);
+        assert_eq!(report.refused[0].1.kind(), ErrorKind::InvalidEncoding);
+    }
+}
+
+#[test]
+fn a_transaction_under_the_own_id_that_this_device_did_not_make_is_refused() {
+    let s = items(1, &json!({}));
+    let mut b = open(b'B', &[s]);
+    b.db.insert("items", &record(&json!({ "id": "r1", "name": "Tea" })))
+        .expect("insert");
+    let mut bytes =
+        b.db.entries_since(&BTreeMap::new())
+            .expect("entries")
+            .remove(0)
+            .into_bytes();
+    // `first` is byte 18.
+    assert_eq!(bytes[18], 0x01);
+    for first in [0x02, 0x03] {
+        // Write 2, the next this device would make, and write 3, after a gap.
+        bytes[18] = first;
+        let report =
+            b.db.apply(&[Entry::from_bytes(bytes.clone())])
+                .expect("applies");
+        assert_eq!(report.applied, 0);
+        assert_eq!(report.refused[0].1.kind(), ErrorKind::WriteIdReused);
+    }
+}
+
+#[test]
+fn a_transaction_under_the_local_id_is_refused_even_after_a_gap() {
+    let mut with_settings = json!({ "version": 1, "collections": {} });
+    with_settings["collections"]["items"] = json!({ "primaryKey": "id", "fields": {
+        "id": { "type": "string" }, "name": { "type": "string" }, "price": { "type": "number" }
+    } });
+    with_settings["collections"]["settings"] = json!({ "primaryKey": "id", "local": true,
+        "fields": { "id": { "type": "string" }, "value": { "type": "string" } } });
+    let mut b = open(b'B', &[schema(&with_settings)]);
+    b.db.insert(
+        "settings",
+        &record(&json!({ "id": "theme", "value": "dark" })),
+    )
+    .expect("insert");
+    let local = b.db.history("settings", "theme").expect("history")[0].device;
+    b.db.insert("items", &record(&json!({ "id": "r1", "name": "Tea" })))
+        .expect("insert");
+    let mut bytes =
+        b.db.entries_since(&BTreeMap::new())
+            .expect("entries")
+            .remove(0)
+            .into_bytes();
+    // [device, first, ...]: the device is bytes 2 to 17, `first` byte 18.
+    assert_eq!(&bytes[2..18], b.db.device_id().as_slice());
+    bytes[2..18].copy_from_slice(&local);
+    bytes[18] = 0x03;
+    let report = b.db.apply(&[Entry::from_bytes(bytes)]).expect("applies");
+    assert_eq!((report.applied, report.held_back), (0, 0), "{report:?}");
+    assert_eq!(report.refused[0].1.kind(), ErrorKind::WriteIdReused);
+}
+
+#[test]
+fn a_move_quarantines_received_values_that_do_not_fit_a_field_it_did_not_know() {
+    let v1 = items(1, &json!({}));
+    let v2 = items(2, &json!({ "fields": { "size": { "type": "number" } } }));
+    let mut a = open(b'A', &[v1.clone(), v2.clone()]);
+    a.db.insert(
+        "items",
+        &record(&json!({ "id": "r1", "name": "Tea", "size": 7 })),
+    )
+    .expect("insert");
+    let entry = a.db.entries_since(&BTreeMap::new()).expect("entries")[0].clone();
+    // The size (7.0, a 16-bit float) as text: B on version 1 cannot check it yet, and takes
+    // it in.
+    let wrong = patch(&entry, b"\x68keepBoth\xf9\x47\x00", b"\x68keepBoth\x61x");
+    let mut b = open(b'B', std::slice::from_ref(&v1));
+    let report = b.db.apply(&[wrong]).expect("applies");
+    assert_eq!(report.applied, 1, "{report:?}");
+    b.db.migrate(&[v1, v2]).expect("the move succeeds");
+    let reports = b.db.take_quarantine_reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!((reports[0].version, reports[0].transactions), (2, 1));
+    assert!(b.db.get("items", "r1").expect("reads").is_none());
+    b.db.check_derived_tables().expect("tables equal the log");
+}
+
+#[test]
+fn rules_given_at_opening_are_in_place_when_it_returns() {
+    let s = items(
+        1,
+        &json!({ "fields": { "price": { "type": "number", "conflicts": "custom:max" } } }),
+    );
+    let mut a = open(b'A', std::slice::from_ref(&s));
+    let mut b = open(b'B', std::slice::from_ref(&s));
+    a.db.insert("items", &record(&json!({ "id": "r1", "price": 3 })))
+        .expect("insert");
+    sync(&mut a, &mut b);
+    a.db.update("items", "r1", &record(&json!({ "price": 5 })))
+        .expect("update");
+    b.db.update("items", "r1", &record(&json!({ "price": 4 })))
+        .expect("update");
+    sync(&mut a, &mut b);
+    // A third device opens with the rule and takes everything in: the rule decides.
+    let platform = Arc::new(TestPlatform::new(1000, 3).with_device_byte(b'C'));
+    let mut c = Database::open_with(
+        Location::Memory,
+        "test",
+        &[s],
+        Box::new(Arc::clone(&platform)),
+        cairndb_core::OpenOptions::default()
+            .with_rules(cairndb_core::Rules::new().with("max", max)),
+    )
+    .expect("opens");
+    let entries = a.db.entries_since(&BTreeMap::new()).expect("entries");
+    c.apply(&entries).expect("applies");
+    let record = c.get("items", "r1").expect("reads").expect("exists");
+    assert_eq!(record.values["price"], Value::Number(5.0));
+    assert!(!record.in_conflict);
+    c.check_derived_tables().expect("tables equal the log");
+    // A rule name that is not valid is refused at opening.
+    let refused = Database::open_with(
+        Location::Memory,
+        "test",
+        &[items(1, &json!({}))],
+        Box::new(TestPlatform::new(1000, 4)),
+        cairndb_core::OpenOptions::default()
+            .with_rules(cairndb_core::Rules::new().with("not valid", max)),
+    );
+    assert_eq!(
+        refused.map(|_| ()).unwrap_err().kind(),
+        ErrorKind::InvalidValue
+    );
+}
+
+#[test]
+fn records_merged_by_given_rules_are_computed_again_only_with_a_new_build() {
+    let s = items(
+        1,
+        &json!({ "fields": { "price": { "type": "number", "conflicts": "custom:max" } } }),
+    );
+    let mut a = open(b'A', std::slice::from_ref(&s));
+    let mut b = open(b'B', std::slice::from_ref(&s));
+    a.db.insert("items", &record(&json!({ "id": "r1", "price": 3 })))
+        .expect("insert");
+    sync(&mut a, &mut b);
+    a.db.update("items", "r1", &record(&json!({ "price": 5 })))
+        .expect("update");
+    b.db.update("items", "r1", &record(&json!({ "price": 4 })))
+        .expect("update");
+    sync(&mut a, &mut b);
+    let path = std::env::temp_dir().join(format!("cairndb-rules-build-{}.db", std::process::id()));
+    let remove = || {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    };
+    remove();
+    let options = |build: &str, rules: bool| {
+        let given = if rules {
+            cairndb_core::Rules::new().with("max", max)
+        } else {
+            cairndb_core::Rules::new()
+        };
+        cairndb_core::OpenOptions::default()
+            .with_functions_build(build)
+            .with_rules(given)
+    };
+    let platform = Arc::new(TestPlatform::new(1000, 9).with_device_byte(b'C'));
+    let open_file = |build: &str, rules: bool| {
+        Database::open_with(
+            Location::File(&path),
+            "test",
+            std::slice::from_ref(&s),
+            Box::new(Arc::clone(&platform)),
+            options(build, rules),
+        )
+        .expect("opens")
+    };
+    // The entries come in with no rule given: the field is kept as a conflict.
+    let mut c = open_file("1", false);
+    let entries = a.db.entries_since(&BTreeMap::new()).expect("entries");
+    c.apply(&entries).expect("applies");
+    let in_conflict = |db: &Database| {
+        db.get("items", "r1")
+            .expect("reads")
+            .expect("exists")
+            .in_conflict
+    };
+    assert!(in_conflict(&c));
+    drop(c);
+    // The same build with the rule: nothing is computed again at opening.
+    let c = open_file("1", true);
+    assert!(in_conflict(&c));
+    drop(c);
+    // A new build with the rule: the records it merges are computed again.
+    let c = open_file("2", true);
+    assert!(!in_conflict(&c));
+    assert_eq!(
+        c.get("items", "r1").expect("reads").expect("exists").values["price"],
+        Value::Number(5.0)
+    );
+    c.check_derived_tables().expect("tables equal the log");
+    drop(c);
+    remove();
 }

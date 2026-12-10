@@ -2,10 +2,6 @@
 //! reads no clock, no random source and no storage outside the database file, so it builds for
 //! every target, `wasm32-unknown-unknown` included.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
-
 use crate::error::Result;
 
 /// A device id: 16 random bytes chosen once per copy of a database.
@@ -73,141 +69,28 @@ pub trait Platform: Send {
     }
 
     /// Removes one file of a database being deleted: the database file itself, or SQLite's
-    /// journal files beside it. A file that does not exist is not an error. The default uses
-    /// the standard library's file system; a platform whose files live elsewhere (the web)
-    /// replaces it.
+    /// journal files beside it, in the file system SQLite uses on this platform. A file that
+    /// does not exist is not an error.
     ///
     /// # Errors
     ///
     /// `storage` when the file exists and cannot be removed.
-    fn remove_file(&self, path: &std::path::Path) -> Result<()> {
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(crate::error::Error::new(
-                crate::error::ErrorKind::Storage,
-                format!("cannot remove {}: {e}", path.display()),
-            )),
-        }
-    }
+    fn remove_file(&self, path: &std::path::Path) -> Result<()>;
+
+    /// Whether anything is at `path` (a file, a folder, or a link, even one to nothing), in the
+    /// file system SQLite uses on this platform; a path under a file holds nothing. Deleting a
+    /// database asks when SQLite cannot open its file, to tell a path that holds nothing, which
+    /// is nothing to delete, from a file it may not read and write, which is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the file system cannot say.
+    fn file_exists(&self, path: &std::path::Path) -> Result<bool>;
 
     /// Where the core sends its log entries, if anywhere (`spec/data-model.md` section 13).
     /// The default sends them nowhere.
     fn logger(&self) -> Option<&crate::log::Logger> {
         None
-    }
-}
-
-/// A platform for tests and in-memory databases: a clock the caller sets, a seeded random
-/// source, and write-number records kept in memory.
-///
-/// Its random bytes are **not** secure. Do not use it for data that leaves the process.
-#[derive(Debug)]
-pub struct TestPlatform {
-    time: AtomicI64,
-    seed: Mutex<u64>,
-    first_random_byte: Mutex<Option<u8>>,
-    write_numbers: Mutex<HashMap<DeviceId, u64>>,
-    logger: Option<crate::log::Logger>,
-}
-
-impl TestPlatform {
-    /// A test platform whose clock reads `time` and whose random bytes come from `seed`.
-    #[must_use]
-    pub fn new(time: i64, seed: u64) -> Self {
-        Self {
-            time: AtomicI64::new(time),
-            seed: Mutex::new(seed),
-            first_random_byte: Mutex::new(None),
-            write_numbers: Mutex::new(HashMap::new()),
-            logger: None,
-        }
-    }
-
-    /// Sends the core's log entries to `logger`.
-    #[must_use]
-    pub fn with_logger(mut self, logger: crate::log::Logger) -> Self {
-        self.logger = Some(logger);
-        self
-    }
-
-    /// Makes the first byte of the next random fill `byte`: a database created next gets a
-    /// device id starting with it, so tests can order devices.
-    #[must_use]
-    pub fn with_device_byte(self, byte: u8) -> Self {
-        *lock(&self.first_random_byte) = Some(byte);
-        self
-    }
-
-    /// Sets the clock.
-    pub fn set_time(&self, time: i64) {
-        self.time.store(time, Ordering::SeqCst);
-    }
-
-    /// Forgets every write-number record, as on a machine the database was copied to.
-    pub fn forget_write_numbers(&self) {
-        lock(&self.write_numbers).clear();
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-impl Platform for TestPlatform {
-    fn now(&self) -> i64 {
-        self.time.load(Ordering::SeqCst)
-    }
-
-    fn fill_random(&self, bytes: &mut [u8]) -> Result<()> {
-        let mut state = lock(&self.seed);
-        for byte in bytes.iter_mut() {
-            // splitmix64: plenty for tests, not secure.
-            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = *state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            *byte = (z ^ (z >> 31)).to_le_bytes()[0];
-        }
-        if let (Some(first), Some(byte)) = (bytes.first_mut(), lock(&self.first_random_byte).take())
-        {
-            *first = byte;
-        }
-        Ok(())
-    }
-
-    fn load_write_number(&self, device: &DeviceId) -> Result<Option<u64>> {
-        Ok(lock(&self.write_numbers).get(device).copied())
-    }
-
-    fn store_write_number(&self, device: &DeviceId, number: u64) -> Result<()> {
-        lock(&self.write_numbers).insert(*device, number);
-        Ok(())
-    }
-
-    fn compare_and_set_write_number(
-        &self,
-        device: &DeviceId,
-        expected: u64,
-        number: u64,
-    ) -> Result<bool> {
-        let mut records = lock(&self.write_numbers);
-        if records.get(device) != Some(&expected) {
-            return Ok(false);
-        }
-        records.insert(*device, number);
-        Ok(true)
-    }
-
-    fn remove_write_number(&self, device: &DeviceId) -> Result<()> {
-        lock(&self.write_numbers).remove(device);
-        Ok(())
-    }
-
-    fn logger(&self) -> Option<&crate::log::Logger> {
-        self.logger.as_ref()
     }
 }
 
@@ -244,6 +127,10 @@ impl<P: Platform + Sync + ?Sized> Platform for std::sync::Arc<P> {
 
     fn remove_file(&self, path: &std::path::Path) -> Result<()> {
         (**self).remove_file(path)
+    }
+
+    fn file_exists(&self, path: &std::path::Path) -> Result<bool> {
+        (**self).file_exists(path)
     }
 
     fn logger(&self) -> Option<&crate::log::Logger> {

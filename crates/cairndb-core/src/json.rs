@@ -6,10 +6,6 @@ use std::fmt::Write as _;
 
 /// A JSON value with the distinctions canonical JSON needs: exact integers apart from floats.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(
-    dead_code,
-    reason = "part of JSON; schemas and values have no null yet"
-)]
 pub enum Json {
     /// `null`.
     Null,

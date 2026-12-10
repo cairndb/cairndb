@@ -202,6 +202,7 @@ impl Database {
                         .get(&(dev, number, failed, step))
                         .cloned()
                         .unwrap_or_default();
+                    let step = super::translate::written_step(self, version, view.id, step)?;
                     return err(
                         ErrorKind::MigrationFailed,
                         format!(
@@ -319,19 +320,29 @@ impl Database {
         if stored.as_deref() == Some(self.migrations.build.as_str()) {
             return Ok(());
         }
+        // The new build and the work it calls for commit together: if the work fails, the
+        // next opening finds the old build and tries again. A new build may come with new
+        // merge rules, so the records they merge are computed again too.
         let tx = SqlTransaction::begin(&self.conn)?;
         set_meta(&self.conn, "functionsBuild", self.migrations.build.as_str())?;
-        tx.commit()?;
         if stored.is_some() {
-            retry(self)?;
+            recompute_failed(self)?;
+            self.recompute_given_rules()?;
         }
-        Ok(())
+        tx.commit()
     }
 }
 
 /// Computes again every record with a failed translation in use, keeping the results that
 /// neither failed nor read a failure (`spec/migrations.md` section 4.4).
 pub(crate) fn retry(db: &Database) -> Result<()> {
+    let tx = SqlTransaction::begin(&db.conn)?;
+    recompute_failed(db)?;
+    tx.commit()
+}
+
+/// [`retry`] inside a SQLite transaction the caller holds.
+fn recompute_failed(db: &Database) -> Result<()> {
     let records = db
         .conn
         .prepare(
@@ -343,10 +354,5 @@ pub(crate) fn retry(db: &Database) -> Result<()> {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if records.is_empty() {
-        return Ok(());
-    }
-    let tx = SqlTransaction::begin(&db.conn)?;
-    derive::recompute_with(db, records, Reuse::Succeeded)?;
-    tx.commit()
+    derive::recompute_with(db, records, Reuse::Succeeded)
 }

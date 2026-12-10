@@ -106,7 +106,7 @@ impl Database {
                 "cairndbExport".to_owned(),
                 Json::Int(i128::from(EXPORT_FORMAT)),
             ),
-            ("database".to_owned(), Json::Str(self.name.clone())),
+            ("database".to_owned(), Json::Str(self.recorded_name()?)),
             (
                 "schemaVersion".to_owned(),
                 Json::Int(i128::from(self.version)),
@@ -203,6 +203,16 @@ impl Database {
         Ok(ImportReport { records })
     }
 
+    /// The name recorded when the database was created, which a later opening may give
+    /// differently.
+    fn recorded_name(&self) -> Result<String> {
+        Ok(self.conn.query_row(
+            "SELECT value FROM cairn_meta WHERE name = 'database'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Checks an export's header and returns the collections it lists.
     fn read_header(&self, header: &JsonValue) -> Result<Vec<String>> {
         let not_export = || {
@@ -211,10 +221,20 @@ impl Database {
                 "line 1: not a CairnDB export header",
             )
         };
-        let format = header
-            .get("cairndbExport")
-            .and_then(JsonValue::as_i64)
-            .ok_or_else(not_export)?;
+        let format = header.get("cairndbExport").ok_or_else(not_export)?;
+        // A whole number too large for 64 bits is still a format number, and a newer one.
+        let beyond_64_bits = format.as_i64().is_none()
+            && format.is_number()
+            && format.to_string().bytes().all(|b| b.is_ascii_digit());
+        if beyond_64_bits {
+            return err(
+                ErrorKind::FormatTooNew,
+                format!(
+                    "the export uses export format {format}; this version of CairnDB knows up to {EXPORT_FORMAT}"
+                ),
+            );
+        }
+        let format = format.as_i64().ok_or_else(not_export)?;
         if format > EXPORT_FORMAT {
             return err(
                 ErrorKind::FormatTooNew,
@@ -241,8 +261,17 @@ impl Database {
 }
 
 fn read_line(line: std::io::Result<String>, number: u64) -> Result<JsonValue> {
-    let line =
-        line.map_err(|e| Error::new(ErrorKind::Storage, format!("cannot read the export: {e}")))?;
+    let line = line.map_err(|e| {
+        // Bytes that are not UTF-8 are bad input, not a failure to read it.
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            Error::new(
+                ErrorKind::InvalidValue,
+                format!("line {number}: not UTF-8 text"),
+            )
+        } else {
+            Error::new(ErrorKind::Storage, format!("cannot read the export: {e}"))
+        }
+    })?;
     serde_json::from_str(&line).map_err(|e| {
         Error::new(
             ErrorKind::InvalidValue,

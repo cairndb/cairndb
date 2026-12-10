@@ -103,6 +103,11 @@ pub struct OpenOptions {
     /// About how many writes one batch translates, each batch in its own SQLite transaction,
     /// before the move's last transaction. At least 1.
     pub batch_writes: usize,
+    /// The custom merge rules, in place before the database computes anything while it opens
+    /// (a migration step that reads a field merged by one sees its result, not `keepBoth`).
+    /// None by default. When the functions build differs from the last opening's, the records
+    /// these rules merge are computed again; change the build whenever the rules change.
+    pub rules: crate::merge::custom::Rules,
 }
 
 impl Default for OpenOptions {
@@ -113,7 +118,52 @@ impl Default for OpenOptions {
             development: false,
             on_progress: None,
             batch_writes: 1000,
+            rules: crate::merge::custom::Rules::new(),
         }
+    }
+}
+
+impl OpenOptions {
+    /// Sets the custom migration functions.
+    #[must_use]
+    pub fn with_migrations(mut self, migrations: Migrations) -> Self {
+        self.migrations = migrations;
+        self
+    }
+
+    /// Sets the functions build.
+    #[must_use]
+    pub fn with_functions_build(mut self, build: impl Into<String>) -> Self {
+        self.functions_build = build.into();
+        self
+    }
+
+    /// Sets development mode.
+    #[must_use]
+    pub fn with_development(mut self, on: bool) -> Self {
+        self.development = on;
+        self
+    }
+
+    /// Tells `handler` the progress of each move to a version with migration steps.
+    #[must_use]
+    pub fn with_progress_handler(mut self, handler: Box<ProgressHandler>) -> Self {
+        self.on_progress = Some(handler);
+        self
+    }
+
+    /// Sets the custom merge rules.
+    #[must_use]
+    pub fn with_rules(mut self, rules: crate::merge::custom::Rules) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    /// Sets about how many writes one batch of a move translates (at least 1).
+    #[must_use]
+    pub fn with_batch_writes(mut self, writes: usize) -> Self {
+        self.batch_writes = writes;
+        self
     }
 }
 
@@ -124,6 +174,7 @@ impl std::fmt::Debug for OpenOptions {
             .field("functions_build", &self.functions_build)
             .field("development", &self.development)
             .field("batch_writes", &self.batch_writes)
+            .field("rules", &self.rules)
             .finish_non_exhaustive()
     }
 }
@@ -152,7 +203,7 @@ pub struct MigrationFailure {
     pub collection: String,
     /// The record's key.
     pub key: String,
-    /// The step's place in that version's `migrate` list, from 0.
+    /// The step's place in that version's `migrate` list as the app wrote it, from 0.
     pub step: u32,
     /// The write whose translation failed.
     pub write: WriteId,

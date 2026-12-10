@@ -213,6 +213,10 @@ fn import_checks_every_record_and_stores_all_or_nothing() {
             ErrorKind::FormatTooNew,
         ),
         (
+            "{\"cairndbExport\":123456789012345678901234567890,\"collections\":[]}\n",
+            ErrorKind::FormatTooNew,
+        ),
+        (
             "{\"cairndbExport\":1,\"collections\":[\"nope\"]}\n",
             ErrorKind::InvalidValue,
         ),
@@ -257,13 +261,20 @@ fn import_checks_every_record_and_stores_all_or_nothing() {
             "{text}"
         );
     }
+    // Bytes that are not UTF-8: bad input, named by its line.
+    let mut fresh = open(4);
+    let mut bytes = format!("{header}\n").into_bytes();
+    bytes.extend_from_slice(b"{\"collection\":\"notes\",\"key\":\"\xff\"}\n");
+    let error = fresh.import(&mut Bytes::new(&bytes)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidValue);
+    assert!(error.message().starts_with("line 2: "), "{error}");
     // Blank lines are skipped.
     let mut fresh = open(5);
     assert_eq!(import(&mut fresh, &format!("{header}\n\n")).unwrap(), 0);
 }
 
 #[test]
-fn large_exports_stream_record_by_record() {
+fn large_exports_round_trip() {
     let mut db = open(6);
     let records: Vec<_> = (0..3_000)
         .map(|i| record(&json!({ "id": format!("k{i:05}"), "text": "x".repeat(100) })))
@@ -279,4 +290,37 @@ fn large_exports_stream_record_by_record() {
     let mut copy = open(7);
     assert_eq!(import(&mut copy, &text).unwrap(), 3_000);
     assert_eq!(export(&copy, Some(&["notes"])), text);
+}
+
+#[test]
+fn the_header_gives_the_name_recorded_at_creation() {
+    let path = std::env::temp_dir().join(format!(
+        "cairndb-core-export-name-{}.db",
+        std::process::id()
+    ));
+    let remove = || {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    };
+    remove();
+    let platform = Arc::new(TestPlatform::new(1_000, 9));
+    let open_as = |name: &str| {
+        Database::open(
+            Location::File(&path),
+            name,
+            &schemas(),
+            Box::new(Arc::clone(&platform)),
+        )
+        .unwrap()
+    };
+    open_as("shop").close().unwrap();
+    let db = open_as("other");
+    let text = export(&db, Some(&["notes"]));
+    let header: Json = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(header["database"], "shop");
+    drop(db);
+    remove();
 }

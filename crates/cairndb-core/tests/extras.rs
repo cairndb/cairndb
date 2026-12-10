@@ -381,15 +381,133 @@ fn several_databases_open_at_once_each_with_its_own_id() {
     assert!(one.get("items", "a").unwrap().is_some());
 }
 
+/// Removes a file for the test platform, as a native platform does.
+fn remove_file(path: &Path) -> cairndb_core::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(cairndb_core::Error::new(
+            ErrorKind::Storage,
+            format!("cannot remove {}: {e}", path.display()),
+        )),
+    }
+}
+
 fn exists(path: &Path) -> bool {
     std::fs::metadata(path).is_ok()
+}
+
+/// A test platform that removes files, recording each, and tells whether one is there.
+fn recording_platform() -> (TestPlatform, Arc<Mutex<Vec<PathBuf>>>) {
+    let removed: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let record_removal = Arc::clone(&removed);
+    let platform = TestPlatform::new(1_000, 5)
+        .with_file_remover(move |file: &Path| {
+            record_removal.lock().unwrap().push(file.to_owned());
+            remove_file(file)
+        })
+        .with_file_checker(|file: &Path| Ok(std::fs::symlink_metadata(file).is_ok()));
+    (platform, removed)
+}
+
+/// Deleting at `path`, where something is that SQLite cannot open, fails with `storage` and
+/// removes nothing, the log beside it included.
+fn deleting_is_refused_and_removes_nothing(dir: &Path, path: &Path) {
+    let log = PathBuf::from(format!("{}-wal", path.display()));
+    std::fs::write(&log, b"another app's log").unwrap();
+    let (platform, removed) = recording_platform();
+    let error = Database::delete_database_file(path, &platform).expect_err("refused");
+    assert_eq!(error.kind(), ErrorKind::Storage);
+    assert!(error.to_string().contains("left as it is"), "{error}");
+    assert!(removed.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(&log).unwrap(), b"another app's log");
+    assert!(exists(dir));
+}
+
+#[test]
+fn deleting_at_a_folder_fails_and_removes_nothing() {
+    let dir = temp_dir("delete-folder");
+    let path = dir.join("folder.sqlite");
+    std::fs::create_dir(&path).unwrap();
+    deleting_is_refused_and_removes_nothing(&dir, &path);
+    assert!(path.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn deleting_a_file_this_device_may_not_read_fails_and_removes_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = temp_dir("delete-unreadable");
+    let path = dir.join("unreadable.sqlite");
+    std::fs::write(&path, b"SQLite format 3\0").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&path).is_ok() {
+        // Run as a user that reads every file: nothing here cannot be opened.
+        return;
+    }
+    deleting_is_refused_and_removes_nothing(&dir, &path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"SQLite format 3\0");
+}
+
+#[test]
+fn deleting_where_there_is_no_database_removes_the_files_a_crash_left() {
+    let dir = temp_dir("delete-leftovers");
+    let path = dir.join("gone.sqlite");
+    for suffix in ["-wal", "-shm", "-journal"] {
+        std::fs::write(format!("{}{suffix}", path.display()), b"old").unwrap();
+    }
+    let (platform, removed) = recording_platform();
+    Database::delete_database_file(&path, &platform).unwrap();
+    assert_eq!(removed.lock().unwrap().len(), 3);
+    assert!(!removed.lock().unwrap().contains(&path));
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(!exists(Path::new(&format!("{}{suffix}", path.display()))));
+    }
+}
+
+#[test]
+fn deleting_where_the_platform_cannot_say_what_is_there_removes_nothing() {
+    let dir = temp_dir("delete-no-checker");
+    let path = dir.join("unknown.sqlite");
+    std::fs::write(dir.join("unknown.sqlite-wal"), b"old").unwrap();
+    let removed: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let record_removal = Arc::clone(&removed);
+    let platform = TestPlatform::new(1_000, 5).with_file_remover(move |file: &Path| {
+        record_removal.lock().unwrap().push(file.to_owned());
+        remove_file(file)
+    });
+    let error = Database::delete_database_file(&path, &platform).expect_err("refused");
+    assert_eq!(error.kind(), ErrorKind::NotSupported);
+    assert!(removed.lock().unwrap().is_empty());
+    assert!(exists(&dir.join("unknown.sqlite-wal")));
+}
+
+#[test]
+fn deleting_where_a_database_is_made_meanwhile_says_so() {
+    let dir = temp_dir("delete-race");
+    let path = dir.join("new.sqlite");
+    // Nothing is there when asked first; a database is there by the second time.
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&asked);
+    let platform = TestPlatform::new(1_000, 5)
+        .with_file_remover(remove_file)
+        .with_file_checker(move |_: &Path| {
+            Ok(counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0)
+        });
+    let error = Database::delete_database_file(&path, &platform).expect_err("refused");
+    assert_eq!(error.kind(), ErrorKind::Storage);
+    assert!(error.to_string().contains("made at the path"), "{error}");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[test]
 fn deleting_a_database_removes_its_files_and_record() {
     let dir = temp_dir("delete");
     let path = dir.join("doomed.sqlite");
-    let platform = Arc::new(TestPlatform::new(1_000, 5));
+    // The platform records the order it removes files in.
+    let (platform, removed) = recording_platform();
+    let platform = Arc::new(platform);
     let mut db = open_with(&platform, Location::File(&path));
     db.insert("items", &record(&json!({ "id": "a", "name": "A" })))
         .unwrap();
@@ -401,6 +519,10 @@ fn deleting_a_database_removes_its_files_and_record() {
     db.delete_database().unwrap();
     assert!(!exists(&path));
     assert!(!exists(&dir.join("doomed.sqlite-wal")));
+    // The journal files go first: a journal left after a failed removal must not sit beside
+    // a new database made at the path.
+    assert_eq!(removed.lock().unwrap().last(), Some(&path));
+    assert_eq!(removed.lock().unwrap().len(), 4);
     assert_eq!(platform.load_write_number(&device).unwrap(), None);
     // Opening the path again makes a new, empty database.
     let db = open_with(&platform, Location::File(&path));
@@ -423,6 +545,26 @@ fn deleting_a_database_removes_its_files_and_record() {
         ErrorKind::InvalidValue
     );
     assert!(exists(&other));
+    // Opening it is refused too, and adds nothing to it: deleting the database would
+    // otherwise delete the other app's tables.
+    assert_eq!(
+        kind(Database::open(
+            Location::File(&other),
+            "test",
+            &[v1()],
+            Box::new(Arc::clone(&platform)),
+        )),
+        ErrorKind::InvalidValue
+    );
+    let conn = rusqlite::Connection::open(&other).unwrap();
+    let tables: i64 = conn
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+        .unwrap();
+    let journal: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    drop(conn);
+    assert_eq!((tables, journal.as_str()), (1, "delete"));
     let text = dir.join("notes.txt");
     std::fs::write(&text, "not a database at all, just some words in a file").unwrap();
     assert_eq!(
@@ -430,6 +572,15 @@ fn deleting_a_database_removes_its_files_and_record() {
         ErrorKind::InvalidValue
     );
     assert!(exists(&text));
+    assert_eq!(
+        kind(Database::open(
+            Location::File(&text),
+            "test",
+            &[v1()],
+            Box::new(Arc::clone(&platform)),
+        )),
+        ErrorKind::InvalidValue
+    );
     // A database in memory is just closed.
     let (db, _) = open();
     db.delete_database().unwrap();
@@ -518,4 +669,147 @@ fn logs_say_what_happened_without_record_data() {
     db.insert("items", &record(&json!({ "id": "a", "name": "A" })))
         .unwrap();
     assert_eq!(*count.lock().unwrap(), 0);
+}
+
+#[test]
+fn slow_query_warnings_with_no_handler_go_to_the_logger() {
+    let entries = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&entries);
+    let logger = Logger::new(LogLevel::Warn, move |entry| {
+        sink.lock()
+            .unwrap()
+            .push(format!("{} {}", entry.level.name(), entry.event));
+    });
+    let platform = Arc::new(TestPlatform::new(1_000, 8).with_logger(logger));
+    let mut db = open_with(&platform, Location::Memory);
+    db.set_query_options(cairndb_core::QueryOptions::default().with_development(true));
+    let query = Query::parse(r#"{"where": {"name": "Tea"}}"#).unwrap();
+    db.find("items", &query).unwrap();
+    assert_eq!(*entries.lock().unwrap(), ["warn slowQuery"]);
+}
+
+/// Another app's SQLite database in WAL mode, with writes still in its log: the files of a
+/// live database copied while it is open.
+fn foreign_database_with_a_log(dir: &Path) -> PathBuf {
+    let live = dir.join("live.sqlite");
+    let conn = rusqlite::Connection::open(&live).unwrap();
+    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+        .unwrap();
+    conn.execute_batch("PRAGMA wal_autocheckpoint = 0; CREATE TABLE notes (body TEXT);")
+        .unwrap();
+    conn.execute("INSERT INTO notes VALUES ('kept')", [])
+        .unwrap();
+    let copy = dir.join("other-app.sqlite");
+    for suffix in ["", "-wal"] {
+        std::fs::copy(
+            format!("{}{suffix}", live.display()),
+            format!("{}{suffix}", copy.display()),
+        )
+        .unwrap();
+    }
+    drop(conn);
+    copy
+}
+
+#[test]
+fn a_file_with_unusual_characters_in_its_path_is_checked_as_any_other() {
+    let dir = temp_dir("unusual name");
+    let shared = Arc::new(TestPlatform::new(1_000, 9));
+    let platform = || Box::new(Arc::clone(&shared));
+    // A CairnDB database opens again, which reads it as immutable first.
+    let path = dir.join("a b#c%d&e=f;g.sqlite");
+    for _ in 0..2 {
+        let db = Database::open(Location::File(&path), "test", &[v1()], platform()).expect("opens");
+        db.close().expect("closes");
+    }
+    // Another app's database there is refused as one, not as a file that could not be read.
+    let foreign = foreign_database_with_a_log(&dir);
+    let unusual = dir.join("other app #1.sqlite");
+    std::fs::rename(&foreign, &unusual).unwrap();
+    std::fs::rename(
+        format!("{}-wal", foreign.display()),
+        format!("{}-wal", unusual.display()),
+    )
+    .unwrap();
+    let error =
+        Database::open(Location::File(&unusual), "test", &[v1()], platform()).expect_err("refused");
+    assert!(
+        error.to_string().contains("is not a CairnDB database"),
+        "{error}"
+    );
+    // A path a plain open reads as a URI, so it reaches a file the immutable read does not:
+    // that file cannot be checked, and is refused, not opened.
+    let plain = foreign_database_with_a_log(&temp_dir("as-uri"));
+    let as_uri = PathBuf::from(format!("file:{}", plain.display()));
+    let log = PathBuf::from(format!("{}-wal", plain.display()));
+    let before = (std::fs::read(&plain).unwrap(), std::fs::read(&log).unwrap());
+    for refused in [
+        Database::open(Location::File(&as_uri), "test", &[v1()], platform()).map(drop),
+        Database::delete_database_file(&as_uri, shared.as_ref()),
+    ] {
+        let error = refused.expect_err("refused");
+        assert!(
+            error.to_string().contains("could not be checked"),
+            "{error}"
+        );
+    }
+    let after = (std::fs::read(&plain).unwrap(), std::fs::read(&log).unwrap());
+    assert!(after == before, "the file or its log was changed");
+}
+
+#[test]
+fn another_apps_database_and_its_log_are_left_as_they_are() {
+    let dir = temp_dir("foreign-wal");
+    let path = foreign_database_with_a_log(&dir);
+    let wal = dir.join("other-app.sqlite-wal");
+    let listing = || {
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let files_before = listing();
+    let before = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+    assert!(!before.1.is_empty(), "the copy has writes in its log");
+    let platform = Arc::new(
+        TestPlatform::new(1_000, 9)
+            .with_file_remover(remove_file)
+            .with_file_checker(|file: &Path| Ok(std::fs::symlink_metadata(file).is_ok())),
+    );
+    assert_eq!(
+        kind(Database::open(
+            Location::File(&path),
+            "test",
+            &[v1()],
+            Box::new(Arc::clone(&platform)),
+        )),
+        ErrorKind::InvalidValue
+    );
+    assert_eq!(
+        kind(Database::delete_database_file(&path, platform.as_ref())),
+        ErrorKind::InvalidValue
+    );
+    let after = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+    assert!(before == after, "the files were changed");
+    assert_eq!(listing(), files_before, "files were added or removed");
+    // An empty SQLite file that another app has marked as its own is not taken over either.
+    for pragma in ["application_id = 7", "user_version = 3"] {
+        let marked = dir.join(format!("marked-{}.sqlite", pragma.len()));
+        let conn = rusqlite::Connection::open(&marked).unwrap();
+        conn.execute_batch(&format!("PRAGMA {pragma}")).unwrap();
+        drop(conn);
+        assert_eq!(
+            kind(Database::open(
+                Location::File(&marked),
+                "test",
+                &[v1()],
+                Box::new(Arc::clone(&platform)),
+            )),
+            ErrorKind::InvalidValue,
+            "{pragma}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

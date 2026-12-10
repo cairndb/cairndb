@@ -17,6 +17,7 @@
 //!     "primaryKey": "id",
 //!     "fields": {"id": {"type": "string"}, "name": {"type": "string"}, "stock": {"type": "counter"}}
 //! }}}"#)?;
+//! // A platform for tests (the `test-platform` feature); an app uses its facade's platform.
 //! let platform = Box::new(TestPlatform::new(1_000, 7));
 //! let mut db = Database::open(Location::Memory, "shop", &[schema], platform)?;
 //!
@@ -51,6 +52,10 @@ mod platform;
 mod query;
 mod schema;
 mod storage;
+#[cfg(any(test, feature = "test-platform"))]
+mod test_platform;
+#[cfg(test)]
+mod test_random;
 mod typed;
 mod value;
 mod write;
@@ -62,7 +67,7 @@ pub use live::{LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate};
 pub use log::{LogCallback, LogEntry, LogLevel, Logger};
 pub use merge::WriteId;
 pub use merge::conflicts::{Conflicts, DeleteConflict, Deletion, FieldConflict};
-pub use merge::custom::{CustomInput, RuleFailure, RuleFunction, Version};
+pub use merge::custom::{CustomInput, RuleFailure, RuleFunction, Rules, Version};
 pub use merge::exchange::{ApplyReport, Entry};
 pub use merge::history::{HistoryChange, HistoryEntry, HistoryKind};
 pub use merge::quarantine::QuarantineReport;
@@ -70,11 +75,25 @@ pub use migrate::{
     MigrationFailure, MigrationFunction, MigrationProgress, Migrations, OpenOptions,
     ProgressHandler,
 };
-pub use platform::{DeviceId, Platform, TestPlatform};
+pub use platform::{DeviceId, Platform};
 pub use query::{
     Cursor, Explanation, Found, Query, QueryOptions, Read, SlowQuery, SlowQueryHandler,
 };
 pub use schema::{FieldType, ItemType, Schema};
+/// The `serde_json` this crate takes in [`Schema::from_json`], [`Query::from_json`] and
+/// [`Value::from_json`]. Build those values with it, so that they are always of the version
+/// the crate is built with. Depending on this crate has two costs, whichever entry point the
+/// app calls: `serde_json` comes in at exactly that version, so the app and its other
+/// dependencies must use it too, and with `arbitrary_precision` on, which cargo then turns on
+/// for every crate of the app that uses `serde_json` (it keeps each number's text, so that
+/// whole numbers beyond 64 bits are read exactly or refused, never rounded). The text entry
+/// points [`Schema::parse`] and [`Query::parse`] only spare the app's own code from using
+/// `serde_json` types.
+pub use serde_json;
+/// A platform for tests: a clock the test sets and random bytes that are **not** secure. Only
+/// with the `test-platform` feature, so that an app cannot use it by mistake.
+#[cfg(any(test, feature = "test-platform"))]
+pub use test_platform::TestPlatform;
 pub use value::{Decimal, Record, Value};
 pub use write::Transaction;
 

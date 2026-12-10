@@ -5,7 +5,7 @@
 //!
 //! Run: `cargo bench -p cairndb --bench compare`. See `benches/README.md`.
 
-mod common;
+mod workload;
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use std::time::Duration;
 use cairndb::{Entry, Query, Read};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 
-use common::{
+use workload::{
     CATEGORIES, TempDir, category, fill, item, items_v1, key, open_file, open_file_test_platform,
     open_memory, plain_fill, plain_insert, plain_open, plain_rows, price, price_update,
 };

@@ -335,6 +335,10 @@ impl Platform for WebPlatform {
         remove_file(path)
     }
 
+    fn file_exists(&self, path: &Path) -> Result<bool> {
+        file_exists(path)
+    }
+
     fn logger(&self) -> Option<&Logger> {
         self.logger.as_ref()
     }
@@ -403,6 +407,46 @@ pub(crate) fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
+/// Whether anything is at `path` in SQLite's default file system, the one the databases are
+/// opened through.
+pub(crate) fn file_exists(path: &Path) -> Result<bool> {
+    use rusqlite::ffi;
+    let failed = |what: &str| {
+        Error::new(
+            ErrorKind::Storage,
+            format!("cannot tell whether {} exists: {what}", path.display()),
+        )
+    };
+    // On Node, a link to nothing counts too, as on native targets, which SQLite's own check
+    // (following links) does not see.
+    if let Some(found) = crate::nodefs::present(&path.to_string_lossy()) {
+        return found.map_err(|()| failed("the file system cannot say"));
+    }
+    let name = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| failed("the path holds a NUL"))?;
+    let mut out: std::ffi::c_int = 0;
+    // SAFETY: `sqlite3_vfs_find(NULL)` returns SQLite's default file system, which stays
+    // registered while the wasm instance lives (`storage.rs`), or NULL. Wasm here is
+    // single-threaded, so nothing unregisters it meanwhile. Its `xAccess` takes the file system
+    // itself, a NUL-terminated path and a pointer to an int, all of which live through the
+    // call, and writes only that int.
+    #[allow(
+        unsafe_code,
+        reason = "asking for a file is a call into SQLite's file system"
+    )]
+    let code = unsafe {
+        let vfs = ffi::sqlite3_vfs_find(std::ptr::null());
+        match vfs.as_ref().and_then(|v| v.xAccess) {
+            Some(access) => access(vfs, name.as_ptr(), ffi::SQLITE_ACCESS_EXISTS, &raw mut out),
+            None => return Err(failed("no SQLite file system is installed")),
+        }
+    };
+    match code {
+        ffi::SQLITE_OK => Ok(out != 0),
+        _ => Err(failed(&format!("SQLite error {code}"))),
+    }
+}
+
 /// The platform of test databases (`cairndb/testing`): the core's [`TestPlatform`], with files
 /// removed through SQLite's default file system.
 pub(crate) struct TestHost(pub std::sync::Arc<TestPlatform>);
@@ -440,6 +484,10 @@ impl Platform for TestHost {
 
     fn remove_file(&self, path: &Path) -> Result<()> {
         remove_file(path)
+    }
+
+    fn file_exists(&self, path: &Path) -> Result<bool> {
+        file_exists(path)
     }
 
     fn logger(&self) -> Option<&Logger> {

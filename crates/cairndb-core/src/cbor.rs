@@ -228,6 +228,12 @@ pub fn decode(bytes: &[u8]) -> Result<Item, DecodeError> {
 /// Nesting deeper than this is refused, so that hostile input cannot exhaust the stack.
 const MAX_DEPTH: usize = 64;
 
+/// The most items an array or map reserves room for before they are read. The count an input
+/// declares is only a claim: reserving by it would let a small hostile input, with a large count
+/// at each of [`MAX_DEPTH`] levels, take gigabytes before it is refused. Beyond this, the vector
+/// grows as items actually arrive.
+const RESERVE_LIMIT: usize = 64;
+
 struct Decoder<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -297,7 +303,7 @@ impl Decoder<'_> {
             }
             4 => {
                 let n = self.length(info)?;
-                let mut items = Vec::with_capacity(n);
+                let mut items = Vec::with_capacity(n.min(RESERVE_LIMIT));
                 for _ in 0..n {
                     items.push(self.item(depth + 1)?);
                 }
@@ -305,7 +311,7 @@ impl Decoder<'_> {
             }
             5 => {
                 let n = self.length(info)?;
-                let mut pairs = Vec::with_capacity(n);
+                let mut pairs = Vec::with_capacity(n.min(RESERVE_LIMIT));
                 let mut previous: Option<&[u8]> = None;
                 for _ in 0..n {
                     let start = self.at;

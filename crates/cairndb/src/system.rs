@@ -147,6 +147,27 @@ impl Platform for SystemPlatform {
         remove(&path.with_extension("lock"))
     }
 
+    /// SQLite's files on native targets are in the operating system's file system.
+    fn remove_file(&self, path: &Path) -> Result<()> {
+        remove(path)
+    }
+
+    fn file_exists(&self, path: &Path) -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            // A path under a file holds nothing either.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(storage(path, &e)),
+        }
+    }
+
     fn logger(&self) -> Option<&Logger> {
         self.logger.as_deref()
     }
@@ -155,6 +176,31 @@ impl Platform for SystemPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anything_at_a_path_exists_and_a_path_under_a_file_holds_nothing() {
+        let folder =
+            std::env::temp_dir().join(format!("cairndb-system-exists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("file"), b"x").unwrap();
+        let platform = SystemPlatform::new(folder.join("devices")).unwrap();
+        assert!(platform.file_exists(&folder.join("file")).unwrap());
+        assert!(platform.file_exists(&folder.join("sub")).unwrap());
+        assert!(!platform.file_exists(&folder.join("missing")).unwrap());
+        assert!(
+            !platform
+                .file_exists(&folder.join("file").join("under"))
+                .unwrap()
+        );
+        #[cfg(unix)]
+        {
+            // A link to nothing is something at the path.
+            std::os::unix::fs::symlink(folder.join("nowhere"), folder.join("link")).unwrap();
+            assert!(platform.file_exists(&folder.join("link")).unwrap());
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn write_numbers_survive_in_their_folder() {
@@ -196,6 +242,11 @@ mod tests {
         );
         platform.remove_write_number(&device).unwrap();
         assert_eq!(platform.load_write_number(&device).unwrap(), None);
+        let file = folder.join("a-database-file");
+        std::fs::write(&file, b"data").unwrap();
+        platform.remove_file(&file).unwrap();
+        assert!(!file.exists());
+        platform.remove_file(&file).unwrap();
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

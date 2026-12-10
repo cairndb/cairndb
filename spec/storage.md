@@ -326,7 +326,7 @@ A transaction held back by a gap or by waiting is **not stored**: the device dro
 
 A transaction that passes these tests is still **refused**, and nothing of it is stored, if one of these checks fails. A device MUST make all of them:
 
-1. **Encoding** (`invalidEncoding`): `saw` and every value are well-formed CBOR in the deterministic encoding of section 6.1, and every text string in them is valid UTF-8. `saw` is a map from 16-byte byte strings to whole numbers of at least 1, with no key twice, and without the sending device's own id. The transaction has `last` − `first` + 1 writes.
+1. **Encoding** (`invalidEncoding`): `saw` and every value are well-formed CBOR in the deterministic encoding of section 6.1, and every text string in them is valid UTF-8. `saw` is a map from 16-byte byte strings to whole numbers of at least 1, with no key twice, and without the sending device's own id. The transaction has `last` − `first` + 1 writes. Its canonical encoding is at most 4 MiB (4,194,304 bytes), the largest transaction there may be ([sync.md section 14](sync.md#14-limits)); a larger one is refused before it is decoded. A device refuses, with `invalidValue`, an app transaction whose encoding would be larger than 4 MiB less 64 bytes (4,194,240 bytes), so that every transaction it writes can be taken in: the 64 bytes leave room for the `saw` entry a move to a new device id adds (section 4.5), at most 28 bytes.
 2. **Schema** (`schemaMismatch`): if the device holds the transaction's schema version, the transaction's hash equals the device's chained hash for that version (section 4.3). Otherwise the two devices run different schemas under the same version number.
 3. **Values** (`invalidValue`): each write's `kind` and `onDelete` are numbers from section 5.2, and its key is a valid primary key ([data-model.md section 5](data-model.md#5-primary-keys)). No write is to a collection the device's schema marks local-only (section 4.7). For each change to a field the device's schema knows:
    - the op fits the field: op 2 only on `counter` fields; op 3 and 4 only on sets; op 1 on a set only in an insert; op 1 never on a `counter` field;
@@ -617,7 +617,7 @@ CREATE TABLE cairn_migrated_changes (
   rule   INTEGER NOT NULL,     -- the output's merge rule in the step's version, from cairn_rules
   value  BLOB NOT NULL,        -- deterministic CBOR (section 6.1)
   made   INTEGER NOT NULL,     -- the step's version: the version the change counts as made under
-  step   INTEGER NOT NULL,     -- the step's place in that version's migrate list, from 0
+  step   INTEGER NOT NULL,     -- the step's place in that version's migrate list in resolved order (migrations.md section 4.5), from 0
   PRIMARY KEY (dev, number, shape, field)
 ) STRICT, WITHOUT ROWID;
 
@@ -626,7 +626,7 @@ CREATE TABLE cairn_migration_failures (
   number  INTEGER NOT NULL,    -- the write whose translation failed
   shape   INTEGER NOT NULL,    -- as in cairn_migrated: in use, or pending
   version INTEGER NOT NULL,    -- the schema version of the step
-  step    INTEGER NOT NULL,    -- the step's place in that version's migrate list, from 0
+  step    INTEGER NOT NULL,    -- the step's place in that version's migrate list in resolved order (migrations.md section 4.5), from 0
   PRIMARY KEY (dev, number, shape, version, step)
 ) STRICT, WITHOUT ROWID;
 ```

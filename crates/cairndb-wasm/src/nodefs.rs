@@ -33,6 +33,8 @@ extern "C" {
     fn fs_size(fd: i32) -> f64;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = exists)]
     fn fs_exists(path: &str) -> bool;
+    #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = present)]
+    fn fs_present(path: &str) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = unlink)]
     fn fs_unlink(path: &str) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = tempPath)]
@@ -219,6 +221,20 @@ impl SQLiteVfs<Io> for Vfs {
 
 thread_local! {
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether anything is at `path` (a file, a folder, or a link, even one to nothing), if this
+/// file system is installed: `None` if it is not, `Some(Err(()))` if Node cannot say. SQLite's
+/// own checks follow links instead (`access`), as on native targets.
+pub(crate) fn present(path: &str) -> Option<Result<bool, ()>> {
+    if !INSTALLED.with(Cell::get) {
+        return None;
+    }
+    Some(match fs_present(path) {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(()),
+    })
 }
 
 /// Registers the file system as SQLite's default, once per wasm instance.

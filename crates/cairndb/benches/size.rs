@@ -6,14 +6,14 @@
 //! Run: `cargo bench -p cairndb --bench size`. It prints a table; it is not a criterion
 //! benchmark, as each case is one long run.
 
-mod common;
+mod workload;
 
 use std::path::Path;
 use std::time::Instant;
 
 use cairndb::Database;
 
-use common::{
+use workload::{
     FILL_BATCH, TempDir, fill, items_v1, key, open_file, plain_fill, plain_open, price,
     price_update,
 };

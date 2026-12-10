@@ -184,7 +184,6 @@ pub mod kind {
     /// A delete, or `resolveDelete(false)`.
     pub const DELETE: i64 = 3;
     /// A conflict resolution.
-    #[allow(dead_code, reason = "written once merging resolves conflicts")]
     pub const RESOLVE: i64 = 4;
     /// `resolveDelete(true)`.
     pub const KEEP: i64 = 5;

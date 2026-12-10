@@ -43,14 +43,16 @@ Every write carries a **write id**: the device id and that device's write number
 
 Every write also carries a **clock reading**, from a hybrid logical clock: a pair (*wall*, *count*), where *wall* is milliseconds since 1970-01-01T00:00:00Z, from 0 to 2⁶³ − 1, and *count* is a whole number from 0 to 2³² − 1. Each device keeps its last reading (*l*, *c*), starting at (0, 0).
 
-- **On a local write**, with the device's current time *now*: if *now* > *l*, set (*l*, *c*) to (*now*, 0); otherwise set *c* to *c* + 1, or, if that would reach 2³², set (*l*, *c*) to (*l* + 1, 0). The write gets the new (*l*, *c*).
+- **On a local write**, with the device's current time *now*, taken as 2⁶² if it is larger (the **ceiling**): if *now* > *l*, set (*l*, *c*) to (*now*, 0); otherwise set *c* to *c* + 1, or, if that would reach 2³², set (*l*, *c*) to (*l* + 1, 0). The write gets the new (*l*, *c*). If *l* + 1 would pass 2⁶³ − 1, the write fails with `storage`; a device that keeps the ceiling check on receipt (below) never gets there.
 - **On receiving a write** with reading (*l*′, *c*′): if *l*′ > *l*, set (*l*, *c*) to (*l*′, *c*′); if *l*′ = *l*, set *c* to the larger of *c* and *c*′; otherwise change nothing.
 
-So a write that follows another, on any device, always has a larger reading, even if the device's own clock is behind. The *wall* part stays close to real time and is what apps see as a write's time. A received reading outside these ranges is refused ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)), so no device's clock can be pushed out of range.
+So a write that follows another, on any device, always has a larger reading, even if the device's own clock is behind. The *wall* part is what apps see as a write's time. It stays close to real time unless a device sends a reading far ahead of it: every later write then has at least that reading's *wall*.
+
+A received reading outside these ranges is refused with `invalidValue` ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)). So is one whose *wall* is above the ceiling and above *f* + 1. Here *f* is the largest *wall* the write follows: of the writes the transaction's `saw` names, of the sending device's earlier writes, and of the earlier writes of the same transaction. A device takes a transaction in only once it holds all of these ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)), so every device computes the same *f* and decides the same, whatever else it holds; the receiving device's own clock plays no part. A reading above the ceiling therefore only ever follows the readings before it, one millisecond at a time. The ceiling is about 146 million years after 1970, so no real clock reaches it; it is there so that a faulty or hostile device cannot send a reading so large that no later write could follow it. Without it, one such reading would make every later write sort before the writes it saw, on every device, for good.
 
 ### 3.3 Write order
 
-Writes are put in one fixed order, the same on every device: by *wall*, then *count*, then device id (byte by byte). "Later" in this document means later in this order.
+Writes are put in one fixed order, the same on every device: by *wall*, then *count*, then device id (byte by byte), then write number. (A device gives its writes increasing readings, so the write number only decides between writes a faulty device sent with the same reading.) "Later" in this document means later in this order.
 
 ## 4. What "at the same time" means
 
@@ -184,7 +186,8 @@ Two versions are equal if their values are equal: same type and same content, co
 
 - Same writes, same result, in any arrival order (section 1).
 - Concurrency from what writes saw, never from clocks (section 4).
-- Write order by hybrid clock, then device id (section 3).
+- Write order by hybrid clock, then device id, then write number (section 3).
+- A received reading above the ceiling only one past the reading before it (section 3.2).
 - Provisional value: the latest version (section 5.1).
 - Base: the value before the competing changes (section 6.2).
 - Custom functions: deterministic, computed on read (section 5.6).

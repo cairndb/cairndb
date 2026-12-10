@@ -262,7 +262,7 @@ impl Database {
             .into_iter()
             .map(|(dev, number)| write_info(&self.conn, dev, number))
             .collect::<Result<Vec<_>>>()?;
-        infos.sort_by_key(|i| (i.wall, i.count, i.device));
+        infos.sort_by_key(|i| (i.wall, i.count, i.device, i.number));
         Ok((!infos.is_empty()).then(|| DeleteConflict {
             deletes: infos
                 .iter()

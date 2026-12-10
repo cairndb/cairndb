@@ -30,8 +30,18 @@ use crate::typed::{
 };
 use crate::value::Value;
 
+/// The largest encoding of a transaction the app may write: the largest entry a device takes
+/// in (4 MiB, `spec/sync.md` section 14), less room for the `saw` entry a move to a new device
+/// id adds (`spec/storage.md` section 4.5).
+const MAX_WRITTEN_BYTES: usize = crate::merge::exchange::MAX_ENTRY_BYTES - 64;
+
 /// Clock counts stay below this; received readings at or above it are refused.
 pub(crate) const MAX_CLOCK_COUNT: i64 = 1 << 32;
+/// The largest *wall* a device takes from its own clock, and the largest a received reading may
+/// have unless it follows readings this device holds (`spec/merge-rules.md` section 3.2). It is
+/// far beyond any real time, and far below the largest wall, so that a device can always follow
+/// any reading it accepted.
+pub(crate) const WALL_CEILING: i64 = 1 << 62;
 /// CBOR `null`: the value of an op 1 change that unsets a field.
 const NULL: [u8; 1] = [0xf6];
 /// An empty CBOR map: what a local-only transaction saw.
@@ -193,6 +203,19 @@ impl Database {
                 "UPDATE cairn_transactions SET last = ?1 WHERE txn = ?2",
                 params![write_number_to_i64(last)?, txn],
             )?;
+            // Every transaction must be one other devices can take in (`spec/sync.md` section
+            // 14), checked before the write number is recorded. A move to a new device id
+            // below adds one entry to `saw`, which the room left covers.
+            let size = encode_transaction(&self.conn, txn)?.len();
+            if size > MAX_WRITTEN_BYTES {
+                return err(
+                    ErrorKind::InvalidValue,
+                    format!(
+                        "the transaction's encoding is {size} bytes, more than a transaction may \
+                         be ({MAX_WRITTEN_BYTES}); split it into smaller transactions"
+                    ),
+                );
+            }
             let mut dev = self.dev;
             if self
                 .platform
@@ -540,18 +563,30 @@ impl Transaction<'_> {
         self.guard(result)
     }
 
-    /// The next clock reading (`spec/merge-rules.md` section 3.2). When the count is used up,
-    /// the reading moves on a millisecond.
-    fn tick(&mut self) -> (i64, i64) {
-        let now = self.db.platform.now();
+    /// The next clock reading (`spec/merge-rules.md` section 3.2). The platform's time counts
+    /// up to [`WALL_CEILING`]. When the count is used up, the reading moves on a millisecond.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the reading cannot move on: its *wall* is the largest there is. A device
+    /// that keeps to the ceiling on receipt never gets there.
+    fn tick(&mut self) -> Result<(i64, i64)> {
+        let now = self.db.platform.now().min(WALL_CEILING);
         self.clock = if now > self.clock.0 {
             (now, 0)
         } else if self.clock.1 + 1 < MAX_CLOCK_COUNT {
             (self.clock.0, self.clock.1 + 1)
         } else {
-            (self.clock.0.saturating_add(1), 0)
+            let Some(wall) = self.clock.0.checked_add(1) else {
+                return err(
+                    ErrorKind::Storage,
+                    "the clock cannot move past its last reading (a received reading took it \
+                     to the end of its range)",
+                );
+            };
+            (wall, 0)
         };
-        self.clock
+        Ok(self.clock)
     }
 
     /// Adds a checked write to the log and computes its record again.
@@ -573,7 +608,7 @@ impl Transaction<'_> {
         } else {
             self.touched.whole(view.id, key);
         }
-        let (wall, count) = self.tick();
+        let (wall, count) = self.tick()?;
         let db = self.db;
         let local = view.def.local;
         let (dev, held, lane) = if local {
@@ -690,11 +725,11 @@ impl Transaction<'_> {
     ///
     /// # Errors
     ///
-    /// - `invalidValue` if a value does not fit its field, a field is unknown, the key is not a
-    ///   valid key, or there is no such collection;
+    /// - `invalidValue` if a value does not fit its field (a counter's starting amount that
+    ///   does not fit 64 bits included), a field is unknown, the key is not a valid key, or
+    ///   there is no such collection;
     /// - `exists` if a live record has the key;
-    /// - `required` if a required field gets no value;
-    /// - `counterOverflow` if a counter's starting amount does not fit 64 bits.
+    /// - `required` if a required field gets no value.
     pub(crate) fn insert_unguarded(
         &mut self,
         collection: &str,
@@ -763,10 +798,11 @@ impl Transaction<'_> {
                     }
                 }
                 _ => {
+                    // Absent and `null` are the same (`spec/data-model.md` section 6): both
+                    // get the default.
                     let value = match given {
-                        Some(Value::Null) => None,
+                        Some(Value::Null) | None => field.default.clone(),
                         Some(value) => Some(coerce(value, field, path)?),
-                        None => field.default.clone(),
                     };
                     if value.is_none() && field.required {
                         return err(ErrorKind::Required, format!("{path} is required"));
