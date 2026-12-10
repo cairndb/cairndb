@@ -1,10 +1,12 @@
 //! The cryptography of CairnDB's encryption suite 1 (`spec/encryption.md`), behind one crate whose
 //! public API shows none of the cryptography crates' types (ADR 0011 section 7).
 //!
-//! This part holds the symmetric building blocks of sections 3 and 4: key derivation and its
-//! labels, the labels of signatures and hashes, the committed seal, fingerprints, padding and the
-//! kind bytes. Random bytes come from a [`RandomSource`] the caller gives (the platform's secure
-//! generator); the crate has no generator of its own.
+//! It holds the symmetric building blocks of sections 3 and 4 (key derivation and its labels, the
+//! labels of signatures and hashes, the committed seal, fingerprints, padding and the kind
+//! bytes), the passphrase slot's Argon2id (5.1), the recovery root and its words (6), a device's
+//! or the identity's keys (6.2), hybrid signatures (7) and grants (8). Random bytes come from a
+//! [`RandomSource`] the caller gives (the platform's secure generator); the crate has no
+//! generator of its own.
 //!
 //! ```
 //! use cairndb_crypto::{DeriveLabel, Key, RandomSource, derive, open, seal};
@@ -29,23 +31,36 @@
 mod derive;
 mod error;
 mod fingerprint;
+mod grant;
 mod key;
+mod keys;
 mod kind;
 #[cfg(test)]
 mod known_answers;
 mod labels;
 mod padding;
+mod passphrase;
 mod random;
+mod recovery;
 mod seal;
+mod signature;
 
 pub use derive::{DeriveLabel, derive};
 pub use error::Error;
 pub use fingerprint::{
     ED25519_PUBLIC_KEY_LENGTH, MLDSA65_PUBLIC_KEY_LENGTH, XWING_PUBLIC_KEY_LENGTH, fingerprint,
 };
+pub use grant::{
+    GRANT_HEADER_LENGTH, GRANT_LENGTH, GrantHeader, SUITE_1, check_values_match,
+    database_key_check, make_grant, open_grant, verify_grant,
+};
 pub use key::{KEY_LENGTH, Key};
+pub use keys::{PrivateKeys, PublicKeys, Seeds};
 pub use kind::{AtRestKind, ObjectKind};
 pub use labels::{HashLabel, SignatureLabel, labelled_hash, slot_challenge};
 pub use padding::{DEFAULT_PADDING_MINIMUM, padded_length, padme};
+pub use passphrase::{PassphraseCost, passphrase_secret};
 pub use random::RandomSource;
+pub use recovery::{RecoveryRoot, RecoveryWords, WordCount};
 pub use seal::{NONCE_LENGTH, SEAL_OVERHEAD, open, open_key, seal};
+pub use signature::SIGNATURE_LENGTH;

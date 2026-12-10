@@ -1,4 +1,4 @@
-//! The standards' known-answer tests for the primitives under this crate: XChaCha20-Poly1305
+//! The standards' known-answer tests for the symmetric primitives: XChaCha20-Poly1305
 //! (draft-irtf-cfrg-xchacha-03, appendix A.3.1), HKDF-SHA-256 (RFC 5869, appendix A, cases 1
 //! to 3), HMAC-SHA-256 (RFC 4231, case 2) and SHA-256 (FIPS 180-4's examples "abc" and the
 //! two-block message). They run natively and in WebAssembly.
@@ -10,6 +10,8 @@ use chacha20poly1305::{AeadInOut, KeyInit, Tag, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
+
+use super::hex;
 
 #[test]
 fn xchacha20_poly1305() {
@@ -113,11 +115,4 @@ fn sha256() {
     for (message, digest) in cases {
         assert_eq!(Sha256::digest(message).as_slice(), hex(digest).as_slice());
     }
-}
-
-fn hex(text: &str) -> Vec<u8> {
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-        .collect()
 }

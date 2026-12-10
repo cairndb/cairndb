@@ -31,6 +31,26 @@ chacha20poly1305 = { version = "=0.11.0", default-features = false }
 hkdf = { version = "=0.13.0", default-features = false }
 hmac = { version = "=0.13.0", default-features = false }
 zeroize = { version = "=1.9.2", default-features = false }
+# The public-key and passphrase cryptography of suite 1 (crates/cairndb-crypto, ADR 0011 section 7):
+# Ed25519 signatures (2.x or later only: RUSTSEC-2022-0093), with curve25519-dalek to check that
+# public keys and signatures' R are canonical encodings (spec/encryption.md section 7); ML-DSA-65
+# signatures (RustCrypto, the same generation as the ML-KEM inside hpke); HPKE with the X-Wing
+# KEM for grants (its exporter only; it needs one AEAD built in, and ChaCha20-Poly1305 is already
+# here); Argon2id for passphrases, with Unicode NFC for the passphrase's text; and
+# constant-time comparison of key check values.
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
+curve25519-dalek = { version = "=5.1.0", default-features = false }
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["zeroize"] }
+hpke = { version = "=0.15.2", default-features = false, features = ["mlkem", "x25519", "chacha"] }
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+unicode-normalization = { version = "=0.1.26", default-features = false }
+subtle = { version = "=2.6.1", default-features = false }
+# A second ML-KEM-768 implementation, for the differential test of the one inside X-Wing (tests
+# only), and its SHAKE256 to expand X-Wing's private key independently.
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
+libcrux-sha3 = { version = "=0.0.13", default-features = false }
+# The X-Wing code inside hpke, called directly by the tests for the known answers' shared secrets.
+x-wing = { version = "=0.1.1", default-features = false }
 # Running a crate's tests in WebAssembly, under Node (wasm-bindgen-test-runner).
 wasm-bindgen-test = "=0.3.79"
 # Secure random bytes for device ids and generated keys (native builds of the facade).
@@ -65,6 +85,13 @@ opt-level = 3
 
 [profile.test.package.cairndb-core]
 opt-level = 2
+
+# Argon2id with 64 MiB, as the key file vector uses, takes seconds without optimisations.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 # The wasm file of the npm package: optimised for size, which costs no measurable speed there.
 [profile.wasm]

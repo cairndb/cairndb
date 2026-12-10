@@ -305,3 +305,18 @@ Not options, so that every database keeps the same floor:
 ### 2026-12-10: no paid outside review planned for now
 
 Section 7 said an independent review of the encryption layer before 1.0 was planned, as a cost the maintainers would decide on. They decided: no paid outside review is planned for now. The specs, their test vectors and the code are public, so anyone may review them, and the vectors were checked by a second implementation built on other libraries ([encryption.md section 14](../spec/encryption.md#14-test-vectors)). This may change before 1.0; if it does, a later amendment says so. The rest of the decision stands.
+
+### 2026-12-10: the crates for signatures, grants, passphrases and words
+
+Section 7 left the ML-DSA-65 crate to the code that builds signatures, and listed `ed25519-dalek` 2.x. The cryptography crate (`crates/cairndb-crypto`) now uses:
+
+- **ML-DSA-65: RustCrypto `ml-dsa`.** It is pure Rust and builds for WebAssembly with no special flags; it is the same generation of RustCrypto crates as the ML-KEM inside `hpke` and the symmetric crates already used (one `sha3`, one `digest`); it makes keys from the 32-byte seed ξ, so the identity's keys come from the recovery root; and it gives FIPS 204's internal signing function, to which CairnDB hands fresh randomness, so signing is hedged. It passes samples of NIST's ACVP tests for key generation, signing and verification, and the spec's vectors, which a second implementation checked.
+- **Ed25519: `ed25519-dalek` 3.0.** Section 7's rule is that versions before 2.0 are not used (RUSTSEC-2022-0093); 3.0 keeps 2.x's strict verification and shares `curve25519-dalek` 5 with the X25519 inside X-Wing, where 2.x would bring a second copy of the curve and of SHA-2. The crate also checks itself that the public key and `R` are canonical encodings, as [encryption.md section 7](../spec/encryption.md#7-signatures) asks.
+- **X-Wing:** the X-Wing inside `hpke` (the `x-wing` crate) gives draft -11's test vectors byte for byte. Its ML-KEM-768 is checked against `libcrux-ml-kem` in the tests.
+- **Recovery words:** the BIP-39 English list as a data file in the crate, checked by a test against the SHA-256 of `bip-0039/english.txt` in the BIP's repository, rather than a crate: the encoding is a few lines, and the `bip39` crate also brings its own hashing for BIP-39's PBKDF2 step, which CairnDB does not use.
+- **Passphrases:** `argon2` (RustCrypto) and `unicode-normalization` for the NFC the spec asks for.
+- **Constant-time comparison** of key check values: `subtle`.
+
+Audit status, as found on 2026-12-10: none of `ml-dsa`, `hpke`, `x-wing`, `argon2`, `unicode-normalization` or `subtle` has an independent audit we found; the `curve25519-dalek` audit of section 7 covered an earlier version than 5.1, and `ed25519-dalek` 3.0 has none of its own. The hybrids of section 3 still keep a classical half beside each post-quantum one.
+
+The rest of the decision stands.

@@ -1,6 +1,6 @@
 [package]
 name = "cairndb-crypto"
-description = "The cryptography of CairnDB's encryption suite 1: key derivation, the committed seal, padding, kind bytes and fingerprints."
+description = "The cryptography of CairnDB's encryption suite 1: key derivation, the committed seal, padding, kind bytes, fingerprints, hybrid signatures, grants, passphrases and recovery words."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,10 +13,20 @@ chacha20poly1305 = { workspace = true, features = ["zeroize"] }
 hkdf.workspace = true
 hmac = { workspace = true, features = ["zeroize"] }
 sha2 = { workspace = true, features = ["zeroize"] }
-zeroize.workspace = true
+zeroize = { workspace = true, features = ["alloc"] }
+ed25519-dalek.workspace = true
+curve25519-dalek.workspace = true
+ml-dsa.workspace = true
+hpke.workspace = true
+argon2.workspace = true
+unicode-normalization.workspace = true
+subtle.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+libcrux-ml-kem.workspace = true
+libcrux-sha3.workspace = true
+x-wing.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 wasm-bindgen-test.workspace = true
