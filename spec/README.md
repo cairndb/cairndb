@@ -9,6 +9,7 @@ The rules every implementation must follow, written with MUST, SHOULD and MAY. E
 | [query.md](query.md) | the query form, conditions, comparing values, sorting, paging, counting, conflicts in queries, indexes, live queries | draft |
 | [storage.md](storage.md) | how a database is laid out in SQLite: metadata, schema versions and ids, the change log, value encoding, record tables, conflicts, counter totals, writing, history | draft |
 | [migrations.md](migrations.md) | transforming records when the schema changes: declaring a migration, translating writes, moving up, failures, devices on older versions | draft |
+| [threat-model.md](threat-model.md) | what encryption protects, from whom, and what it does not: assets, attackers, claims and limits | draft |
 | [vectors/](vectors/README.md) | test cases as data, and their format | merge (with migration) and query cases |
 
-Planned: wire format, relay protocol, shared spaces.
+Planned: encryption, wire format, relay protocol, shared spaces.

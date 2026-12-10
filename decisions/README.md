@@ -14,3 +14,4 @@ Architecture decision records: one decision per file, numbered, never rewritten 
 | [0008](0008-attachments.md) | Attachments: files belong to records, in an optional add-on | accepted |
 | [0009](0009-format-1-keeps-the-whole-log.md) | Format 1 keeps the whole change log; history settings only hide entries | accepted |
 | [0010](0010-migrations-translate-writes.md) | Migrations translate old writes on read; they never write | accepted |
+| [0011](0011-encryption.md) | Encryption: on the wire, at rest, keys and algorithms | proposed |
