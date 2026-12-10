@@ -299,3 +299,9 @@ Not options, so that every database keeps the same floor:
 - **Every device keeps the identity's private keys.** Any device could then add others, and the words could be shown again later. Rejected as the default: a stolen device would carry the identity, and removing it would protect nothing.
 - **Derive the database key from the root**, with no grants. Simpler, but the key could never be rotated without a new identity, and a removed device would keep reading. Rejected.
 - **Group key agreement with forward secrecy** (for example MLS). Protects past and future messages after a key leaks, but needs a strict order of key changes, which conflicts with devices writing offline, and has no audited implementation for our targets. Rejected for phase 2 and 4; a later suite or decision may revisit it.
+
+## Amendments
+
+### 2026-12-10: no paid outside review planned for now
+
+Section 7 said an independent review of the encryption layer before 1.0 was planned, as a cost the maintainers would decide on. They decided: no paid outside review is planned for now. The specs, their test vectors and the code are public, so anyone may review them, and the vectors were checked by a second implementation built on other libraries ([encryption.md section 14](../spec/encryption.md#14-test-vectors)). This may change before 1.0; if it does, a later amendment says so. The rest of the decision stands.

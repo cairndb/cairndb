@@ -32,7 +32,7 @@ jobs:
           node-version: 22
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: cargo-deny
+          tool: cargo-deny,wasm-bindgen@0.2.129
       # The wasm build needs a clang that can target wasm32 and its llvm-ar: the runner's LLVM on
       # Linux, Homebrew's on macOS (Apple's clang cannot), and the preinstalled one on Windows.
       - name: Find LLVM for the wasm build

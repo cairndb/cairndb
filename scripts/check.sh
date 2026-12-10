@@ -83,9 +83,19 @@ wasm_build() {
     return
   fi
   step "rust: wasm build" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
-    cargo build -p cairndb-core -p cairndb -p cairndb-wasm --target wasm32-unknown-unknown
+    cargo build -p cairndb-core -p cairndb-crypto -p cairndb -p cairndb-wasm --target wasm32-unknown-unknown
   step "rust: wasm clippy" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
-    cargo clippy -p cairndb-wasm --target wasm32-unknown-unknown -- -D warnings
+    cargo clippy -p cairndb-wasm -p cairndb-crypto --target wasm32-unknown-unknown -- -D warnings
+  # The cryptography's vectors and known-answer tests in WebAssembly too (ADR 0011 section 7),
+  # under Node, through wasm-bindgen's test runner.
+  if command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
+    step "rust: crypto tests in wasm" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
+      CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+      cargo test -p cairndb-crypto --target wasm32-unknown-unknown
+  else
+    wasm_unavailable "rust: crypto tests in wasm" \
+      "wasm-bindgen-test-runner not found (cargo install wasm-bindgen-cli --version 0.2.129 --locked)"
+  fi
 }
 
 # The npm package's wasm file: the wasm crate built for release, then wasm-bindgen's glue.

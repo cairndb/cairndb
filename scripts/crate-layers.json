@@ -2,7 +2,7 @@
   "description": "Rust workspace crates by layer, lowest first (ARCHITECTURE.md section 1). A crate may depend only on crates in lower layers; in a layer marked ordered, also on the crates listed before it. Every workspace crate must be listed.",
   "layers": [
     { "name": "core", "crates": ["cairndb-core"] },
-    { "name": "add-ons", "ordered": true, "crates": [] },
+    { "name": "add-ons", "ordered": true, "crates": ["cairndb-crypto"] },
     { "name": "facade", "crates": ["cairndb"] },
     { "name": "bindings and the relay's server", "crates": ["cairndb-wasm"] }
   ]

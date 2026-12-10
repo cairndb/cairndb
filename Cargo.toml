@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 cairndb-core = { path = "crates/cairndb-core", version = "=0.1.0-alpha.1" }
 cairndb = { path = "crates/cairndb", version = "=0.1.0-alpha.1" }
+cairndb-crypto = { path = "crates/cairndb-crypto", version = "=0.1.0-alpha.1" }
 # SQLite with its C source compiled in, the same pinned version on every platform. On
 # wasm32-unknown-unknown it builds through sqlite-wasm-rs, which must stay on 0.6.x with
 # rusqlite 0.43; upgrade the two together.
@@ -23,6 +24,15 @@ sha2 = { version = "=0.11.3", default-features = false }
 # Parsing schemas, exports and the test vectors. `arbitrary_precision` keeps each number's text, so
 # that whole numbers beyond 64 bits are read exactly or refused, never rounded.
 serde_json = { version = "=1.0.157", features = ["arbitrary_precision"] }
+# The symmetric cryptography of encryption suite 1 (crates/cairndb-crypto, ADR 0011 section 7):
+# XChaCha20-Poly1305 for sealing, HKDF-SHA-256 for deriving keys, HMAC-SHA-256 for the seal's key
+# commitment, and wiping key material from memory when it is dropped.
+chacha20poly1305 = { version = "=0.11.0", default-features = false }
+hkdf = { version = "=0.13.0", default-features = false }
+hmac = { version = "=0.13.0", default-features = false }
+zeroize = { version = "=1.9.2", default-features = false }
+# Running a crate's tests in WebAssembly, under Node (wasm-bindgen-test-runner).
+wasm-bindgen-test = "=0.3.79"
 # Secure random bytes for device ids and generated keys (native builds of the facade).
 getrandom = "=0.4.4"
 # The wasm build for JavaScript (crates/cairndb-wasm): the bridge to JavaScript, and the SQLite

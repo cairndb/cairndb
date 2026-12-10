@@ -1,0 +1,51 @@
+//! The cryptography of CairnDB's encryption suite 1 (`spec/encryption.md`), behind one crate whose
+//! public API shows none of the cryptography crates' types (ADR 0011 section 7).
+//!
+//! This part holds the symmetric building blocks of sections 3 and 4: key derivation and its
+//! labels, the labels of signatures and hashes, the committed seal, fingerprints, padding and the
+//! kind bytes. Random bytes come from a [`RandomSource`] the caller gives (the platform's secure
+//! generator); the crate has no generator of its own.
+//!
+//! ```
+//! use cairndb_crypto::{DeriveLabel, Key, RandomSource, derive, open, seal};
+//!
+//! # struct Counter;
+//! # impl RandomSource for Counter {
+//! #     type Error = std::convert::Infallible;
+//! #     fn fill_random(&self, bytes: &mut [u8]) -> Result<(), Self::Error> {
+//! #         bytes.iter_mut().enumerate().for_each(|(i, b)| *b = i as u8);
+//! #         Ok(())
+//! #     }
+//! # }
+//! # let random = Counter; // an app gives its platform's secure random source
+//! let database_key = Key::from_bytes([7; 32]);
+//! let object_key = derive(database_key.as_bytes(), DeriveLabel::BatchKey, &[0; 20]);
+//!
+//! let sealed = seal(&object_key, b"header", b"the plaintext", &random)?;
+//! assert_eq!(open(&object_key, b"header", &sealed)?, b"the plaintext");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+mod derive;
+mod error;
+mod fingerprint;
+mod key;
+mod kind;
+#[cfg(test)]
+mod known_answers;
+mod labels;
+mod padding;
+mod random;
+mod seal;
+
+pub use derive::{DeriveLabel, derive};
+pub use error::Error;
+pub use fingerprint::{
+    ED25519_PUBLIC_KEY_LENGTH, MLDSA65_PUBLIC_KEY_LENGTH, XWING_PUBLIC_KEY_LENGTH, fingerprint,
+};
+pub use key::{KEY_LENGTH, Key};
+pub use kind::{AtRestKind, ObjectKind};
+pub use labels::{HashLabel, SignatureLabel, labelled_hash, slot_challenge};
+pub use padding::{DEFAULT_PADDING_MINIMUM, padded_length, padme};
+pub use random::RandomSource;
+pub use seal::{NONCE_LENGTH, SEAL_OVERHEAD, open, open_key, seal};
