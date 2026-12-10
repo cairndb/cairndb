@@ -40,6 +40,7 @@ Decisions that shape the project are recorded in [`decisions/`](decisions/), one
 - **Dependencies:** exact versions, added on purpose with a reason in the pull request. Licenses must be compatible with MIT and Apache-2.0.
 - **Names** say what a thing is or does. No `utils`, `misc`, `helpers` or `common` folders.
 - **Crates depend only downwards:** an add-on may use the core, never the reverse.
+- **Where code goes** and how it is split into files and modules: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## 6. Writing
 

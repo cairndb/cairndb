@@ -1,6 +1,6 @@
 # Notes for AI helpers
 
-Follow [CONTRIBUTING.md](CONTRIBUTING.md): it is the source of truth for decisions, code, tests, writing and commits. In addition:
+Follow [CONTRIBUTING.md](CONTRIBUTING.md): it is the source of truth for decisions, code, tests, writing and commits. [ARCHITECTURE.md](ARCHITECTURE.md) says where code goes and how it is split. In addition:
 
 - Read [ROADMAP.md](ROADMAP.md) and the relevant files in [`decisions/`](decisions/) and [`spec/`](spec/) before changing anything.
 - Do the asked change only. List other findings instead of fixing them unasked.
