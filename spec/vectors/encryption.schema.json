@@ -1,0 +1,293 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cairndb.dev/spec/vectors/encryption.schema.json",
+  "title": "CairnDB encryption vector",
+  "description": "One test vector of spec/encryption.md. Byte strings are lower-case hex.",
+  "type": "object",
+  "required": ["id", "description", "spec", "kind"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z]+-[0-9]{3}$" },
+    "description": { "type": "string", "minLength": 1 },
+    "spec": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "pattern": "^encryption\\.md#[0-9a-z-]+$" }
+    },
+    "kind": {
+      "enum": [
+        "derive",
+        "padding",
+        "seal",
+        "page",
+        "walFrame",
+        "header",
+        "keyFile",
+        "keyFileOpen",
+        "identity",
+        "words",
+        "signature",
+        "grant",
+        "batch",
+        "attachment",
+        "batchOpen",
+        "grantOpen",
+        "attachmentOpen"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "derive" } } },
+      "then": {
+        "required": ["cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["label", "key", "context", "output"],
+              "properties": {
+                "label": { "type": "string" },
+                "key": { "$ref": "#/$defs/hex" },
+                "context": { "$ref": "#/$defs/hex" },
+                "output": { "$ref": "#/$defs/hex32" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "padding" } } },
+      "then": { "required": ["minimum", "cases", "largerMinimum"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "seal" } } },
+      "then": {
+        "required": ["seal", "open"],
+        "properties": {
+          "open": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["key", "aad", "sealed", "expect"],
+              "properties": { "expect": { "$ref": "#/$defs/openResult" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "page" } } },
+      "then": {
+        "required": ["fileKey", "fileId", "pageSize", "page", "nonce", "plain", "pageKey", "aad", "disk"]
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "walFrame" } } },
+      "then": {
+        "required": [
+          "fileKey",
+          "fileId",
+          "pageSize",
+          "walHeader",
+          "frame",
+          "frameHeader",
+          "page",
+          "nonce",
+          "aad",
+          "disk"
+        ]
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "header" } } },
+      "then": { "required": ["cases"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "keyFile" } } },
+      "then": { "required": ["fileKey", "fileId", "pageSize", "keyCheck", "slots", "file", "expect"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "keyFileOpen" } } },
+      "then": {
+        "required": ["base", "cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["note", "expect"],
+              "properties": { "expect": { "$ref": "#/$defs/errorOr" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "identity" } } },
+      "then": { "required": ["root", "words", "root32", "seeds", "keys"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "words" } } },
+      "then": {
+        "required": ["cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["words", "expect"],
+              "properties": { "expect": { "$ref": "#/$defs/errorOr" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "signature" } } },
+      "then": { "required": ["context", "mldsa65PublicKey", "signer", "cases"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "grant" } } },
+      "then": {
+        "required": [
+          "syncId",
+          "epoch",
+          "databaseKey",
+          "maker",
+          "recipient",
+          "header",
+          "eseed",
+          "enc",
+          "grantKey",
+          "nonce",
+          "sealed",
+          "signedMessage",
+          "signature",
+          "grant",
+          "keyCheck"
+        ]
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "batch" } } },
+      "then": {
+        "required": [
+          "syncId",
+          "deviceId",
+          "number",
+          "epoch",
+          "databaseKey",
+          "signer",
+          "previous",
+          "transactions",
+          "digests",
+          "signedMessage",
+          "hash",
+          "signature",
+          "header",
+          "nonce",
+          "object"
+        ]
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "batchOpen" } } },
+      "then": {
+        "required": ["syncId", "deviceId", "epoch", "databaseKey", "boundTo", "heldPrevious", "cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["note", "object", "expect"],
+              "properties": { "expect": { "$ref": "#/$defs/errorOr" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "grantOpen" } } },
+      "then": {
+        "required": ["recipient", "maker", "cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["note", "grant", "keyCheck", "expect"],
+              "properties": { "expect": { "$ref": "#/$defs/errorOr" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "attachmentOpen" } } },
+      "then": {
+        "required": ["base", "cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["note", "edit", "expect"],
+              "properties": { "expect": { "$ref": "#/$defs/errorOr" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "attachment" } } },
+      "then": {
+        "required": [
+          "content",
+          "contentHash",
+          "attachmentKey",
+          "noncePrefix",
+          "header",
+          "paddedLength",
+          "tags",
+          "address"
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "hex": { "type": "string", "pattern": "^([0-9a-f]{2})*$" },
+    "hex32": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "openResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["plaintext"],
+          "properties": { "plaintext": { "$ref": "#/$defs/hex" } }
+        },
+        {
+          "type": "object",
+          "required": ["error"],
+          "properties": { "error": { "enum": ["commitment", "tag"] } }
+        }
+      ]
+    },
+    "errorOr": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "enum": [
+            "wrongKey",
+            "storage",
+            "unsupportedSuite",
+            "invalidValue",
+            "formatTooNew",
+            "badSignature",
+            "tampered"
+          ]
+        }
+      }
+    }
+  }
+}

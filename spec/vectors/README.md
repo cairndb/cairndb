@@ -1,11 +1,12 @@
 # Test vectors
 
-Test vectors are test cases written as data, so that every implementation and every language binding runs the same cases. Each file is one case.
+Test vectors are test cases written as data, so that every implementation and every language binding runs the same cases. Each file is one case (an encryption vector may hold a table of cases of one kind).
 
 | Folder | Tests | Format |
 |---|---|---|
 | [`merge/`](merge/) | [merge-rules.md](../merge-rules.md), the merging parts of [data-model.md](../data-model.md), and [migrations.md](../migrations.md) (files `migrate-…`) | [`merge.schema.json`](merge.schema.json) |
 | [`query/`](query/) | [query.md](../query.md) | [`query.schema.json`](query.schema.json) |
+| [`encryption/`](encryption/) | [encryption.md](../encryption.md) | [`encryption.schema.json`](encryption.schema.json) |
 
 ## Merge vectors
 
@@ -141,3 +142,48 @@ Values are written as in merge vectors: scaled counters as decimal strings with 
 ### Checks
 
 Every query vector and dataset MUST be valid against [`query.schema.json`](query.schema.json) (JSON Schema 2020-12). It refers to definitions in `merge.schema.json`, so a validator needs both files.
+
+## Encryption vectors
+
+An encryption vector gives the inputs and outputs of one object of [encryption.md](../encryption.md), byte for byte. Every input that is random in use (keys, nonces, seeds, X-Wing's 64 bytes of encapsulation randomness) is given, so an implementation that takes its randomness from the test reproduces every output exactly.
+
+```json
+{
+  "id": "seal-001",
+  "description": "The committed seal: ...",
+  "spec": ["encryption.md#42-the-committed-seal"],
+  "kind": "seal",
+  "seal": { "key": "…", "nonce": "…", "aad": "…", "plaintext": "…", "sealed": "…" },
+  "open": [ { "key": "…", "aad": "…", "sealed": "…", "expect": { "error": "commitment" } } ]
+}
+```
+
+### Fields
+
+- `id`, `description`, `spec`: as for merge vectors.
+- `kind`: what the vector tests, which decides its other fields.
+- Byte strings are lower-case hexadecimal. Numbers are JSON numbers.
+- `expect` holds the result: the output, or `{"error": "<name>"}` with an error of [encryption.md section 12](../encryption.md#12-errors) (or `storage`, `formatTooNew`, `invalidValue`), or, for opening a sealed object, `"commitment"` (the commitment did not match) or `"tag"` (it matched, the tag did not).
+
+| Kind | Files | What a runner does |
+|---|---|---|
+| `derive` | `derive-001` | Runs `derive` (section 3) for each case and compares `output`. |
+| `padding` | `padding-001` | Computes `padme` and the padded length with the default and a larger minimum (section 4.4). |
+| `seal` | `seal-001` | Seals with the given nonce and compares; opens each case and compares the result (section 4.2). |
+| `page`, `walFrame` | `page-001`, `page-002`, `wal-001` | Derives the page key, builds the associated data, seals the plain page or frame with the given nonce and compares `disk`; checks that another page number, frame index or salts fail (sections 5.3 and 5.4). |
+| `header` | `header-001` | Builds the 100-byte header for each page size (section 5.5). |
+| `keyFile` | `keyfile-001` | Builds both copies of the key file from the inputs and compares `file`; opens it with each slot and with the file key (sections 5.1 and 5.2). |
+| `keyFileOpen` | `keyfile-002` | Changes the bytes of the named key file as each case says (`flip`: XOR 0x01 at these offsets; `set`: write these bytes at an offset; `truncate`: cut the file to this length), opens it as `unlock` (a slot's secret) or `fileKey` says, and compares the result. |
+| `identity` | `recovery-001`, `recovery-002` | Turns the root into words and back, derives the 32-byte root and the identity's seeds, public keys and fingerprint (section 6). |
+| `words` | `recovery-003` | Reads each string of words back into a root, or fails as `expect` says (section 6.1). |
+| `signature` | `signature-001` | Verifies each case with the signer's ML-DSA-65 public key and the context string, and compares `valid`; re-signs the valid case with deterministic ML-DSA and compares (section 7). |
+| `grant` | `grant-001` | Builds the header, encapsulates with `eseed`, exports the grant key, seals, signs and compares each step; opens the grant with the recipient's seed (section 8). |
+| `batch` | `batch-001`, `batch-002` | Builds the signed message, hash, signature, body, padding and sealed object and compares them; opens the object and reads the transactions back (section 9). The transactions are opaque bytes standing for canonical encodings. |
+| `attachment` | `attachment-001`, `attachment-002` | Builds the header and chunks of the content (byte `i` is `i` mod 251) and compares the tags, length, address and, when given, the whole ciphertext (section 10). |
+| `batchOpen` | `batch-003` | Takes in each sealed batch as [encryption.md section 9.4](../encryption.md#94-taking-in-a-batch) steps 1 to 6 say, for a device that holds batch 1 (hash `heldPrevious`) and has the device id bound to `boundTo`; compares `{"accepted": true}` or the error. |
+| `grantOpen` | `grant-002` | Opens each grant as the recipient, checking it against the epoch's `keyCheck` (section 8.3); compares the database key or the error. |
+| `attachmentOpen` | `attachment-003` | Rebuilds the named attachment, applies the edit (`dropLastChunk`, `swapChunks`, `repeatLastChunk`, `flip`: XOR 0x01 at offsets of the encrypted bytes; or a metadata `contentHash` or `size` to check against), decrypts it (section 10) and compares the content length or the error. |
+
+### Checks
+
+Every encryption vector MUST be valid against [`encryption.schema.json`](encryption.schema.json) (JSON Schema 2020-12).

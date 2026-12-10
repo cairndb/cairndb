@@ -1,0 +1,108 @@
+{
+  "id": "padding-001",
+  "description": "The Padmé rule, and padded sizes with the default minimum of 4096 bytes and with a larger minimum.",
+  "spec": [
+    "encryption.md#44-padding"
+  ],
+  "kind": "padding",
+  "minimum": 4096,
+  "cases": [
+    {
+      "length": 1,
+      "padme": 1,
+      "padded": 4096
+    },
+    {
+      "length": 2,
+      "padme": 2,
+      "padded": 4096
+    },
+    {
+      "length": 9,
+      "padme": 10,
+      "padded": 4096
+    },
+    {
+      "length": 100,
+      "padme": 104,
+      "padded": 4096
+    },
+    {
+      "length": 255,
+      "padme": 256,
+      "padded": 4096
+    },
+    {
+      "length": 256,
+      "padme": 256,
+      "padded": 4096
+    },
+    {
+      "length": 1000,
+      "padme": 1024,
+      "padded": 4096
+    },
+    {
+      "length": 1025,
+      "padme": 1088,
+      "padded": 4096
+    },
+    {
+      "length": 3377,
+      "padme": 3456,
+      "padded": 4096
+    },
+    {
+      "length": 4096,
+      "padme": 4096,
+      "padded": 4096
+    },
+    {
+      "length": 4097,
+      "padme": 4352,
+      "padded": 4352
+    },
+    {
+      "length": 5000,
+      "padme": 5120,
+      "padded": 5120
+    },
+    {
+      "length": 65536,
+      "padme": 65536,
+      "padded": 65536
+    },
+    {
+      "length": 70000,
+      "padme": 71680,
+      "padded": 71680
+    },
+    {
+      "length": 1000000,
+      "padme": 1015808,
+      "padded": 1015808
+    },
+    {
+      "length": 123456789,
+      "padme": 123731968,
+      "padded": 123731968
+    }
+  ],
+  "largerMinimum": [
+    {
+      "length": 100,
+      "minimum": 16384,
+      "padded": 16384
+    },
+    {
+      "length": 10000,
+      "minimum": 16384,
+      "padded": 16384
+    },
+    {
+      "length": 20000,
+      "minimum": 16384,
+      "padded": 20480
+    }
+  ]
+}

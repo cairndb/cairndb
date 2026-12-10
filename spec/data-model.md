@@ -248,7 +248,7 @@ A collection in a schema version MAY have a `migrate` list: steps that set field
 
 ## 10. Errors
 
-Every binding reports these names, so apps can tell errors apart in any language. Errors of storage and sync are in [storage.md section 14](storage.md#14-errors), errors of queries in [query.md section 12](query.md#12-errors), and `migrationFailed` in [migrations.md section 4.4](migrations.md#44-when-a-function-fails).
+Every binding reports these names, so apps can tell errors apart in any language. Errors of storage and sync are in [storage.md section 14](storage.md#14-errors), errors of encryption in [encryption.md section 12](encryption.md#12-errors) (and in this table), errors of queries in [query.md section 12](query.md#12-errors), and `migrationFailed` in [migrations.md section 4.4](migrations.md#44-when-a-function-fails).
 
 Every error carries four things, and bindings MUST pass all four on:
 
@@ -270,6 +270,11 @@ Every error carries four things, and bindings MUST pass all four on:
 | `noConflict` | `resolve` or `resolveDelete` finds no open conflict to resolve on this device ([merge-rules.md sections 7 and 8](merge-rules.md#7-resolving-a-conflict)). |
 | `databaseLocked` | A database is opened or deleted while it is open in another connection (section 2). |
 | `storage` | The database file or the platform failed: SQLite reported an error, the platform's storage could not be read or written, or the file does not hold what the core wrote. The message says what failed. |
+| `wrongKey` | The key the app gives, or the secret given for a key slot (passphrase, passkey, platform key), does not open an encrypted database's key file ([encryption.md section 5.2](encryption.md#52-opening-the-key-file)). |
+| `keyUnavailable` | The platform's key store holds no key for the database, or the person cancelled the prompt (encryption.md section 5.2). |
+| `unsupportedSuite` | A key file, sealed object or signature names an encryption suite this version of CairnDB does not know ([encryption.md section 2.2](encryption.md#22-suite-1)). |
+| `badSignature` | A received batch or grant has a signature that is not valid, or one made by keys that were not a current device's (or the identity's) when it was made ([encryption.md sections 8.3 and 9.4](encryption.md#94-taking-in-a-batch)). |
+| `tampered` | A received batch, grant or attachment fails its seal, padding, chain or content hash ([encryption.md section 12](encryption.md#12-errors)). An encrypted page that fails on the device's own disk is `storage`. |
 
 ## 11. Upsert and bulk writes
 
@@ -325,4 +330,4 @@ Imported records are new writes of the importing device, and sync like any other
 Bindings let the app connect a **log callback**. The implementation sends it entries, each with a level (`error`, `warn`, `info` or `debug`), the database name, an event name and a message. The app chooses the most detailed level it wants.
 
 - Log entries MUST NOT hold record data: no values and no keys. Error messages, which can quote both, are left out, and an entry names only the error, unless the app turns record data on for its callback; then entries MAY hold error messages.
-- Event names are fixed words that apps can filter on, such as `opened`, `formatUpgraded`, `copied`, `deviceMoved`, `schemaMoved`, `quarantined`, `committed`, `applied`, `refused`, `writeFailed`, `exported`, `imported` and `deleted`.
+- Event names are fixed words that apps can filter on, such as `opened`, `formatUpgraded`, `copied`, `deviceMoved`, `schemaMoved`, `quarantined`, `committed`, `applied`, `refused`, `writeFailed`, `exported`, `imported` and `deleted`. Encrypted databases add `keyFileRepaired`, `walFrameDropped`, `pageOneHealed` and `creationDiscarded` ([encryption.md section 5](encryption.md#5-encryption-at-rest)), each at level `warn`.

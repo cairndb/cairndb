@@ -1,0 +1,73 @@
+{
+  "id": "recovery-003",
+  "description": "Reading words back: capitals and extra spaces, four-letter prefixes, two words swapped, a missing word, an unknown word.",
+  "spec": [
+    "encryption.md#61-words"
+  ],
+  "kind": "words",
+  "cases": [
+    {
+      "note": "capitals and extra spaces",
+      "words": "  KITCHEN   BID   LAW   TITLE   CONTROL   UTILITY   STRUGGLE   WHERE   CUP   CHAT   END   ADAPT   UNHAPPY   NEPHEW   YARD   ACCIDENT   HEDGEHOG   UPSET   RESEMBLE   BETTER   TIME   KINGDOM   TOKEN   SEMINAR  ",
+      "expect": {
+        "root": "7b02c1f7f172f7e0b5d7d235a4d926018ed528bfb00b6a9de6dd0ace24f578fe"
+      }
+    },
+    {
+      "note": "the first four letters of each word",
+      "words": "kitc bid law titl cont util stru wher cup chat end adap unha neph yard acci hedg upse rese bett time king toke semi",
+      "expect": {
+        "root": "7b02c1f7f172f7e0b5d7d235a4d926018ed528bfb00b6a9de6dd0ace24f578fe"
+      }
+    },
+    {
+      "note": "two words swapped: the checksum fails",
+      "words": "bid kitchen law title control utility struggle where cup chat end adapt unhappy nephew yard accident hedgehog upset resemble better time kingdom token seminar",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "note": "23 words",
+      "words": "kitchen bid law title control utility struggle where cup chat end adapt unhappy nephew yard accident hedgehog upset resemble better time kingdom token",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "note": "an unknown word",
+      "words": "kitchen bid law title control utility struggle where cup chat end adapt unhappy nephew yard accident hedgehog upset resemble better time kingdom token zzzz",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "note": "the first five letters of a longer word",
+      "words": "kitch bid law title control utility struggle where cup chat end adapt unhappy nephew yard accident hedgehog upset resemble better time kingdom token seminar",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "note": "a letter outside ASCII",
+      "words": "kitchen bid law title control utility struggle where cup chat end adapt unhappy nephew yard accident hedgehog upset resemble better time kingdom token café",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "note": "12 words, the right ones",
+      "words": "judge before illness maximum smooth nasty pudding elbow matter girl exclude opinion",
+      "expect": {
+        "root": "78a285c4c4bccf266b4a39894c493bcd"
+      }
+    },
+    {
+      "note": "12 words, two swapped: the checksum fails",
+      "words": "before judge illness maximum smooth nasty pudding elbow matter girl exclude opinion",
+      "expect": {
+        "error": "invalidValue"
+      }
+    }
+  ]
+}

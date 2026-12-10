@@ -1,0 +1,26 @@
+{
+  "id": "attachment-002",
+  "description": "An attachment of 150000 bytes encrypted as a stream of 64 KiB chunks, padded, with its address.",
+  "spec": [
+    "encryption.md#10-attachments",
+    "encryption.md#44-padding"
+  ],
+  "kind": "attachment",
+  "content": {
+    "pattern": "byte i is i mod 251",
+    "length": 150000
+  },
+  "contentHash": "02675bf9284bd74223e98ceea96ebee4c9a469272ead358f462d89753f8c909b",
+  "attachmentKey": "fc5e1d32a30772f8351c4a409640db8d3a03736709fe6bfa8decd40ca496205e",
+  "noncePrefix": "46ac6cdf8f0c7e7ddc7ade0b84d608f57c21a9",
+  "header": "03000146ac6cdf8f0c7e7ddc7ade0b84d608f57c21a9a5e3759f2eb4f10156ccc62dd1df7750ccf707c2b5a2a1e7d7465d74c356c2c5",
+  "paddedLength": 151552,
+  "chunks": 3,
+  "tags": [
+    "36b3fe5415141aee616c09da96ab18b3",
+    "5f7826ba03d1261fa020d13559c6f735",
+    "c4ebef5389180fee7a7ffa449de3cfc8"
+  ],
+  "ciphertextLength": 151654,
+  "address": "f94be76b38ef2ad978b0736839049da5841a6a67f065cb03e77fa3ab957f8cb2"
+}

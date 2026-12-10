@@ -50,7 +50,7 @@ Each claim names the attackers it holds against. Every claim assumes that the co
 2. **The relay cannot forge or change data** (A1, A2). Every batch is signed by a current device and sealed with an authenticated cipher. A device MUST refuse a batch whose seal or signature fails, or whose signer is not a current device, and report it to the app.
 3. **Missing, replayed and swapped batches are noticed** (A1, A2). Batches are numbered without holes per device id, and each names the one before it by hash; device list entries are numbered per database and chained the same way. A device notices a gap, a repeat, a batch whose content differs from the one its successor names, and a device list rolled back to an older entry it has already seen. It does not notice the newest batches or entries being held back (see 5.2), nor a relay showing different devices different device lists until they compare them.
 4. **Data recorded today stays secret against a future quantum computer** (A9), as long as ML-KEM or X25519 holds for key exchange, and XChaCha20-Poly1305 holds. Signatures hold as long as Ed25519 or ML-DSA does.
-5. **A copied database file cannot be read without its key** (A3, A7): a copy taken from a locked device, on platforms whose key store is then closed (Keychain, Android Keystore), or a copy taken anywhere when the app unlocks with something the device does not keep (a passphrase, a passkey, a key from its own server). A copy of the file alone, without its key file, cannot be read on any platform. A page changed in the file is detected. A passphrase can be guessed offline by anyone with the key file, at Argon2id's cost per guess.
+5. **A copied database file cannot be read without its key** (A3, A7): a copy taken from a locked device, on platforms whose key store is then closed (Keychain, Android Keystore), or a copy taken anywhere when the app unlocks with something the device does not keep (a passphrase, a passkey, a key from its own server). A copy of the file alone, without its key file, cannot be read on any platform. A page changed in the database file is detected; a frame changed or removed in the write-ahead log is not (see 5.10). What the files still show is listed in 5.13. A passphrase can be guessed offline by anyone with the key file, at Argon2id's cost per guess.
 6. **A removed device cannot read what other devices write after they have learned of its removal** (A8), because the database key is rotated and granted only to the devices that remain, and devices do not keep the identity's private keys. Its batches after the last one the removal accepts are set aside by every device that holds the removal, with the writes that depend on them. The limits are in 5.7.
 7. **A ciphertext opens under one key only.** Each object sealed under a shared key carries a key commitment, so a holder of several keys cannot make one object that shows different content to different devices. A device that signs two different batches under the same number is not stopped by this; it is caught when the two meet, and the pair is kept as proof (5.9).
 8. **Losing devices need not lose data.** With the recovery words, a new device gets back every epoch's key and, from the relay, every batch.
@@ -97,7 +97,7 @@ A removed device or member (A8) keeps everything it read before the removal and 
 
 - a device that is offline when the removal is made goes on sealing under the old epoch until it learns of it, and what it writes meanwhile can be read by the removed device;
 - a thief with an unlocked device can add a device of their own before the stolen one is removed; that device stays until the person removes it too (removing a device returns the devices the removed one added, so the app can offer to remove them);
-- writes that other devices made after seeing the removed device's late batches are set aside with them, and the person is told.
+- writes that other devices made after seeing the removed device's late batches are set aside with them, and the app is given the list.
 
 ### 5.8 No forward secrecy for the log
 
@@ -109,7 +109,7 @@ A current device, or a current member in phase 4, can write anything its rights 
 
 ### 5.10 Old pages and old files
 
-Someone who can write to the device's files can put back an older copy of a page or of the whole database file. This is not detected as such on the device; the next sync brings back the newer data from other devices, if there are any. Putting back the page that holds the device's own write count makes the device take a new device id ([storage.md section 4.5](storage.md#45-a-copied-or-restored-database)), which limits the harm.
+Someone who can write to the device's files can put back an older copy of a page or of the whole database file. This is not detected as such on the device. Putting back an older write-ahead log beside a newer database file can damage the database, not only roll it back. Changing or removing a frame of the write-ahead log is not reported either: the database goes back, without an error, to the last commit before that frame, because a frame that fails its check is read as the end of the log, as a frame torn by a crash must be; the next sync brings back the newer data from other devices, if there are any. Putting back the page that holds the device's own write count makes the device take a new device id ([storage.md section 4.5](storage.md#45-a-copied-or-restored-database)), which limits the harm.
 
 When encryption is turned on for an existing database, or its file key changed, the old file is deleted, but its bytes may stay on the disk or in the file system's history, where someone with the disk can read them.
 
@@ -120,6 +120,12 @@ Losing every device and the recovery words loses the data that synced. No one ca
 ### 5.12 Side channels and traffic analysis
 
 CairnDB uses implementations meant to run in constant time, but does not claim protection against an attacker who can measure power, cache use or timing on the device itself. It does not hide when a device is online or how often it syncs.
+
+### 5.13 What encrypted files still show
+
+Someone with a copy of the files (A3, A7) cannot read content or structure, but sees: the sizes of the database file and its write-ahead log, and when they grow; which pages changed between two copies taken at different times; the write-ahead log's 32-byte header; the key file's fields other than the sealed keys (its version, suite, sequence number, file id, page size, and the number, kinds and settings of its key slots, a passphrase slot's Argon2id settings included); the platform's plain record of the device id and highest write number; and, on the web, the file names that the browser storage pool keeps in clear, and the files' sizes. [encryption.md section 5.9](encryption.md#59-what-stays-visible-on-disk) gives the same list.
+
+Removing a key slot, or changing a passphrase, does not stop someone who kept the old key file and the old secret.
 
 ## 6. Out of scope
 

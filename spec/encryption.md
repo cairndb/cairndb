@@ -1,0 +1,463 @@
+# Encryption
+
+- **Status:** draft (phase 2)
+- **Covers:** the bytes of suite 1: key derivations and their labels, the committed seal, padding, the key file, encrypted pages and WAL frames, creating and copying an encrypted database, the recovery root and its words, the identity's keys, signatures, grants, sealed batches and attachments; the options an app chooses; the errors.
+- **Related:** [ADR 0011](../decisions/0011-encryption.md), [threat-model.md](threat-model.md), [storage.md](storage.md), [data-model.md](data-model.md).
+
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
+
+## 1. Overview
+
+[ADR 0011](../decisions/0011-encryption.md) decides what is encrypted, with which algorithms and under which keys. This document gives the exact bytes, so that two implementations make objects that open in each other, and every rule has a test vector in [`vectors/encryption/`](vectors/encryption/).
+
+- **At rest** (section 5): each page of an encrypted database file and each frame of its write-ahead log (WAL) is sealed with the device's **file key**. The keys and settings needed to open the file are in a **key file** beside it.
+- **Keys** (sections 3, 6 and 8): one HKDF function with fixed labels derives every key that is not random. The **recovery root** derives the **identity**'s keys. A random **database key** per epoch reaches devices as **grants**.
+- **On the wire** (sections 7 and 9): devices send **sealed batches**: runs of transactions, signed with a hybrid signature, padded and sealed with a key derived from the database key.
+- **Attachments** (section 10): each file is encrypted as a stream of chunks with its own random key.
+
+What a relay sees and what the encryption does not protect are in [threat-model.md](threat-model.md). The wire format (how sealed objects are framed and exchanged), the device list, pairing and the relay protocol are specified separately (section 13).
+
+## 2. Conventions and terms
+
+### 2.1 Bytes and numbers
+
+- All numbers in the formats of this document are unsigned and **big-endian**: `u8`, `u16`, `u32`, `u64` are 1, 2, 4 and 8 bytes.
+- `a || b` is `a` followed by `b`. A string in quotes, such as `"cairndb/s1/"`, stands for its ASCII bytes, with no length and no terminating zero. `0x00` is one zero byte.
+- Test vectors write bytes as lower-case hexadecimal.
+- A **device id**, a **sync id** and a **file id** are 16 bytes. Keys, hashes and fingerprints are 32 bytes.
+
+### 2.2 Suite 1
+
+A **suite** is a fixed set of algorithms, named by a `u16` **suite id** that every sealed or signed object carries ([ADR 0011 section 3](../decisions/0011-encryption.md#3-algorithms-and-suite-1)). This document defines suite 1:
+
+| Purpose | Suite 1 | Sizes |
+|---|---|---|
+| Encrypting | XChaCha20-Poly1305 ([draft-irtf-cfrg-xchacha-03](https://datatracker.ietf.org/doc/draft-irtf-cfrg-xchacha/)) | key 32, nonce 24, tag 16 |
+| Hashing | SHA-256 | 32 |
+| Deriving keys | HKDF-SHA-256 ([RFC 5869](https://www.rfc-editor.org/rfc/rfc5869)) | 32 |
+| Key commitment and MACs | HMAC-SHA-256 ([RFC 2104](https://www.rfc-editor.org/rfc/rfc2104)) | 32 |
+| Sending a key to a public key | HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)) base mode, KEM X-Wing (`0x647a`), KDF HKDF-SHA256 (`0x0001`), AEAD export-only (`0xFFFF`) | public key 1,216, encapsulated key 1,120 |
+| The KEM | X-Wing as in [draft-connolly-cfrg-xwing-kem-11](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) (ML-KEM-768 and X25519); KEM id as in [draft-ietf-hpke-pq-05](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/) | private key 32 |
+| Signing | Ed25519 ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032)) and ML-DSA-65 ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)), both (section 7) | public keys 32 and 1,952; signature 64 + 3,309 = 3,373 |
+| Stretching a passphrase | Argon2id, version 0x13 ([RFC 9106](https://www.rfc-editor.org/rfc/rfc9106)) | 32 |
+| Recovery words | The BIP-39 English word list ([BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki)) | 24 or 12 words |
+
+The two drafts are pinned at the versions named. A later draft or RFC that changes any byte of their output comes into CairnDB only as a new suite.
+
+- A device MUST refuse an object whose suite id it does not know, with `unsupportedSuite`. It never falls back to another suite and never negotiates one.
+- Randomness comes from the operating system's generator, `crypto.getRandomValues` on the web. Every nonce in this document is 24 random bytes, picked anew for each seal, and MUST NOT be derived from a counter, a time or a page number. The one exception is an attachment's chunks (section 10): their nonces are a random 19-byte prefix, picked anew for each attachment under its own random key, followed by the chunk's number and a last-chunk flag.
+
+## 3. Key derivation
+
+Every key that is not random is derived with one function:
+
+> `derive(key, label, context)` = HKDF-SHA-256 with an empty salt, input key `key`, info `"cairndb/s1/" || label || 0x00 || context`, and 32 bytes of output.
+
+The `s1` names suite 1, so another suite derives other keys from the same input. Each label is used for one purpose only, with one fixed length of context, so two uses can never give the same info.
+
+| Label | Key | Context | Gives |
+|---|---|---|---|
+| `root-from-16` | a 16-byte recovery root | none | the 32-byte root (section 6) |
+| `identity-ed25519` | the recovery root | none | the identity's Ed25519 private key (seed) |
+| `identity-mldsa65` | the recovery root | none | the identity's ML-DSA-65 seed ξ |
+| `identity-xwing` | the recovery root | none | the identity's X-Wing private key |
+| `batch-key` | a database key | sync id `\|\|` epoch (`u32`) | the key of that epoch's batches (section 9) |
+| `database-key-check` | a database key | sync id `\|\|` epoch (`u32`) | the epoch's key check value (section 8.1) |
+| `backup-key` | a database key | sync id `\|\|` epoch (`u32`) | reserved for backups made by CairnDB; their format comes with them |
+| `file-pages` | a file key | file id | the key that seals pages and WAL frames (section 5.3) |
+| `file-key-check` | a file key | file id | the key file's key check value (section 5.1) |
+| `key-file-mac` | a file key | file id | the key that MACs each copy of the key file |
+| `slot-key` | what unlocks a key slot | file id `\|\|` slot id | the key that seals the file key in that slot |
+| `seal-encrypt`, `seal-commit` | an object key | none | the two keys of the committed seal (section 4.2) |
+| `stream-encrypt`, `stream-commit` | an attachment key | none | the two keys of an attachment's stream (section 10) |
+
+Vector: `derive-001`.
+
+## 4. Building blocks
+
+### 4.1 Keys are never used for two things
+
+A key given to the committed seal (4.2) or to the attachment stream (section 10) is only ever an input to `derive`: the cipher and the MAC use the keys derived from it. The file key, the database key and the recovery root are likewise only inputs to `derive` (the database key is also the plaintext of grants).
+
+### 4.2 The committed seal
+
+Objects sealed under a key that more than one party could hold (batches, the database key in a grant, the file key in a key slot) use the **committed seal**. XChaCha20-Poly1305 alone does not commit to its key: someone holding two keys could make one ciphertext that opens under both, to different content. The seal adds an HMAC that only the right key gives.
+
+To seal plaintext `P` under an object key `K` with associated data `A`:
+
+1. pick a random 24-byte nonce `N`;
+2. `Ke = derive(K, "seal-encrypt", "")`, `Kc = derive(K, "seal-commit", "")`;
+3. `commitment = HMAC-SHA-256(Kc, N || A)`;
+4. `C || T = XChaCha20-Poly1305-Encrypt(Ke, N, A, P)`, where `T` is the 16-byte tag;
+5. the sealed bytes are `N || commitment || C || T`: 72 bytes more than `P`.
+
+To open: compute the commitment from `K`, `N` and `A` and compare it with the stored one in constant time **before** decrypting. A different commitment means another key or other associated data; a matching commitment with a failing tag means the ciphertext was changed or damaged. Callers use this difference (section 5.2). Neither case returns any plaintext.
+
+Vector: `seal-001` (a seal, and opening it with the right key, another key, other associated data and a changed byte).
+
+### 4.3 Fingerprints
+
+A device's or the identity's public keys are named by their **fingerprint**:
+
+> `fingerprint = SHA-256("cairndb/s1/key-fingerprint" || 0x00 || ed25519 public key (32) || ML-DSA-65 public key (1,952) || X-Wing public key (1,216))`
+
+Grants name their recipient and maker by fingerprint (section 8). The device list and pairing (section 13) use the same fingerprint.
+
+### 4.4 Padding
+
+Sealed batches and attachments are padded so that their size shows less ([ADR 0011 decision 1.4](../decisions/0011-encryption.md#1-what-is-encrypted-on-the-wire)). For a length `L` of 2 or more, the **Padmé** rule gives (for 0 and 1, `padme(L) = L`):
+
+- `E = floor(log2(L))`, `S = floor(log2(E)) + 1`, `mask = 2^(E − S) − 1`;
+- `padme(L) = (L + mask) & ~mask` (`L` rounded up to a multiple of `mask + 1`).
+
+`padme(L)` is at most about 12 % above `L`. The padded length is `max(padme(L), minimum)`, where `minimum` is 4,096 bytes by default and an app MAY raise it (section 11). Padding bytes are zeros, and the real length is kept inside the sealed bytes, so padding is authenticated. A receiver MUST refuse an object whose padding is not all zeros or whose real length does not fit, and MUST NOT require a particular padded length, since the sender's minimum is its own option.
+
+Vector: `padding-001`.
+
+## 5. Encryption at rest
+
+An encrypted database is one SQLite database file, its WAL file and its key file. The **encrypting layer** is a SQLite VFS that sits over the platform's VFS: the operating system's files on native platforms, the OPFS pool on the web ([ADR 0011 decision 2.1](../decisions/0011-encryption.md#2-what-is-encrypted-at-rest)).
+
+### 5.1 The key file
+
+The key file is named like the database file with `-key` added (`notes.db` and `notes.db-key`). It holds no content. It is 8,192 bytes: **copy A** in bytes 0 to 4,095 and **copy B** in bytes 4,096 to 8,191. Each copy is:
+
+| Bytes | Field |
+|---|---|
+| 8 | magic `"CAIRNKEY"` |
+| 2 | version, `u16`: 1 |
+| 2 | suite id, `u16` |
+| 2 | body length `n`, `u16` |
+| `n` | body (below) |
+| 32 | MAC: HMAC-SHA-256 with `derive(file key, "key-file-mac", file id)` over every byte before it in this copy |
+| rest | zeros up to 4,096; a copy with any other byte here is not readable |
+
+The body:
+
+| Bytes | Field |
+|---|---|
+| 8 | sequence number, `u64`: 1 for the first copy written, one more at each change |
+| 16 | file id: random, made with the file key; it is in the associated data of every page and frame |
+| 4 | page size, `u32`: a power of two from 512 to 65,536 |
+| 1 | reserved bytes per page: 40 in suite 1 |
+| 32 | key check value: `derive(file key, "file-key-check", file id)` |
+| 1 | number of slots, 0 to 16 |
+| … | the slots, one after the other |
+
+Each **key slot** is one way to unlock the file key:
+
+| Bytes | Field |
+|---|---|
+| 1 | kind: 1 key, 2 passphrase, 3 challenge |
+| 8 | slot id: random |
+| 2 | length `p` of the parameters, `u16` |
+| `p` | parameters (by kind, below) |
+| 104 | the file key, sealed (4.2) with the slot key, associated data `"CAIRNKEY" \|\| suite id (u16) \|\| file id \|\| kind \|\| slot id \|\| p (u16) \|\| parameters` |
+
+The **slot key** is `derive(S, "slot-key", file id || slot id)`, where `S` depends on the kind:
+
+- **Kind 1, key.** `S` is a 32-byte wrapping key that is handed to CairnDB as bytes: one the app gives (the `appKey` way of section 11), or one kept as a secret item in the platform's key store (the Keychain, a secret protected by DPAPI, the Secret Service). Parameters: an identifier, at most 1,024 bytes and possibly empty, that the binding uses to find the item again (for example the key store item's name); CairnDB does not interpret it.
+- **Kind 2, passphrase.** `S` is Argon2id (version 0x13, 32 bytes of output) of the passphrase, as UTF-8 after Unicode normalization NFC, with the slot's parameters: memory in KiB (`u32`), passes (`u32`), lanes (`u8`), salt (16 random bytes); 25 bytes. Memory MUST be from 65,536 (64 MiB) to 1,048,576 (1 GiB), passes from 3 to 64, lanes from 1 to 16; a new slot uses the `passphraseCost` option (section 11). A slot outside these limits is reported as damage (`storage`) and never run, so a changed key file can neither weaken the stretching nor make a device spend unbounded memory. A device that cannot give a slot's memory (a phone, a browser tab) fails with `storage` and a message that says so; an app that opens a database on small devices keeps the cost within their reach.
+- **Kind 3, challenge.** `S` is the 32-byte answer of a key that the platform keeps and never hands out, to the challenge `SHA-256("cairndb/s1/slot-challenge" || 0x00 || file id || slot id)`. The answer is HMAC-SHA-256 with a non-extractable WebCrypto key (the web's `platform` way), with an HMAC key kept in the Android Keystore (Android's `platform` way), or a passkey's PRF output with the challenge as its salt (`passkey`). Parameters: an identifier of at most 1,024 bytes, possibly empty, that the binding uses to find the key again (a key alias, a passkey's credential id); CairnDB does not interpret it.
+
+The `platform` way of section 11 is a kind 1 slot where the key store holds secret bytes, and a kind 3 slot where it holds only keys it will not hand out. The per-slot commitment tells a wrong key from a damaged slot: a slot whose commitment does not match was offered the wrong key; one whose commitment matches but whose tag fails is damaged.
+
+**Writing the key file.**
+
+- **Creating it**: write both copies (sequence 1) to a file with another name, sync it, rename it to the key file's name, and sync the folder, all before the first byte of the database file is written.
+- **Changing it** (adding or removing a slot): read it (5.2) and note which copy was the newest whole copy. Build the new copy with the next sequence number, write it over the **other** copy, sync, then write it over the copy that was read, and sync. A stop at any point leaves at least one whole copy: the one not being written. (Writing A then B every time is not enough: if B was torn by an earlier stop, overwriting A leaves no whole copy.)
+- A key file has at most 16 slots. It has none only when the app opens the database by giving the file key itself (5.2) and asked for no slot; otherwise removing the last slot is refused.
+- Changing a passphrase or removing a slot does not change the file key: whoever kept the old key file and the old secret can still open the file. Changing the file key means a new file (5.8).
+
+Vectors: `keyfile-001` (a key file with one slot of each kind; copy B is older), `keyfile-002` (opening it after damage).
+
+### 5.2 Opening the key file
+
+1. Read both copies. A copy is **readable** if its magic and version are right, its lengths fit inside its 4,096 bytes, its reserved-bytes field is 40, its page size is valid, its slot count is from 0 to 16, its slots fill its body exactly, and its slot parameters are no longer than 1,024 bytes. A copy whose version is higher than 1 is not readable; if no copy is readable and one has a higher version, opening fails with `formatTooNew`.
+2. If no readable copy has a suite this device knows, and one has a suite it does not know, opening fails with `unsupportedSuite`. If no copy is readable at all, opening fails with `storage`.
+3. For each readable copy, find the candidate file key: the key the app gives, or the plaintext of a slot the person's or platform's secret opens. A slot's own failure counts as **damage** when its commitment matched (4.2), and so does a passphrase slot outside the limits of 5.1.
+4. A copy is **whole** when the MAC computed with the candidate key matches. If the MAC does not match but the key check value computed with the candidate key does, that copy is **damaged**.
+5. The newest whole copy, by sequence number, gives the file key, page size and file id; if both are whole with the same sequence number, they MUST be equal, and copy A is used. Opening then goes on (5.6).
+6. If no copy is whole: opening fails with `storage` if any copy or slot was damaged (the key is right, the file is not), and with `wrongKey` otherwise. If the platform's key store has no key for the slot, or the person cancels, opening fails with `keyUnavailable` before any of this.
+
+A copy found damaged, or whole but older, while the other is whole is rewritten from the newest whole one, by a change as in 5.1 (this also finishes a change that a stop interrupted), and logged as `keyFileRepaired` ([data-model.md section 13](data-model.md#13-logging)).
+
+The key file belongs with the database file. A backup or copy of the database file without its key file cannot be opened; a copy of the key file alone holds no content.
+
+### 5.3 Pages
+
+Pages are sealed with the **page key** `derive(file key, "file-pages", file id)`. Every page has 40 reserved bytes at its end (SQLite's reserved-bytes setting): 24 for the nonce and 16 for the tag.
+
+For page number `n` (SQLite's numbering, page 1 first) of a database with page size `P`:
+
+- SQLite gives the layer the plain page, whose last 40 bytes are zeros. The layer MUST refuse a write whose reserved bytes are not zeros.
+- The associated data is `0x01 || suite id (u16) || file id || n (u32)`.
+- On disk the page is `C || N || T`: `C` is the first `P − 40` bytes encrypted with XChaCha20-Poly1305 under the page key, nonce `N` and that associated data; `T` is the tag.
+- Every page, page 1 included, is sealed whole: nothing of the file is in the clear.
+- On reading, the layer opens the page and gives SQLite the plaintext with the 40 reserved bytes as zeros. A page that does not open is never given to SQLite: the read fails, and the core reports `storage`, naming the page (except as 5.5 says).
+- SQLite also reads parts of pages (100 bytes at offset 0, a few bytes of the header). Every read is served by reading the whole pages it touches, opening them, and copying out the bytes asked for. A read beyond the end of the file is a short read filled with zeros, as SQLite expects, and opens nothing. A database file whose length is not a multiple of the page size has a torn last page: that page counts as one that does not open.
+
+Pages carry no key commitment: only one device holds the file key. The file id and page number in the associated data stop a page from being moved to another place or another file with the same key; one key per file stops it in any case. The layer MUST pick the file key for each file it opens from that file's own key file, never one key for every file it serves.
+
+Vectors: `page-001` (page 1, page size 4,096), `page-002` (page 7, page size 8,192).
+
+### 5.4 WAL frames
+
+The WAL file starts with a 32-byte header, which the layer writes as SQLite gives it: it holds no content. Each WAL frame is a 24-byte frame header (which holds checksums SQLite computes over the plain page) followed by a page. The layer seals each frame as one unit, under the page key:
+
+- The unit is the frame header followed by the page's first `P − 40` bytes; nonce and tag go in the page's reserved bytes. A frame on disk is the same length as SQLite's.
+- The associated data is `0x02 || suite id (u16) || file id || i (u32) || salts`, where `i` is the frame's index in the file (the first frame after the header is 0) and `salts` are bytes 16 to 23 of the WAL header as it is on disk. The salts change each time SQLite starts the WAL again, so a frame of an earlier run of the WAL does not open in a later one.
+- SQLite writes a frame in two writes (its header, then its page). The layer holds the header until its page comes and seals them together. When SQLite writes a page again in place, or a frame header alone, the layer opens the frame on disk, changes it, and seals it again with a new nonce. A frame that does not open at that point fails the write: it is never sealed again over unknown bytes.
+- The bytes of a frame on disk are `C || N || T`: `C` the ciphertext of the frame header and the page's first `P − 40` bytes (`P − 16` bytes), then the nonce `N` and the tag `T`.
+- When SQLite reads the WAL to rebuild its index (it reads whole frames, header and page, in order), a frame that does not open, or one cut short by the end of the file, is given to SQLite as zeros. SQLite treats it as the end of the log, as it does a frame with a bad checksum. After that, SQLite reads only the page part of frames it has indexed; if such a frame no longer opens, the read fails and the core reports `storage`: a zero page is never given to SQLite as data. This is right for a frame torn by a stop, which is the normal way a WAL ends after a crash. It also means that **a frame changed or removed in the middle of the log is not reported as an error: the database silently goes back to the last commit before that frame**. When a frame that does not open is followed by a frame that opens with the current salts, the layer tells the core, which logs `walFrameDropped`. It does not refuse to open the database, because the frames of an unfinished transaction can reach the disk out of order.
+
+Vector: `wal-001`.
+
+### 5.5 A torn page 1
+
+When SQLite opens a database, it reads the first 100 bytes of the main file directly, only to learn the page size and reserved bytes; it reads page 1 itself later, through the WAL if the WAL holds it. A stop in the middle of a checkpoint can tear page 1 in the main file while a good copy is still in the WAL. Sealed, a torn page 1 fails at that first read.
+
+So when SQLite reads bytes within the first 100 of the main file and page 1 does not open, the layer answers with those bytes of a header made from the key file:
+
+- bytes 0 to 15 `"SQLite format 3"` and a zero byte; bytes 16 and 17 the page size as `u16` (1 for 65,536); bytes 18 to 23 the values 2, 2, 40, 64, 32, 32 (WAL, WAL, reserved bytes, payload fractions); every other byte zero;
+- **only if** the WAL holds a frame of page 1 in its valid part: the longest run of frames from the first that open with the current salts and whose SQLite checksums chain from the WAL header, up to the last commit frame in that run (a frame whose "database size" field is not zero). Otherwise the open fails with `storage`.
+
+The real page 1 must still open whenever SQLite reads it as a page; this rule only lets the open reach the WAL. The core logs `pageOneHealed`; the next checkpoint writes page 1 again.
+
+Vector: `header-001`.
+
+### 5.6 Required settings and the files that reach the disk
+
+The layer has no shared-memory and no memory-mapping methods. An encrypted database MUST be opened with:
+
+- the page size and reserved bytes (40) from the key file, set before anything is read or written;
+- `PRAGMA locking_mode = EXCLUSIVE`, so the WAL index is kept in memory and no `-shm` file is made;
+- `PRAGMA journal_mode = WAL`, so there is no rollback journal;
+- `PRAGMA temp_store = MEMORY`, so temporary tables, sorts and index builds stay in memory (large sorts then use memory, not disk);
+- `PRAGMA mmap_size = 0`.
+
+Exclusive locking means one process at a time opens an encrypted database (on the web, one Worker, as already for every database).
+
+The layer MUST refuse to open, for an encrypted database, any file other than the database file and its WAL (a rollback or super-journal, a temporary or transient file), except the journal of a copy's target, which it keeps in memory (5.8). A setting changed by mistake then fails loudly instead of writing plain data. The layer MUST NOT report that its files have atomic or safe-append writes (SQLite's `ATOMIC`, `SAFE_APPEND` and `BATCH_ATOMIC` device characteristics), and MUST NOT hand out the underlying file to code outside it.
+
+The files of an encrypted database that reach the disk are: the database file and its WAL (sealed), the key file (5.1), and the platform's record of the device id and highest write number ([storage.md section 4.5](storage.md#45-a-copied-or-restored-database)), which stays plain and holds no content. Section 5.9 lists what they still show.
+
+### 5.7 Creating an encrypted database
+
+1. Make the file key and file id (random) and write the key file (5.1).
+2. Open the new database file through the layer with the page size and reserved bytes set, exclusive locking, `temp_store = MEMORY` and `mmap_size = 0`; then `PRAGMA journal_mode = MEMORY` and then `PRAGMA journal_mode = WAL`, before the core writes anything. Setting WAL mode writes page 1, sealed, with no journal file.
+3. The core then creates its tables ([storage.md section 4](storage.md#4-metadata-and-schema)); they go to the WAL.
+
+A stop during step 2 can leave a database file of at most one page whose page 1 does not open. That is a creation that did not finish, and only then, when **all** of these hold: the file is at most one page long; no WAL frame opens under any salts; the key file's newest whole copy has sequence number 1; and the platform's record of [storage.md section 4.5](storage.md#45-a-copied-or-restored-database) holds no entry for the database. The core then deletes that file and its WAL, logs `creationDiscarded`, and creates the database again with the same key file. Any other file whose page 1 does not open is damage (5.3, 5.5) and is never deleted by the core.
+
+- A key file with no database file beside it is also a creation that did not finish: the core uses it for a new database, or replaces it.
+- A database file whose key file is missing fails with `storage`. The core never treats it as a plain file.
+
+### 5.8 Turning encryption on or off, and changing the file key
+
+Each is a copy into a new file with SQLite's `VACUUM INTO`, then a swap of the files. Below, `<name>` is the database file's name; `<name>-key` its key file.
+
+1. Close every other connection to the database. Run `PRAGMA wal_checkpoint(TRUNCATE)`, so the old WAL holds nothing (when encryption is being turned on, it held plain content).
+2. For an encrypted target: make a new file key and file id and write the new key file as `<name>.next-key`, as 5.1 writes a key file.
+3. Copy: `VACUUM INTO 'file:<name>.next?reserve=40'` to an encrypted target, `?reserve=0` to a plain one. SQLite opens a rollback journal for the target; the layer keeps that journal file in memory, for this one target, which the core names to the layer. It never does so for a file named by a URI flag from elsewhere. If the copy fails, the target is thrown away.
+4. Open the target as in 5.7 step 2 (`journal_mode = MEMORY`, then `WAL`), check it (`PRAGMA integrity_check`), and close it. Close the old database, so its WAL file is removed. Sync both new files.
+5. Write the **swap marker** `<name>.swap`, one byte, the kind of change: 1 encryption on, 2 encryption off, 3 a new file key. Sync it and the folder. From here on the change is made.
+6. Rename, each rename made durable (the folder synced, or the platform's equivalent): `<name>` to `<name>.old`; the old `<name>-key`, if any, to `<name>.old-key`; `<name>.next-key`, if any, to `<name>-key`; `<name>.next` to `<name>`.
+7. Delete `<name>.old` and `<name>.old-key`, then the marker.
+
+When the core opens a database:
+
+- If the marker exists, it finishes the change: it does whichever renames of step 6 are not done, then step 7. With the marker's kind, each state is plain: a `<name>-key` beside a remaining `<name>.next-key` is the old key file; with kind 1 there is no old key file; with kind 2 there is no new one.
+- If there is no marker, any `<name>.next`, `<name>.next-key` and `<name>.old-key` are leftovers of a change that was not made, and are deleted.
+
+A binding whose storage has no atomic rename (the web's OPFS pool) gives one through its own mapping of names to files, written in one step. The old files' bytes may stay on the disk or in the file system's history after they are deleted ([threat-model.md section 5.10](threat-model.md#510-old-pages-and-old-files)).
+
+### 5.9 What stays visible on disk
+
+Encryption at rest hides the content and structure of the database. Someone who reads the files still sees:
+
+- the size of the database file and of the WAL, and when they grow; which pages changed between two copies taken at different times;
+- the WAL's 32-byte header (format, page size, checkpoint sequence, salts and a checksum of these);
+- in the key file: the version, suite, sequence number, file id, page size, and the number, kinds, ids and parameters of the slots (a passphrase slot's Argon2id settings and salt);
+- the platform's plain record of the device id and highest write number ([storage.md section 4.5](storage.md#45-a-copied-or-restored-database));
+- on the web, the file names that the OPFS pool keeps in clear in each file's own header, and the files' sizes.
+
+Encryption at rest does not detect an older copy of a page, of the WAL or of the whole file put back by someone who can write to the disk, nor, as 5.4 says, a WAL frame changed or removed (the database rolls back). See [threat-model.md](threat-model.md).
+
+## 6. The recovery root and the identity
+
+The **recovery root** is 32 random bytes, made when a person first turns on sync, and returned once to the app as bytes. CairnDB does not show or store it unless the app turns on keeping it (section 11); the app decides whether and how to present it (as words, a QR code, a file, or not at all).
+
+With the option of 12 words, the root is 16 random bytes, and the 32-byte root used everywhere below is `derive(16-byte root, "root-from-16", "")`.
+
+### 6.1 Words
+
+CairnDB gives two helpers: from root to words, and from words to root.
+
+- **Root to words** is BIP-39's encoding of entropy: 32 bytes give 24 words, 16 bytes give 12, the last word holding the checksum. The English list is the only list.
+- **Words to root** reads the words with ASCII capitals turned to lower case, separated by any white space; any character other than ASCII letters and white space fails. Each word is either a word of the list or its first four letters (which BIP-39 makes unique). There MUST be 12 or 24 words, each known, with a matching checksum; anything else fails with `invalidValue`, and the error's message says which rule failed.
+- The words encode the root's bytes directly. BIP-39's further step, which stretches words and a passphrase into a seed with PBKDF2, is **not** used.
+
+Vectors: `recovery-001` (24 words), `recovery-002` (12 words), `recovery-003` (reading words back).
+
+### 6.2 The identity's keys
+
+From the 32-byte root:
+
+- the Ed25519 private key (seed) `derive(root, "identity-ed25519", "")`;
+- the ML-DSA-65 seed ξ `derive(root, "identity-mldsa65", "")`, expanded by ML-DSA.KeyGen_internal (FIPS 204, algorithm 6);
+- the X-Wing private key `derive(root, "identity-xwing", "")`, used as X-Wing's 32-byte private key and expanded as X-Wing's key generation says (HPKE's `DeriveKeyPair` is not used).
+
+**Device keys** have the same three parts, made from 32 random bytes each on the device, and kept in the platform's key store. A device's or the identity's keys are named by their fingerprint (4.3).
+
+## 7. Signatures
+
+A **hybrid signature** is an Ed25519 signature (64 bytes) followed by an ML-DSA-65 signature (3,309 bytes), both over the same message.
+
+- Each kind of signed object has a **label**: `"cairndb/s1/batch"` and `"cairndb/s1/grant"`. The message begins with the label and a zero byte, and the ML-DSA signature uses the label as its context string (pure ML-DSA, FIPS 204 algorithm 2), so a signature made for one kind of object never checks for another.
+- ML-DSA signing SHOULD use the hedged variant (fresh randomness). The test vectors use the deterministic variant so that their bytes can be compared; either verifies the same way.
+- A verifier MUST check both halves and accept only if both are valid.
+- **Ed25519 is verified strictly**, the same way on every platform: the public key `A` and `R` MUST be canonical encodings (the `y` coordinate less than `p` = 2²⁵⁵ − 19, and not `x` = 0 with the sign bit set) of points that are not of small order; `S` MUST be less than the group order `L`; and the equation is checked without the cofactor (`[S]B = R + [k]A`). An implementation checks the encodings itself where its library does not. A device MUST also check `A` this way when the key enters the device list, so a key that could never verify is refused at once. These are the rules of `verify_strict` in the Rust crate ed25519-dalek (version 2 and later); libsodium's checks agree with them on every case of the vectors. A device that accepted signatures others refuse would keep writes that other devices quarantine.
+
+Vector: `signature-001` (one valid signature; `S + L`; a small-order key; a changed ML-DSA half; another context string; another message).
+
+## 8. Grants
+
+A **grant** gives one epoch's database key to one device, or to the identity, through HPKE with X-Wing ([ADR 0011 decision 4.2](../decisions/0011-encryption.md#4-keys)).
+
+### 8.1 Database keys and their check value
+
+A database key is 32 random bytes per epoch (`u32`, from 1). Its **key check value** is `derive(database key, "database-key-check", sync id || epoch)`. The entry of the device list that starts an epoch carries it, and a device MUST compare every grant it opens with it, so that one device cannot give different devices different keys for one epoch.
+
+### 8.2 Making a grant
+
+1. The **header**, 87 bytes: `0x02 || suite id (u16) || sync id || epoch (u32) || recipient's fingerprint || maker's fingerprint`.
+2. HPKE base mode, `SetupBaseS(recipient's X-Wing public key, info = header)`, gives the encapsulated key `enc` (1,120 bytes) and a context. Its exporter gives the grant key: `Export("cairndb/s1/grant-key", 32)`.
+3. `sealed` = the database key sealed (4.2) with the grant key and associated data `header || enc` (104 bytes).
+4. The maker signs (section 7) `"cairndb/s1/grant" || 0x00 || header || enc || sealed` with its device keys (or the identity's, when the identity makes the grant).
+5. The grant is `header || enc || sealed || signature`: 4,684 bytes in suite 1.
+
+### 8.3 Opening a grant
+
+A device MUST, in this order: check the kind byte (else `tampered`) and the suite (else `unsupportedSuite`); check that the grant is exactly 4,684 bytes in suite 1 (else `tampered`); check that the recipient's fingerprint is its own (or the identity's, when opening with the recovery root): a grant for another recipient is not for this device and is left alone; check that the maker's fingerprint is the identity's, or a device that was current in the device list at the entry that started the grant's epoch (a device removed since still made valid grants for its epochs; if that entry is not held yet, the grant waits), and that the signature is valid (else `badSignature`); decapsulate and export the grant key; open `sealed` (else `tampered`); and compare the key check value of the key it found with the epoch's (else `tampered`).
+
+A device keeps its own grants ([storage.md section 15.1](storage.md#151-tables-for-sync-and-encryption-phase-2)) and opens them with its X-Wing private key from the platform's key store when it opens the database. It does not keep the database keys themselves in the database file.
+
+Vectors: `grant-001` (a grant), `grant-002` (opening it, and grants to refuse).
+
+## 9. Sealed batches
+
+A **batch** is a run of one or more consecutive transactions made under one device id ([ADR 0011 decision 1.2](../decisions/0011-encryption.md#1-what-is-encrypted-on-the-wire)). Batches of a device id are numbered 1, 2, 3, … (`u64`) with no holes; batch numbers are counted separately from write numbers.
+
+### 9.1 The signed message and the batch hash
+
+For batch `b` of device id `D`, holding transactions with digests `d1 … dk` ([storage.md section 5.6](storage.md#56-canonical-encoding-and-digest)), in order:
+
+> `M = "cairndb/s1/batch" || 0x00 || signature suite (u16) || sync id || D || b (u64) || previous (32) || k (u32) || d1 || … || dk`
+
+- `previous` is the hash of batch `b − 1` of the same device id; 32 zero bytes for batch 1.
+- The batch's **hash** is `SHA-256(M)`. It names the batch's content, whoever seals or passes it on, so the batches of a device id form a chain.
+- The device signs `M` with the device keys bound to `D` in the device list (section 7).
+
+### 9.2 The payload
+
+The **body** is `signature suite (u16) || previous (32) || signature (3,373) || k (u32)` followed, for each transaction, by its canonical encoding's length (`u32`) and the encoding. The **plaintext** is `length of the body (u32) || body`, padded with zeros (4.4) to `max(padme(4 + body length), minimum)`.
+
+### 9.3 The sealed object
+
+- The **header**, 47 bytes: `0x01 || suite id (u16) || sync id || D || b (u64) || epoch (u32)`. The relay sees it.
+- The **batch key** is `derive(epoch's database key, "batch-key", sync id || epoch)`.
+- The sealed batch is `header || seal(batch key, associated data = header, plaintext)`: the header, then 72 bytes more than the padded plaintext.
+
+Passing a batch on, or sealing it again under a newer epoch or suite, keeps `M`, its hash and its signature; only the header's epoch and suite and the seal change.
+
+### 9.4 Taking in a batch
+
+A device MUST check, before it takes in any transaction of a batch, in this order:
+
+1. The kind byte is 1 and the suite is known (else `unsupportedSuite`), and not older than the suite the database had when the batch's epoch began (else `tampered`).
+2. It holds the epoch's key; if not, it keeps the batch back until it has the grant.
+3. The seal opens (else `tampered`). The plaintext's length fits and its padding is zeros, and the body is used up exactly by `k` transactions (else `tampered`); the body's signature suite is known (else `unsupportedSuite`).
+4. `D` is bound to a device in the device list. If the entry that binds it is not held yet, the batch waits.
+5. The signature over `M`, rebuilt from the header, the body and the transactions' digests, is valid under that device's keys (else `badSignature`). Because `M` is rebuilt from the header, the signed sync id, device id and batch number always match what the relay saw. Nothing of a batch is stored before this check passes.
+6. If it holds batch `b − 1` of `D`, its hash equals `previous`; if it holds batch `b + 1`, that batch's `previous` equals this batch's hash. If either check fails, the batch is refused with `tampered`; if both batches carry valid signatures, the device keeps the pair as proof that `D`'s keys signed two histories, and reports it. If it holds neither neighbour, this check passes for now and runs when a neighbour arrives.
+7. If `D`'s device was removed and the batch comes after the removal's cut-off, it is quarantined, as the device list's rules say.
+8. Every transaction was made under `D`, and the transactions are consecutive: each begins with the write number after the last write of the one before it, and the first begins after the last write of batch `b − 1`, or at write 1 for batch 1 (else `tampered`). Then each goes through [storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device).
+
+The local id of [storage.md section 4.7](storage.md#47-local-only-collections) is never in the device list, so a batch made under it is never taken in (step 4).
+
+Vectors: `batch-001` (batch 1, two transactions), `batch-002` (batch 2, chained to batch 1), `batch-003` (taking in batch 2, and batches to refuse). In these vectors the transactions are opaque bytes standing for canonical encodings: they test sections 9.1 to 9.3 and steps 1 to 6 of 9.4, not step 8.
+
+## 10. Attachments
+
+Each attachment's content has its own random 32-byte **attachment key**, kept with its content hash (SHA-256 of the plain content) and size in the attachment's metadata, which travels inside batches ([ADR 0011 decision 6](../decisions/0011-encryption.md#6-attachments)). The content is encrypted as a stream (the STREAM construction, with 32-bit big-endian chunk counters):
+
+1. `Ke = derive(attachment key, "stream-encrypt", "")`, `Kc = derive(attachment key, "stream-commit", "")`.
+2. Pick a random 19-byte nonce prefix. The **header**, 54 bytes, is `0x03 || suite id (u16) || prefix || HMAC-SHA-256(Kc, 0x03 || suite id || prefix)`.
+3. The plaintext stream is `content length (u64) || content`, padded with zeros (4.4) to `max(padme(8 + length), minimum)`.
+4. Cut the stream into chunks of 65,536 bytes; the last may be shorter. Chunk `i` (from 0) is encrypted with XChaCha20-Poly1305 under `Ke`, nonce `prefix || i (u32) || last`, where `last` is 1 for the last chunk and 0 otherwise, and the header as associated data. Each chunk is its ciphertext followed by its 16-byte tag.
+5. The encrypted attachment is the header followed by the chunks. Its **address** in a store is the SHA-256 of these bytes.
+
+To decrypt: check the header's commitment in constant time, open the chunks in order, and refuse a stream that ends without a chunk marked last or goes on after it (`tampered`). The content length MUST equal the size in the metadata and fit in the stream, and the padding MUST be zeros. A device MUST compare the SHA-256 of the content with the hash in the metadata, and refuse with `tampered` if they differ. A reader that streams content to the app holds back the last bytes of the content until every chunk up to the one marked last has opened, the padding is checked and the hash matches; only then does the stream end successfully. Bytes handed over before are authentic under the attachment key, but the stream as a whole is not accepted until then.
+
+The same file added twice gets two keys and two different ciphertexts.
+
+Vectors: `attachment-001` (100 bytes, one chunk), `attachment-002` (150,000 bytes, three chunks), `attachment-003` (decrypting it, and changed streams to refuse).
+
+## 11. Options
+
+CairnDB is a library: it returns keys, words, codes and lists, and the app decides what to show, when and how. Every choice below is an option of the database or of sync, with a default ([ADR 0011 section 9](../decisions/0011-encryption.md#9-options-for-the-app)). The names are API-neutral; each binding spells them in its language's style.
+
+| Option | Values | Default | Section |
+|---|---|---|---|
+| `encryptionAtRest` | `on`, `off`, `auto` | `auto`: on when the database syncs, off when it never syncs. Turning sync on for an `auto` database encrypts it (5.8). | 5 |
+| `unlock` | one or more of `platform` (the platform's key store; on the web the non-extractable WebCrypto key), `passphrase`, `passkey`, `appKey` (a wrapping key the app gives); each is a key slot. Separately, an app MAY open a database by giving the file key itself, with no slot. | `platform` | 5.1 |
+| `passphraseCost` | Argon2id memory and passes for new passphrase slots, within 64 MiB to 1 GiB and 3 to 64 passes | 64 MiB, 3 passes, 1 lane | 5.1 |
+| `recoveryWords` | `24` (32-byte root) or `12` (16-byte root) | `24` | 6 |
+| `keepRecoveryRoot` | `true`, `false` | `false` | 6 |
+| `paddingMinimum` | a power of two from 4,096 to 1,048,576 bytes | 4,096 | 4.4 |
+
+Helpers, which decide nothing about presentation: the recovery root as bytes when it is made; root to words and words to root (6.1); the fingerprint of the identity and of each device (4.3).
+
+**Safety floors, not options:** data sent through a relay is always sealed and signed (sections 7 and 9); the algorithms are those of the suite (2.2), with no weaker choice; the Argon2id limits of 5.1; padding never below the rule of 4.4; and when encryption at rest is on, it covers the whole database file and its WAL (section 5).
+
+## 12. Errors
+
+These errors are added to the table of [data-model.md section 10](data-model.md#10-errors):
+
+| Error | When |
+|---|---|
+| `wrongKey` | The key the app gives, or the secret given for a key slot, does not open the key file (5.2). |
+| `keyUnavailable` | The platform's key store has no key for this database, or the person cancelled the prompt (5.2). |
+| `unsupportedSuite` | An object or the key file names a suite this version of CairnDB does not know (2.2, 5.2, 9.4). |
+| `badSignature` | A received batch or grant has a signature that is not valid, or one by keys that were not a current device's (or the identity's) when it was made (8.3, 9.4). |
+| `tampered` | A received batch, grant or attachment fails its seal, its padding, its length, its chain, its write numbers or its hash (8.3, 9.4, section 10). |
+
+A key file in a newer version than this CairnDB knows is `formatTooNew` (5.2). An encrypted page that does not open on the device's own disk is reported as `storage`, naming the page (5.3), because damage and tampering cannot be told apart there. A key file whose key is right but whose copies are damaged is `storage` too (5.2). Words that are not a valid encoding are `invalidValue` (6.1).
+
+## 13. Left to other specs
+
+- **The wire format and relay protocol** (phase 2): framing of sealed batches, grants and attachments, batch numbers in the outside record of [storage.md section 4.5](storage.md#45-a-copied-or-restored-database), how the relay authenticates devices, and fetching missing batches.
+- **The device list**: its entries (add a device, bind a device id, remove, start an epoch with its key check value, change the suite), their signatures, how concurrent entries merge, and a reset by the identity after a theft.
+- **Pairing**: the pairing code, the commitment before reveal and the short comparison code ([ADR 0011 decision 4.5](../decisions/0011-encryption.md#4-keys)).
+- **Backups** made by CairnDB, under the `backup-key` label.
+
+## 14. Test vectors
+
+The vectors are in [`vectors/encryption/`](vectors/encryption/), valid against [`encryption.schema.json`](vectors/encryption.schema.json); [vectors/README.md](vectors/README.md#encryption-vectors) describes them. Each gives every input, including the random ones (keys, nonces, seeds, X-Wing's encapsulation randomness), and every output. They were made with the Rust crates of [ADR 0011 section 7](../decisions/0011-encryption.md#7-libraries) and checked by a second implementation built on other libraries (libsodium, OpenSSL, reference Argon2id, separate ML-KEM and ML-DSA code), with HPKE and X-Wing written from their documents.
+
+## 15. Checklist for implementations
+
+- Every label of section 3 is used once, with its fixed context; keys given to the seal or the stream are only inputs to `derive` (4.1).
+- The commitment is checked in constant time before decrypting; a wrong key and a damaged slot are told apart by it (4.2, 5.2).
+- Padding is zeros, checked on receipt; no padded length is required of the sender (4.4).
+- The key file is written to a temporary name first; a change writes the copy that was not read, syncs, then the other (5.1).
+- One file key per file, picked from that file's own key file; pages and frames are bound to the file id, page or frame number and WAL salts (5.3, 5.4).
+- A frame that does not open ends the log during WAL recovery; one followed by an authentic frame is logged; a later page read of a frame that does not open fails; a rewrite never seals over a frame that does not open (5.4).
+- The 100-byte header read is answered from the key file only when page 1 fails and the WAL holds page 1 (5.5).
+- Exclusive locking, WAL, `temp_store = MEMORY`, `mmap_size = 0`; no other file kind; no atomic-write characteristics (5.6).
+- New files: `journal_mode = MEMORY` then WAL before any write; a creation is discarded only under all the conditions of 5.7; copies with `reserve=40` or `reserve=0`, the target's journal in memory, and the swap marker (5.7, 5.8).
+- Words: 12 or 24, four-letter prefixes accepted, checksum required, no PBKDF2 (6.1).
+- Hybrid signatures: both halves; strict Ed25519; ML-DSA context = label (section 7).
+- Grants: signature by a device current when the epoch began, recipient, length, key check value (section 8). Batches: the checks of 9.4 in order, nothing stored before the signature checks.
+- Attachments: commitment, chunk order and last flag, zero padding, length and content hash before the stream ends successfully (section 10).

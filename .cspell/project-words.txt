@@ -1,6 +1,7 @@
 # Words the spell check accepts in this repository. One per line, sorted.
 bindgen
 cairndb
+CAIRNKEY
 CBOR
 cfrg
 chacha
@@ -9,6 +10,7 @@ CNSA
 collab
 dalek
 DPAPI
+eseed
 FIPS
 HKDF
 HMAC
@@ -18,6 +20,8 @@ instr
 irtf
 keepboth
 libcrux
+libsodium
+mldsa
 mmap
 Nikitin
 OPFS

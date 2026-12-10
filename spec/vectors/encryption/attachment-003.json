@@ -1,0 +1,77 @@
+{
+  "id": "attachment-003",
+  "description": "Decrypting the attachment of attachment-002, as made and after changes every device MUST refuse. Edits apply to its bytes or to the metadata it is checked against.",
+  "spec": [
+    "encryption.md#10-attachments"
+  ],
+  "kind": "attachmentOpen",
+  "base": "attachment-002",
+  "cases": [
+    {
+      "note": "attachment-002 as made",
+      "edit": {},
+      "expect": {
+        "contentLength": 150000
+      }
+    },
+    {
+      "note": "the last chunk removed: no chunk is marked last",
+      "edit": {
+        "dropLastChunk": true
+      },
+      "expect": {
+        "error": "tampered"
+      }
+    },
+    {
+      "note": "chunks 0 and 1 swapped",
+      "edit": {
+        "swapChunks": [
+          0,
+          1
+        ]
+      },
+      "expect": {
+        "error": "tampered"
+      }
+    },
+    {
+      "note": "the last chunk sent twice: a chunk after the last",
+      "edit": {
+        "repeatLastChunk": true
+      },
+      "expect": {
+        "error": "tampered"
+      }
+    },
+    {
+      "note": "a byte of the header's nonce prefix changed: the commitment fails",
+      "edit": {
+        "flip": [
+          10
+        ]
+      },
+      "expect": {
+        "error": "tampered"
+      }
+    },
+    {
+      "note": "the metadata's content hash differs",
+      "edit": {
+        "contentHash": "b9b6f923d28c3a509a07995d39a9d62aa7ce5046b6acf14820db6a9b76bb3000"
+      },
+      "expect": {
+        "error": "tampered"
+      }
+    },
+    {
+      "note": "the metadata's size differs",
+      "edit": {
+        "size": 149999
+      },
+      "expect": {
+        "error": "tampered"
+      }
+    }
+  ]
+}

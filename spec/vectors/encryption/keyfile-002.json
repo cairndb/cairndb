@@ -1,0 +1,220 @@
+{
+  "id": "keyfile-002",
+  "description": "Opening the key file of keyfile-001 after damage: bytes flipped (XOR 0x01), set or cut, and the result.",
+  "spec": [
+    "encryption.md#51-the-key-file",
+    "encryption.md#52-opening-the-key-file"
+  ],
+  "kind": "keyFileOpen",
+  "base": "keyfile-001",
+  "cases": [
+    {
+      "note": "copy A's MAC changed: opens from copy B",
+      "flip": [
+        446
+      ],
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "f48140386876193ec818cdb4945efc3d7d86e06695969ca19b97548311956cf0"
+      },
+      "expect": {
+        "sequence": 5,
+        "fromCopy": "B"
+      }
+    },
+    {
+      "note": "both MACs changed: the key is right, the file is damaged",
+      "flip": [
+        446,
+        4427
+      ],
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "f48140386876193ec818cdb4945efc3d7d86e06695969ca19b97548311956cf0"
+      },
+      "expect": {
+        "error": "storage"
+      }
+    },
+    {
+      "note": "a wrong wrapping key: no slot's commitment matches in any copy",
+      "flip": [],
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "c26141c58f9690deee0527d49813b2cd72355b98df95bc117af7a784e0ec15a4"
+      },
+      "expect": {
+        "error": "wrongKey"
+      }
+    },
+    {
+      "note": "a wrong file key given directly: no MAC matches and the key check value differs",
+      "flip": [],
+      "fileKey": "c26141c58f9690deee0527d49813b2cd72355b98df95bc117af7a784e0ec15a4",
+      "expect": {
+        "error": "wrongKey"
+      }
+    },
+    {
+      "note": "the right file key given directly",
+      "flip": [],
+      "fileKey": "8acb8f45e28f43c158f77620aeb1a88b61d4a11c1547088f82c4c7a1bc44ff3b",
+      "expect": {
+        "sequence": 6,
+        "fromCopy": "A"
+      }
+    },
+    {
+      "note": "slot 1's tag changed in both copies: its commitment matches, so the slot is damaged, not the key wrong",
+      "flip": [
+        175,
+        4271
+      ],
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "f48140386876193ec818cdb4945efc3d7d86e06695969ca19b97548311956cf0"
+      },
+      "expect": {
+        "error": "storage"
+      }
+    },
+    {
+      "note": "slot 1's commitment changed in copy A only: opens from copy B",
+      "flip": [
+        111
+      ],
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "f48140386876193ec818cdb4945efc3d7d86e06695969ca19b97548311956cf0"
+      },
+      "expect": {
+        "sequence": 5,
+        "fromCopy": "B"
+      }
+    },
+    {
+      "note": "the suite field of both copies set to 0x7fff",
+      "set": [
+        [
+          10,
+          "7fff"
+        ],
+        [
+          4106,
+          "7fff"
+        ]
+      ],
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "f48140386876193ec818cdb4945efc3d7d86e06695969ca19b97548311956cf0"
+      },
+      "expect": {
+        "error": "unsupportedSuite"
+      }
+    },
+    {
+      "note": "the file cut inside copy B: opens from copy A",
+      "truncate": 4196,
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "f48140386876193ec818cdb4945efc3d7d86e06695969ca19b97548311956cf0"
+      },
+      "expect": {
+        "sequence": 6,
+        "fromCopy": "A"
+      }
+    },
+    {
+      "note": "the passphrase slot",
+      "flip": [],
+      "unlock": {
+        "slot": 2,
+        "passphrase": "correct horse battery staple"
+      },
+      "expect": {
+        "sequence": 6,
+        "fromCopy": "A"
+      }
+    },
+    {
+      "note": "a wrong passphrase",
+      "flip": [],
+      "unlock": {
+        "slot": 2,
+        "passphrase": "Correct horse battery staple"
+      },
+      "expect": {
+        "error": "wrongKey"
+      }
+    },
+    {
+      "note": "the platform challenge slot",
+      "flip": [],
+      "unlock": {
+        "slot": 3,
+        "platformHmacKey": "3722a05177202e5e426a59006134ed82a4b25160383504f700474248d5d521aa"
+      },
+      "expect": {
+        "sequence": 6,
+        "fromCopy": "A"
+      }
+    },
+    {
+      "note": "the passphrase slot's memory set to 1,024 KiB in both copies: below the floor, damage, never run",
+      "set": [
+        [
+          202,
+          "00000400"
+        ],
+        [
+          4298,
+          "00000400"
+        ]
+      ],
+      "unlock": {
+        "slot": 2,
+        "passphrase": "correct horse battery staple"
+      },
+      "expect": {
+        "error": "storage"
+      }
+    },
+    {
+      "note": "the version of both copies set to 2",
+      "set": [
+        [
+          8,
+          "0002"
+        ],
+        [
+          4104,
+          "0002"
+        ]
+      ],
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "f48140386876193ec818cdb4945efc3d7d86e06695969ca19b97548311956cf0"
+      },
+      "expect": {
+        "error": "formatTooNew"
+      }
+    },
+    {
+      "note": "a non-zero byte after copy A's MAC: copy A is not readable, opens from copy B",
+      "set": [
+        [
+          4000,
+          "01"
+        ]
+      ],
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "f48140386876193ec818cdb4945efc3d7d86e06695969ca19b97548311956cf0"
+      },
+      "expect": {
+        "sequence": 5,
+        "fromCopy": "B"
+      }
+    }
+  ]
+}

@@ -1,0 +1,100 @@
+{
+  "id": "derive-001",
+  "description": "Every key derivation label of suite 1, each with a sample key and context.",
+  "spec": [
+    "encryption.md#3-key-derivation"
+  ],
+  "kind": "derive",
+  "cases": [
+    {
+      "label": "root-from-16",
+      "key": "db6ea6092a1f2bfc802035be1d394f40",
+      "context": "",
+      "output": "4166989de7f2990ad37ecd4fd83da86676aa2935e98dfd8f07c15fc5588f9b0d"
+    },
+    {
+      "label": "identity-ed25519",
+      "key": "29173c9f7f84af356960a7a56f6c43c49c70a0a90441a9d9053ee81a734ea208",
+      "context": "",
+      "output": "9749db0f96c9e2dc52bd8dbf76a8bcc45baae05905a52e334bd5b3eb55d6afd4"
+    },
+    {
+      "label": "identity-mldsa65",
+      "key": "29173c9f7f84af356960a7a56f6c43c49c70a0a90441a9d9053ee81a734ea208",
+      "context": "",
+      "output": "90ecbe1c32ffdaca738878a617b32ba81d6019e5dc5ec09957ad93c6e9ea1900"
+    },
+    {
+      "label": "identity-xwing",
+      "key": "29173c9f7f84af356960a7a56f6c43c49c70a0a90441a9d9053ee81a734ea208",
+      "context": "",
+      "output": "2f8752a1c13a6e6581d2551358c65c5ecbb5efebc922f0fd697d4d1d33117c2a"
+    },
+    {
+      "label": "batch-key",
+      "key": "2bf7f645df558db1a9ef0fdbef3a785e0ea315dde638f9c84e7187a407665285",
+      "context": "789c3d111238c7c531d93dee0a5b4d1600000003",
+      "output": "39203440d9e350cc2cc75c828e7b7ba5bc1710fd0470145f422ab59dc747fb94"
+    },
+    {
+      "label": "database-key-check",
+      "key": "2bf7f645df558db1a9ef0fdbef3a785e0ea315dde638f9c84e7187a407665285",
+      "context": "789c3d111238c7c531d93dee0a5b4d1600000003",
+      "output": "92a6ee43650a98af3adbadb504f5611fcdd4d81d17c9f22f45018e45608cd441"
+    },
+    {
+      "label": "backup-key",
+      "key": "2bf7f645df558db1a9ef0fdbef3a785e0ea315dde638f9c84e7187a407665285",
+      "context": "789c3d111238c7c531d93dee0a5b4d1600000003",
+      "output": "33945318703fabc5911d28101fa225ba3f5f2e721d29b66c5ba1f4132c314cfe"
+    },
+    {
+      "label": "file-pages",
+      "key": "8acb8f45e28f43c158f77620aeb1a88b61d4a11c1547088f82c4c7a1bc44ff3b",
+      "context": "b66ced19763f96c7322ee265186af420",
+      "output": "9ca2102ac651d53c84db8973058fbc787c4a778db3595294d5490bc30b417ec3"
+    },
+    {
+      "label": "file-key-check",
+      "key": "8acb8f45e28f43c158f77620aeb1a88b61d4a11c1547088f82c4c7a1bc44ff3b",
+      "context": "b66ced19763f96c7322ee265186af420",
+      "output": "b95442d3e27cb8ab8b56ab93e2aa292e8416504bf42cc97033f47d096c202802"
+    },
+    {
+      "label": "key-file-mac",
+      "key": "8acb8f45e28f43c158f77620aeb1a88b61d4a11c1547088f82c4c7a1bc44ff3b",
+      "context": "b66ced19763f96c7322ee265186af420",
+      "output": "6d74902fd0993acc37c163092697c4c9c0f85c77b6487f1530a7ed8a0a70c8f1"
+    },
+    {
+      "label": "slot-key",
+      "key": "8acb8f45e28f43c158f77620aeb1a88b61d4a11c1547088f82c4c7a1bc44ff3b",
+      "context": "b66ced19763f96c7322ee265186af4200af42a8a4576b36a",
+      "output": "f7a25f2002917e0b91ade568785c61ea00bc9a0e51b59e676a8a09174028caf5"
+    },
+    {
+      "label": "seal-encrypt",
+      "key": "2bf7f645df558db1a9ef0fdbef3a785e0ea315dde638f9c84e7187a407665285",
+      "context": "",
+      "output": "d542fc7bd8f8560967caa609761a3294893d9a1a58b319216d17aa1b6a595274"
+    },
+    {
+      "label": "seal-commit",
+      "key": "2bf7f645df558db1a9ef0fdbef3a785e0ea315dde638f9c84e7187a407665285",
+      "context": "",
+      "output": "c3835567b9e58ee1cb03f5a6753435655f86668a27aaa2ff6cf0e249334ee783"
+    },
+    {
+      "label": "stream-encrypt",
+      "key": "5eee5b3dec905badea1b6819e20ca22a19caeddf9c7d117818bbf7ded820926e",
+      "context": "",
+      "output": "2c3e381e5c2424bdd3f8bb9394e4d19ea727eb4dafca6429a20a434525f9d6d3"
+    },
+    {
+      "label": "stream-commit",
+      "key": "5eee5b3dec905badea1b6819e20ca22a19caeddf9c7d117818bbf7ded820926e",
+      "context": "",
+      "output": "1fc1a91325418cf3817915c51fc9bbd8b8c28f9aa5be6f3be7b273693cae3a8c"
+    }
+  ]
+}

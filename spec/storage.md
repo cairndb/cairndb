@@ -647,7 +647,7 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 
 | Error | When |
 |---|---|
-| `formatTooNew` | The database was written in a storage format newer than the core knows (sections 3 and 4.6). |
+| `formatTooNew` | The database was written in a storage format newer than the core knows (sections 3 and 4.6), or its key file in a newer version ([encryption.md section 5.2](encryption.md#52-opening-the-key-file)). |
 | `schemaTooOld` | The database holds a schema version newer than the newest the app gives (section 4.4). |
 | `invalidSchema` | The app's list of schema versions does not start at 1 or has a gap, or a `renamedFrom` names no field or the same field twice (section 4.3). Other cases are in [data-model.md section 3](data-model.md#3-collection) and [migrations.md section 3.2](migrations.md#32-what-is-allowed). |
 | `schemaChangeNotAllowed` | A schema version the database holds has another chained hash than the app's version with that number (section 4.4), or a change is not allowed ([data-model.md section 9.1](data-model.md#91-allowed-changes)). |
@@ -661,17 +661,76 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 
 ## 15. Left to later phases
 
-- The wire format: how transactions are framed, signed and sent. It carries the canonical encoding of section 5.6, or the same content in another form from which that encoding is rebuilt exactly. A signature covers the canonical encoding, so a device can pass a transaction on from its log and the signature still checks.
+- The wire format: how transactions are framed and sent. It carries the canonical encoding of section 5.6, or the same content in another form from which that encoding is rebuilt exactly. Transactions travel in sealed, signed **batches** ([encryption.md section 9](encryption.md#9-sealed-batches), [ADR 0011](../decisions/0011-encryption.md), proposed): one signature covers a batch's transaction digests (section 5.6), so a device can pass a batch on from its log and the signature still checks.
 - **Removing log entries**, with the sync protocol (phase 2), as [ADR 0009](../decisions/0009-format-1-keeps-the-whole-log.md) decides. An entry will be removable only once the write that replaced it is held by every device (it is causally stable), so that no write still to arrive can compete with it or need it. This needs:
   - **device membership and retirement:** "every device" must be a known list, and a device that is gone for good must be retired from it, or one lost phone would stop all removal;
   - **snapshots:** a device that comes back, or joins, after entries it needs were removed must catch up from a snapshot of the derived state instead of the log;
   - **whole lives:** a tombstone ([data-model.md section 7](data-model.md#7-deletion)) is removed only together with the rest of that record's life, the writes before the delete that it hides; removing it alone would bring those writes back;
-  - **relaying signed transactions:** a device must still pass on transactions with their signatures after it removed some of their entries, so it keeps their canonical encoding (section 5.6) or their signature with what it covers;
+  - **relaying signed batches:** a device must still pass on batches with their signatures after it removed some of their entries, so it keeps each batch's bounds, transaction digests, previous hash and signature (`cairn_batches`, section 15.1) and the transactions' canonical encodings (section 5.6), or enough to rebuild them;
   - transaction rows kept as compact ranges (device, first and last write number, what they saw, schema version, hash and digest), so that the transactions can still be described and passed on;
   - for counter additions folded into a stored total, the write number each device's total is folded through, so that an insert subtracts only the additions it saw.
-- Encryption at rest.
+- Encryption at rest: the file layout, the key file and the rules for creating and copying an encrypted database are in [encryption.md section 5](encryption.md#5-encryption-at-rest). They change no table of this document.
 - Where attachments and their content are kept ([ADR 0008](../decisions/0008-attachments.md)).
 - Operations and columns for `text` fields.
+
+### 15.1 Tables for sync and encryption (phase 2)
+
+**Phase 2; not part of format 2.** These tables come with the storage format that adds sync. They hold what [encryption.md](encryption.md) and [ADR 0011](../decisions/0011-encryption.md) need on the device: the signed batches of each device id, this device's own grants, and the device list. Their names and columns are fixed here so the specs agree; the sync protocol spec may add columns.
+
+```sql
+CREATE TABLE cairn_batches (
+  dev       INTEGER NOT NULL,  -- the device id (cairn_devices.dev) that made the batch
+  number    INTEGER NOT NULL,  -- batch number: 1, 2, 3, ... per device id
+  first     INTEGER NOT NULL,  -- write number of the batch's first write
+  last      INTEGER NOT NULL,  -- write number of its last write
+  previous  BLOB NOT NULL,     -- hash of batch number - 1 of the same id; 32 zero bytes for batch 1
+  hash      BLOB NOT NULL,     -- this batch's hash (encryption.md section 9.1)
+  suite     INTEGER NOT NULL,  -- the signature's suite id
+  signature BLOB NOT NULL,     -- the hybrid signature (encryption.md section 7)
+  PRIMARY KEY (dev, number)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_batch_proofs (
+  dev    INTEGER NOT NULL,     -- the device id whose keys signed two different batches
+  number INTEGER NOT NULL,     -- under this batch number
+  batch  BLOB NOT NULL,        -- the other signed batch, as received (encryption.md section 9.4)
+  PRIMARY KEY (dev, number)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_grants (
+  epoch    INTEGER PRIMARY KEY,  -- the database key's epoch
+  suite    INTEGER NOT NULL,     -- the grant's suite id
+  keyCheck BLOB NOT NULL,        -- the epoch's key check value (encryption.md section 8.1)
+  grant    BLOB NOT NULL         -- this device's grant for the epoch (encryption.md section 8.2)
+) STRICT;
+
+CREATE TABLE cairn_device_list (
+  hash   BLOB PRIMARY KEY,     -- SHA-256 of the entry as signed
+  number INTEGER NOT NULL,     -- the entry's number in the chain
+  kind   INTEGER NOT NULL,     -- add a device, bind a device id, remove, start an epoch, change the suite, ...
+  signer BLOB NOT NULL,        -- fingerprint of the device or identity that signed it (encryption.md section 4.3)
+  entry  BLOB NOT NULL         -- the signed entry, as received
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_device_keys (
+  fingerprint BLOB PRIMARY KEY,  -- the device's fingerprint
+  ed25519     BLOB NOT NULL,     -- its public keys
+  mldsa65     BLOB NOT NULL,
+  xwing       BLOB NOT NULL,
+  added       BLOB NOT NULL,     -- hash of the device list entry that added it
+  removed     BLOB               -- hash of the entry that removed it, or NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_device_ids (
+  dev         INTEGER PRIMARY KEY,  -- cairn_devices.dev of a device id
+  fingerprint BLOB NOT NULL,        -- the device it is bound to
+  bound       BLOB NOT NULL,        -- hash of the entry that bound it
+  cutNumber   INTEGER,              -- after a removal: the last accepted batch number, or NULL
+  cutHash     BLOB                  -- and that batch's hash
+) STRICT;
+```
+
+`cairn_meta` gains `syncId` (the 16-byte sync id), `suite` (the database's current suite) and `epoch` (the current epoch). The database keys themselves are not stored: a device opens its own grants with its private key from the platform's key store (encryption.md section 8.3). The batch number used last is recorded with the write number in the record kept outside the file (section 4.5), with the same compare-and-set.
 
 ## 16. Checklist for implementations
 

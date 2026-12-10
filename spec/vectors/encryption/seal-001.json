@@ -1,0 +1,62 @@
+{
+  "id": "seal-001",
+  "description": "The committed seal: one sealed object, then opening it with the right key, another key, other associated data and a changed byte.",
+  "spec": [
+    "encryption.md#42-the-committed-seal"
+  ],
+  "kind": "seal",
+  "seal": {
+    "key": "e60165a2a7e8c4841f6926d20d636afa845085e36a4b5bd9b2eaaee5c60949c3",
+    "nonce": "0cede1b7782dfd94016fd33a347ee88d9b6b6e6f20c7c4a3",
+    "aad": "6173736f6369617465642064617461",
+    "plaintext": "54686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f67",
+    "sealed": "0cede1b7782dfd94016fd33a347ee88d9b6b6e6f20c7c4a34a99f97c54bbaf29280187fb20a688d8c93ea0d695a509da6925ba74b27b60ec44f172df7817627bf1d36d86efd6b0b056162b3359bd1f169768e8f8af4c65f843ce72817aced215b21a1608f41820670064c324284f57d21b46a7"
+  },
+  "open": [
+    {
+      "note": "right key and associated data",
+      "key": "e60165a2a7e8c4841f6926d20d636afa845085e36a4b5bd9b2eaaee5c60949c3",
+      "aad": "6173736f6369617465642064617461",
+      "sealed": "0cede1b7782dfd94016fd33a347ee88d9b6b6e6f20c7c4a34a99f97c54bbaf29280187fb20a688d8c93ea0d695a509da6925ba74b27b60ec44f172df7817627bf1d36d86efd6b0b056162b3359bd1f169768e8f8af4c65f843ce72817aced215b21a1608f41820670064c324284f57d21b46a7",
+      "expect": {
+        "plaintext": "54686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f67"
+      }
+    },
+    {
+      "note": "another key: the commitment fails before decrypting",
+      "key": "6bb1f5398ddfb41b79d1e8c1c1c84ec7947f502faa1eef8637a556f43ef1f4a6",
+      "aad": "6173736f6369617465642064617461",
+      "sealed": "0cede1b7782dfd94016fd33a347ee88d9b6b6e6f20c7c4a34a99f97c54bbaf29280187fb20a688d8c93ea0d695a509da6925ba74b27b60ec44f172df7817627bf1d36d86efd6b0b056162b3359bd1f169768e8f8af4c65f843ce72817aced215b21a1608f41820670064c324284f57d21b46a7",
+      "expect": {
+        "error": "commitment"
+      }
+    },
+    {
+      "note": "other associated data: the commitment fails",
+      "key": "e60165a2a7e8c4841f6926d20d636afa845085e36a4b5bd9b2eaaee5c60949c3",
+      "aad": "6173736f6369617465642064617441",
+      "sealed": "0cede1b7782dfd94016fd33a347ee88d9b6b6e6f20c7c4a34a99f97c54bbaf29280187fb20a688d8c93ea0d695a509da6925ba74b27b60ec44f172df7817627bf1d36d86efd6b0b056162b3359bd1f169768e8f8af4c65f843ce72817aced215b21a1608f41820670064c324284f57d21b46a7",
+      "expect": {
+        "error": "commitment"
+      }
+    },
+    {
+      "note": "a changed ciphertext byte: the tag fails",
+      "key": "e60165a2a7e8c4841f6926d20d636afa845085e36a4b5bd9b2eaaee5c60949c3",
+      "aad": "6173736f6369617465642064617461",
+      "sealed": "0cede1b7782dfd94016fd33a347ee88d9b6b6e6f20c7c4a34a99f97c54bbaf29280187fb20a688d8c93ea0d695a509da6925ba74b27b60ec44f172df7917627bf1d36d86efd6b0b056162b3359bd1f169768e8f8af4c65f843ce72817aced215b21a1608f41820670064c324284f57d21b46a7",
+      "expect": {
+        "error": "tag"
+      }
+    },
+    {
+      "note": "empty plaintext and associated data",
+      "key": "e60165a2a7e8c4841f6926d20d636afa845085e36a4b5bd9b2eaaee5c60949c3",
+      "aad": "",
+      "sealed": "c476577e662721103bd7d9c46c41fb1e3e842cf0937d65d2494ced303d57b4a8a249fbf0e6ad3317a54ed87b2d41209b18015a3172cb075b75df051817cc40a851ac06e44c44c22d",
+      "expect": {
+        "plaintext": ""
+      }
+    }
+  ]
+}
