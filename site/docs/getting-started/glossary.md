@@ -46,6 +46,10 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Key.** The value of a record's primary key field, unique in its collection: `"tea"`.
 
+**Lock file.** In Node, a file beside a database file (`<path>.lock`) that marks it as open in one process.
+
+**Live change.** One difference between a live query's result and the one before it: a record added, changed, removed or moved.
+
 **Live query.** A query that keeps its result up to date and tells your app each time the result changes.
 
 **Local-first.** Data lives on the device first; the app reads and writes it there, with or without a network.
@@ -71,6 +75,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 **Record.** One entry in a collection: a key and a value for each field that has one.
 
 **Relay.** A server that carries changes between devices. Planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+
+**Restore.** Writing a field's old value again, taken from the record's history, as a new write. Of a database file: putting it back from a backup (see [Database](../core/database.md#copy-or-restore-a-database-file)).
 
 **Scale.** The number of decimal places of a counter: with `scale: 2`, `"12.50"` is kept exactly as 1250 hundredths.
 

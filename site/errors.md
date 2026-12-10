@@ -18,9 +18,11 @@ Every CairnDB error has a **name** that is the same in every language, a **messa
 
 ### Database locked
 
-`databaseLocked` (`DatabaseLockedError`). The database is open in another connection, in this process or another, and a database file is open once at a time. In browsers, deleting a database fails so while another tab has it open.
+`databaseLocked` (`DatabaseLockedError`). The database is open in another connection, in this process or another, and a database file is open once at a time. In browsers, deleting a database fails so while another tab has it open, or when no tab answers within 5 seconds whether it has the database open.
 
 **Fix:** Close the other connection to this database first: a database file is open once at a time.
+
+In Node, the message can also name a **lock file** (`<path>.lock`) that a process left behind and that CairnDB cannot take over by itself, for example after a container or host restart, from another host or container, from a worker thread ended by `terminate()`, from a lock file that does not name a process, or with a `<path>.lock.break` file left by a process that ended while taking over a lock. Once you are sure that no process uses the database, delete the files the message names. See [The lock file](docs/platforms/node.md#the-lock-file).
 
 ### Migration failed
 
@@ -52,7 +54,7 @@ Every CairnDB error has a **name** that is the same in every language, a **messa
 
 ### Invalid value
 
-`invalidValue` (`InvalidValueError`). A value does not fit its field, or a write is malformed. For example: a string holding U+0000, a field the schema does not have, a field given twice or no field at all, a changed primary key, a counter or set given in an update, `null` for a counter or set in an insert, a collection the schema does not have, a database name of the wrong form, an upsert without a key, an import that is not an export of this schema's collections, or a database to delete that is not a CairnDB database. A received change with such a value is not taken in.
+`invalidValue` (`InvalidValueError`). A value does not fit its field, or a write is malformed. For example: a string holding U+0000, a field the schema does not have, a field given twice or no field at all, a changed primary key, a counter or set given in an update, `null` for a counter or set in an insert, a collection the schema does not have, a database name of the wrong form, an upsert without a key, an import that is not an export of this schema's collections, a file to open or delete that is not a CairnDB database (it is left as it is), a transaction larger than 4 MiB less 64 bytes once encoded, or in JavaScript a value nested more than 64 levels deep, one that contains itself, or a call holding more than a million values. A received change with such a value is not taken in.
 
 **Fix:** Check the value against the field's type, and the collection and field names, in the schema.
 
@@ -88,7 +90,7 @@ Every CairnDB error has a **name** that is the same in every language, a **messa
 
 ### Storage
 
-`storage` (`StorageError`). The database file or the platform's storage failed: SQLite reported an error, a file could not be read or written, or the file does not hold what CairnDB wrote. The message says what failed.
+`storage` (`StorageError`). The database file or the platform's storage failed: SQLite reported an error, a file could not be read or written, or the file does not hold what CairnDB wrote. The message says what failed. It is also the error of every call on a closed database, and the error that ends each live query when its database closes.
 
 **Fix:** Check that the database file can be read and written and is not damaged; the message says what failed.
 
@@ -126,7 +128,7 @@ These come with sync, from changes other devices made. A change refused so is no
 
 ### Invalid encoding
 
-`invalidEncoding` (`InvalidEncodingError`). A received change is not in the exact encoding CairnDB writes: it was damaged on the way, or made by faulty code.
+`invalidEncoding` (`InvalidEncodingError`). A received change is not in the exact encoding CairnDB writes: it was damaged on the way, or made by faulty code. A received transaction larger than 4 MiB is refused so too, before it is read.
 
 **Fix:** The entry was damaged on the way or made by faulty code: get it again from the sender.
 

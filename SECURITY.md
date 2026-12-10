@@ -22,3 +22,5 @@ Before 1.0, only the latest release gets security fixes. After 1.0, the latest m
 ## What the encryption claims
 
 The exact claims, and what they do not cover, will be written in the documentation's Security section before the first release that includes sync.
+
+The encryption design has not been reviewed by an outside security expert. Its design is public so that anyone can check it: the [encryption](spec/encryption.md) and [sync](spec/sync.md) specifications, the [threat model](spec/threat-model.md), and the test vectors in [`spec/vectors/`](spec/vectors/). Report a weakness you find in them as above.

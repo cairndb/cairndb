@@ -21,7 +21,7 @@ The alpha is a database on one device. It protects your data from mistakes, not 
 - **Nothing leaves the device**, because sync is not built yet. End-to-end encryption of everything that leaves the device is planned, together with sync.
 - **No access control.** Any code that runs in your app's process, or on your site's origin in a browser, can open the database.
 
-The planned encryption is described in [ADR 0011](https://github.com/cairndb/cairndb/blob/main/decisions/0011-encryption.md) and a draft [threat model](https://github.com/cairndb/cairndb/blob/main/spec/threat-model.md): what it will protect, from whom, and what it will not. Both are proposals and may change before they are built. See the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+The planned encryption is described in [ADR 0011](https://github.com/cairndb/cairndb/blob/main/decisions/0011-encryption.md) and a draft [threat model](https://github.com/cairndb/cairndb/blob/main/spec/threat-model.md): what it will protect, from whom, and what it will not. Both are proposals and may change before they are built. The encryption has not been reviewed by an outside security expert; its [specification](https://github.com/cairndb/cairndb/blob/main/spec/encryption.md) and [test vectors](https://github.com/cairndb/cairndb/tree/main/spec/vectors/encryption) are public, for anyone to check. See the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
 
 ## Report a vulnerability
 

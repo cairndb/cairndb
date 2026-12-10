@@ -20,7 +20,7 @@ The first time a database is created on a device, it gets a **device id**: a ran
 ```ts file=samples/run/database.ts region=close
 ```
 
-Closing stops every live query. Calls made after closing fail with a `storage` error.
+Closing ends every live query, and every export still in progress. Each live query's error function, if it has one, gets a [`storage`](../generated/errors.md#storage) error saying the database is closed. Calls made after closing fail with the same error.
 
 ## Keep it in a file (Node)
 
@@ -37,6 +37,8 @@ A database file is open in one place at a time. Opening it while another process
 ```
 
 Deleting removes **this device's copy**: its storage and its record of **write numbers** (the numbers the device gives its own changes, kept apart from the database file). Copies on other devices are not touched. Opening the same name again creates a new, empty database with a new device id.
+
+If a file cannot be removed, `db.deleteDatabase()` fails with [`storage`](../generated/errors.md#storage) and the database is closed: finish the delete with `deleteDatabase` by its location, as below. In browsers, it fails with [`databaseLocked`](../generated/errors.md#database-locked) while another tab has the database open, or when no tab answers within 5 seconds just after it opened, and the database stays open.
 
 To delete a database that is not open, for example one that fails to open, give its location to `deleteDatabase`. In browsers, that is its name:
 
@@ -71,8 +73,8 @@ The options of `createDatabase`:
 | `rules` | object or URL | none | Custom merge rules by name. See [Conflicts](conflicts.md#write-your-own-merge-rule). |
 | `migrations` | object or URL | none | Custom migration functions by name. See [Schema changes](schema-changes.md). |
 | `functionsBuild` | string | none | A version of your rules and migration functions. Change it whenever they change: opening with a new value tries failed migrations again. |
-| `requireIndex` | boolean | `false` | Queries with conditions or a sort fail with `noIndex` when no index serves them. See [Queries](queries.md#indexes). |
-| `development` | boolean | `false` | Development mode: warnings about slow queries, and a failing migration function stops the database from opening. Never in release builds. |
+| `requireIndex` | boolean | `false` | Queries with conditions or a sort fail with `noIndex` when no index serves them. See [Queries](queries.md#indexes). In browsers, for this tab's queries only. |
+| `development` | boolean | `false` | Development mode: warnings about slow queries, and a failing migration function stops the database from opening. Never in release builds. In browsers, the warnings are for this tab's queries, and the tab that holds the database decides what a failing migration function does. |
 | `log` | object | none | A log callback. See [Events and logs](events-and-logs.md). |
 | `on` | object | none | Event listeners, connected before the database opens. See [Events and logs](events-and-logs.md). |
 
@@ -91,20 +93,21 @@ Methods of the database:
 |---|---|
 | `db.<collection>` or `db.collection(name)` | A collection. Use `collection(name)` for a name TypeScript does not know, or one taken by a method. |
 | `transaction(body)` | Several writes as one. See [Transactions](transactions.md). |
-| `addCollections(collections)` | Adds collections to an open database, as a new schema version. |
+| `addCollections(collections)` | Adds collections to an open database, as a new schema version. Experimental: another language may build different schema versions from the same calls. For a database that several languages open, use the `schemas` option instead (see [Schema changes](schema-changes.md#from-collections-to-schemas)). |
 | `addSchemaVersion(version)` | Moves an open database to a new schema version. |
 | `schemaVersion()` | The schema version the database runs. |
 | `export(options?)`, `import(input)` | See [Export and import](export-import.md). |
 | `on(event, listener)` | See [Events and logs](events-and-logs.md). |
-| `setQueryOptions({ requireIndex, development })` | Sets those two options on an open database. An option left out is turned off. |
+| `setQueryOptions({ requireIndex, development })` | Changes those two options for the queries made from now on. It does not change what a failing migration function does: that is set when the database opens. An option left out keeps its value. A live query is checked once, when it starts. In browsers, each tab has its own. |
 | `retryMigrations()` | Tries failed migrations again. See [Schema changes](schema-changes.md#when-a-migration-function-fails). |
-| `deleteDatabase()` | Closes the database and deletes this device's copy. |
-| `close()` | Closes the database. |
+| `deleteDatabase()` | Closes the database and deletes this device's copy. If a file cannot be removed, it fails with `storage` and the database is closed: finish with `deleteDatabase` by its location. In browsers, while another tab has the database open, or no tab answers within 5 seconds, it fails with `databaseLocked` and the database stays open. |
+| `close()` | Closes the database and ends its live queries. |
 
 ## Limits
 
 - `collections` is schema version 1, and each `addCollections` call adds the next version. Make the same calls, in the same order, every time your app opens the database, and never change a version once used: see [Schema changes](schema-changes.md#from-collections-to-schemas).
 - Opening with a name of the wrong form fails with [`invalidValue`](../generated/errors.md#invalid-value).
+- In Node, opening a file that is not a CairnDB database fails with [`invalidValue`](../generated/errors.md#invalid-value), and the file is left as it is.
 - A database written by a newer version of CairnDB fails to open with [`formatTooNew`](../generated/errors.md#format-too-new), and is left untouched.
 - A database that a newer build of your app moved to a newer schema version fails to open with [`schemaTooOld`](../generated/errors.md#schema-too-old).
 - When the disk or the browser's storage quota is full, writes fail with [`storageFull`](../generated/errors.md#storage-full); nothing is written and the database stays usable.

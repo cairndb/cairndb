@@ -18,7 +18,7 @@ The examples on this page use this database:
 
 `insert` stores a new record and returns its **key**. Give the key yourself when your app has a natural one, or leave it out and CairnDB makes a unique one (a UUIDv7, which starts with the time, so records made close together sort close together).
 
-Inserting a key that already exists fails with [`exists`](../generated/errors.md#exists). Leaving out a `required` field fails with [`required`](../generated/errors.md#required).
+A field you leave out gets the `default` of its [schema](schema.md), if it has one. So does a field you give as `null`, except a counter or a set: `null` for those fails with [`invalidValue`](../generated/errors.md#invalid-value). Inserting a key that already exists fails with [`exists`](../generated/errors.md#exists). Leaving out a `required` field that has no `default` fails with [`required`](../generated/errors.md#required).
 
 ## Read a record by its key
 
@@ -84,11 +84,14 @@ A deleted record is gone from reads and queries. CairnDB keeps a small marker of
 | `find(query)`, `findOne(query)`, `count(query)` | Queries. See [Queries](queries.md). |
 | `resolve(key, field, value)`, `resolveDelete(key, keep)`, `conflicts(key)` | Conflicts. See [Conflicts](conflicts.md). |
 | `history(key)` | The record's changes. See [Records](records.md#read-a-records-history). |
+| `restore(key, field, write)` | Sets a field back to the value a write in its history gave it. See [Records](records.md#restore-an-old-value). |
 
 ## Limits
 
 - Every write is checked against the schema: a field the schema does not have, or a value of the wrong type, fails with [`invalidValue`](../generated/errors.md#invalid-value), and nothing is written.
 - A counter total that would no longer fit 64 bits on this device fails with [`counterOverflow`](../generated/errors.md#counter-overflow).
+- A value with arrays and objects nested more than 64 levels deep, or one that contains itself, fails with [`invalidValue`](../generated/errors.md#invalid-value). So does a call that holds more than a million values in all, counting a value held in two places twice: a bulk write or a transaction counts as one call.
+- The writes of a transaction, and so of a bulk write, to collections that sync (every collection but [local-only](local-only.md) ones) may take at most 4 MiB less 64 bytes (4,194,240 bytes) once CairnDB has encoded them; a larger one fails with [`invalidValue`](../generated/errors.md#invalid-value), and nothing is written. Split it into smaller ones. A single insert or update must fit too, so one write cannot give a record more than that.
 - Two devices that insert the same key without seeing each other's insert do not fail: once sync comes (planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)), the two records merge field by field. If your app wants two separate records, let CairnDB make the keys.
 
 ## Learn more

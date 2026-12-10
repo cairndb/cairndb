@@ -28,7 +28,7 @@ A [transaction](transactions.md) gives at most one call, however many records it
 ```ts file=samples/run/live.ts region=changes
 ```
 
-A live `find` also passes the changes since the result before: `added` and `changed` records with their position, `removed` keys, and `moved` keys with their old and new positions. Use them to update a long list without redrawing it. The first call lists every record as `added`.
+A live `find` also passes the **live changes** since the result before, each a `LiveChange`: `added` and `changed` records with their position, `removed` keys, and `moved` keys with their old and new positions. Use them to update a long list without redrawing it. The first call lists every record as `added`.
 
 ## Count live
 
@@ -42,12 +42,14 @@ A live `find` also passes the changes since the result before: `added` and `chan
 
 The second function gets the error when the query is not valid, or stops being valid (for example after a schema change removes a field it uses). The live query has then ended. Without an error function, the error is reported: in browsers through `reportError`, as an uncaught error; in Node with `console.error`.
 
+Closing the database ends every live query too. Each error function gets a [`storage`](../generated/errors.md#storage) error saying the database is closed; a live query without one ends quietly.
+
 ## Stop a live query
 
 ```ts file=samples/run/live.ts region=unsubscribe
 ```
 
-Stop a live query when its result is no longer shown: each running live query runs again after each change that can affect it.
+`subscribe` returns a `LiveQuery`; its `unsubscribe()` stops it. Stop a live query when its result is no longer shown: each running live query runs again after each change that can affect it.
 
 ## Limits
 

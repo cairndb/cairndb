@@ -25,7 +25,7 @@ Start with storage alone. Encryption, sync, shared spaces, live cursors and coll
 
 ## Private by design (planned)
 
-Encryption is planned for the next phase ([roadmap](ROADMAP.md)). The alpha stores data unencrypted.
+Encryption is planned for the next phase ([roadmap](ROADMAP.md)). The alpha stores data unencrypted. The encryption design has not been reviewed by an outside security expert; its [specification](spec/encryption.md) and [test vectors](spec/vectors/encryption/) are public, for anyone to check.
 
 - **End-to-end encrypted.** Data will be locked on the device before it is sent. The relay will not be able to read it, and neither will whoever runs the relay.
 - **Encrypted on disk** on desktop and mobile, also planned.

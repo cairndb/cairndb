@@ -54,4 +54,19 @@ assert.deepEqual(
 ); // hide
 assert.deepEqual(history[1]?.changes, { price: { op: "set", value: 4.5 } }); // hide
 assert.deepEqual(history[2]?.changes, { stock: { op: "add", value: -1n } }); // hide
+
+// #region restore
+await db.products.update("tea", { price: 5 });
+
+// find the write that set the price to 4.5, and set that value again
+const entries = await db.products.history("tea");
+const earlier = entries.find((entry) => entry.changes.price?.value === 4.5);
+if (earlier) await db.products.restore("tea", "price", earlier.write);
+
+console.log((await db.products.get("tea"))?.price); // 4.5
+// #endregion restore
+assert.equal((await db.products.get("tea"))?.price, 4.5); // hide
+const after = await db.products.history("tea"); // hide
+assert.equal(after.length, 5); // hide
+assert.deepEqual(after[4]?.changes, { price: { op: "set", value: 4.5 } }); // hide
 await db.close(); // hide

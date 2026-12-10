@@ -18,7 +18,7 @@ The examples on this page use this database:
 
 `db.transaction` calls your function with `tx`, which has every collection of the database (`tx.products`, or `tx.collection("products")` for a collection TypeScript does not know, as with `schemas`). Each write on `tx` is listed, not run; when your function returns, CairnDB stores them all as one transaction. The promise resolves with one result per write, in order: the key of an insert or upsert, the list of results of a bulk write, else `undefined`.
 
-The writes on `tx` are the same as a collection's: `insert`, `upsert`, `update`, `delete`, `add`, `setAdd`, `setRemove`, the bulk writes, `resolve` and `resolveDelete`.
+The writes on `tx` are the same as a collection's: `insert`, `upsert`, `update`, `delete`, `add`, `setAdd`, `setRemove`, the bulk writes, `resolve`, `resolveDelete` and `restore`.
 
 ## Get typed results
 
@@ -43,6 +43,7 @@ One exception: inside a transaction, a bulk write's items that fail a check are 
 - Your function must be **synchronous**: it lists the writes and returns. An `async` function fails with [`invalidValue`](../generated/errors.md#invalid-value).
 - You cannot read inside a transaction yet. Read before it, then list the writes.
 - Every single write outside a transaction is a transaction of its own.
+- The writes of a transaction to collections that sync (every collection but [local-only](local-only.md) ones) may take at most 4 MiB less 64 bytes (4,194,240 bytes) once CairnDB has encoded them, so that other devices can take them in when sync comes. A larger one fails with [`invalidValue`](../generated/errors.md#invalid-value), and nothing is stored: split it into smaller transactions. A single insert or update must fit too, so one write cannot give a record more than that.
 
 ## Learn more
 

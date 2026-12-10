@@ -19,6 +19,7 @@ The examples on this page use this collection:
 - Each field with a value is an own property of the object, so you can spread or serialise the record.
 - A field with no value is `undefined`; it is not a property at all. Counters and sets always have a value.
 - Values come in the types of the [schema](schema.md#write-and-read-typed-values): `bigint` for integers, dates and counters, a decimal string for a counter with a `scale`, `Uint8Array` for bytes.
+- In TypeScript, reads give records of the type `RecordOf`, built from the collection's schema.
 - A record is a snapshot. Changing its properties changes nothing in the database: write with the collection's methods.
 
 ## Read a record's conflicts
@@ -53,12 +54,23 @@ These are not own properties, so spreading a record leaves them out. A field nam
 
 The collection's `history` setting decides how far back reads go: by default, 90 days. `{ changes: n }` keeps the last *n* changes of each record, `"forever"` all, `"off"` none.
 
+## Restore an old value
+
+```ts file=samples/run/records.ts region=restore
+```
+
+`restore(key, field, write)` sets one field back to the value that a write in its history gave it. It is a new, ordinary write, and it shows in the history like any other: it does not undo the writes in between, and it can conflict with a write another device made at the same time. In a [transaction](transactions.md), use `tx.products.restore`.
+
+- Any write of the record can be restored, even one that the `history` setting no longer shows.
+- Counters and sets cannot be restored: restoring one fails with [`invalidValue`](../generated/errors.md#invalid-value).
+- A record that does not exist, or a write that did not set that field of it, fails with [`notFound`](../generated/errors.md#not-found).
+- Restoring "no value" to a `required` field fails with [`required`](../generated/errors.md#required).
+
 ## Limits
 
 - The `history` setting hides old entries from reads, but does not free space yet: the database keeps every change, because merging with another device may still need it. Removing old changes comes with sync.
-- Restoring an old value from history is not offered by the JavaScript package yet: write the value again with `update`.
 
 ## Learn more
 
 - [Glossary](../getting-started/glossary.md): the terms these pages use.
-- [Data model, section 8](../generated/spec/data-model.md#8-history): history.
+- [Data model, section 8](../generated/spec/data-model.md#8-history): history, and restoring a value (section 8.3).

@@ -81,4 +81,8 @@ reorder.unsubscribe();
 changesSub.unsubscribe(); // hide
 countSub.unsubscribe(); // hide
 broken.unsubscribe(); // hide
+const closing: string[] = []; // hide
+const onClose = (error: { code: string }) => closing.push(error.code); // hide
+db.products.count().subscribe(() => {}, onClose); // hide
 await db.close(); // hide
+assert.deepEqual(closing, ["storage"]); // hide

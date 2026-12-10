@@ -24,13 +24,13 @@ Log entries hold no record data: no keys and no values. Error messages can quote
 
 | Event | When | What it holds |
 |---|---|---|
-| `slowQuery` | In development mode, a query read the whole collection because no index serves it. | `collection`, `fields`, `suggestedIndex`, `message` |
+| `slowQuery` | In development mode, a query read the whole collection because no index serves it. A live query warns once, when it starts. In browsers, only the tab that made the query gets it. | `collection`, `fields`, `suggestedIndex`, `message` |
 | `migrationProgress` | A move to a new schema version translated more records. | `version`, `translated`, `total` |
 | `migrationFailed` | A migration function failed on a record. | `version`, `collection`, `key`, `step` (the step's place in the version's `migrate` list, from 0), `write` (the change it failed on: its `device` and `number`), `message` |
 | `ruleFailure` | A custom merge rule threw or returned a value of the wrong type. | `collection`, `key`, `field`, `rule`, `message` |
 | `quarantine` | A move to a new schema version set aside changes made under another schema. | `version`, `transactions`, `own` |
 
-In development mode, a `slowQuery` with no listener is printed with `console.warn`.
+In development mode, a `slowQuery` with no listener is printed with `console.warn`. The slow-query warnings of development mode can be turned on or off while the database is open, with `db.setQueryOptions` (see [Database](database.md#options)). Whether a failing migration function stops the database from opening is fixed when it opens.
 
 ## Options
 

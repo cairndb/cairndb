@@ -15,6 +15,17 @@ const db = await createDatabase({
   },
 });
 // #endregion file
+
+// #region signals
+// close the database when the process is told to stop, so that its lock file is removed
+const stop = () => {
+  db.close().finally(() => process.exit());
+};
+process.once("SIGTERM", stop);
+process.once("SIGINT", stop);
+// #endregion signals
+process.off("SIGTERM", stop); // hide
+process.off("SIGINT", stop); // hide
 await db.products.insert({ id: "tea", name: "Green tea" });
 
 // #region delete

@@ -23,7 +23,7 @@ The examples on this page use this database:
 ```ts file=samples/run/export-import.ts region=export-file
 ```
 
-The stream gives the text in pieces as the database writes it.
+In Node, the database writes the whole export first, then the stream gives it, so it needs memory for the whole text. In browsers, the stream gives the text in pieces as the database writes it.
 
 ## Import records
 
@@ -45,7 +45,8 @@ An import is one transaction: if any line fails, nothing is stored, and the erro
 - An export is **not a backup**. It holds each record's current values, not its history, conflicts or changes, so a database imported from it is a new start. A field in conflict is exported with the value it shows. Backup is planned (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
 - Imported records are new records of the importing device. A key the database already holds fails the import with [`exists`](../generated/errors.md#exists).
 - An input that is not an export of collections the schema has fails with [`invalidValue`](../generated/errors.md#invalid-value); an export in a newer format fails with [`formatTooNew`](../generated/errors.md#format-too-new).
-- In the alpha, an import reads its whole input into memory before it writes, so very large imports need the memory to hold them.
+- In the alpha, an import reads its whole input into memory before it writes, so very large imports need the memory to hold them. In Node, an export is also made in memory in full.
+- An import is one transaction, so its records in collections that sync (every collection but [local-only](local-only.md) ones) may take at most 4 MiB less 64 bytes (4,194,240 bytes) once CairnDB has encoded them. A larger import fails with [`invalidValue`](../generated/errors.md#invalid-value) and stores nothing: split the export's record lines into several inputs, each with the header line, and import them one after another. Each input is then a transaction of its own, so the import as a whole is no longer all or nothing: if one input fails, the inputs before it stay stored, and importing them again fails with `exists`. Fix the failing input and import it and the ones after it.
 
 ## Learn more
 

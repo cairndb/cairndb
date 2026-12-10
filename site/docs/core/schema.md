@@ -80,7 +80,7 @@ Options of a field:
 |---|---|---|---|
 | `type` | string | (required) | One of the types above. |
 | `required` | boolean | `false` | Inserts without a value, and updates that remove it, fail with `required`. |
-| `default` | a value of the type | none | The value an insert uses when it leaves the field out. For a counter, the amount it starts with. |
+| `default` | a value of the type | none | The value an insert uses when it leaves the field out, or gives it as `null`. For a counter, the amount it starts with. |
 | `conflicts` | merge rule | from the collection | How the field merges. |
 | `items` | item type | (required for `array`) | `string`, `number`, `integer`, `boolean`, `date` or `bytes`. |
 | `scale` | 0 to 9 | `0` | `counter` only: decimal places. |
