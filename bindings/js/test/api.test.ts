@@ -139,7 +139,7 @@ describe("errors", { skip }, () => {
       return true;
     });
     await assert.rejects(db.products.update("missing", { name: "x" }), NotFoundError);
-    await assert.rejects(db.products.add("missing", "stock", 1), CairnDBError);
+    await assert.rejects(db.products.add("missing", "stock" as never, 1), CairnDBError);
     await assert.rejects(db.addCollections({ products: collections.products }), InvalidSchemaError);
     await db.setQueryOptions({ requireIndex: true });
     await assert.rejects(db.products.find({ where: { stock: 1 } }).exec(), NoIndexError);
@@ -167,6 +167,39 @@ describe("transactions", { skip }, () => {
     );
     assert.equal(await db.products.get("c"), undefined);
     await assert.rejects(db.transaction((async () => {}) as never), InvalidValueError);
+
+    // A body that returns a list of its writes gets just their results, in the list's order.
+    const [updated, inserted] = await db.transaction((tx) => {
+      const insert = tx.products.insert({ id: "d", name: "D" });
+      tx.products.insert({ id: "e", name: "E" });
+      return [tx.products.update("d", { price: 3 }), insert];
+    });
+    assert.equal(updated, undefined);
+    assert.equal(inserted, "d");
+    assert.equal((await db.products.get("e"))?.name, "E");
+    // A list with no write in it is ignored: every write's result, as with no list.
+    const all = await db.transaction((tx) =>
+      // biome-ignore lint/suspicious/useIterableCallbackReturn: a body that returns no writes.
+      ["g", "h"].map((id) => {
+        tx.products.insert({ id, name: id });
+      }),
+    );
+    assert.deepEqual(all, ["g", "h"]);
+    await db.products.bulkDelete(["g", "h"]);
+    // A list of writes holding anything else, or another transaction's write, is refused
+    // before writing.
+    let other: unknown;
+    await db.transaction((tx) => {
+      other = tx.products.delete("e");
+    });
+    for (const returned of [[1], [other]]) {
+      await assert.rejects(
+        db.transaction((tx) => [tx.products.insert({ id: "f", name: "F" }), ...returned] as never),
+        InvalidValueError,
+      );
+    }
+    assert.equal(await db.products.get("f"), undefined);
+    assert.equal(await db.products.count().exec(), 3);
     await db.close();
   });
 });

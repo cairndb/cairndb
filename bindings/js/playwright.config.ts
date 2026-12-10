@@ -7,6 +7,10 @@
  * handles, so its tests keep databases in memory.
  */
 import { defineConfig, devices } from "@playwright/test";
+import { testPort } from "../../scripts/test-port.ts";
+
+// A free port, or the one `CAIRNDB_JS_TEST_PORT` gives (scripts/test-port.ts).
+const port = testPort("CAIRNDB_JS_TEST_PORT");
 
 export default defineConfig({
   testDir: "browser-test",
@@ -14,10 +18,11 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   reporter: [["list"]],
-  use: { baseURL: "http://localhost:4173", headless: true },
+  use: { baseURL: `http://localhost:${port}`, headless: true },
   webServer: {
     command: "node browser-test/server.ts",
-    url: "http://localhost:4173/bindings/js/browser-test/index.html",
+    env: { PORT: String(port) },
+    url: `http://localhost:${port}/bindings/js/browser-test/index.html`,
     reuseExistingServer: false,
   },
   projects: [

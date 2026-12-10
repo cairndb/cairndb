@@ -8,6 +8,8 @@ Repository scripts: checks now; release and code generation later.
 | `prepack.ts` | First step of each npm package's `prepack`: removes `dist/`, which the package then builds again, and copies the license files in. |
 | `check-crate-layers.ts` | Fails if a crate depends on a crate in the same or a higher layer. |
 | `crate-layers.json` | The workspace crates by layer, lowest first. Add each new crate here. |
+| `packed-install.ts` | Packs `cairndb` and `@cairndb/react` with `npm pack`, installs the tarballs into a new project outside the repository, type-checks the README quickstart and React example there, and runs the quickstart in Node. It needs the npm registry (or an npm cache with React and TypeScript), so `check.sh` runs it only when `PACKED_INSTALL` is set, as CI does. |
+| `test-port.ts` | The port of each package's browser-test server: a free one the system gives, so that several checkouts can run the browser tests at once. To fix one, set its variable: `CAIRNDB_JS_TEST_PORT`, `CAIRNDB_REACT_TEST_PORT`, `CAIRNDB_TODO_TEST_PORT` or `CAIRNDB_README_TEST_PORT`. |
 | `bench-compare.sh` | Runs the benchmarks at two commits and prints each change: `scripts/bench-compare.sh main` compares the working tree with `main`. Not part of the checks ([`crates/cairndb/benches/README.md`](../crates/cairndb/benches/README.md)). |
 
 ## The checks
@@ -26,6 +28,7 @@ Repository scripts: checks now; release and code generation later.
 - For the wasm build: `rustup target add wasm32-unknown-unknown` and LLVM clang with the wasm32 target (on PATH, in `C:/Program Files/LLVM/bin`, or named by `CLANG_DIR`).
 - For the npm package's wasm build, also `cargo install wasm-bindgen-cli --version 0.2.129 --locked`.
 - For the browser tests: `pnpm --filter cairndb exec playwright install chromium-headless-shell firefox webkit`.
+- Optional: `PACKED_INSTALL=1` adds the packed-install check, which needs the network (see `packed-install.ts` above).
 - Optional: `cargo install cargo-deny --locked`, `actionlint` and `shellcheck`. Checks whose tool is missing are skipped and listed at the end; CI always runs them (it sets `REQUIRE_WASM` and `REQUIRE_BROWSERS`, which turn those skips into failures).
 
 The scripts are written in Bash and TypeScript. On Windows, run them from Git Bash.

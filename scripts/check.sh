@@ -131,6 +131,20 @@ js_checks() {
   step "js: build" "${PNPM[@]}" -r run build
   js_readme_node
   js_browser_tests
+  js_packed_install
+}
+
+# The packed packages installed into a new project, which type-checks and runs the README
+# quickstart (scripts/packed-install.ts). It needs the npm registry, so it runs only when
+# PACKED_INSTALL is set.
+js_packed_install() {
+  if [ -z "${PACKED_INSTALL:-}" ]; then
+    skip "js: packed install" "needs the network; set PACKED_INSTALL=1 to run it"
+  elif [ ! -f bindings/js/src/wasm/cairndb_wasm_bg.wasm ]; then
+    wasm_unavailable "js: packed install" "no wasm build"
+  else
+    step "js: packed install" node scripts/packed-install.ts
+  fi
 }
 
 # The README's quickstart, taken from the README and run as written in Node (examples/readme).

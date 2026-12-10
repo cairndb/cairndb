@@ -1,7 +1,7 @@
 /**
  * Runs the README's quickstart (`generated/quickstart.ts`, from `extract.ts`) in Node, as an app
- * would run it, and checks that it ends without an error and that its live query printed only
- * the product low on stock.
+ * would run it, and checks that it ends without an error, that its live query printed only the
+ * product low on stock, and that its conflict arose and was resolved on both devices.
  *
  * Run: node scripts/run-node.ts
  */
@@ -16,8 +16,16 @@ if (run.status !== 0) {
   console.error(`the quickstart failed in Node (exit ${run.status ?? run.signal})`);
   process.exit(1);
 }
-if (!run.stdout.split(/\r?\n/).includes("reorder: [ 'Matcha' ]")) {
-  console.error("the quickstart's live query did not print `reorder: [ 'Matcha' ]`");
-  process.exit(1);
+const lines = run.stdout.split(/\r?\n/);
+const expected: [line: string, what: string][] = [
+  ["reorder: [ 'Matcha' ]", "the live query"],
+  ["in conflict: [ 'tea' ]", "the conflict"],
+  ["still in conflict: []", "the resolved conflict"],
+];
+for (const [line, what] of expected) {
+  if (!lines.includes(line)) {
+    console.error(`the quickstart did not print \`${line}\` (${what})`);
+    process.exit(1);
+  }
 }
 console.log("the README quickstart ran in Node");

@@ -3,7 +3,12 @@
  * (`pnpm run typecheck`); the test itself only opens the database.
  */
 import { test } from "node:test";
-import { createDatabase } from "../src/node.ts";
+import {
+  type BulkResult,
+  type CollectionsInput,
+  createDatabase,
+  type WriteResult,
+} from "../src/node.ts";
 import { wasmMissing } from "./wasm-available.ts";
 
 /** Fails to compile unless `A` and `B` are the same type. */
@@ -27,7 +32,10 @@ test("types follow the schema", { skip: wasmMissing() }, async () => {
             size: { type: "integer" },
             at: { type: "date" },
             tags: { type: "array", items: "string", conflicts: "set" },
-            meta: { type: "object", fields: { lang: { type: "string" } } },
+            meta: {
+              type: "object",
+              fields: { lang: { type: "string" }, hits: { type: "counter" } },
+            },
           },
         },
       },
@@ -54,5 +62,73 @@ test("types follow the schema", { skip: wasmMissing() }, async () => {
   void (() => db.notes.insert({ title: "a", size: 1, at: new Date(), total: "1.50", tags: ["x"] }));
   // @ts-expect-error: no such collection.
   void db.missing;
+
+  // Upserts need the key; counters, sets and conflicts take their own field paths.
+  void (() => db.notes.upsert({ id: "a", title: "a" }));
+  void (() => db.notes.upsert({ id: "a", size: 2 }));
+  // @ts-expect-error: an upsert needs the key.
+  void (() => db.notes.upsert({ title: "a" }));
+  void (() => db.notes.add("a", "views", 1));
+  void (() => db.notes.add("a", "meta.hits", 1));
+  // @ts-expect-error: `size` is not a counter.
+  void (() => db.notes.add("a", "size", 1));
+  void (() => db.notes.setAdd("a", "tags", "x"));
+  // @ts-expect-error: the set holds strings.
+  void (() => db.notes.setAdd("a", "tags", 1));
+  // @ts-expect-error: `body` is not a set.
+  void (() => db.notes.setRemove("a", "body", "x"));
+  void (() => db.notes.resolve("a", "meta.lang", "en"));
+  // @ts-expect-error: no such field.
+  void (() => db.notes.resolve("a", "colour", "red"));
+  // A set by its object's rule, and a schema TypeScript knows only in general.
+  const more = await createDatabase({
+    name: "types-more",
+    collections: {
+      lists: {
+        schema: {
+          primaryKey: "id",
+          fields: {
+            id: { type: "string" },
+            plain: { type: "array", items: "string", conflicts: "lastWins" },
+            box: {
+              type: "object",
+              conflicts: "set",
+              fields: { labels: { type: "array", items: "integer" } },
+            },
+          },
+        },
+      },
+    },
+  });
+  void (() => more.lists.setAdd("a", "box.labels", 3n));
+  // @ts-expect-error: `plain` merges by `lastWins`, so it is not a set.
+  void (() => more.lists.setAdd("a", "plain", "x"));
+  const general: CollectionsInput = {
+    any: { schema: { primaryKey: "id", fields: { id: { type: "string" } } } },
+  };
+  const loose = await createDatabase({ name: "types-loose", collections: general });
+  void (() => loose.collection("any").add("a", "any.path", 1));
+
+  // A transaction's body may return a list of its writes: their results come back typed.
+  void (async () => {
+    const [key, items, none] = await db.transaction((tx) => {
+      tx.notes.add("a", "views", 1);
+      // @ts-expect-error: `title` is not a counter, inside a transaction either.
+      tx.notes.add("a", "title", 1);
+      return [
+        tx.notes.insert({ title: "b" }),
+        tx.notes.bulkUpsert([{ id: "c", title: "c" }]),
+        tx.notes.update("a", { body: "x" }),
+      ];
+    });
+    expectType<Equal<typeof key, string>>(true);
+    expectType<Equal<typeof items, BulkResult[]>>(true);
+    expectType<Equal<typeof none, undefined>>(true);
+    // Without a returned list: every write's result.
+    const all = await db.transaction((tx) => {
+      tx.notes.insert({ title: "d" });
+    });
+    expectType<Equal<typeof all, WriteResult[]>>(true);
+  });
   await db.close();
 });

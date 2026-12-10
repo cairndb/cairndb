@@ -1,12 +1,23 @@
 /**
  * The JavaScript API in Node for upserts and bulk writes, local-only collections, export and
- * import, logging, deleting a database, full storage, data migrations and error hints.
+ * import, logging, deleting a database, full storage, quarantine, data migrations and error hints.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
+import { toError } from "../src/errors.ts";
+import * as api from "../src/node.ts";
 import {
   CairnDBError,
   createDatabase,
@@ -23,7 +34,7 @@ import {
   type SchemaVersion,
   StorageFullError,
 } from "../src/node.ts";
-import { createTestDatabase, deviceId, sync } from "../src/testing-node.ts";
+import { checkDerivedTables, createTestDatabase, deviceId, sync } from "../src/testing-node.ts";
 import { importGlue } from "../src/wasm.ts";
 import { wasmMissing } from "./wasm-available.ts";
 
@@ -70,7 +81,8 @@ describe("upsert and bulk writes", { skip }, () => {
     const tea = await db.products.get("tea");
     assert.equal(tea?.name, "Tea");
     assert.equal(tea?.price, 5);
-    await assert.rejects(db.products.upsert({ name: "no key" }), InvalidValueError);
+    // TypeScript refuses an upsert with no key too.
+    await assert.rejects(db.products.upsert({ name: "no key" } as never), InvalidValueError);
     await assert.rejects(db.products.upsert({ id: "tea", sold: 3 }), InvalidValueError);
     await db.close();
   });
@@ -385,6 +397,73 @@ describe("full storage", { skip }, () => {
     assert.equal(await db.products.count().exec(), 2);
     await db.close();
   });
+
+  test("the file system's truncate answers as write and sync do", async () => {
+    // The wasm reads 0 as done, 2 as a full disk (`storageFull`) and anything else as failed;
+    // ENOSPC and EDQUOT give 2 through the same function as write and sync.
+    await (await createDatabase({ name: "truncate", collections: shop })).close();
+    const fs = (
+      globalThis as unknown as {
+        __cairndbNodeFs: { truncate: (fd: number, size: number) => number };
+      }
+    ).__cairndbNodeFs;
+    const path = join(tempDir(), "file");
+    writeFileSync(path, "0123456789");
+    const fd = openSync(path, "r+");
+    try {
+      assert.equal(fs.truncate(fd, 4), 0);
+    } finally {
+      closeSync(fd);
+    }
+    assert.equal(readFileSync(path, "utf8"), "0123");
+    assert.equal(fs.truncate(fd, 0), 1);
+  });
+});
+
+describe("quarantine", { skip }, () => {
+  test("a move quarantines received writes made under another schema, and says so", async () => {
+    const items = (origin: "string" | "integer"): SchemaVersion => ({
+      version: 2,
+      collections: {
+        items: {
+          primaryKey: "id",
+          fields: {
+            id: { type: "string" },
+            name: { type: "string" },
+            price: { type: "number" },
+            origin: { type: origin },
+          },
+        },
+      },
+    });
+    const v1: SchemaVersion = {
+      version: 1,
+      collections: {
+        items: {
+          primaryKey: "id",
+          fields: { id: { type: "string" }, name: { type: "string" }, price: { type: "number" } },
+        },
+      },
+    };
+    // Two honest devices whose apps gave version 2 two different schemas.
+    const a = await createTestDatabase({ device: "A", name: "qa", schemas: [v1, items("string")] });
+    const b = await createTestDatabase({ device: "B", name: "qb", schemas: [v1] });
+    await a.collection("items").insert({ id: "r1", name: "Tea", origin: "Assam" });
+    await sync(a, b);
+    // B, on version 1, takes it in, and writes after seeing it.
+    assert.equal((await b.collection("items").get("r1"))?.name, "Tea");
+    await b.collection("items").update("r1", { price: 2 });
+    const before = await deviceId(b);
+    const reports: DatabaseEvents["quarantine"][] = [];
+    b.on("quarantine", (report) => reports.push(report));
+    await b.addSchemaVersion(items("integer"));
+    assert.deepEqual(reports, [{ version: 2, transactions: 2, own: true }]);
+    assert.notEqual(await deviceId(b), before, "a new device id, as its own write was moved");
+    assert.equal(await b.collection("items").get("r1"), undefined);
+    await checkDerivedTables(b);
+    await a.close();
+    await b.close();
+  });
 });
 
 describe("errors", { skip }, () => {
@@ -407,7 +486,7 @@ describe("errors", { skip }, () => {
     await db.close();
   });
 
-  test("the errors page has a section for every error, with its name and hint", async () => {
+  test("the errors page has a section for every error, with its name, class and hint", async () => {
     const page = readFileSync(new URL("../../../site/errors.md", import.meta.url), "utf8");
     // Each `### ` heading and its text, keyed by the anchor a Markdown renderer gives it.
     const sections = new Map<string, string>();
@@ -422,7 +501,12 @@ describe("errors", { skip }, () => {
     for (const { code, hint, docsAnchor } of kinds) {
       const section = sections.get(docsAnchor.replace("errors#", ""));
       assert.ok(section, `no section for ${docsAnchor}`);
-      assert.ok(section.includes(`\`${code}\``), code);
+      // The class the package throws for this code, by the name the package exports it under.
+      const thrown = toError({ code, message: "x" });
+      assert.equal(thrown.code, code, `no class for ${code}`);
+      const exported = Object.entries(api).find(([, value]) => value === thrown.constructor);
+      assert.ok(exported, `the class for ${code} is not exported`);
+      assert.ok(section.startsWith(`\n\`${code}\` (\`${exported[0]}\`)`), `${code} ${exported[0]}`);
       assert.ok(section.includes(`**Fix:** ${hint}`), code);
     }
   });

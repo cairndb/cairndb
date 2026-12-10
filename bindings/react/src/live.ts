@@ -148,7 +148,11 @@ export class LiveEntry<T> {
       this.#emit();
     };
     try {
-      this.#subscription = this.#start(next, fail);
+      const subscription = this.#start(next, fail);
+      // A start may fail before it returns (a derived query whose source has failed): then
+      // nothing runs, and the next component starts it again.
+      if ((this.#snapshot as LiveResult<T>).status === "error") subscription.unsubscribe();
+      else this.#subscription = subscription;
     } catch (error) {
       fail(error);
     }
@@ -189,6 +193,39 @@ export class LiveEntry<T> {
     this.#timer = undefined;
     this.#releaseWhenSettled = false;
   }
+}
+
+/**
+ * Starts a live query made from another one's results, `map` of each: it uses the live query
+ * `source` gives (looked up at each start, as the cache may have made it anew) as a component
+ * would, so the two share one. It ends with that query's error.
+ */
+export function derivedStart<S, T>(source: () => LiveEntry<S>, map: (value: S) => T): Start<T> {
+  return (next, fail) => {
+    const entry = source();
+    let ended = false;
+    let leave: (() => void) | undefined;
+    const end = (): void => {
+      ended = true;
+      leave?.();
+      leave = undefined;
+    };
+    const update = (): void => {
+      if (ended) return;
+      const snapshot = entry.getSnapshot();
+      if (snapshot.status === "ready") next(map(snapshot.data));
+      else if (snapshot.status === "error") {
+        end();
+        fail(snapshot.error);
+      }
+    };
+    const unsubscribe = entry.subscribe(update);
+    if (ended) unsubscribe();
+    else leave = unsubscribe;
+    // A result the query had before: subscribing gives no update for it.
+    update();
+    return { unsubscribe: end };
+  };
 }
 
 const entries = new WeakMap<object, Map<string, LiveEntry<unknown>>>();

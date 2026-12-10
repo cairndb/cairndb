@@ -45,12 +45,12 @@ import type {
 import type { CollectionsInput, Shapes } from "./schema.ts";
 import { importGlue, type WasmModule, wasmFileUrl } from "./wasm.ts";
 
-/** What `write` and `sync` return: done, failed, or failed because the disk is full. */
+/** What `write`, `truncate` and `sync` return: done, failed, or failed because the disk is full. */
 const FS_OK = 0;
 const FS_FAILED = 1;
 const FS_FULL = 2;
 
-/** A failed write or sync: a full disk or quota is `SQLITE_FULL`, so `storageFull`. */
+/** A failed write, truncate or sync: a full disk or quota is `SQLITE_FULL`, so `storageFull`. */
 function fsFailure(error: unknown): number {
   const code = (error as NodeJS.ErrnoException).code;
   return code === "ENOSPC" || code === "EDQUOT" ? FS_FULL : FS_FAILED;
@@ -109,12 +109,12 @@ const nodeFs = {
       return fsFailure(error);
     }
   },
-  truncate(fd: number, size: number): boolean {
+  truncate(fd: number, size: number): number {
     try {
       ftruncateSync(fd, size);
-      return true;
-    } catch {
-      return false;
+      return FS_OK;
+    } catch (error) {
+      return fsFailure(error);
     }
   },
   sync(fd: number): number {

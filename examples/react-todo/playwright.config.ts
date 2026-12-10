@@ -3,16 +3,20 @@
  * headless: `pnpm run test:browser`.
  */
 import { defineConfig, devices } from "@playwright/test";
+import { testPort } from "../../scripts/test-port.ts";
+
+// A free port, or the one `CAIRNDB_TODO_TEST_PORT` gives (scripts/test-port.ts).
+const port = testPort("CAIRNDB_TODO_TEST_PORT");
 
 export default defineConfig({
   testDir: "browser-test",
   timeout: 60_000,
   workers: 1,
   reporter: [["list"]],
-  use: { baseURL: "http://localhost:4175", headless: true },
+  use: { baseURL: `http://localhost:${port}`, headless: true },
   webServer: {
-    command: "vite preview --port 4175 --strictPort",
-    url: "http://localhost:4175/",
+    command: `vite preview --port ${port} --strictPort`,
+    url: `http://localhost:${port}/`,
     reuseExistingServer: false,
   },
   projects: [

@@ -303,27 +303,94 @@ export interface DatabaseEvents {
   };
 }
 
-/** The writes of a transaction on one collection. Each is stored when the transaction commits. */
+/** Type only: what a {@link TransactionWrite} gives once its transaction commits. */
+declare const writeResult: unique symbol;
+
+/**
+ * A write listed in a transaction, which gives `R` once the transaction commits. Return a list
+ * of them from the transaction's body to get just their results, typed (see
+ * {@link Database.transaction}).
+ */
+export class TransactionWrite<R = WriteResult> {
+  declare readonly [writeResult]?: R;
+  readonly #ops: readonly WriteOp[];
+  readonly #index: number;
+
+  /** @internal */
+  constructor(ops: readonly WriteOp[], index: number) {
+    this.#ops = ops;
+    this.#index = index;
+  }
+
+  /** @internal The place of `write` in `ops`, or -1 if it is not a write of theirs. */
+  static indexIn(write: unknown, ops: readonly WriteOp[]): number {
+    return write instanceof TransactionWrite && write.#ops === ops ? write.#index : -1;
+  }
+}
+
+/** The results of a list of {@link TransactionWrite}s, in the same order. */
+export type TransactionResults<W extends readonly TransactionWrite<unknown>[]> = {
+  -readonly [I in keyof W]: W[I] extends TransactionWrite<infer R> ? R : never;
+};
+
+/**
+ * The writes of a transaction on one collection. Each is stored when the transaction commits,
+ * and each returns a {@link TransactionWrite} for its result.
+ */
 export interface TransactionCollection<S extends Shape = AnyShape> {
-  insert(values: S["insert"]): void;
-  upsert(record: UpsertOf<S>): void;
-  bulkInsert(records: readonly S["insert"][]): void;
-  bulkUpsert(records: readonly UpsertOf<S>[]): void;
-  bulkDelete(keys: readonly string[]): void;
-  update(key: string, values: S["update"]): void;
-  delete(key: string): void;
-  add(key: string, field: string, amount: bigint | number | string): void;
-  setAdd(key: string, field: string, value: unknown): void;
-  setRemove(key: string, field: string, value: unknown): void;
-  resolve(key: string, field: string, value: unknown): void;
-  resolveDelete(key: string, keep: boolean): void;
+  insert(values: S["insert"]): TransactionWrite<string>;
+  upsert(record: UpsertOf<S>): TransactionWrite<string>;
+  bulkInsert(records: readonly S["insert"][]): TransactionWrite<BulkResult[]>;
+  bulkUpsert(records: readonly UpsertOf<S>[]): TransactionWrite<BulkResult[]>;
+  bulkDelete(keys: readonly string[]): TransactionWrite<BulkResult[]>;
+  update(key: string, values: S["update"]): TransactionWrite<undefined>;
+  delete(key: string): TransactionWrite<undefined>;
+  add(
+    key: string,
+    field: CounterOf<S>,
+    amount: bigint | number | string,
+  ): TransactionWrite<undefined>;
+  setAdd<F extends SetOf<S>>(
+    key: string,
+    field: F,
+    value: SetItemOf<S, F>,
+  ): TransactionWrite<undefined>;
+  setRemove<F extends SetOf<S>>(
+    key: string,
+    field: F,
+    value: SetItemOf<S, F>,
+  ): TransactionWrite<undefined>;
+  resolve(key: string, field: FieldOf<S>, value: unknown): TransactionWrite<undefined>;
+  resolveDelete(key: string, keep: boolean): TransactionWrite<undefined>;
 }
 
 /**
  * What an upsert takes: a record with its key. A new record needs what an insert needs; for a
  * record that exists, the fields given change and the others keep their values.
  */
-export type UpsertOf<S extends Shape> = S["insert"] | S["update"];
+export type UpsertOf<S extends Shape> = S extends { upsert: infer U }
+  ? U
+  : S["insert"] | S["update"];
+
+/** The field paths of a collection, for `resolve`: any string when TypeScript has no schema. */
+export type FieldOf<S extends Shape> = S extends { field: infer F } ? F : string;
+
+/** The paths of a collection's counters, for `add`. */
+export type CounterOf<S extends Shape> = S extends { counter: infer F } ? F : string;
+
+/** The paths of a collection's sets, for `setAdd` and `setRemove`. */
+export type SetOf<S extends Shape> = S extends { set: infer P }
+  ? P extends [infer F, unknown]
+    ? F
+    : never
+  : string;
+
+/** The items of set `F` as writes take them. */
+export type SetItemOf<S extends Shape, F> = S extends { set: infer P }
+  ? P extends [F, infer I]
+    ? I
+    : never
+  : unknown;
 
 /** The collections of a transaction, by name. */
 export type Transaction<Shapes extends Record<string, Shape>> = {
@@ -615,20 +682,33 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
 
   /**
    * Runs writes as one transaction: all are stored, or none. `body` lists the writes; it must
-   * be synchronous, and it cannot read. Resolves with each write's result in order: the key of
-   * an insert or upsert, a bulk write's results, else `undefined`. An item a bulk write leaves
-   * out does not stop the transaction (`spec/data-model.md` section 11).
+   * be synchronous, and it cannot read. An item a bulk write leaves out does not stop the
+   * transaction (`spec/data-model.md` section 11).
+   *
+   * A write's result is the key of an insert or upsert, a bulk write's results, else
+   * `undefined`. If `body` returns a list of its writes, the transaction resolves with their
+   * results in that order, typed:
    *
    * ```ts
    * const [orderKey] = await db.transaction((tx) => {
-   *   tx.orders.insert({ product: "tea", amount: 2 });
    *   tx.products.add("tea", "stock", -2);
+   *   return [tx.orders.insert({ product: "tea", amount: 2 })];
    * });
+   * // orderKey: string
    * ```
    *
+   * Otherwise (nothing returned, or a list with no write in it) it resolves with every write's
+   * result, in the order they were listed.
+   *
    * @throws the first failing write's error, naming its place in the list.
+   * @throws {InvalidValueError} if `body` is not synchronous, or returns a list of writes that
+   * also holds something else or another transaction's write; nothing is written then.
    */
-  async transaction(body: (tx: Transaction<S>) => void): Promise<WriteResult[]> {
+  transaction<const W extends readonly TransactionWrite<unknown>[]>(
+    body: (tx: Transaction<S>) => W,
+  ): Promise<TransactionResults<W>>;
+  transaction(body: (tx: Transaction<S>) => void): Promise<WriteResult[]>;
+  async transaction(body: (tx: Transaction<S>) => unknown): Promise<unknown> {
     const ops: WriteOp[] = [];
     const tx = { collection: (name: string) => transactionCollection(name, ops) };
     for (const name of this.#collections.keys()) {
@@ -646,7 +726,19 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
         "a transaction's body must be synchronous: list the writes, then await the transaction",
       );
     }
-    return this.write(ops);
+    // A list that holds no write (`items.map(...)` with a block body) is ignored, as before.
+    if (!Array.isArray(returned) || !returned.some((w) => w instanceof TransactionWrite)) {
+      return this.write(ops);
+    }
+    const chosen = returned.map((write: unknown) => TransactionWrite.indexIn(write, ops));
+    if (chosen.includes(-1)) {
+      throw new InvalidValueError(
+        "invalidValue",
+        "a transaction's body returns a list of writes it listed, and nothing else in that list",
+      );
+    }
+    const results = await this.write(ops);
+    return chosen.map((index) => results[index]);
   }
 
   /** @internal Runs writes in one transaction. */
@@ -948,43 +1040,23 @@ async function readChunks(input: ImportInput): Promise<Uint8Array[]> {
 }
 
 function transactionCollection(name: string, ops: WriteOp[]): TransactionCollection {
+  /** Lists `op` and returns its {@link TransactionWrite}. */
+  // biome-ignore lint/suspicious/noExplicitAny: each method gives its own result type.
+  const list = (op: WriteOp): TransactionWrite<any> => new TransactionWrite(ops, ops.push(op) - 1);
   return {
-    insert: (values) => {
-      ops.push({ op: "insert", collection: name, values });
-    },
-    upsert: (values) => {
-      ops.push({ op: "upsert", collection: name, values });
-    },
-    bulkInsert: (records) => {
-      ops.push({ op: "bulkInsert", collection: name, records: [...records] });
-    },
-    bulkUpsert: (records) => {
-      ops.push({ op: "bulkUpsert", collection: name, records: [...records] });
-    },
-    bulkDelete: (keys) => {
-      ops.push({ op: "bulkDelete", collection: name, keys: [...keys] });
-    },
-    update: (key, values) => {
-      ops.push({ op: "update", collection: name, key, values });
-    },
-    delete: (key) => {
-      ops.push({ op: "delete", collection: name, key });
-    },
-    add: (key, field, amount) => {
-      ops.push({ op: "add", collection: name, key, field, amount });
-    },
-    setAdd: (key, field, value) => {
-      ops.push({ op: "setAdd", collection: name, key, field, value });
-    },
-    setRemove: (key, field, value) => {
-      ops.push({ op: "setRemove", collection: name, key, field, value });
-    },
-    resolve: (key, field, value) => {
-      ops.push({ op: "resolve", collection: name, key, field, value });
-    },
-    resolveDelete: (key, keep) => {
-      ops.push({ op: "resolveDelete", collection: name, key, keep });
-    },
+    insert: (values) => list({ op: "insert", collection: name, values }),
+    upsert: (values) => list({ op: "upsert", collection: name, values }),
+    bulkInsert: (records) => list({ op: "bulkInsert", collection: name, records: [...records] }),
+    bulkUpsert: (records) => list({ op: "bulkUpsert", collection: name, records: [...records] }),
+    bulkDelete: (keys) => list({ op: "bulkDelete", collection: name, keys: [...keys] }),
+    update: (key, values) => list({ op: "update", collection: name, key, values }),
+    delete: (key) => list({ op: "delete", collection: name, key }),
+    add: (key, field, amount) => list({ op: "add", collection: name, key, field, amount }),
+    setAdd: (key, field, value) => list({ op: "setAdd", collection: name, key, field, value }),
+    setRemove: (key, field, value) =>
+      list({ op: "setRemove", collection: name, key, field, value }),
+    resolve: (key, field, value) => list({ op: "resolve", collection: name, key, field, value }),
+    resolveDelete: (key, keep) => list({ op: "resolveDelete", collection: name, key, keep }),
   };
 }
 
@@ -1218,17 +1290,21 @@ export class Collection<S extends Shape = AnyShape> {
    * Adds to a counter: a whole number, or for a scaled counter a decimal string such as
    * `"-2.50"`. A negative amount subtracts.
    */
-  async add(key: string, field: string, amount: bigint | number | string): Promise<void> {
+  async add(key: string, field: CounterOf<S>, amount: bigint | number | string): Promise<void> {
     await this.#one({ op: "add", collection: this.name, key, field, amount });
   }
 
   /** Adds a value to a set. */
-  async setAdd(key: string, field: string, value: unknown): Promise<void> {
+  async setAdd<F extends SetOf<S>>(key: string, field: F, value: SetItemOf<S, F>): Promise<void> {
     await this.#one({ op: "setAdd", collection: this.name, key, field, value });
   }
 
   /** Removes a value from a set. */
-  async setRemove(key: string, field: string, value: unknown): Promise<void> {
+  async setRemove<F extends SetOf<S>>(
+    key: string,
+    field: F,
+    value: SetItemOf<S, F>,
+  ): Promise<void> {
     await this.#one({ op: "setRemove", collection: this.name, key, field, value });
   }
 
@@ -1265,7 +1341,7 @@ export class Collection<S extends Shape = AnyShape> {
   }
 
   /** Resolves a field's conflict with `value`: one of the versions, or a new value. */
-  async resolve(key: string, field: string, value: unknown): Promise<void> {
+  async resolve(key: string, field: FieldOf<S>, value: unknown): Promise<void> {
     await this.#one({ op: "resolve", collection: this.name, key, field, value });
   }
 

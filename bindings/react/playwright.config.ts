@@ -6,6 +6,10 @@
  * handles, so the case that stores a database there is skipped in it.
  */
 import { defineConfig, devices } from "@playwright/test";
+import { testPort } from "../../scripts/test-port.ts";
+
+// A free port, or the one `CAIRNDB_REACT_TEST_PORT` gives (scripts/test-port.ts).
+const port = testPort("CAIRNDB_REACT_TEST_PORT");
 
 export default defineConfig({
   testDir: "browser-test",
@@ -13,10 +17,10 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   reporter: [["list"]],
-  use: { baseURL: "http://localhost:4174", headless: true },
+  use: { baseURL: `http://localhost:${port}`, headless: true },
   webServer: {
-    command: "vite preview --config browser-test/vite.config.ts",
-    url: "http://localhost:4174/",
+    command: `vite preview --config browser-test/vite.config.ts --port ${port} --strictPort`,
+    url: `http://localhost:${port}/`,
     reuseExistingServer: false,
   },
   projects: [

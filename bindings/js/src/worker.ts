@@ -17,11 +17,16 @@
  *
  * A database in memory is this tab's alone: no lock, no channel.
  *
- * **Deleting.** A tab deletes the database only when no other tab has it open (each tab's Worker
- * holds the Web Lock `cairndb:<name>:tab:<id>` while it lives); otherwise `databaseLocked`. The
- * leader deletes the files through the core, then removes the database's OPFS directory. A
- * database that is not open is deleted by a Worker of its own (`kind: "delete"`), which takes the
- * database's lock only if it is free.
+ * **Sessions.** Each tab's Worker holds the Web Lock `cairndb:<name>:tab:<id>` while it lives,
+ * and takes it before it says hello: the leader watches that lock to learn when the tab closes,
+ * so it must be held before the leader can see the tab.
+ *
+ * **Deleting.** A tab deletes the database only when no other tab has it open (holds its tab
+ * lock); otherwise `databaseLocked`. While the leader checks the locks, it answers no hello: a
+ * tab that says hello then makes the delete fail with `databaseLocked` too, and is answered once
+ * the delete is given up. The leader deletes the files through the core, then removes the
+ * database's OPFS directory. A database that is not open is deleted by a Worker of its own
+ * (`kind: "delete"`), which takes the database's lock only if it is free.
  */
 
 import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
@@ -87,6 +92,8 @@ let fatal: ErrorData | undefined;
 let leader: string | undefined;
 let releaseLock: (() => void) | undefined;
 let closing = false;
+/** Set while the leader checks whether it may delete the database. */
+let deleting: { helloHeard: boolean } | undefined;
 
 /** This tab's last `schemas` request, sent again to each new leader. */
 let schemasRequest: Request | undefined;
@@ -173,11 +180,23 @@ async function deleteHeld(request: Request): Promise<void> {
     serve(tab, request);
     return;
   }
-  if (!engine) throw databaseLocked();
+  // A second delete while one checks the locks waits for nothing: it is refused.
+  if (!engine || deleting) throw databaseLocked();
   const own = `cairndb:${options.name}:tab:${tab}`;
   const prefix = `cairndb:${options.name}:tab:`;
-  const locks = await navigator.locks.query();
-  if ((locks.held ?? []).some((l) => l.name?.startsWith(prefix) && l.name !== own)) {
+  // No tab may join while the locks are checked: a hello now refuses the delete (`onPeer`).
+  const check = { helloHeard: false };
+  deleting = check;
+  let otherTab: boolean;
+  try {
+    const locks = await navigator.locks.query();
+    otherTab = (locks.held ?? []).some((l) => l.name?.startsWith(prefix) && l.name !== own);
+  } finally {
+    deleting = undefined;
+  }
+  if (otherTab || check.helloHeard) {
+    // The tabs that said hello meanwhile learn who leads now.
+    if (check.helloHeard && engine) send({ type: "leader", from: tab });
     throw databaseLocked();
   }
   let failure: unknown;
@@ -281,7 +300,8 @@ function followNewLeader(from: string): void {
 function onPeer(message: Peer): void {
   switch (message.type) {
     case "hello":
-      if (engine) send({ type: "leader", from: tab });
+      if (deleting) deleting.helloHeard = true;
+      else if (engine) send({ type: "leader", from: tab });
       return;
     case "leader":
       if (message.from !== tab) followNewLeader(message.from);
@@ -405,10 +425,16 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
   }
   channel = new BroadcastChannel(`cairndb:${options.name}`);
   channel.onmessage = (event: MessageEvent<Peer>) => onPeer(event.data);
-  // Held while this Worker lives, so the leader learns when this tab closes.
-  navigator.locks
-    .request(`cairndb:${options.name}:tab:${tab}`, () => new Promise<void>(() => {}))
-    .catch(() => {});
+  // Held while this Worker lives, so the leader learns when this tab closes. It is held before
+  // the hello: a leader that watched it earlier would take it at once, and drop this tab.
+  await new Promise<void>((held, failed) => {
+    navigator.locks
+      .request(`cairndb:${options.name}:tab:${tab}`, () => {
+        held();
+        return new Promise<void>(() => {});
+      })
+      .catch(failed);
+  });
   send({ type: "hello", from: tab });
   navigator.locks
     .request(`cairndb:${options.name}`, async () => {

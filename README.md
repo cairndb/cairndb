@@ -126,9 +126,31 @@ const reorder = db.products
 
 #### Resolve a conflict
 
-```ts
-const inConflict = await db.products.find({ hasConflicts: true }).exec();
+Two devices that change the same `keepBoth` field while apart both keep their value, and the record is in conflict until the app picks one. Sync between devices comes in the next phase; to see a conflict today, `cairndb/testing` makes two devices in memory and syncs them in the same process (for tests and trying things only):
 
+```ts
+import { createTestDatabase, sync } from "cairndb/testing";
+
+const collections = {
+  products: {
+    schema: {
+      primaryKey: "id",
+      fields: { id: { type: "string" }, name: { type: "string" } },
+    },
+  },
+} as const;
+const laptop = await createTestDatabase({ name: "laptop", device: "L", collections });
+const phone = await createTestDatabase({ name: "phone", device: "P", collections });
+await laptop.products.insert({ id: "tea", name: "Green tea" });
+await sync(laptop, phone);
+
+// both devices rename the tea while apart, then sync: name keeps both values
+await laptop.products.update("tea", { name: "Sencha" });
+await phone.products.update("tea", { name: "Loose green tea" });
+await sync(laptop, phone);
+
+const inConflict = await laptop.products.find({ hasConflicts: true }).exec();
+console.log("in conflict:", inConflict.map((p) => p.id));
 for (const product of inConflict) {
   const conflict = product.conflicts.name;
   if (!conflict) continue;
@@ -136,6 +158,10 @@ for (const product of inConflict) {
   const latest = conflict.versions.at(-1);
   if (latest) await product.resolve("name", latest.value);
 }
+await sync(laptop, phone); // the choice syncs like any other write
+
+const left = await phone.products.find({ hasConflicts: true }).exec();
+console.log("still in conflict:", left.map((p) => p.id));
 ```
 
 #### Use it in React

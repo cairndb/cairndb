@@ -65,7 +65,9 @@ jobs:
         run: echo "CLANG_DIR=$(dirname "$(readlink -f "$(command -v clang)")")" >> "$GITHUB_ENV"
       - name: Install the browsers for the browser tests
         run: pnpm --filter cairndb exec playwright install --with-deps chromium-headless-shell firefox webkit
+      # PACKED_INSTALL: the packed packages installed into a new project from the npm registry.
       - run: bash scripts/check.sh js repo
         env:
           REQUIRE_WASM: "1"
           REQUIRE_BROWSERS: "1"
+          PACKED_INSTALL: "1"

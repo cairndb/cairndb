@@ -26,7 +26,7 @@ extern "C" {
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = write)]
     fn fs_write(fd: i32, buf: &[u8], offset: f64) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = truncate)]
-    fn fs_truncate(fd: i32, size: f64) -> bool;
+    fn fs_truncate(fd: i32, size: f64) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = sync)]
     fn fs_sync(fd: i32) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = size)]
@@ -52,12 +52,13 @@ fn io_error(code: VfsErrorCode, what: &'static str) -> VfsError {
     VfsError::new(code, what.into())
 }
 
-/// What the host's `write` and `sync` return: done, failed, or failed because the disk is full.
+/// What the host's `write`, `truncate` and `sync` return: done, failed, or failed because the
+/// disk is full.
 const FS_OK: i32 = 0;
 const FS_FULL: i32 = 2;
 
-/// The result of a `write` or `sync`: a full disk is `SQLITE_FULL`, which the core reports as
-/// `storageFull` (`spec/storage.md` section 4.8).
+/// The result of a `write`, `truncate` or `sync`: a full disk is `SQLITE_FULL`, which the core
+/// reports as `storageFull` (`spec/storage.md` section 4.8).
 fn io_result(code: i32, otherwise: VfsErrorCode, what: &'static str) -> VfsResult<()> {
     match code {
         FS_OK => Ok(()),
@@ -87,11 +88,11 @@ impl VfsFile for NodeFile {
     }
 
     fn truncate(&mut self, size: u64) -> VfsResult<()> {
-        if fs_truncate(self.fd, float(size)) {
-            Ok(())
-        } else {
-            Err(io_error(VfsErrorCode::IoTruncate, "truncate failed"))
-        }
+        io_result(
+            fs_truncate(self.fd, float(size)),
+            VfsErrorCode::IoTruncate,
+            "truncate failed",
+        )
     }
 
     fn sync(&mut self, _options: SyncOptions) -> VfsResult<()> {

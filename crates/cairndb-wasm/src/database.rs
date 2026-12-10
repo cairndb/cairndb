@@ -1039,7 +1039,8 @@ impl Db {
     ///
     /// # Errors
     ///
-    /// `storage`.
+    /// `storage` or `storageFull` if SQLite or the platform fails. The entries taken in before
+    /// the failure may stay stored; sending the same entries again is safe.
     pub fn apply(&mut self, entries: &JsValue) -> JsResult<Object> {
         if !Array::is_array(entries) {
             return Err(js(&invalid("entries are a list of Uint8Array")));

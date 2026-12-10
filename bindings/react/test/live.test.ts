@@ -1,13 +1,14 @@
 /**
  * The live-query cache behind the hooks, with a fake live query and fake timers: sharing,
- * stopping, Suspense's first result, and restarting after an error. Also `keepUnchanged`
+ * stopping, Suspense's first result, restarting after an error, and queries made from another
+ * query's results. Also `keepUnchanged`
  * against the way `spec/query.md` section 11 applies changes.
  */
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import type { Change, Shape } from "cairndb";
 import { keepUnchanged } from "../src/hooks.ts";
-import { liveEntry, type Start, UNCLAIMED_MS } from "../src/live.ts";
+import { derivedStart, liveEntry, type Start, UNCLAIMED_MS } from "../src/live.ts";
 
 /** A fake live query that counts its starts and stops, and lets the test send results. */
 function fakeQuery() {
@@ -146,6 +147,98 @@ const row = (key: string, v = 0): Row => ({ key, v });
 function apply(previous: Row[], records: Row[], changes: Change<Shape>[]): Row[] {
   return keepUnchanged(previous, records, changes);
 }
+
+test("a query made from another shares its live query, and both stop after the last leaves", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const db = {};
+    const query = fakeQuery();
+    const record = () => liveEntry(db, "record", query.start);
+    const source = record();
+    const leaveRecord = source.subscribe(() => {});
+    query.next(4);
+    const doubled = liveEntry(
+      db,
+      "doubled",
+      derivedStart(record, (n) => n * 2),
+    );
+    const leaveDoubled = doubled.subscribe(() => {});
+    assert.equal(query.starts, 1, "one live query for both");
+    assert.deepEqual(doubled.getSnapshot(), { status: "ready", data: 8, error: undefined });
+    query.next(5);
+    assert.equal(doubled.getSnapshot().data, 10);
+    leaveRecord();
+    mock.timers.tick(0);
+    assert.equal(query.stops, 0, "the derived query still uses it");
+    leaveDoubled();
+    mock.timers.tick(0);
+    mock.timers.tick(0);
+    assert.equal(query.stops, 1);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a query made from another ends with its error, and starts again with it", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const db = {};
+    const query = fakeQuery();
+    const start = derivedStart(
+      () => liveEntry(db, "record", query.start),
+      (n: number) => n + 1,
+    );
+    const derived = liveEntry(db, "plus", start);
+    const leave = derived.subscribe(() => {});
+    query.fail(new Error("gone"));
+    assert.equal(derived.getSnapshot().status, "error");
+    assert.match(String(derived.getSnapshot().error), /gone/);
+    leave();
+    // A component that uses it again starts both again, after the failed one was let go.
+    mock.timers.tick(0);
+    derived.subscribe(() => {});
+    assert.equal(query.starts, 2);
+    query.next(1);
+    assert.equal(derived.getSnapshot().data, 2);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a query made from a failed one fails, and starts again once its source restarts", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const db = {};
+    const query = fakeQuery();
+    const source = () => liveEntry(db, "record", query.start);
+    // The source failed, and a component still shows its error.
+    const leaveSource = source().subscribe(() => {});
+    query.fail(new Error("gone"));
+    const derived = liveEntry(
+      db,
+      "plus",
+      derivedStart(source, (n: number) => n + 1),
+    );
+    // Strict Mode: subscribe, leave, subscribe again.
+    derived.subscribe(() => {})();
+    const leave = derived.subscribe(() => {});
+    assert.equal(derived.getSnapshot().status, "error");
+    leave();
+    leaveSource();
+    mock.timers.tick(0);
+    // Used again later: the source starts again, and so does the derived query.
+    const again = liveEntry(
+      db,
+      "plus",
+      derivedStart(source, (n: number) => n + 1),
+    );
+    again.subscribe(() => {});
+    query.next(1);
+    assert.deepEqual(again.getSnapshot(), { status: "ready", data: 2, error: undefined });
+  } finally {
+    mock.timers.reset();
+  }
+});
 
 test("keepUnchanged keeps the objects of records that did not change", () => {
   const [a, b, c, d] = [row("a"), row("b"), row("c"), row("d")];

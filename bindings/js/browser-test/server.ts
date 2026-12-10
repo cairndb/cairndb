@@ -1,6 +1,6 @@
 /**
  * A static file server for the browser tests: serves the repository (the package's `dist/`, the
- * test pages and `spec/vectors/`) at http://localhost:4173.
+ * test pages and `spec/vectors/`) at http://localhost on the port `PORT` gives, 4173 by default.
  *
  * Run: node browser-test/server.ts
  */

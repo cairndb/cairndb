@@ -263,12 +263,79 @@ export type UpdateOf<S> = S extends {
     }
   : Record<string, unknown>;
 
+/**
+ * What an upsert into a collection of schema `S` takes: what an insert or an update takes, and
+ * the key, which an upsert needs to find the record.
+ */
+export type UpsertInputOf<S> = S extends {
+  readonly fields: infer Fs;
+  readonly primaryKey: infer Key;
+}
+  ? (FieldsInput<Fs, Key> | UpdateOf<S>) & {
+      -readonly [K in keyof Fs & Key]: FieldInput<Fs[K]>;
+    }
+  : Record<string, unknown>;
+
+/** The merge rule a field gives itself, or the one it inherits. */
+type RuleOf<F, Inherited> = F extends { readonly conflicts: infer R } ? R : Inherited;
+
+/**
+ * The paths of the fields in `Fs` that are not objects, as `[path, field schema, merge rule]`:
+ * `"name"`, or `"address.city"` inside an object. A field without its own rule takes its
+ * object's, then the collection's (`spec/data-model.md` section 6.3); `unknown` when none gives
+ * one, as the database's rule is not known here.
+ */
+type LeafFields<Fs, Rule, Prefix extends string = ""> = {
+  [K in keyof Fs & string]: Fs[K] extends { readonly type: "object"; readonly fields: infer Inner }
+    ? LeafFields<Inner, RuleOf<Fs[K], Rule>, `${Prefix}${K}.`>
+    : [`${Prefix}${K}`, Fs[K], RuleOf<Fs[K], Rule>];
+}[keyof Fs & string];
+
+/** Whether TypeScript knows only a widened form of schema `S`, not its field names. */
+type Widened<S> = S extends { readonly fields: infer Fs }
+  ? string extends keyof Fs
+    ? true
+    : false
+  : true;
+
+type Leaves<S> = S extends { readonly fields: infer Fs }
+  ? LeafFields<Fs, RuleOf<S, unknown>>
+  : never;
+
+/** The field paths of schema `S`, for `resolve`: every field that is not an object. */
+export type FieldPathOf<S> = Widened<S> extends true ? string : Leaves<S>[0];
+
+/** The paths of the counters of schema `S`, for `add`. */
+export type CounterPathOf<S> =
+  Widened<S> extends true
+    ? string
+    : Extract<Leaves<S>, [string, { readonly type: "counter" }, unknown]>[0];
+
+/**
+ * The paths of the sets of schema `S`, with the type of their items as writes take them: the
+ * arrays whose rule is `set`, or not given (the database's rule may be `set`).
+ */
+export type SetsOf<S> =
+  Widened<S> extends true
+    ? [string, unknown]
+    : Leaves<S> extends infer P
+      ? P extends [infer Path, { readonly type: "array"; readonly items: infer I }, infer R]
+        ? "set" extends R
+          ? [Path, ItemInput<I>]
+          : never
+        : never
+      : never;
+
 /** The record and input types of each collection in `C`. */
 export type Shapes<C extends CollectionsInput> = {
   [K in keyof C]: {
     record: RecordOf<C[K]["schema"]>;
     insert: InsertOf<C[K]["schema"]>;
     update: UpdateOf<C[K]["schema"]>;
+    upsert: UpsertInputOf<C[K]["schema"]>;
+    field: FieldPathOf<C[K]["schema"]>;
+    counter: CounterPathOf<C[K]["schema"]>;
+    set: SetsOf<C[K]["schema"]>;
   };
 };
 
@@ -279,9 +346,20 @@ export interface AnyShape {
   update: Record<string, unknown>;
 }
 
-/** One collection's types. */
+/**
+ * One collection's types. The optional ones type writes more closely; without them, an upsert
+ * takes what an insert or an update takes, and field names are any string.
+ */
 export interface Shape {
   record: object;
   insert: object;
   update: object;
+  /** What an upsert takes. */
+  upsert?: object;
+  /** The field paths, for `resolve`. */
+  field?: string;
+  /** The counters' paths, for `add`. */
+  counter?: string;
+  /** The sets' paths with their item types, for `setAdd` and `setRemove`. */
+  set?: [string, unknown];
 }

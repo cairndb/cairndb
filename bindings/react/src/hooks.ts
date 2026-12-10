@@ -25,6 +25,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import {
+  derivedStart,
   type ErrorResult,
   failed,
   type LiveResult,
@@ -344,6 +345,11 @@ function primaryKey(database: AnyDatabase, name: string): string {
   return collection?.primaryKey ?? "id";
 }
 
+/** The cache key of the live query of record `key`. */
+function recordKey(name: string, key: string): string {
+  return `record\u0000${name}\u0000${key}`;
+}
+
 function recordStart(name: string, key: string) {
   return (database: AnyDatabase): Start<AnyDoc | undefined> =>
     (next, fail) =>
@@ -412,7 +418,7 @@ export function createHooks<DB = Database<Record<string, AnyShape>>>(): Hooks<DB
     const spec: LiveSpec<AnyDoc | undefined> | undefined =
       key === undefined
         ? undefined
-        : { key: `record\u0000${collection}\u0000${key}`, start: recordStart(collection, key) };
+        : { key: recordKey(collection, key), start: recordStart(collection, key) };
     return useLive(context, spec, options);
   }
 
@@ -434,10 +440,16 @@ export function createHooks<DB = Database<Record<string, AnyShape>>>(): Hooks<DB
         ? undefined
         : {
             key: `conflicts\u0000${collection}\u0000${key}`,
+            // Made from the record's live query, which `useRecord` on the same key shares.
             start: (database) => (next, fail) => {
-              const records = recordStart(collection, key)(database);
               const target = database.collection(collection);
-              return records((record) => next(conflictsOf(target, key, record)), fail);
+              const record = () =>
+                liveEntry(
+                  database,
+                  recordKey(collection, key),
+                  recordStart(collection, key)(database),
+                );
+              return derivedStart(record, (found) => conflictsOf(target, key, found))(next, fail);
             },
             equal: sameConflicts,
           };

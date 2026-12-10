@@ -3,7 +3,7 @@
 React hooks for CairnDB: live queries that re-render a component when, and only when, their result changes.
 
 - **State:** alpha (`0.1.0-alpha.1`), on npm under the `alpha` tag: `npm install @cairndb/react@alpha cairndb@alpha`.
-- **Needs:** React 19 and the [`cairndb`](../js/) package (both peer dependencies).
+- **Needs:** React 19 and the [`cairndb`](https://github.com/cairndb/cairndb/tree/main/bindings/js) package (both peer dependencies).
 - **Runs in:** the browsers `cairndb` runs in. On the server there is no database: the hooks give their loading state.
 
 ## Use
@@ -61,7 +61,7 @@ The package also exports a provider and hooks made with no types (`CairnDBProvid
 
 | Hook | Gives |
 |---|---|
-| `useQuery(collection, query?, options?)` | the records of a live `find` ([`spec/query.md`](../../spec/query.md)) |
+| `useQuery(collection, query?, options?)` | the records of a live `find` ([`spec/query.md`](https://github.com/cairndb/cairndb/blob/main/spec/query.md)) |
 | `useRecord(collection, key, options?)` | one record by its key, or `undefined` |
 | `useCount(collection, query?, options?)` | how many records match |
 | `useConflicts(collection, key, options?)` | a record's open conflicts, with `resolve` and `resolveDelete`, or `undefined` |
@@ -69,7 +69,7 @@ The package also exports a provider and hooks made with no types (`CairnDBProvid
 
 - **Results.** Each live hook returns `{ status, data, error }`: `status` is `"loading"`, `"ready"` (with `data`) or `"error"` (with `error`, when the query is not valid or the database failed to open). A failed live query has ended; once no component uses it, the next one to mount starts it again.
 - **Renders.** A component renders again only when its result changes. A record that did not change keeps its object from the result before, so rows wrapped in `memo` skip it. `useConflicts` ignores changes to the record that leave its conflicts as they were.
-- **Sharing.** Components that ask for the same query of the same database share one live query. It starts when the first of them mounts and stops when the last one unmounts. A query is told apart by its contents, so an object literal written in the component is fine.
+- **Sharing.** Components that ask for the same query of the same database share one live query. It starts when the first of them mounts and stops when the last one unmounts. A query is told apart by its contents, so an object literal written in the component is fine. `useRecord` and `useConflicts` on the same record share one too.
 - **Opening.** `database` takes the database or the promise `createDatabase` returns; the hooks are `loading` until it opens. Make the promise once, outside rendering: a new promise is a new database.
 - **Suspense.** With `{ suspense: true }` a hook suspends until its first result, and throws errors to the nearest error boundary; its `status` is then always `"ready"`. Use it the same way in every render of a component.
 - **Server rendering.** Give the provider no database on the server (`database={undefined}`). The hooks give `loading` and `useDatabase` gives `undefined`, and hydration in the browser starts from the same, so it matches. A hook with Suspense throws on the server: React shows the Suspense fallback there and renders that part in the browser.
@@ -79,5 +79,5 @@ The package also exports a provider and hooks made with no types (`CairnDBProvid
 
 - `pnpm --filter @cairndb/react build` writes `dist/`. Build `cairndb` first.
 - `pnpm --filter @cairndb/react test` runs `test/**/*.test.ts` in Node: server rendering, and the types (checked by `pnpm run typecheck`).
-- `pnpm --filter @cairndb/react run build:browser-test`, then `pnpm --filter @cairndb/react run test:browser`, runs the hooks with React Testing Library in headless Chromium, Firefox and WebKit ([`playwright.config.ts`](playwright.config.ts)). It needs the wasm build of `cairndb`.
-- An example app: [`examples/react-todo`](../../examples/react-todo/).
+- `pnpm --filter @cairndb/react run build:browser-test`, then `pnpm --filter @cairndb/react run test:browser`, runs the hooks with React Testing Library in headless Chromium, Firefox and WebKit ([`playwright.config.ts`](https://github.com/cairndb/cairndb/blob/main/bindings/react/playwright.config.ts)). It needs the wasm build of `cairndb`.
+- An example app: [`examples/react-todo`](https://github.com/cairndb/cairndb/tree/main/examples/react-todo).
