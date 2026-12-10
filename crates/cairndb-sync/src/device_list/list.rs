@@ -1,13 +1,13 @@
 //! A device's copy of a database's device list: entries checked on receipt (`spec/sync.md`
 //! section 6.2), kept aside while their parents are missing, and the state of those kept.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use cairndb_crypto::PublicKeys;
 
 use super::checks::{Refused, check, check_form};
 use super::entry::{Entry, Fingerprint, Hash, SyncId};
-use super::graph::{Graph, Refusal};
+use super::graph::{Action, Graph, Refusal, Signer};
 use super::state::State;
 use crate::error::Error;
 
@@ -15,6 +15,11 @@ use crate::error::Error;
 pub const MAX_ASIDE_ENTRIES: usize = 4096;
 /// The most bytes of entries a device keeps aside per database (6.2): 16 MiB.
 pub const MAX_ASIDE_BYTES: usize = 16 * 1024 * 1024;
+/// The most exchanges an entry waits aside for its parents before it is dropped (6.2).
+pub const MAX_ASIDE_EXCHANGES: u64 = 3;
+/// The most refused entries a device remembers per database (6.2); beyond, the oldest is
+/// forgotten.
+pub const MAX_REFUSED_ENTRIES: usize = 4096;
 
 /// A device's copy of one database's device list. It takes entries in any order and computes
 /// the same state from the same set of entries.
@@ -25,24 +30,76 @@ pub struct DeviceList {
     graph: Graph,
     entries: HashMap<Hash, Entry>,
     keys: HashMap<Fingerprint, PublicKeys>,
-    aside: Vec<Aside>,
-    aside_bytes: usize,
+    aside: Aside,
     /// Entries refused for what their body says, with why, so that entries built on them are
-    /// refused too. An entry refused because its signature does not check, or because it is
-    /// not an entry at all, is not remembered: another copy of the same body, correctly signed,
-    /// may still come.
+    /// refused too, and the order they were refused in, to forget the oldest beyond
+    /// [`MAX_REFUSED_ENTRIES`]. An entry refused because its signature does not check, or
+    /// because it is not an entry at all, is not remembered: another copy of the same body,
+    /// correctly signed, may still come.
     refused: HashMap<Hash, Error>,
+    refused_order: VecDeque<Hash>,
     /// Entries refused during the current [`DeviceList::receive`] for what their body says,
     /// whose signature did not check: entries kept aside that were built on them are refused
     /// with them, but they are not kept once the call returns (anyone can make them).
     refused_now: HashSet<Hash>,
 }
 
-#[derive(Debug)]
+/// The entries kept aside while a parent is missing, by the order they came in, with the
+/// entries waiting for each hash: their missing parents, and their own hash (another copy may
+/// be kept or refused).
+#[derive(Debug, Default)]
 struct Aside {
+    waiting: BTreeMap<u64, Waiter>,
+    for_hash: HashMap<Hash, BTreeSet<u64>>,
+    next: u64,
+    bytes: usize,
+    /// How many exchanges have ended.
+    exchange: u64,
+}
+
+#[derive(Debug)]
+struct Waiter {
     entry: Entry,
     hash: Hash,
     size: usize,
+    /// The exchange it came in.
+    exchange: u64,
+    /// The hashes it is listed under in `for_hash`.
+    listed: Vec<Hash>,
+}
+
+impl Aside {
+    fn add(&mut self, waiter: Waiter) {
+        let at = self.next;
+        self.next += 1;
+        self.bytes += waiter.size;
+        for hash in &waiter.listed {
+            self.for_hash.entry(*hash).or_default().insert(at);
+        }
+        self.waiting.insert(at, waiter);
+    }
+
+    fn remove(&mut self, at: u64) -> Option<Waiter> {
+        let waiter = self.waiting.remove(&at)?;
+        self.bytes -= waiter.size;
+        for hash in &waiter.listed {
+            if let Some(list) = self.for_hash.get_mut(hash) {
+                list.remove(&at);
+                if list.is_empty() {
+                    self.for_hash.remove(hash);
+                }
+            }
+        }
+        Some(waiter)
+    }
+
+    /// Whether this very entry, same signature, waits.
+    fn has_copy(&self, hash: &Hash, entry: &Entry) -> bool {
+        self.for_hash.get(hash).is_some_and(|list| {
+            list.iter()
+                .any(|at| self.waiting[at].hash == *hash && self.waiting[at].entry == *entry)
+        })
+    }
 }
 
 /// What happened to a received entry that was not refused.
@@ -60,8 +117,8 @@ pub struct Receipt {
 /// What becomes of an entry whose parents are not all held (6.2 step 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Waiting {
-    /// It is kept aside until its parents arrive; [`DeviceList::missing_parents`] says what to
-    /// ask for.
+    /// It is kept aside until its parents arrive, for at most [`MAX_ASIDE_EXCHANGES`]
+    /// exchanges; [`DeviceList::missing_parents`] says what to ask for.
     Aside,
     /// It was dropped, because the entries kept aside reached a limit; it comes again when its
     /// parents are asked for.
@@ -80,9 +137,9 @@ impl DeviceList {
             graph: Graph::default(),
             entries: HashMap::new(),
             keys: HashMap::new(),
-            aside: Vec::new(),
-            aside_bytes: 0,
+            aside: Aside::default(),
             refused: HashMap::new(),
+            refused_order: VecDeque::new(),
             refused_now: HashSet::new(),
         }
     }
@@ -106,17 +163,37 @@ impl DeviceList {
     }
 
     /// The parents of entries kept aside that are not held: what to ask the relay for. There
-    /// may be more than one request may carry (64 in `fetchEntries`, section 14); the caller asks
+    /// may be more of them than one request can carry (64 in `fetchEntries`, section 14); the caller asks
     /// in parts.
     #[must_use]
     pub fn missing_parents(&self) -> BTreeSet<Hash> {
-        let waiting: HashSet<Hash> = self.aside.iter().map(|waiting| waiting.hash).collect();
+        let waiting: HashSet<Hash> = self.aside.waiting.values().map(|w| w.hash).collect();
         self.aside
-            .iter()
-            .flat_map(|waiting| &waiting.entry.body().parents)
+            .waiting
+            .values()
+            .flat_map(|waiter| &waiter.entry.body().parents)
             .filter(|parent| !self.graph.contains(parent) && !waiting.contains(*parent))
             .copied()
             .collect()
+    }
+
+    /// Ends an exchange with the relay: entries that have waited aside through
+    /// [`MAX_ASIDE_EXCHANGES`] exchanges, this one included, without their parents arriving
+    /// are dropped (6.2). The device has no clock of its own for this: the caller says when an
+    /// exchange ends. Returns how many were dropped.
+    pub fn end_exchange(&mut self) -> usize {
+        self.aside.exchange += 1;
+        let expired: Vec<u64> = self
+            .aside
+            .waiting
+            .iter()
+            .filter(|(_, w)| self.aside.exchange - w.exchange >= MAX_ASIDE_EXCHANGES)
+            .map(|(&at, _)| at)
+            .collect();
+        for &at in &expired {
+            self.aside.remove(at);
+        }
+        expired.len()
     }
 
     /// Takes in a received entry with the checks of 6.2, in its order: its form, kind and
@@ -155,8 +232,7 @@ impl DeviceList {
         } else if entry.body().parents.iter().any(|p| !self.graph.contains(p)) {
             // Copies with other signatures wait too: one with a bad signature cannot push out
             // the one its signer made.
-            let copy = |aside: &Aside| aside.hash == hash && aside.entry == entry;
-            if !self.aside.iter().any(copy) {
+            if !self.aside.has_copy(&hash, &entry) {
                 receipt.waiting = Some(self.set_aside(entry, hash, bytes.len()));
             }
             return Ok(receipt);
@@ -166,25 +242,30 @@ impl DeviceList {
         match result {
             Ok(()) => {
                 receipt.kept.push(hash);
-                self.release_waiting(&mut receipt);
-                self.graph.refresh();
+                self.release_waiting(hash, &mut receipt);
                 self.refused_now.clear();
                 Ok(receipt)
             }
             Err(refused) => {
                 self.remember(hash, refused);
-                self.release_waiting(&mut Receipt::default());
+                self.release_waiting(hash, &mut Receipt::default());
                 self.refused_now.clear();
                 Err(refused.error)
             }
         }
     }
 
-    /// Remembers a lasting refusal: for good if the entry's signature checked, otherwise for
-    /// the current call only.
+    /// Remembers a lasting refusal: for good if the entry's signature checked (the oldest is
+    /// forgotten beyond [`MAX_REFUSED_ENTRIES`]), otherwise for the current call only.
     fn remember(&mut self, hash: Hash, refused: Refused) {
         if refused.lasting && refused.signed {
-            self.refused.insert(hash, refused.error);
+            if self.refused.insert(hash, refused.error).is_none() {
+                self.refused_order.push_back(hash);
+            }
+            while self.refused_order.len() > MAX_REFUSED_ENTRIES {
+                let oldest = self.refused_order.pop_front().expect("over the limit");
+                self.refused.remove(&oldest);
+            }
         } else if refused.lasting {
             self.refused_now.insert(hash);
         }
@@ -200,70 +281,125 @@ impl DeviceList {
 
     /// Keeps an entry aside, or drops it when the limits are reached (the newest is dropped).
     fn set_aside(&mut self, entry: Entry, hash: Hash, size: usize) -> Waiting {
-        if self.aside.len() >= MAX_ASIDE_ENTRIES || self.aside_bytes + size > MAX_ASIDE_BYTES {
+        if self.aside.waiting.len() >= MAX_ASIDE_ENTRIES
+            || self.aside.bytes + size > MAX_ASIDE_BYTES
+        {
             return Waiting::Dropped;
         }
-        self.aside_bytes += size;
-        self.aside.push(Aside { entry, hash, size });
+        let mut listed: Vec<Hash> = entry
+            .body()
+            .parents
+            .iter()
+            .filter(|parent| !self.graph.contains(parent))
+            .copied()
+            .collect();
+        listed.push(hash);
+        self.aside.add(Waiter {
+            entry,
+            hash,
+            size,
+            exchange: self.aside.exchange,
+            listed,
+        });
         Waiting::Aside
     }
 
-    /// Takes in every entry kept aside whose parents are now all held, or one of whose parents
-    /// was refused, until none is left.
-    fn release_waiting(&mut self, receipt: &mut Receipt) {
-        loop {
-            let Some(at) = self.aside.iter().position(|waiting| {
-                self.has_refused_parent(&waiting.entry)
-                    || self.refused.contains_key(&waiting.hash)
-                    || self.refused_now.contains(&waiting.hash)
-                    || waiting
+    /// Takes in the entries kept aside that `settled`, just kept or refused, lets out: those
+    /// whose parents are now all held, or one of whose parents was refused, and other copies
+    /// of it; then those these let out, until none is left.
+    fn release_waiting(&mut self, settled: Hash, receipt: &mut Receipt) {
+        let mut settled = VecDeque::from([settled]);
+        while let Some(hash) = settled.pop_front() {
+            let Some(list) = self.aside.for_hash.get(&hash) else {
+                continue;
+            };
+            let list: Vec<u64> = list.iter().copied().collect();
+            for at in list {
+                let Some(waiter) = self.aside.waiting.get(&at) else {
+                    continue;
+                };
+                let ready = self.graph.contains(&waiter.hash)
+                    || self.refused.contains_key(&waiter.hash)
+                    || self.refused_now.contains(&waiter.hash)
+                    || self.has_refused_parent(&waiter.entry)
+                    || waiter
                         .entry
                         .body()
                         .parents
                         .iter()
-                        .all(|p| self.graph.contains(p))
-            }) else {
-                return;
-            };
-            let Aside { entry, hash, size } = self.aside.swap_remove(at);
-            self.aside_bytes -= size;
-            if self.graph.contains(&hash) {
-                continue; // another copy was kept
-            }
-            if let Some(&error) = self.refused.get(&hash) {
-                receipt.refused.push((hash, error));
-                continue;
-            }
-            if self.refused_now.contains(&hash) {
-                receipt.refused.push((hash, Error::InvalidEntry));
-                continue;
-            }
-            let result = if self.has_refused_parent(&entry) {
-                Err(Refused::from(Error::InvalidEntry))
-            } else {
-                self.check_and_keep(&entry, hash)
-            };
-            match result {
-                Ok(()) => receipt.kept.push(hash),
-                Err(refused) => {
-                    self.remember(hash, refused);
-                    // A copy with a bad signature is refused alone: another copy may wait.
-                    receipt.refused.push((hash, refused.error));
+                        .all(|p| self.graph.contains(p));
+                if !ready {
+                    continue;
+                }
+                let Waiter { entry, hash, .. } = self.aside.remove(at).expect("it waits");
+                if let Some(outcome) = self.release(&entry, hash, receipt) {
+                    settled.push_back(outcome);
                 }
             }
         }
     }
 
+    /// Takes in one entry let out of waiting. Returns its hash if it was kept or refused for
+    /// what its body says, which may let others out.
+    fn release(&mut self, entry: &Entry, hash: Hash, receipt: &mut Receipt) -> Option<Hash> {
+        if self.graph.contains(&hash) {
+            return None; // another copy was kept
+        }
+        if let Some(&error) = self.refused.get(&hash) {
+            receipt.refused.push((hash, error));
+            return None;
+        }
+        if self.refused_now.contains(&hash) {
+            receipt.refused.push((hash, Error::InvalidEntry));
+            return None;
+        }
+        let result = if self.has_refused_parent(entry) {
+            Err(Refused::from(Error::InvalidEntry))
+        } else {
+            self.check_and_keep(entry, hash)
+        };
+        match result {
+            Ok(()) => {
+                receipt.kept.push(hash);
+                Some(hash)
+            }
+            Err(refused) => {
+                self.remember(hash, refused);
+                // A copy with a bad signature is refused alone: another copy may wait.
+                receipt.refused.push((hash, refused.error));
+                refused.lasting.then_some(hash)
+            }
+        }
+    }
+
     /// Steps 3 and 4 of 6.2 for an entry whose parents are all held, then keeps it.
+    ///
+    /// The signature is checked first, under the keys a held entry gives its signer (a
+    /// fingerprint names one set of keys), so an entry that is not its signer's costs no state.
+    /// Only then is the state of its ancestors taken out, to check that one of them adds the
+    /// signer, and to authorise the entry. So a signature that does not check, by a device that
+    /// a held entry adds but none of the entry's ancestors does, is refused as any bad
+    /// signature is: for this copy only, and entries waiting on it stay aside until they expire
+    /// (6.2), though no copy of it could pass.
     fn check_and_keep(&mut self, entry: &Entry, hash: Hash) -> Result<(), Refused> {
-        let parents = &entry.body().parents;
         let checked = check(entry, hash, &self.sync_id, &self.identity, |fingerprint| {
-            let known =
-                *fingerprint == self.identity || self.graph.known_before(parents, fingerprint);
-            known.then(|| self.keys.get(fingerprint)).flatten()
+            self.keys.get(fingerprint)
         })?;
+        let before = self.graph.before(&entry.body().parents);
+        if let Signer::Device(signer) = checked.node.signer
+            && !matches!(checked.node.action, Action::Create { .. })
+            && !before.state().ever_added.contains(&signer)
+        {
+            // No ancestor gives its signer keys: no signature of its can check (6.2 step 3).
+            self.graph.put_back(before);
+            return Err(Refused {
+                error: Error::BadSignature,
+                lasting: true,
+                signed: false,
+            });
+        }
         self.graph
-            .insert(checked.node, checked.identity_grant_passes)
+            .insert_after(before, checked.node, checked.identity_grant_passes)
             .map_err(|refusal| Refused {
                 error: match refusal {
                     Refusal::InvalidEntry => Error::InvalidEntry,
@@ -277,5 +413,73 @@ impl DeviceList {
         }
         self.entries.insert(hash, entry.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device_list::{Body, Kind};
+    #[cfg(target_family = "wasm")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    #[test]
+    fn refusals_are_remembered_up_to_the_limit() {
+        let mut list = DeviceList::new([0; 16], [0; 32]);
+        let refused = Refused {
+            error: Error::InvalidEntry,
+            lasting: true,
+            signed: true,
+        };
+        let hash = |n: usize| {
+            let mut hash = [0; 32];
+            hash[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            hash
+        };
+        for n in 0..=MAX_REFUSED_ENTRIES {
+            list.remember(hash(n), refused);
+            // The same entry again takes no second place.
+            list.remember(hash(n), refused);
+        }
+        assert_eq!(list.refused.len(), MAX_REFUSED_ENTRIES);
+        assert_eq!(list.refused_order.len(), MAX_REFUSED_ENTRIES);
+        assert!(!list.refused.contains_key(&hash(0)));
+        assert!(list.refused.contains_key(&hash(1)));
+        assert!(list.refused.contains_key(&hash(MAX_REFUSED_ENTRIES)));
+
+        // A refusal whose signature did not check lasts only for the call.
+        list.remember(
+            hash(usize::MAX),
+            Refused {
+                signed: false,
+                ..refused
+            },
+        );
+        assert!(!list.refused.contains_key(&hash(usize::MAX)));
+
+        // An entry built on a forgotten refusal waits aside, as one whose parent is missing; one
+        // built on a remembered refusal is refused at once.
+        let built_on = |parent: Hash| {
+            let body = Body {
+                sync_id: [0; 16],
+                number: 2,
+                parents: vec![parent],
+                signer: [7; 32],
+                kind: Kind::RemoveDevice {
+                    device: [7; 32],
+                    cutoffs: BTreeMap::new(),
+                    epoch: None,
+                },
+            }
+            .encode();
+            let mut bytes = vec![0x83, 0x01, 0x58, u8::try_from(body.len()).unwrap()];
+            bytes.extend(body);
+            bytes.extend([0x59, 0x0d, 0x2d]);
+            bytes.extend([0; 3373]);
+            bytes
+        };
+        let receipt = list.receive(&built_on(hash(0))).unwrap();
+        assert_eq!(receipt.waiting, Some(Waiting::Aside));
+        assert_eq!(list.receive(&built_on(hash(1))), Err(Error::InvalidEntry));
     }
 }

@@ -2,14 +2,47 @@
 //! and the state of a set (6.4, 6.5). This part sees entries only as the facts the rules read
 //! ([`Node`]): their signatures, keys and grants were checked before (see `list.rs`), so the
 //! test vectors, whose signatures are placeholders, run it directly.
+//!
+//! **Cost.** Every entry is authorised in the state of its ancestors. The graph keeps the state
+//! of everything held and a few states of recent branches, each with the changes its last
+//! entries made and a bit per held entry saying which entries it has. It brings one of them to
+//! the state an entry needs by taking back its last entries that the entry did not see and
+//! adding, one at a time, those the entry saw that it lacks (`step.rs` says when one entry can
+//! be added that way); then the entry moves it on, and the state of everything held takes the
+//! entry too. A list that grows at its end, a few branches given in turn, and forks that merge
+//! again cost about the same for every entry, however long the list. When no kept state can be
+//! brought there, the state is computed in full (`full.rs`), in time about linear in the
+//! entry's ancestors: for a reset; a removal on a fork, or an entry that did not see one; a
+//! branch from far back; more branches given in turn than states are kept. A list made of such
+//! entries costs time that grows with the square of its length (for 10,000 entries each on a
+//! random old entry, 11 to 23 s in a release build on the machine this was written on; see
+//! `scale.rs`). No set of ancestors is kept
+//! per entry: whether one entry saw another is found by walking back through parents, no lower
+//! than the earlier entry's number.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+mod full;
+mod step;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::mem;
+use std::sync::OnceLock;
 
 use super::entry::{DeviceId, Fingerprint, Hash, LastBatch};
-use super::state::{Cutoff, Epoch, State};
+use super::state::{Members, State};
+use step::Undo;
 
 /// The most parents an entry may name.
 const MAX_PARENTS: usize = 256;
+
+/// The most states of recent branches kept, besides the state of everything held.
+const KEPT_STATES: usize = 8;
+
+/// The most entries of a kept state that can be taken back.
+const LOG_LENGTH: usize = 16;
+
+/// The most entries one walk looks at to bring a kept state to the one an entry needs, before
+/// it is computed in full instead.
+const REACH_LIMIT: usize = 4096;
 
 /// An entry as the rules read it.
 #[derive(Clone, Debug)]
@@ -54,6 +87,36 @@ pub(crate) enum Action {
     },
 }
 
+impl Action {
+    /// The epoch the entry starts, if any.
+    fn epoch(&self) -> Option<u32> {
+        match self {
+            Self::Create { .. } => Some(1),
+            Self::AddDevice { .. } => None,
+            Self::RemoveDevice { epoch, .. } => *epoch,
+            Self::Rotate { epoch } | Self::Reset { epoch, .. } => Some(*epoch),
+        }
+    }
+
+    /// The device a `create` or `addDevice` adds.
+    fn added(&self) -> Option<&Fingerprint> {
+        match self {
+            Self::Create { device, .. } | Self::AddDevice { device, .. } => Some(device),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a `reset` that keeps `device`.
+    fn keeps(&self, device: &Fingerprint) -> bool {
+        matches!(self, Self::Reset { keep, .. } if keep.contains(device))
+    }
+}
+
+/// Whether an entry removes devices: a `removeDevice` or a `reset`.
+fn restates(action: &Action) -> bool {
+    matches!(action, Action::RemoveDevice { .. } | Action::Reset { .. })
+}
+
 /// Why an entry is not authorised.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
@@ -63,23 +126,72 @@ pub(crate) enum Refusal {
     DeviceRemoved,
 }
 
-/// The authorised entries, each with its ancestors, and the state of all of them.
+/// The authorised entries, and the states kept of some sets of them.
 #[derive(Debug, Default)]
 pub(crate) struct Graph {
+    /// In the order they were held: an entry's parents always come before it.
     held: Vec<Held>,
     index: HashMap<Hash, usize>,
-    all: Bits,
-    state: State,
+    heads: BTreeSet<usize>,
+    has_create: bool,
+    /// The state of everything held, once computed or moved on, and the changes its last
+    /// entries made. The log is empty while the state is not known.
+    all: OnceLock<State>,
+    all_log: VecDeque<Undo>,
+    /// States of recent branches, most recent first.
+    kept: Vec<Kept>,
+    marks: Marks,
+    other_marks: Marks,
 }
 
 #[derive(Debug)]
 struct Held {
     node: Node,
-    /// Every entry it comes after (strict ancestors), by index. Ancestors are always held
-    /// before an entry, so their indexes are lower.
-    ancestors: Bits,
-    /// The devices added by its ancestors, void or not (for a `reset`, the devices it knows).
-    known_before: BTreeSet<Fingerprint>,
+    parents: Vec<usize>,
+    /// How many entries it saw: itself and its ancestors.
+    seen: usize,
+    /// How many removals and resets it saw.
+    removals_seen: usize,
+}
+
+/// A state, and the changes its last entries made, to take them back.
+#[derive(Debug)]
+struct Kept {
+    state: State,
+    log: VecDeque<Undo>,
+}
+
+/// The state of an entry's ancestors, taken out of the graph while the entry is checked, and
+/// where it came from. [`Graph::insert_after`] or [`Graph::put_back`] gives it back.
+#[derive(Debug)]
+pub(crate) struct Before {
+    kept: Kept,
+    from: Source,
+}
+
+#[derive(Debug)]
+enum Source {
+    /// The state of everything held, with these entries taken back, last first.
+    All(Vec<usize>),
+    /// A kept state, or one computed in full.
+    Kept,
+}
+
+/// What [`Graph::reach`] did with a state.
+enum Reach {
+    /// It is the state asked for; these entries were taken back, last first.
+    Reached(Vec<usize>),
+    /// It could not be brought there, and is as it was.
+    Unchanged,
+    /// It could not be brought there, nor back.
+    Lost,
+}
+
+impl Before {
+    /// The state of the entry's ancestors.
+    pub(crate) fn state(&self) -> &State {
+        &self.kept.state
+    }
 }
 
 impl Graph {
@@ -88,36 +200,124 @@ impl Graph {
         self.index.contains_key(hash)
     }
 
-    /// The state of every entry held, as of the last [`Graph::refresh`].
+    /// The state of every entry held.
     pub(crate) fn state(&self) -> &State {
-        &self.state
+        self.all.get_or_init(|| self.compute(&self.everything()))
     }
 
-    /// Computes the state of every entry held again, once after a run of inserts.
-    pub(crate) fn refresh(&mut self) {
-        self.state = self.compute(&self.all);
+    /// The state of every entry held, computed in full, for the tests to compare with the state
+    /// moved on entry by entry.
+    #[cfg(test)]
+    pub(crate) fn computed(&self) -> State {
+        self.compute(&self.everything())
     }
 
-    /// Whether a `create` or `addDevice` among the ancestors of an entry with these parents
-    /// (all held) adds `device`: whether the entry's signer could have keys there (6.2 step 3).
-    pub(crate) fn known_before(&self, parents: &[Hash], device: &Fingerprint) -> bool {
-        let mut ancestors = Bits::default();
-        for parent in parents {
-            let at = self.index[parent];
-            ancestors.insert(at);
-            ancestors.union_with(&self.held[at].ancestors);
-        }
-        ancestors.iter().any(|i| {
-            matches!(&self.held[i].node.action,
-                Action::Create { device: d, .. } | Action::AddDevice { device: d, .. } if d == device)
-        })
+    /// The state of the entries at `parents`, all held, and their ancestors, computed in full.
+    #[cfg(test)]
+    pub(crate) fn computed_before(&self, parents: &[Hash]) -> State {
+        self.compute(&self.closure(&self.key(parents)))
     }
 
-    /// Adds `node` if it is authorised in the state of its ancestors (6.3). The state of
-    /// everything held is computed again by [`Graph::refresh`]. Every parent must be held. `identity_grant_passes` says whether its identity
-    /// grant passed the checks of 6.3, for an entry that starts an epoch.
+    /// Adds `node`, whose parents are all held, if it is authorised in the state of its
+    /// ancestors (6.3). `identity_grant_passes` says whether its identity grant passed the
+    /// checks of 6.3, for an entry that starts an epoch.
+    #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn insert(
         &mut self,
+        node: Node,
+        identity_grant_passes: bool,
+    ) -> Result<(), Refusal> {
+        let before = self.before(&node.parents);
+        self.insert_after(before, node, identity_grant_passes)
+    }
+
+    /// Takes out the state of the ancestors of an entry with these parents, all held: the state
+    /// it is checked and authorised in. Give it to [`Graph::insert_after`], or back with
+    /// [`Graph::put_back`].
+    pub(crate) fn before(&mut self, parents: &[Hash]) -> Before {
+        let key = self.key(parents);
+        if key.iter().eq(self.heads.iter()) {
+            let state = self
+                .all
+                .take()
+                .unwrap_or_else(|| self.compute(&self.everything()));
+            let log = mem::take(&mut self.all_log);
+            return Before {
+                kept: Kept { state, log },
+                from: Source::All(Vec::new()),
+            };
+        }
+        let hashes: BTreeSet<Hash> = parents.iter().copied().collect();
+        if let Some(at) = self.kept.iter().position(|k| k.state.heads == hashes) {
+            return Before {
+                kept: self.kept.remove(at),
+                from: Source::Kept,
+            };
+        }
+        if let Some(state) = self.all.take() {
+            let log = mem::take(&mut self.all_log);
+            let mut all = Kept { state, log };
+            match self.reach(&mut all, &key) {
+                Reach::Reached(back) => {
+                    return Before {
+                        kept: all,
+                        from: Source::All(back),
+                    };
+                }
+                Reach::Unchanged => {
+                    self.all = OnceLock::from(all.state);
+                    self.all_log = all.log;
+                }
+                Reach::Lost => {}
+            }
+        }
+        let mut at = 0;
+        while at < self.kept.len() {
+            let mut kept = self.kept.remove(at);
+            match self.reach(&mut kept, &key) {
+                Reach::Reached(_) => {
+                    return Before {
+                        kept,
+                        from: Source::Kept,
+                    };
+                }
+                Reach::Unchanged => {
+                    self.kept.insert(at, kept);
+                    at += 1;
+                }
+                Reach::Lost => {}
+            }
+        }
+        let state = self.compute(&self.closure(&key));
+        Before {
+            kept: Kept {
+                state,
+                log: VecDeque::new(),
+            },
+            from: Source::Kept,
+        }
+    }
+
+    /// Gives back a state [`Graph::before`] took out, for an entry that was not kept.
+    pub(crate) fn put_back(&mut self, before: Before) {
+        let Before { mut kept, from } = before;
+        match from {
+            Source::All(back) => {
+                if self.redo(&mut kept, &back) {
+                    self.all = OnceLock::from(kept.state);
+                    self.all_log = kept.log;
+                }
+            }
+            Source::Kept => self.keep(kept),
+        }
+    }
+
+    /// Adds `node` if it is authorised in `before`, the state of its ancestors that
+    /// [`Graph::before`] took out for its parents (6.3). `identity_grant_passes` says whether its
+    /// identity grant passed the checks of 6.3, for an entry that starts an epoch.
+    pub(crate) fn insert_after(
+        &mut self,
+        before: Before,
         node: Node,
         identity_grant_passes: bool,
     ) -> Result<(), Refusal> {
@@ -126,33 +326,185 @@ impl Graph {
             .iter()
             .map(|parent| self.index[parent])
             .collect();
-        let mut ancestors = Bits::default();
-        for &parent in &parents {
-            ancestors.insert(parent);
-            ancestors.union_with(&self.held[parent].ancestors);
+        let checked = self
+            .check_parents(&node, &parents, before.state())
+            .and_then(|()| self.authorise(&node, before.state(), identity_grant_passes));
+        if let Err(refusal) = checked {
+            self.put_back(before);
+            return Err(refusal);
         }
-        let before = self.compute(&ancestors);
-        self.authorise(&node, &parents, &before, identity_grant_passes)?;
 
         let at = self.held.len();
+        self.has_create |= matches!(node.action, Action::Create { .. });
         self.index.insert(node.hash, at);
+        for parent in &parents {
+            self.heads.remove(parent);
+        }
+        self.heads.insert(at);
+        let Before { mut kept, from } = before;
         self.held.push(Held {
+            seen: kept.state.size + 1,
+            removals_seen: kept.state.removals + usize::from(restates(&node.action)),
             node,
-            ancestors,
-            known_before: before.ever_added,
+            parents,
         });
-        self.all.insert(at);
+        if let Some(undo) = self.step(&mut kept.state, at) {
+            log(&mut kept.log, undo);
+        } else {
+            kept = Kept {
+                state: self.compute(&self.closure(&[at])),
+                log: VecDeque::new(),
+            };
+        }
+        match from {
+            Source::All(back) => {
+                if self.redo(&mut kept, &back) {
+                    self.all = OnceLock::from(kept.state);
+                    self.all_log = kept.log;
+                }
+            }
+            Source::Kept => {
+                self.keep(kept);
+                if let Some(mut all) = self.all.take() {
+                    if let Some(undo) = self.step(&mut all, at) {
+                        self.all = OnceLock::from(all);
+                        log(&mut self.all_log, undo);
+                    } else {
+                        self.all_log.clear();
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Section 6.3: whether `node` is authorised in `state`, the state of its ancestors.
-    fn authorise(
-        &self,
-        node: &Node,
-        parents: &[usize],
-        state: &State,
-        identity_grant_passes: bool,
-    ) -> Result<(), Refusal> {
+    /// Adds again, in their order, entries taken back from a state (last first), which saw none
+    /// of the entries added since. Returns whether it could: if not, the state is dropped.
+    fn redo(&self, kept: &mut Kept, back: &[usize]) -> bool {
+        for &at in back.iter().rev() {
+            match self.step(&mut kept.state, at) {
+                Some(undo) => log(&mut kept.log, undo),
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Brings `kept` to the state of the entries at `parents` and their ancestors: takes back
+    /// its last entries that the parents did not see, then adds the entries they saw that it
+    /// lacks.
+    fn reach(&mut self, kept: &mut Kept, parents: &[usize]) -> Reach {
+        let mut back = Vec::new();
+        let mut within = true;
+        while let Some(last) = kept.log.back() {
+            let at = last.at;
+            let floor = self.held[at].node.number;
+            within = self
+                .marks
+                .see_within(&self.held, parents, floor, REACH_LIMIT);
+            if !within || self.marks.has(at) {
+                break;
+            }
+            let undo = kept.log.pop_back().expect("there is a last entry");
+            self.unstep(&mut kept.state, undo);
+            back.push(at);
+        }
+        let lacking = if within {
+            self.lacking(&kept.state, parents)
+        } else {
+            None
+        };
+        if let Some(lacking) = lacking {
+            let mut added = 0;
+            for &at in &lacking {
+                let Some(undo) = self.step(&mut kept.state, at) else {
+                    break;
+                };
+                kept.log.push_back(undo);
+                added += 1;
+            }
+            if added == lacking.len() {
+                while kept.log.len() > LOG_LENGTH {
+                    kept.log.pop_front();
+                }
+                return Reach::Reached(back);
+            }
+            for _ in 0..added {
+                let undo = kept.log.pop_back().expect("added above");
+                self.unstep(&mut kept.state, undo);
+            }
+        }
+        if self.redo(kept, &back) {
+            Reach::Unchanged
+        } else {
+            Reach::Lost
+        }
+    }
+
+    /// The entries that the entries at `parents` saw and `state`'s set lacks, in the order
+    /// held, if every entry of that set is among those they saw and there are not too many.
+    ///
+    /// A set's entries include their ancestors, so walking back from the parents without
+    /// entering the set finds every entry it lacks. The set's heads must then be among the
+    /// entries the parents saw: those of the set the walk reached, and their ancestors.
+    fn lacking(&mut self, state: &State, parents: &[usize]) -> Option<Vec<usize>> {
+        if !self
+            .marks
+            .see_outside(&self.held, parents, &state.members, REACH_LIMIT)
+        {
+            return None;
+        }
+        let mut lacking = self.marks.visited.clone();
+        lacking.sort_unstable();
+        // The entries of the set the walk reached.
+        let mut reached: Vec<usize> = parents
+            .iter()
+            .chain(lacking.iter().flat_map(|&i| &self.held[i].parents))
+            .copied()
+            .filter(|&i| state.members.contains(i))
+            .collect();
+        reached.sort_unstable();
+        reached.dedup();
+        let heads: Vec<usize> = state
+            .heads
+            .iter()
+            .map(|h| self.index[h])
+            .filter(|h| reached.binary_search(h).is_err())
+            .collect();
+        if let Some(floor) = heads.iter().map(|&h| self.held[h].node.number).min() {
+            let within = self
+                .other_marks
+                .see_within(&self.held, &reached, floor, REACH_LIMIT);
+            if !within || heads.iter().any(|&h| !self.other_marks.has(h)) {
+                return None;
+            }
+        }
+        Some(lacking)
+    }
+
+    /// The parents' indexes, sorted.
+    fn key(&self, parents: &[Hash]) -> Vec<usize> {
+        let mut key: Vec<usize> = parents.iter().map(|parent| self.index[parent]).collect();
+        key.sort_unstable();
+        key.dedup();
+        key
+    }
+
+    /// Keeps a state, most recent first. When there are too many, one chosen at random (from
+    /// the newest entry's hash, so the same entries give the same choice) is dropped: dropping
+    /// the oldest would drop each state just before it is needed when more branches than that
+    /// are given in turn.
+    fn keep(&mut self, kept: Kept) {
+        if self.kept.len() == KEPT_STATES {
+            let newest = self.held.last().map_or([0; 32], |held| held.node.hash);
+            let pick = usize::from(newest[0]) % KEPT_STATES;
+            self.kept.remove(pick);
+        }
+        self.kept.insert(0, kept);
+    }
+
+    /// The rules of 6.3 on parents and number, in `before`, the state of the entry's ancestors.
+    fn check_parents(&self, node: &Node, parents: &[usize], before: &State) -> Result<(), Refusal> {
         let invalid = Err(Refusal::InvalidEntry);
         let mut distinct = parents.to_vec();
         distinct.sort_unstable();
@@ -160,10 +512,10 @@ impl Graph {
         if distinct.len() != parents.len() || parents.len() > MAX_PARENTS {
             return invalid;
         }
-        // Parents are heads of the set the signer held: none comes before another (6.1).
-        if parents
-            .iter()
-            .any(|&p| parents.iter().any(|&q| self.held[q].ancestors.contains(p)))
+        // Parents are heads of the set the signer held, so none is an ancestor of another
+        // (6.1): they are exactly the heads of the set of their ancestors.
+        if before.heads.len() != parents.len()
+            || !node.parents.iter().all(|p| before.heads.contains(p))
         {
             return invalid;
         }
@@ -171,19 +523,26 @@ impl Graph {
         if Some(node.number) != highest_parent.unwrap_or(0).checked_add(1) {
             return invalid;
         }
+        Ok(())
+    }
 
+    /// Section 6.3, but for the rules on parents and number ([`Graph::check_parents`]): whether
+    /// `node` is authorised in `state`, the state of its ancestors.
+    fn authorise(
+        &self,
+        node: &Node,
+        state: &State,
+        identity_grant_passes: bool,
+    ) -> Result<(), Refusal> {
+        let invalid = Err(Refusal::InvalidEntry);
         let epoch = if let Action::Create { .. } = node.action {
             // The one `create` of the database, by the identity, first in its list.
-            let has_create = self
-                .held
-                .iter()
-                .any(|held| matches!(held.node.action, Action::Create { .. }));
-            if !parents.is_empty() || node.signer != Signer::Identity || has_create {
+            if !node.parents.is_empty() || node.signer != Signer::Identity || self.has_create {
                 return invalid;
             }
             Some(1)
         } else {
-            if parents.is_empty() {
+            if node.parents.is_empty() {
                 return invalid;
             }
             if let Signer::Device(signer) = node.signer {
@@ -259,273 +618,13 @@ impl Graph {
         }
         Ok(())
     }
+}
 
-    /// Sections 6.4 and 6.5: the state of `members`, a set of held entries that holds every
-    /// ancestor of each of its entries. Indexes go up in the order entries were held, which
-    /// never decides anything: every set below is ordered by device or hash.
-    #[allow(clippy::too_many_lines)] // the steps of 6.4, kept in the spec's order
-    fn compute(&self, members: &Bits) -> State {
-        let nodes: Vec<usize> = members.iter().collect();
-        let node = |i: usize| &self.held[i].node;
-        let saw = |p: usize, e: usize| p == e || self.held[e].ancestors.contains(p);
-        let resets: Vec<usize> = nodes
-            .iter()
-            .copied()
-            .filter(|&n| matches!(node(n).action, Action::Reset { .. }))
-            .collect();
-        let keeps = |z: usize, device: &Fingerprint| match &node(z).action {
-            Action::Reset { keep, .. } => keep.contains(device),
-            _ => false,
-        };
-
-        // 1. Superseded: removals and resets that a later reset saw.
-        let superseded: BTreeSet<usize> = nodes
-            .iter()
-            .copied()
-            .filter(|&n| {
-                matches!(
-                    node(n).action,
-                    Action::RemoveDevice { .. } | Action::Reset { .. }
-                ) && resets.iter().any(|&z| self.held[z].ancestors.contains(n))
-            })
-            .collect();
-
-        // 2. Void by a reset that did not see the entry, knows its signer and does not keep
-        // it, unless a reset that saw both keeps it.
-        let mut void = BTreeSet::new();
-        for &n in &nodes {
-            let Signer::Device(signer) = node(n).signer else {
-                continue;
-            };
-            let voided = resets.iter().any(|&z| {
-                !saw(n, z)
-                    && self.held[z].known_before.contains(&signer)
-                    && !keeps(z, &signer)
-                    && !resets.iter().any(|&later| {
-                        self.held[later].ancestors.contains(z)
-                            && saw(n, later)
-                            && keeps(later, &signer)
-                    })
-            });
-            if voided {
-                void.insert(n);
-            }
-        }
-
-        // 3. Removal points.
-        let mut points: BTreeMap<Fingerprint, BTreeSet<usize>> = BTreeMap::new();
-        for &n in &nodes {
-            if let Action::RemoveDevice { device, .. } = node(n).action
-                && !void.contains(&n)
-                && !superseded.contains(&n)
-            {
-                points.entry(device).or_default().insert(n);
-            }
-        }
-        for &z in resets.iter().filter(|z| !superseded.contains(z)) {
-            for device in &self.held[z].known_before {
-                if !keeps(z, device) {
-                    points.entry(*device).or_default().insert(z);
-                }
-            }
-        }
-
-        // 4. Cascade: a device whose every add that is not void was signed by a removed device
-        // unseen by its removals is removed with them.
-        let mut adds: BTreeMap<Fingerprint, Vec<usize>> = BTreeMap::new();
-        for &n in nodes.iter().filter(|n| !void.contains(n)) {
-            if let Action::Create { device, .. } | Action::AddDevice { device, .. } = node(n).action
-            {
-                adds.entry(device).or_default().push(n);
-            }
-        }
-        loop {
-            let mut gained = Vec::new();
-            for (device, its) in &adds {
-                if points.contains_key(device) {
-                    continue;
-                }
-                let unseen_by_removal = |n: usize| match (&node(n).action, node(n).signer) {
-                    (Action::AddDevice { .. }, Signer::Device(signer)) => points
-                        .get(&signer)
-                        .is_some_and(|ps| !ps.iter().any(|&p| saw(n, p))),
-                    _ => false,
-                };
-                if its.iter().all(|&n| unseen_by_removal(n)) {
-                    let inherited: BTreeSet<usize> = its
-                        .iter()
-                        .filter_map(|&n| match node(n).signer {
-                            Signer::Device(signer) => points.get(&signer),
-                            Signer::Identity => None,
-                        })
-                        .flatten()
-                        .copied()
-                        .collect();
-                    gained.push((*device, inherited));
-                }
-            }
-            if gained.is_empty() {
-                break;
-            }
-            points.extend(gained);
-        }
-
-        // 5. Removed devices.
-        let removed: BTreeSet<Fingerprint> = points.keys().copied().collect();
-
-        // 6. Void by a removal: a removed device's entries, but its removals, that none of its
-        // removal points saw.
-        for &n in &nodes {
-            if let Signer::Device(signer) = node(n).signer
-                && !matches!(node(n).action, Action::RemoveDevice { .. })
-                && let Some(ps) = points.get(&signer)
-                && !ps.iter().any(|&p| saw(n, p))
-            {
-                void.insert(n);
-            }
-        }
-        let live = |n: &usize| !void.contains(n);
-
-        // 7. Current devices and their device ids.
-        let mut ever_added = BTreeSet::new();
-        let mut known_ids: BTreeMap<Fingerprint, BTreeSet<DeviceId>> = BTreeMap::new();
-        let mut added = BTreeSet::new();
-        for &n in &nodes {
-            if let Action::Create { device, ids } | Action::AddDevice { device, ids } =
-                &node(n).action
-            {
-                ever_added.insert(*device);
-                known_ids.entry(*device).or_default().extend(ids);
-                if live(&n) {
-                    added.insert(*device);
-                }
-            }
-        }
-        let current: BTreeSet<Fingerprint> = added.difference(&removed).copied().collect();
-        let ids = current
-            .iter()
-            .map(|device| {
-                let ids = known_ids.get(device).into_iter().flatten().copied();
-                (*device, ids.collect())
-            })
-            .collect();
-
-        // 8. Cut-offs, from trusted removal points, the lowest number counting.
-        let trusted = |p: usize| match node(p).signer {
-            _ if matches!(node(p).action, Action::Reset { .. }) => true,
-            Signer::Identity => true,
-            Signer::Device(signer) => points
-                .get(&signer)
-                .is_none_or(|ps| ps.iter().any(|&q| saw(p, q))),
-        };
-        let untrusted: BTreeSet<Hash> = points
-            .values()
-            .flatten()
-            .filter(|&&p| !trusted(p))
-            .map(|&p| node(p).hash)
-            .collect();
-        let mut cutoffs = BTreeMap::new();
-        for device in &removed {
-            for id in known_ids.get(device).into_iter().flatten() {
-                let named: Vec<LastBatch> = points[device]
-                    .iter()
-                    .filter(|&&p| trusted(p))
-                    .filter_map(|&p| cutoffs_named(&node(p).action)?.get(id).copied())
-                    .collect();
-                let number = named.iter().map(|batch| batch.number).min().unwrap_or(0);
-                let hashes: BTreeSet<Hash> = named
-                    .iter()
-                    .filter(|batch| batch.number == number)
-                    .filter_map(|batch| batch.hash)
-                    .collect();
-                cutoffs.insert(
-                    *id,
-                    Cutoff {
-                        number,
-                        hashes: hashes.into_iter().collect(),
-                    },
-                );
-            }
-        }
-
-        // 9. Reset advised.
-        let reset_advised = !untrusted.is_empty() || cutoffs.values().any(Cutoff::is_disputed);
-
-        // 10. Epoch (6.5): the safe epoch entry of the highest epoch with the lowest hash.
-        let epoch_of = |n: usize| match &node(n).action {
-            Action::Create { .. } => Some(1),
-            Action::AddDevice { .. } => None,
-            Action::RemoveDevice { epoch, .. } => *epoch,
-            Action::Rotate { epoch } | Action::Reset { epoch, .. } => Some(*epoch),
-        };
-        let highest_epoch = nodes.iter().filter_map(|&n| epoch_of(n)).max().unwrap_or(0);
-        let epoch_entries: Vec<usize> = nodes
-            .iter()
-            .copied()
-            .filter(|n| live(n) && epoch_of(*n).is_some())
-            .collect();
-        let removal_points: BTreeSet<usize> = resets
-            .iter()
-            .copied()
-            .filter(|z| !superseded.contains(z))
-            .chain(points.values().flatten().copied())
-            .collect();
-        let top = epoch_entries.iter().filter_map(|&n| epoch_of(n)).max();
-        let epoch = epoch_entries
-            .iter()
-            .copied()
-            .filter(|&n| epoch_of(n) == top && removal_points.iter().all(|&p| saw(p, n)))
-            .map(|n| node(n).hash)
-            .min()
-            .map(|entry| Epoch {
-                number: top.unwrap_or(0),
-                entry,
-            });
-
-        // What the app is told about devices a removed device added in entries a removal saw.
-        let mut added_by_removed: BTreeMap<Fingerprint, BTreeSet<Fingerprint>> = BTreeMap::new();
-        for &n in nodes.iter().filter(|n| live(n)) {
-            if let (Action::AddDevice { device, .. }, Signer::Device(signer)) =
-                (&node(n).action, node(n).signer)
-                && removed.contains(&signer)
-                && current.contains(device)
-            {
-                added_by_removed.entry(signer).or_default().insert(*device);
-            }
-        }
-
-        // 11. Heads, sorted by hash.
-        let mut has_child = Bits::default();
-        for &n in &nodes {
-            for parent in &node(n).parents {
-                has_child.insert(self.index[parent]);
-            }
-        }
-        let mut heads: Vec<Hash> = nodes
-            .iter()
-            .filter(|&&n| !has_child.contains(n))
-            .map(|&n| node(n).hash)
-            .collect();
-        heads.sort_unstable();
-
-        State {
-            needs_rotation: epoch.is_none() && !epoch_entries.is_empty(),
-            needs_reset: current.is_empty() && !nodes.is_empty(),
-            reset_advised,
-            void: void.iter().map(|&n| node(n).hash).collect(),
-            superseded: superseded.iter().map(|&n| node(n).hash).collect(),
-            current,
-            removed,
-            ids,
-            cutoffs,
-            untrusted,
-            epoch,
-            added_by_removed,
-            heads,
-            ever_added,
-            known_ids,
-            highest_epoch,
-        }
+/// Adds a step to a log, forgetting the oldest beyond its length.
+fn log(log: &mut VecDeque<Undo>, undo: Undo) {
+    log.push_back(undo);
+    if log.len() > LOG_LENGTH {
+        log.pop_front();
     }
 }
 
@@ -537,46 +636,92 @@ fn names_exactly(
     cutoffs.keys().eq(ids.into_iter().flatten())
 }
 
-/// The cut-offs a removal or a reset names.
-fn cutoffs_named(action: &Action) -> Option<&BTreeMap<DeviceId, LastBatch>> {
-    match action {
-        Action::RemoveDevice { cutoffs, .. } | Action::Reset { cutoffs, .. } => Some(cutoffs),
-        _ => None,
-    }
+/// The entries some entries saw, found by walking back through parents. Starting a new walk
+/// clears the marks of the last one at no cost.
+#[derive(Debug, Default)]
+struct Marks {
+    walk: u32,
+    marked: Vec<u32>,
+    stack: Vec<usize>,
+    /// The entries marked by the last walk.
+    visited: Vec<usize>,
 }
 
-/// A set of entry indexes.
-#[derive(Clone, Debug, Default)]
-struct Bits(Vec<u64>);
-
-impl Bits {
-    fn contains(&self, i: usize) -> bool {
-        self.0
-            .get(i / 64)
-            .is_some_and(|word| word & (1 << (i % 64)) != 0)
+impl Marks {
+    /// Marks the entries at `from` and their ancestors whose number is at least `floor`, and no
+    /// others. An entry's ancestors all have lower numbers, so the walk stops at `floor`.
+    fn see(&mut self, held: &[Held], from: &[usize], floor: u64) {
+        self.see_within(held, from, floor, usize::MAX);
     }
 
-    fn insert(&mut self, i: usize) {
-        if self.0.len() <= i / 64 {
-            self.0.resize(i / 64 + 1, 0);
+    /// As [`Marks::see`], but stops once more than `limit` entries are marked, and then
+    /// returns false.
+    fn see_within(&mut self, held: &[Held], from: &[usize], floor: u64, limit: usize) -> bool {
+        self.start(held);
+        for &i in from {
+            self.visit(held, i, floor);
         }
-        self.0[i / 64] |= 1 << (i % 64);
+        while let Some(i) = self.stack.pop() {
+            if self.visited.len() > limit {
+                self.stack.clear();
+                return false;
+            }
+            for &parent in &held[i].parents {
+                self.visit(held, parent, floor);
+            }
+        }
+        self.visited.len() <= limit
     }
 
-    fn union_with(&mut self, other: &Self) {
-        if self.0.len() < other.0.len() {
-            self.0.resize(other.0.len(), 0);
+    /// Clears the marks of the last walk.
+    fn start(&mut self, held: &[Held]) {
+        self.marked.resize(held.len(), 0);
+        self.walk = self.walk.wrapping_add(1);
+        if self.walk == 0 {
+            self.marked.fill(0);
+            self.walk = 1;
         }
-        for (word, other) in self.0.iter_mut().zip(&other.0) {
-            *word |= other;
+        self.visited.clear();
+    }
+
+    /// Marks the entries at `from` and their ancestors that are not in `members`, reaching
+    /// them only through entries that are not, as [`Marks::see_within`] does.
+    fn see_outside(
+        &mut self,
+        held: &[Held],
+        from: &[usize],
+        members: &Members,
+        limit: usize,
+    ) -> bool {
+        self.start(held);
+        for &i in from {
+            if !members.contains(i) {
+                self.visit(held, i, 0);
+            }
+        }
+        while let Some(i) = self.stack.pop() {
+            if self.visited.len() > limit {
+                self.stack.clear();
+                return false;
+            }
+            for &parent in &held[i].parents {
+                if !members.contains(parent) {
+                    self.visit(held, parent, 0);
+                }
+            }
+        }
+        self.visited.len() <= limit
+    }
+
+    fn visit(&mut self, held: &[Held], i: usize, floor: u64) {
+        if held[i].node.number >= floor && self.marked[i] != self.walk {
+            self.marked[i] = self.walk;
+            self.stack.push(i);
+            self.visited.push(i);
         }
     }
 
-    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.0.iter().enumerate().flat_map(|(at, &word)| {
-            (0..64)
-                .filter(move |bit| word & (1 << bit) != 0)
-                .map(move |bit| at * 64 + bit)
-        })
+    fn has(&self, i: usize) -> bool {
+        self.marked.get(i) == Some(&self.walk)
     }
 }

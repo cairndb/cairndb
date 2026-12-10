@@ -38,7 +38,8 @@ impl From<Error> for Refused {
 
 /// The form of an entry's lists, checked on arrival, before it waits for its parents (section
 /// 2, "sorted"; 6.1): parents, device ids and kept devices sorted with no repeats; from 1 to 256
-/// parents, none for `create`; a `create` lists at least one device id.
+/// parents, none for `create`; a `create` lists at least one device id, a `reset` keeps at least
+/// one device.
 pub(crate) fn check_form(entry: &Entry) -> Result<(), Error> {
     let body = entry.body();
     check_sorted(&body.parents)?;
@@ -50,6 +51,7 @@ pub(crate) fn check_form(entry: &Entry) -> Result<(), Error> {
     match &body.kind {
         Kind::Create { device_ids, .. } if device_ids.is_empty() => Err(Error::InvalidEntry),
         Kind::Create { device_ids, .. } => check_sorted(device_ids),
+        Kind::Reset { keep, .. } if keep.is_empty() => Err(Error::InvalidEntry),
         Kind::Reset { keep, .. } => check_sorted(keep),
         _ => Ok(()),
     }
@@ -68,8 +70,8 @@ pub(crate) struct Checked {
 /// Checks `entry` (whose form [`check_form`] passed), of the database `sync_id` whose identity
 /// is `identity`, whose hash is `hash` and whose parents are all held: the keys it carries
 /// (encryption.md section 7), the signature under its signer's keys, and the identity's grant.
-/// `keys` gives a device's keys if a `create` or `addDevice` among the entry's ancestors adds it,
-/// and the identity's once its `create` is held.
+/// `keys` gives the keys of a device or of the identity once a held entry carries them; the
+/// caller then checks that one of the entry's ancestors adds a device signer (6.2 step 3).
 pub(crate) fn check<'a>(
     entry: &Entry,
     hash: Hash,
@@ -143,8 +145,8 @@ pub(crate) fn check<'a>(
     }
 
     // The signature, under the signer's keys as the entry's ancestors give them: for `create`,
-    // the identity keys it carries. A signer no ancestor adds has no keys there, so no signature
-    // of its can check, for any copy of the entry.
+    // the identity keys it carries. A signer no held entry adds has no keys, so no signature of
+    // its can check, for any copy of the entry.
     let no_keys = Refused {
         error: Error::BadSignature,
         lasting: true,

@@ -1,11 +1,17 @@
 //! The vector `entry-001` (`spec/vectors/sync`, kind `entries`): each kind's body, its
 //! deterministic CBOR, the signed message, the hash and the whole entry; and B's device id
-//! derived from its fingerprint. Then the forms a reader refuses.
+//! derived from its fingerprint. Then the forms a reader refuses, and the vector `entry-002`
+//! (kind `invalidEntries`): entries a device refuses on receipt before it needs any key.
+
+#[cfg(target_family = "wasm")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use std::collections::BTreeMap;
 
 use cairndb_sync::Error;
-use cairndb_sync::device_list::{Body, Entry, EpochStart, KeyBytes, Kind, LastBatch, device_id};
+use cairndb_sync::device_list::{
+    Body, DeviceList, Entry, EpochStart, KeyBytes, Kind, LastBatch, device_id,
+};
 use serde_json::Value;
 
 fn hex(value: &Value) -> Vec<u8> {
@@ -268,4 +274,19 @@ fn removal_fields_go_together() {
         Entry::decode(&entry_of(1, &wrong.encode())),
         Err(Error::InvalidEntry)
     );
+}
+
+#[test]
+fn entry_002() {
+    let vector: Value =
+        serde_json::from_str(include_str!("../../../spec/vectors/sync/entry-002.json")).unwrap();
+    assert_eq!(vector["id"], "entry-002");
+    let sync_id = fixed(&vector["syncId"]);
+    let identity = fixed(&vector["identity"]);
+    for case in vector["cases"].as_array().unwrap() {
+        let mut list = DeviceList::new(sync_id, identity);
+        let refused = list.receive(&hex(&case["entry"])).map(|_| ()).unwrap_err();
+        assert_eq!(refused.name(), case["error"], "{}", case["name"]);
+        assert!(list.missing_parents().is_empty(), "{}", case["name"]);
+    }
 }

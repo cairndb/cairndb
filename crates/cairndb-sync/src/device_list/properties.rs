@@ -4,10 +4,14 @@
 //! whole set and for random parts of it closed under ancestors, the state must not depend on
 //! the order entries are given in, and must keep the rules' invariants.
 //!
-//! The number of histories and the seed come from `CAIRNDB_DEVICE_LIST_CASES` (default 400) and
-//! `CAIRNDB_DEVICE_LIST_SEED` (default a fixed seed, so every run checks the same histories).
+//! The number of histories, the seed and the most entries a history adds come from
+//! `CAIRNDB_DEVICE_LIST_CASES` (default 400), `CAIRNDB_DEVICE_LIST_SEED` (default a fixed seed,
+//! so every run checks the same histories) and `CAIRNDB_DEVICE_LIST_LENGTH` (default 15).
 
 use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(target_family = "wasm")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use super::entry::{DeviceId, Fingerprint, Hash, LastBatch};
 use super::graph::{Action, Node, Signer};
@@ -18,10 +22,11 @@ use super::testing::{Feed, Random};
 fn the_state_is_a_function_of_the_set() {
     let cases = env_number("CAIRNDB_DEVICE_LIST_CASES", 400);
     let first_seed = env_number("CAIRNDB_DEVICE_LIST_SEED", 12);
+    let longest = env_number("CAIRNDB_DEVICE_LIST_LENGTH", 15);
     let mut random = Random::new(first_seed);
     let mut seen = BTreeMap::<&str, u64>::new();
     for _ in 0..cases {
-        let size = 3 + random.below(12);
+        let size = 3 + random.below(usize::try_from(longest - 2).expect("a length"));
         let history = History::build(&mut random, size);
         let all: BTreeSet<usize> = (0..history.nodes.len()).collect();
         let state = history.check(&all, &mut random);
@@ -68,10 +73,12 @@ struct History {
 impl History {
     fn build(random: &mut Random, size: usize) -> Self {
         let mut history = Self { nodes: Vec::new() };
-        let mut devices = 0_u8;
+        let mut devices = 0_u64;
         let mut new_device = || {
             devices += 1;
-            [devices; 32]
+            let mut device = [0xde; 32];
+            device[..8].copy_from_slice(&devices.to_be_bytes());
+            device
         };
         let first = new_device();
         let create = Action::Create {
@@ -135,7 +142,12 @@ impl History {
                 }
                 _ => continue,
             };
-            history.add(random, state.heads.clone(), signer, action);
+            history.add(
+                random,
+                state.heads.iter().copied().collect(),
+                signer,
+                action,
+            );
         }
         history
     }

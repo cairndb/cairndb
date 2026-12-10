@@ -1,0 +1,201 @@
+{
+  "id": "devicelist-019",
+  "description": "Parents are heads of the set the signer held: an entry that names a parent and also one of its ancestors is refused, whether or not they are on the same branch; one that names the heads of both branches of a fork is accepted.",
+  "spec": [
+    "sync.md#61-entries",
+    "sync.md#63-authorised-entries"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "5a377eee0040e695a9eb83403a580042b97b1dfe4d94be8afd0efe11ba98f721",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "A",
+      "ids": [
+        "a1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "bad901dc7f4e09e9246c58b2ad8f997ed9639c60bb3d4ad14b094898d739e7bf",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "A",
+      "kind": "addDevice",
+      "device": "B",
+      "ids": [
+        "b1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "4177a0cf2d7574b2eb7559a874ebc714ac43ffdb33231ed57131c13570bacb29",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "A",
+      "kind": "addDevice",
+      "device": "C",
+      "ids": [
+        "c1"
+      ]
+    },
+    {
+      "name": "e4",
+      "hash": "b961f035c5737efb8d68b9565750af0a34689814f76d25d0947c3731bbb91909",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "B",
+      "kind": "addDevice",
+      "device": "D",
+      "ids": [
+        "d1"
+      ]
+    },
+    {
+      "name": "e5",
+      "hash": "bb0a04b83ce4fc6a72491674179cba725eedbb279c13c7701c633b5c622991d9",
+      "number": 4,
+      "parents": [
+        "e2",
+        "e3"
+      ],
+      "signer": "A",
+      "kind": "rotate",
+      "epoch": 2
+    },
+    {
+      "name": "e6",
+      "hash": "a6838eb37206ed64604ee1499e1b4f54d71ed749b32904f37a720d2eb499889c",
+      "number": 4,
+      "parents": [
+        "e1",
+        "e4"
+      ],
+      "signer": "B",
+      "kind": "rotate",
+      "epoch": 2
+    },
+    {
+      "name": "e7",
+      "hash": "fdd60d3dd9c2a164381a418aff46fed87a6e341311fd8b6535826a3fc4d09eef",
+      "number": 4,
+      "parents": [
+        "e3",
+        "e4"
+      ],
+      "signer": "C",
+      "kind": "rotate",
+      "epoch": 2
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2",
+        "e3",
+        "e4"
+      ],
+      "expect": {
+        "current": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "removed": [],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "A": [
+            "a1"
+          ],
+          "B": [
+            "b1"
+          ],
+          "C": [
+            "c1"
+          ],
+          "D": [
+            "d1"
+          ]
+        },
+        "cutoffs": {},
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 1,
+          "entry": "e1"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e3",
+          "e4"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e5",
+        "e6",
+        "e7"
+      ],
+      "expect": {
+        "current": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "removed": [],
+        "void": [],
+        "refused": {
+          "e5": "invalidEntry",
+          "e6": "invalidEntry"
+        },
+        "ids": {
+          "A": [
+            "a1"
+          ],
+          "B": [
+            "b1"
+          ],
+          "C": [
+            "c1"
+          ],
+          "D": [
+            "d1"
+          ]
+        },
+        "cutoffs": {},
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 2,
+          "entry": "e7"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e7"
+        ]
+      }
+    }
+  ]
+}

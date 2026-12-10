@@ -21,12 +21,71 @@ pub struct State {
     pub(crate) needs_reset: bool,
     pub(crate) reset_advised: bool,
     pub(crate) added_by_removed: BTreeMap<Fingerprint, BTreeSet<Fingerprint>>,
-    pub(crate) heads: Vec<Hash>,
+    pub(crate) heads: BTreeSet<Hash>,
     // What authorisation reads (6.3), not part of what the app sees.
     pub(crate) ever_added: BTreeSet<Fingerprint>,
     pub(crate) known_ids: BTreeMap<Fingerprint, BTreeSet<DeviceId>>,
     pub(crate) highest_epoch: u32,
+    // What moving the state on by one entry reads (`graph/step.rs`): the devices
+    // that some reset knows and does not keep, whose entries no reset saw are void (6.4 step
+    // 2); and, over the adds that are not void, the devices each device added, and the devices
+    // that added each device.
+    pub(crate) doomed: BTreeSet<Fingerprint>,
+    pub(crate) added_live_by: BTreeMap<Fingerprint, BTreeSet<Fingerprint>>,
+    pub(crate) adders: BTreeMap<Fingerprint, BTreeSet<Fingerprint>>,
+    // How many entries the set has, how many of them are removals or resets, and the highest
+    // epoch of an epoch entry that is not void.
+    pub(crate) size: usize,
+    pub(crate) removals: usize,
+    pub(crate) top_epoch: u32,
+    pub(crate) members: Members,
 }
+
+/// The entries of a set, by their place in the graph (`graph.rs`): one bit per entry held, so
+/// that the graph finds at once which entries a set lacks.
+#[derive(Clone, Default)]
+pub(crate) struct Members(Vec<u64>);
+
+impl std::fmt::Debug for Members {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count: u32 = self.0.iter().map(|word| word.count_ones()).sum();
+        write!(f, "Members({count} entries)")
+    }
+}
+
+impl Members {
+    pub(crate) fn insert(&mut self, i: usize) {
+        if self.0.len() <= i / 64 {
+            self.0.resize(i / 64 + 1, 0);
+        }
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+
+    pub(crate) fn remove(&mut self, i: usize) {
+        if let Some(word) = self.0.get_mut(i / 64) {
+            *word &= !(1 << (i % 64));
+        }
+    }
+
+    pub(crate) fn contains(&self, i: usize) -> bool {
+        self.0
+            .get(i / 64)
+            .is_some_and(|word| word & (1 << (i % 64)) != 0)
+    }
+}
+
+impl PartialEq for Members {
+    fn eq(&self, other: &Self) -> bool {
+        let (short, long) = if self.0.len() <= other.0.len() {
+            (&self.0, &other.0)
+        } else {
+            (&other.0, &self.0)
+        };
+        long[..short.len()] == short[..] && long[short.len()..].iter().all(|&word| word == 0)
+    }
+}
+
+impl Eq for Members {}
 
 /// The current epoch (6.5): its number, and the entry whose key it uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +212,7 @@ impl State {
 
     /// The heads of the list: the entries no entry names as a parent, sorted by hash.
     #[must_use]
-    pub fn heads(&self) -> &[Hash] {
+    pub fn heads(&self) -> &BTreeSet<Hash> {
         &self.heads
     }
 

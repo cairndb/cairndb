@@ -14,6 +14,11 @@ mod graph;
 mod list;
 #[cfg(test)]
 mod properties;
+#[cfg(test)]
+mod reference;
+// Times the rules on long lists; it reads the clock, so not in WebAssembly.
+#[cfg(all(test, not(target_family = "wasm")))]
+mod scale;
 mod state;
 #[cfg(test)]
 mod testing;
@@ -24,5 +29,8 @@ pub use entry::{
     Body, DeviceId, Entry, EpochStart, Fingerprint, Hash, KeyBytes, Kind, LastBatch,
     MAX_ENTRY_BYTES, SyncId, device_id,
 };
-pub use list::{DeviceList, MAX_ASIDE_BYTES, MAX_ASIDE_ENTRIES, Receipt, Waiting};
+pub use list::{
+    DeviceList, MAX_ASIDE_BYTES, MAX_ASIDE_ENTRIES, MAX_ASIDE_EXCHANGES, MAX_REFUSED_ENTRIES,
+    Receipt, Waiting,
+};
 pub use state::{Cutoff, Epoch, State};

@@ -153,7 +153,7 @@ An entry is the CBOR array `[suite uint, body bytes, signature bytes]`:
 - `body` is the deterministic CBOR of the array `[syncId bytes16, number uint, parents list<bytes32>, signer bytes32, kind uint, …the kind's fields]`.
 - `signature` is a hybrid signature (encryption.md section 7) by the signer's keys over `M = "cairndb/s1/device-list" || 0x00 || suite (u16) || body`, with `"cairndb/s1/device-list"` as the ML-DSA context.
 - The entry's **hash** is SHA-256(`M`). Parents and heads name entries by it. It covers everything but the signature, so the same entry signed twice (signatures may be randomised) has one hash.
-- `parents` is sorted, holds from 1 to 256 hashes, and names heads (6.4) of the set the signer held: all of them, or, if there are more than 256, a choice that together sees every removal point the signer holds (6.4 step 3). `number` is 1 for `create` and otherwise one more than the highest number among the parents.
+- `parents` is sorted, holds from 1 to 256 hashes, and names heads (6.4) of the set the signer held: all of them, or, if there are more than 256, a choice that together sees every removal point the signer holds (6.4 step 3). Either way no parent is an ancestor of another. `number` is 1 for `create` and otherwise one more than the highest number among the parents.
 - `signer` is the fingerprint of the identity or of a device.
 
 | Kind | Name | Fields after `kind` | Signer |
@@ -167,30 +167,32 @@ An entry is the CBOR array `[suite uint, body bytes, signature bytes]`:
 - `identityKeys` and `deviceKeys` are `[ed25519 bytes32, mldsa65 bytes, xwing bytes]`, the public keys (32, 1,952 and 1,216 bytes in suite 1). A device's fingerprint is computed from them.
 - **Device ids.** The first device's ids are those `create` lists (sorted, not empty): the ids its log already uses. A device added later has exactly one device id, derived from its keys: the first 16 bytes of `H("device-id", syncId || fingerprint)`. So no device can claim another's id, and a device that needs another id (a copy, 7.9) makes new keys.
 - `create` starts epoch 1; its `keyCheck` is epoch 1's key check value (encryption.md section 8.1), and its `suite` is the database's suite.
-- `cutoffs` names, for each device id of the removed devices, the last batch that stays accepted: its number and hash, or `[0, null]` if none.
-- A `removeDevice` whose signer is the device it removes (a device leaving by itself) has `epoch`, `keyCheck` and `identityGrant` null: it cannot give a key it holds itself to the others, so another device rotates (6.5). Every other `removeDevice`, every `rotate` and every `reset` starts a new epoch, with its key check value.
+- `cutoffs` names, for each device id of the removed devices, the last batch that stays accepted: its number and hash, or `[0, null]` if none. So the hash is null exactly when the number is 0.
+- A `removeDevice` whose signer is the device it removes (a device leaving by itself) has `epoch`, `keyCheck` and `identityGrant` null: it cannot give a key it holds itself to the others, so another device rotates (6.5). Every other `removeDevice`, every `rotate` and every `reset` starts a new epoch, with its key check value. A `removeDevice`'s `epoch`, `keyCheck` and `identityGrant` are all null or all set.
+- An `epoch` is below 2³²: grants and batch headers carry it in 32 bits.
 - `identityGrant` is the grant of the entry's epoch to the identity ([encryption.md section 8](encryption.md#8-grants)), made by the entry's signer. It is part of the entry, so the recovery words can always open every epoch's key ([ADR 0011](../decisions/0011-encryption.md) decision 4.2): an entry that starts an epoch without it is not authorised (6.3).
 - `keep` is sorted and not empty.
+- An entry that breaks a rule of this section that its bytes alone show is refused on receipt with `invalidEntry`, before it waits for its parents (6.2): a list that is not sorted, more than 256 parents, parents on `create` or none on another kind, no device ids in `create`, an empty `keep`, an `epoch` of 2³² or more, a cut-off or a removal's epoch fields as above.
 - Kind 3 is not used, and is not given to a later kind. Kinds 7 (a change of suite) and 8 to 31 (phase 4: members, roles) are reserved. A device that holds an entry of a kind it does not know MUST stop syncing the database and report `unsupportedVersion`: it cannot compute the state without it. The relay refuses such an entry with `unsupportedVersion` until it knows the kind.
 
-Vector: `entry-001` gives each kind's encoding and hash.
+Vectors: `entry-001` gives each kind's encoding and hash; `entry-002` gives entries refused on receipt for their form or the keys they carry.
 
 ### 6.2 Checking an entry on receipt
 
 A device and the relay MUST check, before they keep an entry:
 
 1. It is a well-formed entry (else `malformed`) of a known kind and suite (else `unsupportedVersion` or `unsupportedSuite`), of this database's sync id (else `invalidEntry`).
-2. Every parent is held. If not, the entry is kept aside until its parents arrive, or refused by the relay with `unknownParent` and the first missing hash. A device keeps at most 4,096 entries, and at most 16 MiB of them, aside per database, dropping the newest beyond either limit; it asks for their parents again at its next exchange.
-3. Its signature is valid under the signer's keys, as the state of its ancestors (6.4) gives them; for `create`, under the identity keys it carries (else `badSignature`). Every public key in an entry MUST pass encryption.md section 7's checks before it is kept. (The `identityGrant` is checked in step 4, signature included, with `invalidEntry`.)
+2. Every parent is held. If not, the entry is kept aside until its parents arrive, or refused by the relay with `unknownParent` and the first missing hash. A device keeps at most 4,096 entries, and at most 16 MiB of them, aside per database, dropping the newest beyond either limit; it asks for their parents again at its next exchange. An entry waits aside through at most three exchanges: one whose parents have not all arrived by the end of the third is dropped, so entries whose parents never come do not hold the limits.
+3. Its signature is valid under the signer's keys, as the state of its ancestors (6.4) gives them; for `create`, under the identity keys it carries (else `badSignature`). A device signer that no `create` or `addDevice` among the entry's ancestors adds has no keys there, so its entry is refused with `badSignature`, whatever its signature. Every public key in an entry MUST pass encryption.md section 7's checks before it is kept (else `invalidEntry`), and no device's keys are the identity's: a `create` or `addDevice` that adds the identity's fingerprint as a device is refused with `invalidEntry`. (The `identityGrant` is checked in step 4, signature included, with `invalidEntry`.)
 4. It is **authorised** (6.3) in the state of its ancestors (else `invalidEntry`, or `deviceRemoved` when its signer is not current there).
 
-An entry that fails is not kept, and neither is any entry that has it as an ancestor; the device reports `invalidEntry` to the app. Honest devices never build on such an entry.
+An entry that fails is not kept, and neither is any entry that has it as an ancestor; the device reports `invalidEntry` to the app. Honest devices never build on such an entry. A device remembers the entries it refused in steps 3 and 4 whose signature checked, to refuse at once those built on them: at most 4,096 per database, forgetting the oldest beyond. An entry built on one it forgot waits aside, as one whose parent is missing does. One whose signature did not check is not remembered (anyone can make it): another copy, signed by its signer, may still come.
 
 ### 6.3 Authorised entries
 
 For an entry `e`, let `S(e)` be the state (6.4) of the set of `e`'s ancestors. A device is **known** in `S(e)` if a `create` or `addDevice` among `e`'s ancestors adds it, void or not. `e` is authorised if all of these hold:
 
-- **Number and parents.** As 6.1 says. Only `create` has no parents, and a database has one `create`: the one the relay stored when the database was created. (Among several, a device takes the one whose identity fingerprint it was given, section 7.3, and refuses the others.)
+- **Number and parents.** As 6.1 says: `number` one more than the highest among the parents, and the parents heads of `e`'s ancestors, none an ancestor of another. Only `create` has no parents, and a database has one `create`: the one the relay stored when the database was created. (Among several, a device takes the one whose identity fingerprint it was given, section 7.3, and refuses the others.)
 - **Signer.** The identity, for any kind; or a device that is current in `S(e)`, for kinds 2, 4 and 5.
 - **`create`:** number 1, epoch 1.
 - **`addDevice`:** the device is neither current nor removed in `S(e)`. (A removed device comes back only by a reset that keeps it.)
@@ -236,7 +238,7 @@ What the rules give:
 
 Each step depends only on the steps before it and on the authorised entries: steps 1 and 2 only on resets, which are never void; steps 3 to 5 only add devices to the removed set; step 6 only adds entries to the void set; step 8 reads the result. So the state is unique, whatever order the entries arrived in.
 
-Vectors: `devicelist-001` to `devicelist-017`.
+Vectors: `devicelist-001` to `devicelist-017`; `devicelist-019` (parents that are not heads) and `devicelist-020` (signers no ancestor adds) for 6.2 and 6.3.
 
 ### 6.5 Epochs
 
@@ -659,7 +661,8 @@ These limits stop memory exhaustion and abuse. A relay MAY set lower ones for up
 | Entries or grants in one `entries` or `grants` reply | 4 MiB, then `more` |
 | Parents of an entry | 256 |
 | Device list entries | 100 a day per device, 10,000 per database (6.7) |
-| Entries kept aside for missing parents | 4,096 and 16 MiB per database (6.2) |
+| Entries kept aside for missing parents | 4,096 and 16 MiB per database, each for at most three exchanges (6.2) |
+| Refused entries a device remembers | 4,096 per database, the oldest forgotten first (6.2) |
 | Batches kept in memory while they wait (7.6) | `catchUpMemory` per database, all waiting batches together |
 | Batches in one `putBatches` | 256 |
 | Entries in one `appendEntries` | 64, each at most 64 KiB; grants at most 256 |
@@ -764,7 +767,8 @@ Vectors are under [`vectors/sync/`](vectors/sync/), in the format of [`vectors/s
 |---|---|
 | `message-001` to `message-006` | Every message type's encoding, and encodings a receiver refuses (section 5) |
 | `entry-001` | Device list entry encodings and hashes (6.1) |
-| `devicelist-001` to `devicelist-018` | The state of a set of entries: current and removed devices, void and superseded entries, trusted and disputed cut-offs, epoch, rotation and reset needed or advised, entries without the identity's grant (6.2 to 6.5); which snapshots count (8.4) |
+| `entry-002` | Entries refused on receipt for their form or the public keys they carry (6.1, 6.2) |
+| `devicelist-001` to `devicelist-020` | The state of a set of entries: current and removed devices, void and superseded entries, trusted and disputed cut-offs, epoch, rotation and reset needed or advised, entries without the identity's grant, parents that are not heads, signers no ancestor adds (6.2 to 6.5); which snapshots count (8.4) |
 | `relay-001`, `relay-002` | The relay's results for batches and entries, the race window included (6.7, 10.2) |
 | `stability-001` to `stability-003` | Stable batches from reports (8.2) |
 | `report-001` | A report's header, content, signed message and plaintext (8.1) |

@@ -1,4 +1,4 @@
-//! The device list vectors `devicelist-001` to `devicelist-018` (`spec/vectors/sync/README.md`,
+//! The device list vectors `devicelist-001` to `devicelist-020` (`spec/vectors/sync/README.md`,
 //! kind `deviceList`). Their entries are abstract: names stand for fingerprints, device ids and
 //! batch hashes, signatures are placeholders, and each entry's hash is given, so they run on the
 //! rules directly ([`Graph`](super::graph::Graph)). Each step's entries are given in several
@@ -6,18 +6,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(target_family = "wasm")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::entry::{DeviceId, Fingerprint, Hash, LastBatch};
-use super::graph::{Action, Node, Refusal, Signer};
+use super::graph::{Action, Node, Signer};
 use super::state::State;
 use super::testing::{Feed, Random};
+use crate::error::Error;
 
 /// The orders each step is tried in.
 const ORDERS: u64 = 8;
 
-const VECTORS: [(&str, &str); 18] = [
+const VECTORS: [(&str, &str); 20] = [
     (
         "devicelist-001",
         include_str!("../../../../spec/vectors/sync/devicelist-001.json"),
@@ -89,6 +93,14 @@ const VECTORS: [(&str, &str); 18] = [
     (
         "devicelist-018",
         include_str!("../../../../spec/vectors/sync/devicelist-018.json"),
+    ),
+    (
+        "devicelist-019",
+        include_str!("../../../../spec/vectors/sync/devicelist-019.json"),
+    ),
+    (
+        "devicelist-020",
+        include_str!("../../../../spec/vectors/sync/devicelist-020.json"),
     ),
 ];
 
@@ -290,7 +302,7 @@ impl Names {
     fn expect_of(
         &self,
         state: &State,
-        refused: &BTreeMap<Hash, Refusal>,
+        refused: &BTreeMap<Hash, Error>,
         snapshots: &[(String, Fingerprint)],
     ) -> Value {
         let devices = |set: &BTreeSet<Fingerprint>| -> Vec<String> {
@@ -305,13 +317,7 @@ impl Names {
         };
         let refused: serde_json::Map<String, Value> = refused
             .iter()
-            .map(|(hash, refusal)| {
-                let name = match refusal {
-                    Refusal::InvalidEntry => "invalidEntry",
-                    Refusal::DeviceRemoved => "deviceRemoved",
-                };
-                (self.entries[hash].clone(), Value::from(name))
-            })
+            .map(|(hash, error)| (self.entries[hash].clone(), Value::from(error.name())))
             .collect();
         let ids: serde_json::Map<String, Value> = state
             .ids

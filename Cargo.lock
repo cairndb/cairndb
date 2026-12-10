@@ -182,6 +182,7 @@ dependencies = [
  "cairndb-crypto",
  "serde_json",
  "sha2",
+ "wasm-bindgen-test",
 ]
 
 [[package]]

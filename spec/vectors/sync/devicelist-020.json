@@ -1,0 +1,154 @@
+{
+  "id": "devicelist-020",
+  "description": "A signer that no ancestor adds has no keys to check the signature with: B's rotation on parents that do not add B, and an entry signed by a device no entry adds, are refused with badSignature; B's rotation on parents that add it is accepted.",
+  "spec": [
+    "sync.md#62-checking-an-entry-on-receipt",
+    "sync.md#63-authorised-entries"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "d1bf4e1f8ef8e9a958188bdf3ce2a381d7830d18b3be138926555489ba0896ac",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "A",
+      "ids": [
+        "a1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "f67d06f8b6c6fcf062473840742c35c126f33d721eabcc3d34358edb90aed27d",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "A",
+      "kind": "addDevice",
+      "device": "B",
+      "ids": [
+        "b1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "d610b5a8f9f09b8ddbad9e996855038f47565ddbab819e5882a75f3cbf42eded",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "B",
+      "kind": "rotate",
+      "epoch": 2
+    },
+    {
+      "name": "e4",
+      "hash": "a71029dd7d71e912263d2bf59abc4756f446ab1887216b8065b1a7f146048912",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "X",
+      "kind": "addDevice",
+      "device": "Y",
+      "ids": [
+        "y1"
+      ]
+    },
+    {
+      "name": "e5",
+      "hash": "5cc38d7bbebc0f074274fe0523fb339951dfe1b0c089924dde80ce443f96cc31",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "B",
+      "kind": "rotate",
+      "epoch": 2
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2"
+      ],
+      "expect": {
+        "current": [
+          "A",
+          "B"
+        ],
+        "removed": [],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "A": [
+            "a1"
+          ],
+          "B": [
+            "b1"
+          ]
+        },
+        "cutoffs": {},
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 1,
+          "entry": "e1"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e2"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e3",
+        "e4",
+        "e5"
+      ],
+      "expect": {
+        "current": [
+          "A",
+          "B"
+        ],
+        "removed": [],
+        "void": [],
+        "refused": {
+          "e3": "badSignature",
+          "e4": "badSignature"
+        },
+        "ids": {
+          "A": [
+            "a1"
+          ],
+          "B": [
+            "b1"
+          ]
+        },
+        "cutoffs": {},
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 2,
+          "entry": "e5"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e5"
+        ]
+      }
+    }
+  ]
+}

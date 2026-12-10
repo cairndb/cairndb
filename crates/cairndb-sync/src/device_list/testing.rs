@@ -1,11 +1,14 @@
 //! What the vector and property tests of the device list's rules share: a seeded random source
 //! and a feed that gives nodes to a graph in any order, holding back those whose parents have
-//! not come yet (as `list.rs` does with real entries).
+//! not come yet (as `list.rs` does with real entries), and checks it against the reference.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::entry::Hash;
-use super::graph::{Graph, Node, Refusal};
+use super::graph::{Action, Graph, Node, Refusal, Signer};
+use super::reference::Reference;
+use super::state::{Members, State};
+use crate::error::Error;
 
 /// `SplitMix64`: small, seeded, the same on every platform.
 pub(super) struct Random(u64);
@@ -35,11 +38,16 @@ impl Random {
     }
 }
 
-/// Gives nodes to a graph in the order they come, holding back those with a missing parent.
+/// Gives nodes to a graph in the order they come, holding back those with a missing parent, and
+/// refusing with `badSignature` an entry whose signer no ancestor adds (as `checks.rs` does, for
+/// lack of keys to check its signature with). It gives them to the plain [`Reference`] too, and checks that both refuse the same entries and
+/// compute the same state, and that the state the graph moved on entry by entry is the one it
+/// computes in full.
 #[derive(Default)]
 pub(super) struct Feed {
     pub(super) graph: Graph,
-    pub(super) refused: BTreeMap<Hash, Refusal>,
+    reference: Reference,
+    pub(super) refused: BTreeMap<Hash, Error>,
     waiting: Vec<(Node, bool)>,
 }
 
@@ -55,14 +63,56 @@ impl Feed {
             let (node, passes) = self.waiting.swap_remove(at);
             let hash = node.hash;
             let result = if node.parents.iter().any(|p| self.refused.contains_key(p)) {
-                Err(Refusal::InvalidEntry)
+                Err(Error::InvalidEntry)
             } else {
-                self.graph.insert(node, passes)
+                self.check_and_insert(node, passes)
             };
-            if let Err(refusal) = result {
-                self.refused.insert(hash, refusal);
+            if let Err(error) = result {
+                self.refused.insert(hash, error);
             }
         }
-        self.graph.refresh();
+        self.reference.refresh();
+        let state = self.graph.state();
+        assert_eq!(state, &self.graph.computed(), "moved on, not computed");
+        assert_eq!(&visible(state), self.reference.state(), "not the reference");
+    }
+}
+
+impl Feed {
+    fn check_and_insert(&mut self, node: Node, passes: bool) -> Result<(), Error> {
+        let before = self.graph.before(&node.parents);
+        assert_eq!(
+            before.state(),
+            &self.graph.computed_before(&node.parents),
+            "the ancestors' state, not computed"
+        );
+        if let Signer::Device(signer) = node.signer
+            && !matches!(node.action, Action::Create { .. })
+            && !before.state().ever_added.contains(&signer)
+        {
+            self.graph.put_back(before);
+            return Err(Error::BadSignature);
+        }
+        let plain = self.reference.insert(node.clone(), passes);
+        let result = self.graph.insert_after(before, node, passes);
+        assert_eq!(result, plain, "the reference decides otherwise");
+        result.map_err(|refusal| match refusal {
+            Refusal::InvalidEntry => Error::InvalidEntry,
+            Refusal::DeviceRemoved => Error::DeviceRemoved,
+        })
+    }
+}
+
+/// The state without what only moving it on reads, which the reference does not compute.
+fn visible(state: &State) -> State {
+    State {
+        doomed: BTreeSet::new(),
+        added_live_by: BTreeMap::new(),
+        adders: BTreeMap::new(),
+        size: 0,
+        removals: 0,
+        top_epoch: 0,
+        members: Members::default(),
+        ..state.clone()
     }
 }

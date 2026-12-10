@@ -2,8 +2,11 @@
 //! checks of `spec/sync.md` 6.2 in their order, entries that wait for their parents, and the
 //! same state whatever order the entries arrive in.
 
+#[cfg(target_family = "wasm")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cairndb_crypto::{
     Key, PrivateKeys, PublicKeys, RandomSource, Seeds, database_key_check, make_grant,
@@ -172,7 +175,7 @@ fn entries_in_any_order_give_one_state() {
     });
     assert_eq!(state.epoch().unwrap().number, 2);
     assert_eq!(state.epoch().unwrap().entry, rotate.hash());
-    assert_eq!(state.heads(), [rotate.hash()]);
+    assert_eq!(state.heads(), &BTreeSet::from([rotate.hash()]));
     let c_ids = &state.current_device_ids()[&world.fingerprint('C')];
     assert_eq!(c_ids, &vec![device_id(&SYNC_ID, &world.fingerprint('C'))]);
     assert!(in_order.public_keys(&world.fingerprint('C')).is_some());
@@ -450,6 +453,82 @@ fn waiting_entries_are_limited() {
         }
         assert_eq!(receipt.waiting, Some(Waiting::Aside), "entry {n}");
     }
+}
+
+#[test]
+fn the_identity_is_never_added_as_a_device() {
+    let world = World::new();
+    let create = world.create();
+    let add_identity = world.sign(
+        'A',
+        2,
+        &[&create],
+        Kind::AddDevice {
+            device_keys: KeyBytes::of(world.identity.public_keys()),
+        },
+    );
+    let mut list = world.list();
+    list.receive(&create.encode()).unwrap();
+    assert_eq!(
+        list.receive(&add_identity.encode()),
+        Err(Error::InvalidEntry)
+    );
+}
+
+#[test]
+fn waiting_entries_expire_after_three_exchanges() {
+    use cairndb_sync::device_list::MAX_ASIDE_EXCHANGES;
+
+    let world = World::new();
+    let create = world.create();
+    let add_b = world.add('A', 'B', 2, &create);
+    let mut list = world.list();
+
+    // An entry waits through two exchanges, and is kept when its parent comes in the third.
+    assert_eq!(
+        list.receive(&add_b.encode()).unwrap().waiting,
+        Some(Waiting::Aside)
+    );
+    for _ in 1..MAX_ASIDE_EXCHANGES {
+        assert_eq!(list.end_exchange(), 0);
+    }
+    let receipt = list.receive(&create.encode()).unwrap();
+    assert_eq!(receipt.kept, vec![create.hash(), add_b.hash()]);
+
+    // One whose parent never comes is dropped at the end of the third exchange it waited
+    // through, and its slot is free again.
+    let orphan = world.add('B', 'C', 9, &world.rotate('A', 2, 8, &add_b));
+    assert_eq!(
+        list.receive(&orphan.encode()).unwrap().waiting,
+        Some(Waiting::Aside)
+    );
+    for _ in 1..MAX_ASIDE_EXCHANGES {
+        assert_eq!(list.end_exchange(), 0);
+    }
+    assert_eq!(list.missing_parents().len(), 1);
+    assert_eq!(list.end_exchange(), 1);
+    assert!(list.missing_parents().is_empty());
+}
+
+#[test]
+fn a_long_chain_received_backwards_is_kept_at_once() {
+    let world = World::new();
+    let mut chain = vec![world.create()];
+    for epoch in 2..=40 {
+        let number = u64::from(epoch);
+        chain.push(world.rotate('A', epoch, number, chain.last().unwrap()));
+    }
+    let mut list = world.list();
+    for entry in chain.iter().skip(1).rev() {
+        assert_eq!(
+            list.receive(&entry.encode()).unwrap().waiting,
+            Some(Waiting::Aside)
+        );
+    }
+    let receipt = list.receive(&chain[0].encode()).unwrap();
+    let hashes: Vec<Hash> = chain.iter().map(Entry::hash).collect();
+    assert_eq!(receipt.kept, hashes);
+    assert_eq!(list.state().epoch().unwrap().number, 40);
 }
 
 /// A parent hash that no list holds.
