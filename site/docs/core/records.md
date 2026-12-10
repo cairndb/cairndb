@@ -18,7 +18,7 @@ The examples on this page use this collection:
 
 - Each field with a value is an own property of the object, so you can spread or serialise the record.
 - A field with no value is `undefined`; it is not a property at all. Counters and sets always have a value.
-- Values come in the types of the [schema](schema.md#write-and-read-typed-values): `bigint` for integers, dates and counters, `Uint8Array` for bytes.
+- Values come in the types of the [schema](schema.md#write-and-read-typed-values): `bigint` for integers, dates and counters, a decimal string for a counter with a `scale`, `Uint8Array` for bytes.
 - A record is a snapshot. Changing its properties changes nothing in the database: write with the collection's methods.
 
 ## Read a record's conflicts

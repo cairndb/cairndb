@@ -28,4 +28,24 @@ test("sales on two devices both count", async () => {
   assert.equal((await till1.products.get("tea"))?.stock, 7n);
   assert.equal((await till2.products.get("tea"))?.stock, 7n);
 });
+
 // #endregion test
+
+// #region tools
+import { checkDerivedTables, deviceId, explain } from "cairndb/testing";
+
+test("look inside a test database", async () => {
+  const db = await createTestDatabase({ device: "A", collections });
+  const id = await deviceId(db);
+  console.log(id); // 32 hex digits, starting "41": the letter A in hex
+  assert.match(id, /^41[0-9a-f]{30}$/); // hide
+
+  const plan = await explain(db, "products", { where: { name: "Green tea" } });
+  console.log(plan.indexUsable); // false: no index on name, so it reads the whole collection
+  assert.equal(plan.needsIndex, true); // hide
+  assert.equal(plan.indexUsable, false); // hide
+
+  await db.products.insert({ id: "tea", name: "Green tea", stock: 10 });
+  await checkDerivedTables(db); // throws if the stored records differ from what the changes give
+});
+// #endregion tools

@@ -31,7 +31,7 @@ Some answers depend on features that are **planned**: sync, shared spaces, a tru
 
 Every device works on its own copy, and devices learn of each other's changes later. So no device can know, at the moment it writes, that nobody else is doing the same thing. Two people can each book the last seat, or each pick the same username, and neither finds out until their devices sync.
 
-For the "works with care" apps, CairnDB gives tools rather than advice: [counters](../core/schema.md#counters) that never lose a sale, merge rules per field, and conflicts your app can see and resolve. More tools for these cases are planned: per-device numbering, checks that run after a merge, a trusted helper device, partial sync and an optional online check before an action.
+For the "works with care" apps, CairnDB gives tools rather than advice: [counters](../core/schema.md#counters) that never lose a sale, merge rules per field, and conflicts your app can see and resolve. More tools for these cases are planned: per-device numbering, checks that run after a merge, a trusted helper device, partial sync and an optional online check before an action (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
 
 ## Learn more
 

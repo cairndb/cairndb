@@ -17,7 +17,7 @@ It needs React 19. The packages are not on npm yet: see the [quickstart](../gett
 ```tsx file=samples/types/react.tsx region=setup
 ```
 
-`createHooks` makes a provider and hooks typed by your database: collection names are checked, and records have their fields. Open the database **once, outside any component**: a component that renders again must not open it again.
+`createHooks` makes a provider and hooks typed by your database: collection names are checked, and records have their fields. Open the database **once, outside any component**: a component that renders again must not open it again. Each `createHooks()` call makes its own provider and hooks, with their own React context: an app with several databases makes one set per database.
 
 ```tsx file=samples/types/react.tsx region=provider
 ```
@@ -31,10 +31,15 @@ It needs React 19. The packages are not on npm yet: see the [quickstart](../gett
 
 Each live hook returns `{ status, data, error }`: `status` is `"loading"`, `"ready"` (with `data`) or `"error"` (with `error`). Write with the database from `useDatabase()`, which is `undefined` while it opens.
 
+- **Renders.** A component renders again only when its result changes. A record that did not change keeps its object from the result before, so rows wrapped in `memo` skip it.
+- **Sharing.** Components that ask for the same query of the same database share one live query. A query is told apart by its contents, so writing it as an object literal in the component is fine.
+
 ## Show one record or a count
 
 ```tsx file=samples/types/react.tsx region=record
 ```
+
+`useRecord` gives `undefined` when there is no record with that key. Given no key (`undefined`), `useRecord` and `useConflicts` give `ready` with `undefined` at once, so a component can call them before it knows which record to show.
 
 ## Show and resolve a conflict
 
@@ -50,6 +55,10 @@ Each live hook returns `{ status, data, error }`: `status` is `"loading"`, `"rea
 
 With `{ suspense: true }`, a hook suspends until its first result and throws errors to the nearest error boundary, so `status` is always `"ready"`. Use the same setting in every render of a component.
 
+## Render on the server
+
+On the server there is no database: give the provider `database={undefined}`. The hooks report `loading` (except `useRecord` and `useConflicts` given no key, which report `ready`), and `useDatabase` gives `undefined`. The browser's first render starts from the same, so hydration matches. A hook with Suspense throws on the server, so React shows the Suspense fallback there and renders that part in the browser.
+
 ## Options
 
 | Name | Type | Default | What it does |
@@ -57,7 +66,7 @@ With `{ suspense: true }`, a hook suspends until its first result and throws err
 | `database` (provider prop) | database, promise of one, or `undefined` | (required) | The database the hooks below read. `undefined` on the server. |
 | `suspense` (hook option) | boolean | `false` | Suspend until the first result, and throw errors to the nearest error boundary. |
 
-## The hooks
+The hooks:
 
 | Hook | Gives |
 |---|---|
@@ -66,14 +75,6 @@ With `{ suspense: true }`, a hook suspends until its first result and throws err
 | `useCount(collection, query?, options?)` | How many records match. |
 | `useConflicts(collection, key, options?)` | A record's open conflicts, with `resolve` and `resolveDelete`, or `undefined`. |
 | `useDatabase()` | The database, for writes; `undefined` while it opens and on the server. |
-
-- **Renders.** A record that did not change keeps its object from the result before, so rows wrapped in `memo` skip it.
-- **Sharing.** Components that ask for the same query of the same database share one live query. A query is told apart by its contents, so writing it as an object literal in the component is fine.
-- **Several databases.** Each `createHooks()` call makes its own React context: make one set per database.
-
-## Server rendering
-
-On the server there is no database: give the provider `database={undefined}`. The hooks report `loading` and `useDatabase` gives `undefined`, and the browser's first render starts from the same, so hydration matches. A hook with Suspense throws on the server, so React shows the Suspense fallback there and renders that part in the browser.
 
 ## Limits
 

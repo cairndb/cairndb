@@ -62,7 +62,7 @@ A custom step names a function you give in `migrations`. It gets the step's `fro
 
 Each custom step has **examples**: inputs and the outputs your function must give. CairnDB runs them every time the database opens, so a function that changed by mistake is caught. Put in the inputs where platforms differ most: text beyond ASCII, large integers, fractions.
 
-Keep the functions of every version in your app: once sync comes (planned), a change made under version 1 can arrive from another device at any time, and the database reads it through every later version's migration.
+Keep the functions of every version in your app: once sync comes (planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)), a change made under version 1 can arrive from another device at any time, and the database reads it through every later version's migration.
 
 ## How a migration runs
 

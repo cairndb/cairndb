@@ -2,8 +2,6 @@
 
 Every CairnDB error has a **name** that is the same in every language, a **message** that says what was wrong and where, a short **hint** on how to fix it, and a **docs anchor** that links to its section on this page (`errors#invalid-value`). In JavaScript each name has its own class, all extending `CairnDBError`; `error.code` holds the name. The spec defines them: [data-model.md section 10](../spec/data-model.md#10-errors), [storage.md section 14](../spec/storage.md#14-errors), [query.md section 12](../spec/query.md#12-errors) and [migrations.md section 4.4](../spec/migrations.md#44-when-a-function-fails).
 
-The page will move to the documentation site when it exists; the anchors stay the same.
-
 ## Opening a database
 
 ### Format too new
@@ -137,3 +135,5 @@ These come with sync, from changes other devices made. A change refused so is no
 `writeIdReused` (`WriteIdReusedError`). A received change uses write ids that this device already holds for a different change. This happens when a copy of a database file writes under the same device id as the original.
 
 **Fix:** A copy of a database wrote under another copy's device id; the docs on copied databases say what to do.
+
+The change is not stored, and this database refuses every later change made under that device id, because those changes may build on the refused one. Changes it already holds are not affected. It happens when a database file was copied, backed up or restored together with its record of write numbers, so the copy could not tell that it is a copy. To prevent it, copy and back up only the database file, never the device folder with it ([Copy or restore a database file](docs/core/database.md#copy-or-restore-a-database-file)). The alpha has no sync between devices, so this happens only in tests that exchange changes with `cairndb/testing`. With sync (planned), the copy whose device id is refused will take a new device id on its own.

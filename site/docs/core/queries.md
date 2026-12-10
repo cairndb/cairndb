@@ -49,7 +49,9 @@ The examples on this page use this collection:
 | `$has` | (an array or a set) has an item equal to the value |
 | `$and`, `$or`, `$not` | combine conditions: all, at least one, not |
 
-Strings compare exactly, by Unicode code point: upper and lower case differ, and there is no locale. Records with no value for a field never match a condition on it, except `$ne`, `$nin`, `$exists: false`, `null`, and `null` inside an `$in` list.
+Strings compare exactly, by Unicode code point: upper and lower case differ, and there is no locale.
+
+A record with no value for a field matches only these conditions on it: `$ne` with a value other than `null`, `$nin` (unless its list holds `null`), `$exists: false`, `null` and `$eq: null`, and an `$in` list that holds `null`. Every other condition on that field is false for it. `$not` matches exactly the records its condition does not match, so `{ $not: { price: { $gt: 5 } } }` also matches records with no price.
 
 ## Sort records
 
@@ -74,7 +76,7 @@ Each result has a `cursor`: the position after its last record. Give it as `afte
 
 ## Indexes
 
-An **index** is a sorted list of the values of some fields, kept by the database, which lets a query find records without reading the whole collection. You declare indexes in the [schema](schema.md): `indexes: [["category", "price"], ["name"]]`.
+An **index** is a sorted list of the values of some fields, kept by the database, which lets a query find records without reading the whole collection. You declare indexes in the [schema](schema.md): `indexes: [["category", "price"], ["name"]]`. Each index lists 1 to 8 fields of type `string`, `number`, `integer`, `boolean`, `date` or `counter`; nested fields count, by their field path. Arrays, sets, objects and `bytes` cannot be indexed.
 
 A query uses an index when the index's **first field** is in a condition of `where` (with `$eq`, `$in`, `$gt`, `$gte`, `$lt`, `$lte`, `$startsWith`, `$exists`, a plain value or `null`; or in every branch of an `$or`), or is the first field of `sort`. The key always has an index. `$ne`, `$nin`, `$contains`, `$has` and conditions inside `$not` never use an index.
 
@@ -106,6 +108,7 @@ The parts of a query, all optional:
 - Full-text search is planned, not available (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
 - Comparison is exact: no case-insensitive or language-aware search yet.
 - A query with a wrong shape, a field the schema does not have, or an operator the field's type does not take fails with [`invalidQuery`](../generated/errors.md#invalid-query).
+- An index on a field of a type that cannot be indexed (an array, a set, an object or `bytes`) makes opening fail with [`invalidSchema`](../generated/errors.md#invalid-schema).
 - A field in conflict is matched and sorted by its provisional value. See [Conflicts](conflicts.md).
 
 ## Learn more

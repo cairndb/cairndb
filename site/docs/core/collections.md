@@ -89,7 +89,7 @@ A deleted record is gone from reads and queries. CairnDB keeps a small marker of
 
 - Every write is checked against the schema: a field the schema does not have, or a value of the wrong type, fails with [`invalidValue`](../generated/errors.md#invalid-value), and nothing is written.
 - A counter total that would no longer fit 64 bits on this device fails with [`counterOverflow`](../generated/errors.md#counter-overflow).
-- Two devices that insert the same key without seeing each other's insert do not fail: once sync comes (planned), the two records merge field by field. If your app wants two separate records, let CairnDB make the keys.
+- Two devices that insert the same key without seeing each other's insert do not fail: once sync comes (planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)), the two records merge field by field. If your app wants two separate records, let CairnDB make the keys.
 
 ## Learn more
 

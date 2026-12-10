@@ -28,6 +28,10 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Device id.** A random number that a database gets when it is created on a device, which tells that copy's changes apart from other devices'.
 
+**Device folder.** In Node, the folder outside the database file where CairnDB keeps a device's write numbers: one per user, unless `deviceFolder` names another.
+
+**Event.** A message a database sends your app without being asked, such as `slowQuery` or `migrationFailed`; your app listens with `db.on`.
+
 **Field.** One named value in a record, such as `name` or `price`, with a type.
 
 **Field path.** The name of a field inside a nested object, with dots: `supplier.country`.
@@ -48,11 +52,15 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Local-only collection.** A collection whose records stay on the device that wrote them and are never sent to other devices.
 
+**Log entry.** One message of the database's log, sent to your log callback: its level, the database name, a short tag to filter on such as `opened` (its `event` property) and a message for people. Not the same as an event.
+
 **Merge.** Combining the changes that two or more devices made apart, so that every device ends with the same data.
 
 **Merge rule.** The rule a field follows when two devices changed it at the same time: `keepBoth`, `lastWins`, `counter`, `set` or one you write.
 
 **Migration.** Steps in a new schema version that turn records written under the version before into records of the new one.
+
+**Migration step.** One entry of a migration's `migrate` list: it reads fields of the version before and sets fields of the new version, or deletes records.
 
 **OPFS.** The origin private file system: storage a browser gives each site, where CairnDB keeps its databases in browsers.
 
@@ -64,6 +72,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Relay.** A server that carries changes between devices. Planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
 
+**Scale.** The number of decimal places of a counter: with `scale: 2`, `"12.50"` is kept exactly as 1250 hundredths.
+
 **Schema.** The description of a collection: its fields, their types and merge rules, its primary key and its indexes.
 
 **Schema version.** A numbered version of all the schemas of a database. Your app adds a new one each time it changes a schema.
@@ -73,6 +83,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 **Sync.** Devices exchanging the changes the other lacks. Planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
 
 **Transaction.** Several changes stored together: all of them, or none.
+
+**Translate.** What a migration does to a change made under an older schema version: the database reads it through the migration's steps as a change of the new version, without rewriting what is stored.
 
 **Upsert.** A write that inserts a record, or changes the fields it gives if a record with that key exists.
 

@@ -16,7 +16,7 @@ The first alpha, `0.1.0-alpha.1` (not yet published on npm), is the **local data
 - **Collections with schemas.** You declare each collection's fields and their types; CairnDB checks every write against them, and TypeScript types your records from them. See [Schema](../core/schema.md).
 - **Queries and live queries.** Find records by conditions, sort and page them, and keep a result up to date as data changes. See [Queries](../core/queries.md) and [Live queries](../core/live-queries.md).
 - **Merge rules per field.** Each field says what happens when two devices change it at the same time: keep both values for your app to choose, take the later one, add up a counter, combine a set, or run your own function. See [Conflicts](../core/conflicts.md).
-- **Schema changes and migrations.** Add, remove and rename fields, and transform old records, without breaking devices that run an older version of your app. See [Schema changes](../core/schema-changes.md).
+- **Schema changes and migrations.** Add, remove and rename fields, and transform old records. Devices that run an older version of your app will keep working with newer ones once sync comes (planned). See [Schema changes](../core/schema-changes.md).
 - **Transactions, export and import, events and logs, several databases, typed errors with hints.**
 - **React hooks** that render again only when a result changes. See [React](../integrations/react.md).
 
@@ -38,4 +38,4 @@ The [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md) lists the
 2. [Is CairnDB right for you?](right-for-you.md): which apps it suits, and which it does not.
 3. [Concepts](concepts.md): local-first, merging and conflicts, in plain words.
 
-CairnDB is open source, under the MIT or Apache-2.0 license, at your option.
+CairnDB is open source, under the MIT or Apache-2.0 licence, at your option.

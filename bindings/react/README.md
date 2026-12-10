@@ -2,58 +2,15 @@
 
 React hooks for CairnDB: live queries that re-render a component when, and only when, their result changes.
 
-- **State:** alpha (`0.1.0-alpha.1`), on npm under the `alpha` tag: `npm install @cairndb/react@alpha cairndb@alpha`.
+- **State:** alpha (`0.1.0-alpha.1`), **not published on npm yet**. Once it is, install it with `npm install @cairndb/react@alpha cairndb@alpha`; until then, build it from this repository (see "Build and test" below), run `npm pack` in its folder, and install the `.tgz` file in your app with `npm install <path to the .tgz>`.
 - **Needs:** React 19 and the [`cairndb`](https://github.com/cairndb/cairndb/tree/main/bindings/js) package (both peer dependencies).
-- **Runs in:** the browsers `cairndb` runs in. On the server there is no database: the hooks give their loading state.
+- **Runs in:** the browsers `cairndb` runs in. On the server there is no database: the hooks give `loading` (see "Server rendering" below).
 
 ## Use
 
-```tsx
-import { createHooks } from "@cairndb/react";
-import { createDatabase } from "cairndb";
+The [quickstart](https://github.com/cairndb/cairndb#use-it-in-react) in the repository's README shows the hooks at work, and a test runs it as written in three browsers. A complete [to-do app](https://github.com/cairndb/cairndb/tree/main/examples/react-todo) has its own browser test. The examples of the documentation's React page are in [`site/samples/types/react.tsx`](https://github.com/cairndb/cairndb/blob/main/site/samples/types/react.tsx), which the site's build type-checks.
 
-const openDatabase = () =>
-  createDatabase({
-    name: "notes",
-    collections: {
-      notes: {
-        schema: {
-          primaryKey: "id",
-          fields: { id: { type: "string" }, title: { type: "string", required: true } },
-          indexes: [["title"]],
-        },
-      },
-    },
-  });
-
-// Hooks typed by the schema: collection names are checked, records have their fields.
-const { CairnDBProvider, useQuery, useDatabase } =
-  createHooks<Awaited<ReturnType<typeof openDatabase>>>();
-
-// Opened once, outside any component: a component that renders again must not open it again.
-const database = openDatabase();
-
-function App() {
-  return (
-    <CairnDBProvider database={database}>
-      <Notes />
-    </CairnDBProvider>
-  );
-}
-
-function Notes() {
-  const db = useDatabase();
-  const notes = useQuery("notes", { sort: [{ title: "asc" }] });
-  if (notes.status === "loading") return <p>Loading</p>;
-  if (notes.status === "error") return <p>{notes.error.message}</p>;
-  return (
-    <>
-      {notes.data.map((note) => <p key={note.id}>{note.title}</p>)}
-      <button onClick={() => db?.notes.insert({ title: "New note" })}>Add</button>
-    </>
-  );
-}
-```
+In short: `createHooks<typeof db>()`, where `db` is the opened database (for the promise `p` that `createDatabase` returns, `createHooks<Awaited<typeof p>>()`), makes a provider and hooks typed by your database; open the database once, outside any component, and give it (or the promise `createDatabase` returns) to the provider; then call the hooks in components below it.
 
 The package also exports a provider and hooks made with no types (`CairnDBProvider`, `useQuery` and so on) for apps that do not need them. Each `createHooks()` call makes its own React context, so an app with several databases makes one set for each.
 
@@ -72,7 +29,7 @@ The package also exports a provider and hooks made with no types (`CairnDBProvid
 - **Sharing.** Components that ask for the same query of the same database share one live query. It starts when the first of them mounts and stops when the last one unmounts. A query is told apart by its contents, so an object literal written in the component is fine. `useRecord` and `useConflicts` on the same record share one too.
 - **Opening.** `database` takes the database or the promise `createDatabase` returns; the hooks are `loading` until it opens. Make the promise once, outside rendering: a new promise is a new database.
 - **Suspense.** With `{ suspense: true }` a hook suspends until its first result, and throws errors to the nearest error boundary; its `status` is then always `"ready"`. Use it the same way in every render of a component.
-- **Server rendering.** Give the provider no database on the server (`database={undefined}`). The hooks give `loading` and `useDatabase` gives `undefined`, and hydration in the browser starts from the same, so it matches. A hook with Suspense throws on the server: React shows the Suspense fallback there and renders that part in the browser.
+- **Server rendering.** Give the provider no database on the server (`database={undefined}`). The hooks give `loading`, except `useRecord` and `useConflicts` given no key (`undefined`), which give `ready` with `undefined` everywhere; `useDatabase` gives `undefined`. Hydration in the browser starts from the same, so it matches. A hook with Suspense throws on the server: React shows the Suspense fallback there and renders that part in the browser.
 - **Concurrent rendering.** The hooks read their results through `useSyncExternalStore`, so one render never shows two results of the same query.
 
 ## Build and test

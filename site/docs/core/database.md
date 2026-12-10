@@ -38,10 +38,23 @@ A database file is open in one place at a time. Opening it while another process
 
 Deleting removes **this device's copy**: its storage and its record of **write numbers** (the numbers the device gives its own changes, kept apart from the database file). Copies on other devices are not touched. Opening the same name again creates a new, empty database with a new device id.
 
-To delete a database that is not open, for example one that fails to open, give its location:
+To delete a database that is not open, for example one that fails to open, give its location to `deleteDatabase`. In browsers, that is its name:
+
+```ts file=samples/types/web.ts region=delete
+```
+
+In Node, it is the file, and the device folder if `createDatabase` was given one:
 
 ```ts file=samples/run/node.ts region=delete-closed
 ```
+
+A database that is open anywhere, in this tab or process too, cannot be deleted this way: use `db.deleteDatabase()` on an open one. Deleting it fails with [`databaseLocked`](../generated/errors.md#database-locked), and nothing is deleted. Deleting a location that holds no database succeeds and does nothing. Deleting fails with [`invalidValue`](../generated/errors.md#invalid-value), changing nothing, when the location is wrong: in Node, a file that is not a CairnDB database, or `storage: "file"` with no `path`; in browsers, `storage: "file"`.
+
+## Copy or restore a database file
+
+In Node, a database is a file, and you can copy it, or restore it from a backup. **Close the database first** (`db.close()`): while it is open, recent changes are kept in a file beside it (`<path>-wal`), and a copy of the database file alone would miss them. CairnDB notices a copied or restored file when it opens it: the copy takes a new device id, so its new changes are never mistaken for those of the original. Both copies keep working.
+
+CairnDB notices through the record of **write numbers**, which it keeps apart from the database file, in the [device folder](../platforms/node.md#the-device-folder). So copy, back up and restore only the database file, never the device folder with it. If a file is restored at the same path together with the device folder, it cannot tell that it is a copy: both copies then give their changes the same numbers, and once their changes meet on one device (through sync, which is planned), the change that arrives second, and every later change under that device id, are refused with [`writeIdReused`](../generated/errors.md#write-id-reused).
 
 ## Options
 
@@ -62,6 +75,15 @@ The options of `createDatabase`:
 | `development` | boolean | `false` | Development mode: warnings about slow queries, and a failing migration function stops the database from opening. Never in release builds. |
 | `log` | object | none | A log callback. See [Events and logs](events-and-logs.md). |
 | `on` | object | none | Event listeners, connected before the database opens. See [Events and logs](events-and-logs.md). |
+
+The options of `deleteDatabase`, for a database that is not open:
+
+| Name | Type | Default | What it does |
+|---|---|---|---|
+| `name` | string | (required) | The database name, as given to `createDatabase`. |
+| `storage` | `"opfs"`, `"file"` or `"memory"` | as in `createDatabase` | Where the database is kept. A database in memory is gone once closed, so there is nothing to delete. |
+| `path` | string | none | Node: the database file. |
+| `deviceFolder` | string | the per-user folder | Node: the device folder, if `createDatabase` was given one. |
 
 Methods of the database:
 

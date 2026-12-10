@@ -1,6 +1,6 @@
 # cairndb (Rust crate)
 
-The public facade crate: the one crate apps depend on. Add-ons are switched on with cargo features.
+The public facade crate: the one crate apps depend on. The add-ons are planned; each will be switched on with a cargo feature of this crate.
 
 - **State:** alpha. It re-exports the core's API (`Database`, `Schema`, `Value` and the rest) and adds `SystemPlatform`, the platform for native programs. It is not published to crates.io yet; the JavaScript package is the way in for the alpha.
 - **Depends on:** `cairndb-core`; the add-on crates will follow. Only the bindings, such as `cairndb-wasm`, may depend on it ([scripts/crate-layers.json](../../scripts/crate-layers.json)).

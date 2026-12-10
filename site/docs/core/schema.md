@@ -93,7 +93,7 @@ Options of a collection's schema:
 |---|---|---|---|
 | `primaryKey` | string | (required) | The key field, a top-level `string`. |
 | `fields` | object | (required) | The fields, by name. |
-| `indexes` | list of lists of field paths | none | Indexes for queries. The primary key always has one. |
+| `indexes` | list of lists of field paths | none | Indexes for queries: each 1 to 8 fields of type `string`, `number`, `integer`, `boolean`, `date` or `counter`. The primary key always has one. See [Queries](queries.md#indexes). |
 | `conflicts` | merge rule | `keepBoth` | The default rule of the collection's fields. |
 | `onDelete` | `"keepBoth"`, `"editWins"` or `"deleteWins"` | `"keepBoth"` | A delete against a change made at the same time. |
 | `history` | `{ days: n }`, `{ changes: n }`, `"forever"` or `"off"` | `{ days: 90 }` | How far back history reads go. See [Records](records.md#read-a-records-history). |
@@ -107,7 +107,8 @@ Options of a collection's schema:
 - Strings may not hold the character U+0000. A `number` must be finite, and a whole number too large for a 64-bit float to hold exactly is refused, never rounded.
 - There are no unique indexes: two devices apart could each write the same value. A value that must be unique belongs in the key.
 - Collaborative text (`text` fields) is planned (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)). The alpha refuses a `text` field with [`notSupported`](../generated/errors.md#not-supported): use `string` for now.
-- Files are not a field type. Attachments are planned.
+- Files are not a field type. Attachments, files kept with records, are planned (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
+- Arrays, sets, objects and `bytes` cannot be indexed: an index that names one fails with `invalidSchema`.
 - A schema that breaks a rule fails with [`invalidSchema`](../generated/errors.md#invalid-schema), and nothing in it is applied. A value that does not fit its field fails with [`invalidValue`](../generated/errors.md#invalid-value).
 
 ## Learn more

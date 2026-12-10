@@ -6,7 +6,7 @@ title: Conflicts
 
 A **conflict** is how CairnDB tells your app that two devices changed the same field to different values at the same time, and that the field's merge rule (`keepBoth`, the default) wants a person or your code to choose. Nothing is lost: both values are kept until your app resolves the conflict.
 
-Conflicts appear when devices merge their changes. Sync between devices is **planned**, so in the alpha you meet conflicts in tests, where [`cairndb/testing`](testing.md) connects two databases in one process. The examples on this page do that: `laptop` and `phone` stand for two devices.
+Conflicts appear when devices merge their changes. Sync between devices is **planned** (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)), so in the alpha you meet conflicts in tests, where [`cairndb/testing`](testing.md) connects two databases in one process. The examples on this page do that: `laptop` and `phone` stand for two devices.
 
 ## See two devices merge
 
@@ -34,7 +34,7 @@ Each field followed its merge rule:
 | Name | What it holds |
 |---|---|
 | `base` | The value before the competing changes; `undefined` if there was none. |
-| `versions` | Each competing value with its `device`, `time` and `author`, oldest first. |
+| `versions` | Each competing value with its `device`, `time` and `author`, oldest first, by the rule for "later" above. |
 | `provisional` | The value the field shows meanwhile: the last version's. |
 
 ## Find records in conflict
@@ -71,7 +71,7 @@ When one device deletes a record and another changes it at the same time, the co
 ```ts file=samples/run/custom-rules.ts region=custom
 ```
 
-A **custom rule** is a function your app registers by name and names in the schema as `custom:<name>`. When a field has competing values, it gets the `base` and the `versions` (each with `value`, `device` and `time`, oldest first) and returns the value to show. There is never a conflict.
+A **custom rule** is a function your app registers by name and names in the schema as `custom:<name>`. When a field has competing values, it gets one object with the `collection` and `field` names, the `base` and the `versions` (each with `value`, `device` and `time`, oldest first, as on a conflict) and returns the value to show. There is never a conflict.
 
 The function must give the **same result on every device**: it may not read the clock, random numbers or anything outside its input. Its result is worked out when the record is read; it is never stored. If it throws or returns a value of the wrong type, the field keeps both values, as with `keepBoth`, and the database sends a `ruleFailure` [event](events-and-logs.md).
 

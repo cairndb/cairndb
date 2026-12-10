@@ -42,6 +42,17 @@ console.log("order", orderKey);
 assert.equal(typeof orderKey, "string"); // hide
 assert.equal((await db.products.get("tea"))?.stock, 10n); // hide
 
+// #region typed
+const [saleKey] = await db.transaction((tx) => {
+  tx.products.add("tea", "stock", -1);
+  return [tx.orders.insert({ product: "tea", amount: 1 })];
+});
+console.log("order", saleKey); // a string, the order's key: no check needed before using it
+// #endregion typed
+const typed: string = saleKey; // hide
+assert.equal(typeof typed, "string"); // hide
+assert.equal((await db.products.get("tea"))?.stock, 9n); // hide
+
 // #region all-or-nothing
 try {
   await db.transaction((tx) => {
@@ -51,7 +62,7 @@ try {
 } catch (error) {
   if (error instanceof NotFoundError) console.log(error.message);
 }
-console.log(await db.orders.count().exec()); // 1: the first order only
+console.log(await db.orders.count().exec()); // 2: the two orders above; the failed transaction stored none
 // #endregion all-or-nothing
-assert.equal(await db.orders.count().exec(), 1); // hide
+assert.equal(await db.orders.count().exec(), 2); // hide
 await db.close(); // hide

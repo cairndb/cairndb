@@ -17,6 +17,17 @@ title: Test your app
 
 The example uses Node's own test runner; any runner works.
 
+## Look inside a test database
+
+```ts file=samples/run/testing.ts region=tools
+```
+
+`cairndb/testing` also has three tools for tests that check how the database works, rather than what your app stores:
+
+- `deviceId(db)` gives the database's device id, as 32 hex digits. A test database's id starts with its `device` letter's code: `41…` for `A`.
+- `explain(db, collection, query, read?)` tells how a query would run: `needsIndex` (the query has conditions or a sort), `indexUsable` (an index serves it), and the SQL (`sql`) and SQLite's plan (`plan`, a list of lines), for debugging. `read` is `"find"` (the default), `"findOne"` or `"count"`. Use it to check that your queries use an index, without turning on `requireIndex`.
+- `checkDerivedTables(db)` checks that the records the database stores are the ones its changes give, and throws if not. It reads the whole database: use it in tests only.
+
 ## Options
 
 The options of `createTestDatabase`, besides those of `createDatabase` (`collections`, `schemas`, `rules`, `migrations`, `functionsBuild`, `development`, `log`, `on`):
@@ -32,7 +43,7 @@ The options of `createTestDatabase`, besides those of `createDatabase` (`collect
 ## Limits
 
 - Test databases use a random source that is not secure. Never use them in your app.
-- `sync` is a test tool: it is not the sync between devices, which is planned.
+- `sync` is a test tool: it is not the sync between devices, which is planned (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
 
 ## Learn more
 

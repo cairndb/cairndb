@@ -20,6 +20,15 @@ The examples on this page use this database:
 
 The writes on `tx` are the same as a collection's: `insert`, `upsert`, `update`, `delete`, `add`, `setAdd`, `setRemove`, the bulk writes, `resolve` and `resolveDelete`.
 
+## Get typed results
+
+```ts file=samples/run/transactions.ts region=typed
+```
+
+A transaction whose function returns nothing, as in the first example, resolves with results of a general type: each can be a key, a list of bulk results or `undefined`, so TypeScript makes you check which. To get exact types, return a list of the writes you want results for. Each write on `tx` returns a value that stands for its result; the transaction then resolves with just those results, in the order of your list, each with its own type: `string` for an insert or upsert, a list of results for a bulk write, `undefined` for the others. Writes you leave out of the list are still stored.
+
+A returned list that holds a write must hold only writes of this transaction (each a `TransactionWrite`): anything else in it (another value, or a write of another transaction) fails with [`invalidValue`](../generated/errors.md#invalid-value), and nothing is stored. A list with no write in it is ignored, and the transaction resolves with every write's result.
+
 ## All or nothing
 
 ```ts file=samples/run/transactions.ts region=all-or-nothing

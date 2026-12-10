@@ -1,4 +1,4 @@
-// Samples of the page "Web" (docs/platforms/web.md). Type-checked by the site's build; the
+// Samples of the pages "Web" (docs/platforms/web.md) and "Database" (docs/core/database.md). Type-checked by the site's build; the
 // browser behaviour is tested in bindings/js (Playwright, three browsers).
 
 // #region rules
@@ -22,5 +22,13 @@ const db = await createDatabase({ name: "shop", collections, rules: "/rules.js" 
 const scratch = await createDatabase({ name: "scratch", storage: "memory", collections });
 
 // #endregion memory
+
+// #region delete
+import { deleteDatabase } from "cairndb";
+
+// a database that no tab has open, by its name: its storage in OPFS is removed
+await deleteDatabase({ name: "old-shop" });
+
+// #endregion delete
 
 export { db, scratch };

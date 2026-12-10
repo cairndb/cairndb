@@ -26,7 +26,7 @@ Log entries hold no record data: no keys and no values. Error messages can quote
 |---|---|---|
 | `slowQuery` | In development mode, a query read the whole collection because no index serves it. | `collection`, `fields`, `suggestedIndex`, `message` |
 | `migrationProgress` | A move to a new schema version translated more records. | `version`, `translated`, `total` |
-| `migrationFailed` | A migration function failed on a record. | `version`, `collection`, `key`, `step`, `message` |
+| `migrationFailed` | A migration function failed on a record. | `version`, `collection`, `key`, `step` (the step's place in the version's `migrate` list, from 0), `write` (the change it failed on: its `device` and `number`), `message` |
 | `ruleFailure` | A custom merge rule threw or returned a value of the wrong type. | `collection`, `key`, `field`, `rule`, `message` |
 | `quarantine` | A move to a new schema version set aside changes made under another schema. | `version`, `transactions`, `own` |
 

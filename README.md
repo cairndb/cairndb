@@ -1,50 +1,52 @@
 <p align="center">
   <h1 align="center">CairnDB</h1>
-  <h3 align="center">A local-first database with end-to-end encrypted sync and collaboration,<br />for web, desktop, iOS and Android</h3>
+  <h3 align="center">A local-first database for apps that keep working offline.<br />End-to-end encrypted sync, collaboration, iOS and Android are planned.</h3>
 </p>
 
 <p align="center">
   <img alt="status: alpha" src="https://img.shields.io/badge/status-alpha-orange?style=flat-square" />
   &nbsp;
-  <img alt="license: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue?style=flat-square" />
+  <img alt="licence: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue?style=flat-square" />
 </p>
 
-> **CairnDB is in alpha.** The first alpha, `0.1.0-alpha.1`, is the local database for JavaScript and TypeScript, with React hooks: the [quickstart](#quickstart) runs today. Sync, encryption, sharing and the other platforms below are **planned**. Expect breaking changes between alphas. Follow the [roadmap](ROADMAP.md) and the [decisions](decisions/).
+> **CairnDB is in alpha.** The first alpha, `0.1.0-alpha.1`, is the local database for JavaScript and TypeScript, with React hooks. It is **not published on npm yet**: until it is, build the packages from this repository ([scripts/README.md](scripts/README.md)). A test runs the [quickstart](#quickstart) as written. Sync, encryption, sharing and the other platforms below are **planned**. Expect breaking changes between alphas. Follow the [roadmap](ROADMAP.md) and the [decisions](decisions/).
 
 <br />
 
 ## What is CairnDB?
 
-CairnDB is a database that lives **on the device**. Apps read and write locally, so they are instant and keep working with no connection. When devices reconnect, their changes **merge by themselves**, with no server deciding.
+CairnDB is a database that lives **on the device**. Apps read and write locally, so they are instant and keep working with no connection. CairnDB keeps every change, so that once sync comes, devices **merge their changes by themselves**, field by field, with no server deciding.
 
-Everything that leaves the device is **encrypted first**. The relay that carries changes between devices only ever sees locked bytes, and devices that can reach each other sync **directly**, without it.
+**Planned:** sync between devices, with everything that leaves the device **encrypted first**. A relay will carry changes between devices and only ever see locked bytes, and devices that can reach each other will sync **directly**, without it.
 
-Start with storage alone, then add only what your app needs: encryption, sync, shared spaces, live cursors, collaborative text.
+Start with storage alone. Encryption, sync, shared spaces, live cursors and collaborative text are planned as add-ons, so an app will add only what it needs.
 
 <br />
 
-## Private by design
+## Private by design (planned)
 
-- **End-to-end encrypted.** Data is locked on the device before it is sent. The relay cannot read it, and neither can whoever runs the relay.
-- **Encrypted on disk** on desktop and mobile.
-- **Your relay or none.** Host the relay yourself, on Cloudflare, or let devices sync directly.
+Encryption is planned for the next phase ([roadmap](ROADMAP.md)). The alpha stores data unencrypted.
 
-## Works offline, merges like git
+- **End-to-end encrypted.** Data will be locked on the device before it is sent. The relay will not be able to read it, and neither will whoever runs the relay.
+- **Encrypted on disk** on desktop and mobile, also planned.
+- **Your relay or none.** You will be able to run the relay yourself, or let devices sync directly without one.
 
-Two people can change the same record while apart. Changes to different fields simply combine. When the **same field** changes on both sides, CairnDB keeps **both values**, marks the record as in conflict, and lets your app resolve it, as git does with a merge conflict. Nothing is lost silently.
+## Works offline, merges field by field
 
-Each field picks its own rule: keep both, last change wins, counter, collaborative text, set, or your own function ([ADR 0005](decisions/0005-field-merge-rules.md)).
+Two people can change the same record while apart. Changes to different fields simply combine. When the **same field** changes on both sides, a field with the default rule keeps **both values**: the record is marked as in conflict until your app picks one. Nothing is lost silently. In the alpha, you can see this between databases in a test ([`cairndb/testing`](#resolve-a-conflict)); sync between devices is planned.
 
-## Sync your way
+Each field picks its own rule: keep both, last change wins, counter, set, or your own function ([ADR 0005](decisions/0005-field-merge-rules.md)). Collaborative text is planned.
+
+## Sync your way (planned)
 
 | Path | When |
 |---|---|
-| **Direct** | Devices that can reach each other sync straight to each other: on the same network, or across the internet. |
-| **Relay** | Devices that are offline get their changes later from the relay, which holds them encrypted. Browsers always use the relay. |
+| **Direct** | Devices that can reach each other will sync straight to each other: on the same network, or across the internet. |
+| **Relay** | Devices that are offline will get their changes later from the relay, which holds them encrypted. Browsers will always use the relay. |
 
-## Share with other people
+## Share with other people (planned)
 
-Invite people into a **space**, give them a role (owner, editor, viewer), see their cursors live, and remove them when they leave. Access is enforced with keys and signatures, not by trusting a server.
+You will invite people into a **space**, give them a role (owner, editor, viewer), see their cursors live, and remove them when they leave. Access will be enforced with keys and signatures, not by trusting a server.
 
 ## Runs everywhere, from one core
 
@@ -65,6 +67,8 @@ One Rust core, the same concepts on every platform.
 The first alpha is the local database for JavaScript and TypeScript, in browsers and Node 22.18 or later. Sync and sharing come in the next phases.
 
 #### Install
+
+The alpha is not on npm yet: the install commands in this section work once it is published. Until then, build the packages from this repository, run `npm pack` in `bindings/js` (and `bindings/react`), and install the `.tgz` files in your app with `npm install <path to the .tgz>`.
 
 ```sh
 npm install cairndb@alpha
@@ -213,7 +217,7 @@ const link  = await space.invite({ role: "editor", expiresIn: "7d" });
 
 **Yes**, for private data owned by people and teams that must keep working offline: notes and docs, tasks and projects, CRM, field work, clinics and legal records, personal finance, family apps, team chat.
 
-**With care**, using the patterns CairnDB provides (counters, per-device numbering, checks after a merge, a trusted helper device): point of sale, inventory, small-team booking, invoicing.
+**With care**: point of sale, inventory, small-team booking, invoicing. CairnDB gives counters and merge rules per field today; per-device numbering, checks after a merge and a trusted helper device are planned.
 
 **No**, for public data, one central truth, or data too large for a device: social networks, marketplaces, payments and ledgers, search engines, fast multiplayer games.
 
@@ -229,6 +233,6 @@ The full test is in [ADR 0001](decisions/0001-scope.md).
 - Report security problems privately ([SECURITY.md](SECURITY.md)).
 - Leave a star to follow along.
 
-## License
+## Licence
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option. Unless you state otherwise, any contribution you submit for inclusion is dual licensed as above, without any additional terms or conditions.
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT), at your option. Unless you state otherwise, any contribution you submit for inclusion is dual licensed as above, without any additional terms or conditions.
