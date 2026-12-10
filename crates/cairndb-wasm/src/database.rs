@@ -86,7 +86,7 @@ pub(crate) fn open_options(id: u32, config: &JsValue) -> Result<OpenOptions, Err
             });
         }
     }
-    Ok(OpenOptions::default()
+    let options = OpenOptions::default()
         .with_migrations(migrations)
         .with_rules(rules)
         .with_functions_build(
@@ -97,7 +97,28 @@ pub(crate) fn open_options(id: u32, config: &JsValue) -> Result<OpenOptions, Err
         .with_development(get(config, "development").as_bool().unwrap_or(false))
         .with_progress_handler(Box::new(move |progress: &MigrationProgress| {
             notify(id, &progress_event(progress));
-        })))
+        }));
+    with_encryption(options, config)
+}
+
+/// Adds encryption at rest to `options` when `config` has `encryption`.
+#[cfg(feature = "encryption")]
+fn with_encryption(options: OpenOptions, config: &JsValue) -> Result<OpenOptions, Error> {
+    crate::encryption::with_encryption(options, config)
+}
+
+/// Refuses `encryption` in a build without it.
+#[cfg(not(feature = "encryption"))]
+fn with_encryption(options: OpenOptions, config: &JsValue) -> Result<OpenOptions, Error> {
+    let given = get(config, "encryption");
+    if given.is_undefined() || given.is_null() {
+        Ok(options)
+    } else {
+        Err(invalid(
+            "this wasm build has no encryption at rest: import `encryption` from \
+             `cairndb/encryption`, which loads the build that has it",
+        ))
+    }
 }
 
 /// Reads a list of schema versions, oldest first, from JSON.
@@ -162,6 +183,7 @@ impl WasmDatabase {
     ///   5.6), in place before the database computes anything while it opens;
     /// - `functionsBuild`: the app's functions build (section 4.4);
     /// - `development`: development mode, in which a failed migration fails the move;
+    /// - `encryption`: encryption at rest, in the encryption build (the `encryption` module);
     /// - `log`: `{ level, recordData }` to send log entries to `notify`;
     /// - `notify`: a function told, as they happen, `{ type: "log", level, database, event,
     ///   message }` and `{ type: "migrationProgress", version, translated, total }`.

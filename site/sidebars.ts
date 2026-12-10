@@ -46,6 +46,7 @@ const sidebars: SidebarsConfig = {
       items: ["generated/benchmarks"],
     },
     "security",
+    "encryption-at-rest",
     {
       type: "category",
       label: "Reference",

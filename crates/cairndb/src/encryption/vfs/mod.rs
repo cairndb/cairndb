@@ -425,6 +425,10 @@ impl Drop for BaseFile {
 /// # Safety
 ///
 /// `file` is a file this layer opened and has not closed, and no other reference to it is live.
+#[allow(
+    clippy::cast_ptr_alignment,
+    reason = "SQLite allocates a file's `szOsFile` bytes with 8-byte alignment"
+)]
 unsafe fn layer_file<'a>(file: *mut ffi::sqlite3_file) -> &'a mut LayerFile {
     // SAFETY: the caller's promise; `LayerFile` starts with SQLite's file header.
     unsafe { &mut *file.cast::<LayerFile>() }
@@ -490,6 +494,10 @@ unsafe extern "C" fn x_open(
                 return code;
             }
         }
+        #[allow(
+            clippy::cast_ptr_alignment,
+            reason = "SQLite allocates a file's `szOsFile` bytes with 8-byte alignment"
+        )]
         ptr::write(
             file.cast::<LayerFile>(),
             LayerFile {

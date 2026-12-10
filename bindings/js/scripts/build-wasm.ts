@@ -1,6 +1,8 @@
 /**
- * Builds the wasm file of the package: `crates/cairndb-wasm` for `wasm32-unknown-unknown`, then
- * its JavaScript glue with `wasm-bindgen`, into `src/wasm/` (not committed). Then writes
+ * Builds the wasm files of the package: `crates/cairndb-wasm` for `wasm32-unknown-unknown`, then
+ * its JavaScript glue with `wasm-bindgen`, into `src/wasm/` (not committed). It makes two builds:
+ * the default one, with no cryptography, and the encryption build (cargo feature `encryption`)
+ * in `src/wasm/encryption/`, which only apps that import `cairndb/encryption` load. Then writes
  * `src/error-kinds.ts` (committed) from the core's list of errors, so that the package's error
  * names and hints are the core's; a test checks that the file is up to date.
  *
@@ -37,28 +39,44 @@ function findClang(): { clang: string; ar: string } {
 }
 
 const { clang, ar } = findClang();
-execFileSync(
-  "cargo",
-  ["build", "-p", "cairndb-wasm", "--target", "wasm32-unknown-unknown", "--profile", "wasm"],
-  {
-    cwd: root,
-    stdio: "inherit",
-    env: { ...process.env, CC_wasm32_unknown_unknown: clang, AR_wasm32_unknown_unknown: ar },
-  },
-);
-mkdirSync(out, { recursive: true });
-execFileSync(
-  "wasm-bindgen",
-  [
-    "--target",
-    "web",
-    "--out-dir",
-    out,
-    `${root}target/wasm32-unknown-unknown/wasm/cairndb_wasm.wasm`,
-  ],
-  { stdio: "inherit" },
-);
-console.log(`wasm build written to ${out}`);
+
+/** Builds the wasm crate with `features` and writes it and its glue into `dir`. */
+function build(features: string[], dir: string): void {
+  execFileSync(
+    "cargo",
+    [
+      "build",
+      "-p",
+      "cairndb-wasm",
+      "--target",
+      "wasm32-unknown-unknown",
+      "--profile",
+      "wasm",
+      ...(features.length > 0 ? ["--features", features.join(",")] : []),
+    ],
+    {
+      cwd: root,
+      stdio: "inherit",
+      env: { ...process.env, CC_wasm32_unknown_unknown: clang, AR_wasm32_unknown_unknown: ar },
+    },
+  );
+  mkdirSync(dir, { recursive: true });
+  execFileSync(
+    "wasm-bindgen",
+    [
+      "--target",
+      "web",
+      "--out-dir",
+      dir,
+      `${root}target/wasm32-unknown-unknown/wasm/cairndb_wasm.wasm`,
+    ],
+    { stdio: "inherit" },
+  );
+  console.log(`wasm build written to ${dir}`);
+}
+
+build([], out);
+build(["encryption"], `${out}encryption/`);
 
 /** One item of the glue's `errorKinds()`, which lists the core's errors in its order. */
 interface ErrorKind {

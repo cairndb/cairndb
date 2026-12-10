@@ -71,6 +71,27 @@ impl SlotRandomness {
         Ok(randomness)
     }
 
+    /// As [`SlotRandomness::generate`], with the slot id given rather than drawn: a challenge
+    /// slot whose challenge is answered before the key file is made keeps the id its challenge
+    /// was computed from. The salt and then the nonce are drawn.
+    ///
+    /// # Errors
+    ///
+    /// When `random` has no random bytes to give; its error is returned unchanged.
+    pub fn with_slot_id<R: RandomSource + ?Sized>(
+        slot_id: [u8; 8],
+        random: &R,
+    ) -> Result<Self, R::Error> {
+        let mut randomness = Self {
+            slot_id,
+            salt: [0; 16],
+            nonce: [0; NONCE_LENGTH],
+        };
+        random.fill_random(&mut randomness.salt)?;
+        random.fill_random(&mut randomness.nonce)?;
+        Ok(randomness)
+    }
+
     /// The id the new slot will have.
     #[must_use]
     pub fn slot_id(&self) -> [u8; 8] {

@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cairndb::encryption::{
-    Encryption, FileChange, Key, KeyStore, PassphraseCost, Unlock, change_file_key,
-    decrypt_database_file, encrypt_database_file,
+    Answer, Encryption, FileChange, Key, KeyStore, NewFile, PassphraseCost, Unlock, challenges,
+    change_file_key, decrypt_database_file, encrypt_database_file,
 };
 use cairndb::{
     Database, ErrorKind, Location, LogLevel, Logger, OpenOptions, Query, Schema, SystemPlatform,
@@ -341,6 +341,98 @@ fn a_key_store_keeps_the_wrapping_key_and_an_empty_one_is_key_unavailable() {
     let empty = Arc::new(MemoryStore::default());
     let e = open(&dir, "a.db", Some(with(&empty)), &log).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::KeyUnavailable, "{e}");
+}
+
+/// A key the platform keeps and never hands out: its answer to a challenge, here the challenge
+/// with every byte turned by `secret`.
+fn answer(secret: u8, challenge: [u8; 32]) -> Answer {
+    Answer::new(challenge, Key::from_bytes(challenge.map(|b| b ^ secret)))
+}
+
+/// Opens `name` with a challenge way whose key is `secret`, answering the challenges first.
+fn open_with_challenge(
+    dir: &TempDir,
+    name: &str,
+    secret: u8,
+    log: &Log,
+) -> cairndb::Result<Database> {
+    let asked = challenges(&dir.file(name), &platform(dir, log), b"passkey")?;
+    let answers = asked
+        .challenges
+        .iter()
+        .map(|c| answer(secret, *c))
+        .collect();
+    let mut encryption = Encryption::new(Unlock::challenge("passkey", answers));
+    if let Some(new_file) = asked.new_file {
+        encryption = encryption.with_new_file(new_file);
+    }
+    open(dir, name, Some(encryption), log)
+}
+
+#[test]
+fn a_challenge_answered_before_the_open_creates_and_opens_its_database() {
+    let dir = TempDir::new("challenge");
+    let log = new_log();
+    let mut db = open_with_challenge(&dir, "a.db", 7, &log).unwrap();
+    db.insert("notes", &note("x", MARKER, 1)).unwrap();
+    db.close().unwrap();
+    let db = open_with_challenge(&dir, "a.db", 7, &log).unwrap();
+    assert_eq!(title(&db, "x").as_deref(), Some(MARKER));
+    db.close().unwrap();
+    // Another key's answers do not open it.
+    let e = open_with_challenge(&dir, "a.db", 8, &log).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::WrongKey, "{e}");
+    // A new database whose challenge was not answered is refused before anything is written.
+    let e = open(
+        &dir,
+        "b.db",
+        Some(Encryption::new(Unlock::challenge("passkey", Vec::new()))),
+        &log,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
+    // Nor does an answer to another new file's challenge make one.
+    let other = NewFile::from_parts([1; 16], [2; 8]);
+    let e = open(
+        &dir,
+        "b.db",
+        Some(
+            Encryption::new(Unlock::challenge(
+                "passkey",
+                vec![answer(7, other.challenge())],
+            ))
+            .with_new_file(NewFile::from_parts([1; 16], [3; 8])),
+        ),
+        &log,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
+    assert!(!dir.file("b.db").exists());
+}
+
+#[test]
+fn the_challenges_asked_are_those_of_the_key_file_an_interrupted_change_leaves() {
+    // A change of the file key to another challenge key, stopped after the old files moved
+    // aside: the challenges are read once the change is finished, as the open will find it.
+    let dir = TempDir::new("challenge-swap");
+    let log = new_log();
+    open_with_challenge(&dir, "a.db", 7, &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    let mut copy = open_with_challenge(&dir, "copy.db", 8, &log).unwrap();
+    copy.insert("notes", &note("x", "after", 1)).unwrap();
+    copy.close().unwrap();
+    let _ = std::fs::remove_file(dir.file("copy.db-lock"));
+    std::fs::rename(dir.file("copy.db"), dir.file("a.db.next")).unwrap();
+    std::fs::rename(dir.file("copy.db-key"), dir.file("a.db.next-key")).unwrap();
+    std::fs::write(dir.file("a.db.swap"), [3]).unwrap();
+    std::fs::rename(dir.file("a.db"), dir.file("a.db.old")).unwrap();
+    std::fs::rename(dir.file("a.db-key"), dir.file("a.db.old-key")).unwrap();
+
+    let db = open_with_challenge(&dir, "a.db", 8, &log).unwrap();
+    assert_eq!(title(&db, "x").as_deref(), Some("after"));
+    db.close().unwrap();
 }
 
 #[test]

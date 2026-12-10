@@ -16,7 +16,8 @@
 //! after a failed commit, the requests stored with them are forgotten.
 //!
 //! Files are removed through SQLite's default file system ([`remove_file`]), which is OPFS in a
-//! browser Worker and `node:fs` in Node: `std::fs` does not exist on this target.
+//! browser Worker and `node:fs` in Node: `std::fs` does not exist on this target. The files beside
+//! an encrypted database go through it too (`crate::files`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -344,6 +345,30 @@ impl Platform for WebPlatform {
         self.logger.as_ref()
     }
 
+    fn read_file(&self, path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+        crate::files::read(path, limit)
+    }
+
+    fn create_file(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        crate::files::create(path, bytes)
+    }
+
+    fn write_file_at(&self, path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
+        crate::files::write_at(path, offset, bytes)
+    }
+
+    fn rename_file(&self, from: &Path, to: &Path) -> Result<()> {
+        crate::files::rename(from, to)
+    }
+
+    fn sync_file(&self, path: &Path) -> Result<()> {
+        crate::files::sync(path)
+    }
+
+    fn lock_file(&self, path: &Path) -> Result<Box<dyn std::any::Any + Send>> {
+        crate::files::lock(path)
+    }
+
     fn remove_write_number(&self, device: &DeviceId) -> Result<()> {
         match &mut *lock(&self.store) {
             Store::Memory { numbers, .. } => {
@@ -493,5 +518,29 @@ impl Platform for TestHost {
 
     fn logger(&self) -> Option<&Logger> {
         self.0.logger()
+    }
+
+    fn read_file(&self, path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+        crate::files::read(path, limit)
+    }
+
+    fn create_file(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        crate::files::create(path, bytes)
+    }
+
+    fn write_file_at(&self, path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
+        crate::files::write_at(path, offset, bytes)
+    }
+
+    fn rename_file(&self, from: &Path, to: &Path) -> Result<()> {
+        crate::files::rename(from, to)
+    }
+
+    fn sync_file(&self, path: &Path) -> Result<()> {
+        crate::files::sync(path)
+    }
+
+    fn lock_file(&self, path: &Path) -> Result<Box<dyn std::any::Any + Send>> {
+        crate::files::lock(path)
     }
 }

@@ -11,6 +11,11 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Encryption at rest (`spec/encryption.md` section 5): the package's second wasm build, which an
+# app loads only when it imports `cairndb/encryption`. The default build holds no cryptography.
+encryption = ["cairndb/encryption", "dep:getrandom", "dep:zeroize"]
+
 # Everything is for wasm32-unknown-unknown; on other targets the crate is empty.
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 # `test-platform`: the package's `cairndb/testing` opens test databases with a clock the test
@@ -24,6 +29,9 @@ js-sys.workspace = true
 sqlite-wasm-rs = { workspace = true, features = ["wasm-bindgen"] }
 sqlite-wasm-vfs = { workspace = true, features = ["sahpool"] }
 rsqlite-vfs.workspace = true
+# The encrypting layer's nonces through `crypto.getRandomValues`, in the encryption build only.
+getrandom = { workspace = true, optional = true, features = ["wasm_js"] }
+zeroize = { workspace = true, optional = true }
 
 [lints]
 workspace = true

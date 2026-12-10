@@ -1,6 +1,7 @@
 /**
- * Copies the wasm file and its glue from `src/wasm/` into `dist/wasm/` after the TypeScript
- * build, and prints the package's size, raw and gzipped. Without a wasm build it only warns, unless
+ * Copies the wasm files and their glue from `src/wasm/` into `dist/wasm/` after the TypeScript
+ * build (the default build, and the encryption build in `encryption/`), and prints the package's
+ * size, raw and gzipped, and each wasm build's. Without a wasm build it only warns, unless
  * `REQUIRE_WASM` is set or `--require` is given (as `prepack` does, so a package is never packed
  * without its wasm file).
  *
@@ -13,7 +14,12 @@ import { gzipSync } from "node:zlib";
 
 const from = fileURLToPath(new URL("../src/wasm/", import.meta.url));
 const dist = fileURLToPath(new URL("../dist/", import.meta.url));
-const files = ["cairndb_wasm.js", "cairndb_wasm_bg.wasm"];
+const files = [
+  "cairndb_wasm.js",
+  "cairndb_wasm_bg.wasm",
+  "encryption/cairndb_wasm.js",
+  "encryption/cairndb_wasm_bg.wasm",
+];
 
 const required = Boolean(process.env.REQUIRE_WASM) || process.argv.includes("--require");
 if (required && !existsSync(join(dist, "node.js"))) {
@@ -28,7 +34,7 @@ if (!files.every((f) => existsSync(join(from, f)))) {
   console.warn("skipped: no wasm build in src/wasm (run `pnpm run build:wasm`)");
   process.exit(0);
 }
-mkdirSync(join(dist, "wasm"), { recursive: true });
+mkdirSync(join(dist, "wasm", "encryption"), { recursive: true });
 for (const file of files) copyFileSync(join(from, file), join(dist, "wasm", file));
 
 /** Every file under `dir`, with its path relative to `dist`. */
@@ -41,8 +47,7 @@ function walk(dir: string): string[] {
 
 let raw = 0;
 let gzip = 0;
-let wasmRaw = 0;
-let wasmGzip = 0;
+const builds: string[] = [];
 for (const path of walk(dist)) {
   if (path.endsWith(".map") || path.endsWith(".d.ts")) continue;
   const bytes = readFileSync(path);
@@ -50,10 +55,10 @@ for (const path of walk(dist)) {
   raw += bytes.length;
   gzip += zipped;
   if (path.endsWith(".wasm")) {
-    wasmRaw += bytes.length;
-    wasmGzip += zipped;
+    const build = path.includes("encryption") ? "encryption" : "default";
+    builds.push(`${build} wasm ${bytes.length} raw, ${zipped} gzipped`);
   }
 }
 console.log(
-  `package size (JavaScript and wasm, without types and source maps): ${raw} bytes raw, ${gzip} gzipped; of which wasm ${wasmRaw} raw, ${wasmGzip} gzipped`,
+  `package size (JavaScript and wasm, without types and source maps): ${raw} bytes raw, ${gzip} gzipped; ${builds.join("; ")}. An app downloads one wasm build.`,
 );

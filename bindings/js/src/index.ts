@@ -13,6 +13,7 @@ export {
   type UpsertOf,
 } from "./collection.ts";
 export { type Collections, Database, type DatabaseEvents } from "./database.ts";
+export type { Encryption } from "./encryption-data.ts";
 export type { MigrationFunction, RuleFunction, RuleInput } from "./engine.ts";
 export {
   CairnDBError,

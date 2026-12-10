@@ -10,7 +10,7 @@ Code is in layers. A layer uses only the layers below it, never one above or bes
 |---|---|---|
 | 0 | **The core**: schemas, records, transactions, the change log, merging, queries, live queries, migrations. Pure logic over SQLite. | `crates/cairndb-core` |
 | 1 | **Add-ons**, one crate each: encryption, sync, direct sync, shared spaces, presence, attachments. Each uses the core, never the reverse. They are listed in order in `scripts/crate-layers.json`, and one may use the add-ons listed before it (sync uses encryption). A crate that add-ons share but that is not an add-on itself, such as the cryptography crate, is listed among them, before its users. The list starts with the first add-on. | `crates/cairndb-<add-on>` |
-| 2 | **The facade** (`cairndb`): the public Rust API, the platform for native programs, and the add-ons, each behind a cargo feature. Encryption at rest on native targets is, for now, the facade's `encryption` module (feature `encryption`): its SQLite file layer and key file handling, over the cryptography crate's sealing; the web's file layer may move it to an add-on crate. | `crates/cairndb` |
+| 2 | **The facade** (`cairndb`): the public Rust API, the platform for native programs, and the add-ons, each behind a cargo feature. Encryption at rest is the facade's `encryption` module (feature `encryption`), the same on native targets and in WebAssembly: its SQLite file layer and key file handling, over the cryptography crate's sealing ([ADR 0011](decisions/0011-encryption.md#2026-12-10-encryption-at-rest-on-the-web)). | `crates/cairndb` |
 | 3 | **Bindings**: thin layers that give another language the facade's API. Each is a Rust crate and a package for its language. | `crates/cairndb-wasm` with `bindings/js`; later Swift and Kotlin |
 | 3 | **The relay's server**: a program that uses the add-on crates; nothing depends on it. | `relay/server`, once it exists |
 | 4 | **Integrations**: helpers for one framework, built on a binding. | `integrations/react` (npm `@cairndb/react`) |
@@ -49,7 +49,7 @@ In JavaScript, the core and SQLite are one WebAssembly file, and an add-on must 
 - An app names the add-ons it uses when it opens a database, and the Worker loads the smallest prebuilt build that holds them. A browser downloads only that build.
 - An app that wants exactly its own set builds the file with the package's build script and gives the package its address.
 
-The package's files still hold every prebuilt build, so a service worker that caches every file of an app would fetch them all; an app that cares uses its own build. The list of prebuilt builds, and this choice, are recorded in an ADR with the first add-on.
+The package's files still hold every prebuilt build, so a service worker that caches every file of an app would fetch them all; an app that cares uses its own build. The list of prebuilt builds, and this choice, are recorded in [ADR 0011](decisions/0011-encryption.md#2026-12-10-encryption-at-rest-on-the-web), with the first add-on: for now the core alone, and the core with encryption at rest, which an app opts into by importing `cairndb/encryption`.
 
 ## 6. A library, not an app
 

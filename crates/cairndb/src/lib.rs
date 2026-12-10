@@ -48,7 +48,7 @@ mod system;
 #[cfg(not(target_family = "wasm"))]
 pub use system::SystemPlatform;
 
-#[cfg(all(feature = "encryption", not(target_family = "wasm")))]
+#[cfg(feature = "encryption")]
 pub mod encryption;
 pub use cairndb_core::{FileLayer, LayerSettings};
 

@@ -29,32 +29,62 @@
  * the delete is given up. The leader deletes the files through the core, then removes the
  * database's OPFS directory. A database that is not open is deleted by a Worker of its own
  * (`kind: "delete"`), which takes the database's lock only if it is free.
+ *
+ * **Encryption.** With `encryption`, the Worker loads the encryption build instead of the default
+ * one. A challenge slot is answered by the page, which holds the app's answer function: the
+ * leader asks the page (`challenges`) before it opens the database, and opens with the answers
+ * the page sends back (`answers`). The copies that turn encryption on or off and change the key
+ * run in a Worker of their own (`kind: "changeFiles"`), for a database no tab has open.
  */
 
+import type { Asked, EncryptionData, EncryptionWire } from "./encryption-data.ts";
 import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { type ErrorData, toErrorData } from "./errors.ts";
 import { Handover } from "./handover.ts";
-import type { ConnectOptions, DeleteOptions, EngineEvent, Request } from "./protocol.ts";
+import type {
+  ChangeFilesOptions,
+  ConnectOptions,
+  DeleteOptions,
+  EngineEvent,
+  Request,
+} from "./protocol.ts";
 import { importGlue, type WasmModule, wasmFileUrl } from "./wasm.ts";
 
 /** What the page sends this Worker. */
 export type ToWorker =
   | {
       kind: "init";
-      options: Omit<ConnectOptions, "rules" | "migrations"> & {
+      options: Omit<ConnectOptions, "rules" | "migrations" | "encryption"> & {
         rules?: string | undefined;
         migrations?: string | undefined;
+        encryption?: EncryptionData | undefined;
       };
     }
   | { kind: "request"; id: number; request: Request }
   | { kind: "close"; id: number }
-  | { kind: "delete"; options: DeleteOptions };
+  | { kind: "delete"; options: DeleteOptions }
+  | {
+      kind: "changeFiles";
+      options: Omit<ChangeFilesOptions, "from" | "to"> & {
+        from?: EncryptionData | undefined;
+        to?: EncryptionData | undefined;
+      };
+    }
+  /** The page's answers to `challenges` number `id`: the options to open or copy with. */
+  | { kind: "answers"; id: number; wire: EncryptionWire }
+  | { kind: "answers"; id: number; error: ErrorData };
 
 /** What this Worker sends the page. */
 export type FromWorker =
   | { kind: "ready" }
   | { kind: "deleted" }
+  | { kind: "changed" }
   | { kind: "failed"; error: ErrorData }
+  /**
+   * Challenges for the page to answer: before the database opens (`open`), or for the database
+   * a copy reads (`from`) or makes (`to`).
+   */
+  | { kind: "challenges"; id: number; side: "open" | "from" | "to"; asked: Asked }
   | { kind: "response"; id: number; ok: true; value: unknown }
   | { kind: "response"; id: number; ok: false; error: ErrorData }
   | { kind: "event"; event: EngineEvent };
@@ -123,6 +153,38 @@ const watched = new Set<string>();
 
 function post(message: FromWorker): void {
   scope.postMessage(message);
+}
+
+/** The page's answers this Worker waits for, by number. */
+const answersWaited = new Map<
+  number,
+  { resolve: (wire: EncryptionWire) => void; reject: (error: ErrorData) => void }
+>();
+let nextChallenges = 1;
+
+/**
+ * The options to unlock with: `data`'s, or, with a challenge key, the page's answers to the
+ * challenges `ask` gives.
+ */
+function unlockWith(
+  data: EncryptionData,
+  side: "open" | "from" | "to",
+  ask: () => Asked,
+): Promise<EncryptionWire> {
+  if (data.challengeId === undefined) return Promise.resolve(data.wire);
+  const id = nextChallenges++;
+  const asked = ask();
+  return new Promise((resolve, reject) => {
+    answersWaited.set(id, { resolve, reject });
+    post({ kind: "challenges", id, side, asked });
+  });
+}
+
+/** Loads the wasm build: the encryption build if `encryption` is given, the default otherwise. */
+async function loadWasm(encryption: EncryptionData | undefined): Promise<WasmModule> {
+  const module = await importGlue(encryption?.build.glue);
+  await module.default({ module_or_path: encryption?.build.wasm ?? wasmFileUrl });
+  return module;
 }
 
 /**
@@ -460,6 +522,13 @@ function onPeer(message: Peer): void {
 async function lead(): Promise<void> {
   const memory = options.storage === "memory";
   if (!memory) await wasm.installOpfs(`cairndb/${options.name}`);
+  const unlock = options.encryption;
+  const encryption = unlock
+    ? await unlockWith(unlock, "open", () =>
+        // biome-ignore lint/style/noNonNullAssertion: the encryption build has it
+        wasm.encryptionChallenges!(DATABASE_FILE, unlock.challengeId ?? new Uint8Array()),
+      )
+    : undefined;
   engine = new Engine(
     (config) => new wasm.Db(config),
     {
@@ -472,6 +541,7 @@ async function lead(): Promise<void> {
       migrations,
       functionsBuild: options.functionsBuild,
       log: options.log,
+      encryption,
     },
     emit,
     () => {
@@ -519,8 +589,7 @@ async function lead(): Promise<void> {
 
 async function init(message: ToWorker & { kind: "init" }): Promise<void> {
   options = message.options;
-  wasm = await importGlue();
-  await wasm.default({ module_or_path: wasmFileUrl });
+  wasm = await loadWasm(options.encryption);
   // Before anything is named after it: the database's OPFS directory, its locks and channel.
   wasm.checkDatabaseName(options.name);
   if (options.rules) {
@@ -579,8 +648,7 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
 
 /** Deletes a database no tab has open: with its lock, if the lock is free. */
 async function deleteClosed(target: DeleteOptions): Promise<void> {
-  wasm = await importGlue();
-  await wasm.default({ module_or_path: wasmFileUrl });
+  wasm = await loadWasm(undefined);
   wasm.checkDatabaseName(target.name);
   if (target.storage === "memory") return;
   await navigator.locks.request(
@@ -595,6 +663,46 @@ async function deleteClosed(target: DeleteOptions): Promise<void> {
         releaseFiles();
       }
       await removeDirectory(target.name);
+    },
+  );
+}
+
+/** Turns encryption on or off, or changes the key, of a database no tab has open. */
+async function changeClosed(
+  target: (ToWorker & { kind: "changeFiles" })["options"],
+): Promise<void> {
+  const { location, change, from, to } = target;
+  wasm = await loadWasm(from ?? to);
+  wasm.checkDatabaseName(location.name);
+  if (location.storage === "memory") {
+    throw { code: "invalidValue", message: "a database in memory has no files to change" };
+  }
+  await navigator.locks.request(
+    `cairndb:${location.name}`,
+    { ifAvailable: true },
+    async (lock: Lock | null) => {
+      if (!lock) throw { code: "databaseLocked", message: "the database is open in a tab" };
+      await wasm.installOpfs(`cairndb/${location.name}`);
+      try {
+        // biome-ignore-start lint/style/noNonNullAssertion: the encryption build has these
+        const current = from
+          ? await unlockWith(from, "from", () =>
+              wasm.encryptionChallenges!(DATABASE_FILE, from.challengeId ?? new Uint8Array()),
+            )
+          : undefined;
+        const next = to ? await unlockWith(to, "to", () => wasm.newFileChallenge!()) : undefined;
+        if (change === "encrypt" && next) wasm.encryptDatabaseFile!(DATABASE_FILE, next);
+        else if (change === "decrypt" && current) {
+          wasm.decryptDatabaseFile!(DATABASE_FILE, current);
+        } else if (change === "changeKey" && current && next) {
+          wasm.changeFileKey!(DATABASE_FILE, current, next);
+        } else {
+          throw { code: "invalidValue", message: `${change} needs other encryption options` };
+        }
+        // biome-ignore-end lint/style/noNonNullAssertion: the encryption build has these
+      } finally {
+        releaseFiles();
+      }
     },
   );
 }
@@ -645,5 +753,18 @@ scope.onmessage = (event: MessageEvent<ToWorker>) => {
         (error: unknown) => post({ kind: "failed", error: toErrorData(error) }),
       );
       return;
+    case "changeFiles":
+      changeClosed(message.options).then(
+        () => post({ kind: "changed" }),
+        (error: unknown) => post({ kind: "failed", error: toErrorData(error) }),
+      );
+      return;
+    case "answers": {
+      const waiting = answersWaited.get(message.id);
+      answersWaited.delete(message.id);
+      if ("error" in message) waiting?.reject(message.error);
+      else waiting?.resolve(message.wire);
+      return;
+    }
   }
 };

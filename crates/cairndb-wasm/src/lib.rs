@@ -16,6 +16,9 @@
 //! callback, and the JavaScript functions the core calls (custom merge rules, migration
 //! functions, the logger) report a thrown exception as an error value, never as a panic.
 //!
+//! Built with the cargo feature `encryption`, it also holds encryption at rest (the `encryption`
+//! module): the package's second build, loaded only by apps that import `cairndb/encryption`.
+//!
 //! On targets other than `wasm32-unknown-unknown` the crate is empty.
 
 #![cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -23,8 +26,11 @@
 mod callbacks;
 mod convert;
 mod database;
+#[cfg(feature = "encryption")]
+mod encryption;
 mod errors;
 mod events;
+mod files;
 mod nodefs;
 mod ops;
 mod platform;
@@ -35,6 +41,14 @@ pub use database::WasmDatabase;
 pub use storage::{install_nodefs, install_opfs, opfs_capacity};
 
 use wasm_bindgen::prelude::wasm_bindgen;
+
+/// Whether this build holds encryption at rest: the package's encryption build does, its default
+/// build does not.
+#[wasm_bindgen(js_name = hasEncryption)]
+#[must_use]
+pub fn has_encryption() -> bool {
+    cfg!(feature = "encryption")
+}
 
 /// The version of this crate, shared by every CairnDB crate and package.
 #[wasm_bindgen]

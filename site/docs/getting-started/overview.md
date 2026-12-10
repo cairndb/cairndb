@@ -8,7 +8,7 @@ slug: /
 CairnDB is a database that lives **on the device**. Your app reads and writes records locally, so it is fast and keeps working with no network. CairnDB is built so that devices can later exchange their changes and **merge them by themselves**, field by field, with no server deciding.
 
 :::info CairnDB is in alpha
-The first alpha, `0.1.0-alpha.1` (not yet published on npm), is the **local database** for JavaScript and TypeScript, in browsers and Node, with React hooks. Sync between devices, encryption, sharing and the other platforms are **planned**: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md). Expect breaking changes between alphas.
+The first alpha, `0.1.0-alpha.1` (not yet published on npm), is the **local database** for JavaScript and TypeScript, in browsers and Node, with React hooks. [Encryption at rest](../encryption-at-rest.md) is built for the next alpha. Sync between devices, end-to-end encryption, sharing and the other platforms are **planned**: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md). Expect breaking changes between alphas.
 :::
 
 ## What you get today

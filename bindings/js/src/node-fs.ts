@@ -13,11 +13,12 @@ import {
   lstatSync,
   openSync,
   readSync,
+  renameSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /**
  * What `write`, `truncate`, `sync` and `unlink` return: done, failed, or failed because the disk
@@ -139,6 +140,31 @@ export const nodeFs = {
     } catch (error) {
       return (error as NodeJS.ErrnoException).code === "ENOENT" ? FS_OK : FS_FAILED;
     }
+  },
+  /**
+   * Renames a file, replacing the target, then syncs the folder: done or failed. Node cannot
+   * open a folder to sync it on Windows, so there the rename is left to the file system's own
+   * journal.
+   */
+  rename(from: string, to: string): number {
+    try {
+      renameSync(from, to);
+    } catch {
+      return FS_FAILED;
+    }
+    if (process.platform !== "win32") {
+      try {
+        const fd = openSync(dirname(to), "r");
+        try {
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+      } catch {
+        return FS_FAILED;
+      }
+    }
+    return FS_OK;
   },
   tempPath(n: number): string {
     return join(tmpdir(), `cairndb-${process.pid}-${n}-${randomBytes(6).toString("hex")}`);

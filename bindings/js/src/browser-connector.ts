@@ -4,8 +4,10 @@
  * forward to it.
  */
 
-import { type ErrorData, InvalidValueError } from "./errors.ts";
+import { answerChallenges, type EncryptionParts } from "./encryption-data.ts";
+import { type ErrorData, InvalidValueError, toErrorData } from "./errors.ts";
 import type {
+  ChangeFilesOptions,
   Connection,
   ConnectOptions,
   Connector,
@@ -17,7 +19,7 @@ import type { FromWorker, ToWorker } from "./worker.ts";
 /** Opens databases in a dedicated Worker per database. */
 export const browserConnector: Connector = {
   async connect(options: ConnectOptions): Promise<Connection> {
-    const { rules, migrations, ...rest } = options;
+    const { rules, migrations, encryption, ...rest } = options;
     for (const [name, given] of [
       ["rules", rules],
       ["migrations", migrations],
@@ -49,6 +51,10 @@ export const browserConnector: Connector = {
           ready?.resolve();
           return;
         case "deleted":
+        case "changed":
+          return;
+        case "challenges":
+          if (encryption) answer(worker, message, () => encryption);
           return;
         case "failed":
           ready?.reject(message.error);
@@ -93,6 +99,7 @@ export const browserConnector: Connector = {
           kind: "init",
           options: {
             ...rest,
+            encryption: encryption?.data,
             // A relative URL is the page's, not the Worker's.
             rules: rules === undefined ? undefined : new URL(rules as string, location.href).href,
             migrations:
@@ -130,6 +137,34 @@ export const browserConnector: Connector = {
     };
   },
 
+  async changeFiles({ location, change, from, to }: ChangeFilesOptions): Promise<void> {
+    refuseFileStorage(location.storage);
+    const worker = new Worker(new URL("./worker.js", import.meta.url), {
+      type: "module",
+      name: `cairndb:${String(location.name)}:change`,
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        worker.onmessage = (event: MessageEvent<FromWorker>) => {
+          const message = event.data;
+          if (message.kind === "changed") resolve();
+          else if (message.kind === "failed") reject(message.error);
+          else if (message.kind === "challenges") {
+            answer(worker, message, () => (message.side === "from" ? from : to));
+          }
+        };
+        worker.onerror = (event) =>
+          reject({ code: "storage", message: `the database's Worker failed: ${event.message}` });
+        worker.postMessage({
+          kind: "changeFiles",
+          options: { location, change, from: from?.data, to: to?.data },
+        } satisfies ToWorker);
+      });
+    } finally {
+      worker.terminate();
+    }
+  },
+
   async deleteDatabase(options: DeleteOptions): Promise<void> {
     refuseFileStorage(options.storage);
     // The Worker checks the name, even for a database in memory, which is gone once closed.
@@ -152,6 +187,30 @@ export const browserConnector: Connector = {
     }
   },
 };
+
+/**
+ * Answers the Worker's challenges with the app's function, in this thread, where a passkey
+ * prompt can show; a failure goes back to the Worker, which fails the open or copy with it.
+ */
+function answer(
+  worker: Worker,
+  message: FromWorker & { kind: "challenges" },
+  parts: () => EncryptionParts | undefined,
+): void {
+  const given = parts();
+  const answered = given
+    ? answerChallenges(given, message.asked)
+    : Promise.reject({ code: "invalidValue", message: "no encryption to answer with" });
+  answered.then(
+    (wire) => worker.postMessage({ kind: "answers", id: message.id, wire } satisfies ToWorker),
+    (error: unknown) =>
+      worker.postMessage({
+        kind: "answers",
+        id: message.id,
+        error: toErrorData(error),
+      } satisfies ToWorker),
+  );
+}
 
 /** @throws {InvalidValueError} for `storage: "file"`, which only Node has. */
 function refuseFileStorage(storage: string | undefined): void {

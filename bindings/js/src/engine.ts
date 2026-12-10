@@ -5,6 +5,7 @@
  * that subscribed.
  */
 
+import type { EncryptionWire } from "./encryption-data.ts";
 import type { ErrorData } from "./errors.ts";
 import type { EngineEvent, LogLevel, QueryOptions, Request, VersionData } from "./protocol.ts";
 
@@ -53,6 +54,8 @@ export interface WasmOpenConfig {
   log?: { level: LogLevel; recordData: boolean } | undefined;
   /** Told log entries and migration progress as they happen, even while opening. */
   notify?: ((event: EngineEvent) => void) | undefined;
+  /** Encryption at rest, with any challenge answered; the encryption build only. */
+  encryption?: EncryptionWire | undefined;
 }
 
 /**

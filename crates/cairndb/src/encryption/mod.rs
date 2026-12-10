@@ -29,6 +29,10 @@
 //! [`decrypt_database_file`] and [`change_file_key`] change a closed database's files by copying
 //! them (section 5.8).
 //!
+//! A challenge slot (a passkey, or a key the platform keeps and never hands out) is answered
+//! before the open, since the answer may take a prompt or a wait: [`challenges`] lists the
+//! challenges to answer, and [`Unlock::challenge`] gives the answers.
+//!
 //! - [`key_file`]: the key file through the platform.
 //! - [`vfs`]: the encrypting layer, a SQLite file system.
 //! - [`copy`]: turning encryption on or off, and changing the file key.
@@ -88,6 +92,138 @@ pub(crate) enum Way {
         identifier: Vec<u8>,
         store: Arc<dyn KeyStore>,
     },
+    /// A key the platform keeps, which answered these challenges: a challenge slot (kind 3)
+    /// with this identifier.
+    Challenge {
+        identifier: Vec<u8>,
+        answers: Vec<Answer>,
+    },
+}
+
+/// A key's answer to one challenge of a challenge slot (`spec/encryption.md` section 5.1, kind
+/// 3): 32 bytes, such as a passkey's PRF output with the challenge as its salt.
+pub struct Answer {
+    challenge: [u8; 32],
+    answer: Key,
+}
+
+impl Answer {
+    /// The answer `answer` to `challenge`, one that [`challenges`] listed.
+    #[must_use]
+    pub fn new(challenge: [u8; 32], answer: Key) -> Self {
+        Self { challenge, answer }
+    }
+}
+
+/// The file id and challenge slot id a new database will have, fixed before it is made so
+/// that its challenge can be answered first ([`Challenges::new_file`]). Neither is secret: both
+/// are written in the clear in the key file. Use each one for one database only: the file id
+/// is what keeps two databases' pages apart (section 5.1). It is used only with a challenge
+/// way; a key file without one gets a random file id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewFile {
+    file_id: [u8; 16],
+    slot_id: [u8; 8],
+}
+
+impl NewFile {
+    /// A new file with this file id and challenge slot id, as [`NewFile::file_id`] and
+    /// [`NewFile::slot_id`] gave them.
+    #[must_use]
+    pub fn from_parts(file_id: [u8; 16], slot_id: [u8; 8]) -> Self {
+        Self { file_id, slot_id }
+    }
+
+    /// Draws a new file's file id and challenge slot id from the platform's random source.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the platform has no random bytes to give.
+    pub fn generate(platform: &dyn Platform) -> Result<Self> {
+        let mut new = Self {
+            file_id: [0; 16],
+            slot_id: [0; 8],
+        };
+        platform.fill_random(&mut new.file_id)?;
+        platform.fill_random(&mut new.slot_id)?;
+        Ok(new)
+    }
+
+    /// The new key file's file id.
+    #[must_use]
+    pub fn file_id(&self) -> [u8; 16] {
+        self.file_id
+    }
+
+    /// The new challenge slot's id.
+    #[must_use]
+    pub fn slot_id(&self) -> [u8; 8] {
+        self.slot_id
+    }
+
+    /// The challenge of the new challenge slot.
+    #[must_use]
+    pub fn challenge(&self) -> [u8; 32] {
+        cairndb_crypto::slot_challenge(&self.file_id, &self.slot_id)
+    }
+}
+
+/// The challenges a challenge way must answer before a database opens ([`challenges`]).
+#[derive(Debug)]
+pub struct Challenges {
+    /// The challenges, the newest copy's first; each is answered with [`Answer`].
+    pub challenges: Vec<[u8; 32]>,
+    /// For a database not made yet: the file id and slot id the challenge was computed from,
+    /// for [`Encryption::with_new_file`].
+    pub new_file: Option<NewFile>,
+}
+
+/// The challenges to answer before opening the database file at `path` with a challenge way
+/// whose identifier is `identifier` (`spec/encryption.md` section 5.2). For a database that
+/// exists, those of its key file's challenge slots with that identifier (none if it has no key
+/// file: opening then says why). For one not made yet, the challenge of a new slot, with the
+/// [`NewFile`] to give [`Encryption::with_new_file`]. A change of the files that a stop
+/// interrupted is finished first, as opening does (section 5.8), so that the challenges are
+/// those of the key file the open will read.
+///
+/// # Errors
+///
+/// `databaseLocked` when the database is open; `storage` when the files cannot be read or the
+/// key file is not readable, or an interrupted change cannot be finished; `formatTooNew` or
+/// `unsupportedSuite` for a key file this version cannot read.
+pub fn challenges(path: &Path, platform: &dyn Platform, identifier: &[u8]) -> Result<Challenges> {
+    {
+        let _lock = platform.lock_file(&cairndb_core::FileChange::lock_file(path))?;
+        cairndb_core::FileChange::finish_interrupted(path, platform)?;
+    }
+    let no_database = platform
+        .read_file(path, 1)?
+        .is_none_or(|bytes| bytes.is_empty());
+    if no_database {
+        let new_file = NewFile::generate(platform)?;
+        return Ok(Challenges {
+            challenges: vec![new_file.challenge()],
+            new_file: Some(new_file),
+        });
+    }
+    let mut challenges = Vec::new();
+    if let Some(read) = key_file::read(platform, &key_file::key_path(path))? {
+        for slot in read.slots() {
+            if slot.kind() == cairndb_crypto::SlotKind::Challenge
+                && slot.identifier() == Some(identifier)
+            {
+                for challenge in read.challenges(slot.id()) {
+                    if !challenges.contains(&challenge) {
+                        challenges.push(challenge);
+                    }
+                }
+            }
+        }
+    }
+    Ok(Challenges {
+        challenges,
+        new_file: None,
+    })
 }
 
 impl Unlock {
@@ -119,6 +255,18 @@ impl Unlock {
         })
     }
 
+    /// A key the platform keeps and never hands out (the web's non-extractable key, a passkey's
+    /// PRF): a challenge slot (kind 3) with `identifier` (at most 1,024 bytes, possibly empty,
+    /// such as a passkey's credential id). `answers` are the key's answers to the challenges
+    /// [`challenges`] listed; a new database also needs [`Encryption::with_new_file`].
+    #[must_use]
+    pub fn challenge(identifier: impl Into<Vec<u8>>, answers: Vec<Answer>) -> Self {
+        Self(Way::Challenge {
+            identifier: identifier.into(),
+            answers,
+        })
+    }
+
     /// The file key itself, which the app keeps; no key slot holds it. A new database takes it
     /// as its file key.
     #[must_use]
@@ -134,6 +282,7 @@ impl std::fmt::Debug for Unlock {
             Way::AppKey { .. } => "Unlock::AppKey(..)",
             Way::Passphrase(_) => "Unlock::Passphrase(..)",
             Way::KeyStore { .. } => "Unlock::KeyStore(..)",
+            Way::Challenge { .. } => "Unlock::Challenge(..)",
         })
     }
 }
@@ -144,6 +293,7 @@ impl std::fmt::Debug for Unlock {
 pub struct Encryption {
     ways: Vec<Way>,
     passphrase_cost: PassphraseCost,
+    new_file: Option<NewFile>,
     open: Option<OpenFile>,
     log: Vec<(&'static str, String)>,
 }
@@ -163,6 +313,7 @@ impl Encryption {
         Self {
             ways: vec![unlock.0],
             passphrase_cost: PassphraseCost::MINIMUM,
+            new_file: None,
             open: None,
             log: Vec::new(),
         }
@@ -186,6 +337,15 @@ impl Encryption {
         self
     }
 
+    /// The file id and challenge slot id of a database this makes, from [`challenges`] (or
+    /// [`NewFile::generate`] for the target of a copy), so that the challenge answered is the
+    /// new slot's. Needed only with a challenge way, when the database is made.
+    #[must_use]
+    pub fn with_new_file(mut self, new_file: NewFile) -> Self {
+        self.new_file = Some(new_file);
+        self
+    }
+
     /// Reads the key file of the database file at `path` and unlocks it, creating both when
     /// there is no database yet (sections 5.2 and 5.7).
     fn unlock_or_create(
@@ -203,6 +363,7 @@ impl Encryption {
                 key_path,
                 &self.ways,
                 self.passphrase_cost,
+                self.new_file.as_ref(),
                 key_file::NEW_PAGE_SIZE,
             )
         };

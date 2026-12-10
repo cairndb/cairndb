@@ -6,37 +6,61 @@
  * `lock-file.ts`) refuses a second opening, in this process or another, with `databaseLocked`.
  * Each database's write-number record is kept in a per-user folder (`deviceFolder`), away from
  * the database file.
+ *
+ * An encrypted database is opened through the encryption build, loaded only when the app gives
+ * `encryption` (from `cairndb/encryption`); a challenge is answered here, in the app's process,
+ * before the database opens.
  */
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import {
+  type Asked,
+  answerChallenges,
+  type EncryptionBuild,
+  type EncryptionParts,
+  type EncryptionWire,
+} from "./encryption-data.ts";
 import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { InvalidValueError, StorageError } from "./errors.ts";
 import { type HeldLock, takeLock } from "./lock-file.ts";
 import { FS_OK, nodeFs } from "./node-fs.ts";
 import type {
+  ChangeFilesOptions,
   Connection,
   ConnectOptions,
   Connector,
   DeleteOptions,
   EngineEvent,
 } from "./protocol.ts";
-import { importGlue, type WasmModule, wasmFileUrl } from "./wasm.ts";
+import { importGlue, type WasmModule, wasmFileUrl, wasmGlueUrl } from "./wasm.ts";
 
-let wasm: WasmModule | undefined;
+/** The wasm builds loaded in this process, by the address of their glue. */
+const loaded = new Map<string, WasmModule>();
 
-/** Loads the wasm file once per process and installs the file system. */
-async function loadWasm(): Promise<WasmModule> {
-  if (!wasm) {
-    const module = await importGlue();
-    module.initSync({ module: readFileSync(wasmFileUrl) });
+/**
+ * Loads a wasm build once per process and installs the file system: the default build, or the
+ * encryption build at `build`.
+ */
+async function loadWasm(build?: EncryptionBuild): Promise<WasmModule> {
+  const glue = build?.glue ?? wasmGlueUrl.href;
+  let module = loaded.get(glue);
+  if (!module) {
+    module = await importGlue(glue);
+    module.initSync({ module: readFileSync(build ? new URL(build.wasm) : wasmFileUrl) });
     (globalThis as Record<string, unknown>).__cairndbNodeFs = nodeFs;
     module.installNodefs();
-    wasm = module;
+    loaded.set(glue, module);
   }
-  return wasm;
+  return module;
+}
+
+/** The challenges `parts` answers before the database at `path` opens; none without a key. */
+function asked(module: WasmModule, parts: EncryptionParts, path: string): Asked {
+  if (!parts.answer || !module.encryptionChallenges) return { challenges: [] };
+  return module.encryptionChallenges(path, parts.data.challengeId ?? new Uint8Array());
 }
 
 /** The default folder for write-number records: a per-user state folder. */
@@ -147,7 +171,7 @@ function realPath(absolute: string): string {
 /** Opens databases in this process. */
 export const nodeConnector: Connector = {
   async connect(options: ConnectOptions): Promise<Connection> {
-    const module = await loadWasm();
+    const module = await loadWasm(options.encryption?.data.build);
     // Before anything is made for the database: its lock file and write-number record.
     module.checkDatabaseName(options.name);
     const rules = await loadFunctions<RuleFunction>(options.rules, "rules");
@@ -160,6 +184,16 @@ export const nodeConnector: Connector = {
       mkdirSync(folder, { recursive: true });
       recordPath = recordFile(path, folder);
       lock = await takeLock(path);
+    }
+    let encryption: EncryptionWire | undefined;
+    try {
+      encryption =
+        options.encryption && path !== undefined
+          ? await answerChallenges(options.encryption, asked(module, options.encryption, path))
+          : undefined;
+    } catch (error) {
+      lock?.release();
+      throw error;
     }
     let listener: (event: EngineEvent) => void = () => {};
     const pending: EngineEvent[] = [];
@@ -175,6 +209,7 @@ export const nodeConnector: Connector = {
         migrations,
         functionsBuild: options.functionsBuild,
         log: options.log,
+        encryption,
       },
       (_session, event) => pending.push(event),
       () => {
@@ -224,6 +259,33 @@ export const nodeConnector: Connector = {
         }
       },
     };
+  },
+
+  async changeFiles({ location, change, from, to }: ChangeFilesOptions): Promise<void> {
+    const build = (from ?? to)?.data.build;
+    const module = await loadWasm(build);
+    module.checkDatabaseName(location.name);
+    const path = filePath(module, location.storage, location.path);
+    if (path === undefined) {
+      throw new InvalidValueError("invalidValue", "a database in memory has no files to change");
+    }
+    const lock = await takeLock(path);
+    try {
+      const { newFileChallenge, encryptDatabaseFile, decryptDatabaseFile, changeFileKey } = module;
+      if (!newFileChallenge || !encryptDatabaseFile || !decryptDatabaseFile || !changeFileKey) {
+        throw new InvalidValueError("invalidValue", "this wasm build has no encryption at rest");
+      }
+      const current = from ? await answerChallenges(from, asked(module, from, path)) : undefined;
+      const next = to
+        ? await answerChallenges(to, to.answer ? newFileChallenge() : { challenges: [] })
+        : undefined;
+      if (change === "encrypt" && next) encryptDatabaseFile(path, next);
+      else if (change === "decrypt" && current) decryptDatabaseFile(path, current);
+      else if (change === "changeKey" && current && next) changeFileKey(path, current, next);
+      else throw new InvalidValueError("invalidValue", `${change} needs other encryption options`);
+    } finally {
+      lock.release();
+    }
   },
 
   async deleteDatabase(options: DeleteOptions): Promise<void> {

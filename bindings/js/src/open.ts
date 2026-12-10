@@ -4,6 +4,7 @@
  */
 
 import { Database, type DatabaseEvents } from "./database.ts";
+import { type Encryption, encryptionParts } from "./encryption-data.ts";
 import { InvalidValueError, typed } from "./errors.ts";
 import { internal } from "./internals.ts";
 import { checkLogOptions, type LogOptions } from "./log.ts";
@@ -77,6 +78,13 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput> 
   /** A log callback (`spec/data-model.md` section 13). Without it, nothing is logged. */
   log?: LogOptions;
   /**
+   * Encryption at rest: the database file is sealed page by page, with a key kept in a key file
+   * beside it that the ways given unlock. Make it with the `encryption` function of
+   * `cairndb/encryption`, whose import loads the build of CairnDB that encrypts. A database in
+   * memory is never encrypted.
+   */
+  encryption?: Encryption;
+  /**
    * Event listeners, connected before the database opens, so that events of opening are not
    * missed: `migrationProgress` while a move translates, `migrationFailed`, `quarantine`.
    * {@link Database.on} adds more later.
@@ -107,6 +115,14 @@ export async function openDatabase<const C extends CollectionsInput>(
     throw new InvalidValueError("invalidValue", "give `collections` or `schemas`, not both");
   }
   const storage = options.storage ?? (options.path !== undefined ? "file" : defaultStorage);
+  const encryption =
+    options.encryption === undefined ? undefined : encryptionParts(options.encryption);
+  if (encryption && storage === "memory") {
+    throw new InvalidValueError(
+      "invalidValue",
+      "a database in memory is never written to disk, so it is not encrypted: give a file or OPFS storage, or leave out `encryption`",
+    );
+  }
   const rules =
     options.rules instanceof URL
       ? options.rules.href
@@ -128,6 +144,7 @@ export async function openDatabase<const C extends CollectionsInput>(
       log: log ? { level: log.level ?? "info", recordData: log.recordData ?? false } : undefined,
       development: options.development ?? false,
       test,
+      encryption,
     })
     .catch(typed);
   const db = Database[internal](

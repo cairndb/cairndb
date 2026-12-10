@@ -1,0 +1,83 @@
+---
+title: Encryption at rest
+---
+
+# Encryption at rest
+
+Available from the alpha after `0.1.0-alpha.1`, in browsers and Node.
+
+**Encryption at rest** keeps a database's file unreadable to anyone who copies it without its secret: a stolen laptop's disk, a backup, or another program that reads the browser profile. Use it when your records hold data that must not be read from the disk.
+
+:::warning Not reviewed yet
+
+The encryption has **not been reviewed by an outside security expert**, and no review is planned for now. Its [specification](https://github.com/cairndb/cairndb/blob/main/spec/encryption.md), its [test vectors](https://github.com/cairndb/cairndb/tree/main/spec/vectors/encryption) and the code are public, for anyone to check, and the vectors were checked by a second implementation built on other libraries. Weigh that before you rely on it.
+
+:::
+
+## Encrypt a database
+
+```ts file=samples/run/encryption.ts region=open
+```
+
+Import `encryption` from `cairndb/encryption` and give its result as the `encryption` option of `createDatabase`. The first time, CairnDB creates the database encrypted, and a small **key file** beside it (`shop.cairndb-key` in Node), which holds the database's key locked under your secret. After that, the same option opens it. Every page of the database file is encrypted before it is written, so the records, their history and the schema never reach the disk in the clear (a database encrypted later is another case: see Limits).
+
+Encryption is a separate part of the package. An app that never imports `cairndb/encryption` does not download it: its code adds about 110 KB (gzipped) to what a browser loads.
+
+## Unlock with a key
+
+```ts file=samples/run/encryption.ts region=key
+```
+
+A **key** is 32 random bytes that your app keeps elsewhere, for example in the system's key store or on your server. Opening with a key is fast. `keyId` is a name for the key, stored in the clear in the key file, so your app can tell its keys apart; give the same `keyId` every time, since another one fails with [`wrongKey`](generated/errors.md#wrong-key).
+
+## Unlock with a key that stays on the device
+
+```ts file=samples/types/encryption.ts region=challenge
+```
+
+A **challenge** is 32 bytes that CairnDB gives a key that never leaves the device; the key's answer unlocks the database. Your `answer` function gives back 32 bytes that only that key can make from the challenge, the same each time: for example a passkey's PRF output (the WebAuthn PRF extension, with the challenge as its input), or an HMAC-SHA-256 of the challenge made with a browser key your app cannot read. A passkey's signature does not work: it differs each time. In a browser, `answer` runs on your page, so it can show a prompt, before the database opens. `id` names the key and is stored in the clear in the key file. If `answer` throws, or gives back anything but 32 bytes, the open fails with [`keyUnavailable`](generated/errors.md#key-unavailable).
+
+## Change the secret, or turn encryption on or off
+
+```ts file=samples/run/encryption.ts region=copies
+```
+
+`encryptDatabase`, `decryptDatabase` and `changeEncryptionKey` make an encrypted or plain copy of the database and then put it in its place, so a crash or a closed tab in the middle leaves the database whole, under the old secret or the new one. Use `encryptDatabase` to turn encryption on for a database that already has records. `changeEncryptionKey` encrypts the database under a new key, and only the ways given in its third argument open it afterwards: give your backup way there too. In a browser, give only the `name`.
+
+They need the database closed in every tab or process, or they fail with [`databaseLocked`](generated/errors.md#database-locked). A wrong current secret fails with [`wrongKey`](generated/errors.md#wrong-key) and changes nothing:
+
+```ts file=samples/run/encryption.ts region=wrong
+```
+
+## Options
+
+The options of `encryption()`. Give at least one of `key`, `passphrase` and `challenge`. A new database's key file can be unlocked by each one you give (for example a passphrase, and a key kept as a backup); an existing one opens with any of them that its key file has. If a challenge's `answer` fails, the key or passphrase you gave is tried instead.
+
+| Name | Type | Default | What it does |
+|---|---|---|---|
+| `key` | `Uint8Array` of 32 bytes | none | Unlocks with a key your app keeps. |
+| `keyId` | string, at most 1,024 bytes | `""` | A name for `key`, stored in the clear. Give the same one every time. |
+| `passphrase` | string, not empty | none | Unlocks with a passphrase a person types. CairnDB makes a key from it slowly (Argon2id), so guessing passphrases is costly: at the default cost, opening takes about a second and 64 MiB of memory. |
+| `passphraseCost` | `{ memory, passes, lanes }` | `{ memory: 65536, passes: 3, lanes: 1 }` (64 MiB) | How costly that is, used when a key file is made (by the first open, or by `encryptDatabase` and `changeEncryptionKey`): memory in KiB, from 64 MiB to 1 GiB; passes from 3 to 64; lanes from 1 to 16. A higher cost makes guessing slower, and opening too. Outside these limits is refused with [`invalidValue`](generated/errors.md#invalid-value). |
+| `challenge` | `{ id?, answer }` | none | Unlocks with a key that stays on the device: `answer(challenge)` gives back 32 bytes. `id` (a string or bytes, default empty) is stored in the clear. |
+
+## Limits
+
+- **A lost secret is lost data.** CairnDB keeps no copy of your key or passphrase, and nothing can open the database without one. Keep a second way to unlock, or an [export](core/export-import.md), somewhere safe.
+- A wrong secret fails with [`wrongKey`](generated/errors.md#wrong-key). An encrypted database opened without the `encryption` option, or without its key file, fails with [`invalidValue`](generated/errors.md#invalid-value).
+- Giving `encryption` to a database that already exists unencrypted fails with `invalidValue`: encrypt it first with `encryptDatabase`.
+- In a browser, every tab must give the same `encryption`. Only the tab that holds the database checks its secret; another tab's secret is checked when it takes over. With a challenge, the tab that takes over asks its `answer` function, though it may be in the background, where a passkey prompt may be refused: give a key or passphrase too, or open the database in one tab.
+- The `encryption` option without the import (an object you wrote yourself) fails with `invalidValue`, naming `cairndb/encryption`.
+- `encryption` with `storage: "memory"` fails with `invalidValue`: a database in memory has no file to protect. Browsers without the private file system (OPFS) that CairnDB stores files in keep databases in memory only, so they cannot open an encrypted one.
+- It protects the file, not the running app: code in your app's process, or on your site's origin, can open the database as your app does.
+- The size of the file, and when it changes, can still be seen.
+- After `encryptDatabase` or `changeEncryptionKey`, the old file's bytes may stay on the disk until the system reuses that space: a plain database's records, or the database under its old key. Encrypt a database before it holds sensitive records, and keep an old secret from those who must not read old copies.
+- To delete an encrypted database, open it with its `encryption` and its `collections` and call `db.deleteDatabase()`, which removes its key file too. `deleteDatabase({ name, ... })` of a closed encrypted database is not supported yet: it fails with `invalidValue` and leaves the files.
+- Native programs in Rust have encryption at rest too; the system key store and recovery words are [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+
+## Learn more
+
+- [Glossary](getting-started/glossary.md): the terms these pages use.
+- [Security](security.md): what CairnDB protects and what it does not.
+- [Encryption, section 5](https://github.com/cairndb/cairndb/blob/main/spec/encryption.md#5-encryption-at-rest): the format of the key file and the encrypted pages, exactly.
+- [ADR 0011](https://github.com/cairndb/cairndb/blob/main/decisions/0011-encryption.md): why the encryption is built this way.

@@ -14,7 +14,7 @@ use cairndb_crypto::{
     WAL_FRAME_HEADER_LENGTH,
 };
 
-use super::Way;
+use super::{NewFile, Way};
 
 /// The page size of a new encrypted database.
 pub(super) const NEW_PAGE_SIZE: u32 = 4096;
@@ -40,13 +40,14 @@ pub(super) fn read(platform: &dyn Platform, key_path: &Path) -> Result<Option<Ke
 
 /// Creates the key file at `key_path` for a new database of `page_size`, with one slot for each
 /// way to unlock it, and returns it unlocked. The file key is the one an app gives with no slot,
-/// or random; the file id is random. The key file is written whole before it gets its name
-/// (section 5.1), before the database file is.
+/// or random; the file id is random, or `new_file`'s when a challenge was answered for it. The
+/// key file is written whole before it gets its name (section 5.1), before the database file is.
 pub(super) fn create(
     platform: &dyn Platform,
     key_path: &Path,
     ways: &[Way],
     cost: PassphraseCost,
+    new_file: Option<&NewFile>,
     page_size: u32,
 ) -> Result<UnlockedKeyFile> {
     let random = PlatformRandom(platform);
@@ -57,13 +58,48 @@ pub(super) fn create(
         Some(key) => key,
         None => random_key(&random)?,
     };
+    let challenge_ways = ways
+        .iter()
+        .filter(|way| matches!(way, Way::Challenge { .. }))
+        .count();
+    // The file id fixed before the open is used only for the challenge it was made for: any
+    // other key file gets a random one (section 5.1).
     let mut file_id = [0u8; 16];
-    random.fill_random(&mut file_id)?;
+    match new_file {
+        Some(new_file) if challenge_ways > 0 => file_id = new_file.file_id(),
+        _ => random.fill_random(&mut file_id)?,
+    }
+    if challenge_ways > 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidValue,
+            "a new database takes one challenge way: give the others once it is made",
+        ));
+    }
     let mut new = NewKeyFile::new(file_key.clone(), file_id, page_size).map_err(key_file_error)?;
     for way in ways {
+        if let Way::Challenge {
+            identifier,
+            answers,
+        } = way
+        {
+            let new_file = new_file.ok_or_else(unanswered)?;
+            let answer = answers
+                .iter()
+                .find(|a| a.challenge == new_file.challenge())
+                .ok_or_else(unanswered)?;
+            new.add_slot(
+                NewSlot::Challenge {
+                    identifier,
+                    answer: &answer.answer,
+                },
+                SlotRandomness::with_slot_id(new_file.slot_id(), &random)?,
+            )
+            .map_err(key_file_error)?;
+            continue;
+        }
         let slot_random = SlotRandomness::generate(&random)?;
         let added = match way {
-            Way::FileKey(_) => continue,
+            Way::FileKey(_) | Way::Challenge { .. } => continue,
             Way::AppKey { identifier, key } => new.add_slot(
                 NewSlot::Key {
                     identifier,
@@ -139,6 +175,20 @@ pub(super) fn unlock(key_file: &KeyFile, ways: &[Way]) -> Result<UnlockedKeyFile
                         slot_id,
                         passphrase,
                     });
+                }
+            }
+            Way::Challenge {
+                identifier,
+                answers,
+            } => {
+                for slot_id in slots(SlotKind::Challenge, Some(identifier)) {
+                    for answer in answers {
+                        tries.push(crypto::Unlock::Challenge {
+                            slot_id,
+                            challenge: answer.challenge,
+                            answer: &answer.answer,
+                        });
+                    }
                 }
             }
             Way::KeyStore { identifier, store } => {
@@ -243,6 +293,15 @@ pub(super) fn key_path(path: &Path) -> std::path::PathBuf {
 /// The reserved bytes per page of an encrypted database, for SQLite.
 pub(super) fn reserved_bytes() -> u8 {
     u8::try_from(PAGE_RESERVED_BYTES).expect("40 fits")
+}
+
+/// The error of a new challenge slot whose challenge was not answered.
+fn unanswered() -> Error {
+    Error::new(
+        ErrorKind::InvalidValue,
+        "a new database's challenge slot needs its challenge answered first: answer the \
+         challenge that `challenges` gives, and give its new file",
+    )
 }
 
 fn random_key(random: &PlatformRandom<'_>) -> Result<Key> {

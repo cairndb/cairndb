@@ -4,6 +4,7 @@
  * in them survives structured cloning: `bigint`, `Uint8Array`, plain objects and arrays.
  */
 
+import type { EncryptionParts } from "./encryption-data.ts";
 import type { ErrorData } from "./errors.ts";
 
 /** One write of a transaction. */
@@ -196,6 +197,21 @@ export interface Connector {
   connect(options: ConnectOptions): Promise<Connection>;
   /** Deletes the database these options name, without opening it. */
   deleteDatabase(options: DeleteOptions): Promise<void>;
+  /**
+   * Turns encryption on or off, or changes the key, of the database these options name, which
+   * must not be open (`spec/encryption.md` section 5.8).
+   */
+  changeFiles?(options: ChangeFilesOptions): Promise<void>;
+}
+
+/** A change of a closed database's files: what `cairndb/encryption`'s copies ask. */
+export interface ChangeFilesOptions {
+  location: DeleteOptions;
+  change: "encrypt" | "decrypt" | "changeKey";
+  /** How the database is unlocked now; none for a plain database. */
+  from?: EncryptionParts | undefined;
+  /** The encryption of the copy; none to make it plain. */
+  to?: EncryptionParts | undefined;
 }
 
 /** What a connector needs to delete a database. */
@@ -222,4 +238,6 @@ export interface ConnectOptions {
   development: boolean;
   /** Test databases: a clock the test sets, and a device id starting with `deviceByte`. */
   test?: { time: number; seed: number; deviceByte: number } | undefined;
+  /** Encryption at rest, from `cairndb/encryption`. */
+  encryption?: EncryptionParts | undefined;
 }

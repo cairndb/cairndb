@@ -10,6 +10,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Change.** One thing a device does to the data: an insert, an update, a delete, an addition to a counter or a set, or resolving a conflict.
 
+**Challenge.** 32 bytes that CairnDB gives a key that stays on the device, such as a passkey; the key's answer unlocks an encrypted database.
+
 **Collection.** A group of records of the same kind, like a table: `products` or `orders`.
 
 **Conflict.** The state of a field that two devices changed to different values at the same time, under the merge rule `keepBoth` (or a custom rule that failed): CairnDB keeps both values until your app chooses one.
@@ -30,6 +32,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Device folder.** In Node, the folder outside the database file where CairnDB keeps a device's write numbers: one per user, unless `deviceFolder` names another.
 
+**Encryption at rest.** Keeping a database's file encrypted on the disk, so that it cannot be read without its secret: a key, a passphrase or a key that stays on the device.
+
 **Event.** A message a database sends your app without being asked, such as `slowQuery` or `migrationFailed`; your app listens with `db.on`.
 
 **Field.** One named value in a record, such as `name` or `price`, with a type.
@@ -44,7 +48,9 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Index.** A sorted list of the values of one or more fields, which lets a query find records without reading the whole collection.
 
-**Key.** The value of a record's primary key field, unique in its collection: `"tea"`.
+**Key.** The value of a record's primary key field, unique in its collection: `"tea"`. On the encryption page, a key also means 32 secret bytes that unlock an encrypted database.
+
+**Key file.** A small file beside an encrypted database (`<path>-key` in Node) that holds the database's key, locked under each secret that may open it.
 
 **Lock file.** In Node, a file beside a database file (`<path>.lock`) that marks it as open in one process.
 
@@ -83,6 +89,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 **Schema.** The description of a collection: its fields, their types and merge rules, its primary key and its indexes.
 
 **Schema version.** A numbered version of all the schemas of a database. Your app adds a new one each time it changes a schema.
+
+**Secret.** What unlocks an encrypted database: a key, a passphrase or a challenge's answer.
 
 **Set.** A list field whose items each appear at most once, changed by adding and removing single items, so that changes from several devices combine.
 

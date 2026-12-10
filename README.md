@@ -25,10 +25,10 @@ Start with storage alone. Encryption, sync, shared spaces, live cursors and coll
 
 ## Private by design (planned)
 
-Encryption is planned for the next phase ([roadmap](ROADMAP.md)). The alpha stores data unencrypted. The encryption design has not been reviewed by an outside security expert; its [specification](spec/encryption.md) and [test vectors](spec/vectors/encryption/) are public, for anyone to check.
+Encryption at rest is built for the next alpha, opt-in through `cairndb/encryption`; the first alpha stores data unencrypted. End-to-end encryption is planned with sync ([roadmap](ROADMAP.md)). The encryption has not been reviewed by an outside security expert; its [specification](spec/encryption.md) and [test vectors](spec/vectors/encryption/) are public, for anyone to check.
 
 - **End-to-end encrypted.** Data will be locked on the device before it is sent. The relay will not be able to read it, and neither will whoever runs the relay.
-- **Encrypted on disk** on desktop and mobile, also planned.
+- **Encrypted on disk:** built for the next alpha in browsers, Node and native Rust programs; mobile is planned.
 - **Your relay or none.** You will be able to run the relay yourself, or let devices sync directly without one.
 
 ## Works offline, merges field by field

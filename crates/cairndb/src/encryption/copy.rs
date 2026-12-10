@@ -198,7 +198,14 @@ fn make_copy(
         return check_integrity(copy);
     };
     // Step 2: a new file key and file id, and the new key file.
-    let unlocked = key_file::create(platform, next_key, &to.ways, to.passphrase_cost, page_size)?;
+    let unlocked = key_file::create(
+        platform,
+        next_key,
+        &to.ways,
+        to.passphrase_cost,
+        to.new_file.as_ref(),
+        page_size,
+    )?;
     let page_key = || PageKey::new(unlocked.file_key(), unlocked.file_id());
     // Step 3: the copy's rollback journal is kept in memory, for this target only.
     let target = vfs::register(next, page_key(), page_size, true)?;
@@ -246,13 +253,21 @@ fn check_integrity(copy: Connection) -> Result<()> {
 
 /// `path` as a SQLite URI naming its absolute path: `file:///home/…`, `file:///C:/…` on Windows.
 /// Every character but the plainest is percent-encoded, at least `%`, `?` and `#` (section 5.8).
+///
+/// In WebAssembly the binding gives absolute paths already (`/<name>` in the browser's file
+/// pool, a resolved path in Node), and SQLite there reads a URI's path as it is: a Windows path
+/// is given as `file:C:%5C…`, every backslash encoded, so that it reaches the file system
+/// unchanged and never as a host.
 pub(super) fn file_uri(path: &Path) -> Result<String> {
+    #[cfg(not(target_family = "wasm"))]
     let absolute = std::path::absolute(path).map_err(|e| {
         Error::new(
             ErrorKind::Storage,
             format!("{}: the path cannot be made absolute: {e}", path.display()),
         )
     })?;
+    #[cfg(target_family = "wasm")]
+    let absolute = path.to_path_buf();
     let text = absolute.to_str().ok_or_else(|| {
         Error::new(
             ErrorKind::InvalidValue,
@@ -264,9 +279,11 @@ pub(super) fn file_uri(path: &Path) -> Result<String> {
     } else {
         text.to_owned()
     };
-    let mut uri = String::from("file://");
-    if !text.starts_with('/') {
-        uri.push('/');
+    let mut uri = String::from("file:");
+    if text.starts_with('/') {
+        uri.push_str("//");
+    } else if cfg!(not(target_family = "wasm")) {
+        uri.push_str("///");
     }
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {

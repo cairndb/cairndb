@@ -3,6 +3,7 @@
  * loaded by URL at run time, so type checks and the TypeScript build do not need it.
  */
 
+import type { Asked, EncryptionWire } from "./encryption-data.ts";
 import type { WasmDb, WasmOpenConfig } from "./engine.ts";
 import type { ChangeData, RecordData } from "./protocol.ts";
 
@@ -39,6 +40,16 @@ export interface WasmModule {
   /** Every error code of the core with its hint and docs anchor. */
   errorKinds(): { code: string; hint: string; docsAnchor: string }[];
   version(): string;
+  /** Whether this is the encryption build. */
+  hasEncryption(): boolean;
+  /** The encryption build: the challenges to answer before the database at `path` opens. */
+  encryptionChallenges?(path: string, identifier: Uint8Array): Asked;
+  /** The encryption build: the challenge of a new key file, for the target of a copy. */
+  newFileChallenge?(): Asked;
+  /** The encryption build: the copies of `spec/encryption.md` section 5.8. */
+  encryptDatabaseFile?(path: string, encryption: EncryptionWire): void;
+  decryptDatabaseFile?(path: string, encryption: EncryptionWire): void;
+  changeFileKey?(path: string, current: EncryptionWire, next: EncryptionWire): void;
 }
 
 /** The URL of the glue next to this file. */
@@ -47,7 +58,7 @@ export const wasmGlueUrl = new URL("./wasm/cairndb_wasm.js", import.meta.url);
 /** The URL of the wasm file next to this file. */
 export const wasmFileUrl = new URL("./wasm/cairndb_wasm_bg.wasm", import.meta.url);
 
-/** Imports the glue. */
-export async function importGlue(): Promise<WasmModule> {
-  return (await import(wasmGlueUrl.href)) as WasmModule;
+/** Imports the glue: the default build's, or the one at `glue` (the encryption build). */
+export async function importGlue(glue: string = wasmGlueUrl.href): Promise<WasmModule> {
+  return (await import(glue)) as WasmModule;
 }

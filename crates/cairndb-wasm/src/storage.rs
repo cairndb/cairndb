@@ -20,6 +20,11 @@ const RETRY_DELAY_MS: i32 = 1_000;
 /// and its log, and spare slots for SQLite's journals and temporary files.
 const INITIAL_CAPACITY: usize = 12;
 
+/// Files the pool holds at least: the initial ones, and an encrypted database's key file, its
+/// lock, a key file being written, and a change of its files (`spec/encryption.md` section
+/// 5.8: the copy, its key file and journal, the marker, the old files, and a rename's import).
+const CAPACITY: usize = 20;
+
 thread_local! {
     static POOL: RefCell<Option<OpfsSAHPoolUtil>> = const { RefCell::new(None) };
 }
@@ -75,8 +80,16 @@ pub async fn install_opfs(directory: String) -> Result<u32, JsValue> {
             }
         }
     };
+    util.ensure_capacity(CAPACITY)
+        .await
+        .map_err(|e| storage_error(&format!("cannot grow the OPFS pool: {e}")))?;
     POOL.with(|pool| pool.replace(Some(util)));
     Ok(attempt)
+}
+
+/// Runs `f` on the OPFS pool, or gives `None` if none is installed.
+pub(crate) fn with_pool<T>(f: impl FnOnce(&OpfsSAHPoolUtil) -> T) -> Option<T> {
+    POOL.with(|pool| pool.borrow().as_ref().map(f))
 }
 
 /// How many files the OPFS pool can hold; 0 if it is not installed.

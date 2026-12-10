@@ -40,7 +40,7 @@ In Node, the message can also name a **lock file** (`<path>.lock`) that a proces
 
 ### Key unavailable
 
-`keyUnavailable` (`KeyUnavailableError`). The platform's key store has no key for this database, or the person cancelled the prompt that asks for it.
+`keyUnavailable` (`KeyUnavailableError`). The platform's key store has no key for this database, or the person cancelled the prompt that asks for it. In JavaScript, also when the `answer` function of an `encryption` challenge throws, rejects, or gives back anything but 32 bytes.
 
 **Fix:** The key store has no key for this database, or the person cancelled: ask again, or unlock it another way.
 

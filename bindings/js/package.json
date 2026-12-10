@@ -30,6 +30,16 @@
         "default": "./dist/browser.js"
       }
     },
+    "./encryption": {
+      "node": {
+        "types": "./dist/encryption-node.d.ts",
+        "default": "./dist/encryption-node.js"
+      },
+      "default": {
+        "types": "./dist/encryption-browser.d.ts",
+        "default": "./dist/encryption-browser.js"
+      }
+    },
     "./testing": {
       "node": {
         "types": "./dist/testing-node.d.ts",

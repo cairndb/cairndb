@@ -559,6 +559,37 @@ fn a_challenge_slot_opens_from_the_other_copy_when_a_file_id_is_changed() {
 }
 
 #[test]
+fn a_challenge_answered_before_the_key_file_is_made_opens_its_slot() {
+    // The slot id and file id are fixed first, so the challenge can be answered; the slot made
+    // then has that id, and the answer opens it.
+    let slot_id = [9; 8];
+    let file_id = [4; 16];
+    let challenge = cairndb_crypto::slot_challenge(&file_id, &slot_id);
+    let answer = Key::from_bytes([8; 32]);
+    let random = Fixed(RefCell::new([[0; 16].as_slice(), &[5; 24]].concat()));
+    let mut new = NewKeyFile::new(Key::from_bytes([3; 32]), file_id, 4096).unwrap();
+    let made = new
+        .add_slot(
+            NewSlot::Challenge {
+                identifier: b"passkey",
+                answer: &answer,
+            },
+            SlotRandomness::with_slot_id(slot_id, &random).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(made, slot_id);
+    let key_file = KeyFile::read(&new.to_bytes()[..]).unwrap();
+    assert_eq!(key_file.challenges(slot_id), vec![challenge]);
+    key_file
+        .unlock(Unlock::Challenge {
+            slot_id,
+            challenge,
+            answer: &answer,
+        })
+        .unwrap();
+}
+
+#[test]
 fn a_slot_that_opens_with_no_whole_copy_is_damage() {
     let (bytes, _) = new_key_file();
     let mut bytes = bytes;

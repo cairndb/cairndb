@@ -39,6 +39,8 @@ extern "C" {
     fn fs_present(path: &str) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = unlink)]
     fn fs_unlink(path: &str) -> i32;
+    #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = rename)]
+    fn fs_rename(from: &str, to: &str) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = tempPath)]
     fn fs_temp_path(n: u32) -> String;
 }
@@ -252,6 +254,19 @@ pub(crate) fn present(path: &str) -> Option<Result<bool, ()>> {
         0 => Ok(false),
         1 => Ok(true),
         _ => Err(()),
+    })
+}
+
+/// Renames `from` to `to`, replacing `to`, and syncs the folder where Node can, if this file
+/// system is installed and SQLite's default: `None` if not.
+pub(crate) fn rename(from: &str, to: &str) -> Option<Result<(), ()>> {
+    if !INSTALLED.with(Cell::get) || !is_default() {
+        return None;
+    }
+    Some(if fs_rename(from, to) == FS_OK {
+        Ok(())
+    } else {
+        Err(())
     })
 }
 
