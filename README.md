@@ -145,15 +145,15 @@ const collections = {
 } as const;
 const laptop = await createTestDatabase({ name: "laptop", device: "L", collections });
 const phone = await createTestDatabase({ name: "phone", device: "P", collections });
-await laptop.products.insert({ id: "tea", name: "Green tea" });
+await laptop.collections.products.insert({ id: "tea", name: "Green tea" });
 await sync(laptop, phone);
 
 // both devices rename the tea while apart, then sync: name keeps both values
-await laptop.products.update("tea", { name: "Sencha" });
-await phone.products.update("tea", { name: "Loose green tea" });
+await laptop.collections.products.update("tea", { name: "Sencha" });
+await phone.collections.products.update("tea", { name: "Loose green tea" });
 await sync(laptop, phone);
 
-const inConflict = await laptop.products.find({ hasConflicts: true }).exec();
+const inConflict = await laptop.collections.products.find({ hasConflicts: true }).exec();
 console.log("in conflict:", inConflict.map((p) => p.id));
 for (const product of inConflict) {
   const conflict = product.conflicts.name;
@@ -164,7 +164,7 @@ for (const product of inConflict) {
 }
 await sync(laptop, phone); // the choice syncs like any other write
 
-const left = await phone.products.find({ hasConflicts: true }).exec();
+const left = await phone.collections.products.find({ hasConflicts: true }).exec();
 console.log("still in conflict:", left.map((p) => p.id));
 ```
 
