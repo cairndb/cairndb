@@ -83,6 +83,29 @@ The first three rows grow as they run: each timed step is taken at a size from *
 
 Storage format 2 keeps every log entry whatever the history setting ([ADR 0009](../../../decisions/0009-format-1-keeps-the-whole-log.md)), so `off` saves nothing on disk yet.
 
+### A million records (`tests/scale.rs`)
+
+One database file on `SystemPlatform`, release build, taken on 2026-12-10 on the reference PC with `scripts/scale.sh` (one run, not criterion). The test is ignored in normal test runs. Records have a string key, a name, a category (1,000 of them), a price, a note and a counter; the index is `category, price`. The changes go to 1,000 records, 100 each: half update the note, half add to the counter.
+
+| Step | Result |
+|---|---|
+| Insert 1,000,000 records, 10,000 per transaction | 241 s (241 µs per record) |
+| 100,000 changes on 1,000 records, 100 per transaction | 10.3 s |
+| One more update of a record of that set (100 earlier writes), its own transaction | 10.9 ms |
+| Size on disk (main file and WAL, after closing) | 282 MB |
+| Open the database | 1.8 ms |
+| Find 20 of a category, sorted by price, by the index | 70 µs |
+| Count a category (1,000 records), by the index | 26 µs |
+| Find 20 by a field with no index | 8.5 ms |
+| Count by a field with no index (200 records) | 98 ms |
+| Export every record | 2.2 s, 131 MB |
+| Import them into a new database | 243 s; 272 MB on disk |
+| Peak memory of the process | 146 MB |
+
+- Opening does not grow with the database: it reads settings, not records. (One open, just after closing, with the file in the system's cache.)
+- Inserting costs about 240 µs per record here against 137 µs in "Insert 1,000 records in one transaction" above, which starts from an empty database. Import costs the same as inserting: it is the same write path.
+- A query with no index reads the whole record table: about 0.1 µs per record to count, and it stops early when it has found 20.
+
 ## What the numbers point to
 
 Fixed after the first measurements:

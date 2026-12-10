@@ -11,6 +11,8 @@
  *   opens the database (waiting while the closed tab's file handles are released), says it leads,
  *   and the other tabs send it again what they had in flight, their schemas and their live
  *   queries.
+ * - **Fair turns.** The leader serves the other tabs' requests one per task, so that its own
+ *   tab's requests are not held back while other tabs keep it busy.
  * - **No write twice.** A forwarded write carries a request id, which the leader stores with the
  *   transaction (`crates/cairndb-wasm/src/platform.rs`). A write sent again after a hand-over is
  *   answered from that record if it was already stored.
@@ -165,9 +167,21 @@ function watch(session: string): void {
   navigator.locks
     .request(`cairndb:${options.name}:tab:${session}`, () => {
       watched.delete(session);
-      engine?.dropSession(session);
+      forgetSession(session);
     })
     .catch(() => {});
+}
+
+/**
+ * As leader: forgets a tab that closed. Its requests still queued are dropped, and any that
+ * arrive later are ignored, so that none brings back a live query of a tab that is gone.
+ */
+function forgetSession(session: string): void {
+  closedSessions.add(session);
+  for (let i = peerRequests.length - 1; i >= 0; i--) {
+    if (peerRequests[i]?.from === session) peerRequests.splice(i, 1);
+  }
+  engine?.dropSession(session);
 }
 
 /** Runs a request as leader. */
@@ -361,6 +375,54 @@ function followNewLeader(from: string): void {
   }
 }
 
+/**
+ * Other tabs' requests not served yet, oldest first. They are served one per task, not as their
+ * messages arrive: a browser may run the channel's messages before this tab's own page's, so
+ * other tabs that keep the leader busy would hold this tab's own requests back without end.
+ */
+const peerRequests: (Peer & { type: "request" })[] = [];
+
+/** Tabs that closed: each tab's id is new, so one that closed never comes back. */
+const closedSessions = new Set<string>();
+
+/**
+ * Sets the next peer request going in a task of its own, queued as the page's messages are;
+ * a timer would wait at least 4 ms each time once several follow each other.
+ */
+const nextPeerRequest = new MessageChannel();
+nextPeerRequest.port1.onmessage = () => {
+  peerRequestSet = false;
+  servePeerRequest();
+};
+/** Whether a task to serve the next peer request is set going: at most one at a time. */
+let peerRequestSet = false;
+
+function setPeerRequestGoing(): void {
+  if (peerRequestSet || peerRequests.length === 0) return;
+  peerRequestSet = true;
+  nextPeerRequest.port2.postMessage(undefined);
+}
+
+/** As leader: serves the oldest request of another tab, and sets the next one going. */
+function servePeerRequest(): void {
+  const message = peerRequests.shift();
+  setPeerRequestGoing();
+  // No longer leading: the tab sends it again to the new leader. Or its tab closed.
+  if (!message || !engine || closedSessions.has(message.from)) return;
+  try {
+    const value = serve(message.from, message.request);
+    send({ type: "reply", to: message.from, id: message.id, ok: true, value });
+  } catch (error) {
+    send({
+      type: "reply",
+      to: message.from,
+      id: message.id,
+      ok: false,
+      error: toErrorData(error),
+    });
+  }
+}
+
 function onPeer(message: Peer): void {
   switch (message.type) {
     case "hello":
@@ -370,23 +432,12 @@ function onPeer(message: Peer): void {
     case "leader":
       if (message.from !== tab) followNewLeader(message.from);
       return;
-    case "request": {
-      if (!engine) return;
+    case "request":
+      if (!engine || closedSessions.has(message.from)) return;
       watch(message.from);
-      try {
-        const value = serve(message.from, message.request);
-        send({ type: "reply", to: message.from, id: message.id, ok: true, value });
-      } catch (error) {
-        send({
-          type: "reply",
-          to: message.from,
-          id: message.id,
-          ok: false,
-          error: toErrorData(error),
-        });
-      }
+      peerRequests.push(message);
+      setPeerRequestGoing();
       return;
-    }
     case "reply": {
       if (message.to !== tab) return;
       const entry = inFlight.get(message.id);
@@ -400,7 +451,7 @@ function onPeer(message: Peer): void {
       if (message.to === tab) postEvent(message.event);
       return;
     case "closed":
-      engine?.dropSession(message.from);
+      forgetSession(message.from);
       return;
   }
 }

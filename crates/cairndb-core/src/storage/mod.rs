@@ -6,10 +6,13 @@
 //! - [`derived`]: a record's derived rows, computed from the change log, and the check that the
 //!   tables hold what the log gives.
 //!
-//! A property test checks the local edit shortcut against the full computation.
+//! A property test checks the local edit shortcut against the full computation, and
+//! `full_storage` tests every write path on a full storage.
 
 pub(crate) mod derived;
 pub(crate) mod format;
+#[cfg(test)]
+mod full_storage;
 mod layout;
 #[cfg(test)]
 mod local_edit_properties;
