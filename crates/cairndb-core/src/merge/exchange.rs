@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cbor::{self, Encoder, Item};
 use crate::chain::CollectionId;
-use crate::database::{Database, SqlTransaction, set_meta};
+use crate::database::{Database, set_meta};
 use crate::derive;
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::platform::DeviceId;
@@ -99,9 +99,12 @@ struct Received {
     writes: Vec<Write>,
 }
 
+/// The records a taken-in entry touched.
+type Touched = BTreeSet<(CollectionId, String)>;
+
 /// What became of one entry.
 enum Outcome {
-    Applied,
+    Applied(Touched),
     AlreadyHeld,
     HeldBack,
     Refused(Error),
@@ -114,6 +117,10 @@ fn encoding(message: impl Into<String>) -> Error {
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidValue, message)
 }
+
+/// A transaction's writes, in order. The index `cairn_writes_txn` serves it: no scan, no sort.
+const WRITES_OF_TRANSACTION: &str = "SELECT number, wall, count, kind, collection, key, onDelete
+     FROM cairn_writes WHERE txn = ?1 ORDER BY number";
 
 /// Builds the canonical encoding of the transaction with local number `txn` from the log.
 pub(crate) fn encode_transaction(conn: &Connection, txn: i64) -> Result<Vec<u8>> {
@@ -132,10 +139,7 @@ pub(crate) fn encode_transaction(conn: &Connection, txn: i64) -> Result<Vec<u8>>
                 r.get(5)?,
             ))
         })?;
-    let mut writes = conn.prepare_cached(
-        "SELECT number, wall, count, kind, collection, key, onDelete
-         FROM cairn_writes WHERE txn = ?1 ORDER BY number",
-    )?;
+    let mut writes = conn.prepare_cached(WRITES_OF_TRANSACTION)?;
     let writes = writes
         .query_map([txn], |r| {
             Ok((
@@ -238,16 +242,20 @@ impl Database {
         Ok(out)
     }
 
-    /// Applies entries from other devices. Each entry is taken in whole, in its own SQLite
-    /// transaction, or not at all. Entries this device already holds are ignored; entries that
-    /// must wait for others are held back and not stored; entries that fail a check are
-    /// refused (`spec/storage.md` section 5.5). The order of `entries` does not matter: entries
-    /// held back by others in the list are tried again once those are in.
+    /// Applies entries from other devices. Each entry is taken in whole or not at all: the
+    /// call runs in one SQLite transaction, with a savepoint per entry. Entries this device
+    /// already holds are ignored; entries that must wait for others are held back and not
+    /// stored; entries that fail a check are refused (`spec/storage.md` section 5.5). The order
+    /// of `entries` does not matter: entries held back by others in the list are tried again
+    /// once those are in.
     ///
     /// # Errors
     ///
-    /// `storage` if SQLite or the platform fails. A refused entry is not an error of this call:
-    /// it is listed in the report.
+    /// `storage` or `storageFull` if SQLite or the platform fails. The entries taken in before
+    /// the failure stay stored, unless SQLite itself rolled the whole transaction back (as it
+    /// may when the storage is full): then none of them is. Either way, sending the same
+    /// entries again is safe: those already held are ignored. A refused entry is not an error
+    /// of this call: it is listed in the report.
     ///
     /// Live queries get at most one update for the whole call, after the entries are in.
     pub fn apply(&mut self, entries: &[Entry]) -> Result<ApplyReport> {
@@ -285,15 +293,84 @@ impl Database {
         }
     }
 
+    /// Applies the entries in one SQLite transaction, and commits what was taken in even if an
+    /// entry fails: each entry has its own savepoint (`spec/storage.md` section 9.2).
     fn apply_entries(&mut self, entries: &[Entry]) -> Result<ApplyReport> {
+        if entries.is_empty() {
+            return Ok(ApplyReport::default());
+        }
+        let clock = self.clock;
+        let reports = self.report_counts();
+        let mut touched = Vec::new();
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = self.apply_in_transaction(entries, &mut touched);
+        // SQLite may have rolled the whole transaction back after an error (a full storage, an
+        // I/O error): nothing of the call is stored then.
+        let ended = if self.conn.is_autocommit() {
+            err(
+                ErrorKind::Storage,
+                "SQLite rolled back the transaction of the entries",
+            )
+        } else {
+            self.conn.execute_batch("COMMIT").map_err(|error| {
+                if !self.conn.is_autocommit() {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
+                Error::from(error)
+            })
+        };
+        match ended {
+            Ok(()) => {
+                // A received write can change anything in its record, even bring it back.
+                for (collection, key) in touched.iter().flatten() {
+                    self.live.pending.whole(*collection, key);
+                }
+                result
+            }
+            Err(error) => {
+                self.clock = clock;
+                self.drop_reports_since(reports);
+                // The first error says what went wrong; a failed commit is the error of a call
+                // that otherwise went well.
+                result.and(Err(error))
+            }
+        }
+    }
+
+    /// How many migration and custom rule failures are waiting for the app.
+    fn report_counts(&self) -> (usize, usize) {
+        (
+            self.migrations.failures.borrow().len(),
+            self.rule_failures.borrow().len(),
+        )
+    }
+
+    /// Drops the failure reports added since [`Database::report_counts`] gave `counts`: their
+    /// rows were rolled back, and the entries will be sent and reported again.
+    fn drop_reports_since(&self, (migration, rule): (usize, usize)) {
+        self.migrations.failures.borrow_mut().truncate(migration);
+        self.rule_failures.borrow_mut().truncate(rule);
+    }
+
+    fn apply_in_transaction(
+        &mut self,
+        entries: &[Entry],
+        touched: &mut Vec<Touched>,
+    ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
         let mut pending: Vec<usize> = (0..entries.len()).collect();
         loop {
             let mut progress = false;
             let mut still = Vec::new();
             for index in pending {
-                match self.apply_one(&entries[index].bytes)? {
-                    Outcome::Applied => {
+                let reports = self.report_counts();
+                let outcome = self.apply_one(&entries[index].bytes).inspect_err(|_| {
+                    // The entry's savepoint was rolled back, and with it what it reported.
+                    self.drop_reports_since(reports);
+                })?;
+                match outcome {
+                    Outcome::Applied(records) => {
+                        touched.push(records);
                         report.applied += 1;
                         progress = true;
                     }
@@ -408,8 +485,8 @@ impl Database {
         if let Err(error) = self.check_values(&received) {
             return Ok(Outcome::Refused(error));
         }
-        self.take_in(&received)?;
-        Ok(Outcome::Applied)
+        let touched = self.take_in(&received)?;
+        Ok(Outcome::Applied(touched))
     }
 
     /// Check 3 of `spec/storage.md` section 5.5, on the fields this device's schema knows.
@@ -460,9 +537,10 @@ impl Database {
     }
 
     /// Stores a received transaction and computes the records it touched
-    /// (`spec/storage.md` section 9.2).
-    fn take_in(&mut self, received: &Received) -> Result<()> {
-        let tx = SqlTransaction::begin(&self.conn)?;
+    /// (`spec/storage.md` section 9.2), inside a savepoint of the SQLite transaction
+    /// [`Database::apply`] holds. Returns the records it touched.
+    fn take_in(&mut self, received: &Received) -> Result<Touched> {
+        let savepoint = Savepoint::begin(&self.conn)?;
         let mut add_device = self
             .conn
             .prepare_cached("INSERT OR IGNORE INTO cairn_devices (id, held) VALUES (?1, 0)")?;
@@ -544,13 +622,39 @@ impl Database {
         set_meta(&self.conn, "clockWall", clock.0)?;
         set_meta(&self.conn, "clockCount", clock.1)?;
         derive::recompute(self, touched.iter().cloned())?;
-        tx.commit()?;
+        savepoint.release()?;
         self.clock = clock;
-        // A received write can change anything in its record, even bring it back.
-        for (collection, key) in &touched {
-            self.live.pending.whole(*collection, key);
-        }
+        Ok(touched)
+    }
+}
+
+/// A savepoint for one received entry, inside the SQLite transaction of an `apply` call: rolled
+/// back unless released, so the entry is stored whole or not at all.
+struct Savepoint<'c> {
+    conn: &'c Connection,
+    done: bool,
+}
+
+impl<'c> Savepoint<'c> {
+    fn begin(conn: &'c Connection) -> Result<Self> {
+        conn.execute_batch("SAVEPOINT entry")?;
+        Ok(Self { conn, done: false })
+    }
+
+    fn release(mut self) -> Result<()> {
+        self.conn.execute_batch("RELEASE entry")?;
+        self.done = true;
         Ok(())
+    }
+}
+
+impl Drop for Savepoint<'_> {
+    fn drop(&mut self) {
+        // If SQLite already rolled the whole transaction back, there is no savepoint left, and
+        // `apply` finds the connection out of its transaction.
+        if !self.done && !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK TO entry; RELEASE entry");
+        }
     }
 }
 
@@ -920,5 +1024,189 @@ mod walker_tests {
             at: 0,
         };
         assert!(w.skip().is_err());
+    }
+}
+
+#[cfg(test)]
+mod apply_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::{Entry, WRITES_OF_TRANSACTION};
+    use crate::{Database, DeviceId, ErrorKind, Location, Schema, TestPlatform, Value};
+
+    fn schema() -> Schema {
+        Schema::parse(
+            r#"{"version": 1, "collections": {"notes": {"primaryKey": "id",
+                "fields": {"id": {"type": "string"}, "text": {"type": "string"}}}}}"#,
+        )
+        .unwrap()
+    }
+
+    fn open(device: u8) -> (Database, Arc<TestPlatform>) {
+        let platform =
+            Arc::new(TestPlatform::new(1_000, u64::from(device)).with_device_byte(device));
+        let db = Database::open(
+            Location::Memory,
+            "test",
+            &[schema()],
+            Box::new(Arc::clone(&platform)),
+        )
+        .unwrap();
+        (db, platform)
+    }
+
+    fn note(id: &str) -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("id".to_owned(), Value::from(id)),
+            ("text".to_owned(), Value::from(id)),
+        ])
+    }
+
+    /// Device A's three inserts, `first`, `bad` and `last`, one per transaction, made at times
+    /// 2,000, 3,000 and 4,000; device B, whose own clock stands at 500; and A's device id.
+    fn three_entries() -> (Vec<Entry>, Database, DeviceId) {
+        let (mut a, a_platform) = open(b'A');
+        for (key, time) in [("first", 2_000), ("bad", 3_000), ("last", 4_000)] {
+            a_platform.set_time(time);
+            a.insert("notes", &note(key)).unwrap();
+        }
+        let entries = a.entries_since(&BTreeMap::new()).unwrap();
+        assert_eq!(entries.len(), 3);
+        let (b, b_platform) = open(b'B');
+        b_platform.set_time(500);
+        (entries, b, a.device_id())
+    }
+
+    /// The time B gives its own next write: its clock, or 500 if it saw nothing later.
+    fn next_write_time(b: &mut Database) -> i64 {
+        b.insert("notes", &note("mine")).unwrap();
+        let time = b.history("notes", "mine").unwrap().last().unwrap().time;
+        b.delete("notes", "mine").unwrap();
+        time
+    }
+
+    fn held_of(b: &Database, a: DeviceId) -> u64 {
+        b.version_vector().unwrap().get(&a).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn a_failing_entry_keeps_the_entries_before_it() {
+        let (entries, mut b, a_device) = three_entries();
+        // The second entry fails part way, after its write row is in: SQLite undoes the
+        // statement, and the savepoint undoes the rest of the entry.
+        b.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail BEFORE INSERT ON cairn_changes
+                 WHEN NEW.value = x'63626164' BEGIN SELECT RAISE(ABORT, 'refused here'); END",
+            )
+            .unwrap();
+        let error = b.apply(&entries).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Storage);
+        assert!(error.message().contains("refused here"), "{error}");
+        assert!(b.get("notes", "first").unwrap().is_some());
+        assert!(b.get("notes", "bad").unwrap().is_none());
+        assert!(b.get("notes", "last").unwrap().is_none());
+        let writes: i64 = b
+            .conn
+            .query_row(
+                "SELECT count(*) FROM cairn_writes WHERE key = 'bad'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(writes, 0, "nothing of the failed entry is stored");
+        assert!(b.conn.is_autocommit());
+        assert_eq!(held_of(&b, a_device), 1);
+        b.check_derived_tables().unwrap();
+        // The clock moved for the first entry only.
+        assert_eq!(next_write_time(&mut b), 2_000);
+
+        // Sent again once the fault is gone, the rest goes in.
+        b.conn.execute_batch("DROP TRIGGER fail").unwrap();
+        let report = b.apply(&entries).unwrap();
+        assert_eq!((report.applied, report.already_held), (2, 1));
+        assert!(b.get("notes", "last").unwrap().is_some());
+        b.check_derived_tables().unwrap();
+        assert_eq!(next_write_time(&mut b), 4_000);
+    }
+
+    #[test]
+    fn a_failure_that_rolls_back_the_whole_transaction_keeps_nothing() {
+        let (entries, mut b, a_device) = three_entries();
+        // As SQLite may do itself when the storage is full.
+        b.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail BEFORE INSERT ON cairn_changes
+                 WHEN NEW.value = x'63626164' BEGIN SELECT RAISE(ROLLBACK, 'rolled back'); END",
+            )
+            .unwrap();
+        let error = b.apply(&entries).unwrap_err();
+        assert!(error.message().contains("rolled back"), "{error}");
+        assert!(b.conn.is_autocommit());
+        assert!(b.get("notes", "first").unwrap().is_none());
+        assert_eq!(held_of(&b, a_device), 0);
+        b.check_derived_tables().unwrap();
+        assert_eq!(
+            next_write_time(&mut b),
+            500,
+            "the clock is as before the call"
+        );
+
+        b.conn.execute_batch("DROP TRIGGER fail").unwrap();
+        let report = b.apply(&entries).unwrap();
+        assert_eq!(report.applied, 3);
+        assert_eq!(held_of(&b, a_device), 3);
+        b.check_derived_tables().unwrap();
+    }
+
+    #[test]
+    fn a_full_storage_during_apply_leaves_the_database_consistent() {
+        let (mut a, _) = open(b'A');
+        a.insert("notes", &note("small")).unwrap();
+        let mut big = note("big");
+        big.insert("text".to_owned(), Value::from("x".repeat(200_000)));
+        a.insert("notes", &big).unwrap();
+        let entries = a.entries_since(&BTreeMap::new()).unwrap();
+        let (mut b, _) = open(b'B');
+        let pages: i64 = b
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        b.conn
+            .pragma_update(None, "max_page_count", pages + 4)
+            .unwrap();
+        let error = b.apply(&entries).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::StorageFull);
+        assert!(b.conn.is_autocommit());
+        assert!(b.get("notes", "big").unwrap().is_none());
+        // Whether SQLite kept the call's transaction or rolled it back, what is stored agrees.
+        let small = b.get("notes", "small").unwrap().is_some();
+        assert_eq!(held_of(&b, a.device_id()), u64::from(small));
+        b.check_derived_tables().unwrap();
+        b.conn
+            .pragma_update(None, "max_page_count", 1_000_000)
+            .unwrap();
+        b.apply(&entries).unwrap();
+        assert!(b.get("notes", "big").unwrap().is_some());
+        b.check_derived_tables().unwrap();
+    }
+
+    #[test]
+    fn the_writes_of_a_transaction_are_found_by_index() {
+        let (db, _) = open(b'A');
+        let plan: Vec<String> = db
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {WRITES_OF_TRANSACTION}"))
+            .unwrap()
+            .query_map([1], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            plan,
+            ["SEARCH cairn_writes USING INDEX cairn_writes_txn (txn=?)"],
+            "{plan:?}"
+        );
     }
 }

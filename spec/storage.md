@@ -186,7 +186,7 @@ An upgrade is one way: an upgraded database refuses older cores with `formatTooN
 | Format | Changes from the format before |
 |---|---|
 | 1 | The first format. |
-| 2 | Adds the `local` column of `cairn_devices` and the row of the local id (section 4.7), the tables of migrated writes (section 13), and role 4 of `cairn_conflicts` (section 8). Rows of `cairn_conflicts` are kept. |
+| 2 | Adds the `local` column of `cairn_devices` and the row of the local id (section 4.7), the tables of migrated writes (section 13), role 4 of `cairn_conflicts` (section 8), and the index `cairn_writes_txn` (section 5). Rows of `cairn_conflicts` are kept. Early format 2 files lack the index: a core MUST create it when it opens a format 2 file without it. |
 
 ### 4.7 Local-only collections
 
@@ -202,7 +202,7 @@ Writes to a local-only collection ([data-model.md section 3.1](data-model.md#31-
 
 When the device's storage is full (SQLite reports `SQLITE_FULL`, for example because the disk or the web browser's quota for the site is used up), the operation that needed the space fails with `storageFull`:
 
-- The whole SQLite transaction is rolled back, as when a check fails (section 9.1): nothing of it is stored, live queries are not told, and the device's `held` and clock stay as they were. A received transaction that fails so is not taken in, and is not refused: the sender sends it again later.
+- The whole SQLite transaction is rolled back, as when a check fails (section 9.1): nothing of it is stored, live queries are not told, and the device's `held` and clock stay as they were. A received transaction that fails so is not taken in, and is not refused: the sender sends it again later. When several received transactions share one SQLite transaction (section 9.2), only the failing one's savepoint may be rolled back.
 - If the core had already recorded the transaction's `last` in the platform's storage (section 4.5), it puts back the number it replaced, with the same compare-and-set, so the next transaction need not take a new device id. If that fails too, the next opening takes a new id, which is safe.
 - The database stays open and usable: reads work, and writes work again once there is space.
 
@@ -235,6 +235,7 @@ CREATE TABLE cairn_writes (
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX cairn_writes_record ON cairn_writes (collection, key);
+CREATE INDEX cairn_writes_txn ON cairn_writes (txn, number);  -- a transaction's writes
 
 CREATE TABLE cairn_changes (
   dev    INTEGER NOT NULL,
@@ -529,6 +530,8 @@ When a transaction is taken in (section 5.5), in one SQLite transaction the core
 4. sets `held` for the sending device to the transaction's `last`, and updates the clock for each write ([merge-rules.md section 3.2](merge-rules.md#32-hybrid-logical-clock));
 5. updates the derived tables for each record the transaction touched, by section 9.3;
 6. commits, then tells live queries.
+
+A core MAY take in several received transactions in one SQLite transaction, each inside its own savepoint, so that each is still taken in whole or not at all. If one of them fails (for example with `storageFull`, section 4.8), only its savepoint is rolled back: those before it are kept and committed, unless SQLite rolled back the whole SQLite transaction itself, in which case none of them is stored and the device's `held` and clock stay as they were before. Live queries are told after the SQLite transaction commits.
 
 ### 9.3 Computing a record from the log
 

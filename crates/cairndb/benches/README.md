@@ -34,64 +34,66 @@ scripts/bench-compare.sh main                 # the working tree against main
 
 ## Results on the reference PC
 
-Intel Core Ultra 7 258V, 32 GB RAM, Windows 11, NVMe SSD; Rust 1.99.1, release build. Taken on 2026-12-10 with nothing else running. Each number is criterion's best estimate.
+Intel Core Ultra 7 258V, 32 GB RAM, Windows 11, NVMe SSD; Rust 1.99.1, release build. Taken on 2026-12-10 with nothing else running. Each number is criterion's best estimate. The rows of writes, applying, listing, schema moves and migrations were taken again after the fixes below, with `scripts/bench-compare.sh`; the number before the fixes, from that run's base, is in brackets.
 
 ### Beside plain SQLite (`compare.rs`)
 
 | Benchmark | CairnDB | CairnDB, test platform | Plain SQLite | CairnDB ÷ SQLite |
 |---|---|---|---|---|
-| Insert one record per transaction | 2.67 ms | 1.24 ms | 0.35 ms | 7.5 |
-| Insert 1,000 records in one transaction | 226 ms | | 2.79 ms | 81 |
-| Update one field | 6.02 ms | 1.45 ms | 0.29 ms | 21 |
-| Apply 10,000 transactions from another device | 9.17 s | | 25.2 ms (10,000 rows in one transaction) | see below |
+| Insert one record per transaction | 2.26 ms (2.81) | 0.80 ms (1.54) | 0.36 ms | 6.4 |
+| Insert 1,000 records in one transaction | 137 ms (217) | | 2.67 ms | 51 |
+| Update one field | 4.71 ms (5.61) | 0.77 ms (1.39) | 0.28 ms | 17 |
+| Apply 10,000 transactions from another device | 1.57 s (8.91) | | 24.5 ms (10,000 rows in one transaction) | 64 |
 | Find 20 of a category, sorted by an index (100,000 records) | 39.6 µs | | 18.1 µs | 2.2 |
 | Count a category (1,000 of 100,000) | 23.3 µs | | 18.9 µs | 1.2 |
 | Find the 20 cheapest of 100,000, `empty` first (index order) | 21.5 µs | | 9.0 µs | 2.4 |
 | Find the 20 cheapest of 100,000, `empty: "last"` | 21.8 µs | | 9.0 µs | 2.4 |
-| Update a price in a live query's results: subscribed | 6.32 ms | | 0.35 ms (update, query again) | 18 |
-| The same, not subscribed | 5.88 ms | | | |
+| Update a price in a live query's results: subscribed | 5.15 ms (6.01) | | 0.35 ms (update, query again) | 15 |
+| The same, not subscribed | 5.69 ms (6.28) | | | |
 
-- The platform's write-number file costs about 1.4 ms per commit on inserts and 4.6 ms on updates here (CairnDB minus the test platform row). Why updates pay more is not yet known.
+- The platform's write-number file costs about 1.5 ms per commit on inserts and 3.9 ms on updates here (CairnDB minus the test platform row). Why updates pay more is not yet known.
 - A live query adds about 0.4 ms to the update that changes its results: it runs again in full.
-- Applying commits each received transaction in its own SQLite transaction, with a flush each; the plain SQLite row stores the same records in one. So 363 times is mostly flushes. 10,000 single-record SQLite commits would take about 3.5 s (10,000 × 0.35 ms), which puts the core's own share at about 2.6 times.
+- Applying stores all the received transactions of one call in one SQLite transaction, a savepoint each, as the plain SQLite row does; 64 times is the core's own work: checking, logging and computing each record. Before the fixes, each transaction was committed and flushed on its own.
 - `empty: "last"` costs nothing extra here: SQLite walks the index for `NULLS LAST` too, and the benchmark checks that the plan has no sort step. No record has an empty price, so it measures the order only.
 
 ### Slow spots, by size (`slow_spots.rs`, in memory)
 
 | Benchmark | Size | Time |
 |---|---|---|
-| Update a record, by the writes it already has | 1 / 10 / 100 / 1,000 / 5,000 | 434 µs / 451 µs / 608 µs / 2.52 ms / 11.5 ms |
-| Insert one record, by transactions the database holds | 1,000 / 10,000 / 30,000 | 422 µs / 614 µs / 1.11 ms |
-| List every transaction for another device | 1,000 / 10,000 transactions | 55.8 ms / 2.35 s |
-| Schema move adding a field with a default | 1,000 / 10,000 records | 122 ms / 1.24 s (SQLite `ADD COLUMN` in memory, 10,000 rows: 1.40 ms) |
-| One round of concurrent writes on one record (two devices, both ways) | after 10 / 100 / 1,000 rounds | 1.75 ms / 4.06 ms / 21.7 ms |
-| Migration translating one insert per record | 1,000 / 10,000 records | 361 ms / 3.89 s |
+| Update a record, by the writes it already has | 1 / 10 / 100 / 1,000 / 5,000 | 218 µs / 218 µs / 360 µs / 1.78 ms / 8.26 ms (453 µs / 442 µs / 641 µs / 2.45 ms / 11.3 ms) |
+| Insert one record, by transactions the database holds | 1,000 / 10,000 / 30,000 | 207 µs / 236 µs / 208 µs (442 µs / 636 µs / 1.05 ms) |
+| List every transaction for another device | 1,000 / 10,000 transactions | 32.5 ms / 328 ms (53.8 ms / 2.34 s) |
+| Schema move adding a field with a default | 1,000 / 10,000 records | 114 ms / 1.12 s (123 ms / 1.25 s); SQLite `ADD COLUMN` in memory, 10,000 rows: 1.33 ms |
+| One round of concurrent writes on one record (two devices, both ways) | after 10 / 100 / 1,000 rounds | 1.04 ms / 2.52 ms / 16.4 ms (before the fixes, in an earlier run: 1.75 ms / 4.06 ms / 21.7 ms) |
+| Migration translating one insert per record | 1,000 / 10,000 records | 317 ms / 3.38 s (362 ms / 3.60 s) |
 | Migration of one record whose writes change a two-input step's inputs in turn | 10 / 100 / 1,000 / 3,000 writes | 1.33 ms / 3.09 ms / 52.2 ms / 365 ms |
 
 The first three rows grow as they run: each timed step is taken at a size from *n* to *n* plus a tenth of *n* (plus 10 for updates, 5 for rounds), and the database is built again when that is used up. So "1 write" means 1 to 11.
 
 ### Size on disk (`size.rs`)
 
-100,000 records, main file and WAL after closing.
+100,000 records, main file and WAL after closing. Taken again after the index `cairn_writes_txn` was added (before: 26.3 MB and 63.0 MB for the three CairnDB rows).
 
 | Case | MB | × plain SQLite |
 |---|---|---|
 | Plain SQLite (5 writes per record, updated in place) | 10.7 | 1.0 |
-| CairnDB, 1 write per record | 26.3 | 2.5 |
-| CairnDB, 5 writes per record, `history: "forever"` | 63.0 | 5.9 |
-| CairnDB, 5 writes per record, `history: "off"` | 63.0 | 5.9 |
+| CairnDB, 1 write per record | 27.6 | 2.6 |
+| CairnDB, 5 writes per record, `history: "forever"` | 69.8 | 6.5 |
+| CairnDB, 5 writes per record, `history: "off"` | 69.8 | 6.5 |
 
 Storage format 2 keeps every log entry whatever the history setting ([ADR 0009](../../../decisions/0009-format-1-keeps-the-whole-log.md)), so `off` saves nothing on disk yet.
 
 ## What the numbers point to
 
-Found while measuring; none is fixed here.
+Fixed after the first measurements:
 
-- **Each write costs 0.4 to 0.6 ms of the core's own work**, even in memory, against a few microseconds for plain SQLite. Two causes were measured on this PC:
-  - Deleting a record's migration rows (`replace_rows` in `crates/cairndb-core/src/migrate/translate.rs`) uses `IN (SELECT ...)`, which builds a temporary table. SQLite keeps temporary tables in a file by default, and creating one costs about 55 µs on Windows; there are three per write. `PRAGMA temp_store = MEMORY` brings each to about 3 µs.
-  - A write uses more distinct statements than the connection's statement cache holds (16 by default), so they are prepared again each time. In a one-off test in memory with 1,000 records (the core changed by hand, not committed), both changes together took an update from 485 µs to 274 µs and a bulk insert from 228 µs to 147 µs per record.
-- **Finding a transaction's writes reads the whole log.** `cairn_writes` has no index on `txn`, so `encode_transaction` (`crates/cairndb-core/src/merge/exchange.rs`) scans every write: on each commit (the digest) and for each transaction listed for another device. Listing grows with the square of the log: 10,000 transactions take 2.35 s, so 100,000 would take minutes.
-- **Applying another device's transactions** commits each in its own SQLite transaction, with a flush each: 0.9 ms per transaction.
-- **A write computes its record again from the record's whole log**: about 2 µs more per earlier write of that record.
-- **Schema moves and migrations compute every record again**: 124 µs per record for a move with a new default, 389 µs per record for a migration step, while the database opens.
-- **A migration step with several inputs** grows with the square of the record's writes: 3,000 writes take 365 ms.
+- **The log is indexed by transaction** (`cairn_writes_txn`). Finding a transaction's writes, on each commit (the digest) and for each transaction listed for another device, scanned the whole log, so listing grew with the square of the log. Now listing grows in step with it (about 33 µs per transaction), and an insert no longer slows as the log grows.
+- **Less work per write**: SQLite keeps its temporary tables in memory, the connection keeps 128 prepared statements instead of 16, and a database that never translated a write skips deleting a record's migration rows (`replace_rows` in `crates/cairndb-core/src/migrate/translate.rs`).
+- **Applying** takes in all the transactions of one call in one SQLite transaction, a savepoint each, instead of committing and flushing each.
+
+Still open:
+
+- **A write computes its record again from the record's whole log**: about 1.6 µs more per earlier write of that record.
+- **Schema moves and migrations compute every record again**: 112 µs per record for a move with a new default, 338 µs per record for a migration step, while the database opens.
+- **A migration step with several inputs** grows with the square of the record's writes: 3,000 writes take 365 ms (not measured again).
+- **The platform's write-number file** (`SystemPlatform` in `crates/cairndb/src/system.rs`) is written and flushed on every commit: most of what a native write costs beyond the core's own work.

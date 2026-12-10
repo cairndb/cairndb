@@ -319,3 +319,56 @@ fn an_upgraded_database_has_the_tables_of_a_new_one_and_translates_old_writes() 
         .unwrap();
     let _ = std::fs::remove_file(&fresh);
 }
+
+#[test]
+fn a_format_2_file_without_the_transaction_index_gains_it_on_open() {
+    let path = std::env::temp_dir().join(format!(
+        "cairndb-format-upgrade-{}-no-index.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let platform = Arc::new(TestPlatform::new(10_000, 9));
+    let open = || {
+        Database::open(
+            Location::File(&path),
+            "early",
+            &schemas(),
+            Box::new(Arc::clone(&platform)),
+        )
+        .unwrap()
+    };
+    let mut db = open();
+    db.insert(
+        "notes",
+        &BTreeMap::from([
+            ("id".to_owned(), Value::from("n1")),
+            ("text".to_owned(), Value::from("hello")),
+        ]),
+    )
+    .unwrap();
+    db.close().unwrap();
+    let has_index = || -> i64 {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'cairn_writes_txn'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(has_index(), 1, "a new file has the index");
+    // A format 2 file as the first format 2 cores made it.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP INDEX cairn_writes_txn")
+        .unwrap();
+    assert_eq!(has_index(), 0);
+    let db = open();
+    assert_eq!(db.entries_since(&BTreeMap::new()).unwrap().len(), 1);
+    db.check_derived_tables().unwrap();
+    db.close().unwrap();
+    assert_eq!(meta_format(&path), 2);
+    assert_eq!(has_index(), 1, "opening made the index");
+    let _ = std::fs::remove_file(&path);
+}

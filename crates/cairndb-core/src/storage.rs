@@ -79,6 +79,7 @@ CREATE TABLE cairn_writes (
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX cairn_writes_record ON cairn_writes (collection, key);
+CREATE INDEX cairn_writes_txn ON cairn_writes (txn, number);
 
 CREATE TABLE cairn_changes (
   dev    INTEGER NOT NULL,
@@ -162,6 +163,11 @@ CREATE TABLE cairn_migration_failures (
 
 INSERT INTO cairn_rules (rule, name) VALUES (1, 'keepBoth'), (2, 'lastWins');
 ";
+
+/// The index that finds a transaction's writes (`spec/storage.md` section 5). Early format 2
+/// files were made without it, so it is created, if missing, whenever a database is opened.
+pub const CREATE_WRITES_TXN_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS cairn_writes_txn ON cairn_writes (txn, number);";
 
 /// Write kinds (`spec/storage.md` section 5.2).
 pub mod kind {

@@ -31,6 +31,10 @@ pub enum Location<'a> {
     File(&'a Path),
 }
 
+/// How many prepared statements a connection keeps for reuse: every statement of a write and
+/// of the common reads, for a few collections.
+const STATEMENT_CACHE: usize = 128;
+
 /// One CairnDB database on one device.
 ///
 /// It is opened with the app's full list of schema versions, oldest first, and moves itself to
@@ -239,6 +243,12 @@ impl Database {
         conn.busy_timeout(std::time::Duration::ZERO)?;
         // Exclusive locking first, before any read: WAL on the web needs it.
         conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
+        // SQLite's temporary tables (for `IN (SELECT ...)`, sorting and the like) are small
+        // here; in memory they cost a few microseconds, in a file tens.
+        conn.execute_batch("PRAGMA temp_store = MEMORY")?;
+        // A write uses more statements than rusqlite's default cache of 16 holds; with it,
+        // statements would be prepared again on every write.
+        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
         let exists: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'cairn_meta'",

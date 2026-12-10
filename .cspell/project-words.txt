@@ -8,5 +8,6 @@ instr
 keepboth
 OPFS
 rustup
+savepoint
 shellcheck
 unsets

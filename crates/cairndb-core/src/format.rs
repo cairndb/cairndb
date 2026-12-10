@@ -11,7 +11,7 @@ use crate::database::{SqlTransaction, meta_i64, set_meta};
 use crate::error::{ErrorKind, Result, err};
 use crate::log::{LogLevel, log_to};
 use crate::platform::Platform;
-use crate::storage::FORMAT;
+use crate::storage::{CREATE_WRITES_TXN_INDEX, FORMAT};
 
 /// Checks the format of an open database file and upgrades it to [`FORMAT`] if it is older.
 pub(crate) fn check_and_upgrade(
@@ -35,12 +35,17 @@ pub(crate) fn check_and_upgrade(
         );
     }
     if format == FORMAT {
+        // Format 2 files made before the index `cairn_writes_txn` was part of the format gain it
+        // here. It changes nothing an older core of format 2 would misread.
+        conn.execute_batch(CREATE_WRITES_TXN_INDEX)?;
         return Ok(());
     }
     let tx = SqlTransaction::begin(conn)?;
     for from in format..FORMAT {
         upgrade_from(conn, platform, from)?;
     }
+    // Also after an upgrade from an early format 2 file, once there is a format 3.
+    conn.execute_batch(CREATE_WRITES_TXN_INDEX)?;
     set_meta(conn, "format", FORMAT)?;
     tx.commit()?;
     log_to(platform, database, LogLevel::Info, "formatUpgraded", |_| {
@@ -50,7 +55,8 @@ pub(crate) fn check_and_upgrade(
 }
 
 /// The part of the step from format 1 to 2 for data migrations: the three tables of section 13,
-/// and `cairn_conflicts` made again with role 4 allowed, its rows kept.
+/// and `cairn_conflicts` made again with role 4 allowed, its rows kept; then the index of
+/// section 5 that finds a transaction's writes.
 const MIGRATIONS_1_TO_2: &str = "
 CREATE TABLE cairn_migrated (
   dev    INTEGER NOT NULL,
@@ -98,13 +104,15 @@ INSERT INTO cairn_conflicts_2 SELECT collection, key, field, role, dev, number, 
 DROP TABLE cairn_conflicts;
 ALTER TABLE cairn_conflicts_2 RENAME TO cairn_conflicts;
 CREATE INDEX cairn_conflicts_record ON cairn_conflicts (collection, key, field);
+CREATE INDEX cairn_writes_txn ON cairn_writes (txn, number);
 ";
 
 /// One step: from format `from` to the next.
 fn upgrade_from(conn: &Connection, platform: &dyn Platform, from: i64) -> Result<()> {
     match from {
-        // Format 2 adds the local id of local-only collections (section 4.7), and the tables
-        // of migrated writes with computed versions in `cairn_conflicts` (section 13).
+        // Format 2 adds the local id of local-only collections (section 4.7), the tables of
+        // migrated writes with computed versions in `cairn_conflicts` (section 13), and the
+        // index that finds a transaction's writes (section 5).
         1 => {
             conn.execute_batch(
                 "ALTER TABLE cairn_devices ADD COLUMN local INTEGER NOT NULL DEFAULT 0",

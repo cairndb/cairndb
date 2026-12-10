@@ -776,11 +776,26 @@ pub(crate) fn replace_rows(
         Rows::InUse { .. } => ("shape <= ?3", db.version),
         Rows::Pending(version) => ("shape = ?3", version),
     };
-    for table in [
-        "cairn_migrated",
-        "cairn_migrated_changes",
-        "cairn_migration_failures",
-    ] {
+    // Most databases never translate a write. Their three tables stay empty, and the deletes,
+    // which make SQLite build a temporary list of the record's writes, are skipped.
+    let any_rows: bool = db
+        .conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM cairn_migrated)
+                 OR EXISTS (SELECT 1 FROM cairn_migrated_changes)
+                 OR EXISTS (SELECT 1 FROM cairn_migration_failures)",
+        )?
+        .query_row([], |r| r.get(0))?;
+    let tables: &[&str] = if any_rows {
+        &[
+            "cairn_migrated",
+            "cairn_migrated_changes",
+            "cairn_migration_failures",
+        ]
+    } else {
+        &[]
+    };
+    for table in tables {
         db.conn
             .prepare_cached(&format!(
                 "DELETE FROM {table} WHERE {condition} AND (dev, number) IN

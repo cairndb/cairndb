@@ -178,9 +178,9 @@ fn update_field(c: &mut Criterion) {
 }
 
 /// 10,000 transactions of one new record each, made on another device, taken in by one
-/// `apply` call. CairnDB checks each and stores it in its own SQLite transaction
-/// (`spec/storage.md` section 5.5); plain SQLite stores the same 10,000 records in one
-/// transaction.
+/// `apply` call. CairnDB checks each and stores it in its own savepoint, all in one SQLite
+/// transaction (`spec/storage.md` sections 5.5 and 9.2); plain SQLite stores the same 10,000
+/// records in one transaction.
 fn apply_entries(c: &mut Criterion) {
     let mut group = c.benchmark_group("apply 10,000 transactions from another device");
     group.sample_size(10);
