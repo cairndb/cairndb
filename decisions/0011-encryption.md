@@ -71,7 +71,7 @@ It does not see write numbers, how many writes or transactions a batch holds, or
 
 ### 2. What is encrypted at rest
 
-**2.1 The whole database file and its write-ahead log** are encrypted, on every platform, by the same code: an **encrypting VFS layer** written in Rust, which sits between SQLite and the platform's own VFS (the operating system's files on native, OPFS on the web). This applies to a database the app opens with encryption on; whether it is on by default is not decided here (it is a product choice, see "What comes next").
+**2.1 The whole database file and its write-ahead log** are encrypted, on every platform, by the same code: an **encrypting VFS layer** written in Rust, which sits between SQLite and the platform's own VFS (the operating system's files on native, OPFS on the web). This applies to a database the app opens with encryption on; whether it is on is the app's choice, with a default (section 9).
 
 - **Pages.** Each page of the database file is sealed with the file key using the suite's AEAD (decision 3) and a new random nonce at each write. The nonce and the authentication tag are kept in space SQLite reserves at the end of each page (its "reserved bytes" setting), 40 bytes per page in suite 1. Every page, page 1 included, is encrypted whole; the file holds nothing in the clear. The associated data binds the page number, the kind of file and the suite id.
 - **The write-ahead log.** Each WAL frame (its 24-byte header, which holds checksums SQLite computes over the plain page, and its page) is sealed as one unit, with its nonce and tag in the page's reserved bytes and the frame's position in the associated data. The WAL file's own 32-byte header holds no content and stays as SQLite writes it.
@@ -143,7 +143,7 @@ Why these:
 **4.1 The recovery root and the identity.** When a person first turns on sync, CairnDB makes a recovery root: 32 random bytes, shown once as 24 words (and, if the app wants, as a QR code or a file). From the root, with HKDF-SHA-256 and a label per key, the device derives the identity's key pairs: a signing pair (Ed25519 and ML-DSA-65 seeds) and a KEM pair (an X-Wing seed). The root is the only secret needed to get back everything after losing every device. The relay never holds it.
 
 - 32 bytes, not 16, because the root also protects keys meant to last for years. A 16-byte root is enough today against classical attacks, but leaves less margin against a quantum search for it.
-- **Devices do not keep the root or the identity's private keys** after setup, unless the app asks for that (an option whose default may change after review). The words are needed only to recover, to add a device when no other device is at hand, and to reset the device list (decision 5.4). A stolen device then does not carry the identity with it.
+- **Devices do not keep the root or the identity's private keys** after setup, unless the app turns that option on (section 9). The words are needed only to recover, to add a device when no other device is at hand, and to reset the device list (decision 5.4). A stolen device then does not carry the identity with it.
 
 **4.2 The database key.** Each database that syncs has a random 32-byte database key per epoch, made by the device that turns on sync (epoch 1) or rotates it. It reaches devices only as grants:
 
@@ -221,9 +221,28 @@ Because the post-quantum crates have no audit, every hybrid keeps its classical 
 - The wire format and relay protocol specs (phase 2) use decisions 1, 4 and 5.
 - [storage.md](../spec/storage.md) gains the tables for batch signatures, grants and the device list, and its section 15 item "Encryption at rest" points here.
 - New errors, added to the error table in [data-model.md section 10](../spec/data-model.md#10-errors): `wrongKey`, `keyUnavailable` (the key store has no key, or the person cancelled), `unsupportedSuite`, and `badSignature` and `tampered` for received data that fails its checks.
-- Whether encryption on disk is on by default for new databases, and in which cases, is decided before phase 2 ships it.
+- The spec names the options of section 9 in each binding's API.
 - Bindings for Node and servers document that device keys and the storage.md 4.5 record must not come back from a virtual machine snapshot, which would reuse write and batch numbers.
 - The claims and limits in [spec/threat-model.md](../spec/threat-model.md) go into the documentation's Security section before the first release that syncs, as [SECURITY.md](../SECURITY.md) promises.
+
+### 9. Options for the app
+
+The developer of the app chooses how CairnDB protects the app's data: every choice below is an option of the database or of sync, with a default that suits most apps. Options change how keys are kept and what the person must do; none of them weakens what the relay or the network can see.
+
+| Option | Choices | Default | What it trades |
+|---|---|---|---|
+| Encryption on disk | on, off, or automatic | automatic: on when the database syncs, off when it never syncs | On protects a lost or copied device; but if the app loses the key and the data is not synced, the data is gone for good. |
+| How the file key is kept (2.3, 2.4) | the platform's key store, a passphrase (Argon2id), a passkey, a key the app gives (for example from its own server); several at once, each a key slot | the platform's key store (on the web, the WebCrypto key of 2.4) | Stronger ways ask more of the person (typing a passphrase, a passkey prompt) or of the app (a server). |
+| Recovery words (4.1) | 24 words (a 32-byte root) or 12 words (a 16-byte root, stretched to 32 bytes by HKDF) | 24 | 12 words are easier to write down; 24 keep a full security margin against quantum search. |
+| Devices keep the recovery root (4.1) | yes or no | no | Yes lets the app show the words again later and add devices without them; a stolen device then carries the identity. |
+| Show the recovery root as | words, QR code, file | words | Only how the app presents it. |
+| Padding of sealed batches (1) | the padding buckets of the spec, or a larger minimum | the spec's buckets | More padding hides sizes better and costs bandwidth. It cannot be turned off below the spec's buckets. |
+
+Not options, so that every database keeps the same floor:
+
+- Data sent through a relay is always sealed and signed (sections 1 and 3).
+- The algorithms are those of the suite (section 3); an app cannot pick weaker ones. A new suite comes with a new CairnDB version.
+- When encryption on disk is on, it covers the whole file and its write-ahead log (2.1): there is no per-field choice.
 
 ## Consequences
 
