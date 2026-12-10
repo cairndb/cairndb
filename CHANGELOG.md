@@ -39,6 +39,7 @@ The first alpha: the local database, for JavaScript and TypeScript (npm `cairndb
 - React: `@cairndb/react` with typed hooks for live queries, records, counts and conflicts, Suspense and server rendering, and an example to-do app.
 - Benchmarks comparing CairnDB with plain SQLite, measuring known slow spots as data grows, and size on disk, with a script comparing two commits and an on-demand CI workflow.
 - Faster core: an index on the change log by transaction (storage format 2), less work per write, and received transactions taken in within one SQLite transaction. Applying 10,000 received transactions went from about 9 s to 1.6 s; listing transactions for another device no longer slows down with the square of the log.
+- JavaScript: `transaction()` gives typed results when its body returns the writes it made; `add`, `setAdd`, `setRemove` and `resolve` accept only fields of the right kind, and upserts require the primary key. **Breaking for TypeScript code** that passed other fields or upserts without a key.
 - Faster local edits: updating a record changes its stored row in place instead of computing it from its whole history, so the cost no longer grows with the record's past writes (52 µs at 5,000 writes, from 6.9 ms).
 - CI builds the core for the web (wasm32) on every runner.
 - Tooling: Rust and JavaScript workspaces, `scripts/check.sh` running every check, CI on Linux, macOS and Windows, Renovate.
