@@ -31,7 +31,7 @@ If none is set, the rule is **`keepBoth`**.
 
 Fields of type `text` always use `text`, and counter fields always use `counter`. Nested objects take rules per sub-field.
 
-**Resolving a conflict** works as in git:
+**Resolving a conflict:**
 
 - The app finds records in conflict with a query (`hasConflicts`) and reads, for each field, the competing values (with who, which device and when) and the value before them.
 - `resolve(field, value)` on any device writes the chosen or a new value and clears the conflict everywhere.

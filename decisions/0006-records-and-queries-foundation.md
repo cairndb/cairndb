@@ -72,3 +72,9 @@ We tested an existing SQLite extension that adds merging to ordinary tables. It 
 - **One JSON document per record**, with indexes on JSON paths. Schema changes would touch no tables, but queries and indexes are slower and less precisely typed. Rejected.
 - **IndexedDB on the web.** A smaller download, but the web would need its own query and index code and could behave differently from other platforms. Rejected.
 - **A key-value store with our own query engine.** We would have to write the query planner, indexes and transactions that SQLite already provides on every platform. Rejected.
+
+## Amendments
+
+### 2026-12-10: the log keeps every entry
+
+[ADR 0009](0009-format-1-keeps-the-whole-log.md) replaces the consequence "Removing old log entries by the history setting reclaims that space". Storage format 1 keeps every log entry; the history setting only hides entries from history reads. Entries are removed only once the phase 2 sync protocol shows that no device can still need them. The rest of this decision stands.

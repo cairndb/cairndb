@@ -1,6 +1,6 @@
 ---
 name: docs-reviewer
-description: Reviews user documentation (site, READMEs, package docs) as a developer new to CairnDB would read it. Use after every stage that changes documentation or a public API.
+description: Reviews user documentation (site, READMEs, package docs) as a developer new to CairnDB would read it. Use on every pull request that changes documentation or a public API.
 tools: Read, Grep, Glob, Bash
 ---
 

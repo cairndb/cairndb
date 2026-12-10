@@ -1,0 +1,9 @@
+# cairndb-wasm (Rust crate)
+
+The WebAssembly build of CairnDB for the npm package `cairndb`: the facade, the core and SQLite in one `.wasm` file, with a bridge to JavaScript made with `wasm-bindgen`. Apps never use it directly; the package in [`bindings/js`](../../bindings/js/) builds it, loads it and wraps its API.
+
+- **What it does:** turns JavaScript values into record values and back in their exact form (64-bit integers and dates as `bigint`, scaled counters as decimal strings, bytes as `Uint8Array`); gives the core a `Platform` over the JavaScript clock and random source, which keeps the write-number record in a small SQLite database of its own; and installs SQLite's file layer: OPFS in a browser's dedicated Worker, or files through `node:fs` in Node.
+- **Targets:** `wasm32-unknown-unknown` only. On other targets the crate is empty, so `cargo test --workspace` builds it without effect.
+- **Depends on:** the facade [`cairndb`](../cairndb/) (with `test-platform`, for the package's `cairndb/testing`), `rusqlite` with `sqlite-wasm-rs`, the SQLite file layers `sqlite-wasm-vfs` and `rsqlite-vfs`, `serde_json`, and `wasm-bindgen`, `wasm-bindgen-futures` and `js-sys`. It is a binding (layer 3); no crate depends on it ([scripts/crate-layers.json](../../scripts/crate-layers.json)).
+- **Build:** `node bindings/js/scripts/build-wasm.ts` builds it with the `wasm` profile (release, optimised for size) and runs `wasm-bindgen`. It needs the `wasm32-unknown-unknown` target, LLVM clang for SQLite's C source and `wasm-bindgen-cli` at the version `Cargo.toml` pins ([scripts/README.md](../../scripts/README.md#what-you-need)).
+- **Test:** through the JavaScript package, which runs the query and merge vectors against this build in Node and in three browsers: `scripts/check.sh js`. `scripts/check.sh rust` builds it for `wasm32-unknown-unknown` and runs clippy on it.

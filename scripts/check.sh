@@ -171,6 +171,8 @@ js_readme_node() {
 
 repo_checks() {
   step "repo: spelling" "${PNPM[@]}" exec cspell --no-progress --gitignore "**/*.md"
+  step "repo: vector schemas" node scripts/check-vectors.ts
+  step "repo: script tests" node --test scripts/*.test.ts
   if command -v actionlint >/dev/null 2>&1; then
     step "repo: workflows" actionlint
   else

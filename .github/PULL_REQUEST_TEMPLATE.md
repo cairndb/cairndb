@@ -17,4 +17,4 @@
 - [ ] Tests added or updated
 - [ ] `spec/` and its vectors updated, if behaviour changed
 - [ ] Docs updated, if anything a user sees changed
-- [ ] `CHANGELOG.md` updated under Unreleased
+- [ ] The title says what changed, for users when they see it. A breaking change has `!` in the title and a `BREAKING CHANGE:` line in the description. (The changelog is drafted from titles at release time: CONTRIBUTING.md section 8.)

@@ -17,6 +17,9 @@ importers:
       '@types/node':
         specifier: 22.20.7
         version: 22.20.7
+      ajv:
+        specifier: 8.20.0
+        version: 8.20.0
       cspell:
         specifier: 10.7.0
         version: 10.7.0

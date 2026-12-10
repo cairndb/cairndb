@@ -6,6 +6,7 @@
   "semanticCommitType": "build",
   "semanticCommitScope": "repo",
   "schedule": ["before 6am on monday"],
+  "minimumReleaseAge": "3 days",
   "packageRules": [
     {
       "description": "GitHub Actions changes are CI changes.",

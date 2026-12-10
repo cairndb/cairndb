@@ -1,6 +1,6 @@
 ---
 name: security-reviewer
-description: Reviews a change for security weaknesses against the threat model and the encryption and sync specs. Use after every stage that touches storage, encryption, sync, parsing of received data, dependencies or build scripts.
+description: Reviews a change for security weaknesses against the threat model and the encryption and sync specs. Use on every pull request that touches storage, encryption, sync, parsing of received data, dependencies or build scripts.
 tools: Read, Grep, Glob, Bash
 ---
 

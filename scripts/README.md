@@ -6,8 +6,9 @@ Repository scripts: checks now; release and code generation later.
 |---|---|
 | `check.sh` | Runs every check. `scripts/check.sh` runs all; `scripts/check.sh rust`, `js` or `repo` runs one group. CI runs the same script. |
 | `prepack.ts` | First step of each npm package's `prepack`: removes `dist/`, which the package then builds again, and copies the license files in. |
-| `check-crate-layers.ts` | Fails if a crate depends on a crate in the same or a higher layer. |
-| `crate-layers.json` | The workspace crates by layer, lowest first. Add each new crate here. |
+| `check-crate-layers.ts` | Fails if a crate depends on a crate in the same or a higher layer (an add-on may use the add-ons listed before it), if a workspace crate is not listed in `crate-layers.json`, or if a crate has no `README.md` ([ARCHITECTURE.md section 1](../ARCHITECTURE.md#1-layers)). Its rules are tested in `check-crate-layers.test.ts`. |
+| `crate-layers.json` | The workspace crates by layer, lowest first: core, add-ons (in their order), facade, then bindings and the relay's server. Add each new crate here. |
+| `check-vectors.ts` | Checks every test vector in `spec/vectors/<area>/` against `spec/vectors/<area>.schema.json`, with Ajv. A new area needs its schema. |
 | `packed-install.ts` | Packs `cairndb` and `@cairndb/react` with `npm pack`, installs the tarballs into a new project outside the repository, type-checks the README quickstart and React example there, and runs the quickstart in Node. It needs the npm registry (or an npm cache with React and TypeScript), so `check.sh` runs it only when `PACKED_INSTALL` is set, as CI does. |
 | `test-port.ts` | The port of each package's browser-test server: a free one the system gives, so that several checkouts can run the browser tests at once. To fix one, set its variable: `CAIRNDB_JS_TEST_PORT`, `CAIRNDB_REACT_TEST_PORT`, `CAIRNDB_TODO_TEST_PORT` or `CAIRNDB_README_TEST_PORT`. |
 | `bench-compare.sh` | Runs the benchmarks at two commits and prints each change: `scripts/bench-compare.sh main` compares the working tree with `main`. Not part of the checks ([`crates/cairndb/benches/README.md`](../crates/cairndb/benches/README.md)). |
@@ -18,13 +19,13 @@ Repository scripts: checks now; release and code generation later.
 |---|---|
 | `rust` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, crate layers, a build of the crates for `wasm32-unknown-unknown` with clippy for the wasm crate, `cargo deny check` (licenses and advisories, settings in `deny.toml`) |
 | `js` | Biome lint and format, TypeScript type checks, the npm package's wasm build, tests (with the query and merge vectors), build, the README quickstart run as written in Node ([`examples/readme`](../examples/readme/)), and the browser tests in Chromium, Firefox and WebKit (with the README quickstart and the to-do example app); then the documentation site ([`site/`](../site/)): its build, which fails on a broken link or anchor and type-checks the code samples, and the samples run in Node |
-| `repo` | Spelling of every Markdown file (cSpell, British English; add words to `.cspell/project-words.txt`), `actionlint` for workflows, `shellcheck` for shell scripts |
+| `repo` | Spelling of every Markdown file (cSpell, British English; add words to `.cspell/project-words.txt`), the test vectors against their schemas, the tests of these scripts (`node --test`), `actionlint` for workflows, `shellcheck` for shell scripts |
 
 ## What you need
 
 - Rust through rustup: the toolchain in `rust-toolchain.toml` installs itself.
 - Node 22.18 or later, and pnpm through Corepack: run `corepack enable` once (it may need administrator rights). Without it, `check.sh` uses `corepack pnpm`.
-- `pnpm install` once, for the JavaScript tools.
+- `pnpm install` once, for the JavaScript tools (the `repo` checks need them too).
 - For the wasm build: `rustup target add wasm32-unknown-unknown` and LLVM clang with the wasm32 target (on PATH, in `C:/Program Files/LLVM/bin`, or named by `CLANG_DIR`).
 - For the npm package's wasm build, also `cargo install wasm-bindgen-cli --version 0.2.129 --locked`.
 - For the browser tests: `pnpm --filter cairndb exec playwright install chromium-headless-shell firefox webkit`.

@@ -24,9 +24,12 @@ Thank you for helping. This file says how work is done here. It applies to peopl
 
 Decisions that shape the project are recorded in [`decisions/`](decisions/), one file each, numbered.
 
-- To propose one, copy [`decisions/template.md`](decisions/template.md) to the next number with status `proposed` and open a pull request. Merging it accepts it.
+- To propose one, copy [`decisions/template.md`](decisions/template.md) to the next number with status `proposed` and open a pull request.
+- A proposed ADR may be merged into `main` while it is still discussed, so that specs and other ADRs can refer to it. While proposed, it may change.
+- An ADR is accepted by the pull request that sets its status to `accepted`. Code that depends on it waits for that.
 - The reasons must stand on their own. "Decided by" names a role (`maintainers`), not a person.
-- An accepted ADR is not rewritten. A later change is an amendment at its end, with a date, or a new ADR that supersedes it.
+- An accepted ADR is not rewritten. A later change is an amendment at its end, with a date, or a new ADR that supersedes it. Small fixes may be made in place: a typo, a broken link, or wording that changes no meaning, with the commit saying so.
+- The index in [`decisions/README.md`](decisions/README.md) shows each ADR's status and its amendments.
 
 ## 4. The spec
 
@@ -35,8 +38,9 @@ Decisions that shape the project are recorded in [`decisions/`](decisions/), one
 ## 5. Code
 
 - **Checks:** `scripts/check.sh` runs every check that CI runs ([scripts/README.md](scripts/README.md)). Run it before opening a pull request.
-- **Rust:** `cargo fmt`, `cargo clippy -- -D warnings`, tests beside the code. No `unsafe` without a comment saying why it is sound.
-- **TypeScript:** strict mode, the repository's lint and format settings, tests beside the code (`*.test.ts`).
+- **Rust:** `cargo fmt`, `cargo clippy -- -D warnings`. No `unsafe` without a comment saying why it is sound.
+- **TypeScript:** strict mode, the repository's lint and format settings.
+- **Tests** go where [ARCHITECTURE.md section 4](ARCHITECTURE.md#4-files-and-modules) says: in Rust, unit tests at the end of the file and tests of the public API in `tests/`; in TypeScript, Node tests in `test/` and browser tests in `browser-test/`.
 - **Dependencies:** exact versions, added on purpose with a reason in the pull request. Licenses must be compatible with MIT and Apache-2.0.
 - **Names** say what a thing is or does. No `utils`, `misc`, `helpers` or `common` folders.
 - **Crates depend only downwards:** an add-on may use the core, never the reverse.
@@ -70,16 +74,19 @@ type(area): what changed, in the present tense (#PR)
 | `build` | build setup, dependencies | none |
 | `chore` | anything else that users do not see | none |
 
-- **Area** is the part touched: `core`, `query`, `merge`, `crypto`, `sync`, `direct`, `relay`, `collab`, `presence`, `attachments`, `js`, `react`, `swift`, `kotlin`, `spec`, `site`, `repo`.
-- **Breaking changes** add `!` after the area and a `BREAKING CHANGE:` line in the body saying what users must change: `feat(query)!: queries return records, not rows`.
+- **Area** is the part touched: `core`, `query`, `live`, `merge`, `migrate`, `storage`, `crypto`, `sync`, `direct`, `relay`, `collab`, `presence`, `attachments`, `js`, `react`, `swift`, `kotlin`, `spec`, `decisions`, `site`, `examples`, `bench`, `repo`.
+- **Breaking changes** add `!` after the area and a `BREAKING CHANGE:` line in the body (the pull request's description, which becomes the body when squashed) saying what users must change: `feat(query)!: queries return records, not rows`.
 - The body says why, when that is not obvious.
 
 Examples: `feat(query): range scans on compound indexes (#12)`, `fix(sync): resend after a lost reply (#15)`, `docs(site): conflict resolution guide (#18)`.
 
 Commits inside a branch may be written freely; only the squashed commit on `main` must follow this form.
 
+The commits on `main` from before the first release predate some of these rules: a few have no area or one not listed above, a `spec` type, or no pull request number.
+
 ## 8. Changelog and releases
 
+- Pull requests do not edit `CHANGELOG.md`. Their titles are what the changelog is drafted from, so a title says what changed, for users when they see it.
 - At release time, `git-cliff` drafts the changelog from the commits on `main` since the last tag, grouped by type, breaking changes first.
 - A maintainer edits the draft into plain sentences for users and moves it into `CHANGELOG.md`.
 - The types decide the next version: a breaking change is a major bump after 1.0 (a minor bump before 1.0), `feat` is minor, `fix` and `perf` are patch.

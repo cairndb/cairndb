@@ -61,3 +61,10 @@ The exact rules, errors and test cases are in [spec/data-model.md](../spec/data-
 - **No history by default.** Small, but restoring a value and seeing who changed what would be opt-in, and most apps would miss it until too late. Rejected.
 - **Forbid rule changes once data exists.** Simple, but a schema could never fix a rule chosen badly at the start. Rejected.
 - **Apply a new rule to all past writes.** Changing `keepBoth` to `lastWins` would silently close open conflicts and drop values. Rejected.
+
+## Amendments
+
+### 2026-12-10: history removal, and rules bound to storage
+
+- [ADR 0009](0009-format-1-keeps-the-whole-log.md) replaces two points of decision 3: "Removing expired history is local to each device and does not sync", and the consequence that devices may hold different amounts of history. Expired history is hidden, not removed; removal waits for the sync protocol, which decides it from what every device holds. The 90-day default and keeping the values an open conflict needs still stand.
+- Decision 4 left out `set`. A field cannot move to or from `text`, `counter` **or `set`**: all three decide how the field's data is stored. [spec/data-model.md section 9.1](../spec/data-model.md#91-allowed-changes) has the full rule and its error, `schemaChangeNotAllowed`.

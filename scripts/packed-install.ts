@@ -4,8 +4,10 @@
  * 1. `npm pack` packs `cairndb` and `@cairndb/react` (their `prepack` builds them again; the
  *    `cairndb` one needs the wasm build).
  * 2. A new project outside the repository installs the two tarballs, with React, its types and
- *    TypeScript at the versions `examples/readme` uses. This step needs the npm registry, or an
- *    npm cache that holds those packages.
+ *    TypeScript at the exact versions `examples/readme` uses, and with install scripts off: no
+ *    package's own code runs while installing. Only these direct dependencies are exact; with no
+ *    lockfile, their own dependencies take the newest version their ranges allow. This step needs the npm registry, or an npm cache
+ *    that holds those packages.
  * 3. The project type-checks the quickstart and the React example (strict, the packages' own
  *    `.d.ts` files checked too) with `nodenext` and with `bundler` module resolution, then runs
  *    the quickstart in Node and checks what it prints, as `examples/readme` does.
@@ -82,6 +84,11 @@ try {
   const version = (name: string) => {
     const found = example.dependencies[name] ?? example.devDependencies[name];
     if (!found) throw new Error(`examples/readme/package.json has no version of ${name}`);
+    if (!/^\d+\.\d+\.\d+$/.test(found)) {
+      throw new Error(
+        `examples/readme/package.json gives ${name} as ${found}: pin it to an exact version, such as 1.2.3`,
+      );
+    }
     return found;
   };
   writeFileSync(
@@ -107,7 +114,11 @@ try {
       2,
     )}\n`,
   );
-  run("npm", ["install", "--no-audit", "--no-fund", "--prefer-offline"], project);
+  run(
+    "npm",
+    ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline"],
+    project,
+  );
 
   // 3. The README's code, taken out as the README test takes it.
   run(process.execPath, ["examples/readme/scripts/extract.ts"], root);

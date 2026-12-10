@@ -16,12 +16,14 @@
     "typecheck": "tsc -p tsconfig.json && pnpm -r run typecheck",
     "test": "pnpm -r run test",
     "build": "pnpm -r run build",
-    "layers": "node scripts/check-crate-layers.ts"
+    "layers": "node scripts/check-crate-layers.ts",
+    "vectors": "node scripts/check-vectors.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
     "@cspell/dict-en-gb": "5.0.38",
     "@types/node": "22.20.7",
+    "ajv": "8.20.0",
     "cspell": "10.7.0",
     "typescript": "7.0.2"
   }

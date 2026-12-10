@@ -19,6 +19,10 @@ jobs:
     name: Benchmarks
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    # Bash with pipefail, so that a failing run is not hidden by `| tee`.
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

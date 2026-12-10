@@ -39,3 +39,9 @@ The "works with care" cases get tools, not just advice. The spec includes: count
 
 - **A general sync engine where a server is in charge.** Covers more apps (global rules, server processing) but the server must read the data, which removes end-to-end encryption. Rejected: privacy is the point.
 - **Documents only, no collections or queries.** Simpler, but apps would each build their own storage beside it. Rejected.
+
+## Amendments
+
+### 2026-12-10: attachments
+
+The "files" add-on is now the attachments add-on, and files belong to records ([ADR 0008](0008-attachments.md)). The rest of this decision stands.

@@ -1,6 +1,6 @@
 ---
 name: style-reviewer
-description: Reviews code and text for readability, naming, consistency and the repository's style rules. Use after every stage or pull request.
+description: Reviews code and text for readability, naming, consistency and the repository's style rules. Use on every pull request.
 tools: Read, Grep, Glob, Bash
 ---
 

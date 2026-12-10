@@ -3,7 +3,7 @@
 The public facade crate: the one crate apps depend on. The add-ons are planned; each will be switched on with a cargo feature of this crate.
 
 - **State:** alpha. It re-exports the core's API (`Database`, `Schema`, `Value` and the rest) and adds `SystemPlatform`, the platform for native programs. It is not published to crates.io yet; the JavaScript package is the way in for the alpha.
-- **Depends on:** `cairndb-core`; the add-on crates will follow. Only the bindings, such as `cairndb-wasm`, may depend on it ([scripts/crate-layers.json](../../scripts/crate-layers.json)).
+- **Depends on:** `cairndb-core`; the add-on crates will follow. Only layer 3 may depend on it (the bindings, such as `cairndb-wasm`, and later the relay's server) ([scripts/crate-layers.json](../../scripts/crate-layers.json)).
 - **Features:** `test-platform` re-exports `TestPlatform`, a platform for tests whose random bytes are not secure.
 - **Test:** `cargo test -p cairndb`, or every check with `scripts/check.sh`.
 - **Benchmarks:** `cargo bench -p cairndb`; see [benches/README.md](benches/README.md).

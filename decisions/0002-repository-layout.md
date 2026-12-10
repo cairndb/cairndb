@@ -45,3 +45,15 @@ The documentation site is built from `site/` and deployed on every merge to `mai
 
 - **A separate docs repository.** Docs drift from code and need a second review. Rejected.
 - **One repository per language.** Bindings drift apart and the spec has no single home. Rejected.
+
+## Amendments
+
+### 2026-12-10: benchmarks, binding crates, the relay's server, integrations and attachments
+
+Building phase 1 settled five things this decision left open or got wrong. The rest of it stands.
+
+- **Benchmarks of the Rust crates live beside the facade**, as cargo benchmarks in `crates/cairndb/benches/`. They need the facade's native platform, and a separate crate in `bench/` would have only that one user. `bench/` stays for benchmarks across languages and their recorded results, once there are any.
+- **The Rust crate of each binding lives in `crates/`** with the others: `cairndb-wasm` now, the FFI crates for Swift and Kotlin later. `bindings/` holds each language's package, which loads that crate (`bindings/js` loads `cairndb-wasm`).
+- **The relay's server joins the cargo workspace and the crate layer check when it is created** (`relay/server`). The workspace takes only `crates/*` until then.
+- **Framework helpers belong in `integrations/`.** The React hooks were built in `bindings/react`; they move to `integrations/react` in a later change, keeping the npm name `@cairndb/react`.
+- **The `File` entity is now `Attachment`** ([ADR 0008](0008-attachments.md)).

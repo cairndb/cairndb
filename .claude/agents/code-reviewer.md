@@ -1,6 +1,6 @@
 ---
 name: code-reviewer
-description: Reviews a change for correctness bugs and test gaps against the spec and decisions. Use after every stage or pull request that changes code.
+description: Reviews a change for correctness bugs and test gaps against the spec and decisions. Use on every pull request that changes code.
 tools: Read, Grep, Glob, Bash
 ---
 
