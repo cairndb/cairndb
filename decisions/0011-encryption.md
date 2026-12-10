@@ -25,7 +25,7 @@ Forces from outside:
 
 Terms used below:
 
-- **Identity:** one person's long-term keys. All of them are derived from the **recovery root**, 32 random bytes shown to the person as 24 words.
+- **Identity:** one person's long-term keys. All of them are derived from the **recovery root**, 32 random bytes, which CairnDB gives to the app (as bytes, and as 24 words through a helper).
 - **Device keys:** each device's own signing and key-exchange key pairs, made on the device.
 - **Database key:** the random key that encrypts a database's transactions for sync, shared by the devices that sync it. Later, each shared space has its own. A database key has **epochs**: rotating it makes a new key with the next epoch number.
 - **File key:** the random key that encrypts one device's copy of a database on disk. It never leaves the device.
@@ -140,7 +140,7 @@ Why these:
 
 ### 4. Keys
 
-**4.1 The recovery root and the identity.** When a person first turns on sync, CairnDB makes a recovery root: 32 random bytes, shown once as 24 words (and, if the app wants, as a QR code or a file). From the root, with HKDF-SHA-256 and a label per key, the device derives the identity's key pairs: a signing pair (Ed25519 and ML-DSA-65 seeds) and a KEM pair (an X-Wing seed). The root is the only secret needed to get back everything after losing every device. The relay never holds it.
+**4.1 The recovery root and the identity.** When a person first turns on sync, CairnDB makes a recovery root: 32 random bytes, returned to the app once. CairnDB gives helpers to turn the root into words and back; how the app presents it to the person (words, a QR code, a file, or not at all) is the app's choice. From the root, with HKDF-SHA-256 and a label per key, the device derives the identity's key pairs: a signing pair (Ed25519 and ML-DSA-65 seeds) and a KEM pair (an X-Wing seed). The root is the only secret needed to get back everything after losing every device. The relay never holds it.
 
 - 32 bytes, not 16, because the root also protects keys meant to last for years. A 16-byte root is enough today against classical attacks, but leaves less margin against a quantum search for it.
 - **Devices do not keep the root or the identity's private keys** after setup, unless the app turns that option on (section 9). The words are needed only to recover, to add a device when no other device is at hand, and to reset the device list (decision 5.4). A stolen device then does not carry the identity with it.
@@ -160,7 +160,7 @@ In phase 4 each shared space gets its own key in the same way, granted to each m
 
 **4.5 A new device gets keys** in one of three ways:
 
-1. **Pairing with a device the person already has.** The new device shows a QR code (or a short code to type) holding its public keys, the database's sync id and a one-time secret. The existing device reads it from the screen, adds the new device to the device list, and sends it grants through the relay. Because the public keys come from the new device's screen, not from the relay, a relay cannot swap them. The grants carry a tag computed with a key derived from the one-time secret, so the new device knows they come from the device that read its code. When the code is typed instead of scanned, the public keys travel through the relay. Each device then commits to a random value before seeing the other's, reveals it after, and both show a short code computed from the keys and both values, for the person to compare before any grant is sent; committing first stops the relay from trying many keys until the codes match. The QR code and the typed code also carry a fingerprint of the identity's public key, so the new device knows which device list it is joining.
+1. **Pairing with a device the person already has.** CairnDB gives the new device a pairing code holding its public keys, the database's sync id and a one-time secret. The app carries the code to the existing device (for example as a QR code to scan, or text to type; CairnDB does not draw it), which adds the new device to the device list, and sends it grants through the relay. Because the public keys come with the code, not from the relay, a relay cannot swap them. The grants carry a tag computed with a key derived from the one-time secret, so the new device knows they come from the device that read its code. When the code is typed instead of scanned, the public keys travel through the relay. Each device then commits to a random value before seeing the other's, reveals it after, and CairnDB gives both apps a short code computed from the keys and both values, for the person to compare before any grant is sent; committing first stops the relay from trying many keys until the codes match. The QR code and the typed code also carry a fingerprint of the identity's public key, so the new device knows which device list it is joining.
 2. **The recovery words.** The device derives the identity, proves it to the relay by signing a challenge with the identity's keys, opens the identity's grants, and adds itself to the device list with an entry signed by the identity.
 3. **A key the app manages itself.** The app can give CairnDB the database key directly, for example from its own server. CairnDB then does no key distribution, and the app takes on everything this decision says about grants and removal.
 
@@ -180,7 +180,7 @@ In phase 4 each shared space gets its own key in the same way, granted to each m
 
 - a device that is offline goes on sealing under the old epoch until it learns of the removal, and what it writes meanwhile can be read with the old key;
 - a relay that works with the removed device can hold back the removal and the rotation from other devices, which then keep sealing under the old epoch; a device notices only when it compares its device list with another device's;
-- a thief with an unlocked device can add a device of their own before the person removes the stolen one. So the removal screen lists every device the removed one added, and offers to remove them too.
+- a thief with an unlocked device can add a device of their own before the person removes the stolen one. So removing a device returns every device the removed one added, for the app to offer removing them too.
 
 A lost device that is still unlocked when the thief gets it can read everything up to the removal.
 
@@ -227,15 +227,14 @@ Because the post-quantum crates have no audit, every hybrid keeps its classical 
 
 ### 9. Options for the app
 
-The developer of the app chooses how CairnDB protects the app's data: every choice below is an option of the database or of sync, with a default that suits most apps. Options change how keys are kept and what the person must do; none of them weakens what the relay or the network can see.
+CairnDB is a library with no user interface: it returns data (keys, words, codes, lists of devices) and the app decides what to show, when, and how. The developer of the app also chooses how CairnDB protects the app's data: every choice below is an option of the database or of sync, with a default that suits most apps. Options change how keys are kept and what the person must do; none of them weakens what the relay or the network can see.
 
 | Option | Choices | Default | What it trades |
 |---|---|---|---|
 | Encryption on disk | on, off, or automatic | automatic: on when the database syncs, off when it never syncs | On protects a lost or copied device; but if the app loses the key and the data is not synced, the data is gone for good. |
 | How the file key is kept (2.3, 2.4) | the platform's key store, a passphrase (Argon2id), a passkey, a key the app gives (for example from its own server); several at once, each a key slot | the platform's key store (on the web, the WebCrypto key of 2.4) | Stronger ways ask more of the person (typing a passphrase, a passkey prompt) or of the app (a server). |
 | Recovery words (4.1) | 24 words (a 32-byte root) or 12 words (a 16-byte root, stretched to 32 bytes by HKDF) | 24 | 12 words are easier to write down; 24 keep a full security margin against quantum search. |
-| Devices keep the recovery root (4.1) | yes or no | no | Yes lets the app show the words again later and add devices without them; a stolen device then carries the identity. |
-| Show the recovery root as | words, QR code, file | words | Only how the app presents it. |
+| Devices keep the recovery root (4.1) | yes or no | no | Yes lets the app get the root again later and add devices without it; a stolen device then carries the identity. |
 | Padding of sealed batches (1) | the padding buckets of the spec, or a larger minimum | the spec's buckets | More padding hides sizes better and costs bandwidth. It cannot be turned off below the spec's buckets. |
 
 Not options, so that every database keeps the same floor:

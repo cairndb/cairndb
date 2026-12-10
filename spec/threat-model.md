@@ -96,7 +96,7 @@ The app sees all data in plain form; CairnDB cannot protect data from the app th
 A removed device or member (A8) keeps everything it read before the removal and the keys of every epoch before it. With the relay's help it can still get old batches, and read them. Removal does not take back what was already shared. In addition:
 
 - a device that is offline when the removal is made goes on sealing under the old epoch until it learns of it, and what it writes meanwhile can be read by the removed device;
-- a thief with an unlocked device can add a device of their own before the stolen one is removed; that device stays until the person removes it too (the removal screen lists the devices the removed one added);
+- a thief with an unlocked device can add a device of their own before the stolen one is removed; that device stays until the person removes it too (removing a device returns the devices the removed one added, so the app can offer to remove them);
 - writes that other devices made after seeing the removed device's late batches are set aside with them, and the person is told.
 
 ### 5.8 No forward secrecy for the log
