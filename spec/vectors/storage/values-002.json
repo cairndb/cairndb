@@ -1,0 +1,362 @@
+{
+  "id": "values-002",
+  "description": "Local writes refused for their values: nothing is written, and the next transaction takes the next write number.",
+  "spec": [
+    "data-model.md#62-types",
+    "data-model.md#65-counters",
+    "data-model.md#5-primary-keys",
+    "storage.md#53-changes"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "v": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "s": {
+              "type": "string"
+            },
+            "n": {
+              "type": "number"
+            },
+            "i": {
+              "type": "integer"
+            },
+            "d": {
+              "type": "date"
+            },
+            "b": {
+              "type": "boolean"
+            },
+            "y": {
+              "type": "bytes"
+            },
+            "nums": {
+              "type": "array",
+              "items": "number"
+            },
+            "ints": {
+              "type": "array",
+              "items": "integer"
+            },
+            "strs": {
+              "type": "array",
+              "items": "string"
+            },
+            "blobs": {
+              "type": "array",
+              "items": "bytes"
+            },
+            "sset": {
+              "type": "array",
+              "items": "string",
+              "conflicts": "set"
+            },
+            "iset": {
+              "type": "array",
+              "items": "integer",
+              "conflicts": "set"
+            },
+            "c0": {
+              "type": "counter"
+            },
+            "c2": {
+              "type": "counter",
+              "scale": 2
+            },
+            "opt": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "time": 1000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "r1",
+            "s": "a"
+          }
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000001a00158204f0afd5d3cacefc735514586e6eb8cda9a4b1c920215d5223b077199d767eafb81871903e8000101627231018b840101686b656570426f7468f6840201686b656570426f7468f6840501686b656570426f7468f6840601686b656570426f7468f6840801686b656570426f7468f6840a01686b656570426f7468f6840b01686b656570426f7468f6840c01686b656570426f7468f6840d01686b656570426f74686161840f01686b656570426f7468f6841001686b656570426f7468f6",
+        "digest": "26afe055aab88c2ba21c637bb4c2fffb3ba6526c9348de9a30ba4b1d04148843"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "x",
+            "s": "a\u0000b"
+          }
+        }
+      ],
+      "note": "a string with U+0000",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "x",
+            "s": {
+              "$repeat": "a",
+              "times": 1048577
+            }
+          }
+        }
+      ],
+      "note": "a string of 1 MiB and one byte",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "x",
+            "n": 9007199254740993
+          }
+        }
+      ],
+      "note": "a whole number no float holds exactly",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "x",
+            "i": 9223372036854775808
+          }
+        }
+      ],
+      "note": "an integer beyond 64 bits",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "x",
+            "c2": "1.234"
+          }
+        }
+      ],
+      "note": "a counter amount with more places than the scale",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "x",
+            "c2": "1.230"
+          }
+        }
+      ],
+      "note": "trailing zeros count as places",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "x",
+            "c0": 9223372036854775808
+          }
+        }
+      ],
+      "note": "a counter amount beyond 64 bits",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "x",
+            "c2": 92233720368547759
+          }
+        }
+      ],
+      "note": "a counter amount beyond 64 bits in units of the scale",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "x",
+            "nums": [
+              [
+                1
+              ]
+            ]
+          }
+        }
+      ],
+      "note": "an array in an array",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "x",
+            "zzz": 1
+          }
+        }
+      ],
+      "note": "a field the schema does not have",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": ""
+          }
+        }
+      ],
+      "note": "an empty key",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+          }
+        }
+      ],
+      "note": "a key of 513 bytes",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "update",
+          "collection": "v",
+          "key": "r1",
+          "values": {
+            "c0": 1
+          }
+        }
+      ],
+      "note": "an update that gives a counter",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "update",
+          "collection": "v",
+          "key": "r1",
+          "values": {
+            "sset": [
+              "a"
+            ]
+          }
+        }
+      ],
+      "note": "an update that gives a set",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 3000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "r2",
+            "s": "b"
+          }
+        }
+      ],
+      "note": "write number 2: the refused writes took none",
+      "expect": {
+        "entry": "86504100000000000000000000000000000002a00158204f0afd5d3cacefc735514586e6eb8cda9a4b1c920215d5223b077199d767eafb8187190bb8000101627232018b840101686b656570426f7468f6840201686b656570426f7468f6840501686b656570426f7468f6840601686b656570426f7468f6840801686b656570426f7468f6840a01686b656570426f7468f6840b01686b656570426f7468f6840c01686b656570426f7468f6840d01686b656570426f74686162840f01686b656570426f7468f6841001686b656570426f7468f6",
+        "digest": "93e4e81a91ed6a7666700d658809681d5292d01210711b0f03253bd3b8ac7659"
+      }
+    }
+  ]
+}

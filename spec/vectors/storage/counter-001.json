@@ -1,0 +1,139 @@
+{
+  "id": "counter-001",
+  "description": "Counter totals: the 16-byte record column (two's complement, first bit flipped) for totals of 0, small, negative and beyond 64 bits from three devices, and their export as exact decimals.",
+  "spec": [
+    "storage.md#64-counter-totals",
+    "data-model.md#65-counters",
+    "data-model.md#12-export-and-import"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "c": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "n": {
+              "type": "counter"
+            },
+            "m": {
+              "type": "counter",
+              "scale": 3
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "time": 1000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "c",
+          "values": {
+            "id": "zero"
+          }
+        },
+        {
+          "op": "insert",
+          "collection": "c",
+          "values": {
+            "id": "one",
+            "n": 1,
+            "m": "-0.001"
+          }
+        },
+        {
+          "op": "insert",
+          "collection": "c",
+          "values": {
+            "id": "big",
+            "n": 9223372036854775807,
+            "m": "-9223372036854775.808"
+          }
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000001a00158206c8a1a52cb40f3a903986506a81f7a18201a97e2b4fc3257f21bd2ef285764fa83871903e8000101647a65726f0180871903e8010101636f6e650182840202f620840302f601871903e8020101636269670182840202f63b7fffffffffffffff840302f61b7fffffffffffffff",
+        "digest": "e7d92482a9062e841fb91df4bea6f0ca12171303455f70ecfcd65f7afa042db9"
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a00158206c8a1a52cb40f3a903986506a81f7a18201a97e2b4fc3257f21bd2ef285764fa81871907d0000201636269670181840302f61b7fffffffffffffff",
+        "865043aa49fa35001288a3f34f010c2a88b201a00158206c8a1a52cb40f3a903986506a81f7a18201a97e2b4fc3257f21bd2ef285764fa81871907d0000201636269670182840202f63b7fffffffffffffff840302f61b7fffffffffffffff"
+      ],
+      "expect": {
+        "applied": 2,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "column": {
+        "collection": "c",
+        "key": "zero",
+        "field": "n"
+      },
+      "expect": {
+        "blob": "80000000000000000000000000000000"
+      }
+    },
+    {
+      "column": {
+        "collection": "c",
+        "key": "one",
+        "field": "n"
+      },
+      "expect": {
+        "blob": "80000000000000000000000000000001"
+      }
+    },
+    {
+      "column": {
+        "collection": "c",
+        "key": "one",
+        "field": "m"
+      },
+      "expect": {
+        "blob": "7fffffffffffffffffffffffffffffff"
+      }
+    },
+    {
+      "column": {
+        "collection": "c",
+        "key": "big",
+        "field": "n"
+      },
+      "expect": {
+        "blob": "80000000000000017ffffffffffffffd"
+      }
+    },
+    {
+      "column": {
+        "collection": "c",
+        "key": "big",
+        "field": "m"
+      },
+      "expect": {
+        "blob": "7fffffffffffffff0000000000000000"
+      }
+    },
+    {
+      "export": {},
+      "expect": [
+        "{\"cairndbExport\":1,\"collections\":[\"c\"],\"database\":\"test\",\"schemaVersion\":1}",
+        "{\"collection\":\"c\",\"key\":\"big\",\"values\":{\"m\":\"-18446744073709551.616\",\"n\":\"27670116110564327421\"}}",
+        "{\"collection\":\"c\",\"key\":\"one\",\"values\":{\"m\":\"-0.001\",\"n\":\"1\"}}",
+        "{\"collection\":\"c\",\"key\":\"zero\",\"values\":{\"m\":\"0.000\",\"n\":\"0\"}}"
+      ]
+    }
+  ]
+}

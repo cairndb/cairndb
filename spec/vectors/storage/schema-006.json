@@ -1,0 +1,50 @@
+{
+  "id": "schema-006",
+  "description": "A list of versions with a gap.",
+  "spec": [
+    "storage.md#43-schema-versions-and-ids"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "a": {
+              "type": "string"
+            },
+            "b": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "version": 3,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "a": {
+              "type": "string"
+            },
+            "b": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "open": {
+    "error": "invalidSchema"
+  }
+}

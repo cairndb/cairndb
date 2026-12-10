@@ -1,0 +1,257 @@
+{
+  "id": "entry-001",
+  "description": "Local transactions of every kind of write, in their canonical encoding and digest: clock readings within a transaction and behind a received one, `saw` with two devices, a resolve and a keep after conflicts.",
+  "spec": [
+    "storage.md#56-canonical-encoding-and-digest",
+    "storage.md#54-what-a-write-saw",
+    "merge-rules.md#32-hybrid-logical-clock"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string",
+              "conflicts": "lastWins"
+            },
+            "stock": {
+              "type": "counter"
+            },
+            "tags": {
+              "type": "array",
+              "items": "string",
+              "conflicts": "set"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "time": 1000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "items",
+          "values": {
+            "id": "r1",
+            "name": "Tea",
+            "stock": 5,
+            "tags": [
+              "b",
+              "a"
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000001a001582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f81871903e80001016272310184840201686b656570426f746863546561840301686c61737457696e73f6840402f605840501f68261616162",
+        "digest": "ac9a82a8e2659ab52eab1b2d1a90a607ca86c0125e1207c66134cd944c4ac416"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "update",
+          "collection": "items",
+          "key": "r1",
+          "values": {
+            "name": "Green tea",
+            "note": null
+          }
+        },
+        {
+          "op": "add",
+          "collection": "items",
+          "key": "r1",
+          "field": "stock",
+          "amount": -2
+        },
+        {
+          "op": "setAdd",
+          "collection": "items",
+          "key": "r1",
+          "field": "tags",
+          "value": "c"
+        },
+        {
+          "op": "setRemove",
+          "collection": "items",
+          "key": "r1",
+          "field": "tags",
+          "value": "a"
+        },
+        {
+          "op": "insert",
+          "collection": "items",
+          "values": {
+            "id": "r2"
+          }
+        }
+      ],
+      "note": "five writes at one time: counts 0 to 4",
+      "expect": {
+        "entry": "86504100000000000000000000000000000002a001582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f85871907d00002016272310182840201686b656570426f746869477265656e20746561840301686c61737457696e73f6871907d00102016272310181840402f621871907d00202016272310181840503f66163871907d00302016272310181840504f66161871907d00401016272320182840201686b656570426f7468f6840301686c61737457696e73f6",
+        "digest": "4bc0ed256b7a93ead698d2f64cdfca404206d63993aebf53f82b364877017019"
+      }
+    },
+    {
+      "time": 1500,
+      "transaction": [
+        {
+          "op": "delete",
+          "collection": "items",
+          "key": "r2"
+        }
+      ],
+      "note": "the clock is behind: the count goes on",
+      "expect": {
+        "entry": "86504100000000000000000000000000000007a001582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f81871907d00503016272320180",
+        "digest": "776a2e945c8367b347945b31b69bc41d40956cede767139cc673a68b781dbf9a"
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a001582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f81871913880001016272330182840201686b656570426f7468644d696e74840301686c61737457696e73f6",
+        "865043aa49fa35001288a3f34f010c2a88b201a001582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f8187191b580001016272340182840201686b656570426f74686453616765840301686c61737457696e73f6"
+      ],
+      "expect": {
+        "applied": 2,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "time": 3000,
+      "transaction": [
+        {
+          "op": "update",
+          "collection": "items",
+          "key": "r3",
+          "values": {
+            "note": "fresh"
+          }
+        }
+      ],
+      "note": "follows C's reading 7000; saw B and C",
+      "expect": {
+        "entry": "86504100000000000000000000000000000008a2504200c01c1b2784e124e133edfd92787c015043aa49fa35001288a3f34f010c2a88b20101582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f8187191b580102016272330181840301686c61737457696e73656672657368",
+        "digest": "f70ee23ef991a2e5aca01a53914648df83aec9079b2e0d327b4e6d71119b86e5"
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c02a001582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f8187191f400002016272330181840201686b656570426f74686953706561726d696e74"
+      ],
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "time": 8000,
+      "transaction": [
+        {
+          "op": "update",
+          "collection": "items",
+          "key": "r3",
+          "values": {
+            "name": "Peppermint"
+          }
+        }
+      ],
+      "note": "concurrent with nothing: a plain update",
+      "expect": {
+        "entry": "86504100000000000000000000000000000009a2504200c01c1b2784e124e133edfd92787c025043aa49fa35001288a3f34f010c2a88b20101582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f8187191f400102016272330181840201686b656570426f74686a5065707065726d696e74",
+        "digest": "24951f2db303ae7199334d15a953f947c548a124dfa8007a0ff62ebd57c33075"
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c03a001582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f81871921340002016272330181840201686b656570426f74686b47617264656e206d696e74"
+      ],
+      "note": "B did not see A's update: a conflict on name",
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "time": 9000,
+      "transaction": [
+        {
+          "op": "resolve",
+          "collection": "items",
+          "key": "r3",
+          "field": "name",
+          "value": "Mint"
+        }
+      ],
+      "expect": {
+        "entry": "8650410000000000000000000000000000000aa2504200c01c1b2784e124e133edfd92787c035043aa49fa35001288a3f34f010c2a88b20101582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f81871923280004016272330181840201686b656570426f7468644d696e74",
+        "digest": "88bae746496cfaa32130a12e31cc09e54af695416a29312af01049bc5cc8478a"
+      }
+    },
+    {
+      "time": 9500,
+      "transaction": [
+        {
+          "op": "update",
+          "collection": "items",
+          "key": "r4",
+          "values": {
+            "name": "Wild sage"
+          }
+        }
+      ],
+      "expect": {
+        "entry": "8650410000000000000000000000000000000ba2504200c01c1b2784e124e133edfd92787c035043aa49fa35001288a3f34f010c2a88b20101582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f818719251c0002016272340181840201686b656570426f74686957696c642073616765",
+        "digest": "c9a994a3d71702c901f4e7e2c3660e995765e8465b491f391927a54f00e8d902"
+      }
+    },
+    {
+      "receive": [
+        "865043aa49fa35001288a3f34f010c2a88b202a001582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f81871927100003016272340180"
+      ],
+      "note": "C did not see A's update: a delete conflict",
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "time": 11000,
+      "transaction": [
+        {
+          "op": "resolveDelete",
+          "collection": "items",
+          "key": "r4",
+          "keep": true
+        }
+      ],
+      "expect": {
+        "entry": "8650410000000000000000000000000000000ca2504200c01c1b2784e124e133edfd92787c035043aa49fa35001288a3f34f010c2a88b20201582088919db66c3d1490aab06b46265d85e72836e9592911c0f41a356dabd371058f8187192af80005016272340180",
+        "digest": "ceb1dfa88c6c38f5423647135ba4d5f92609286fb68b85b021e564ebdd778378"
+      }
+    }
+  ]
+}

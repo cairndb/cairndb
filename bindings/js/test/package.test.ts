@@ -44,9 +44,11 @@ const API = [
 
 /** The values `cairndb/testing` exports, on every platform. */
 const TESTING = [
+  "applyEntries",
   "checkDerivedTables",
   "createTestDatabase",
   "deviceId",
+  "entries",
   "explain",
   "setTime",
   "sync",

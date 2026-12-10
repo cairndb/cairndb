@@ -1,0 +1,208 @@
+{
+  "id": "schema-001",
+  "description": "One version with every kind of field: ids by name and path, rules after inheritance, typed defaults, sorted indexes, a local-only collection, the resolved form and its hash; a transaction under it is taken in and exported.",
+  "spec": [
+    "storage.md#43-schema-versions-and-ids",
+    "storage.md#63-canonical-json"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "conflicts": "lastWins",
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "conflicts": "keepBoth",
+          "onDelete": "editWins",
+          "history": {
+            "days": 30
+          },
+          "indexes": [
+            [
+              "name"
+            ],
+            [
+              "count",
+              "name"
+            ],
+            [
+              "address.city"
+            ]
+          ],
+          "fields": {
+            "id": {
+              "type": "string",
+              "required": true
+            },
+            "name": {
+              "type": "string",
+              "required": true,
+              "default": "néw \"one\"\n\u0001"
+            },
+            "price": {
+              "type": "number",
+              "default": 2.5
+            },
+            "count": {
+              "type": "integer",
+              "default": 9007199254740993
+            },
+            "seen": {
+              "type": "date"
+            },
+            "flag": {
+              "type": "boolean",
+              "default": false,
+              "conflicts": "lastWins"
+            },
+            "data": {
+              "type": "bytes",
+              "default": "AQL/"
+            },
+            "list": {
+              "type": "array",
+              "items": "number",
+              "default": [
+                1,
+                0.5,
+                -0.0,
+                1e+21
+              ]
+            },
+            "tags": {
+              "type": "array",
+              "items": "string",
+              "conflicts": "set",
+              "default": [
+                "b",
+                "a",
+                "b"
+              ]
+            },
+            "stock": {
+              "type": "counter",
+              "scale": 2,
+              "default": "1.5"
+            },
+            "plain": {
+              "type": "counter",
+              "conflicts": "counter"
+            },
+            "address": {
+              "type": "object",
+              "conflicts": "lastWins",
+              "fields": {
+                "city": {
+                  "type": "string"
+                },
+                "geo": {
+                  "type": "object",
+                  "fields": {
+                    "lat": {
+                      "type": "number"
+                    }
+                  }
+                },
+                "zip": {
+                  "type": "string",
+                  "conflicts": "keepBoth"
+                }
+              }
+            }
+          }
+        },
+        "Settings": {
+          "primaryKey": "key",
+          "local": true,
+          "fields": {
+            "key": {
+              "type": "string"
+            },
+            "theme": {
+              "type": "string"
+            }
+          }
+        },
+        "notes": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "body": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "forms": [
+    {
+      "version": 1,
+      "resolved": "{\"collections\":{\"Settings\":{\"fields\":{\"key\":{\"type\":\"string\"},\"theme\":{\"required\":false,\"rule\":\"lastWins\",\"type\":\"string\"}},\"history\":{\"days\":90},\"indexes\":[],\"local\":true,\"onDelete\":\"keepBoth\",\"primaryKey\":\"key\"},\"items\":{\"fields\":{\"address\":{\"type\":\"object\"},\"address.city\":{\"required\":false,\"rule\":\"lastWins\",\"type\":\"string\"},\"address.geo\":{\"type\":\"object\"},\"address.geo.lat\":{\"required\":false,\"rule\":\"lastWins\",\"type\":\"number\"},\"address.zip\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"count\":{\"default\":9007199254740993,\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"},\"data\":{\"default\":\"AQL/\",\"required\":false,\"rule\":\"keepBoth\",\"type\":\"bytes\"},\"flag\":{\"default\":false,\"required\":false,\"rule\":\"lastWins\",\"type\":\"boolean\"},\"id\":{\"type\":\"string\"},\"list\":{\"default\":[1,0.5,0,1e+21],\"items\":\"number\",\"required\":false,\"rule\":\"keepBoth\",\"type\":\"array\"},\"name\":{\"default\":\"néw \\\"one\\\"\\n\\u0001\",\"required\":true,\"rule\":\"keepBoth\",\"type\":\"string\"},\"plain\":{\"required\":false,\"rule\":\"counter\",\"scale\":0,\"type\":\"counter\"},\"price\":{\"default\":2.5,\"required\":false,\"rule\":\"keepBoth\",\"type\":\"number\"},\"seen\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"date\"},\"stock\":{\"default\":150,\"required\":false,\"rule\":\"counter\",\"scale\":2,\"type\":\"counter\"},\"tags\":{\"default\":[\"a\",\"b\"],\"items\":\"string\",\"required\":false,\"rule\":\"set\",\"type\":\"array\"}},\"history\":{\"days\":30},\"indexes\":[[\"address.city\"],[\"count\",\"name\"],[\"name\"]],\"onDelete\":\"editWins\",\"primaryKey\":\"id\"},\"notes\":{\"fields\":{\"body\":{\"required\":false,\"rule\":\"lastWins\",\"type\":\"string\"},\"id\":{\"type\":\"string\"}},\"history\":{\"days\":90},\"indexes\":[],\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":1}",
+      "hashed": "{\"collections\":{\"Settings\":{\"fields\":{\"key\":{\"type\":\"string\"},\"theme\":{\"required\":false,\"rule\":\"lastWins\",\"type\":\"string\"}},\"local\":true,\"onDelete\":\"keepBoth\",\"primaryKey\":\"key\"},\"items\":{\"fields\":{\"address\":{\"type\":\"object\"},\"address.city\":{\"required\":false,\"rule\":\"lastWins\",\"type\":\"string\"},\"address.geo\":{\"type\":\"object\"},\"address.geo.lat\":{\"required\":false,\"rule\":\"lastWins\",\"type\":\"number\"},\"address.zip\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"count\":{\"default\":9007199254740993,\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"},\"data\":{\"default\":\"AQL/\",\"required\":false,\"rule\":\"keepBoth\",\"type\":\"bytes\"},\"flag\":{\"default\":false,\"required\":false,\"rule\":\"lastWins\",\"type\":\"boolean\"},\"id\":{\"type\":\"string\"},\"list\":{\"default\":[1,0.5,0,1e+21],\"items\":\"number\",\"required\":false,\"rule\":\"keepBoth\",\"type\":\"array\"},\"name\":{\"default\":\"néw \\\"one\\\"\\n\\u0001\",\"required\":true,\"rule\":\"keepBoth\",\"type\":\"string\"},\"plain\":{\"required\":false,\"rule\":\"counter\",\"scale\":0,\"type\":\"counter\"},\"price\":{\"default\":2.5,\"required\":false,\"rule\":\"keepBoth\",\"type\":\"number\"},\"seen\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"date\"},\"stock\":{\"default\":150,\"required\":false,\"rule\":\"counter\",\"scale\":2,\"type\":\"counter\"},\"tags\":{\"default\":[\"a\",\"b\"],\"items\":\"string\",\"required\":false,\"rule\":\"set\",\"type\":\"array\"}},\"onDelete\":\"editWins\",\"primaryKey\":\"id\"},\"notes\":{\"fields\":{\"body\":{\"required\":false,\"rule\":\"lastWins\",\"type\":\"string\"},\"id\":{\"type\":\"string\"}},\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":1}",
+      "hash": "fd80b463da2934117ef482e446e35d3852b5a402e24c768f84dd3c321c85392d"
+    }
+  ],
+  "ids": {
+    "Settings": {
+      "id": 1,
+      "fields": {
+        "key": 1,
+        "theme": 2
+      }
+    },
+    "items": {
+      "id": 2,
+      "fields": {
+        "address": 1,
+        "address.city": 2,
+        "address.geo": 3,
+        "address.geo.lat": 4,
+        "address.zip": 5,
+        "count": 6,
+        "data": 7,
+        "flag": 8,
+        "id": 9,
+        "list": 10,
+        "name": 11,
+        "plain": 12,
+        "price": 13,
+        "seen": 14,
+        "stock": 15,
+        "tags": 16
+      }
+    },
+    "notes": {
+      "id": 3,
+      "fields": {
+        "body": 1,
+        "id": 2
+      }
+    }
+  },
+  "steps": [
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820fd80b463da2934117ef482e446e35d3852b5a402e24c768f84dd3c321c85392d83871903e8000102627231028d840201686c61737457696e73654c65656473840401686c61737457696e73fb404ae66666666666840501686b656570426f7468634c5331840601686b656570426f74681b0020000000000001840701686b656570426f7468430102ff840801686c61737457696e73f5840a01686b656570426f746882f94000f93400840b01686b656570426f746863546561840c02f622840d01686b656570426f7468f94280840e01686b656570426f74681b00000193addd9400840f02f61902c1841001f68261616178871903e8010102627232028c840201686c61737457696e73f6840401686c61737457696e73f6840501686b656570426f7468f6840601686b656570426f74681b0020000000000001840701686b656570426f7468430102ff840801686c61737457696e73f4840a01686b656570426f746884f93c00f93800f90000fb444b1ae4d6e2ef50840b01686b656570426f74686c6ec3a97720226f6e65220a01840d01686b656570426f7468f94100840e01686b656570426f7468f6840f02f61896841001f68261616162871903e8020103626e310181840101686c61737457696e73656669727374"
+      ],
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "export": {},
+      "expect": [
+        "{\"cairndbExport\":1,\"collections\":[\"Settings\",\"items\",\"notes\"],\"database\":\"test\",\"schemaVersion\":1}",
+        "{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"address\":{\"city\":\"Leeds\",\"geo\":{\"lat\":53.8},\"zip\":\"LS1\"},\"count\":9007199254740993,\"data\":\"AQL/\",\"flag\":true,\"list\":[2,0.25],\"name\":\"Tea\",\"plain\":\"-3\",\"price\":3.25,\"seen\":1733788800000,\"stock\":\"7.05\",\"tags\":[\"a\",\"x\"]}}",
+        "{\"collection\":\"items\",\"key\":\"r2\",\"values\":{\"count\":9007199254740993,\"data\":\"AQL/\",\"flag\":false,\"list\":[1,0.5,0,1e+21],\"name\":\"néw \\\"one\\\"\\n\\u0001\",\"plain\":\"0\",\"price\":2.5,\"stock\":\"1.50\",\"tags\":[\"a\",\"b\"]}}",
+        "{\"collection\":\"notes\",\"key\":\"n1\",\"values\":{\"body\":\"first\"}}"
+      ]
+    }
+  ]
+}

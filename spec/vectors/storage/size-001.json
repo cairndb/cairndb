@@ -1,0 +1,207 @@
+{
+  "id": "size-001",
+  "description": "The size limits of a transaction's canonical encoding: 4 MiB on receipt, refused before it is decoded; 4 MiB less 64 bytes for an app's transaction.",
+  "spec": [
+    "storage.md#55-taking-in-a-transaction-from-another-device",
+    "data-model.md#62-types"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "big": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "s1": {
+              "type": "string"
+            },
+            "s2": {
+              "type": "string"
+            },
+            "s3": {
+              "type": "string"
+            },
+            "s4": {
+              "type": "string"
+            },
+            "s5": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "receive": [
+        {
+          "parts": [
+            "86504200c01c1b2784e124e133edfd92787c01a0015820807517068a4e986879f8c2713693ff884f2be22ccca61de000e99f07fc0b4e7281871903e80001016272310185840201686b656570426f74687a00100000",
+            {
+              "byte": "61",
+              "times": 1048576
+            },
+            "840301686b656570426f74687a00100000",
+            {
+              "byte": "61",
+              "times": 1048576
+            },
+            "840401686b656570426f74687a00100000",
+            {
+              "byte": "61",
+              "times": 1048576
+            },
+            "840501686b656570426f74687a000fff6c",
+            {
+              "byte": "61",
+              "times": 1048428
+            },
+            "840601686b656570426f7468f6"
+          ]
+        }
+      ],
+      "note": "4 MiB and one byte",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidEncoding"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        {
+          "parts": [
+            "86504200c01c1b2784e124e133edfd92787c01a0015820807517068a4e986879f8c2713693ff884f2be22ccca61de000e99f07fc0b4e7281871903e80001016272310185840201686b656570426f74687a00100000",
+            {
+              "byte": "61",
+              "times": 1048576
+            },
+            "840301686b656570426f74687a00100000",
+            {
+              "byte": "61",
+              "times": 1048576
+            },
+            "840401686b656570426f74687a00100000",
+            {
+              "byte": "61",
+              "times": 1048576
+            },
+            "840501686b656570426f74687a000fff6b",
+            {
+              "byte": "61",
+              "times": 1048427
+            },
+            "840601686b656570426f7468f6"
+          ]
+        }
+      ],
+      "note": "exactly 4 MiB",
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "big",
+          "values": {
+            "id": "a1",
+            "s1": {
+              "$repeat": "b",
+              "times": 1048576
+            },
+            "s2": {
+              "$repeat": "b",
+              "times": 1048576
+            },
+            "s3": {
+              "$repeat": "b",
+              "times": 1048576
+            },
+            "s4": {
+              "$repeat": "b",
+              "times": 1048346
+            }
+          }
+        }
+      ],
+      "note": "4 MiB less 63 bytes",
+      "expect": {
+        "error": "invalidValue"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "big",
+          "values": {
+            "id": "a1",
+            "s1": {
+              "$repeat": "b",
+              "times": 1048576
+            },
+            "s2": {
+              "$repeat": "b",
+              "times": 1048576
+            },
+            "s3": {
+              "$repeat": "b",
+              "times": 1048576
+            },
+            "s4": {
+              "$repeat": "b",
+              "times": 1048345
+            }
+          }
+        }
+      ],
+      "note": "exactly 4 MiB less 64 bytes",
+      "expect": {
+        "entry": {
+          "parts": [
+            "86504100000000000000000000000000000001a1504200c01c1b2784e124e133edfd92787c01015820807517068a4e986879f8c2713693ff884f2be22ccca61de000e99f07fc0b4e7281871907d00001016261310185840201686b656570426f74687a00100000",
+            {
+              "byte": "62",
+              "times": 1048576
+            },
+            "840301686b656570426f74687a00100000",
+            {
+              "byte": "62",
+              "times": 1048576
+            },
+            "840401686b656570426f74687a00100000",
+            {
+              "byte": "62",
+              "times": 1048576
+            },
+            "840501686b656570426f74687a000fff19",
+            {
+              "byte": "62",
+              "times": 1048345
+            },
+            "840601686b656570426f7468f6"
+          ]
+        },
+        "digest": "c7c0a0d7dc0bea3bb1822b434748f802876fc67e609f6da4038000a107719758"
+      }
+    }
+  ]
+}

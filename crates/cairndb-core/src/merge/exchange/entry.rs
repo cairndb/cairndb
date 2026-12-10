@@ -309,7 +309,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Received> {
             let [field, change_op, rule, value] = parts.as_slice() else {
                 return Err(encoding("a change has four parts"));
             };
-            let field = int(field, "field id")?;
+            let field = id(field, "field id")?;
             if parsed
                 .last()
                 .is_some_and(|c: &ReceivedChange| c.field >= field)
@@ -337,7 +337,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Received> {
             wall: int(wall, "clock reading")?,
             count: int(count, "clock count")?,
             kind: int(write_kind, "kind")?,
-            collection: int(collection, "collection id")?,
+            collection: id(collection, "collection id")?,
             key: key.clone(),
             on_delete: int(on_delete, "delete rule")?,
             changes: parsed,
@@ -354,6 +354,11 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Received> {
         digest: Sha256::digest(bytes).into(),
         writes: out,
     })
+}
+
+/// A collection or field id: ids start at 1, so a smaller one names nothing any version has.
+fn id(item: &Item, what: &str) -> Result<i64> {
+    positive(item).ok_or_else(|| encoding(format!("a {what} is a whole number from 1 to 2^63 - 1")))
 }
 
 /// A whole number from 1 that fits a signed 64-bit integer.

@@ -1,0 +1,298 @@
+{
+  "id": "clock-001",
+  "description": "Clock readings on receipt: their ranges, and the ceiling 2^62, above which a reading may only be one more than the largest it follows.",
+  "spec": [
+    "storage.md#55-taking-in-a-transaction-from-another-device",
+    "merge-rules.md#32-hybrid-logical-clock"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string",
+              "required": true,
+              "default": "?"
+            },
+            "n": {
+              "type": "number"
+            },
+            "i": {
+              "type": "integer"
+            },
+            "list": {
+              "type": "array",
+              "items": "integer"
+            },
+            "tags": {
+              "type": "array",
+              "items": "string",
+              "conflicts": "set"
+            },
+            "stock": {
+              "type": "counter"
+            }
+          }
+        },
+        "Local": {
+          "primaryKey": "id",
+          "local": true,
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "x": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b038187200001026272310181840501686b656570426f74686178"
+      ],
+      "note": "wall -1",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e81b000000010000000001026272310181840501686b656570426f74686178"
+      ],
+      "note": "count 2^32",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e82001026272310181840501686b656570426f74686178"
+      ],
+      "note": "count -1",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871b40000000000000010001026272310181840501686b656570426f74686178"
+      ],
+      "note": "above the ceiling, following nothing",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871b40000000000000001affffffff01026272310181840501686b656570426f74686178"
+      ],
+      "note": "at the ceiling, the largest count",
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c02a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871b40000000000000020001026272320181840501686b656570426f74686178"
+      ],
+      "note": "two above the sender's earlier write",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c02a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0382871b40000000000000010001026272320181840501686b656570426f74686178871b40000000000000020001026272330181840501686b656570426f74686178"
+      ],
+      "note": "one above each write it follows, in the same transaction too",
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c04a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0382871b40000000000000030001026272340181840501686b656570426f74686178871b40000000000000050001026272350181840501686b656570426f74686178"
+      ],
+      "note": "a write two above the one before it",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "865043aa49fa35001288a3f34f010c2a88b201a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871b40000000000000010001026272360181840501686b656570426f74686178"
+      ],
+      "note": "another device that saw nothing above the ceiling",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "865043aa49fa35001288a3f34f010c2a88b201a1504200c01c1b2784e124e133edfd92787c03015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871b40000000000000030001026272360181840501686b656570426f74686178"
+      ],
+      "note": "another device one above the largest reading its `saw` names",
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "receive": [
+        "8650442e4c3d0c02cf2c83420d3acb530b2501a15043aa49fa35001288a3f34f010c2a88b201015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871b7fffffffffffffff0001026272370181840501686b656570426f74686178"
+      ],
+      "note": "the largest wall, far above what it follows",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "8650450212e185db794daae95def3c116a2f01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0383871b40000000000000000001026265310181840501686b656570426f74686178871b40000000000000010001026265320181840501686b656570426f7468617887000001026265330181840501686b656570426f74686178"
+      ],
+      "note": "a wall far below the one before it is allowed",
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "receive": [
+        "8650470362b5d31460d6428809f66ae637e801a150450212e185db794daae95def3c116a2f03015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871b40000000000000020001026267310181840501686b656570426f74686178"
+      ],
+      "note": "f is the largest wall of every write `saw` names up to its number, not only the last one",
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "receive": [
+        "865048dea1a4f9830ad6ce3486873f7370ce01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0382871b3ffffffffffffff60001026268310181840501686b656570426f74686178871b40000000000000000001026268320181840501686b656570426f74686178"
+      ],
+      "note": "two writes below and at the ceiling",
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "receive": [
+        "86504ac991e0488a94c2527f964969da7cbf01a15048dea1a4f9830ad6ce3486873f7370ce01015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871b4000000000000001000102626a310181840501686b656570426f74686178"
+      ],
+      "note": "f stops at the number `saw` gives: a later write of that device the receiver holds does not count",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504ac991e0488a94c2527f964969da7cbf01a15048dea1a4f9830ad6ce3486873f7370ce02015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871b4000000000000001000102626a310181840501686b656570426f74686178"
+      ],
+      "note": "the same reading, following both writes",
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    }
+  ]
+}

@@ -1,0 +1,239 @@
+{
+  "id": "export-001",
+  "description": "Export lines in canonical JSON: keys by code point, strings with only the escapes RFC 8785 writes, numbers in their shortest form, exact whole numbers, bytes in base64, counters with their scale's places; collections by name and records by key bytes; a deleted record left out; the stored array and set columns.",
+  "spec": [
+    "data-model.md#12-export-and-import",
+    "storage.md#63-canonical-json",
+    "storage.md#62-in-record-columns"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "things": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "s": {
+              "type": "string"
+            },
+            "n": {
+              "type": "number"
+            },
+            "i": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "bytes"
+            },
+            "nums": {
+              "type": "array",
+              "items": "number"
+            },
+            "set": {
+              "type": "array",
+              "items": "string",
+              "conflicts": "set"
+            },
+            "cash": {
+              "type": "counter",
+              "scale": 2
+            },
+            "o": {
+              "type": "object",
+              "fields": {
+                "z": {
+                  "type": "boolean"
+                },
+                "B": {
+                  "type": "string"
+                },
+                "a": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "Alpha": {
+          "primaryKey": "k",
+          "fields": {
+            "k": {
+              "type": "string"
+            },
+            "v": {
+              "type": "string"
+            }
+          }
+        },
+        "empty": {
+          "primaryKey": "k",
+          "fields": {
+            "k": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "time": 1000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "things",
+          "values": {
+            "id": "t1",
+            "s": "q\"b\\s/\b\t\n\f\r\u0001x\u001f é😀",
+            "n": 1e+21,
+            "i": 9223372036854775807,
+            "y": {
+              "$bytes": "fbff"
+            },
+            "nums": [
+              0.1,
+              1e-07,
+              1e-06,
+              1.2345678901234568e+20,
+              1.5e+300,
+              -0.0,
+              5e-324,
+              100,
+              1.7976931348623157e+308
+            ],
+            "set": [
+              "😀",
+              "�",
+              "B",
+              "a"
+            ],
+            "cash": "-1234.5",
+            "o": {
+              "z": true,
+              "B": "b",
+              "a": -9223372036854775808
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "collection": "things",
+          "values": {
+            "id": "T2",
+            "n": 2.5e-07,
+            "o": {
+              "a": 1
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "collection": "things",
+          "values": {
+            "id": "ét"
+          }
+        },
+        {
+          "op": "insert",
+          "collection": "things",
+          "values": {
+            "id": "zz"
+          }
+        },
+        {
+          "op": "insert",
+          "collection": "Alpha",
+          "values": {
+            "k": "b",
+            "v": "2"
+          }
+        },
+        {
+          "op": "insert",
+          "collection": "Alpha",
+          "values": {
+            "k": "a",
+            "v": "1"
+          }
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000001a001582090fd8c5a59d5f176c83b9018af3cd2d0068fef5048e43b69207ccae3f2b9951b86871903e8000103627431018a840102f63a0001e239840201686b656570426f74681b7fffffffffffffff840401686b656570426f7468fb444b1ae4d6e2ef50840501686b656570426f746889fb3fb999999999999afb3e7ad7f29abcaf48fb3eb0c6f7a0b5ed8dfb441ac53a7e04bcdafb7e41eb2d66005835f90000fb0000000000000001f95640fb7fefffffffffffff840701686b656570426f74686162840801686b656570426f74683b7fffffffffffffff840901686b656570426f7468f5840a01686b656570426f746878187122625c732f08090a0c0d01781f7fe280a8c3a9f09f9880840b01f6846142616163efbfbd64f09f9880840c01686b656570426f746842fbff871903e80101036254320188840201686b656570426f7468f6840401686b656570426f7468fb3e90c6f7a0b5ed8d840501686b656570426f7468f6840701686b656570426f7468f6840801686b656570426f746801840901686b656570426f7468f6840a01686b656570426f7468f6840c01686b656570426f7468f6871903e802010363c3a9740188840201686b656570426f7468f6840401686b656570426f7468f6840501686b656570426f7468f6840701686b656570426f7468f6840801686b656570426f7468f6840901686b656570426f7468f6840a01686b656570426f7468f6840c01686b656570426f7468f6871903e8030103627a7a0188840201686b656570426f7468f6840401686b656570426f7468f6840501686b656570426f7468f6840701686b656570426f7468f6840801686b656570426f7468f6840901686b656570426f7468f6840a01686b656570426f7468f6840c01686b656570426f7468f6871903e804010161620181840201686b656570426f74686132871903e805010161610181840201686b656570426f74686131",
+        "digest": "7cacec1acab21785c2d018e583cb6d269160cf9e63697d39be44b008333194c2"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "delete",
+          "collection": "things",
+          "key": "zz"
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000007a001582090fd8c5a59d5f176c83b9018af3cd2d0068fef5048e43b69207ccae3f2b9951b81871907d0000303627a7a0180",
+        "digest": "5305195b1769839368a91d1de2e2aea44bb72eb537b9ad59b12fc4526e86dd10"
+      }
+    },
+    {
+      "export": {},
+      "expect": [
+        "{\"cairndbExport\":1,\"collections\":[\"Alpha\",\"empty\",\"things\"],\"database\":\"test\",\"schemaVersion\":1}",
+        "{\"collection\":\"Alpha\",\"key\":\"a\",\"values\":{\"v\":\"1\"}}",
+        "{\"collection\":\"Alpha\",\"key\":\"b\",\"values\":{\"v\":\"2\"}}",
+        "{\"collection\":\"things\",\"key\":\"T2\",\"values\":{\"cash\":\"0.00\",\"n\":2.5e-7,\"o\":{\"a\":1},\"set\":[]}}",
+        "{\"collection\":\"things\",\"key\":\"t1\",\"values\":{\"cash\":\"-1234.50\",\"i\":9223372036854775807,\"n\":1e+21,\"nums\":[0.1,1e-7,0.000001,123456789012345680000,1.5e+300,0,5e-324,100,1.7976931348623157e+308],\"o\":{\"B\":\"b\",\"a\":-9223372036854775808,\"z\":true},\"s\":\"q\\\"b\\\\s/\\b\\t\\n\\f\\r\\u0001x\\u001f é😀\",\"set\":[\"B\",\"a\",\"�\",\"😀\"],\"y\":\"+/8=\"}}",
+        "{\"collection\":\"things\",\"key\":\"ét\",\"values\":{\"cash\":\"0.00\",\"set\":[]}}"
+      ]
+    },
+    {
+      "export": {
+        "collections": [
+          "things"
+        ]
+      },
+      "expect": [
+        "{\"cairndbExport\":1,\"collections\":[\"things\"],\"database\":\"test\",\"schemaVersion\":1}",
+        "{\"collection\":\"things\",\"key\":\"T2\",\"values\":{\"cash\":\"0.00\",\"n\":2.5e-7,\"o\":{\"a\":1},\"set\":[]}}",
+        "{\"collection\":\"things\",\"key\":\"t1\",\"values\":{\"cash\":\"-1234.50\",\"i\":9223372036854775807,\"n\":1e+21,\"nums\":[0.1,1e-7,0.000001,123456789012345680000,1.5e+300,0,5e-324,100,1.7976931348623157e+308],\"o\":{\"B\":\"b\",\"a\":-9223372036854775808,\"z\":true},\"s\":\"q\\\"b\\\\s/\\b\\t\\n\\f\\r\\u0001x\\u001f é😀\",\"set\":[\"B\",\"a\",\"�\",\"😀\"],\"y\":\"+/8=\"}}",
+        "{\"collection\":\"things\",\"key\":\"ét\",\"values\":{\"cash\":\"0.00\",\"set\":[]}}"
+      ]
+    },
+    {
+      "column": {
+        "collection": "things",
+        "key": "t1",
+        "field": "set"
+      },
+      "expect": {
+        "text": "[\"B\",\"a\",\"�\",\"😀\"]"
+      }
+    },
+    {
+      "column": {
+        "collection": "things",
+        "key": "t1",
+        "field": "nums"
+      },
+      "expect": {
+        "text": "[0.1,1e-7,0.000001,123456789012345680000,1.5e+300,0,5e-324,100,1.7976931348623157e+308]"
+      }
+    },
+    {
+      "column": {
+        "collection": "things",
+        "key": "T2",
+        "field": "set"
+      },
+      "expect": {
+        "text": "[]"
+      }
+    }
+  ]
+}

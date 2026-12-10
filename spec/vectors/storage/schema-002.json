@@ -1,0 +1,329 @@
+{
+  "id": "schema-002",
+  "description": "Four versions: renames (a field, an object with its fields), a new field taking a renamed field's old name, a removed field, new collections by name, migration steps sorted in the form, a removed collection added again under a new id; a transaction under version 4 is taken in and exported.",
+  "spec": [
+    "storage.md#43-schema-versions-and-ids",
+    "migrations.md#3-declaring-a-migration"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "people": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "address": {
+              "type": "object",
+              "fields": {
+                "city": {
+                  "type": "string"
+                },
+                "street": {
+                  "type": "string"
+                }
+              }
+            },
+            "age": {
+              "type": "integer"
+            }
+          }
+        }
+      }
+    },
+    {
+      "version": 2,
+      "collections": {
+        "people": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "fullName": {
+              "type": "string",
+              "renamedFrom": "name"
+            },
+            "name": {
+              "type": "string"
+            },
+            "home": {
+              "type": "object",
+              "renamedFrom": "address",
+              "fields": {
+                "city": {
+                  "type": "string"
+                },
+                "street": {
+                  "type": "string"
+                },
+                "zip": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "alpha": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "v": {
+              "type": "integer"
+            }
+          }
+        },
+        "Zeta": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "v": {
+              "type": "integer"
+            }
+          }
+        }
+      }
+    },
+    {
+      "version": 3,
+      "collections": {
+        "people": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "fullName": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "home": {
+              "type": "object",
+              "fields": {
+                "city": {
+                  "type": "string"
+                },
+                "street": {
+                  "type": "string"
+                },
+                "zip": {
+                  "type": "string"
+                }
+              }
+            },
+            "label": {
+              "type": "string"
+            },
+            "score": {
+              "type": "number"
+            }
+          },
+          "migrate": [
+            {
+              "from": [
+                "name",
+                "home.street"
+              ],
+              "set": {
+                "label": {
+                  "concat": [
+                    {
+                      "copy": "name"
+                    },
+                    {
+                      "value": " / "
+                    },
+                    {
+                      "copy": "home.street"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "from": [
+                "fullName"
+              ],
+              "set": {
+                "score": {
+                  "value": 2.5
+                }
+              }
+            },
+            {
+              "from": [
+                "home.city",
+                "fullName"
+              ],
+              "deleteIf": {
+                "home.city": "Nowhere"
+              }
+            }
+          ]
+        },
+        "Zeta": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "v": {
+              "type": "integer"
+            }
+          }
+        }
+      }
+    },
+    {
+      "version": 4,
+      "collections": {
+        "people": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "fullName": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "home": {
+              "type": "object",
+              "fields": {
+                "city": {
+                  "type": "string"
+                },
+                "street": {
+                  "type": "string"
+                },
+                "zip": {
+                  "type": "string"
+                }
+              }
+            },
+            "label": {
+              "type": "string"
+            },
+            "score": {
+              "type": "number"
+            }
+          }
+        },
+        "Zeta": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "v": {
+              "type": "integer"
+            }
+          }
+        },
+        "alpha": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "v": {
+              "type": "integer"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "forms": [
+    {
+      "version": 1,
+      "resolved": "{\"collections\":{\"people\":{\"fields\":{\"address\":{\"type\":\"object\"},\"address.city\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"address.street\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"age\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"},\"id\":{\"type\":\"string\"},\"name\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"}},\"history\":{\"days\":90},\"indexes\":[],\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":1}",
+      "hashed": "{\"collections\":{\"people\":{\"fields\":{\"address\":{\"type\":\"object\"},\"address.city\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"address.street\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"age\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"},\"id\":{\"type\":\"string\"},\"name\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"}},\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":1}",
+      "hash": "469c5535c74b6145cec9855153a033d30a2b82898333bff7fcd19c17613e7241"
+    },
+    {
+      "version": 2,
+      "resolved": "{\"collections\":{\"Zeta\":{\"fields\":{\"id\":{\"type\":\"string\"},\"v\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"}},\"history\":{\"days\":90},\"indexes\":[],\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"},\"alpha\":{\"fields\":{\"id\":{\"type\":\"string\"},\"v\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"}},\"history\":{\"days\":90},\"indexes\":[],\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"},\"people\":{\"fields\":{\"fullName\":{\"renamedFrom\":\"name\",\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home\":{\"renamedFrom\":\"address\",\"type\":\"object\"},\"home.city\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home.street\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home.zip\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"name\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"}},\"history\":{\"days\":90},\"indexes\":[],\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":2}",
+      "hashed": "{\"collections\":{\"Zeta\":{\"fields\":{\"id\":{\"type\":\"string\"},\"v\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"}},\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"},\"alpha\":{\"fields\":{\"id\":{\"type\":\"string\"},\"v\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"}},\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"},\"people\":{\"fields\":{\"fullName\":{\"renamedFrom\":\"name\",\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home\":{\"renamedFrom\":\"address\",\"type\":\"object\"},\"home.city\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home.street\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home.zip\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"name\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"}},\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":2}",
+      "hash": "4d9b2fdc4f7df89f0fe7fd4283b4b818e94c1ad422b4e78940d243d39ec5522b"
+    },
+    {
+      "version": 3,
+      "resolved": "{\"collections\":{\"Zeta\":{\"fields\":{\"id\":{\"type\":\"string\"},\"v\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"}},\"history\":{\"days\":90},\"indexes\":[],\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"},\"people\":{\"fields\":{\"fullName\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home\":{\"type\":\"object\"},\"home.city\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home.street\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home.zip\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"label\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"name\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"score\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"number\"}},\"history\":{\"days\":90},\"indexes\":[],\"migrate\":[{\"deleteIf\":{\"home.city\":\"Nowhere\"},\"from\":[\"fullName\",\"home.city\"]},{\"from\":[\"fullName\"],\"set\":{\"score\":{\"value\":2.5}}},{\"from\":[\"home.street\",\"name\"],\"set\":{\"label\":{\"concat\":[{\"copy\":\"name\"},{\"value\":\" / \"},{\"copy\":\"home.street\"}]}}}],\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":3}",
+      "hashed": "{\"collections\":{\"Zeta\":{\"fields\":{\"id\":{\"type\":\"string\"},\"v\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"}},\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"},\"people\":{\"fields\":{\"fullName\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home\":{\"type\":\"object\"},\"home.city\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home.street\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home.zip\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"label\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"name\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"score\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"number\"}},\"migrate\":[{\"deleteIf\":{\"home.city\":\"Nowhere\"},\"from\":[\"fullName\",\"home.city\"]},{\"from\":[\"fullName\"],\"set\":{\"score\":{\"value\":2.5}}},{\"from\":[\"home.street\",\"name\"],\"set\":{\"label\":{\"concat\":[{\"copy\":\"name\"},{\"value\":\" / \"},{\"copy\":\"home.street\"}]}}}],\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":3}",
+      "hash": "7a88c0392f9ba4ddb1f37eddb670d2314b6e4274f529cd0f144131ff95719bdd"
+    },
+    {
+      "version": 4,
+      "resolved": "{\"collections\":{\"Zeta\":{\"fields\":{\"id\":{\"type\":\"string\"},\"v\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"}},\"history\":{\"days\":90},\"indexes\":[],\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"},\"alpha\":{\"fields\":{\"id\":{\"type\":\"string\"},\"v\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"}},\"history\":{\"days\":90},\"indexes\":[],\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"},\"people\":{\"fields\":{\"fullName\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home\":{\"type\":\"object\"},\"home.city\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home.street\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home.zip\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"label\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"name\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"score\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"number\"}},\"history\":{\"days\":90},\"indexes\":[],\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":4}",
+      "hashed": "{\"collections\":{\"Zeta\":{\"fields\":{\"id\":{\"type\":\"string\"},\"v\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"}},\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"},\"alpha\":{\"fields\":{\"id\":{\"type\":\"string\"},\"v\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"integer\"}},\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"},\"people\":{\"fields\":{\"fullName\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home\":{\"type\":\"object\"},\"home.city\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home.street\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"home.zip\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"label\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"name\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"score\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"number\"}},\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":4}",
+      "hash": "96872d69372bed2bdb9e613e0c4bcfc39f726642aa16b0d8691d1d14161cda53"
+    }
+  ],
+  "ids": {
+    "Zeta": {
+      "id": 2,
+      "fields": {
+        "id": 1,
+        "v": 2
+      }
+    },
+    "alpha": {
+      "id": 4,
+      "fields": {
+        "id": 1,
+        "v": 2
+      }
+    },
+    "people": {
+      "id": 1,
+      "fields": {
+        "fullName": 6,
+        "home": 1,
+        "home.city": 2,
+        "home.street": 3,
+        "home.zip": 7,
+        "id": 5,
+        "label": 9,
+        "name": 8,
+        "score": 10
+      }
+    }
+  },
+  "steps": [
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a004582096872d69372bed2bdb9e613e0c4bcfc39f726642aa16b0d8691d1d14161cda5383871903e80001016270310187840201686b656570426f746864596f726b840301686b656570426f7468f6840601686b656570426f746867416e6e204c6565840701686b656570426f7468625931840801686b656570426f746863416e6e840901686b656570426f74686161840a01686b656570426f7468f93e00871903e80101046261310181840201686b656570426f746801871903e8020102627a310181840201686b656570426f746820"
+      ],
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "export": {},
+      "expect": [
+        "{\"cairndbExport\":1,\"collections\":[\"Zeta\",\"alpha\",\"people\"],\"database\":\"test\",\"schemaVersion\":4}",
+        "{\"collection\":\"Zeta\",\"key\":\"z1\",\"values\":{\"v\":-1}}",
+        "{\"collection\":\"alpha\",\"key\":\"a1\",\"values\":{\"v\":1}}",
+        "{\"collection\":\"people\",\"key\":\"p1\",\"values\":{\"fullName\":\"Ann Lee\",\"home\":{\"city\":\"York\",\"zip\":\"Y1\"},\"label\":\"a\",\"name\":\"Ann\",\"score\":1.5}}"
+      ]
+    }
+  ]
+}

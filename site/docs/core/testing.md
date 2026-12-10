@@ -22,11 +22,15 @@ The example uses Node's own test runner; any runner works.
 ```ts file=samples/run/testing.ts region=tools
 ```
 
-`cairndb/testing` also has three tools for tests that check how the database works, rather than what your app stores:
+`cairndb/testing` also has five tools for tests that check how the database works, rather than what your app stores:
 
 - `deviceId(db)` gives the database's device id, as 32 hex digits. A test database's id starts with its `device` letter's code: `41…` for `A`.
 - `explain(db, collection, query, read?)` tells how a query would run: `needsIndex` (the query has conditions or a sort), `indexUsable` (an index serves it), and the SQL (`sql`) and SQLite's plan (`plan`, a list of lines), for debugging. `read` is `"find"` (the default), `"findOne"` or `"count"`. Use it to check that your queries use an index, without turning on `requireIndex`.
 - `checkDerivedTables(db)` checks that the records the database stores are the ones its changes give, and throws if not. It reads the whole database: use it in tests only.
+- `entries(db)` gives the changes the database would send to another device, each a `Uint8Array`, in an order another device can take them in. Changes to local-only collections are left out.
+- `applyEntries(db, list)` takes in such changes as if another device sent them, with the same checks, and gives a report: how many it took in (`applied`), already had (`alreadyHeld`) or must wait with (`heldBack`, a change it depends on is missing), and the ones it refused (`refused`, each with its place in the list and an error `code` and `message`).
+
+`entries` and `applyEntries` may change until sync between devices is built.
 
 ## Options
 

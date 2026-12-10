@@ -6,6 +6,7 @@ Test vectors are test cases written as data, so that every implementation and ev
 |---|---|---|
 | [`merge/`](merge/) | [merge-rules.md](../merge-rules.md), the merging parts of [data-model.md](../data-model.md), and [migrations.md](../migrations.md) (files `migrate-…`) | [`merge.schema.json`](merge.schema.json) |
 | [`query/`](query/) | [query.md](../query.md) | [`query.schema.json`](query.schema.json) |
+| [`storage/`](storage/) | the byte-exact rules of [storage.md](../storage.md) (ids, resolved forms and hashes, canonical encodings, value CBOR, canonical JSON, counter totals, the checks on receipt) and the export of [data-model.md](../data-model.md) | [`storage.schema.json`](storage.schema.json) |
 | [`encryption/`](encryption/) | [encryption.md](../encryption.md) | [`encryption.schema.json`](encryption.schema.json) |
 | [`sync/`](sync/) | [sync.md](../sync.md) | [`sync.schema.json`](sync.schema.json); the fields of each kind are in [`sync/README.md`](sync/README.md) |
 
@@ -95,9 +96,9 @@ Every vector MUST be valid against [`merge.schema.json`](merge.schema.json) (JSO
 ### Not covered here
 
 - Generated keys: they are random. The format rule is in [data-model.md section 5](../data-model.md#5-primary-keys).
-- Value validation errors (`invalidValue`, `required`, `counterOverflow`) and rejected schema changes: these are local checks, tested per binding.
+- Value validation errors (`invalidValue`, `required`, `counterOverflow`) and rejected schema changes: these are local checks, tested per binding. The storage vectors cover the value refusals every binding shares.
 - The history setting: it only limits what history reads return, and format 1 removes nothing from the log ([data-model.md section 8.2](../data-model.md#82-how-long-it-is-kept), [ADR 0009](../../decisions/0009-format-1-keeps-the-whole-log.md)). Merge vectors check merged state, not history reads.
-- Readings beyond the clock ceiling ([merge-rules.md section 3.2](../merge-rules.md#32-hybrid-logical-clock)): an honest device gets there only after 2³² writes in one millisecond at the ceiling, and a vector cannot send a reading of its own. The refusal of a reading more than one past what it follows is tested in the Rust core. Nor can a vector make two writes of one device with the same reading, which the write-number tie-break of section 3.3 decides between.
+- Readings beyond the clock ceiling ([merge-rules.md section 3.2](../merge-rules.md#32-hybrid-logical-clock)): an honest device gets there only after 2³² writes in one millisecond at the ceiling, and a merge vector cannot send a reading of its own. The storage vector `clock-001` sends such readings as received entries. Nor can a vector make two writes of one device with the same reading, which the write-number tie-break of section 3.3 decides between.
 - The `text` vectors (`text-001` to `text-004`) describe collaborative text, which is not offered yet ([data-model.md section 6.2](../data-model.md#62-types)): a schema with a `text` field is refused today. Runners skip them until `text` fields are offered.
 
 ## Query vectors
@@ -147,6 +148,70 @@ Values are written as in merge vectors: scaled counters as decimal strings with 
 ### Checks
 
 Every query vector and dataset MUST be valid against [`query.schema.json`](query.schema.json) (JSON Schema 2020-12). It refers to definitions in `merge.schema.json`, so a validator needs both files.
+
+## Storage vectors
+
+A storage vector opens one device with a list of schema versions and checks, byte for byte, what [storage.md](../storage.md) fixes: the ids and hashes the list gives, the canonical encoding of the device's transactions, the values inside them, what the device takes in or refuses from other devices, and its exports. Two implementations that differ by one byte here would refuse each other's transactions, so every core and binding runs them. Their bytes were worked out by an implementation of these rules written apart from the Rust core, and their CBOR was read back with a second CBOR library. A new case is written in the same form, by hand or with any tool, and every runner MUST agree with it.
+
+```json
+{
+  "id": "entry-001",
+  "description": "Local transactions of every kind of write, in their canonical encoding and digest: …",
+  "spec": ["storage.md#56-canonical-encoding-and-digest"],
+  "schemas": [{ "version": 1, "collections": { … } }],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "time": 1000,
+      "transaction": [{ "op": "insert", "collection": "items", "values": { "id": "r1", "name": "Tea" } }],
+      "expect": { "entry": "86504100…", "digest": "…" }
+    }
+  ]
+}
+```
+
+### Fields
+
+- `id`, `description`, `spec`: as for merge vectors.
+- `schemas`: every schema version the app gives, oldest first, in the form of [data-model.md](../data-model.md) (with `local`, `history`, `indexes` and `migrate` where a version has them). The runner opens one device with them, named `test`, with a clock it sets. Its device id starts with the byte of `A`, as in merge vectors.
+- `open`: instead of `device` and `steps`: opening with `schemas` MUST fail with this error.
+- `device`: the device id the vector writes in place of the device's own: in an expected entry, the 16 bytes after the first two (the array's head and the id's) are the device's id, and a runner compares the entry with them replaced by `device`. Entries from other devices never name it.
+- `forms`: for each version, its resolved form as stored (`resolved`, canonical JSON), the form without each collection's `history` and `indexes` that is hashed (`hashed`), and the chained hash (`hash`), [storage.md section 4.3](../storage.md#43-schema-versions-and-ids).
+- `ids`: the collection id and field ids of the newest version, by collection name and field path, collections and fields that version removed left out.
+- `steps`: what happens, in order (below). After each one the record tables MUST equal what the log gives.
+
+Byte strings are lower-case hexadecimal. A long one is written as `{"parts": [...]}`: its parts in order, each hexadecimal or `{"byte": "61", "times": 1048576}`, a run of one byte.
+
+### Steps
+
+| Step | Meaning |
+|---|---|
+| `{"time": 1000, "transaction": [writes], "expect": {"entry": …, "digest": …}}` | Sets the clock and makes the writes as one transaction. Writes are in the merge vector form (`op`, `collection`, `key`, `values`, `field`, `amount`, `value`, `keep`). The device MUST then hold one more entry, the vector's bytes (with `device` in place of its id), whose SHA-256 is `digest`. `digest` checks the vector itself. |
+| `… "expect": {"error": "invalidValue"}` | The transaction MUST fail with this error and add no entry. |
+| `{"receive": [entries], "expect": {"applied": 1, "alreadyHeld": 0, "heldBack": 0, "refused": [{"index": 0, "error": "invalidEncoding"}]}}` | Takes in the entries as if another device sent them, in one call. The counts and the refused entries, by their place in the list, MUST be these. |
+| `{"export": {}, "expect": [lines]}` | Exports every collection (or `{"collections": [...]}`, those). The text MUST be the lines, each ended by a line feed. |
+| `{"column": {"collection": "c", "key": "big", "field": "n"}, "expect": {"blob": "…"}}` | The record column of that field in the database file MUST hold these bytes (`blob`) or this text (`text`). |
+
+`note`, where given, says what a step tests. In `values`, `{"$bytes": "00ff"}` is a `bytes` value and `{"$repeat": "a", "times": 1048577}` a string of the text repeated; whole numbers MUST be read exactly, as for query vectors.
+
+A runner that cannot read the database file, such as a binding's, skips `forms`, `ids` and `column` steps and says how many it skipped; the core's runner makes them. A binding's runner still checks every hash and id through the entries: a transaction under another hash is refused, and the record a received entry makes shows each field by its id. `schema-003` and `schema-004` each take in one entry made under the hash they share.
+
+Not covered here: a received `saw` that names the receiving device (its id differs between runners), and a local write of NaN or an infinity (JSON cannot write them; the core's own tests cover them).
+
+| Files | What they test |
+|---|---|
+| `schema-001` to `schema-004` | Ids, resolved forms and chained hashes of one version and of a chain with renames, removals, a collection added again and migration steps; two spellings of one version with one hash. |
+| `schema-005` to `schema-008` | Lists of versions refused with `invalidSchema`. |
+| `entry-001` | The canonical encoding and digest of every kind of write, clock readings in a transaction and behind a received one, `saw` with two devices. |
+| `values-001`, `values-002` | Values of every type in deterministic CBOR and in exports; values a write refuses. |
+| `received-001`, `received-002` | Received transactions refused for their encoding (check 1), schema (check 2) or values (check 3), and some that are taken in. |
+| `clock-001` | Ranges of clock readings and the ceiling, on receipt. |
+| `size-001` | The largest transaction on receipt and the largest an app may write. |
+| `export-001`, `counter-001` | Canonical JSON in exports and array columns; counter totals as 16-byte columns and exact decimals. |
+
+### Checks
+
+Every storage vector MUST be valid against [`storage.schema.json`](storage.schema.json) (JSON Schema 2020-12). It refers to definitions in `merge.schema.json`, so a validator needs both files.
 
 ## Encryption vectors
 

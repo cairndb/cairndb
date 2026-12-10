@@ -48,7 +48,7 @@ Every write also carries a **clock reading**, from a hybrid logical clock: a pai
 
 So a write that follows another, on any device, always has a larger reading, even if the device's own clock is behind. The *wall* part is what apps see as a write's time. It stays close to real time unless a device sends a reading far ahead of it: every later write then has at least that reading's *wall*.
 
-A received reading outside these ranges is refused with `invalidValue` ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)). So is one whose *wall* is above the ceiling and above *f* + 1. Here *f* is the largest *wall* the write follows: of the writes the transaction's `saw` names, of the sending device's earlier writes, and of the earlier writes of the same transaction. A device takes a transaction in only once it holds all of these ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)), so every device computes the same *f* and decides the same, whatever else it holds; the receiving device's own clock plays no part. A reading above the ceiling therefore only ever follows the readings before it, one millisecond at a time. The ceiling is about 146 million years after 1970, so no real clock reaches it; it is there so that a faulty or hostile device cannot send a reading so large that no later write could follow it. Without it, one such reading would make every later write sort before the writes it saw, on every device, for good.
+A received reading outside these ranges is refused with `invalidValue` ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)). So is one whose *wall* is above the ceiling and above *f* + 1. Here *f* is the largest *wall* the write follows: of every write of each device in the transaction's `saw`, up to the number `saw` gives it (later writes of that device the receiver may hold do not count); of the sending device's earlier writes; and of the earlier writes of the same transaction. A device takes a transaction in only once it holds all of these ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)), so every device computes the same *f* and decides the same, whatever else it holds; the receiving device's own clock plays no part. A reading above the ceiling therefore only ever follows the readings before it, one millisecond at a time. The ceiling is about 146 million years after 1970, so no real clock reaches it; it is there so that a faulty or hostile device cannot send a reading so large that no later write could follow it. Without it, one such reading would make every later write sort before the writes it saw, on every device, for good.
 
 ### 3.3 Write order
 
@@ -187,7 +187,7 @@ Two versions are equal if their values are equal: same type and same content, co
 - Same writes, same result, in any arrival order (section 1).
 - Concurrency from what writes saw, never from clocks (section 4).
 - Write order by hybrid clock, then device id, then write number (section 3).
-- A received reading above the ceiling only one past the reading before it (section 3.2).
+- A received reading above the ceiling at most one past the largest reading it follows (section 3.2).
 - Provisional value: the latest version (section 5.1).
 - Base: the value before the competing changes (section 6.2).
 - Custom functions: deterministic, computed on read (section 5.6).

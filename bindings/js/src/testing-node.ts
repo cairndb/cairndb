@@ -24,8 +24,11 @@ export function createTestDatabase<const C extends CollectionsInput = Record<nev
 }
 
 export {
+  type ApplyReport,
+  applyEntries,
   checkDerivedTables,
   deviceId,
+  entries,
   explain,
   type SyncReport,
   setTime,

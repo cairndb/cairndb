@@ -13,7 +13,7 @@ import {
   openDatabase,
   type StorageKind,
 } from "./database.ts";
-import { StorageError } from "./errors.ts";
+import { type ErrorCode, StorageError } from "./errors.ts";
 import { toJson } from "./json.ts";
 import type { Connector, ReadKind } from "./protocol.ts";
 import type { CollectionsInput, SchemaVersion, Shape, Shapes } from "./schema.ts";
@@ -131,6 +131,35 @@ export async function sync(...databases: object[]): Promise<SyncReport> {
     }
     if (!moved) return { applied };
   }
+}
+
+/** What {@link applyEntries} did with a list of entries. */
+export interface ApplyReport {
+  /** Entries taken in. */
+  applied: number;
+  /** Entries the database held already: sent again, and ignored. */
+  alreadyHeld: number;
+  /** Entries not taken in yet: the database lacks a transaction before them or one they saw. */
+  heldBack: number;
+  /** Entries refused, by their place in the list, with the error's code and message. */
+  refused: { index: number; error: { code: ErrorCode; message: string } }[];
+}
+
+/**
+ * Every log entry a database holds, except those of local-only collections: each one
+ * transaction in its canonical encoding (`spec/storage.md` section 5.6), in an order in which
+ * they can be applied (each after every entry it saw). Unstable until sync is built.
+ */
+export async function entries(db: object): Promise<Uint8Array[]> {
+  return (await access(db).request({ op: "entriesSince", vector: [] })) as Uint8Array[];
+}
+
+/**
+ * Takes in log entries as if another device sent them (`spec/storage.md` section 5.5), with the
+ * same checks. Unstable until sync is built.
+ */
+export async function applyEntries(db: object, list: Uint8Array[]): Promise<ApplyReport> {
+  return (await access(db).request({ op: "apply", entries: list })) as ApplyReport;
 }
 
 /** Checks that a database's record tables equal what its change log gives. */

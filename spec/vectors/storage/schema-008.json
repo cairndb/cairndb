@@ -1,0 +1,52 @@
+{
+  "id": "schema-008",
+  "description": "Two fields that rename the same field.",
+  "spec": [
+    "storage.md#43-schema-versions-and-ids"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "a": {
+              "type": "string"
+            },
+            "b": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "version": 2,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "c": {
+              "type": "string",
+              "renamedFrom": "a"
+            },
+            "d": {
+              "type": "string",
+              "renamedFrom": "a"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "open": {
+    "error": "invalidSchema"
+  }
+}

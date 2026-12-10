@@ -1,0 +1,31 @@
+{
+  "id": "schema-005",
+  "description": "A list of versions that does not start at 1.",
+  "spec": [
+    "storage.md#43-schema-versions-and-ids"
+  ],
+  "schemas": [
+    {
+      "version": 2,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "a": {
+              "type": "string"
+            },
+            "b": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "open": {
+    "error": "invalidSchema"
+  }
+}

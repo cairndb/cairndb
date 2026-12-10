@@ -1,0 +1,54 @@
+{
+  "id": "schema-007",
+  "description": "A renamedFrom that names no field of the version before.",
+  "spec": [
+    "storage.md#43-schema-versions-and-ids"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "a": {
+              "type": "string"
+            },
+            "b": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "version": 2,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "a": {
+              "type": "string"
+            },
+            "b": {
+              "type": "string"
+            },
+            "c": {
+              "type": "string",
+              "renamedFrom": "z"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "open": {
+    "error": "invalidSchema"
+  }
+}

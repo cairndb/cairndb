@@ -1,0 +1,259 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cairndb.dev/spec/vectors/storage.schema.json",
+  "title": "Storage test vector",
+  "description": "One test vector of the byte-exact rules of spec/storage.md and the export of spec/data-model.md. See spec/vectors/README.md.",
+  "type": "object",
+  "required": ["id", "description", "spec", "schemas"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z]+-[0-9]{3}$" },
+    "description": { "type": "string", "minLength": 1 },
+    "spec": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^(storage|data-model|merge-rules|migrations)\\.md#" },
+      "minItems": 1
+    },
+    "schemas": { "type": "array", "items": { "$ref": "#/$defs/schema" }, "minItems": 1 },
+    "device": { "$ref": "#/$defs/deviceId" },
+    "open": {
+      "type": "object",
+      "required": ["error"],
+      "properties": { "error": { "const": "invalidSchema" } },
+      "additionalProperties": false
+    },
+    "forms": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["version", "resolved", "hashed", "hash"],
+        "properties": {
+          "version": { "type": "integer", "minimum": 1 },
+          "resolved": { "type": "string" },
+          "hashed": { "type": "string" },
+          "hash": { "$ref": "#/$defs/hash" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "ids": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["id", "fields"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "fields": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } }
+        },
+        "additionalProperties": false
+      }
+    },
+    "steps": { "type": "array", "items": { "$ref": "#/$defs/step" }, "minItems": 1 }
+  },
+  "oneOf": [
+    { "required": ["open"], "not": { "anyOf": [{ "required": ["steps"] }, { "required": ["forms"] }, { "required": ["ids"] }] } },
+    { "required": ["device"], "not": { "required": ["open"] } }
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "schema": {
+      "description": "A schema version as data-model.md writes it, with the settings merge vectors leave out.",
+      "type": "object",
+      "required": ["version", "collections"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 1 },
+        "conflicts": { "$ref": "merge.schema.json#/$defs/rule" },
+        "collections": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "merge.schema.json#/$defs/name" },
+          "additionalProperties": { "$ref": "#/$defs/collection" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "collection": {
+      "type": "object",
+      "required": ["primaryKey", "fields"],
+      "properties": {
+        "primaryKey": { "$ref": "merge.schema.json#/$defs/name" },
+        "conflicts": { "$ref": "merge.schema.json#/$defs/rule" },
+        "onDelete": { "enum": ["keepBoth", "editWins", "deleteWins"] },
+        "local": { "type": "boolean" },
+        "history": {
+          "type": "object",
+          "required": ["days"],
+          "properties": { "days": { "type": "integer", "minimum": 1 } },
+          "additionalProperties": false
+        },
+        "indexes": {
+          "type": "array",
+          "items": { "type": "array", "minItems": 1, "items": { "$ref": "merge.schema.json#/$defs/path" } }
+        },
+        "fields": { "$ref": "merge.schema.json#/$defs/fields" },
+        "migrate": { "type": "array", "minItems": 1, "items": { "$ref": "merge.schema.json#/$defs/migrationStep" } }
+      },
+      "additionalProperties": false
+    },
+    "hex": { "type": "string", "pattern": "^([0-9a-f]{2})*$" },
+    "deviceId": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "errorName": {
+      "enum": ["invalidEncoding", "invalidValue", "schemaMismatch", "writeIdReused", "exists", "notFound", "required"]
+    },
+    "bytes": {
+      "description": "Bytes as hexadecimal, or as parts: hexadecimal, and runs of one byte repeated.",
+      "oneOf": [
+        { "$ref": "#/$defs/hex" },
+        {
+          "type": "object",
+          "required": ["parts"],
+          "properties": {
+            "parts": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "oneOf": [
+                  { "$ref": "#/$defs/hex" },
+                  {
+                    "type": "object",
+                    "required": ["byte", "times"],
+                    "properties": {
+                      "byte": { "type": "string", "pattern": "^[0-9a-f]{2}$" },
+                      "times": { "type": "integer", "minimum": 1 }
+                    },
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "write": {
+      "type": "object",
+      "required": ["op", "collection"],
+      "properties": {
+        "op": { "enum": ["insert", "update", "delete", "add", "setAdd", "setRemove", "resolve", "resolveDelete"] },
+        "collection": { "type": "string" },
+        "key": { "type": "string" },
+        "values": { "type": "object" },
+        "field": { "type": "string" },
+        "amount": {},
+        "value": {},
+        "keep": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "step": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["time", "transaction", "expect"],
+          "properties": {
+            "time": { "type": "integer", "minimum": 0 },
+            "transaction": { "type": "array", "items": { "$ref": "#/$defs/write" }, "minItems": 1 },
+            "note": { "type": "string" },
+            "expect": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": ["entry", "digest"],
+                  "properties": { "entry": { "$ref": "#/$defs/bytes" }, "digest": { "$ref": "#/$defs/hash" } },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "required": ["error"],
+                  "properties": { "error": { "$ref": "#/$defs/errorName" } },
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["receive", "expect"],
+          "properties": {
+            "receive": { "type": "array", "items": { "$ref": "#/$defs/bytes" }, "minItems": 1 },
+            "note": { "type": "string" },
+            "expect": {
+              "type": "object",
+              "required": ["applied", "alreadyHeld", "heldBack", "refused"],
+              "properties": {
+                "applied": { "type": "integer", "minimum": 0 },
+                "alreadyHeld": { "type": "integer", "minimum": 0 },
+                "heldBack": { "type": "integer", "minimum": 0 },
+                "refused": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["index", "error"],
+                    "properties": {
+                      "index": { "type": "integer", "minimum": 0 },
+                      "error": { "$ref": "#/$defs/errorName" }
+                    },
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["export", "expect"],
+          "properties": {
+            "export": {
+              "type": "object",
+              "properties": { "collections": { "type": "array", "items": { "type": "string" } } },
+              "additionalProperties": false
+            },
+            "note": { "type": "string" },
+            "expect": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["column", "expect"],
+          "properties": {
+            "column": {
+              "type": "object",
+              "required": ["collection", "key", "field"],
+              "properties": {
+                "collection": { "type": "string" },
+                "key": { "type": "string" },
+                "field": { "type": "string" }
+              },
+              "additionalProperties": false
+            },
+            "note": { "type": "string" },
+            "expect": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": ["blob"],
+                  "properties": { "blob": { "$ref": "#/$defs/hex" } },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "required": ["text"],
+                  "properties": { "text": { "type": "string" } },
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

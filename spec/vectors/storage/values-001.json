@@ -1,0 +1,230 @@
+{
+  "id": "values-001",
+  "description": "Values of every type in deterministic CBOR, inside the canonical encoding of local inserts: shortest integers and floats, floats for whole numbers, -0 as 0, sets in set order without repeats, scaled counter amounts, null for an unset field, and the export of the same values.",
+  "spec": [
+    "storage.md#61-in-the-log-deterministic-cbor",
+    "storage.md#53-changes",
+    "data-model.md#12-export-and-import"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "v": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "s": {
+              "type": "string"
+            },
+            "n": {
+              "type": "number"
+            },
+            "i": {
+              "type": "integer"
+            },
+            "d": {
+              "type": "date"
+            },
+            "b": {
+              "type": "boolean"
+            },
+            "y": {
+              "type": "bytes"
+            },
+            "nums": {
+              "type": "array",
+              "items": "number"
+            },
+            "ints": {
+              "type": "array",
+              "items": "integer"
+            },
+            "strs": {
+              "type": "array",
+              "items": "string"
+            },
+            "blobs": {
+              "type": "array",
+              "items": "bytes"
+            },
+            "sset": {
+              "type": "array",
+              "items": "string",
+              "conflicts": "set"
+            },
+            "iset": {
+              "type": "array",
+              "items": "integer",
+              "conflicts": "set"
+            },
+            "c0": {
+              "type": "counter"
+            },
+            "c2": {
+              "type": "counter",
+              "scale": 2
+            },
+            "opt": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "time": 1000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "r1",
+            "s": "",
+            "n": 1,
+            "i": 0,
+            "d": 1733788800000,
+            "b": true,
+            "y": {
+              "$bytes": ""
+            },
+            "nums": [
+              0,
+              -0.0,
+              1,
+              1.5,
+              -2.5,
+              0.5,
+              65504,
+              65505,
+              100000,
+              0.1,
+              1e+300,
+              5e-324,
+              5.960464477539063e-08,
+              6.103515625e-05,
+              3.4028234663852886e+38,
+              1.401298464324817e-45,
+              9007199254740992.0,
+              1e-07,
+              -1e+21
+            ],
+            "ints": [
+              0,
+              23,
+              24,
+              255,
+              256,
+              65535,
+              65536,
+              4294967295,
+              4294967296,
+              9223372036854775807,
+              -1,
+              -24,
+              -25,
+              -256,
+              -257,
+              -9223372036854775808
+            ],
+            "strs": [
+              "",
+              "a",
+              "é",
+              "€",
+              "😀",
+              "\u0001",
+              "line\nbreak"
+            ],
+            "blobs": [
+              {
+                "$bytes": ""
+              },
+              {
+                "$bytes": "00ff"
+              },
+              {
+                "$bytes": "000102030405060708090a0b0c0d0e0f1011121314151617"
+              }
+            ],
+            "sset": [
+              "😀",
+              "�",
+              "z",
+              "a",
+              "z"
+            ],
+            "iset": [
+              3,
+              -1,
+              3,
+              1000000,
+              -1000000,
+              0
+            ],
+            "c0": 0,
+            "c2": "12.5"
+          }
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000001a00158204f0afd5d3cacefc735514586e6eb8cda9a4b1c920215d5223b077199d767eafb81871903e8000101627231018e840101686b656570426f7468f5840201686b656570426f746883404200ff5818000102030405060708090a0b0c0d0e0f1011121314151617840402f61904e2840501686b656570426f74681b00000193addd9400840601686b656570426f746800840801686b656570426f7468900017181818ff19010019ffff1a000100001affffffff1b00000001000000001b7fffffffffffffff2037381838ff3901003b7fffffffffffffff840901f6853a000f423f2000031a000f4240840a01686b656570426f7468f93c00840b01686b656570426f746893f90000f90000f93c00f93e00f9c100f93800f97bfffa477fe100fa47c35000fb3fb999999999999afb7e37e43c8800759cfb0000000000000001f90001f90400fa7f7ffffffa00000001fa5a000000fb3e7ad7f29abcaf48fbc44b1ae4d6e2ef50840c01686b656570426f7468f6840d01686b656570426f746860840e01f6846161617a63efbfbd64f09f9880840f01686b656570426f74688760616162c3a963e282ac64f09f988062017f6a6c696e650a627265616b841001686b656570426f746840",
+        "digest": "d7d0a296202175f419f2fae73f40236564279923229564e937a5bcb70ea52bf8"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "r2",
+            "s": "xxxxxxxxxxxxxxxxxxxxxxxx",
+            "n": -0.0,
+            "i": -9223372036854775808,
+            "d": -1,
+            "b": false,
+            "y": {
+              "$bytes": "ffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "strs": [
+              "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+            ],
+            "c0": -7,
+            "c2": "-0.05",
+            "opt": "set"
+          }
+        },
+        {
+          "op": "insert",
+          "collection": "v",
+          "values": {
+            "id": "r3",
+            "n": 2.5,
+            "c2": 3,
+            "opt": null
+          }
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000002a00158204f0afd5d3cacefc735514586e6eb8cda9a4b1c920215d5223b077199d767eafb82871907d0000101627232018d840101686b656570426f7468f4840201686b656570426f7468f6840302f626840402f624840501686b656570426f746820840601686b656570426f74683b7fffffffffffffff840801686b656570426f7468f6840a01686b656570426f7468f90000840b01686b656570426f7468f6840c01686b656570426f746863736574840d01686b656570426f74687818787878787878787878787878787878787878787878787878840f01686b656570426f74688179010079797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979841001686b656570426f74685818ffffffffffffffffffffffffffffffffffffffffffffffff871907d0010101627233018c840101686b656570426f7468f6840201686b656570426f7468f6840402f619012c840501686b656570426f7468f6840601686b656570426f7468f6840801686b656570426f7468f6840a01686b656570426f7468f94100840b01686b656570426f7468f6840c01686b656570426f7468f6840d01686b656570426f7468f6840f01686b656570426f7468f6841001686b656570426f7468f6",
+        "digest": "b700c480db9b9c6628b55fc8dc4364a56b986b6ff7a29949e0abbae76e67b8fd"
+      }
+    },
+    {
+      "export": {},
+      "expect": [
+        "{\"cairndbExport\":1,\"collections\":[\"v\"],\"database\":\"test\",\"schemaVersion\":1}",
+        "{\"collection\":\"v\",\"key\":\"r1\",\"values\":{\"b\":true,\"blobs\":[\"\",\"AP8=\",\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\"],\"c0\":\"0\",\"c2\":\"12.50\",\"d\":1733788800000,\"i\":0,\"ints\":[0,23,24,255,256,65535,65536,4294967295,4294967296,9223372036854775807,-1,-24,-25,-256,-257,-9223372036854775808],\"iset\":[-1000000,-1,0,3,1000000],\"n\":1,\"nums\":[0,0,1,1.5,-2.5,0.5,65504,65505,100000,0.1,1e+300,5e-324,5.960464477539063e-8,0.00006103515625,3.4028234663852886e+38,1.401298464324817e-45,9007199254740992,1e-7,-1e+21],\"s\":\"\",\"sset\":[\"a\",\"z\",\"�\",\"😀\"],\"strs\":[\"\",\"a\",\"é\",\"€\",\"😀\",\"\\u0001\",\"line\\nbreak\"],\"y\":\"\"}}",
+        "{\"collection\":\"v\",\"key\":\"r2\",\"values\":{\"b\":false,\"c0\":\"-7\",\"c2\":\"-0.05\",\"d\":-1,\"i\":-9223372036854775808,\"iset\":[],\"n\":0,\"opt\":\"set\",\"s\":\"xxxxxxxxxxxxxxxxxxxxxxxx\",\"sset\":[],\"strs\":[\"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"],\"y\":\"////////////////////////////////\"}}",
+        "{\"collection\":\"v\",\"key\":\"r3\",\"values\":{\"c0\":\"0\",\"c2\":\"3.00\",\"iset\":[],\"n\":2.5,\"sset\":[]}}"
+      ]
+    }
+  ]
+}

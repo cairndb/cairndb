@@ -1,0 +1,688 @@
+{
+  "id": "received-002",
+  "description": "Received transactions refused with invalidValue (check 3) or schemaMismatch (check 2), and edge cases taken in: null in a required field, values of fields this device does not know.",
+  "spec": [
+    "storage.md#55-taking-in-a-transaction-from-another-device",
+    "storage.md#47-local-only-collections"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string",
+              "required": true,
+              "default": "?"
+            },
+            "n": {
+              "type": "number"
+            },
+            "i": {
+              "type": "integer"
+            },
+            "list": {
+              "type": "array",
+              "items": "integer"
+            },
+            "tags": {
+              "type": "array",
+              "items": "string",
+              "conflicts": "set"
+            },
+            "stock": {
+              "type": "counter"
+            }
+          }
+        },
+        "Local": {
+          "primaryKey": "id",
+          "local": true,
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "x": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820000000000000000000000000000000000000000000000000000000000000000081871903e80001026272310181840501686b656570426f74686178"
+      ],
+      "note": "another hash for version 1",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "schemaMismatch"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80006026272310181840501686b656570426f74686178"
+      ],
+      "note": "kind 6",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80000026272310181840501686b656570426f74686178"
+      ],
+      "note": "kind 0",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310481840501686b656570426f74686178"
+      ],
+      "note": "onDelete 4",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310081840501686b656570426f74686178"
+      ],
+      "note": "onDelete 0",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e8000102600181840501686b656570426f74686178"
+      ],
+      "note": "an empty key",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001027902016b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b0181840501686b656570426f74686178"
+      ],
+      "note": "a key of 513 bytes",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026261000181840501686b656570426f74686178"
+      ],
+      "note": "a key with U+0000",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e8000101626c310181840201686b656570426f74686178"
+      ],
+      "note": "a write to a local-only collection",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310181840501686b656570426f7468626100"
+      ],
+      "note": "a string with U+0000",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        {
+          "parts": [
+            "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310181840501686b656570426f74687a00100001",
+            {
+              "byte": "61",
+              "times": 1048577
+            }
+          ]
+        }
+      ],
+      "note": "a string of 1 MiB and one byte",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840401686b656570426f746801840501686b656570426f74686178"
+      ],
+      "note": "an integer in a number field",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840101686b656570426f7468f93e00840501686b656570426f74686178"
+      ],
+      "note": "a float in an integer field",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840101686b656570426f74686131840501686b656570426f74686178"
+      ],
+      "note": "a text string in an integer field",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840301686b656570426f746882016132840501686b656570426f74686178"
+      ],
+      "note": "an array item of another type",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840301686b656570426f7468818101840501686b656570426f74686178"
+      ],
+      "note": "an array in an array",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310181840502f601"
+      ],
+      "note": "op 2 on a string field",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840501686b656570426f74686178840601f601"
+      ],
+      "note": "op 1 on a counter field",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840501686b656570426f74686178840703f66161"
+      ],
+      "note": "op 3 in an insert",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80002026272310181840505686b656570426f74686178"
+      ],
+      "note": "op 5",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80002026272310181840701f6816161"
+      ],
+      "note": "op 1 on a set in an update",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840501686b656570426f74686178840701f68261626161"
+      ],
+      "note": "a set's starting values out of set order",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840501686b656570426f74686178840701f68261616161"
+      ],
+      "note": "a set's starting values with a value twice",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840501686b656570426f74686178840701f680"
+      ],
+      "note": "a set's starting values empty",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840501686b656570426f74686178840602686b656570426f746801"
+      ],
+      "note": "a rule on a counter change",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310181840501f66178"
+      ],
+      "note": "no rule on a value change",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e8000102627231018184050167636f756e7465726178"
+      ],
+      "note": "the rule `counter`",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840501686b656570426f7468617884070163736574816161"
+      ],
+      "note": "the rule `set` on a set's starting values",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840501686b656570426f74686178840602f6f6"
+      ],
+      "note": "null as a counter amount",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840501686b656570426f74686178840602f61b8000000000000000"
+      ],
+      "note": "a counter amount beyond 64 bits",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80003026272310181840501686b656570426f74686178"
+      ],
+      "note": "a delete with a change",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80004026272310182840401686b656570426f7468f93e00840501686b656570426f74686178"
+      ],
+      "note": "a resolve with two changes",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80002026272310180"
+      ],
+      "note": "an update with no change",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310182840501686b656570426f74686178840704f66161"
+      ],
+      "note": "an insert with op 4",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310183840501686b656570426f7468f684182802f624841829016a637573746f6d3a616e79a2616101616202"
+      ],
+      "note": "null in a required field, and changes to fields this device does not know: taken in",
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310183840501686b656570426f7468f684182802f624841829016a637573746f6d3a616e79a2616101616202"
+      ],
+      "note": "the same transaction again: ignored",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 1,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310181840501686b656570426f7468656f74686572"
+      ],
+      "note": "another transaction under the same write ids",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "writeIdReused"
+          }
+        ]
+      }
+    }
+  ]
+}

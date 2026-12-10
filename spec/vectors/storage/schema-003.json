@@ -1,0 +1,131 @@
+{
+  "id": "schema-003",
+  "description": "A version with every setting written out, equal to what it would be when left out, with its own history and indexes: the same hash as the other of schema-003 and schema-004.",
+  "spec": [
+    "storage.md#43-schema-versions-and-ids"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "conflicts": "keepBoth",
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "conflicts": "keepBoth",
+          "onDelete": "keepBoth",
+          "local": false,
+          "history": {
+            "days": 7
+          },
+          "indexes": [
+            [
+              "b"
+            ],
+            [
+              "a",
+              "b"
+            ],
+            [
+              "a"
+            ]
+          ],
+          "fields": {
+            "id": {
+              "type": "string",
+              "required": false
+            },
+            "a": {
+              "type": "string",
+              "required": false,
+              "conflicts": "keepBoth"
+            },
+            "b": {
+              "type": "integer",
+              "conflicts": "lastWins"
+            },
+            "n": {
+              "type": "counter",
+              "scale": 0,
+              "conflicts": "counter"
+            },
+            "s": {
+              "type": "array",
+              "items": "integer",
+              "conflicts": "set",
+              "default": [
+                2,
+                1,
+                2
+              ]
+            },
+            "o": {
+              "type": "object",
+              "conflicts": "lastWins",
+              "fields": {
+                "x": {
+                  "type": "number",
+                  "conflicts": "lastWins",
+                  "default": 1
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "forms": [
+    {
+      "version": 1,
+      "resolved": "{\"collections\":{\"items\":{\"fields\":{\"a\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"b\":{\"required\":false,\"rule\":\"lastWins\",\"type\":\"integer\"},\"id\":{\"type\":\"string\"},\"n\":{\"required\":false,\"rule\":\"counter\",\"scale\":0,\"type\":\"counter\"},\"o\":{\"type\":\"object\"},\"o.x\":{\"default\":1,\"required\":false,\"rule\":\"lastWins\",\"type\":\"number\"},\"s\":{\"default\":[1,2],\"items\":\"integer\",\"required\":false,\"rule\":\"set\",\"type\":\"array\"}},\"history\":{\"days\":7},\"indexes\":[[\"a\",\"b\"],[\"a\"],[\"b\"]],\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":1}",
+      "hashed": "{\"collections\":{\"items\":{\"fields\":{\"a\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"},\"b\":{\"required\":false,\"rule\":\"lastWins\",\"type\":\"integer\"},\"id\":{\"type\":\"string\"},\"n\":{\"required\":false,\"rule\":\"counter\",\"scale\":0,\"type\":\"counter\"},\"o\":{\"type\":\"object\"},\"o.x\":{\"default\":1,\"required\":false,\"rule\":\"lastWins\",\"type\":\"number\"},\"s\":{\"default\":[1,2],\"items\":\"integer\",\"required\":false,\"rule\":\"set\",\"type\":\"array\"}},\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":1}",
+      "hash": "7fe5e4526dffd1d2ad57603933827eafa424eb31febc4e679cd6501153d56c4c"
+    }
+  ],
+  "ids": {
+    "items": {
+      "id": 1,
+      "fields": {
+        "a": 1,
+        "b": 2,
+        "id": 3,
+        "n": 4,
+        "o": 5,
+        "o.x": 6,
+        "s": 7
+      }
+    }
+  },
+  "steps": [
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a00158207fe5e4526dffd1d2ad57603933827eafa424eb31febc4e679cd6501153d56c4c81871903e80001016272310184840101686b656570426f74686178840201686c61737457696e7301840601686c61737457696e73f93c00840701f6820102"
+      ],
+      "note": "made under the other spelling's hash: the same bytes in schema-003 and schema-004",
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "receive": [
+        "865043aa49fa35001288a3f34f010c2a88b201a0015820000000000000000000000000000000000000000000000000000000000000000081871903e80001016272310184840101686b656570426f74686178840201686c61737457696e7301840601686c61737457696e73f93c00840701f6820102"
+      ],
+      "note": "the same transaction from another device, under another hash",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "schemaMismatch"
+          }
+        ]
+      }
+    }
+  ]
+}
