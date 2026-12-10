@@ -4,7 +4,7 @@ Repository scripts: checks now; release and code generation later.
 
 | File | What it does |
 |---|---|
-| `check.sh` | Runs every check. `scripts/check.sh` runs all; `scripts/check.sh rust`, `js` or `repo` runs one group. CI runs the same script. |
+| `check.sh` | Runs every check. `scripts/check.sh` runs all; `scripts/check.sh rust`, `js` or `repo` runs one group. `scripts/check.sh quick` is a fast subset to run while working (format, lint, Rust tests, the JS tests in Node, spelling; no browsers or site). CI runs the full script. |
 | `prepack.ts` | First step of each npm package's `prepack`: removes `dist/`, which the package then builds again, and copies the license files in. |
 | `check-crate-layers.ts` | Fails if a crate depends on a crate in the same or a higher layer (an add-on may use the add-ons listed before it), if a workspace crate is not listed in `crate-layers.json`, or if a crate has no `README.md` ([ARCHITECTURE.md section 1](../ARCHITECTURE.md#1-layers)). Its rules are tested in `check-crate-layers.test.ts`. |
 | `crate-layers.json` | The workspace crates by layer, lowest first: core, add-ons (in their order), facade, then bindings and the relay's server. Add each new crate here. |

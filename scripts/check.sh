@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs every check in the repository. Usage: scripts/check.sh [rust|js|repo]...
-# With no argument, runs all three groups. Exits non-zero if any check fails.
+# Runs every check in the repository. Usage: scripts/check.sh [rust|js|repo|quick]...
+# With no argument, runs rust, js and repo. `quick` is a fast subset for use while working: format,
+# lint, Rust tests, the wasm build and the JS tests in Node, and spelling; no browsers, no site. Exits non-zero if any check fails.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -169,6 +170,21 @@ js_readme_node() {
   step "js: readme quickstart in Node" "${PNPM[@]}" --filter cairndb-example-readme run test:node
 }
 
+# The fast subset (see the top of this file). The full groups still run before a merge.
+quick_checks() {
+  if [ ! -d node_modules ]; then
+    step "js: install" "${PNPM[@]}" install --frozen-lockfile
+  fi
+  step "rust: format" cargo fmt --all --check
+  step "rust: clippy" cargo clippy --workspace --all-targets --all-features -- -D warnings
+  step "rust: tests" cargo test --workspace --all-features
+  step "js: lint and format" "${PNPM[@]}" exec biome ci .
+  step "js: typecheck packages" "${PNPM[@]}" -r run typecheck
+  js_wasm_build
+  step "js: tests" "${PNPM[@]}" -r run test
+  step "repo: spelling" "${PNPM[@]}" exec cspell --no-progress --gitignore "**/*.md"
+}
+
 repo_checks() {
   step "repo: spelling" "${PNPM[@]}" exec cspell --no-progress --gitignore "**/*.md"
   step "repo: vector schemas" node scripts/check-vectors.ts
@@ -190,8 +206,9 @@ for group in "${groups[@]}"; do
     rust) rust_checks ;;
     js) js_checks ;;
     repo) repo_checks ;;
+    quick) quick_checks ;;
     *)
-      echo "unknown group: $group (use rust, js or repo)" >&2
+      echo "unknown group: $group (use rust, js, repo or quick)" >&2
       exit 2
       ;;
   esac
