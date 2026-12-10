@@ -1,6 +1,6 @@
 [package]
 name = "cairndb-sync"
-description = "CairnDB's sync: the device list of a synced database, its entries, their checks and the state they give."
+description = "CairnDB's sync: the device list of a synced database, sealed batches of transactions, reports and stability."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,11 @@ sha2.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+# The core, for the property test that batches carry real transactions between databases. Not
+# in WebAssembly: the test opens databases on the native platform.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+cairndb-core = { workspace = true, features = ["test-platform"] }
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 wasm-bindgen-test.workspace = true

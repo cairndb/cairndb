@@ -179,6 +179,7 @@ dependencies = [
 name = "cairndb-sync"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "cairndb-core",
  "cairndb-crypto",
  "serde_json",
  "sha2",

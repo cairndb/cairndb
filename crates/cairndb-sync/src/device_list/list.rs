@@ -156,6 +156,23 @@ impl DeviceList {
         self.entries.get(hash)
     }
 
+    /// The key check values of the entries held that start `epoch` and are not void: one, or
+    /// two on a forked list (`spec/sync.md` 6.5). A device that lacks the key of one of them
+    /// waits for its grant.
+    #[must_use]
+    pub fn epoch_key_checks(&self, epoch: u32) -> Vec<[u8; 32]> {
+        let void = self.state().void();
+        let mut checks: Vec<[u8; 32]> = self
+            .entries
+            .iter()
+            .filter(|(hash, entry)| entry.body().epoch() == Some(epoch) && !void.contains(*hash))
+            .filter_map(|(_, entry)| entry.body().key_check_and_grant().map(|(check, _)| *check))
+            .collect();
+        checks.sort_unstable();
+        checks.dedup();
+        checks
+    }
+
     /// The public keys of a device or of the identity, once an entry that carries them is held.
     #[must_use]
     pub fn public_keys(&self, fingerprint: &Fingerprint) -> Option<&PublicKeys> {
