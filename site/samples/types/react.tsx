@@ -1,5 +1,5 @@
 // Samples of the page "React" (docs/integrations/react.md). Type-checked by the site's build;
-// the hooks themselves are tested in bindings/react and run in examples/react-todo.
+// the hooks themselves are tested in integrations/react and run in examples/react-todo.
 
 // #region setup
 // database.ts
@@ -64,7 +64,20 @@ function Products() {
     </ul>
   );
 }
+
 // #endregion query
+
+// #region row
+import type { CollectionRecord } from "@cairndb/react";
+import { memo } from "react";
+
+type Product = CollectionRecord<Awaited<typeof shop>, "products">;
+
+// renders again only when its record changes
+const ProductRow = memo(function ProductRow({ product }: { product: Product }) {
+  return <li>{product.name}</li>;
+});
+// #endregion row
 
 // #region record
 function ProductName({ id }: { id: string }) {
@@ -120,4 +133,4 @@ export function Counted() {
 }
 // #endregion suspense
 
-export { NameConflict, ProductName };
+export { NameConflict, ProductName, ProductRow };

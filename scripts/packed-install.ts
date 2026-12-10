@@ -63,7 +63,7 @@ try {
   // 1. The tarballs, as `npm publish` would upload them.
   const packs = join(project, "packs");
   mkdirSync(packs);
-  for (const pkg of ["bindings/js", "bindings/react"]) {
+  for (const pkg of ["bindings/js", "integrations/react"]) {
     run("npm", ["pack", "--pack-destination", packs], join(root, pkg));
   }
   const tarballs = readdirSync(packs).filter((name) => name.endsWith(".tgz"));

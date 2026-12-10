@@ -1,4 +1,4 @@
-/** The cases of `cases.tsx`, one Playwright test each. */
+/** The cases in `cases/`, one Playwright test each. */
 export const caseNames = [
   "useQuery follows writes and keeps unchanged records",
   "useQuery does not render for writes outside its result",

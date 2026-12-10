@@ -12,6 +12,8 @@ The [quickstart](https://github.com/cairndb/cairndb#use-it-in-react) in the repo
 
 In short: `createHooks<typeof db>()`, where `db` is the opened database (for the promise `p` that `createDatabase` returns, `createHooks<Awaited<typeof p>>()`), makes a provider and hooks typed by your database; open the database once, outside any component, and give it (or the promise `createDatabase` returns) to the provider; then call the hooks in components below it.
 
+`CollectionRecord<DB, N>` is the type of one record of collection `N` as the hooks give it, for example for the prop of a row component: `type Todo = CollectionRecord<typeof db, "todos">`.
+
 The package also exports a provider and hooks made with no types (`CairnDBProvider`, `useQuery` and so on) for apps that do not need them. Each `createHooks()` call makes its own React context, so an app with several databases makes one set for each.
 
 ## The hooks
@@ -36,5 +38,5 @@ The package also exports a provider and hooks made with no types (`CairnDBProvid
 
 - `pnpm --filter @cairndb/react build` writes `dist/`. Build `cairndb` first.
 - `pnpm --filter @cairndb/react test` runs `test/**/*.test.ts` in Node: server rendering, and the types (checked by `pnpm run typecheck`).
-- `pnpm --filter @cairndb/react run build:browser-test`, then `pnpm --filter @cairndb/react run test:browser`, runs the hooks with React Testing Library in headless Chromium, Firefox and WebKit ([`playwright.config.ts`](https://github.com/cairndb/cairndb/blob/main/bindings/react/playwright.config.ts)). It needs the wasm build of `cairndb`.
+- `pnpm --filter @cairndb/react run build:browser-test`, then `pnpm --filter @cairndb/react run test:browser`, runs the hooks with React Testing Library in headless Chromium, Firefox and WebKit ([`playwright.config.ts`](https://github.com/cairndb/cairndb/blob/main/integrations/react/playwright.config.ts)). It needs the wasm build of `cairndb`.
 - An example app: [`examples/react-todo`](https://github.com/cairndb/cairndb/tree/main/examples/react-todo).

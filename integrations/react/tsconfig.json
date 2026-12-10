@@ -6,8 +6,8 @@
     "jsx": "react-jsx",
     // Checked before the packages are built, so `cairndb` resolves to its source.
     "paths": {
-      "cairndb": ["../js/src/browser.ts"],
-      "cairndb/testing": ["../js/src/testing-browser.ts"]
+      "cairndb": ["../../bindings/js/src/browser.ts"],
+      "cairndb/testing": ["../../bindings/js/src/testing-browser.ts"]
     }
   },
   "include": ["src", "test", "browser-test", "playwright.config.ts"]

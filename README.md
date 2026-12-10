@@ -68,7 +68,7 @@ The first alpha is the local database for JavaScript and TypeScript, in browsers
 
 #### Install
 
-The alpha is not on npm yet: the install commands in this section work once it is published. Until then, build the packages from this repository, run `npm pack` in `bindings/js` (and `bindings/react`), and install the `.tgz` files in your app with `npm install <path to the .tgz>`.
+The alpha is not on npm yet: the install commands in this section work once it is published. Until then, build the packages from this repository, run `npm pack` in `bindings/js` (and `integrations/react`), and install the `.tgz` files in your app with `npm install <path to the .tgz>`.
 
 ```sh
 npm install cairndb@alpha
@@ -195,7 +195,7 @@ createRoot(document.getElementById("root")!).render(
 );
 ```
 
-More in the package guides: [`cairndb`](bindings/js/README.md) and [`@cairndb/react`](bindings/react/README.md), and a complete [to-do app](examples/react-todo/). A test runs this quickstart as written, in Node and in browsers ([`examples/readme`](examples/readme/)).
+More in the package guides: [`cairndb`](bindings/js/README.md) and [`@cairndb/react`](integrations/react/README.md), and a complete [to-do app](examples/react-todo/). A test runs this quickstart as written, in Node and in browsers ([`examples/readme`](examples/readme/)).
 
 <br />
 

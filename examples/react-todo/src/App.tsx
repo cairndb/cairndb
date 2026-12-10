@@ -2,11 +2,11 @@
  * The to-do list. Every list and count is a live query: a change in this tab or in another tab
  * of the same site shows at once, and only the components whose result changed render again.
  */
-import type { RecordOf } from "@cairndb/react";
+import type { CollectionRecord } from "@cairndb/react";
 import { type FormEvent, memo, useState } from "react";
 import { type TodoDatabase, useCount, useDatabase, useQuery } from "./database.ts";
 
-type Todo = RecordOf<TodoDatabase, "todos">;
+type Todo = CollectionRecord<TodoDatabase, "todos">;
 
 export function App() {
   return (

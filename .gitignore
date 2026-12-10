@@ -13,6 +13,7 @@ test-results/
 playwright-report/
 # The license files the npm packages copy in when they are packed (scripts/prepack.ts)
 bindings/*/LICENSE-*
+integrations/*/LICENSE-*
 # The README quickstart as examples/readme takes it out of the README
 examples/readme/generated/
 # The documentation site: Docusaurus output and cache, and the pages site/scripts/generate.ts copies in

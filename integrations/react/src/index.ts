@@ -25,12 +25,12 @@ import { createHooks } from "./hooks.ts";
 
 export {
   type CollectionName,
+  type CollectionRecord,
   createHooks,
   type Hooks,
   type LiveOptions,
   type ProviderProps,
   type RecordConflicts,
-  type RecordOf,
   type ShapesOf,
   type SuspenseOptions,
 } from "./hooks.ts";

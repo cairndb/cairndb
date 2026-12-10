@@ -1,6 +1,6 @@
 packages:
   - bindings/js
-  - bindings/react
+  - integrations/react
   - examples/*
   - site
 

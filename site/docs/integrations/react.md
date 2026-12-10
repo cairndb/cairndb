@@ -34,6 +34,11 @@ Each live hook returns `{ status, data, error }`: `status` is `"loading"`, `"rea
 - **Renders.** A component renders again only when its result changes. A record that did not change keeps its object from the result before, so rows wrapped in `memo` skip it.
 - **Sharing.** Components that ask for the same query of the same database share one live query. A query is told apart by its contents, so writing it as an object literal in the component is fine.
 
+To type one record, for example the prop of a row component, use `CollectionRecord<Database, "collection">`, where `Database` is the type you gave `createHooks`:
+
+```tsx file=samples/types/react.tsx region=row
+```
+
 ## Show one record or a count
 
 ```tsx file=samples/types/react.tsx region=record

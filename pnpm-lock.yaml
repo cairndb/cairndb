@@ -39,47 +39,11 @@ importers:
         specifier: 7.0.2
         version: 7.0.2
 
-  bindings/react:
-    devDependencies:
-      '@playwright/test':
-        specifier: 1.65.2
-        version: 1.65.2
-      '@testing-library/dom':
-        specifier: 10.4.2
-        version: 10.4.2
-      '@testing-library/react':
-        specifier: 16.3.3
-        version: 16.3.3(@testing-library/dom@10.4.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@types/node':
-        specifier: 22.20.7
-        version: 22.20.7
-      '@types/react':
-        specifier: 19.3.3
-        version: 19.3.3
-      '@types/react-dom':
-        specifier: 19.3.0
-        version: 19.3.0(@types/react@19.3.3)
-      cairndb:
-        specifier: workspace:*
-        version: link:../js
-      react:
-        specifier: 19.3.1
-        version: 19.3.1
-      react-dom:
-        specifier: 19.3.1
-        version: 19.3.1(react@19.3.1)
-      typescript:
-        specifier: 7.0.2
-        version: 7.0.2
-      vite:
-        specifier: 8.4.2
-        version: 8.4.2(@types/node@22.20.7)(jiti@1.21.7)(terser@5.51.4)(yaml@2.9.1)
-
   examples/react-todo:
     dependencies:
       '@cairndb/react':
         specifier: workspace:*
-        version: link:../../bindings/react
+        version: link:../../integrations/react
       cairndb:
         specifier: workspace:*
         version: link:../../bindings/js
@@ -113,7 +77,7 @@ importers:
     dependencies:
       '@cairndb/react':
         specifier: workspace:*
-        version: link:../../bindings/react
+        version: link:../../integrations/react
       cairndb:
         specifier: workspace:*
         version: link:../../bindings/js
@@ -136,6 +100,42 @@ importers:
       '@types/react-dom':
         specifier: 19.3.0
         version: 19.3.0(@types/react@19.3.3)
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+      vite:
+        specifier: 8.4.2
+        version: 8.4.2(@types/node@22.20.7)(jiti@1.21.7)(terser@5.51.4)(yaml@2.9.1)
+
+  integrations/react:
+    devDependencies:
+      '@playwright/test':
+        specifier: 1.65.2
+        version: 1.65.2
+      '@testing-library/dom':
+        specifier: 10.4.2
+        version: 10.4.2
+      '@testing-library/react':
+        specifier: 16.3.3
+        version: 16.3.3(@testing-library/dom@10.4.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@types/node':
+        specifier: 22.20.7
+        version: 22.20.7
+      '@types/react':
+        specifier: 19.3.3
+        version: 19.3.3
+      '@types/react-dom':
+        specifier: 19.3.0
+        version: 19.3.0(@types/react@19.3.3)
+      cairndb:
+        specifier: workspace:*
+        version: link:../../bindings/js
+      react:
+        specifier: 19.3.1
+        version: 19.3.1
+      react-dom:
+        specifier: 19.3.1
+        version: 19.3.1(react@19.3.1)
       typescript:
         specifier: 7.0.2
         version: 7.0.2
@@ -166,7 +166,7 @@ importers:
     devDependencies:
       '@cairndb/react':
         specifier: workspace:*
-        version: link:../bindings/react
+        version: link:../integrations/react
       '@docusaurus/types':
         specifier: 3.10.2
         version: 3.10.2(clean-css@5.3.3)(cssnano@6.1.2(postcss@8.5.34))(csso@5.0.5)(html-minifier-terser@7.2.0)(lightningcss@1.33.0)(postcss@8.5.34)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(supports-color@8.1.1)(svgo@3.3.5)

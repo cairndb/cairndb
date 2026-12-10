@@ -5,7 +5,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { createDatabase } from "cairndb";
-import { createHooks, type LiveResult, type RecordConflicts } from "../src/index.ts";
+import {
+  type CollectionRecord,
+  createHooks,
+  type LiveResult,
+  type RecordConflicts,
+} from "../src/index.ts";
 
 /** Fails to compile unless `A` and `B` are the same type. */
 type Equal<A, B> =
@@ -42,6 +47,7 @@ test("hooks are typed by the database", () => {
         expectType<Equal<typeof first.title, string>>(true);
         expectType<Equal<typeof first.views, bigint>>(true);
         expectType<Equal<typeof first.inConflict, boolean>>(true);
+        expectType<Equal<typeof first, CollectionRecord<NotesDatabase, "notes">>>(true);
       }
     }
     const suspended = hooks.useQuery("notes", undefined, { suspense: true });

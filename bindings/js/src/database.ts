@@ -242,9 +242,6 @@ export interface RecordMethods {
 export type RecordOf<S extends Shape = AnyShape> = S["record"] &
   (string extends keyof S["record"] ? RecordMethods : Omit<RecordMethods, keyof S["record"]>);
 
-/** @deprecated Renamed {@link RecordOf}. */
-export type Doc<S extends Shape = AnyShape> = RecordOf<S>;
-
 /** The records `find` gives, in order, with the cursor of the last one. */
 export type Results<S extends Shape = AnyShape> = RecordOf<S>[] & {
   /** An opaque position after the last record, for `after`; `undefined` if none was returned. */
@@ -257,9 +254,6 @@ export type LiveChange<S extends Shape = AnyShape> =
   | { type: "removed"; index: number; key: string }
   | { type: "moved"; key: string; from: number; to: number }
   | { type: "changed"; index: number; record: RecordOf<S> };
-
-/** @deprecated Renamed {@link LiveChange}. */
-export type Change<S extends Shape = AnyShape> = LiveChange<S>;
 
 /** A query in the form of `spec/query.md`. */
 export interface QueryInput {
@@ -281,9 +275,6 @@ export interface LiveQuery {
   /** Stops the updates. */
   unsubscribe(): void;
 }
-
-/** @deprecated Renamed {@link LiveQuery}. */
-export type Subscription = LiveQuery;
 
 /** An error listener of a live query. It ends the subscription (`spec/query.md` section 11). */
 export type ErrorListener = (error: CairnDBError) => void;

@@ -4,7 +4,7 @@
  * its last one leaves, so React's double effects in Strict Mode do not restart it.
  */
 
-import type { Subscription } from "cairndb";
+import type { LiveQuery } from "cairndb";
 
 /** What a hook gives: the result once it is ready, or the error that ended the live query. */
 export type LiveResult<T> = LoadingResult | ReadyResult<T> | ErrorResult;
@@ -52,7 +52,7 @@ export function failed(error: unknown): ErrorResult {
 }
 
 /** Starts a live query: `next` gets each result, `fail` the error that ends it. */
-export type Start<T> = (next: (value: T) => void, fail: (error: unknown) => void) => Subscription;
+export type Start<T> = (next: (value: T) => void, fail: (error: unknown) => void) => LiveQuery;
 
 /**
  * How long a live query no component subscribes to is kept: one made while rendering for a
@@ -81,7 +81,7 @@ export class LiveEntry<T> {
   readonly #start: Start<T>;
   readonly #equal: ((a: T, b: T) => boolean) | undefined;
   readonly #removeFromCache: () => void;
-  #subscription: Subscription | undefined;
+  #liveQuery: LiveQuery | undefined;
   #firstResult: Promise<void> | undefined;
   #settleFirst: (() => void) | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
@@ -162,7 +162,7 @@ export class LiveEntry<T> {
   }
 
   #run(): void {
-    if (this.#released || this.#subscription || this.#snapshot.status === "error") return;
+    if (this.#released || this.#liveQuery || this.#snapshot.status === "error") return;
     if (!this.#firstResult) {
       let resolve: () => void = () => {};
       const promise = new Promise<void>((r) => {
@@ -188,17 +188,17 @@ export class LiveEntry<T> {
       this.#emit();
     };
     const fail = (error: unknown): void => {
-      this.#subscription = undefined;
+      this.#liveQuery = undefined;
       this.#snapshot = failed(error);
       this.#settled();
       this.#emit();
     };
     try {
-      const subscription = this.#start(next, fail);
+      const liveQuery = this.#start(next, fail);
       // A start may fail before it returns (a derived query whose source has failed): then
       // nothing runs, and the next component starts it again.
-      if ((this.#snapshot as LiveResult<T>).status === "error") subscription.unsubscribe();
-      else this.#subscription = subscription;
+      if ((this.#snapshot as LiveResult<T>).status === "error") liveQuery.unsubscribe();
+      else this.#liveQuery = liveQuery;
     } catch (error) {
       fail(error);
     }
@@ -222,7 +222,7 @@ export class LiveEntry<T> {
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
       if (this.#listeners.size > 0) return;
-      if (this.#subscription && this.#snapshot.status === "loading") {
+      if (this.#liveQuery && this.#snapshot.status === "loading") {
         // A suspended component may be waiting for the first result: wait for it too.
         this.#releaseWhenSettled = true;
         return;
@@ -233,8 +233,8 @@ export class LiveEntry<T> {
 
   #releaseNow(): void {
     this.#released = true;
-    this.#subscription?.unsubscribe();
-    this.#subscription = undefined;
+    this.#liveQuery?.unsubscribe();
+    this.#liveQuery = undefined;
     this.#settleFirst?.();
     // A new object, unlike any a component rendered: one that subscribes after this sees a change.
     this.#snapshot = Object.freeze({ status: "loading", data: undefined, error: undefined });

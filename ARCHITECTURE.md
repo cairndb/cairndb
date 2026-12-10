@@ -13,7 +13,7 @@ Code is in layers. A layer uses only the layers below it, never one above or bes
 | 2 | **The facade** (`cairndb`): the public Rust API, the platform for native programs, and the add-ons, each behind a cargo feature. | `crates/cairndb` |
 | 3 | **Bindings**: thin layers that give another language the facade's API. Each is a Rust crate and a package for its language. | `crates/cairndb-wasm` with `bindings/js`; later Swift and Kotlin |
 | 3 | **The relay's server**: a program that uses the add-on crates; nothing depends on it. | `relay/server`, once it exists |
-| 4 | **Integrations**: helpers for one framework, built on a binding. | `integrations/` (the React hooks are still in `bindings/react`, section 8) |
+| 4 | **Integrations**: helpers for one framework, built on a binding. | `integrations/react` (npm `@cairndb/react`) |
 
 [`scripts/crate-layers.json`](scripts/crate-layers.json) lists every Rust crate by layer, the add-ons in their order. `scripts/check.sh` fails if a crate depends on a crate in its own layer or above (except that an add-on may use the add-ons listed before it), or has no README. The relay's server joins the cargo workspace and this list when it is created ([ADR 0002](decisions/0002-repository-layout.md), amended).
 
@@ -66,7 +66,3 @@ CairnDB returns data and helpers; it never decides an app's screens or behaviour
 | `scripts/` | checks, release and code generation |
 | `crates/cairndb/benches/` | benchmarks of the Rust crates (they need the native platform of the facade) |
 | `bench/` | benchmarks across languages and their recorded results, once there are any |
-
-## 8. Known differences from ADR 0002
-
-ADR 0002 places framework helpers in `integrations/`. The React hooks (`@cairndb/react`) are still in `bindings/react`; they move to `integrations/react` in a later change, and this section goes then.

@@ -5,7 +5,6 @@
 
 export {
   type BulkResult,
-  type Change,
   Collection,
   type CounterOf,
   CountQuery,
@@ -15,7 +14,6 @@ export {
   type DatabaseWith,
   type DeleteConflict,
   type DeleteDatabaseOptions,
-  type Doc,
   type ErrorListener,
   type ExportOptions,
   type FieldConflict,
@@ -36,7 +34,6 @@ export {
   type SetItemOf,
   type SetOf,
   type StorageKind,
-  type Subscription,
   type Transaction,
   type TransactionCollection,
   type TransactionResults,

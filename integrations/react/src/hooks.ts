@@ -6,13 +6,13 @@
 
 import type {
   AnyShape,
-  Change,
   Collection,
   Database,
   DeleteConflict,
-  Doc,
   FieldConflict,
+  LiveChange,
   QueryInput,
+  RecordOf,
   Shape,
 } from "cairndb";
 import {
@@ -45,9 +45,9 @@ export type ShapesOf<DB> = DB extends Database<infer S> ? S : Record<string, Any
 export type CollectionName<DB> = keyof ShapesOf<DB> & string;
 
 /** A record of collection `N`, as the hooks give it. */
-export type RecordOf<DB, N extends CollectionName<DB>> = ShapesOf<DB>[N] extends Shape
-  ? Doc<ShapesOf<DB>[N]>
-  : Doc;
+export type CollectionRecord<DB, N extends CollectionName<DB>> = ShapesOf<DB>[N] extends Shape
+  ? RecordOf<ShapesOf<DB>[N]>
+  : RecordOf;
 
 /** Options every live hook takes. */
 export interface LiveOptions {
@@ -105,23 +105,23 @@ export interface Hooks<DB> {
     collection: N,
     query: QueryInput | undefined,
     options: SuspenseOptions,
-  ): ReadyResult<RecordOf<DB, N>[]>;
+  ): ReadyResult<CollectionRecord<DB, N>[]>;
   useQuery<N extends CollectionName<DB>>(
     collection: N,
     query?: QueryInput,
     options?: LiveOptions,
-  ): LiveResult<RecordOf<DB, N>[]>;
+  ): LiveResult<CollectionRecord<DB, N>[]>;
   /** One record by its key, kept up to date; `undefined` if there is no such record or key. */
   useRecord<N extends CollectionName<DB>>(
     collection: N,
     key: string | undefined,
     options: SuspenseOptions,
-  ): ReadyResult<RecordOf<DB, N> | undefined>;
+  ): ReadyResult<CollectionRecord<DB, N> | undefined>;
   useRecord<N extends CollectionName<DB>>(
     collection: N,
     key: string | undefined,
     options?: LiveOptions,
-  ): LiveResult<RecordOf<DB, N> | undefined>;
+  ): LiveResult<CollectionRecord<DB, N> | undefined>;
   /** How many records match a query, kept up to date. */
   useCount<N extends CollectionName<DB>>(
     collection: N,
@@ -150,7 +150,7 @@ export interface Hooks<DB> {
 }
 
 type AnyDatabase = Database<Record<string, Shape>>;
-type AnyDoc = Doc<Shape>;
+type AnyRecord = RecordOf<Shape>;
 
 /** Where the provider's database is. */
 type DatabaseState =
@@ -298,9 +298,9 @@ function useLive<T>(
 
 /** The records of a live `find`, keeping the objects of records that did not change. */
 function findStart(name: string, query: QueryInput | undefined) {
-  return (database: AnyDatabase): Start<AnyDoc[]> =>
+  return (database: AnyDatabase): Start<AnyRecord[]> =>
     (next, fail) => {
-      let previous: AnyDoc[] | undefined;
+      let previous: AnyRecord[] | undefined;
       return database
         .collection(name)
         .find(query)
@@ -319,7 +319,7 @@ function findStart(name: string, query: QueryInput | undefined) {
 export function keepUnchanged<T>(
   previous: T[] | undefined,
   records: T[],
-  changes: readonly Change<Shape>[],
+  changes: readonly LiveChange<Shape>[],
 ): T[] {
   if (!previous) return records;
   const gone = new Set<number>();
@@ -358,7 +358,7 @@ function recordKey(name: string, key: string): string {
 }
 
 function recordStart(name: string, key: string) {
-  return (database: AnyDatabase): Start<AnyDoc | undefined> =>
+  return (database: AnyDatabase): Start<AnyRecord | undefined> =>
     (next, fail) =>
       database
         .collection(name)
@@ -366,7 +366,7 @@ function recordStart(name: string, key: string) {
         .subscribe((record) => next(record), fail);
 }
 
-function conflictsOf(collection: Collection<Shape>, key: string, record: AnyDoc | undefined) {
+function conflictsOf(collection: Collection<Shape>, key: string, record: AnyRecord | undefined) {
   if (!record) return undefined;
   const conflicts: RecordConflicts = {
     inConflict: record.inConflict,
@@ -411,7 +411,7 @@ export function createHooks<DB = Database<Record<string, AnyShape>>>(): Hooks<DB
   }
 
   function useQuery(collection: string, query?: QueryInput, options?: LiveOptions) {
-    return useLive<AnyDoc[]>(
+    return useLive<AnyRecord[]>(
       context,
       {
         key: `find\u0000${collection}\u0000${queryKey(query)}`,
@@ -422,7 +422,7 @@ export function createHooks<DB = Database<Record<string, AnyShape>>>(): Hooks<DB
   }
 
   function useRecord(collection: string, key: string | undefined, options?: LiveOptions) {
-    const spec: LiveSpec<AnyDoc | undefined> | undefined =
+    const spec: LiveSpec<AnyRecord | undefined> | undefined =
       key === undefined
         ? undefined
         : { key: recordKey(collection, key), start: recordStart(collection, key) };

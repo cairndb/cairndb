@@ -1,5 +1,5 @@
 /**
- * The hooks in a real browser: each case of `cases.tsx` renders components with React Testing
+ * The hooks in a real browser: each case in `cases/` renders components with React Testing
  * Library against databases running in their Worker, and throws if a check fails.
  */
 import { expect, test } from "@playwright/test";

@@ -27,7 +27,7 @@ The specification of the planned features (encryption, the wire format, the rela
 
 ## API
 
-The JavaScript API is described in these guides and in the packages' own guides: [`cairndb`](https://github.com/cairndb/cairndb/blob/main/bindings/js/README.md) and [`@cairndb/react`](https://github.com/cairndb/cairndb/blob/main/bindings/react/README.md). The packages ship their TypeScript types, with a comment on every function and option. A generated API reference is planned.
+The JavaScript API is described in these guides and in the packages' own guides: [`cairndb`](https://github.com/cairndb/cairndb/blob/main/bindings/js/README.md) and [`@cairndb/react`](https://github.com/cairndb/cairndb/blob/main/integrations/react/README.md). The packages ship their TypeScript types, with a comment on every function and option. A generated API reference is planned.
 
 ## Decisions
 
