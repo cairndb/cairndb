@@ -174,6 +174,8 @@ A crash between recording and committing leaves the record ahead of the file, so
 
 So two copies on one machine never commit writes under the same write ids; the second to commit moves to a new id.
 
+**In a database that syncs** (phase 2), a new device id alone is not enough: other devices know a device by its keys, and two copies under one set of keys would mix their reports and could seal two batches under one number. A copy, or a device whose write ids another device refuses, makes new device keys and adds itself to the device list, and its new device id is the one derived from its new keys ([sync.md section 7.9](sync.md#79-a-copied-or-restored-database)). Likewise, a device added to a database that syncs takes the device id derived from its keys ([sync.md section 6.1](sync.md#61-entries)), not a random one.
+
 ### 4.6 Storage format upgrades
 
 The format number changes only when the layout this document describes changes in a way an older core would misread. A core knows every format from 1 up to the newest it writes. When it opens a database:
@@ -317,12 +319,12 @@ Nothing arrives while a transaction runs, so one vector is exact for all its wri
 
 A device applies another device's transaction only if it does not hold it yet and holds everything it saw:
 
-- **Held already.** If the transaction's `first` is at most the device's `held` for the sending device, it holds those write numbers already. If it holds a transaction with the same device and `first`, and with the same `last` and digest (section 5.6), the arriving one is that transaction sent again, and it is ignored. Otherwise the device MUST refuse it with `writeIdReused` and report it to the app: two different transactions use the same write ids, as happens when a database was copied or restored without taking a new device id (section 4.5). It then sets `refused` on that device's row and MUST refuse every later transaction of that device id with `writeIdReused` too: its later writes may have seen the other copy of those write numbers, so taking them in could make devices disagree without notice. Telling the device that made them, so it takes a new id, is the sync protocol's job (phase 2).
+- **Held already.** If the transaction's `first` is at most the device's `held` for the sending device, it holds those write numbers already. If it holds a transaction with the same device and `first`, and with the same `last` and digest (section 5.6), the arriving one is that transaction sent again, and it is ignored. Otherwise the device MUST refuse it with `writeIdReused` and report it to the app: two different transactions use the same write ids, as happens when a database was copied or restored without taking a new device id (section 4.5). It then sets `refused` on that device's row and MUST refuse every later transaction of that device id with `writeIdReused` too: its later writes may have seen the other copy of those write numbers, so taking them in could make devices disagree without notice. With sync (phase 2), the device lists that device id in its reports (`refused`), which tells the device that made them to make new keys and take a new id ([sync.md sections 8.1 and 7.9](sync.md#81-reports)).
 - **This device's own id.** If the transaction was made under this device's own id and the device does not hold it, or under its local id (section 4.7), the device MUST refuse it with `writeIdReused` and report it to the app. A transaction whose `saw` names the local id MUST be refused with `invalidEncoding`. Only a copy of this database can have made it (section 4.5). In this case, and in the one above for its own id, the device does not set `refused` on its own row: its own writes stay its own.
 - **Gap.** If its `first` is not `held` + 1, it is not applied yet.
 - **Waiting.** If, for some device in `saw`, this device's `held` is lower than the vector's number, it is not applied yet.
 
-A transaction held back by a gap or by waiting is **not stored**: the device drops it, and the sender sends it again later. So the log never holds a transaction that the derived tables leave out, every device holds a contiguous run of each device's writes, and it holds what each of those writes saw. How devices find and send missing transactions is part of the sync protocol (phase 2).
+A transaction held back by a gap or by waiting is **not stored**: the device drops it, and the sender sends it again later. So the log never holds a transaction that the derived tables leave out, every device holds a contiguous run of each device's writes, and it holds what each of those writes saw. How devices find and send missing transactions is in [sync.md sections 7.4 to 7.6](sync.md#74-learning-what-is-new).
 
 A transaction that passes these tests is still **refused**, and nothing of it is stored, if one of these checks fails. A device MUST make all of them:
 
@@ -340,7 +342,8 @@ A transaction that passes these tests is still **refused**, and nothing of it is
    - an update (kind 2) has at least one change, each of op 1 to 4;
    - a resolve (kind 4) has exactly one change, of op 1;
    - a delete or keep (kinds 3 and 5) has no changes;
-   - its clock reading is in range: *wall* from 0 to 2⁶³ − 1 and *count* from 0 to 2³² − 1. (A part that is not a 64-bit integer at all fails check 1, `invalidEncoding`.) ([merge-rules.md section 3.2](merge-rules.md#32-hybrid-logical-clock)).
+   - its clock reading is in range: *wall* from 0 to 2⁶³ − 1 and *count* from 0 to 2³² − 1. (A part that is not a 64-bit integer at all fails check 1, `invalidEncoding`.) ([merge-rules.md section 3.2](merge-rules.md#32-hybrid-logical-clock));
+   - its *wall* is at most the ceiling, 2⁶², or at most *f* + 1, where *f* is the largest *wall* of the writes it follows: those the transaction's `saw` names, the sending device's earlier writes, and the earlier writes of the same transaction. The receiving device's own clock plays no part, so every device decides the same ([merge-rules.md section 3.2](merge-rules.md#32-hybrid-logical-clock)).
 
 Changes to fields the device does not know, and writes to collections it does not know, get checks 1 and 2 on receipt, and the parts of check 3 that do not need the field: the write's kind, `onDelete`, key and clock reading, and the changes its kind allows. The rest of check 3 runs on them when the device moves to the version that knows them; a transaction that fails it then is quarantined (section 5.7). In the same way, a transaction made under a version the device does not hold passes check 2 on receipt, and its hash is compared when the device moves to that version (section 4.4).
 
@@ -362,7 +365,7 @@ The encoding uses device ids and rule names, not local numbers, so every device 
 CREATE TABLE cairn_quarantine (
   dev     INTEGER NOT NULL,  -- the device that made the transaction
   first   INTEGER NOT NULL,
-  reason  TEXT NOT NULL,     -- "schemaMismatch", "invalidValue" or "dependent"
+  reason  TEXT NOT NULL,     -- "schemaMismatch", "invalidValue" or "dependent"; with sync, also "removed" and "late"
   version INTEGER NOT NULL,  -- the schema version whose move found it
   body    BLOB NOT NULL,     -- its canonical encoding (section 5.6)
   PRIMARY KEY (dev, first)
@@ -376,7 +379,7 @@ Some bad transactions are found only after they were taken in: one made under a 
 3. moves each of them to `cairn_quarantine` with its canonical encoding, and removes its rows from `cairn_transactions`, `cairn_writes` and `cairn_changes`. For each device, `held` becomes one less than the lowest `first` moved, so that the device still holds a contiguous run of that device's writes. If any moved transaction is this device's own, other devices may already hold those write numbers, so lowering `held` would make the device use them again: the core MUST then take a new device id, as in section 4.5, in the same SQLite transaction, before any later write;
 4. removes the rows of the moved writes from `cairn_migrated`, `cairn_migrated_changes` and `cairn_migration_failures` (section 13), and computes again every record they touched (section 9.3), with all its translations.
 
-The database then opens, and the app gets an event that names the schema version and the number of transactions quarantined, and says whether any of them were this device's own. The app's own writes in those transactions no longer show in reads. Quarantined transactions are not applied, not shown in reads or history, and not sent to other devices. One that arrives again is checked like any received transaction and refused (section 5.5); those that depend on it wait. Bringing the devices of a mesh back to one schema, and deciding what then happens to quarantined transactions, is the job of the sync protocol (phase 2).
+The database then opens, and the app gets an event that names the schema version and the number of transactions quarantined, and says whether any of them were this device's own. The app's own writes in those transactions no longer show in reads. Quarantined transactions are not applied, not shown in reads or history, and not sent to other devices. One that arrives again is checked like any received transaction and refused (section 5.5); those that depend on it wait. With sync (phase 2), two more reasons set transactions aside, and both are taken back in when the device list or the snapshots change so that they no longer apply: `removed`, for a removed device's transactions beyond its cut-off ([sync.md section 6.6](sync.md#66-cut-offs-and-batches-of-removed-devices)), and `late`, for a transaction that did not see a snapshot's frontier ([sync.md section 8.4](sync.md#84-snapshots)). Their dependents are quarantined and taken back with them. Bringing the devices back to one schema, and deciding what then happens to transactions quarantined for `schemaMismatch` or `invalidValue`, is left to a later decision ([sync.md section 18](sync.md#18-left-to-other-specs-and-later-phases)).
 
 ## 6. Values
 
@@ -652,8 +655,8 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 | `invalidSchema` | The app's list of schema versions does not start at 1 or has a gap, or a `renamedFrom` names no field or the same field twice (section 4.3). Other cases are in [data-model.md section 3](data-model.md#3-collection) and [migrations.md section 3.2](migrations.md#32-what-is-allowed). |
 | `schemaChangeNotAllowed` | A schema version the database holds has another chained hash than the app's version with that number (section 4.4), or a change is not allowed ([data-model.md section 9.1](data-model.md#91-allowed-changes)). |
 | `schemaMismatch` | A received transaction's schema hash differs from this device's chained hash for that version (section 5.5). The transaction is not taken in. A transaction found to differ only when the device moves to its version is quarantined instead, and the database opens (section 5.7). |
-| `invalidEncoding` | A received transaction is not in the encoding of sections 5.5 and 6.1: a value or `saw` that is not deterministic CBOR or not valid UTF-8, a malformed `saw`, or a wrong number of writes. The transaction is not taken in. |
-| `invalidValue` | A value does not fit its field, a string holds U+0000, or an update gives a counter or set field (section 5.3). A received transaction with such a value, with a change that does not fit its field, with a write whose changes do not fit its kind, or with a clock reading out of range, is not taken in (section 5.5), or is quarantined when the device moves up (section 5.7). Other cases are in [data-model.md section 10](data-model.md#10-errors). |
+| `invalidEncoding` | A received transaction is not in the encoding of sections 5.5 and 6.1: a value or `saw` that is not deterministic CBOR or not valid UTF-8, a malformed `saw`, a wrong number of writes, or an encoding over 4 MiB, refused before it is decoded. The transaction is not taken in. |
+| `invalidValue` | A value does not fit its field, a string holds U+0000, or an update gives a counter or set field (section 5.3). An app transaction whose encoding would be over 4 MiB less 64 bytes (section 5.5, check 1). A received transaction with such a value, with a change that does not fit its field, with a write whose changes do not fit its kind, or with a clock reading out of range, or above both the ceiling and one past what it follows, is not taken in (section 5.5), or is quarantined when the device moves up (section 5.7). Other cases are in [data-model.md section 10](data-model.md#10-errors). |
 | `writeIdReused` | A received transaction uses write ids this device already holds for a different transaction, or comes from a device whose earlier transaction was refused so, or was made under this device's own id and is not held by it (section 5.5). It is not taken in, and the app is told. |
 | `counterOverflow` | A device's own counter total would leave 64 bits (section 8). |
 | `storageFull` | The device's storage is full. The transaction is rolled back, and the database stays usable (section 4.8). |
@@ -661,10 +664,9 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 
 ## 15. Left to later phases
 
-- The wire format: how transactions are framed and sent. It carries the canonical encoding of section 5.6, or the same content in another form from which that encoding is rebuilt exactly. Transactions travel in sealed, signed **batches** ([encryption.md section 9](encryption.md#9-sealed-batches), [ADR 0011](../decisions/0011-encryption.md), proposed): one signature covers a batch's transaction digests (section 5.6), so a device can pass a batch on from its log and the signature still checks.
-- **Removing log entries**, with the sync protocol (phase 2), as [ADR 0009](../decisions/0009-format-1-keeps-the-whole-log.md) decides. An entry will be removable only once the write that replaced it is held by every device (it is causally stable), so that no write still to arrive can compete with it or need it. This needs:
-  - **device membership and retirement:** "every device" must be a known list, and a device that is gone for good must be retired from it, or one lost phone would stop all removal;
-  - **snapshots:** a device that comes back, or joins, after entries it needs were removed must catch up from a snapshot of the derived state instead of the log;
+- The wire format ([sync.md](sync.md)): how transactions are framed and sent. It carries the canonical encoding of section 5.6, or the same content in another form from which that encoding is rebuilt exactly. Transactions travel in sealed, signed **batches** ([encryption.md section 9](encryption.md#9-sealed-batches), [ADR 0011](../decisions/0011-encryption.md)): one signature covers a batch's transaction digests (section 5.6), so a device can pass a batch on from its log and the signature still checks.
+- **Removing log entries**, with the sync protocol (phase 2), as [ADR 0009](../decisions/0009-format-1-keeps-the-whole-log.md) decides. An entry will be removable only once the write that replaced it is held by every device (it is causally stable), so that no write still to arrive can compete with it or need it. [sync.md](sync.md) gives what this rests on: the device list, which says which devices exist and retires removed ones (section 6); stability, computed from the devices' reports (section 8.2); and snapshots (sections 8.3 and 8.4): a device compacts only behind a snapshot's frontier, and every device refuses the same late writes. Which entries a device may remove, and the form of a snapshot's content, are defined here with the code that builds compaction. They need:
+  - **snapshots:** a device that joins, or comes back, after entries it needs were removed catches up from a snapshot of the compacted log instead of the whole log;
   - **whole lives:** a tombstone ([data-model.md section 7](data-model.md#7-deletion)) is removed only together with the rest of that record's life, the writes before the delete that it hides; removing it alone would bring those writes back;
   - **relaying signed batches:** a device must still pass on batches with their signatures after it removed some of their entries, so it keeps each batch's bounds, transaction digests, previous hash and signature (`cairn_batches`, section 15.1) and the transactions' canonical encodings (section 5.6), or enough to rebuild them;
   - transaction rows kept as compact ranges (device, first and last write number, what they saw, schema version, hash and digest), so that the transactions can still be described and passed on;
@@ -675,7 +677,7 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 
 ### 15.1 Tables for sync and encryption (phase 2)
 
-**Phase 2; not part of format 2.** These tables come with the storage format that adds sync. They hold what [encryption.md](encryption.md) and [ADR 0011](../decisions/0011-encryption.md) need on the device: the signed batches of each device id, this device's own grants, and the device list. Their names and columns are fixed here so the specs agree; the sync protocol spec may add columns.
+**Phase 2; not part of format 2.** These tables come with the storage format that adds sync. They hold what [encryption.md](encryption.md), [sync.md](sync.md) and ADRs [0011](../decisions/0011-encryption.md) and [0012](../decisions/0012-sync-protocol.md) need on the device: the signed batches of each device id, this device's own sealed batches until the relay has them, its grants, the device list and what is computed from it, the reports and snapshots it has read, and its sync state. Their names and columns are fixed here so the specs agree; the code that builds sync may add columns.
 
 ```sql
 CREATE TABLE cairn_batches (
@@ -697,17 +699,26 @@ CREATE TABLE cairn_batch_proofs (
   PRIMARY KEY (dev, number)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE cairn_sent (
+  dev      INTEGER NOT NULL,     -- this device's own device id
+  number   INTEGER NOT NULL,     -- batch number
+  sealed   BLOB NOT NULL,        -- the sealed batch, the bytes sent every time (sync.md section 7.5)
+  stored   INTEGER NOT NULL,     -- 1 once the relay or store has stored it; the row may then go
+  PRIMARY KEY (dev, number)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE cairn_grants (
-  epoch    INTEGER PRIMARY KEY,  -- the database key's epoch
+  epoch    INTEGER NOT NULL,     -- the database key's epoch
+  keyCheck BLOB NOT NULL,        -- the key check value of the entry that started it (encryption.md section 8.1)
   suite    INTEGER NOT NULL,     -- the grant's suite id
-  keyCheck BLOB NOT NULL,        -- the epoch's key check value (encryption.md section 8.1)
-  grant    BLOB NOT NULL         -- this device's grant for the epoch (encryption.md section 8.2)
-) STRICT;
+  grant    BLOB NOT NULL,        -- this device's grant for that key (encryption.md section 8.2)
+  PRIMARY KEY (epoch, keyCheck)  -- two entries of one epoch number on two branches have two keys (sync.md section 6.5)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE cairn_device_list (
-  hash   BLOB PRIMARY KEY,     -- SHA-256 of the entry as signed
-  number INTEGER NOT NULL,     -- the entry's number in the chain
-  kind   INTEGER NOT NULL,     -- add a device, bind a device id, remove, start an epoch, change the suite, ...
+  hash   BLOB PRIMARY KEY,     -- the entry's hash (sync.md section 6.1)
+  number INTEGER NOT NULL,     -- the entry's number: one more than its highest parent's
+  kind   INTEGER NOT NULL,     -- 1 create, 2 addDevice, 4 removeDevice, 5 rotate, 6 reset (sync.md section 6.1)
   signer BLOB NOT NULL,        -- fingerprint of the device or identity that signed it (encryption.md section 4.3)
   entry  BLOB NOT NULL         -- the signed entry, as received
 ) STRICT, WITHOUT ROWID;
@@ -717,20 +728,32 @@ CREATE TABLE cairn_device_keys (
   ed25519     BLOB NOT NULL,     -- its public keys
   mldsa65     BLOB NOT NULL,
   xwing       BLOB NOT NULL,
-  added       BLOB NOT NULL,     -- hash of the device list entry that added it
-  removed     BLOB               -- hash of the entry that removed it, or NULL
+  added       BLOB NOT NULL,     -- hash of an entry that added it
+  removed     INTEGER NOT NULL   -- 1 if the state of the list (sync.md section 6.4) counts it removed
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE cairn_device_ids (
   dev         INTEGER PRIMARY KEY,  -- cairn_devices.dev of a device id
   fingerprint BLOB NOT NULL,        -- the device it is bound to
-  bound       BLOB NOT NULL,        -- hash of the entry that bound it
-  cutNumber   INTEGER,              -- after a removal: the last accepted batch number, or NULL
-  cutHash     BLOB                  -- and that batch's hash
+  processed   INTEGER NOT NULL,     -- the batch vector: every batch up to it is processed (sync.md section 2)
+  fetched     INTEGER NOT NULL,     -- the fetched vector: every batch up to it is stored
+  cutNumber   INTEGER,              -- after a removal: the cut-off's batch number, or NULL
+  cutHash     BLOB                  -- and that batch's hash, or NULL when none or disputed (sync.md section 6.6)
 ) STRICT;
+
+CREATE TABLE cairn_reports (
+  fingerprint BLOB PRIMARY KEY,  -- the reporting device
+  latest      BLOB NOT NULL,     -- its latest report, as received (sync.md section 8.1)
+  settled     BLOB               -- its latest settled report (sync.md section 8.2), or NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_snapshots (
+  id     BLOB PRIMARY KEY,     -- the snapshot id
+  header BLOB NOT NULL         -- the signed header, as received (sync.md section 8.4)
+) STRICT, WITHOUT ROWID;
 ```
 
-`cairn_meta` gains `syncId` (the 16-byte sync id), `suite` (the database's current suite) and `epoch` (the current epoch). The database keys themselves are not stored: a device opens its own grants with its private key from the platform's key store (encryption.md section 8.3). The batch number used last is recorded with the write number in the record kept outside the file (section 4.5), with the same compare-and-set.
+The device list's computed state (current and removed devices, cut-offs, the current epoch) is derived from the entries, like the record tables from the log, and computed again whenever an entry arrives. `cairn_meta` gains `syncId` (the 16-byte sync id), `suite` (the database's current suite), `epoch` (the current epoch), `syncTarget` (the relay's origin or the store the app gave), `syncOn` (whether sync is on) and `reportSequence` (this device's last report sequence, also kept in the record outside the file, [sync.md section 8.1](sync.md#81-reports)). The database keys themselves are not stored: a device opens its own grants with its private key from the platform's key store (encryption.md section 8.3). The batch number used last is recorded with the write number in the record kept outside the file (section 4.5), with the same compare-and-set.
 
 ## 16. Checklist for implementations
 

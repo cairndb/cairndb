@@ -7,12 +7,12 @@ Architecture decision records: one decision per file, numbered. A proposed decis
 | [0001](0001-scope.md) | Scope: what CairnDB is for, and what it is not | accepted; amended 2026-12-10: attachments |
 | [0002](0002-repository-layout.md) | One repository for code, spec, decisions and docs | accepted; amended 2026-12-10: benchmarks, binding crates, the relay's server, integrations, attachments |
 | [0003](0003-license.md) | Dual license, MIT or Apache-2.0 | accepted |
-| [0004](0004-one-version.md) | One version number for every crate and package | accepted |
+| [0004](0004-one-version.md) | One version number for every crate and package | accepted; amended 2026-12-10: the table of format versions |
 | [0005](0005-field-merge-rules.md) | Merge rules per field; keep both values by default | accepted |
 | [0006](0006-records-and-queries-foundation.md) | Our own engine on SQLite: a change log plus tables | accepted; amended 2026-12-10: history removal replaced by [0009](0009-format-1-keeps-the-whole-log.md) |
 | [0007](0007-keys-counters-history-rule-changes.md) | Keys, counters, history and changing a merge rule | accepted; amended 2026-12-10: history removal replaced by [0009](0009-format-1-keeps-the-whole-log.md), `set` bound to storage |
 | [0008](0008-attachments.md) | Attachments: files belong to records, in an optional add-on | accepted |
-| [0009](0009-format-1-keeps-the-whole-log.md) | Format 1 keeps the whole change log; history settings only hide entries | accepted |
+| [0009](0009-format-1-keeps-the-whole-log.md) | Format 1 keeps the whole change log; history settings only hide entries | accepted; amended 2026-12-10: when entries become removable, by [0012](0012-sync-protocol.md) |
 | [0010](0010-migrations-translate-writes.md) | Migrations translate old writes on read; they never write | accepted |
-| [0011](0011-encryption.md) | Encryption: on the wire, at rest, keys and algorithms | proposed |
-| [0012](0012-sync-protocol.md) | Sync protocol: sealed batches through a relay or the developer's own storage | proposed |
+| [0011](0011-encryption.md) | Encryption: on the wire, at rest, keys and algorithms | accepted |
+| [0012](0012-sync-protocol.md) | Sync protocol: sealed batches through a relay or the developer's own storage | accepted |

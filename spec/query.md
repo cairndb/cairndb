@@ -267,6 +267,8 @@ A query (including `count`) that has conditions in `where` or a sort, but no usa
 - **In development mode** (a binding setting, off by default in release builds), the implementation MUST log a `slowQuery` warning. The warning names the collection and the query's fields, and suggests an index: equality fields first, then the range field, then the sort fields.
 - **With the database option `requireIndex: true`**, the query MUST fail with `noIndex` instead. The option is off by default.
 
+An app MAY change these two settings on an open database. A call that changes them changes only the settings it is given; the others keep their values, in every binding.
+
 ## 11. Live queries
 
 A live query is a `find`, `findOne` or `count` that keeps its result up to date. The app **subscribes** to it and receives results until it unsubscribes.
@@ -303,11 +305,11 @@ Not part of the query format. Proposed as an add-on:
 
 - A separate `search` read, not a `where` operator, built on SQLite's full-text index (FTS5).
 - Fields are opted in to search in the schema.
-- Words are found by language-aware tokenizing, with ranking by relevance.
+- Words are found by language-aware tokenising, with ranking by relevance.
 
 Reasons to keep it out of the core:
 
-- Tokenizing depends on language, so results could differ between devices and versions. That breaks the rule in section 1.
+- Tokenising depends on language, so results could differ between devices and versions. That breaks the rule in section 1.
 - Search indexes are large.
 - Not every app needs search, and the web build should not pay for it.
 

@@ -131,7 +131,7 @@
               "b412748fc6dcbe56b3c7215e6e33a4d7": 0
             },
             [
-              "f2266bcd09064ad8f44c352c8ca4dea61df5b85124b19f326e1fb6ee7f7e167b"
+              "81834c402242bdd3da776442a0be025394d29d52aaca6d58060f950115348aa6"
             ],
             3,
             null
@@ -145,8 +145,8 @@
           ]
         ]
       ],
-      "diagnostic": "[25, 16, [[h'4d89bf2a8f32d8fc04f59706cdd2e24c', {h'8fa9b6bd0bd547e7af783b37ee1bcf77': 2, h'b412748fc6dcbe56b3c7215e6e33a4d7': 0}, [h'f2266bcd09064ad8f44c352c8ca4dea61df5b85124b19f326e1fb6ee7f7e167b'], 3, null], [h'cde16611bdd50db3e71491dabb00d314', {}, [], 0, h'8a9bcac6763316f2740bbe4fbbb59681']]]",
-      "cbor": "831819108285504d89bf2a8f32d8fc04f59706cdd2e24ca2508fa9b6bd0bd547e7af783b37ee1bcf770250b412748fc6dcbe56b3c7215e6e33a4d700815820f2266bcd09064ad8f44c352c8ca4dea61df5b85124b19f326e1fb6ee7f7e167b03f68550cde16611bdd50db3e71491dabb00d314a08000508a9bcac6763316f2740bbe4fbbb59681"
+      "diagnostic": "[25, 16, [[h'4d89bf2a8f32d8fc04f59706cdd2e24c', {h'8fa9b6bd0bd547e7af783b37ee1bcf77': 2, h'b412748fc6dcbe56b3c7215e6e33a4d7': 0}, [h'81834c402242bdd3da776442a0be025394d29d52aaca6d58060f950115348aa6'], 3, null], [h'cde16611bdd50db3e71491dabb00d314', {}, [], 0, h'8a9bcac6763316f2740bbe4fbbb59681']]]",
+      "cbor": "831819108285504d89bf2a8f32d8fc04f59706cdd2e24ca2508fa9b6bd0bd547e7af783b37ee1bcf770250b412748fc6dcbe56b3c7215e6e33a4d70081582081834c402242bdd3da776442a0be025394d29d52aaca6d58060f950115348aa603f68550cde16611bdd50db3e71491dabb00d314a08000508a9bcac6763316f2740bbe4fbbb59681"
     },
     {
       "name": "heads",
@@ -165,7 +165,7 @@
               "8fa9b6bd0bd547e7af783b37ee1bcf77": 3
             },
             [
-              "f2266bcd09064ad8f44c352c8ca4dea61df5b85124b19f326e1fb6ee7f7e167b"
+              "81834c402242bdd3da776442a0be025394d29d52aaca6d58060f950115348aa6"
             ],
             4,
             null
@@ -173,8 +173,8 @@
         ]
       ],
       "note": "a push",
-      "diagnostic": "[25, 0, [[h'4d89bf2a8f32d8fc04f59706cdd2e24c', {h'8fa9b6bd0bd547e7af783b37ee1bcf77': 3}, [h'f2266bcd09064ad8f44c352c8ca4dea61df5b85124b19f326e1fb6ee7f7e167b'], 4, null]]]",
-      "cbor": "831819008185504d89bf2a8f32d8fc04f59706cdd2e24ca1508fa9b6bd0bd547e7af783b37ee1bcf7703815820f2266bcd09064ad8f44c352c8ca4dea61df5b85124b19f326e1fb6ee7f7e167b04f6"
+      "diagnostic": "[25, 0, [[h'4d89bf2a8f32d8fc04f59706cdd2e24c', {h'8fa9b6bd0bd547e7af783b37ee1bcf77': 3}, [h'81834c402242bdd3da776442a0be025394d29d52aaca6d58060f950115348aa6'], 4, null]]]",
+      "cbor": "831819008185504d89bf2a8f32d8fc04f59706cdd2e24ca1508fa9b6bd0bd547e7af783b37ee1bcf770381582081834c402242bdd3da776442a0be025394d29d52aaca6d58060f950115348aa604f6"
     }
   ]
 }

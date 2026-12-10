@@ -41,3 +41,15 @@ The rest of both decisions stands, including the 90-day default of the history s
 - **Remove expired entries locally, as ADR 0007 planned, but always keep what open conflicts need.** A write still to arrive can need entries that no open conflict refers to yet, so devices could diverge. Rejected.
 - **Remove entries once every device known to this device has acknowledged them.** This is the causally stable rule, but without the sync protocol a device does not know every device or what each holds. Moved to phase 2 instead of guessed now.
 - **Keep removed entries' effect in summaries** (for example, folded counter totals). Possible, but it needs the same stability rule to be safe, and adds state to keep in step. Left to phase 2, with removal.
+
+## Amendments
+
+### 2026-12-10: when entries become removable
+
+Decision 3 left to the sync protocol when and how entries become removable. [ADR 0012](0012-sync-protocol.md) decision 7 and [spec/sync.md section 8](../spec/sync.md#8-reports-stability-compaction-and-snapshots) decide it:
+
+1. devices publish signed reports of what they hold;
+2. a batch is stable once every current device holds it and everything sealed before it;
+3. a device removes only entries that stable writes replaced, and only behind the frontier of a snapshot that counts.
+
+So every device, compacting or not, refuses the same late writes. Which entries exactly, and the form of a snapshot's content, are defined in [storage.md](../spec/storage.md#15-left-to-later-phases) with the code that builds compaction. Storage formats 1 and 2 still remove nothing. The rest of this decision stands.

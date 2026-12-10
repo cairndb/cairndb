@@ -8,7 +8,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 
 ## 1. Terms
 
-- **Device:** one copy of a database on one machine, with its own **device id**: 16 random bytes, chosen once when the copy is created. Device ids are compared byte by byte.
+- **Device:** one copy of a database on one machine, with its own **device id**: 16 bytes, chosen at random when the copy is created, or, for a device added to a database that syncs (phase 2), derived from the device's keys ([sync.md section 6.1](sync.md#61-entries)). Device ids are compared byte by byte.
 - **Author:** the person who made a change. Without the shared spaces add-on, the author is unknown (`null`).
 - **Write:** one change made on one device: an insert, a change to fields, a delete, or a conflict resolution.
 - **Sync:** two devices exchange the writes the other lacks. The order in which writes arrive MUST NOT change the result.
@@ -23,9 +23,22 @@ A database holds collections. It has:
 
 The app gives the name each time it opens the database. A name not of this form fails with `invalidValue`. The name is recorded when the database is created and never changes; a later opening does not compare the name it gives with the recorded one.
 
-An app MAY open several databases at once. Each is independent: it has its own file, device id, schema versions, write numbers and sync. A database file is open in one connection at a time: opening it while it is open elsewhere, in the same process or another, fails at once with `databaseLocked`, without waiting.
+An app MAY open several databases at once. Each is independent: it has its own file, device id, schema versions, write numbers and sync. A database file is open in one connection at a time: opening it while it is open elsewhere, in the same process or another, fails at once with `databaseLocked`, without waiting. A lock that a binding cannot prove was left by a process that has ended (one held by another host or container, or left over from before a restart) also gives `databaseLocked`, until it is deleted by hand; the error's message names the file to delete. A binding never takes such a lock over by itself, so a database never has two writers.
 
-**Deleting a database** removes this device's copy: the database file, the files SQLite keeps beside it, and the platform's record of its write numbers ([storage.md section 4.5](storage.md#45-a-copied-or-restored-database)). Other devices keep their copies. An open database is closed and deleted; a closed one is deleted by its location, without opening it as a database, so a database that fails to open (one that is damaged, or made by a newer version) can still be deleted. Deleting fails with `databaseLocked` while the database is open elsewhere; with `invalidValue`, changing nothing, if the file is not a CairnDB database; and with `storage`, changing nothing, if something is at the location that cannot be opened at all, such as a file this device may not read, or a folder. A location with nothing at it is nothing to delete: files SQLite left beside it after a crash are removed. Opening the location again creates a new, empty database with a new device id.
+Once a database is closed, every call on it fails with `databaseClosed`.
+
+A database's **location** is a file path, as the platform names files. It is never read as a SQLite URI: a path that starts with `file:` or holds `?` or `#` names exactly that file.
+
+**Opening** a location with nothing at it, and no swap marker of an interrupted change of encryption beside it ([encryption.md section 5.8](encryption.md#58-turning-encryption-on-or-off-and-changing-the-file-key)), creates a new database there; with a marker, opening finishes that change. Opening a file that is not a CairnDB database fails with `invalidValue` and leaves the file as it was, so CairnDB never adds its tables to another app's data. Such files are:
+
+- a file that is not SQLite;
+- a SQLite database with tables of its own;
+- an empty SQLite database that another app has marked (with an application id or a user version);
+- an empty main file beside a write-ahead log that holds writes.
+
+An encrypted database (phase 2, [encryption.md section 5](encryption.md#5-encryption-at-rest)) is a main file with a key file beside it (its name with `-key` added) that has at least one readable copy ([encryption.md section 5.2](encryption.md#52-opening-the-key-file)); its main file is not readable as SQLite without the key, and is a CairnDB database for opening and deleting. A main file that is not SQLite and has no such key file is treated as another app's file, even if it is an encrypted database whose key file was lost ([encryption.md section 5.7](encryption.md#57-creating-an-encrypted-database)).
+
+**Deleting a database** removes this device's copy: the database file, the files SQLite keeps beside it, for an encrypted database its key file and any file an interrupted change of encryption left (`.next`, `.next-key`, `.old`, `.old-key`, `.swap`, [encryption.md section 5.8](encryption.md#58-turning-encryption-on-or-off-and-changing-the-file-key); `.old` first, which may be a plain copy), and the platform's record of its write numbers ([storage.md section 4.5](storage.md#45-a-copied-or-restored-database)). Other devices keep their copies. An open database is closed and deleted; a closed one is deleted by its location, without opening it as a database, so a database that fails to open (one that is damaged, or made by a newer version) can still be deleted. Deleting fails with `databaseLocked` while the database is open elsewhere; with `invalidValue`, changing nothing, if the file is not a CairnDB database (as for opening); and with `storage`, changing nothing, if something is at the location that cannot be opened at all, such as a file this device may not read, or a folder. A location with nothing at it is nothing to delete: the files SQLite left beside it after a crash (its `-wal`, `-shm` and `-journal` files) are removed, whoever made them, and deleting succeeds. Whether or not a main file is there, and whatever kind of database it is, deleting also removes the files an interrupted change of encryption may have left, in an order that a stop cannot turn into a database that comes back: `.old` and `.next` first (either may be a plain copy), then the main file and its side files, then the key files, and the swap marker last. Opening the location again creates a new, empty database with a new device id.
 
 ## 3. Collection
 
@@ -59,7 +72,7 @@ A collection with `local: true` is **local-only**: its records stay on the devic
 A record is one entry in a collection: a primary key and a value for each field that is set.
 
 - A field that is not set has no value. Reading it gives the language's "absent" value (`undefined` in JavaScript, `nil` in Swift, `null` in Kotlin).
-- Writing `null` to an optional field unsets it. Absent and `null` are the same thing in CairnDB.
+- Writing `null` to an optional field unsets it. Absent and `null` are the same thing in CairnDB: an insert that gives `null` for a field is an insert that leaves it out, so the field gets its `default`, if it has one. A counter or a set cannot be `null` (`invalidValue`).
 - Counters and sets always have a value: a counter starts at 0, and a set with nothing in it reads as an empty list. Their value comes only from additions (and, for sets, removals). A `default` on a counter or a set is the starting value of an insert that leaves the field out, given as additions, not a value the field shows: a record that existed before the field was added reads 0 or an empty list (section 9.1).
 - A record MAY hold values for fields the device's schema does not know (written by a device with a newer schema). The device MUST keep and pass on those values unchanged, and MUST NOT show them to the app (section 9.4).
 
@@ -106,6 +119,15 @@ Every field also has a **field id**, fixed when the field is added and never cha
 | `counter` | a whole number changed only by adding and subtracting | Always merged with the `counter` rule (section 6.5). |
 
 Values that do not fit the type MUST be rejected with `invalidValue`, and the write MUST NOT happen.
+
+A binding converts the app's values from its language's own types. It refuses some values with `invalidValue` before it converts them: no schema could hold them, and converting them would be costly. The JavaScript binding refuses:
+
+- a value nested more than 64 levels deep, or one that contains itself;
+- one call that writes (an insert, update or other write, a bulk write or a transaction) with more than 1,000,000 values in all, counting a value each time it appears (a shared value counted at each place) and each hole of a sparse array as one.
+
+The same limits apply to queries (`invalidQuery`) and schemas (`invalidSchema`) given as such values.
+
+**How large a write can be.** A transaction in a collection that syncs is sent to other devices whole, so its encoding ([storage.md section 5.6](storage.md#56-canonical-encoding-and-digest)) is at most 4 MiB less 64 bytes ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)); a larger one fails with `invalidValue`, and nothing is written. So the largest record one write can produce is one whose values, with the write's own fields, encode within that limit: a little under 4 MiB. A larger record is built by several writes in several transactions, or its large values are kept as attachments (phase 2). A transaction that writes only to local-only collections ([storage.md section 4.7](storage.md#47-local-only-collections)) never leaves the device, and has no size limit. These are limits of the JavaScript binding: a binding that takes values in another form may accept a value with more than 1,000,000 values that the JavaScript binding refuses.
 
 Files are not a field type. They are attachments, which belong to a record and come with the attachments add-on ([ADR 0008](../decisions/0008-attachments.md)).
 
@@ -191,7 +213,7 @@ Restoring writes an old value again as a new, ordinary write. It does not undo l
 
 The schema is versioned. Each change raises the database's schema version by one. Devices MAY run different schema versions at the same time; sync MUST still work between them.
 
-The changes in section 9.1 need no change to data. A version MAY also transform records written under the version before it, with a migration (section 9.5).
+The changes in section 9.1 need no change to data. A version MAY also transform records written under the version before it, with a migration (section 9.6).
 
 ### 9.1 Allowed changes
 
@@ -214,7 +236,7 @@ These changes MUST be rejected with `schemaChangeNotAllowed`:
 - changing the primary key field;
 - changing a collection's `local` setting (section 3.1).
 
-To change a field's type, add a new field and fill it from the old one with a migration (section 9.5). A migration cannot fill a counter or a set ([migrations.md section 8](migrations.md#8-limits)); the app moves such data with ordinary writes.
+To change a field's type, add a new field and fill it from the old one with a migration (section 9.6). A migration cannot fill a counter or a set ([migrations.md section 8](migrations.md#8-limits)); the app moves such data with ordinary writes.
 
 ### 9.2 Changing a merge rule
 
@@ -242,13 +264,23 @@ Values are stored by field id, so a rename moves nothing. A device on an older v
 - Writes to fields a device does not know still count as edits when a record is deleted at the same time ([merge-rules.md section 8.1](merge-rules.md#81-several-deletes-and-what-counts-as-an-edit)).
 - A device MAY ask the app to upgrade when it sees writes from a newer schema version.
 
-### 9.5 Transforming data
+### 9.5 Adding collections without writing a version
+
+A binding MAY let an app give its collections without schema versions (for example, the collections to create the database with, then more collections added later). The versions it stores are then built by one rule, so that every binding builds the same versions and two devices of one app agree on them:
+
+- the first collections given (those the database is created with, if it is created with any) are version 1, holding exactly those collections;
+- each later addition is the next version: every collection of the newest version, without its `migrate` list (which translates only from the version before it, [migrations.md section 3](migrations.md#3-declaring-a-migration)), with the new ones added; the newest version's `conflicts` setting is carried over, and nothing else is set;
+- adding a collection that the newest version already has fails with `invalidSchema`: changing a collection needs a version written out in full.
+
+An app that later writes its versions out MUST write these same versions, in the same order, before its own.
+
+### 9.6 Transforming data
 
 A collection in a schema version MAY have a `migrate` list: steps that set fields from the record as it was in the version before, or delete records the new version does not keep. A migration never writes. Each device reads the writes made under older versions as the migration translates them, including writes that arrive after it moved up, so devices agree and nothing that was written at the same time is lost. [migrations.md](migrations.md) has the rules.
 
 ## 10. Errors
 
-Every binding reports these names, so apps can tell errors apart in any language. Errors of storage and sync are in [storage.md section 14](storage.md#14-errors), errors of encryption in [encryption.md section 12](encryption.md#12-errors) (and in this table), errors of queries in [query.md section 12](query.md#12-errors), and `migrationFailed` in [migrations.md section 4.4](migrations.md#44-when-a-function-fails).
+Every binding reports these names, so apps can tell errors apart in any language. Errors of storage are in [storage.md section 14](storage.md#14-errors), errors of encryption in [encryption.md section 12](encryption.md#12-errors), errors of queries in [query.md section 12](query.md#12-errors), and `migrationFailed` in [migrations.md section 4.4](migrations.md#44-when-a-function-fails). The rows marked **phase 2** come with encryption and sync, which are not built yet ([ADR 0011](../decisions/0011-encryption.md), [ADR 0012](../decisions/0012-sync-protocol.md)): no binding reports them today. Sync's own protocol errors and notices ([sync.md sections 13 and 15](sync.md#13-errors)) reach the app as data in the sync status, not as these errors.
 
 Every error carries four things, and bindings MUST pass all four on:
 
@@ -262,19 +294,23 @@ Every error carries four things, and bindings MUST pass all four on:
 | `invalidSchema` | A schema breaks a rule of this document (section 3). |
 | `schemaChangeNotAllowed` | A change between schema versions that section 9.1 does not allow. |
 | `notSupported` | A schema uses something this version of CairnDB does not offer yet: a `text` field (section 6.2). |
-| `invalidValue` | A value or a key does not fit its field (sections 5 and 6.2); a write names a field the schema does not have, gives a field twice, gives no field at all, or changes the primary key; an update or restore gives a counter or a set, or an insert gives one `null` (sections 4, 5, 6.3, 6.4, 6.5 and 8.3); a write, read or query names a collection the schema does not have (section 3); a database name is not of the form of section 2; an upsert gives no key (section 11); an import's input is not an export of collections the schema has (section 12); a database to delete is not a CairnDB database (section 2). |
+| `invalidValue` | A value or a key does not fit its field (sections 5 and 6.2); a write names a field the schema does not have, gives a field twice, gives no field at all, or changes the primary key; an update or restore gives a counter or a set, or an insert gives one `null` (sections 4, 5, 6.3, 6.4, 6.5 and 8.3); a write, read or query names a collection the schema does not have (section 3); a database name is not of the form of section 2; an upsert gives no key (section 11); an import's input is not an export of collections the schema has (section 12); a database to open or delete is not a CairnDB database (section 2); an app transaction in collections that sync is too large to be sent, its encoding over 4 MiB less 64 bytes (section 6.2, [storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device); a later version may give this case its own name, `transactionTooLarge`); in the JavaScript binding, a value nested more than 64 levels deep or containing itself, or a write call with more than 1,000,000 values, holes of sparse arrays counted (section 6.2); in phase 2, a key slot that the key file has no room for, or removing its last slot ([encryption.md section 5.1](encryption.md#51-the-key-file)). |
 | `required` | A write leaves a `required` field without a value (section 6.1). |
 | `exists` | An insert gives a key the device already holds as a live record (section 5). |
 | `notFound` | An update, delete, counter addition, set addition or removal, or restore names a record that does not exist (deleted or never made); or a restore names a write that did not set that field of that record (section 8.3). A record kept by an open delete conflict exists. |
 | `counterOverflow` | A device's own counter total would leave 64 bits (section 6.5). |
 | `noConflict` | `resolve` or `resolveDelete` finds no open conflict to resolve on this device ([merge-rules.md sections 7 and 8](merge-rules.md#7-resolving-a-conflict)). |
-| `databaseLocked` | A database is opened or deleted while it is open in another connection (section 2). |
+| `databaseLocked` | A database is opened or deleted while it is open in another connection, or while a lock is left that the binding cannot prove stale (section 2). |
+| `databaseClosed` | A call is made on a database that was closed (section 2). This is the rule; today such a call fails with `storage`. |
 | `storage` | The database file or the platform failed: SQLite reported an error, the platform's storage could not be read or written, the file does not hold what the core wrote, or a database to open or delete is at a location that cannot be opened (section 2). The message says what failed. |
-| `wrongKey` | The key the app gives, or the secret given for a key slot (passphrase, passkey, platform key), does not open an encrypted database's key file ([encryption.md section 5.2](encryption.md#52-opening-the-key-file)). |
-| `keyUnavailable` | The platform's key store holds no key for the database, or the person cancelled the prompt (encryption.md section 5.2). |
-| `unsupportedSuite` | A key file, sealed object or signature names an encryption suite this version of CairnDB does not know ([encryption.md section 2.2](encryption.md#22-suite-1)). |
-| `badSignature` | A received batch or grant has a signature that is not valid, or one made by keys that were not a current device's (or the identity's) when it was made ([encryption.md sections 8.3 and 9.4](encryption.md#94-taking-in-a-batch)). |
-| `tampered` | A received batch, grant or attachment fails its seal, padding, chain or content hash ([encryption.md section 12](encryption.md#12-errors)). An encrypted page that fails on the device's own disk is `storage`. |
+| `wrongKey` | **Phase 2.** The key the app gives, or the secret given for a key slot (passphrase, passkey, platform key), does not open an encrypted database's key file ([encryption.md section 5.2](encryption.md#52-opening-the-key-file)). |
+| `keyUnavailable` | **Phase 2.** The platform's key store holds no key for the database, or the person cancelled the prompt (encryption.md section 5.2). |
+| `unsupportedSuite` | **Phase 2.** A key file, sealed object or signature names an encryption suite this version of CairnDB does not know ([encryption.md section 2.2](encryption.md#22-suite-1)). |
+| `badSignature` | **Phase 2.** A received batch or grant has a signature that is not valid, or one made by keys that were not a current device's (or the identity's) when it was made ([encryption.md sections 8.3 and 9.4](encryption.md#94-taking-in-a-batch)). |
+| `tampered` | **Phase 2.** A received batch, grant or attachment fails its seal, padding, chain or content hash ([encryption.md section 12](encryption.md#12-errors)). An encrypted page that fails on the device's own disk is `storage`. |
+| `databaseNotEmpty` | **Phase 2.** The app asks to join a database that already syncs with a database that holds data ([sync.md section 7.3](sync.md#73-joining)). |
+| `deviceRemoved` | **Phase 2.** The app makes a pairing code or removes a device on a database whose device was removed ([sync.md section 15](sync.md#15-sync-status-for-the-app)). |
+| `pairingFailed` | **Phase 2.** Pairing did not finish: a mailbox slot held other bytes, a MAC or a commitment did not check, the person did not confirm, or its 10 minutes passed ([sync.md section 9](sync.md#9-pairing)). The message says which. |
 
 ## 11. Upsert and bulk writes
 
@@ -320,7 +356,7 @@ A field in conflict is exported with the value it shows ([merge-rules.md section
 An import:
 
 - inserts each record (section 5) into the collection of the same name in the database's current schema, checking it like any insert. Fields are matched by name, so the schema may differ from the exporting database's as long as each record fits it. A `number` is read as the float its text gives, as written by section 6.3 of storage.md (`1152921504606847000` is 2⁶⁰), and a counter's value is the insert's starting amount. `values` MAY give the primary key, but only with the value of `key`;
-- is one transaction: if any line fails, nothing is stored. The error's message names the line (`line 7: …`);
+- is all or nothing: if any line fails, nothing is stored. The error's message names the line (`line 7: …`). The rule is that an import writes its records in as many transactions as it needs, each within the size limit of section 6.2, all inside one SQLite transaction that is committed only when every line is in, so that an export of any size can be imported again. (Today an import is one transaction, so a large export can fail with `invalidValue`.)
 - fails with `invalidValue` if the first line is not a header, the header lists a collection the schema does not have, or a line is not JSON or not a record of a listed collection; with `formatTooNew` if `cairndbExport` is higher than the newest export format the implementation knows; with `exists` if the database holds a live record with the key; and with the other errors of an insert. Blank lines are skipped.
 
 Imported records are new writes of the importing device, and sync like any others. Implementations SHOULD write and read exports as streams, so their size is not limited by memory.
@@ -331,3 +367,4 @@ Bindings let the app connect a **log callback**. The implementation sends it ent
 
 - Log entries MUST NOT hold record data: no values and no keys. Error messages, which can quote both, are left out, and an entry names only the error, unless the app turns record data on for its callback; then entries MAY hold error messages.
 - Event names are fixed words that apps can filter on, such as `opened`, `formatUpgraded`, `copied`, `deviceMoved`, `schemaMoved`, `quarantined`, `committed`, `applied`, `refused`, `writeFailed`, `exported`, `imported` and `deleted`. Encrypted databases add `keyFileRepaired`, `walFrameDropped`, `pageOneHealed` and `creationDiscarded` ([encryption.md section 5](encryption.md#5-encryption-at-rest)), each at level `warn`.
+- `slowQuery` (level `warn`) names a query that read a whole collection because no index was usable, in development mode ([query.md section 10.3](query.md#103-queries-with-no-usable-index)). An app MAY give its own handler for these warnings instead; without one, they are log entries like the others, and the core itself writes them nowhere else.

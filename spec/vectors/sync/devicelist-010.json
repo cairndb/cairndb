@@ -204,7 +204,7 @@
         "void": [],
         "refused": {
           "e10": "invalidEntry",
-          "e4": "removed",
+          "e4": "deviceRemoved",
           "e5": "invalidEntry",
           "e6": "invalidEntry",
           "e8": "invalidEntry",

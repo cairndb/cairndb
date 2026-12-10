@@ -23,3 +23,9 @@ CairnDB ships many packages: the Rust crates, the npm package, the Swift and Kot
 ## Options considered
 
 - **Independent versions per package.** Precise, but users need a compatibility table. Rejected.
+
+## Amendments
+
+### 2026-12-10: the table of format versions
+
+The table of the storage, export, key-file, sync protocol and suite versions each release writes and reads is in [spec/README.md](../spec/README.md#format-versions-by-release). The rest of this decision stands.

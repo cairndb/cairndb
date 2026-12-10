@@ -2,9 +2,9 @@
 
 - **Status:** draft (phase 2)
 - **Covers:** what CairnDB's encryption protects, from whom, and what it does not protect: the assets, the attackers, and the claims made for each.
-- **Related:** [ADR 0011](../decisions/0011-encryption.md), [storage.md](storage.md), [SECURITY.md](../SECURITY.md).
+- **Related:** [ADR 0011](../decisions/0011-encryption.md), [ADR 0012](../decisions/0012-sync-protocol.md), [encryption.md](encryption.md), [sync.md](sync.md), [storage.md](storage.md), [SECURITY.md](../SECURITY.md).
 
-This document states claims, not mechanisms. How each claim is met is in [ADR 0011](../decisions/0011-encryption.md), and later in the encryption, wire format and relay specs. The documentation's Security section will repeat these claims and limits, in the same words where it can, before the first release that syncs.
+This document states claims, not mechanisms. How each claim is met is in [ADR 0011](../decisions/0011-encryption.md), [ADR 0012](../decisions/0012-sync-protocol.md), [encryption.md](encryption.md) and [sync.md](sync.md). The documentation's Security section will repeat these claims and limits, in the same words where it can, before the first release that syncs.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
 
@@ -47,13 +47,13 @@ Terms from [ADR 0011](../decisions/0011-encryption.md) (identity, recovery root,
 Each claim names the attackers it holds against. Every claim assumes that the code on the device is genuine (see 5.6) and that the primitives of the suite in use are not broken.
 
 1. **Content and structure on the relay and the network stay secret** (A1, A2). The relay and the network see sealed batches, grants and attachments only. They learn the metadata listed in 5.1, not content or structure.
-2. **The relay cannot forge or change data** (A1, A2). Every batch is signed by a current device and sealed with an authenticated cipher. A device MUST refuse a batch whose seal or signature fails, or whose signer is not a current device, and report it to the app.
-3. **Missing, replayed and swapped batches are noticed** (A1, A2). Batches are numbered without holes per device id, and each names the one before it by hash; device list entries are numbered per database and chained the same way. A device notices a gap, a repeat, a batch whose content differs from the one its successor names, and a device list rolled back to an older entry it has already seen. It does not notice the newest batches or entries being held back (see 5.2), nor a relay showing different devices different device lists until they compare them.
+2. **The relay cannot forge or change data** (A1, A2). Every batch is signed by a device of the database's device list and sealed with an authenticated cipher. A device MUST refuse a batch whose seal or signature fails, or whose signer the device list does not bind to its device id, and report it to the app; it sets aside a removed device's batches beyond the removal's cut-off (5.7).
+3. **Missing, replayed and swapped batches are noticed** (A1, A2). Batches are numbered without holes per device id, and each names the one before it by hash; each device list entry names, by hash, the entries its signer held. A device notices a gap, a repeat, a batch whose content differs from the one its successor names, and a device list from which an entry it has already seen is missing. It does not notice the newest batches or entries being held back (see 5.2). A relay that shows different devices different device lists is noticed when a device reads, in another device's report, a head of the list it does not hold and the relay cannot produce it.
 4. **Data recorded today stays secret against a future quantum computer** (A9), as long as ML-KEM or X25519 holds for key exchange, and XChaCha20-Poly1305 holds. Signatures hold as long as Ed25519 or ML-DSA does.
 5. **A copied database file cannot be read without its key** (A3, A7): a copy taken from a locked device, on platforms whose key store is then closed (Keychain, Android Keystore), or a copy taken anywhere when the app unlocks with something the device does not keep (a passphrase, a passkey, a key from its own server). A copy of the file alone, without its key file, cannot be read on any platform. A page changed in the database file is detected; a frame changed or removed in the write-ahead log is not (see 5.10). What the files still show is listed in 5.13. A passphrase can be guessed offline by anyone with the key file, at Argon2id's cost per guess.
 6. **A removed device cannot read what other devices write after they have learned of its removal** (A8), because the database key is rotated and granted only to the devices that remain, and devices do not keep the identity's private keys. Its batches after the last one the removal accepts are set aside by every device that holds the removal, with the writes that depend on them. The limits are in 5.7.
 7. **A ciphertext opens under one key only.** Each object sealed under a shared key carries a key commitment, so a holder of several keys cannot make one object that shows different content to different devices. A device that signs two different batches under the same number is not stopped by this; it is caught when the two meet, and the pair is kept as proof (5.9).
-8. **Losing devices need not lose data.** With the recovery words, a new device gets back every epoch's key and, from the relay, every batch.
+8. **Losing devices need not lose data** (against A1 and A2). With the recovery words, a new device gets back every epoch's key and, from the relay, the current snapshot and every batch after it. The exceptions are a current device that sealed a wrong key in the identity's grant, or published a snapshot that is premature or false (5.3). Every entry that starts an epoch carries that epoch's key for the identity, or no device accepts it, so a thief cannot lock the words out of a new epoch by leaving that grant out (but see 5.3).
 9. **The relay cannot make devices use an older or weaker suite.** Suites are never negotiated; the database's suite is in its signed device list.
 
 ## 5. What CairnDB does not protect
@@ -62,7 +62,9 @@ These limits MUST be stated wherever an encryption claim is made.
 
 ### 5.1 Metadata the relay sees
 
-The relay sees: each database's random sync id; each device's id, its public keys and the device list; for each batch its device, number, key epoch, suite, padded size and time; which devices hold grants for which epochs; for each attachment its address, padded size and times; IP addresses and when each device connects. From these it can tell how many devices a database has, when each is used, and roughly how much each writes. Padding hides small size differences, not large ones.
+The relay sees: each database's random sync id; each device's id, its public keys and the device list; for each batch its device, number, key epoch, suite, padded size and time; which devices hold grants for which epochs; for each report its device, epoch, sequence and time; for each snapshot its signer, frontier (batch numbers per device id), size and time; for each attachment its address, padded size and times; pairing mailboxes and their sizes; IP addresses and when each device connects. From these it can tell how many devices a database has, when each is used, and roughly how much each writes. Padding hides small size differences, not large ones.
+
+Device keys are made per database, so the relay cannot link two databases by a device's keys. It can still link the databases of one identity, because each device list's first entry names the identity's keys, and the databases that one device syncs over one connection (an app can ask for a connection per database).
 
 ### 5.2 Things the relay can still do
 
@@ -71,10 +73,23 @@ The relay sees: each database's random sync id; each device's id, its public key
 - **Refuse service**, delete data or lose it. Each device keeps its own full copy, so the relay losing data does not lose the person's data while a device holds it.
 - **Hand out the wrong public keys** when a device is added by a typed code instead of a scanned one, if the person does not compare the short code both devices show.
 - **Hold back a removal or a key rotation** from other devices, working with a removed device (A1 with A8), so that they keep sealing under the old epoch, which the removed device can read. This is noticed only when devices compare their device lists.
+- **Make devices change keys**, working with a removed device that kept an epoch's key (A1 with A8): sealed bytes under an honest device's batch number that open under a real epoch key make that device report `batchConflict` and make new keys. Each round leaves a fingerprint that stays current and holds back compaction until the app removes it.
+- **Hold back reports.** Devices find forks of the device list by reading each other's reports, so a relay that hides reports too hides a fork. Without reports, nothing becomes stable, so compaction stops and the log keeps growing.
+- **Let a removed device or a thief go on** when the relay does not refuse them: a relay working with them (A1 with A8), the developer's own storage, which refuses no one, or direct sync. A thief with a device of the person's, or a removed device that kept its keys, can then sign removals of the person's devices as if it had not learned of its own removal. Removals add up, so the person's devices are removed too and their later writes are set aside, until the person resets the device list with the recovery words. The reset restores those devices and their writes, and nothing the thief signed afterwards counts: no device, removal or snapshot of its own survives the reset.
+- **Delete objects, with the developer's own storage.** A removed device that still has the app's credentials for the store can delete what it finds there. Devices put back what they hold, but what only the removed device held is lost. The app should take the credentials of a removed device away.
 
 ### 5.3 An unlocked device
 
 On an unlocked device (A4), CairnDB protects nothing that the app can see. Malware running as the person, or a thief who gets the device while it is unlocked, can read all data and use every key the device holds, including the database keys of every epoch it has. Removing the device later protects only what is written after the removal.
+
+While the device is current, such an attacker can also:
+
+- **publish a snapshot beyond what is stable**, which sets aside, as late, writes that other devices made at the same time. They come back when the device is removed, since a snapshot counts only while its signer is current, once every device that compacted behind it has published its own (sync.md section 8.3). A snapshot naming batches that do not exist never makes writes late, since a device counts it only once it holds every batch the frontier names; a device that starts from it finds the mismatch when the following batches arrive. While such a snapshot is current, the relay may delete the batches it covers after the grace period; a device that had not fetched them by then gets them only from a device that still holds them;
+- **give joining devices false history**: a device that joins takes a snapshot's content as its starting log, and once the covered batches are deleted it cannot check that content against the batches' signatures, so a current device can give it writes in other devices' names;
+- **push every device's clock to the ceiling** ([merge-rules.md section 3.2](merge-rules.md#32-hybrid-logical-clock)), by writing with a clock reading near it: devices that take the write in move their clocks there, so time no longer orders concurrent writes, and removing the device does not undo this;
+- **give the identity a key that is not the epoch's**, in an entry that starts an epoch. No other device can check that key, so the recovery words would not open that epoch. While a device that holds the right key stays current, it can grant the key to a device recovered with the words; if none does, the batches of that epoch are lost to recovery.
+
+If the app keeps the recovery root on the device (encryption.md section 11), a thief who takes the device holds the identity: it can reset the device list whenever it likes, as the person can. Nothing in phase 2 takes an identity back; the person's way out is to sync a new database under new words.
 
 ### 5.4 Other programs and the operating system
 
@@ -123,9 +138,21 @@ CairnDB uses implementations meant to run in constant time, but does not claim p
 
 ### 5.13 What encrypted files still show
 
-Someone with a copy of the files (A3, A7) cannot read content or structure, but sees: the sizes of the database file and its write-ahead log, and when they grow; which pages changed between two copies taken at different times; the write-ahead log's 32-byte header; the key file's fields other than the sealed keys (its version, suite, sequence number, file id, page size, and the number, kinds and settings of its key slots, a passphrase slot's Argon2id settings included); the platform's plain record of the device id and highest write number; and, on the web, the file names that the browser storage pool keeps in clear, and the files' sizes. [encryption.md section 5.9](encryption.md#59-what-stays-visible-on-disk) gives the same list.
+Someone with a copy of the files (A3, A7) cannot read content or structure, but sees, as [encryption.md section 5.9](encryption.md#59-what-stays-visible-on-disk) also lists:
+
+- the sizes of the database file and its write-ahead log, and when they grow;
+- which pages changed between two copies taken at different times;
+- the write-ahead log's 32-byte header;
+- the key file's fields other than the sealed keys: its version, suite, sequence number, file id and page size, and the number, kinds, ids and parameters of its key slots (a passphrase slot's Argon2id settings and salt included);
+- the platform's plain record of the device id and highest write number;
+- on the web, the file names that the browser storage pool keeps in clear, and the files' sizes.
 
 Removing a key slot, or changing a passphrase, does not stop someone who kept the old key file and the old secret.
+
+### 5.14 Pairing
+
+- **A scanned code can be raced.** Anyone who sees the code a device shows, within its 10 minutes, can try to join first with keys of their own. CairnDB gives both apps the joining device's fingerprint; an app that shows part of it on both screens, for the person to compare before confirming, stops this. An app that confirms at once does not.
+- **A typed code** is short, so the person compares a six-digit code on both devices before the new device is added; a relay in the middle gets one guess in a million. An app that skips the comparison gives the relay the chance to add keys of its own (5.2).
 
 ## 6. Out of scope
 

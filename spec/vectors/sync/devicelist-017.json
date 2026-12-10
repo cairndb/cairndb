@@ -1,0 +1,205 @@
+{
+  "id": "devicelist-017",
+  "description": "An entry that starts an epoch without the identity's grant of it is refused, whatever its kind and signer (identityGrant false stands for a grant that is missing or fails a check); a device leaving by itself starts no epoch and needs none; the rotate after it, with the grant, is accepted.",
+  "spec": [
+    "sync.md#64-the-state-of-a-set-of-entries",
+    "sync.md#65-epochs"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "b2ac2ae1f1ab0047f3731861b468df802e7b14f214bd180d8e7e5d426d897e18",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "A",
+      "ids": [
+        "a1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "bd7d9444db554008697102d60ac13b910798a69d4a98c17488a1a24f703e1c87",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "A",
+      "kind": "addDevice",
+      "device": "B",
+      "ids": [
+        "b1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "dd78a39da421b84d9eaacd2bb26f478f2403abc1c8c4f170ce49a863420af9c2",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "A",
+      "kind": "rotate",
+      "epoch": 2,
+      "identityGrant": false
+    },
+    {
+      "name": "e4",
+      "hash": "3e9f888c65e5a91633dbc5bdfac7845eb59646094d71369bca8c76f332eef911",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "A",
+      "kind": "removeDevice",
+      "device": "B",
+      "cutoffs": {
+        "b1": [
+          1,
+          "hash b1#1"
+        ]
+      },
+      "epoch": 2,
+      "identityGrant": false
+    },
+    {
+      "name": "e5",
+      "hash": "337a35294c0efa826de00cb0c71f9649a5028ef864af18feb250400c4f047ee8",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "identity",
+      "kind": "reset",
+      "keep": [
+        "A"
+      ],
+      "cutoffs": {
+        "b1": [
+          1,
+          "hash b1#1"
+        ]
+      },
+      "epoch": 2,
+      "identityGrant": false
+    },
+    {
+      "name": "e6",
+      "hash": "982eb57c004caf0a2b014545594fe35b64b67944e9888fe15fbe16ecf37e42ec",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "B",
+      "kind": "removeDevice",
+      "device": "B",
+      "cutoffs": {
+        "b1": [
+          2,
+          "hash b1#2"
+        ]
+      },
+      "epoch": null
+    },
+    {
+      "name": "e7",
+      "hash": "4070ab248658ef0cf11c71f0895fb8177ff20bdc02f5054ab4b10cce8fb4f524",
+      "number": 4,
+      "parents": [
+        "e6"
+      ],
+      "signer": "A",
+      "kind": "rotate",
+      "epoch": 2
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2"
+      ],
+      "expect": {
+        "current": [
+          "A",
+          "B"
+        ],
+        "removed": [],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "A": [
+            "a1"
+          ],
+          "B": [
+            "b1"
+          ]
+        },
+        "cutoffs": {},
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 1,
+          "entry": "e1"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e2"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e3",
+        "e4",
+        "e5",
+        "e6",
+        "e7"
+      ],
+      "expect": {
+        "current": [
+          "A"
+        ],
+        "removed": [
+          "B"
+        ],
+        "void": [],
+        "refused": {
+          "e3": "invalidEntry",
+          "e4": "invalidEntry",
+          "e5": "invalidEntry"
+        },
+        "ids": {
+          "A": [
+            "a1"
+          ]
+        },
+        "cutoffs": {
+          "b1": [
+            2,
+            "hash b1#2"
+          ]
+        },
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 2,
+          "entry": "e7"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e7"
+        ]
+      }
+    }
+  ]
+}

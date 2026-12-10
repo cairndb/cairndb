@@ -99,6 +99,15 @@
         "required": ["entries", "steps"],
         "properties": {
           "entries": { "type": "array", "items": { "$ref": "#/$defs/abstractEntry" } },
+          "snapshots": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "signer"],
+              "properties": { "name": { "type": "string" }, "signer": { "type": "string" } },
+              "additionalProperties": false
+            }
+          },
           "steps": {
             "type": "array",
             "minItems": 1,
@@ -155,7 +164,7 @@
               "required": ["entry", "expect"],
               "properties": {
                 "entry": { "type": "string" },
-                "expect": { "enum": ["stored", "removed", "invalidEntry", "unknownParent"] },
+                "expect": { "enum": ["stored", "deviceRemoved", "invalidEntry", "unknownParent"] },
                 "withinRaceWindow": { "type": "boolean" }
               }
             }
@@ -235,7 +244,8 @@
         "ids": { "type": "array", "items": { "type": "string" } },
         "keep": { "type": "array", "items": { "type": "string" } },
         "cutoffs": { "type": "object", "additionalProperties": { "$ref": "#/$defs/cutoff" } },
-        "epoch": { "type": ["integer", "null"], "minimum": 1 }
+        "epoch": { "type": ["integer", "null"], "minimum": 1 },
+        "identityGrant": { "type": "boolean" }
       },
       "additionalProperties": false
     },
@@ -261,7 +271,7 @@
         "current": { "type": "array", "items": { "type": "string" } },
         "removed": { "type": "array", "items": { "type": "string" } },
         "void": { "type": "array", "items": { "type": "string" } },
-        "refused": { "type": "object", "additionalProperties": { "enum": ["invalidEntry", "removed", "unknownParent"] } },
+        "refused": { "type": "object", "additionalProperties": { "enum": ["invalidEntry", "deviceRemoved", "unknownParent"] } },
         "ids": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
         "cutoffs": { "type": "object", "additionalProperties": { "$ref": "#/$defs/cutoff" } },
         "superseded": { "type": "array", "items": { "type": "string" } },
@@ -281,7 +291,8 @@
         "needsRotation": { "type": "boolean" },
         "needsReset": { "type": "boolean" },
         "addedByRemoved": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
-        "heads": { "type": "array", "items": { "type": "string" } }
+        "heads": { "type": "array", "items": { "type": "string" } },
+        "countingSnapshots": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
     }

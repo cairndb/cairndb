@@ -186,7 +186,7 @@
     },
     {
       "entry": "e5",
-      "expect": "removed"
+      "expect": "deviceRemoved"
     },
     {
       "entry": "e6",
@@ -202,7 +202,7 @@
     },
     {
       "entry": "e9",
-      "expect": "removed"
+      "expect": "deviceRemoved"
     },
     {
       "entry": "e10",

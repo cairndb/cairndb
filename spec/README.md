@@ -15,3 +15,13 @@ The rules every implementation must follow, written with MUST, SHOULD and MAY. E
 | [vectors/](vectors/README.md) | test cases as data, and their format | merge (with migration), query, encryption and sync cases |
 
 Planned: shared spaces.
+
+## Format versions by release
+
+Each format carries its own version number, so a newer CairnDB never silently breaks an older device ([ADR 0004](../decisions/0004-one-version.md)). This table says which versions each release writes and reads. A release reads every version it lists and refuses a newer one (`formatTooNew`, or `unsupportedVersion` and `unsupportedSuite` for sync).
+
+| Release | Storage format ([storage.md 4.6](storage.md#46-storage-format-upgrades)) | Export format ([data-model.md 12](data-model.md#12-export-and-import)) | Key file ([encryption.md 5.1](encryption.md#51-the-key-file)) | Sync protocol ([sync.md 4.1](sync.md#41-endpoints)) | Suites ([encryption.md 2.2](encryption.md#22-suite-1)) |
+|---|---|---|---|---|---|
+| 0.1.0-alpha.1 (not yet released) | writes 2; reads 1 (upgraded to 2) and 2 | writes and reads 1 | none (phase 2) | none (phase 2) | none (phase 2) |
+
+A release that adds or changes a format adds a row.

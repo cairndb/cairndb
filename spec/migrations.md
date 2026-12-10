@@ -213,7 +213,7 @@ Moving to version *k* ([storage.md section 10](storage.md#10-schema-changes)) tr
 
 ### 5.3 What the app sees meanwhile
 
-Moving up happens while the database opens ([storage.md section 4.4](storage.md#44-opening-a-database)), and opening blocks until it completes: the app cannot read or write, and the device does not sync. The app SHOULD show a progress screen from the `migrationProgress` events.
+Moving up happens while the database opens ([storage.md section 4.4](storage.md#44-opening-a-database)), and opening blocks until it completes: the app cannot read or write, and the device does not sync. CairnDB reports progress with the `migrationProgress` events; what to show meanwhile, if anything, is the app's choice.
 
 ### 5.4 Cost
 

@@ -1,0 +1,238 @@
+{
+  "id": "devicelist-018",
+  "description": "Snapshots count while their signer is current in the device's own state: X's snapshot stops counting when X is removed, and counts again when a reset keeps X; Q's counts throughout.",
+  "spec": [
+    "sync.md#64-the-state-of-a-set-of-entries",
+    "sync.md#65-epochs",
+    "sync.md#84-snapshots"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "f130293ff5b889425ef7804db3fbe33001eea7824be84fff283142889b205750",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "P",
+      "ids": [
+        "p1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "d6d245b291f7d94e514576935b6888023759cd5e35c25b2f365254153cf1ded6",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "Q",
+      "ids": [
+        "q1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "2620b3e9a3fa8154efe22d496ff7b47e3a26c00c2d746dee4a5849c66689f73c",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "X",
+      "ids": [
+        "x1"
+      ]
+    },
+    {
+      "name": "e4",
+      "hash": "b831c99253443f81c51abb158c3e38458810bfe1e3c550486c203cfbd17ea292",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "P",
+      "kind": "removeDevice",
+      "device": "X",
+      "cutoffs": {
+        "x1": [
+          5,
+          "hash x1#5"
+        ]
+      },
+      "epoch": 2
+    },
+    {
+      "name": "e5",
+      "hash": "3f5043ced88c5a4b03023ad273ccd1b1b1187fe17f3fe1d8075f84515773d7c1",
+      "number": 5,
+      "parents": [
+        "e4"
+      ],
+      "signer": "identity",
+      "kind": "reset",
+      "keep": [
+        "P",
+        "Q",
+        "X"
+      ],
+      "cutoffs": {},
+      "epoch": 3
+    }
+  ],
+  "snapshots": [
+    {
+      "name": "sx",
+      "signer": "X"
+    },
+    {
+      "name": "sq",
+      "signer": "Q"
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2",
+        "e3"
+      ],
+      "expect": {
+        "current": [
+          "P",
+          "Q",
+          "X"
+        ],
+        "removed": [],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ],
+          "Q": [
+            "q1"
+          ],
+          "X": [
+            "x1"
+          ]
+        },
+        "cutoffs": {},
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 1,
+          "entry": "e1"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e3"
+        ],
+        "countingSnapshots": [
+          "sq",
+          "sx"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e4"
+      ],
+      "expect": {
+        "current": [
+          "P",
+          "Q"
+        ],
+        "removed": [
+          "X"
+        ],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ],
+          "Q": [
+            "q1"
+          ]
+        },
+        "cutoffs": {
+          "x1": [
+            5,
+            "hash x1#5"
+          ]
+        },
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 2,
+          "entry": "e4"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e4"
+        ],
+        "countingSnapshots": [
+          "sq"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e5"
+      ],
+      "expect": {
+        "current": [
+          "P",
+          "Q",
+          "X"
+        ],
+        "removed": [],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ],
+          "Q": [
+            "q1"
+          ],
+          "X": [
+            "x1"
+          ]
+        },
+        "cutoffs": {},
+        "superseded": [
+          "e4"
+        ],
+        "untrusted": [],
+        "epoch": {
+          "number": 3,
+          "entry": "e5"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e5"
+        ],
+        "countingSnapshots": [
+          "sq",
+          "sx"
+        ]
+      }
+    }
+  ]
+}
