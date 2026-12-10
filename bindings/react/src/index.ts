@@ -4,7 +4,12 @@
  * and server rendering (where there is no database, and the hooks give `loading`).
  *
  * ```tsx
- * <CairnDBProvider database={createDatabase({ name: "notes", collections })}>
+ * import { createDatabase } from "cairndb";
+ *
+ * // Outside any component: a component that renders again must not open it again.
+ * const database = createDatabase({ name: "notes", collections });
+ *
+ * <CairnDBProvider database={database}>
  *   <Notes />
  * </CairnDBProvider>
  *

@@ -83,7 +83,9 @@ export interface RecordConflicts {
 export interface ProviderProps<DB> {
   /**
    * The database, or the promise `createDatabase` returns. Leave it out where there is no
-   * database, such as on the server: the hooks then stay `loading`.
+   * database, such as on the server: the hooks then stay `loading`. (`useRecord` and
+   * `useConflicts` given `undefined` as the key give `ready` with `undefined` instead, unless
+   * they use Suspense.)
    */
   database: DB | PromiseLike<DB> | undefined;
   children?: ReactNode;
@@ -285,7 +287,12 @@ function useLive<T>(
   // Read through `useSyncExternalStore`, so one render never shows two results; the store has
   // the result by now unless `use` found the promise settled before this render read it.
   const settled = result.status === "loading" && entry ? entry.getSnapshot() : result;
-  if (settled.status === "error") throw settled.error;
+  if (settled.status === "error") {
+    // About a second after the first render that threw this, if no component subscribes, the
+    // query is stopped, so the next component to mount starts it again.
+    entry?.errorThrown();
+    throw settled.error;
+  }
   return settled;
 }
 

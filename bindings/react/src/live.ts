@@ -9,7 +9,10 @@ import type { Subscription } from "cairndb";
 /** What a hook gives: the result once it is ready, or the error that ended the live query. */
 export type LiveResult<T> = LoadingResult | ReadyResult<T> | ErrorResult;
 
-/** No result yet: the database is opening, the first result has not come, or this is the server. */
+/**
+ * No result yet: the database is opening, the first result has not come, or there is no database
+ * (as on the server).
+ */
 export interface LoadingResult {
   readonly status: "loading";
   readonly data: undefined;
@@ -59,31 +62,63 @@ export type Start<T> = (next: (value: T) => void, fail: (error: unknown) => void
  */
 export const UNCLAIMED_MS = 10_000;
 
+/**
+ * How long a failed live query is kept, when no component subscribes to it, after a render with
+ * `suspense: true` first threw its error to an error boundary. React renders again after an
+ * error, and that render must get the same error, not start the query again; a component that
+ * mounts later (an error boundary's "Try again") starts it again. The window cannot be much
+ * shorter: React's render after an error comes once the render that threw is done, which with
+ * time slicing can be several tasks later, and a query stopped before then would start, fail and
+ * be thrown again, over and over. No React API tells the cache when the boundary has shown the
+ * error, so the window is a time.
+ */
+export const ERROR_KEPT_MS = 1_000;
+
 /** One live query and the components that use it. */
 export class LiveEntry<T> {
   #snapshot: LiveResult<T> = LOADING;
   readonly #listeners = new Set<() => void>();
   readonly #start: Start<T>;
   readonly #equal: ((a: T, b: T) => boolean) | undefined;
-  readonly #release: () => void;
+  readonly #removeFromCache: () => void;
   #subscription: Subscription | undefined;
   #firstResult: Promise<void> | undefined;
   #settleFirst: (() => void) | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
   /** Release once the first result or an error is there. */
   #releaseWhenSettled = false;
+  /** Stopped and taken out of the cache: never started again. */
+  #released = false;
+  /** A render threw the error, and the release {@link ERROR_KEPT_MS} later is set. */
+  #errorReleaseSet = false;
 
-  constructor(start: Start<T>, equal: ((a: T, b: T) => boolean) | undefined, release: () => void) {
+  constructor(
+    start: Start<T>,
+    equal: ((a: T, b: T) => boolean) | undefined,
+    removeFromCache: () => void,
+  ) {
     this.#start = start;
     this.#equal = equal;
-    this.#release = release;
+    this.#removeFromCache = removeFromCache;
   }
 
   readonly getSnapshot = (): LiveResult<T> => this.#snapshot;
 
   readonly subscribe = (listener: () => void): (() => void) => {
+    if (this.#released) {
+      // A component read this query while rendering, and it was released before the component
+      // subscribed. Its snapshot is new since then, so React renders the component again, and
+      // that render finds the query the cache has now. That one may still be loading, so the
+      // component shows `loading` (or its Suspense fallback) again: a rare race, and better
+      // than running the query twice.
+      listener();
+      return () => {};
+    }
     if (this.#listeners.size === 0 && this.#snapshot.status === "error") {
-      // A failed live query has ended; the first component to use it again starts it again.
+      // A failed live query has ended; the first component to use it again starts it again. A
+      // component without Suspense subscribes, so it restarts the query here. One with Suspense
+      // never subscribes after an error (it throws), so the query is released instead
+      // (`errorThrown`) and the cache makes a new one.
       this.#snapshot = LOADING;
       this.#firstResult = undefined;
       this.#settleFirst = undefined;
@@ -110,13 +145,24 @@ export class LiveEntry<T> {
     return this.#firstResult ?? Promise.resolve();
   }
 
+  /**
+   * A render threw this query's error to an error boundary. Unless a component subscribes, the
+   * query is released {@link ERROR_KEPT_MS} after the first such render, so the next component
+   * to mount starts it again. Later throws do not put the release off, so retries come through.
+   */
+  errorThrown(): void {
+    if (this.#listeners.size > 0 || this.#errorReleaseSet) return;
+    this.#scheduleRelease(ERROR_KEPT_MS);
+    this.#errorReleaseSet = true;
+  }
+
   /** Stops the query unless a component subscribes within {@link UNCLAIMED_MS}. */
   releaseIfUnclaimed(): void {
     if (this.#listeners.size === 0) this.#scheduleRelease(UNCLAIMED_MS);
   }
 
   #run(): void {
-    if (this.#subscription || this.#snapshot.status === "error") return;
+    if (this.#released || this.#subscription || this.#snapshot.status === "error") return;
     if (!this.#firstResult) {
       let resolve: () => void = () => {};
       const promise = new Promise<void>((r) => {
@@ -181,17 +227,25 @@ export class LiveEntry<T> {
         this.#releaseWhenSettled = true;
         return;
       }
-      this.#subscription?.unsubscribe();
-      this.#subscription = undefined;
-      this.#settleFirst?.();
-      this.#release();
+      this.#releaseNow();
     }, ms);
+  }
+
+  #releaseNow(): void {
+    this.#released = true;
+    this.#subscription?.unsubscribe();
+    this.#subscription = undefined;
+    this.#settleFirst?.();
+    // A new object, unlike any a component rendered: one that subscribes after this sees a change.
+    this.#snapshot = Object.freeze({ status: "loading", data: undefined, error: undefined });
+    this.#removeFromCache();
   }
 
   #cancelRelease(): void {
     if (this.#timer !== undefined) clearTimeout(this.#timer);
     this.#timer = undefined;
     this.#releaseWhenSettled = false;
+    this.#errorReleaseSet = false;
   }
 }
 
@@ -255,16 +309,30 @@ export function liveEntry<T>(
 
 /**
  * A query as text, to tell queries apart: two queries with the same text are the same query.
- * Keeps the values JSON cannot tell apart: `bigint`, bytes and dates.
+ * Keeps the values JSON cannot tell apart or cannot write: `bigint`, bytes, dates, `NaN` and the
+ * infinities. Their tags start with a NUL character, which no field name or operator has; an
+ * object key of the app's that starts with one gets one more, so it never looks like a tag.
  */
 export function queryKey(query: unknown): string {
   return JSON.stringify(query ?? null, function (this: Record<string, unknown>, key, value) {
     const raw = this[key];
-    if (typeof raw === "bigint") return { $bigint: raw.toString() };
-    if (raw instanceof Date) return { $date: raw.getTime() };
-    if (raw instanceof Uint8Array) return { $bytes: Array.from(raw) };
+    if (isPlainObject(raw) && Object.keys(raw).some((k) => k.startsWith("\u0000"))) {
+      return Object.fromEntries(
+        Object.entries(raw).map(([k, v]) => [k.startsWith("\u0000") ? `\u0000${k}` : k, v]),
+      );
+    }
+    if (typeof raw === "bigint") return { "\u0000bigint": raw.toString() };
+    if (typeof raw === "number" && !Number.isFinite(raw)) return { "\u0000number": String(raw) };
+    if (raw instanceof Date) return { "\u0000date": raw.getTime() };
+    if (raw instanceof Uint8Array) return { "\u0000bytes": Array.from(raw) };
     return value;
   });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
 
 /** Whether two values are equal, with `bigint` and bytes compared by value. */

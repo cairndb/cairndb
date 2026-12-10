@@ -14,6 +14,10 @@ import { fileURLToPath } from "node:url";
 
 const folder = fileURLToPath(new URL("../samples/run/", import.meta.url));
 const samples = readdirSync(folder).filter((f) => f.endsWith(".ts"));
+if (samples.length === 0) {
+  console.log(`FAILED  no samples found in ${folder}`);
+  process.exit(1);
+}
 const failed: string[] = [];
 for (const sample of samples) {
   const cwd = mkdtempSync(join(tmpdir(), "cairndb-sample-"));

@@ -1,14 +1,20 @@
 /**
  * The live-query cache behind the hooks, with a fake live query and fake timers: sharing,
  * stopping, Suspense's first result, restarting after an error, and queries made from another
- * query's results. Also `keepUnchanged`
- * against the way `spec/query.md` section 11 applies changes.
+ * query's results. Also the cache key of a query, and `keepUnchanged` against the way
+ * `spec/query.md` section 11 applies changes.
  */
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import type { Change, Shape } from "cairndb";
 import { keepUnchanged } from "../src/hooks.ts";
-import { derivedStart, liveEntry, type Start, UNCLAIMED_MS } from "../src/live.ts";
+import {
+  derivedStart,
+  ERROR_KEPT_MS,
+  liveEntry,
+  queryKey,
+  type Start,
+  UNCLAIMED_MS,
+} from "../src/live.ts";
 
 /** A fake live query that counts its starts and stops, and lets the test send results. */
 function fakeQuery() {
@@ -140,13 +146,107 @@ test("an equal value keeps the result as it was", () => {
   leave();
 });
 
+test("after Suspense shows a query's error, a component that mounts later starts it again", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const db = {};
+    const query = fakeQuery();
+    const entry = liveEntry(db, "q", query.start);
+    entry.firstResult();
+    query.fail(new Error("not valid"));
+    // A render throws the error to an error boundary, and React's own retry of that render
+    // right after gets the same error, not a new query.
+    entry.errorThrown();
+    assert.equal(liveEntry(db, "q", query.start), entry);
+    assert.equal(entry.getSnapshot().status, "error");
+    assert.equal(query.starts, 1);
+    // The boundary's "Try again" a moment later mounts the component anew: the query starts again.
+    mock.timers.tick(ERROR_KEPT_MS);
+    const again = liveEntry(db, "q", query.start);
+    assert.notEqual(again, entry);
+    assert.equal(again.getSnapshot().status, "loading");
+    again.firstResult();
+    assert.equal(query.starts, 2);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("renders that throw a query's error again do not put off its release", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const db = {};
+    const query = fakeQuery();
+    const entry = liveEntry(db, "q", query.start);
+    entry.firstResult();
+    query.fail(new Error("not valid"));
+    entry.errorThrown();
+    // "Try again" clicked several times within the window: each render throws the error again.
+    for (let i = 0; i < 3; i++) {
+      mock.timers.tick(ERROR_KEPT_MS / 4);
+      assert.equal(liveEntry(db, "q", query.start), entry);
+      entry.errorThrown();
+    }
+    mock.timers.tick(ERROR_KEPT_MS / 4);
+    const again = liveEntry(db, "q", query.start);
+    assert.notEqual(again, entry, "released one window after the first throw");
+    again.firstResult();
+    assert.equal(query.starts, 2);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a component that subscribes to a query already released renders again, with no second copy", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const db = {};
+    const query = fakeQuery();
+    const entry = liveEntry(db, "q", query.start);
+    entry.subscribe(() => {})();
+    query.next(1);
+    // A component renders with this query, then it is released before the component subscribes.
+    const rendered = entry.getSnapshot();
+    mock.timers.tick(0);
+    assert.equal(query.stops, 1);
+    let renders = 0;
+    const leave = entry.subscribe(() => renders++);
+    assert.equal(query.starts, 1, "the released query is not started again");
+    assert.notEqual(entry.getSnapshot(), rendered, "a new snapshot, so React renders again");
+    assert.equal(entry.getSnapshot().status, "loading", "not the stopped query's last result");
+    assert.equal(renders, 1);
+    leave();
+    // That render finds the cache's query, which runs once.
+    const current = liveEntry(db, "q", query.start);
+    assert.notEqual(current, entry);
+    current.subscribe(() => {});
+    assert.equal(query.starts - query.stops, 1, "one copy running");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("queries that differ only in values JSON cannot tell apart or cannot write have different keys", () => {
+  const keys = [
+    { n: null },
+    { n: Number.NaN },
+    { n: Number.POSITIVE_INFINITY },
+    { n: Number.NEGATIVE_INFINITY },
+    { n: "NaN" },
+    { n: 1n },
+    { n: "1" },
+    { n: new Date(1) },
+    { n: new Uint8Array([1]) },
+    { n: [1] },
+    { n: { "\u0000date": 1 } },
+    { n: { "\u0000\u0000date": 1 } },
+  ].map((where) => queryKey({ where }));
+  assert.equal(new Set(keys).size, keys.length, keys.join("\n"));
+  assert.equal(queryKey({ where: { n: Number.NaN } }), queryKey({ where: { n: Number.NaN } }));
+});
+
 type Row = { key: string; v: number };
 const row = (key: string, v = 0): Row => ({ key, v });
-
-/** The changes between two results, as the engine lists them (every shifted record moved). */
-function apply(previous: Row[], records: Row[], changes: Change<Shape>[]): Row[] {
-  return keepUnchanged(previous, records, changes);
-}
 
 test("a query made from another shares its live query, and both stop after the last leaves", () => {
   mock.timers.enable({ apis: ["setTimeout"] });
@@ -194,12 +294,14 @@ test("a query made from another ends with its error, and starts again with it", 
     assert.equal(derived.getSnapshot().status, "error");
     assert.match(String(derived.getSnapshot().error), /gone/);
     leave();
-    // A component that uses it again starts both again, after the failed one was let go.
+    // A component that uses it again starts both again, after the failed one was released.
     mock.timers.tick(0);
-    derived.subscribe(() => {});
+    const again = liveEntry(db, "plus", start);
+    assert.notEqual(again, derived, "the failed query was released");
+    again.subscribe(() => {});
     assert.equal(query.starts, 2);
     query.next(1);
-    assert.equal(derived.getSnapshot().data, 2);
+    assert.equal(again.getSnapshot().data, 2);
   } finally {
     mock.timers.reset();
   }
@@ -244,7 +346,7 @@ test("keepUnchanged keeps the objects of records that did not change", () => {
   const [a, b, c, d] = [row("a"), row("b"), row("c"), row("d")];
   // a moved to the end and changed, c removed, e added at the front.
   const records = [row("e"), row("b"), row("d"), row("a", 1)];
-  const result = apply([a, b, c, d], records, [
+  const result = keepUnchanged([a, b, c, d], records, [
     { type: "removed", index: 2, key: "c" },
     { type: "added", index: 0, record: records[0] as never },
     { type: "moved", key: "a", from: 0, to: 3 },
@@ -259,7 +361,7 @@ test("keepUnchanged keeps the objects of records that did not change", () => {
 test("keepUnchanged handles several moves and a result with every record shifted", () => {
   const [a, b, c] = [row("a"), row("b"), row("c")];
   const reversed = [row("c"), row("b"), row("a")];
-  const result = apply([a, b, c], reversed, [
+  const result = keepUnchanged([a, b, c], reversed, [
     { type: "moved", key: "c", from: 2, to: 0 },
     { type: "moved", key: "b", from: 1, to: 1 },
     { type: "moved", key: "a", from: 0, to: 2 },
@@ -269,7 +371,7 @@ test("keepUnchanged handles several moves and a result with every record shifted
   assert.equal(result[2], a);
   // A diff after a change of tab lists every record whose index changed as moved.
   const shifted = [row("z"), row("a"), row("b"), row("c")];
-  const after = apply([a, b, c], shifted, [
+  const after = keepUnchanged([a, b, c], shifted, [
     { type: "added", index: 0, record: shifted[0] as never },
     { type: "moved", key: "a", from: 0, to: 1 },
     { type: "moved", key: "b", from: 1, to: 2 },
@@ -281,6 +383,6 @@ test("keepUnchanged handles several moves and a result with every record shifted
 
 test("keepUnchanged falls back to the new records when the changes do not fit", () => {
   const records = [row("a"), row("b")];
-  assert.equal(apply([row("a")], records, []), records);
+  assert.equal(keepUnchanged([row("a")], records, []), records);
   assert.equal(keepUnchanged(undefined, records, []), records);
 });

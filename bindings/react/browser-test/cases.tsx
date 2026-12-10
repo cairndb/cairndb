@@ -17,6 +17,7 @@ import { Component, memo, type ReactNode, StrictMode, Suspense, useState } from 
 import { hydrateRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { createHooks, type LiveResult } from "../src/index.ts";
+import { ERROR_KEPT_MS } from "../src/live.ts";
 import type { CaseName } from "./case-names.ts";
 
 configure({ asyncUtilTimeout: 10_000 });
@@ -75,6 +76,46 @@ async function settle(db: NotesDatabase): Promise<void> {
 function status(result: LiveResult<unknown>): string {
   return result.status === "error" ? `error: ${result.error.message}` : result.status;
 }
+
+/**
+ * A stand-in database whose live counts fail while `failing` is set, and otherwise give how many
+ * times a count was started. Results come after the start returns, as from a Worker.
+ */
+function flakyDatabase() {
+  const flaky = {
+    failing: true,
+    starts: 0,
+    running: 0,
+    collection: () => ({
+      count: () => ({
+        subscribe(next: (value: number) => void, fail: (error: unknown) => void) {
+          flaky.starts++;
+          flaky.running++;
+          const starts = flaky.starts;
+          const failing = flaky.failing;
+          let stopped = false;
+          setTimeout(() => {
+            if (stopped) return;
+            if (!failing) return next(starts);
+            // A failed live query has ended.
+            stopped = true;
+            flaky.running--;
+            fail(new Error(`count ${starts} failed`));
+          });
+          return {
+            unsubscribe() {
+              if (!stopped) flaky.running--;
+              stopped = true;
+            },
+          };
+        },
+      }),
+    }),
+  };
+  return flaky;
+}
+
+const wait = (ms: number) => act(() => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
 const cases: Record<CaseName, () => Promise<void>> = {
   async "useQuery follows writes and keeps unchanged records"() {
@@ -309,30 +350,181 @@ const cases: Record<CaseName, () => Promise<void>> = {
       const bad = useQuery("notes", { where: { title: { $nope: 1 } } }, { suspense: true });
       return <p>{bad.data.length}</p>;
     }
+    // React reports each error a boundary caught; `onCaughtError` collects them here instead of
+    // logging them to the console.
     const reported: unknown[] = [];
-    const onError = (event: ErrorEvent) => {
-      // React reports errors an error boundary caught; they are expected here.
-      reported.push(event.error);
-      event.preventDefault();
-    };
-    window.addEventListener("error", onError);
-    const consoleError = console.error;
-    console.error = () => {};
-    try {
+    render(
+      <CairnDBProvider database={db}>
+        <Boundary>
+          <Suspense fallback={<p>waiting</p>}>
+            <Suspending />
+          </Suspense>
+        </Boundary>
+      </CairnDBProvider>,
+      { onCaughtError: (error) => reported.push(error) },
+    );
+    const caught = await screen.findByText(/^caught: /);
+    check(reported.length > 0, "React reported the caught error");
+    for (const error of reported) {
+      check(
+        error instanceof Error && caught.textContent === `caught: ${error.message}`,
+        `only the query's error was reported: ${String(error)}`,
+      );
+    }
+  },
+
+  async "after an error, a component mounted again starts the query again"() {
+    const flaky = flakyDatabase();
+    const database = flaky as unknown as NotesDatabase;
+    function Counted() {
+      const count = useCount("notes", undefined, { suspense: true });
+      return <p>{`count ${count.data}`}</p>;
+    }
+    const reported: unknown[] = [];
+    // `act` must be awaited around a render that suspends, or React never retries it.
+    await act(async () => {
       render(
-        <CairnDBProvider database={db}>
+        <CairnDBProvider database={database}>
           <Boundary>
             <Suspense fallback={<p>waiting</p>}>
-              <Suspending />
+              <Counted />
             </Suspense>
           </Boundary>
         </CairnDBProvider>,
+        { onCaughtError: (error) => reported.push(error) },
       );
-      await screen.findByText(/^caught: /);
-    } finally {
-      window.removeEventListener("error", onError);
-      console.error = consoleError;
+    });
+    await screen.findByText("caught: count 1 failed");
+    equal(flaky.starts, 1, "React's own retry after the error did not start the query again");
+    // The error boundary's "Try again", a moment later: the query starts again.
+    flaky.failing = false;
+    await wait(ERROR_KEPT_MS + 100);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    });
+    await screen.findByText("count 2");
+    equal(reported.length, 1, "one caught error");
+    cleanup();
+    await wait(50);
+
+    // The same without Suspense: the component shows the error; mounted again, it starts anew.
+    flaky.failing = true;
+    function Plain() {
+      const count = useCount("notes");
+      return <p>{count.status === "ready" ? `count ${count.data}` : status(count)}</p>;
     }
+    const view = render(
+      <CairnDBProvider database={database}>
+        <Plain />
+      </CairnDBProvider>,
+    );
+    await screen.findByText("error: count 3 failed");
+    flaky.failing = false;
+    view.rerender(<CairnDBProvider database={database}>{null}</CairnDBProvider>);
+    view.rerender(
+      <CairnDBProvider database={database}>
+        <Plain />
+      </CairnDBProvider>,
+    );
+    await screen.findByText("count 4");
+    await wait(50);
+    equal(flaky.running, 1, "one live query running");
+  },
+
+  async "Suspense with an open database, not a promise, shows the result and follows writes"() {
+    const db = await notesDatabase();
+    await db.notes.insert({ id: "a", title: "Apple" });
+    function List() {
+      const notes = useQuery("notes", undefined, { suspense: true });
+      return <p>{notes.data.map((n) => n.title).join(",")}</p>;
+    }
+    await act(async () => {
+      render(
+        <CairnDBProvider database={db}>
+          <Suspense fallback={<p>waiting</p>}>
+            <List />
+          </Suspense>
+        </CairnDBProvider>,
+      );
+    });
+    await screen.findByText("Apple");
+    await db.notes.insert({ id: "b", title: "Banana" });
+    await screen.findByText("Apple,Banana");
+  },
+
+  async "changing a mounted query shows the new query's results only"() {
+    const db = await notesDatabase();
+    await db.notes.insert({ id: "a", title: "Apple", tag: "fruit" });
+    await db.notes.insert({ id: "k", title: "Kale", tag: "veg" });
+    const shown: string[] = [];
+    function Tagged({ tag }: { tag: string }) {
+      const notes = useQuery("notes", { where: { tag } });
+      const count = useCount("notes", { where: { tag } });
+      const text =
+        notes.status === "ready" && count.status === "ready"
+          ? `${tag}: ${notes.data.map((n) => n.title).join(",")} (${count.data})`
+          : `${tag}: ${notes.status}`;
+      shown.push(text);
+      return <p>{text}</p>;
+    }
+    const view = render(
+      <CairnDBProvider database={db}>
+        <Tagged tag="fruit" />
+      </CairnDBProvider>,
+    );
+    await screen.findByText("fruit: Apple (1)");
+    view.rerender(
+      <CairnDBProvider database={db}>
+        <Tagged tag="veg" />
+      </CairnDBProvider>,
+    );
+    await screen.findByText("veg: Kale (1)");
+    await db.notes.insert({ id: "p", title: "Pea", tag: "veg" });
+    await screen.findByText("veg: Kale,Pea (2)");
+    await db.notes.insert({ id: "b", title: "Banana", tag: "fruit" });
+    await settle(db);
+    check(
+      screen.getByText("veg: Kale,Pea (2)"),
+      "a write to the old query's records shows nothing",
+    );
+    const wrong = shown.filter((text) => text.startsWith("veg:") && /Apple|Banana/.test(text));
+    equal(wrong, [], "no render showed the old query's records for the new one");
+  },
+
+  async "changing the provider's database shows the new database's records only"() {
+    const first = await notesDatabase();
+    const second = await notesDatabase();
+    await first.notes.insert({ id: "a", title: "Apple" });
+    await second.notes.insert({ id: "b", title: "Banana" });
+    const shown: string[] = [];
+    function Notes({ label }: { label: string }) {
+      const notes = useQuery("notes");
+      const text =
+        notes.status === "ready"
+          ? `${label}: ${notes.data.map((n) => n.title).join(",")}`
+          : `${label}: ${notes.status}`;
+      shown.push(text);
+      return <p>{text}</p>;
+    }
+    const view = render(
+      <CairnDBProvider database={first}>
+        <Notes label="first" />
+      </CairnDBProvider>,
+    );
+    await screen.findByText("first: Apple");
+    view.rerender(
+      <CairnDBProvider database={second}>
+        <Notes label="second" />
+      </CairnDBProvider>,
+    );
+    await screen.findByText("second: Banana");
+    await first.notes.insert({ id: "c", title: "Cherry" });
+    await settle(first);
+    check(screen.getByText("second: Banana"), "a write to the first database shows nothing");
+    await second.notes.insert({ id: "d", title: "Damson" });
+    await screen.findByText("second: Banana,Damson");
+    const wrong = shown.filter((text) => text.startsWith("second:") && /Apple|Cherry/.test(text));
+    equal(wrong, [], "no render showed the first database's records");
   },
 
   async "a database that fails to open gives the error state"() {
@@ -480,13 +672,22 @@ const cases: Record<CaseName, () => Promise<void>> = {
   },
 };
 
+/** An error boundary that shows the error it caught, with a button to render its children again. */
 class Boundary extends Component<{ children: ReactNode }, { error: Error | undefined }> {
   override state = { error: undefined as Error | undefined };
   static getDerivedStateFromError(error: Error) {
     return { error };
   }
   override render() {
-    return this.state.error ? <p>{`caught: ${this.state.error.message}`}</p> : this.props.children;
+    if (!this.state.error) return this.props.children;
+    return (
+      <>
+        <p>{`caught: ${this.state.error.message}`}</p>
+        <button type="button" onClick={() => this.setState({ error: undefined })}>
+          Try again
+        </button>
+      </>
+    );
   }
 }
 

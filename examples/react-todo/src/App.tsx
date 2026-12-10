@@ -2,10 +2,11 @@
  * The to-do list. Every list and count is a live query: a change in this tab or in another tab
  * of the same site shows at once, and only the components whose result changed render again.
  */
+import type { RecordOf } from "@cairndb/react";
 import { type FormEvent, memo, useState } from "react";
 import { type TodoDatabase, useCount, useDatabase, useQuery } from "./database.ts";
 
-type Todo = NonNullable<Awaited<ReturnType<TodoDatabase["todos"]["get"]>>>;
+type Todo = RecordOf<TodoDatabase, "todos">;
 
 export function App() {
   return (
@@ -43,7 +44,9 @@ function NewTodo() {
 }
 
 function TodoList() {
-  // With no sort, records come by key; generated keys follow the time they were made.
+  // With no sort, records come by key. A generated key starts with the time it was made, to the
+  // millisecond, so items come in the order they were added (two added in the same millisecond
+  // may come either way).
   const todos = useQuery("todos");
   if (todos.status === "loading") return <p>Opening the database…</p>;
   if (todos.status === "error") return <p role="alert">{todos.error.message}</p>;
