@@ -18,5 +18,24 @@ cairndb-core.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 getrandom.workspace = true
 
+# The benchmarks: CairnDB beside plain SQLite doing the same work, and the slow spots
+# (benches/README.md). Plain SQLite is the same bundled build the core uses.
+[dev-dependencies]
+criterion.workspace = true
+rusqlite = { workspace = true, features = ["bundled"] }
+serde_json.workspace = true
+
+[[bench]]
+name = "compare"
+harness = false
+
+[[bench]]
+name = "slow_spots"
+harness = false
+
+[[bench]]
+name = "size"
+harness = false
+
 [lints]
 workspace = true

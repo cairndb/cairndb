@@ -1,0 +1,46 @@
+name: Benchmarks
+
+# On demand only: shared runners are too noisy for a gate. Run it from the Actions tab. With a
+# base, it prints each benchmark's change against that commit (scripts/bench-compare.sh). A
+# comparison runs the benchmarks twice and can take several hours on a shared runner.
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "A commit, branch or tag to compare with (leave empty to run once)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: Benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The comparison checks out the base commit.
+          fetch-depth: 0
+          persist-credentials: false
+      # rustup installs the toolchain pinned in rust-toolchain.toml on first use.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run the benchmarks
+        env:
+          BASE: ${{ inputs.base }}
+        run: |
+          if [ -n "$BASE" ]; then
+            bash scripts/bench-compare.sh "$BASE" | tee bench-output.txt
+          else
+            cargo bench -p cairndb --bench compare --bench slow_spots --bench size | tee bench-output.txt
+          fi
+      - name: Show the results in the run's summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep -v -E '^(Benchmarking|\s*Compiling|\s*Downloaded)' bench-output.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

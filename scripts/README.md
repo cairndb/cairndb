@@ -7,6 +7,7 @@ Repository scripts: checks now; release and code generation later.
 | `check.sh` | Runs every check. `scripts/check.sh` runs all; `scripts/check.sh rust`, `js` or `repo` runs one group. CI runs the same script. |
 | `check-crate-layers.ts` | Fails if a crate depends on a crate in the same or a higher layer. |
 | `crate-layers.json` | The workspace crates by layer, lowest first. Add each new crate here. |
+| `bench-compare.sh` | Runs the benchmarks at two commits and prints each change: `scripts/bench-compare.sh main` compares the working tree with `main`. Not part of the checks ([`crates/cairndb/benches/README.md`](../crates/cairndb/benches/README.md)). |
 
 ## The checks
 
