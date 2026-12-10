@@ -1,0 +1,19 @@
+[package]
+name = "cairndb-sync"
+description = "CairnDB's sync: the device list of a synced database, its entries, their checks and the state they give."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cairndb-crypto.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
