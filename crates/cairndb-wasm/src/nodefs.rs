@@ -34,7 +34,7 @@ extern "C" {
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = exists)]
     fn fs_exists(path: &str) -> bool;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = unlink)]
-    fn fs_unlink(path: &str);
+    fn fs_unlink(path: &str) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = tempPath)]
     fn fs_temp_path(n: u32) -> String;
 }
@@ -52,8 +52,8 @@ fn io_error(code: VfsErrorCode, what: &'static str) -> VfsError {
     VfsError::new(code, what.into())
 }
 
-/// What the host's `write`, `truncate` and `sync` return: done, failed, or failed because the
-/// disk is full.
+/// What the host's `write`, `truncate`, `sync` and `unlink` return: done, failed, or failed
+/// because the disk is full. `unlink` counts a file that does not exist as done.
 const FS_OK: i32 = 0;
 const FS_FULL: i32 = 2;
 
@@ -167,7 +167,8 @@ impl VfsStore for Store {
     ) -> VfsResult<()> {
         fs_close(file.fd);
         if options.delete_on_close() {
-            fs_unlink(&file.path);
+            // A temporary file left behind holds nothing SQLite reads again.
+            let _ = fs_unlink(&file.path);
         }
         Ok(())
     }
@@ -180,9 +181,21 @@ impl VfsStore for Store {
         Ok(name.to_owned())
     }
 
+    /// A file that does not exist is removed already. Any other failure is SQLite's delete
+    /// error, so deleting a database fails rather than leaving its records behind.
     fn delete_file(_data: &AppData, name: &str, _sync_dir: bool) -> VfsResult<()> {
-        fs_unlink(name);
-        Ok(())
+        if fs_unlink(name) == FS_OK {
+            Ok(())
+        } else {
+            Err(VfsError::new(
+                VfsErrorCode::IoDelete,
+                format!(
+                    "cannot remove {name}: close any program that has it open, check that its \
+                     folder can be written, then delete the database again"
+                )
+                .into(),
+            ))
+        }
     }
 }
 

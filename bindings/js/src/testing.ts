@@ -1,31 +1,24 @@
 /**
- * Tools for tests: databases with a clock the test sets, and an in-process sync that connects
- * databases directly, so tests can show merging without a network. Import from
- * `cairndb/testing`. Not for apps: test databases use a random source that is not secure.
- *
- * ```ts
- * const a = await createTestDatabase({ device: "A", collections });
- * const b = await createTestDatabase({ device: "B", collections });
- * await a.products.insert({ id: "tea", name: "Green tea" });
- * await sync(a, b);
- * ```
+ * What `cairndb/testing` offers on every platform (`testing-node.ts` and `testing-browser.ts` add
+ * `createTestDatabase` for theirs): databases with a clock the test sets, and an in-process sync
+ * that connects databases directly, so tests can show merging without a network. Not for apps:
+ * test databases use a random source that is not secure.
  */
 
 import {
   type Database,
   type DatabaseOptions,
   type DatabaseWith,
-  getConnector,
   internal,
   openDatabase,
   type StorageKind,
 } from "./database.ts";
 import { StorageError } from "./errors.ts";
 import { toJson } from "./json.ts";
-import type { ReadKind } from "./protocol.ts";
+import type { Connector, ReadKind } from "./protocol.ts";
 import type { CollectionsInput, SchemaVersion, Shape, Shapes } from "./schema.ts";
 
-/** Options of {@link createTestDatabase}. */
+/** Options of `createTestDatabase` (from `cairndb/testing`). */
 export interface TestDatabaseOptions<C extends CollectionsInput> {
   /** The device's letter: its device id starts with this byte, so devices sort as letters. */
   device?: string;
@@ -58,9 +51,10 @@ export interface TestDatabaseOptions<C extends CollectionsInput> {
 
 let seed = 1;
 
-/** A database in memory whose clock the test sets. */
-export function createTestDatabase<const C extends CollectionsInput = Record<never, never>>(
-  options: TestDatabaseOptions<C> = {},
+/** Opens a test database through `connector`. Used by each platform's `createTestDatabase`. */
+export function openTestDatabase<const C extends CollectionsInput>(
+  options: TestDatabaseOptions<C>,
+  connector: Connector,
 ): Promise<DatabaseWith<Shapes<C>>> {
   const letter = options.device ?? "A";
   return openDatabase(
@@ -77,7 +71,7 @@ export function createTestDatabase<const C extends CollectionsInput = Record<nev
       ...(options.log ? { log: options.log } : {}),
       ...(options.on ? { on: options.on } : {}),
     },
-    getConnector(),
+    connector,
     "memory",
     { time: options.time ?? 0, seed: seed++, deviceByte: letter.charCodeAt(0) & 0xff },
   );
@@ -124,7 +118,12 @@ export async function sync(...databases: object[]): Promise<SyncReport> {
           refused: { index: number; error: { code: string; message: string } }[];
         };
         if (report.refused.length > 0 || report.heldBack > 0) {
-          throw new StorageError("storage", `sync: ${JSON.stringify(report)}`);
+          throw new StorageError(
+            "storage",
+            `sync: entries refused: ${report.refused.length}, held back: ${report.heldBack}; ` +
+              "make every database with the same schemas, or sync the device whose entries " +
+              `are missing first (${JSON.stringify(report)})`,
+          );
         }
         applied += report.applied;
         moved ||= report.applied > 0;

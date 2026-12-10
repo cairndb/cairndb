@@ -25,10 +25,13 @@ export {
   type HistoryEntry,
   type ImportInput,
   type ImportReport,
+  type LiveChange,
+  type LiveQuery,
   type LogEntry,
   type LogOptions,
   type QueryInput,
   type RecordMethods,
+  type RecordOf,
   type Results,
   type SetItemOf,
   type SetOf,
@@ -42,7 +45,30 @@ export {
   type WriteResult,
 } from "./database.ts";
 export type { MigrationFunction, RuleFunction, RuleInput } from "./engine.ts";
-export * from "./errors.ts";
+export {
+  CairnDBError,
+  CounterOverflowError,
+  DatabaseLockedError,
+  type ErrorCode,
+  ExistsError,
+  FormatTooNewError,
+  InvalidEncodingError,
+  InvalidQueryError,
+  InvalidSchemaError,
+  InvalidValueError,
+  MigrationFailedError,
+  NoConflictError,
+  NoIndexError,
+  NotFoundError,
+  NotSupportedError,
+  RequiredError,
+  SchemaChangeNotAllowedError,
+  SchemaMismatchError,
+  SchemaTooOldError,
+  StorageError,
+  StorageFullError,
+  WriteIdReusedError,
+} from "./errors.ts";
 export type { DeletionData, LogLevel, VersionData, WriteId } from "./protocol.ts";
 export type * from "./schema.ts";
 

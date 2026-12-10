@@ -16,10 +16,21 @@ export type WriteOp =
   | { op: "add"; collection: string; key: string; field: string; amount: unknown }
   | { op: "setAdd" | "setRemove"; collection: string; key: string; field: string; value: unknown }
   | { op: "resolve"; collection: string; key: string; field: string; value: unknown }
-  | { op: "resolveDelete"; collection: string; key: string; keep: boolean };
+  | { op: "resolveDelete"; collection: string; key: string; keep: boolean }
+  | { op: "restore"; collection: string; key: string; field: string; write: WriteId };
 
 /** The three reads (`spec/query.md` section 7). */
 export type ReadKind = "find" | "findOne" | "count";
+
+/**
+ * The query options of the database that sends a read (`spec/query.md` section 10.3). Each read
+ * carries its own, so that every tab's options apply to its own reads, whichever tab holds the
+ * database.
+ */
+export interface QueryOptions {
+  requireIndex: boolean;
+  development: boolean;
+}
 
 /** What the API asks the engine. Queries are JSON text (see `json.ts`). */
 export type Request =
@@ -27,12 +38,24 @@ export type Request =
   | { op: "schemas"; schemas: string; rules?: string | undefined }
   | { op: "write"; ops: WriteOp[]; request?: string | undefined }
   | { op: "get"; collection: string; key: string }
-  | { op: "find" | "findOne"; collection: string; query: string; after?: string | undefined }
-  | { op: "count"; collection: string; query: string }
-  | { op: "subscribe"; subscription: number; collection: string; query: string; read: ReadKind }
+  | {
+      op: "find" | "findOne";
+      collection: string;
+      query: string;
+      after?: string | undefined;
+      options: QueryOptions;
+    }
+  | { op: "count"; collection: string; query: string; options: QueryOptions }
+  | {
+      op: "subscribe";
+      subscription: number;
+      collection: string;
+      query: string;
+      read: ReadKind;
+      options: QueryOptions;
+    }
   | { op: "unsubscribe"; subscription: number }
   | { op: "conflicts" | "history"; collection: string; key: string }
-  | { op: "setQueryOptions"; requireIndex: boolean; development: boolean }
   | { op: "schemaVersion" | "deviceId" | "versionVector" | "checkDerivedTables" }
   | { op: "entriesSince"; vector: [string, number][] }
   | { op: "apply"; entries: Uint8Array[] }
@@ -200,7 +223,7 @@ export interface ConnectOptions {
   functionsBuild?: string | undefined;
   /** The engine's log entries, up to `level`; without it, none are made. */
   log?: { level: LogLevel; recordData: boolean } | undefined;
-  requireIndex: boolean;
+  /** Development mode while opening: a failing migration function fails the move. */
   development: boolean;
   /** Test databases: a clock the test sets, and a device id starting with `deviceByte`. */
   test?: { time: number; seed: number; deviceByte: number } | undefined;

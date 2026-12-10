@@ -4,7 +4,9 @@
     "rootDir": "src",
     "outDir": "dist",
     // Source maps carry the sources, which the package does not ship.
-    "inlineSources": true
+    "inlineSources": true,
+    // Members marked `@internal` are for the package's own modules, not apps.
+    "stripInternal": true
   },
   "include": ["src"],
   "exclude": ["src/wasm"]

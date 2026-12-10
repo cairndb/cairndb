@@ -10,15 +10,16 @@ use std::sync::mpsc::Receiver;
 use cairndb::{
     CustomInput, Database, Entry, Error, ErrorKind, LiveChange, LiveEvent, LiveQuery, LiveResult,
     Location, LogEntry, LogLevel, Logger, MigrationFailure, MigrationProgress, Migrations,
-    OpenOptions, Query, QueryOptions, Read, Schema, SlowQuery, TestPlatform, Value,
+    OpenOptions, Query, QueryOptions, Read, Schema, SlowQuery, TestPlatform, Value, WriteId,
 };
 use js_sys::{Array, Function, Object, Uint8Array};
 use serde_json::Value as Json;
 use wasm_bindgen::prelude::*;
 
 use crate::convert::{
-    device_from_hex, device_hex, error_to_js, exact_value_from_js, get, json_to_js, object_from_js,
-    record_to_js, records_to_js, set, value_from_js, value_to_js, versions_to_js,
+    MAX_SAFE_INTEGER, device_from_hex, device_hex, error_to_js, exact_value_from_js, get,
+    json_to_js, object_from_js, record_to_js, records_to_js, set, value_from_js, value_to_js,
+    versions_to_js,
 };
 use crate::platform::{TestHost, WebPlatform};
 
@@ -301,7 +302,7 @@ fn whole(value: &JsValue, what: &str) -> Result<u64, Error> {
     let n = value
         .as_f64()
         .ok_or_else(|| invalid(format!("{what} must be a number")))?;
-    if n.fract() != 0.0 || !(0.0..=9_007_199_254_740_991.0).contains(&n) {
+    if n.fract() != 0.0 || !(0.0..=MAX_SAFE_INTEGER).contains(&n) {
         return Err(invalid(format!("{what} must be a whole number from 0")));
     }
     #[allow(
@@ -433,23 +434,32 @@ impl Db {
         };
         let request = request.map(str::to_owned);
         let db = self.db_mut()?;
-        let outcome = db.write(|tx| {
-            let mut results = Vec::with_capacity(ops.len());
-            for (i, op) in ops.iter().enumerate() {
-                let result = run_op(tx, op).map_err(|e| {
-                    Error::new(e.kind(), format!("write {}: {}", i + 1, e.message()))
-                })?;
-                results.push(result);
-            }
-            if let (Some(platform), Some(request)) = (&platform, &request) {
-                let json = serde_json::to_string(&results)
-                    .map_err(|e| Error::new(ErrorKind::Storage, e.to_string()))?;
-                platform.set_pending(request.clone(), json);
-            }
-            Ok(results)
+        let outcome = crate::convert::with_shared_budget(|| {
+            db.write(|tx| {
+                let mut results = Vec::with_capacity(ops.len());
+                for (i, op) in ops.iter().enumerate() {
+                    let result = run_op(tx, op).map_err(|e| {
+                        Error::new(e.kind(), format!("write {}: {}", i + 1, e.message()))
+                    })?;
+                    results.push(result);
+                }
+                if let (Some(platform), Some(request)) = (&platform, &request) {
+                    let json = serde_json::to_string(&results)
+                        .map_err(|e| Error::new(ErrorKind::Storage, e.to_string()))?;
+                    platform.set_pending(request.clone(), json);
+                }
+                Ok(results)
+            })
         });
-        if let Platforms::Web(platform) = &self.platform {
-            platform.clear_pending();
+        if let Platforms::Web(platform) = &self.platform
+            && let Some((request, result)) = platform.take_pending()
+            && outcome.is_ok()
+        {
+            // Committed without a write number (only local-only collections, or no write):
+            // remembered now. Failing to remember it does not undo the write, so the write
+            // still succeeds; a resend after a hand-over would then store it again.
+            let device = self.db()?.device_id();
+            let _ = platform.remember_committed(&device, request, result);
         }
         outcome
     }
@@ -538,6 +548,16 @@ fn run_op(tx: &mut cairndb::Transaction<'_>, op: &JsValue) -> Result<Json, Error
                 .as_bool()
                 .ok_or_else(|| invalid("`keep` must be true or false"))?;
             tx.resolve_delete(&collection, &key()?, keep).map(none)
+        }
+        "restore" => {
+            let write = get(op, "write");
+            let device = device_from_hex(&string(&write, "device")?)?;
+            let number = whole(&get(&write, "number"), "a write's `number`")?;
+            if number == 0 {
+                return Err(invalid("a write's `number` must be a whole number from 1"));
+            }
+            let write = WriteId { device, number };
+            tx.restore(&collection, &key()?, &field()?, write).map(none)
         }
         "bulkInsert" => {
             let results = tx.bulk_insert(&collection, &records_of(op)?)?;
@@ -700,7 +720,8 @@ impl Db {
     /// Runs a list of writes in one transaction: all are stored, or none. Each write is
     /// `{ op, collection, key?, values?, field?, value?, amount?, keep?, records?, keys? }`, with
     /// `op` one of `insert`, `upsert`, `update`, `delete`, `add`, `setAdd`, `setRemove`,
-    /// `resolve`, `resolveDelete`, `bulkInsert`, `bulkUpsert`, `bulkDelete`.
+    /// `resolve`, `resolveDelete`, `restore` (with `write: { device, number }`), `bulkInsert`,
+    /// `bulkUpsert`, `bulkDelete`.
     /// Returns, for each write, the key of an insert or upsert, for a bulk write a list of
     /// `{ key }` or `{ error }` per item (`spec/data-model.md` section 11), else `null`.
     ///

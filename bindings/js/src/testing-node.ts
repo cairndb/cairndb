@@ -1,4 +1,34 @@
-/** `cairndb/testing` in Node. */
-import "./node.ts";
+/**
+ * `cairndb/testing` in Node: databases with a clock the test sets, and an in-process sync that
+ * connects databases directly, so tests can show merging without a network. Not for apps: test
+ * databases use a random source that is not secure.
+ *
+ * ```ts
+ * const a = await createTestDatabase({ device: "A", collections });
+ * const b = await createTestDatabase({ device: "B", collections });
+ * await a.products.insert({ id: "tea", name: "Green tea" });
+ * await sync(a, b);
+ * ```
+ */
 
-export * from "./testing.ts";
+import type { DatabaseWith } from "./database.ts";
+import { nodeConnector } from "./node-connector.ts";
+import type { CollectionsInput, Shapes } from "./schema.ts";
+import { openTestDatabase, type TestDatabaseOptions } from "./testing.ts";
+
+/** A database whose clock the test sets; in memory unless `storage` says otherwise. */
+export function createTestDatabase<const C extends CollectionsInput = Record<never, never>>(
+  options: TestDatabaseOptions<C> = {},
+): Promise<DatabaseWith<Shapes<C>>> {
+  return openTestDatabase(options, nodeConnector);
+}
+
+export {
+  checkDerivedTables,
+  deviceId,
+  explain,
+  type SyncReport,
+  setTime,
+  sync,
+  type TestDatabaseOptions,
+} from "./testing.ts";

@@ -6,7 +6,7 @@
  */
 
 import type { ErrorData } from "./errors.ts";
-import type { EngineEvent, LogLevel, Request } from "./protocol.ts";
+import type { EngineEvent, LogLevel, QueryOptions, Request, VersionData } from "./protocol.ts";
 
 /** The wasm database (`crates/cairndb-wasm`, class `Db`). */
 export interface WasmDb {
@@ -71,12 +71,14 @@ export interface RuleInput {
   /** The value before the competing changes; `undefined` if absent. */
   base: unknown;
   /** The current versions, in write order, latest last. */
-  versions: { value: unknown; device: string; time: number }[];
+  versions: VersionData[];
 }
+
+/** The query options while the engine serves a request that is not a read. */
+const NO_QUERY_OPTIONS: QueryOptions = { requireIndex: false, development: false };
 
 /** How the engine opens its database. */
 export interface EngineConfig extends Omit<WasmOpenConfig, "schemas" | "notify"> {
-  requireIndex: boolean;
   development: boolean;
   rules?: Record<string, RuleFunction> | undefined;
 }
@@ -100,21 +102,30 @@ export class Engine {
   readonly #open: (config: WasmOpenConfig) => WasmDb;
   readonly #config: EngineConfig;
   readonly #emit: (session: string, event: EngineEvent) => void;
+  readonly #deleteFiles: () => void;
   /** The core's subscription numbers, with the session and number that own each. */
   readonly #owners = new Map<number, Owner>();
   /** Every session that has made a request, for events that concern them all. */
   readonly #sessions = new Set<string>();
   /** Set once the database was deleted, or deleting it failed: every later request fails. */
   #gone: ErrorData | undefined;
+  /** The query options the database has now: those of the last read. */
+  #queryOptions: QueryOptions = { requireIndex: false, development: false };
 
+  /**
+   * `open` opens the wasm database; `emit` delivers an event to a session; `deleteFiles` deletes
+   * the database's files without opening it, for a database deleted before it was opened.
+   */
   constructor(
     open: (config: WasmOpenConfig) => WasmDb,
     config: EngineConfig,
     emit: (session: string, event: EngineEvent) => void,
+    deleteFiles: () => void,
   ) {
     this.#open = open;
     this.#config = config;
     this.#emit = emit;
+    this.#deleteFiles = deleteFiles;
   }
 
   /** Whether the database is open. */
@@ -131,7 +142,7 @@ export class Engine {
     try {
       return this.#run(session, request);
     } finally {
-      this.#deliver();
+      this.#deliver(session);
     }
   }
 
@@ -172,9 +183,20 @@ export class Engine {
 
   #run(session: string, request: Request): unknown {
     if (this.#gone && request.op !== "close") throw this.#gone;
+    // Requests other than reads (writes and schema moves, above all) re-run live queries: with
+    // both options off, a live query is checked only when it starts, under the options of the
+    // tab that started it.
+    if (this.#db) {
+      this.#useQueryOptions(this.#db, "options" in request ? request.options : NO_QUERY_OPTIONS);
+    }
     if (request.op === "schemas") return this.#schemasRequest(request.schemas);
     if (request.op === "close") {
       this.dropSession(session);
+      return undefined;
+    }
+    if (request.op === "deleteDatabase" && !this.#db) {
+      // Not opened yet (no collections): delete it by its location.
+      this.#runDelete(() => this.#deleteFiles());
       return undefined;
     }
     const db = this.#database();
@@ -204,9 +226,6 @@ export class Engine {
         return db.conflicts(request.collection, request.key);
       case "history":
         return db.history(request.collection, request.key);
-      case "setQueryOptions":
-        db.setQueryOptions(request.requireIndex, request.development);
-        return undefined;
       case "schemaVersion":
         return db.schemaVersion();
       case "deviceId":
@@ -238,20 +257,40 @@ export class Engine {
         this.#db = undefined;
         this.#owners.clear();
         try {
-          db.deleteDatabase();
-          this.#gone = { code: "storage", message: "the database was deleted" };
-        } catch (error) {
-          const message = (error as { message?: string }).message ?? String(error);
-          this.#gone = {
-            code: "storage",
-            message: `the database is closed; deleting it failed (${message}): delete it by name to finish`,
-          };
-          throw error;
+          this.#runDelete(() => db.deleteDatabase());
         } finally {
           db.free();
         }
         return undefined;
     }
+  }
+
+  /** Runs `remove`, which deletes the database; every later request fails either way. */
+  #runDelete(remove: () => void): void {
+    try {
+      remove();
+      this.#gone = { code: "storage", message: "the database was deleted" };
+    } catch (error) {
+      const message = (error as { message?: string }).message ?? String(error);
+      this.#gone = {
+        code: "storage",
+        message: `the database is closed; deleting it failed (${message}): finish with the deleteDatabase function of \`cairndb\`, given the options it was opened with`,
+      };
+      throw error;
+    }
+  }
+
+  /** Gives the database the query options of the session whose read runs next. */
+  #useQueryOptions(db: WasmDb, options: QueryOptions): void {
+    const current = this.#queryOptions;
+    if (
+      options.requireIndex === current.requireIndex &&
+      options.development === current.development
+    ) {
+      return;
+    }
+    db.setQueryOptions(options.requireIndex, options.development);
+    this.#queryOptions = { requireIndex: options.requireIndex, development: options.development };
   }
 
   #unsubscribe(db: WasmDb, session: string, subscription: number): void {
@@ -266,7 +305,7 @@ export class Engine {
   /** Opens the database with `schemas`, or moves it to them if they differ. */
   #schemasRequest(schemas: string): number {
     if (!this.#db) {
-      const { requireIndex, development, rules, ...open } = this.#config;
+      const { development, rules, ...open } = this.#config;
       const db = this.#open({
         ...open,
         schemas,
@@ -274,7 +313,6 @@ export class Engine {
         notify: (event) => this.#broadcast(event),
       });
       try {
-        db.setQueryOptions(requireIndex, development);
         for (const [name, rule] of Object.entries(rules ?? {})) {
           db.registerRule(name, rule as (input: unknown) => unknown);
         }
@@ -285,6 +323,7 @@ export class Engine {
       }
       this.#db = db;
       this.#schemas = schemas;
+      this.#queryOptions = { requireIndex: false, development: false };
     } else if (schemas !== this.#schemas) {
       this.#db.migrate(schemas);
       this.#schemas = schemas;
@@ -292,8 +331,11 @@ export class Engine {
     return this.#db.schemaVersion();
   }
 
-  /** Sends the events waiting in the core to the sessions they concern. */
-  #deliver(): void {
+  /**
+   * Sends the events waiting in the core to the sessions they concern. A `slowQuery` warning
+   * goes to `session`, whose read caused it.
+   */
+  #deliver(session: string): void {
     const db = this.#db;
     if (!db) return;
     for (const event of db.takeEvents()) {
@@ -302,6 +344,8 @@ export class Engine {
         if (!owner) continue;
         if (event.type === "ended") this.#owners.delete(event.subscription);
         this.#emit(owner.session, { ...event, subscription: owner.subscription });
+      } else if (event.type === "slowQuery") {
+        this.#emit(session, event);
       } else {
         this.#broadcast(event);
       }

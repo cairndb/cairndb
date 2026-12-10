@@ -6,7 +6,6 @@
 
 import {
   CairnDBError,
-  type ErrorData,
   InvalidSchemaError,
   InvalidValueError,
   isErrorData,
@@ -23,6 +22,7 @@ import type {
   EngineEvent,
   FieldConflictData,
   LogLevel,
+  QueryOptions,
   ReadKind,
   RecordData,
   Request,
@@ -38,8 +38,28 @@ import type {
   Shapes,
 } from "./schema.ts";
 
-/** Internal access for `cairndb/testing`. Not part of the public API. */
+/** @internal Access for the package's own modules. Not part of the public API. */
 export const internal: unique symbol = Symbol("cairndb.internal");
+
+/** @internal What the package's own modules reach of a database. */
+export interface DatabaseInternals {
+  /** Sends a request to the engine. */
+  request(request: Request): Promise<unknown>;
+  /** Runs writes in one transaction. */
+  write(ops: WriteOp[]): Promise<WriteResult[]>;
+  /** Starts a live query. */
+  subscribe(
+    collection: Collection<Shape>,
+    read: ReadKind,
+    query: string,
+    next: LiveState["next"],
+    error: ErrorListener | undefined,
+  ): LiveQuery;
+  /** Opens the database with `schemas`, or moves it to them. */
+  setSchemas(schemas: readonly SchemaVersion[]): Promise<void>;
+  /** The query options reads carry now. */
+  queryOptions(): QueryOptions;
+}
 
 /** How a database is stored. */
 export type StorageKind = "opfs" | "file" | "memory";
@@ -92,13 +112,17 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput> 
    * (`spec/migrations.md` section 4.4).
    */
   functionsBuild?: string;
-  /** Queries with conditions or a sort fail with `noIndex` when no index is usable. */
+  /**
+   * Queries with conditions or a sort fail with `noIndex` when no index is usable. In browsers it
+   * applies to this tab's reads; change it later with {@link Database.setQueryOptions}.
+   */
   requireIndex?: boolean;
   /**
    * Development mode: queries with no usable index give `slowQuery` warnings, and a migration
    * function that fails while the database moves to a new schema version makes opening fail
    * with `migrationFailed` (the database stays on the version it had). Never turn it on in
-   * release builds.
+   * release builds. In browsers the warnings are for this tab's reads, and the tab that holds the
+   * database decides how a failing migration function is handled.
    */
   development?: boolean;
   /** A log callback (`spec/data-model.md` section 13). Without it, nothing is logged. */
@@ -212,23 +236,30 @@ export interface RecordMethods {
 
 /**
  * A record as reads give it: its fields as own properties, plus {@link RecordMethods} on its
- * prototype. A field named like one of those methods hides it; use the collection's methods
- * then.
+ * prototype. A field named like one of those methods hides it, and the type leaves that method
+ * out; use the collection's methods then (`conflicts`, `resolve`, `resolveDelete`).
  */
-export type Doc<S extends Shape = AnyShape> = S["record"] & RecordMethods;
+export type RecordOf<S extends Shape = AnyShape> = S["record"] &
+  (string extends keyof S["record"] ? RecordMethods : Omit<RecordMethods, keyof S["record"]>);
+
+/** @deprecated Renamed {@link RecordOf}. */
+export type Doc<S extends Shape = AnyShape> = RecordOf<S>;
 
 /** The records `find` gives, in order, with the cursor of the last one. */
-export type Results<S extends Shape = AnyShape> = Doc<S>[] & {
+export type Results<S extends Shape = AnyShape> = RecordOf<S>[] & {
   /** An opaque position after the last record, for `after`; `undefined` if none was returned. */
   readonly cursor: string | undefined;
 };
 
 /** One change of a live `find` or `findOne` result (`spec/query.md` section 11). */
-export type Change<S extends Shape = AnyShape> =
-  | { type: "added"; index: number; record: Doc<S> }
+export type LiveChange<S extends Shape = AnyShape> =
+  | { type: "added"; index: number; record: RecordOf<S> }
   | { type: "removed"; index: number; key: string }
   | { type: "moved"; key: string; from: number; to: number }
-  | { type: "changed"; index: number; record: Doc<S> };
+  | { type: "changed"; index: number; record: RecordOf<S> };
+
+/** @deprecated Renamed {@link LiveChange}. */
+export type Change<S extends Shape = AnyShape> = LiveChange<S>;
 
 /** A query in the form of `spec/query.md`. */
 export interface QueryInput {
@@ -245,11 +276,14 @@ export interface QueryInput {
   select?: string[];
 }
 
-/** A running live query. */
-export interface Subscription {
+/** A running live query, as `subscribe` gives it. */
+export interface LiveQuery {
   /** Stops the updates. */
   unsubscribe(): void;
 }
+
+/** @deprecated Renamed {@link LiveQuery}. */
+export type Subscription = LiveQuery;
 
 /** An error listener of a live query. It ends the subscription (`spec/query.md` section 11). */
 export type ErrorListener = (error: CairnDBError) => void;
@@ -362,6 +396,7 @@ export interface TransactionCollection<S extends Shape = AnyShape> {
   ): TransactionWrite<undefined>;
   resolve(key: string, field: FieldOf<S>, value: unknown): TransactionWrite<undefined>;
   resolveDelete(key: string, keep: boolean): TransactionWrite<undefined>;
+  restore(key: string, field: FieldOf<S>, write: WriteId): TransactionWrite<undefined>;
 }
 
 /**
@@ -394,34 +429,30 @@ export type SetItemOf<S extends Shape, F> = S extends { set: infer P }
 
 /** The collections of a transaction, by name. */
 export type Transaction<Shapes extends Record<string, Shape>> = {
-  readonly [K in keyof Shapes]: TransactionCollection<Shapes[K]>;
+  readonly [K in Exclude<keyof Shapes, "collection">]: TransactionCollection<Shapes[K]>;
 } & {
   /** A collection by name, for names TypeScript does not know. */
   collection(name: string): TransactionCollection;
 };
 
-/** A database whose collections are typed by `Shapes`. */
+/** The members every object has, which a collection cannot take as a property name. */
+type ObjectMember =
+  | "constructor"
+  | "hasOwnProperty"
+  | "isPrototypeOf"
+  | "propertyIsEnumerable"
+  | "toLocaleString"
+  | "toString"
+  | "valueOf";
+
+/**
+ * A database whose collections are typed by `Shapes`. Each collection is a property of the
+ * database, except one named like a member of {@link Database} (`export`, `on`, `close` and so
+ * on): reach that one with {@link Database.collection}.
+ */
 export type DatabaseWith<S extends Record<string, Shape>> = Database<S> & {
-  readonly [K in keyof S]: Collection<S[K]>;
+  readonly [K in Exclude<keyof S, keyof Database | ObjectMember>]: Collection<S[K]>;
 };
-
-let defaultConnector: Connector | undefined;
-
-/** Sets the connector of this platform (the package's entry point does it). */
-export function setConnector(connector: Connector): void {
-  defaultConnector = connector;
-}
-
-/** The connector of this platform. */
-export function getConnector(): Connector {
-  if (!defaultConnector) {
-    throw new InvalidValueError(
-      "invalidValue",
-      "no platform is loaded: import createDatabase from 'cairndb' first",
-    );
-  }
-  return defaultConnector;
-}
 
 /** Rethrows anything a connection rejects with as a typed error. */
 function typed(error: unknown): never {
@@ -460,17 +491,16 @@ const recordPrototype = {
   },
 };
 
-function makeDoc<S extends Shape>(data: RecordData, collection: Collection<S>): Doc<S> {
+function makeRecord<S extends Shape>(data: RecordData, collection: Collection<S>): RecordOf<S> {
   const descriptors: PropertyDescriptorMap = {
     [RECORD]: { value: { data, collection }, enumerable: false },
   };
   for (const [name, value] of Object.entries(data.values)) {
     descriptors[name] = { value, enumerable: true, writable: true, configurable: true };
   }
-  return Object.create(recordPrototype, descriptors) as Doc<S>;
+  return Object.create(recordPrototype, descriptors) as RecordOf<S>;
 }
 
-/** Whether two values are equal, `bigint` and `Uint8Array` included. */
 /**
  * The changes that turn `before` into `after` (`spec/query.md` section 11): records gone are
  * removed, new ones added, those at another index moved, and those with other values changed.
@@ -496,6 +526,7 @@ function diff(before: RecordData[], after: RecordData[]): ChangeData[] {
   return changes;
 }
 
+/** Whether two values are equal, `bigint` and `Uint8Array` included. */
 function same(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (a instanceof Uint8Array && b instanceof Uint8Array) {
@@ -542,7 +573,7 @@ function reportListenerError(error: unknown): void {
  * A CairnDB database on this device.
  *
  * Get one with {@link createDatabase}. Each collection is a property of the database
- * (`db.products`), unless its name is taken by a method; {@link Database.collection} reaches
+ * (`db.products`), unless its name is taken by a member; {@link Database.collection} reaches
  * every collection by name.
  */
 export class Database<S extends Record<string, Shape> = Record<string, never>> {
@@ -559,21 +590,29 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   readonly #exports = new Map<number, ReadableStreamDefaultController<Uint8Array>>();
   #nextStream = 1;
   readonly #log: LogOptions | undefined;
-  #development: boolean;
+  #queryOptions: QueryOptions;
   #closed = false;
+  readonly #internals: DatabaseInternals = {
+    request: (request) => this.#request(request),
+    write: (ops) => this.#write(ops),
+    subscribe: (collection, read, query, next, error) =>
+      this.#subscribe(collection, read, query, next, error),
+    setSchemas: (schemas) => this.#setSchemas([...schemas]),
+    queryOptions: () => this.#queryOptions,
+  };
 
   /** @internal Use {@link createDatabase}. */
   constructor(
     name: string,
     connection: Connection,
     rules: string | undefined,
-    development: boolean,
+    queryOptions: QueryOptions,
     log?: LogOptions,
   ) {
     this.name = name;
     this.#connection = connection;
     this.#rules = rules;
-    this.#development = development;
+    this.#queryOptions = queryOptions;
     this.#log = log;
     connection.listen((event) => this.#onEvent(event));
     connection.onRestart((subscription) => {
@@ -582,9 +621,9 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     });
   }
 
-  /** @internal For `cairndb/testing`. */
-  get [internal](): { request(request: Request): Promise<unknown>; schemas: SchemaVersion[] } {
-    return { request: (request) => this.#request(request), schemas: this.#schemas };
+  /** @internal For the package's own modules. */
+  get [internal](): DatabaseInternals {
+    return this.#internals;
   }
 
   /** The schema versions the app gave, oldest first. */
@@ -596,6 +635,10 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
    * Adds collections. Each call adds one schema version holding every collection so far, so an
    * app must make the same calls in the same order every time it opens the database. To change
    * a collection, add a schema version with {@link Database.addSchemaVersion}.
+   *
+   * Experimental: the schema versions this builds are not specified yet, so another language's
+   * binding may build different ones for the same calls. Apps that share a database between
+   * languages give `schemas` instead.
    *
    * Returns this database, typed with the new collections.
    *
@@ -636,13 +679,12 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     return this;
   }
 
-  /** @internal Opens the database with `schemas`, or moves it to them. */
-  async setSchemas(schemas: readonly SchemaVersion[]): Promise<void> {
-    await this.#setSchemas([...schemas]);
-  }
-
   async #setSchemas(schemas: SchemaVersion[]): Promise<void> {
-    await this.#request({ op: "schemas", schemas: toJson(schemas), rules: this.#rules });
+    await this.#request({
+      op: "schemas",
+      schemas: toJson(schemas, "invalidSchema"),
+      rules: this.#rules,
+    });
     this.#schemas = schemas;
     const names = new Set(Object.keys(schemas.at(-1)?.collections ?? {}));
     for (const name of this.#collections.keys()) {
@@ -653,7 +695,9 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     }
     for (const name of names) {
       if (this.#collections.has(name)) continue;
-      this.#collections.set(name, new Collection(this, name));
+      this.#collections.set(name, new Collection(this.#internals, name));
+      // A name of a member of the database (its fields, its methods, and those every object
+      // has, such as toString) stays the member's, as DatabaseWith says.
       if (!(name in this)) {
         Object.defineProperty(this, name, {
           get: () => this.#collections.get(name),
@@ -667,7 +711,7 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   /** The collection `name`. */
   collection<N extends keyof S & string>(name: N): Collection<S[N]>;
   collection(name: string): Collection;
-  collection(name: string): Collection<Shape> {
+  collection(name: string): unknown {
     const found = this.#collections.get(name);
     if (!found) {
       throw new InvalidValueError("invalidValue", `there is no collection \`${name}\``);
@@ -728,7 +772,7 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     }
     // A list that holds no write (`items.map(...)` with a block body) is ignored, as before.
     if (!Array.isArray(returned) || !returned.some((w) => w instanceof TransactionWrite)) {
-      return this.write(ops);
+      return this.#write(ops);
     }
     const chosen = returned.map((write: unknown) => TransactionWrite.indexIn(write, ops));
     if (chosen.includes(-1)) {
@@ -737,12 +781,11 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
         "a transaction's body returns a list of writes it listed, and nothing else in that list",
       );
     }
-    const results = await this.write(ops);
+    const results = await this.#write(ops);
     return chosen.map((index) => results[index]);
   }
 
-  /** @internal Runs writes in one transaction. */
-  async write(ops: WriteOp[]): Promise<WriteResult[]> {
+  async #write(ops: WriteOp[]): Promise<WriteResult[]> {
     const results = (await this.#request({ op: "write", ops })) as (
       | string
       | null
@@ -754,8 +797,9 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   /**
    * Writes the records of the database, or of the chosen collections, as JSON Lines
    * (`spec/data-model.md` section 12): UTF-8 text, a header line, then one line per record with
-   * its current values. Local-only collections are included. The text comes in chunks as the
-   * database writes it.
+   * its current values. Local-only collections are included. In browsers the text comes in
+   * chunks as the database writes it; in Node the export is made in full first, then read from
+   * the stream, so it needs memory for the whole text.
    *
    * ```ts
    * const text = await new Response(db.export()).text();
@@ -816,21 +860,38 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
    * (`spec/data-model.md` section 2). Other devices keep their copies. Opening it again creates
    * a new, empty database.
    *
-   * @throws {DatabaseLockedError} in browsers, if another tab has the database open.
+   * @throws {DatabaseLockedError} in browsers, if another tab has the database open; the
+   * database stays open then.
+   * @throws {StorageError} if a file cannot be removed. The database is closed then; deleting
+   * it by its location (the platform's `deleteDatabase`) finishes the work.
    */
   async deleteDatabase(): Promise<void> {
-    await this.#request({ op: "deleteDatabase" });
+    try {
+      await this.#request({ op: "deleteDatabase" });
+    } catch (error) {
+      // Refused before anything was deleted: the database is still open and usable.
+      if (error instanceof CairnDBError && error.code === "databaseLocked") throw error;
+      await this.close();
+      throw error;
+    }
     await this.close();
   }
 
-  /** Turns on or off `requireIndex` and development mode (`spec/query.md` section 10.3). */
+  /**
+   * Turns on or off `requireIndex` and development mode (`spec/query.md` section 10.3) for the
+   * reads this database makes from now on. An option left out keeps its value. A live query is
+   * checked when it starts; once running, it never fails with `noIndex` and gives no
+   * `slowQuery` warning. In browsers each tab's database has its own options, whichever tab
+   * holds the database.
+   *
+   * @throws {StorageError} if the database is closed.
+   */
   async setQueryOptions(options: { requireIndex?: boolean; development?: boolean }): Promise<void> {
-    this.#development = options.development ?? false;
-    await this.#request({
-      op: "setQueryOptions",
-      requireIndex: options.requireIndex ?? false,
-      development: this.#development,
-    });
+    if (this.#closed) throw toError({ code: "storage", message: "the database is closed" });
+    this.#queryOptions = {
+      requireIndex: options.requireIndex ?? this.#queryOptions.requireIndex,
+      development: options.development ?? this.#queryOptions.development,
+    };
   }
 
   /** Listens to one kind of event. Returns a function that stops listening. */
@@ -847,20 +908,23 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     return () => set.delete(listener as (event: never) => void);
   }
 
-  /** Closes the database. Live queries stop; later calls fail. */
+  /**
+   * Closes the database. Live queries end: each one's error listener, if it has one, gets a
+   * `StorageError` saying the database is closed. Later calls fail.
+   */
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    this.#live.clear();
     const closed = toError({ code: "storage", message: "the database is closed" });
+    const live = [...this.#live.values()];
+    this.#live.clear();
+    for (const state of live) {
+      // Ended by the app itself: nothing to report without a listener.
+      if (state.error) this.#fail(state, closed);
+    }
     for (const controller of this.#exports.values()) controller.error(closed);
     this.#exports.clear();
     await this.#connection.close();
-  }
-
-  /** @internal Sends a request to the engine. */
-  async request(request: Request): Promise<unknown> {
-    return this.#request(request);
   }
 
   async #request(request: Request): Promise<unknown> {
@@ -874,14 +938,13 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     }
   }
 
-  /** @internal Starts a live query. */
-  subscribe(
+  #subscribe(
     collection: Collection<Shape>,
     read: ReadKind,
     query: string,
     next: LiveState["next"],
     error: ErrorListener | undefined,
-  ): Subscription {
+  ): LiveQuery {
     const subscription = this.#nextSubscription++;
     this.#live.set(subscription, {
       read,
@@ -897,6 +960,7 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
       collection: collection.name,
       query,
       read,
+      options: this.#queryOptions,
     }).catch((e: unknown) => {
       const state = this.#live.get(subscription);
       this.#live.delete(subscription);
@@ -978,7 +1042,7 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     }
     const { type, ...data } = event;
     const listeners = this.#listeners.get(type);
-    if (type === "slowQuery" && !listeners?.size && this.#development) {
+    if (type === "slowQuery" && !listeners?.size && this.#queryOptions.development) {
       console.warn(event.message);
     }
     for (const listener of listeners ?? []) {
@@ -1057,6 +1121,7 @@ function transactionCollection(name: string, ops: WriteOp[]): TransactionCollect
       list({ op: "setRemove", collection: name, key, field, value }),
     resolve: (key, field, value) => list({ op: "resolve", collection: name, key, field, value }),
     resolveDelete: (key, keep) => list({ op: "resolveDelete", collection: name, key, keep }),
+    restore: (key, field, write) => list({ op: "restore", collection: name, key, field, write }),
   };
 }
 
@@ -1091,13 +1156,14 @@ export class FindQuery<S extends Shape = AnyShape> {
   /** Runs the query once. */
   async exec(): Promise<Results<S>> {
     const [query, after] = queryParts(this.#query, false);
-    const found = (await this.#collection.database.request({
+    const found = (await this.#collection[internal].request({
       op: "find",
       collection: this.#collection.name,
       query,
       after,
+      options: this.#collection[internal].queryOptions(),
     })) as { records: RecordData[]; cursor: string | undefined };
-    const records = found.records.map((r) => makeDoc(r, this.#collection)) as Results<S>;
+    const records = found.records.map((r) => makeRecord(r, this.#collection)) as Results<S>;
     Object.defineProperty(records, "cursor", { value: found.cursor, enumerable: false });
     return records;
   }
@@ -1107,18 +1173,18 @@ export class FindQuery<S extends Shape = AnyShape> {
    * committed transaction that changes it, with the changes since the previous result.
    */
   subscribe(
-    next: (records: Doc<S>[], changes: Change<S>[]) => void,
+    next: (records: RecordOf<S>[], changes: LiveChange<S>[]) => void,
     error?: ErrorListener,
-  ): Subscription {
+  ): LiveQuery {
     const [query] = queryParts(this.#query, true);
     const collection = this.#collection;
-    return collection.database.subscribe(
+    return collection[internal].subscribe(
       collection as unknown as Collection<Shape>,
       "find",
       query,
       (event) => {
         next(
-          (event.records ?? []).map((r) => makeDoc(r, collection)),
+          (event.records ?? []).map((r) => makeRecord(r, collection)),
           event.changes.map((c) => toChange(c, collection)),
         );
       },
@@ -1139,32 +1205,33 @@ export class FindOneQuery<S extends Shape = AnyShape> {
   }
 
   /** Runs the query once: the first record `find` would give, or `undefined`. */
-  async exec(): Promise<Doc<S> | undefined> {
+  async exec(): Promise<RecordOf<S> | undefined> {
     const [query, after] = queryParts(this.#query, false);
-    const found = (await this.#collection.database.request({
+    const found = (await this.#collection[internal].request({
       op: "findOne",
       collection: this.#collection.name,
       query,
       after,
+      options: this.#collection[internal].queryOptions(),
     })) as RecordData | undefined;
-    return found ? makeDoc(found, this.#collection) : undefined;
+    return found ? makeRecord(found, this.#collection) : undefined;
   }
 
   /** Keeps the result up to date, as {@link FindQuery.subscribe}. */
   subscribe(
-    next: (record: Doc<S> | undefined, changes: Change<S>[]) => void,
+    next: (record: RecordOf<S> | undefined, changes: LiveChange<S>[]) => void,
     error?: ErrorListener,
-  ): Subscription {
+  ): LiveQuery {
     const [query] = queryParts(this.#query, true);
     const collection = this.#collection;
-    return collection.database.subscribe(
+    return collection[internal].subscribe(
       collection as unknown as Collection<Shape>,
       "findOne",
       query,
       (event) => {
         const first = event.records?.[0];
         next(
-          first ? makeDoc(first, collection) : undefined,
+          first ? makeRecord(first, collection) : undefined,
           event.changes.map((c) => toChange(c, collection)),
         );
       },
@@ -1187,17 +1254,18 @@ export class CountQuery {
   /** Runs the query once. */
   async exec(): Promise<number> {
     const [query] = queryParts(this.#query, true);
-    return (await this.#collection.database.request({
+    return (await this.#collection[internal].request({
       op: "count",
       collection: this.#collection.name,
       query,
+      options: this.#collection[internal].queryOptions(),
     })) as number;
   }
 
   /** Keeps the count up to date. */
-  subscribe(next: (count: number) => void, error?: ErrorListener): Subscription {
+  subscribe(next: (count: number) => void, error?: ErrorListener): LiveQuery {
     const [query] = queryParts(this.#query, true);
-    return this.#collection.database.subscribe(
+    return this.#collection[internal].subscribe(
       this.#collection,
       "count",
       query,
@@ -1207,11 +1275,11 @@ export class CountQuery {
   }
 }
 
-function toChange<S extends Shape>(change: ChangeData, collection: Collection<S>): Change<S> {
+function toChange<S extends Shape>(change: ChangeData, collection: Collection<S>): LiveChange<S> {
   switch (change.type) {
     case "added":
     case "changed":
-      return { ...change, record: makeDoc(change.record, collection) };
+      return { ...change, record: makeRecord(change.record, collection) };
     default:
       return change;
   }
@@ -1221,17 +1289,21 @@ function toChange<S extends Shape>(change: ChangeData, collection: Collection<S>
 export class Collection<S extends Shape = AnyShape> {
   /** The collection's name. */
   readonly name: string;
-  /** @internal */
-  readonly database: Database<Record<string, Shape>>;
+  readonly #database: DatabaseInternals;
 
   /** @internal */
-  constructor(database: Database<Record<string, Shape>>, name: string) {
-    this.database = database;
+  constructor(database: DatabaseInternals, name: string) {
+    this.#database = database;
     this.name = name;
   }
 
+  /** @internal The database's internals, for the queries of this collection. */
+  get [internal](): DatabaseInternals {
+    return this.#database;
+  }
+
   async #one(op: WriteOp): Promise<WriteResult> {
-    const [result] = await this.database.write([op]);
+    const [result] = await this.#database.write([op]);
     return result;
   }
 
@@ -1309,11 +1381,11 @@ export class Collection<S extends Shape = AnyShape> {
   }
 
   /** The record `key`, or `undefined`. */
-  async get(key: string): Promise<Doc<S> | undefined> {
-    const found = (await this.database.request({ op: "get", collection: this.name, key })) as
+  async get(key: string): Promise<RecordOf<S> | undefined> {
+    const found = (await this.#database.request({ op: "get", collection: this.name, key })) as
       | RecordData
       | undefined;
-    return found ? makeDoc(found, this) : undefined;
+    return found ? makeRecord(found, this) : undefined;
   }
 
   /** The records that match `query`, in order. */
@@ -1335,7 +1407,7 @@ export class Collection<S extends Shape = AnyShape> {
   async conflicts(
     key: string,
   ): Promise<{ fields: Record<string, FieldConflict>; delete?: DeleteConflict } | undefined> {
-    return (await this.database.request({ op: "conflicts", collection: this.name, key })) as
+    return (await this.#database.request({ op: "conflicts", collection: this.name, key })) as
       | ConflictsData
       | undefined;
   }
@@ -1350,20 +1422,28 @@ export class Collection<S extends Shape = AnyShape> {
     await this.#one({ op: "resolveDelete", collection: this.name, key, keep });
   }
 
+  /**
+   * Sets `field` of record `key` back to the value the write `write` gave it, taken from a
+   * {@link HistoryEntry} (`spec/data-model.md` section 8.3). It is a new, ordinary update: it
+   * does not undo later writes, and it can conflict with a concurrent one.
+   *
+   * @throws {NotFoundError} if record `key` does not exist, or `write` did not set `field` of
+   * it. A write the history setting no longer shows can still be restored.
+   * @throws {InvalidValueError} if `field` is a counter or a set, or `write` is not a write id.
+   * @throws {RequiredError} if the old value leaves a required field empty.
+   */
+  async restore(key: string, field: FieldOf<S>, write: WriteId): Promise<void> {
+    await this.#one({ op: "restore", collection: this.name, key, field, write });
+  }
+
   /** The record's history, oldest first, as far as the collection's history setting keeps it. */
   async history(key: string): Promise<HistoryEntry[]> {
-    return (await this.database.request({
+    return (await this.#database.request({
       op: "history",
       collection: this.name,
       key,
     })) as HistoryEntry[];
   }
-}
-
-/** Turns an unknown error into {@link ErrorData} for a connection to send. */
-export function errorData(error: unknown): ErrorData {
-  if (isErrorData(error)) return { code: error.code, message: error.message };
-  return { code: "storage", message: error instanceof Error ? error.message : String(error) };
 }
 
 /** Opens a database through `connector`. Used by each platform's `createDatabase`. */
@@ -1376,6 +1456,8 @@ export async function openDatabase<const C extends CollectionsInput>(
   if (options.collections && options.schemas) {
     throw new InvalidValueError("invalidValue", "give `collections` or `schemas`, not both");
   }
+  // Checked before anything is stored: browsers name the database's storage after it.
+  checkDatabaseName(options.name);
   const storage = options.storage ?? (options.path !== undefined ? "file" : defaultStorage);
   const rules =
     options.rules instanceof URL
@@ -1402,16 +1484,21 @@ export async function openDatabase<const C extends CollectionsInput>(
     migrations: options.migrations,
     functionsBuild: options.functionsBuild,
     log: log ? { level: log.level ?? "info", recordData: log.recordData ?? false } : undefined,
-    requireIndex: options.requireIndex ?? false,
     development: options.development ?? false,
     test,
   });
-  const db = new Database(options.name, connection, rules, options.development ?? false, log);
+  const db = new Database(
+    options.name,
+    connection,
+    rules,
+    { requireIndex: options.requireIndex ?? false, development: options.development ?? false },
+    log,
+  );
   for (const [type, listener] of Object.entries(options.on ?? {})) {
     if (listener) db.on(type as "quarantine", listener as (event: unknown) => void);
   }
   try {
-    if (options.schemas) await db.setSchemas(options.schemas);
+    if (options.schemas) await db[internal].setSchemas(options.schemas);
     else if (options.collections) await db.addCollections(options.collections);
   } catch (error) {
     await db.close().catch(() => {});
@@ -1420,8 +1507,21 @@ export async function openDatabase<const C extends CollectionsInput>(
   return db as unknown as DatabaseWith<Shapes<C>>;
 }
 
-/** Database names (`spec/data-model.md` section 2). */
+/**
+ * Database names (`spec/data-model.md` section 2). The core checks names too, when it opens a
+ * database; this copy checks them first, before a platform makes storage named after one.
+ */
 const DATABASE_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
+
+/** @throws {InvalidValueError} if `name` is not a database name. */
+function checkDatabaseName(name: unknown): void {
+  if (typeof name !== "string" || !DATABASE_NAME.test(name)) {
+    throw new InvalidValueError(
+      "invalidValue",
+      `\`${String(name)}\` is not a database name: 1 to 64 of a-z, 0-9, - and _, starting with a letter`,
+    );
+  }
+}
 
 /** Deletes a database that is not open through `connector`. Used by each platform. */
 export async function removeDatabase(
@@ -1429,12 +1529,7 @@ export async function removeDatabase(
   connector: Connector,
   defaultStorage: StorageKind,
 ): Promise<void> {
-  if (typeof options.name !== "string" || !DATABASE_NAME.test(options.name)) {
-    throw new InvalidValueError(
-      "invalidValue",
-      `\`${String(options.name)}\` is not a database name: 1 to 64 of a-z, 0-9, - and _, starting with a letter`,
-    );
-  }
+  checkDatabaseName(options.name);
   const storage = options.storage ?? (options.path !== undefined ? "file" : defaultStorage);
   try {
     await connector.deleteDatabase({

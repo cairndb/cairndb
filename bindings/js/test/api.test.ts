@@ -7,11 +7,14 @@ import { describe, test } from "node:test";
 import {
   CairnDBError,
   createDatabase,
+  InvalidQueryError,
   InvalidSchemaError,
   InvalidValueError,
   NoIndexError,
   NotFoundError,
   RequiredError,
+  type RuleInput,
+  StorageError,
   VERSION,
 } from "../src/node.ts";
 import { createTestDatabase, setTime, sync } from "../src/testing-node.ts";
@@ -119,6 +122,62 @@ describe("values", { skip }, () => {
     await db.close();
   });
 
+  test("values nested too deep, or that contain themselves, are refused", async () => {
+    const db = await createDatabase({ name: "deep", collections });
+    let deep: unknown = "end";
+    for (let i = 0; i < 50_000; i++) deep = i % 2 ? [deep] : { a: deep };
+    const cycle: Record<string, unknown> = {};
+    cycle.self = cycle;
+    const list: unknown[] = [];
+    list.push(list);
+    for (const tags of [deep, cycle, list]) {
+      await assert.rejects(
+        db.products.insert({ name: "x", tags } as never),
+        (error: unknown) =>
+          error instanceof InvalidValueError && /nested more than 64 levels/.test(error.message),
+      );
+    }
+    // Arrays that hold the same array twice, 40 levels deep: small, but 2^40 values to walk.
+    let shared: unknown = "x";
+    for (let i = 0; i < 40; i++) shared = [shared, shared];
+    const started = Date.now();
+    await assert.rejects(
+      db.products.insert({ name: "x", tags: shared } as never),
+      (error: unknown) =>
+        error instanceof InvalidValueError && /1000000 values/.test(error.message),
+    );
+    await assert.rejects(
+      db.products.find({ where: { tags: shared } }).exec(),
+      (error: unknown) =>
+        error instanceof InvalidQueryError && /1000000 values/.test(error.message),
+    );
+    // A sparse array is counted by its length.
+    await assert.rejects(
+      db.products.find({ where: { tags: { $in: new Array(4_000_000_000) } } }).exec(),
+      (error: unknown) =>
+        error instanceof InvalidQueryError && /1000000 values/.test(error.message),
+    );
+    // Holes count too, however the arrays are split.
+    const holes = Array.from({ length: 50 }, () => new Array(999_000));
+    await assert.rejects(
+      db.products.find({ where: { tags: { $in: holes } } }).exec(),
+      (error: unknown) =>
+        error instanceof InvalidQueryError && /1000000 values/.test(error.message),
+    );
+    // One write's values share the limit: many references to one large record.
+    const big = { name: "x", tags: Array<string>(200_000).fill("x") };
+    await assert.rejects(
+      db.products.bulkInsert(Array(10).fill(big)),
+      (error: unknown) =>
+        error instanceof InvalidValueError && /1000000 values/.test(error.message),
+    );
+    assert.ok(Date.now() - started < 20_000);
+    // The database is still usable.
+    await db.products.insert({ id: "tea", name: "Tea" });
+    assert.equal(await db.products.count().exec(), 1);
+    await db.close();
+  });
+
   test("insert makes a key when none is given", async () => {
     const db = await createDatabase({ name: "keys", collections });
     const key = await db.products.insert({ name: "Black tea" });
@@ -145,6 +204,139 @@ describe("errors", { skip }, () => {
     await assert.rejects(db.products.find({ where: { stock: 1 } }).exec(), NoIndexError);
     await db.close();
     await assert.rejects(db.products.get("x"), CairnDBError);
+  });
+
+  test("a schema that is not JSON is invalidSchema, a query invalidQuery", async () => {
+    const db = await createDatabase({ name: "json", collections });
+    const odd = {
+      schema: { primaryKey: "id", fields: { id: { type: "string" }, n: { default: Infinity } } },
+    };
+    await assert.rejects(db.addCollections({ odd } as never), InvalidSchemaError);
+    const cycle: Record<string, unknown> = {};
+    cycle.self = cycle;
+    await assert.rejects(
+      db.products.find({ where: { price: Infinity } }).exec(),
+      InvalidQueryError,
+    );
+    await assert.rejects(db.products.find({ where: cycle }).exec(), InvalidQueryError);
+    // Still open, with the collections it had.
+    assert.equal(await db.products.count().exec(), 0);
+    await db.close();
+  });
+});
+
+describe("history", { skip }, () => {
+  test("a field is restored to the value a write in its history gave it", async () => {
+    const db = await createDatabase({ name: "restore", collections });
+    await db.products.insert({ id: "tea", name: "Tea", price: 3 });
+    await db.products.update("tea", { price: 4 });
+    await db.products.update("tea", { price: 5 });
+    const history = await db.products.history("tea");
+    const first = history[0];
+    assert.ok(first);
+    await db.products.restore("tea", "price", first.write);
+    assert.equal((await db.products.get("tea"))?.price, 3);
+    // In a transaction too, and the restore is itself in the history.
+    const second = history[1];
+    assert.ok(second);
+    await db.transaction((tx) => [tx.products.restore("tea", "price", second.write)]);
+    assert.equal((await db.products.get("tea"))?.price, 4);
+    assert.equal((await db.products.history("tea")).length, 5);
+    // A write that did not set the field: the update set only the price.
+    await assert.rejects(db.products.restore("tea", "name", second.write), NotFoundError);
+    await assert.rejects(
+      db.products.restore("tea", "price", { device: "00", number: 1 }),
+      InvalidValueError,
+    );
+    await db.close();
+  });
+});
+
+describe("closing", { skip }, () => {
+  test("live queries end with an error when their database closes", async () => {
+    const db = await createDatabase({ name: "closing", collections });
+    const ended: unknown[] = [];
+    const first = new Promise<void>((resolve) => {
+      db.products.find().subscribe(
+        () => resolve(),
+        (e) => ended.push(e),
+      );
+    });
+    await first;
+    // A live query without an error listener ends quietly.
+    db.products.count().subscribe(() => {});
+    await db.close();
+    assert.equal(ended.length, 1);
+    assert.ok(ended[0] instanceof StorageError);
+    assert.match((ended[0] as Error).message, /closed/);
+  });
+});
+
+describe("query options", { skip }, () => {
+  test("requireIndex given when opening applies to the very first read", async () => {
+    const unindexed = { where: { stock: 1 } };
+    const live = await createDatabase({ name: "first-live", collections, requireIndex: true });
+    const failed = await new Promise<unknown>((resolve) => {
+      live.products.find(unindexed).subscribe(() => resolve("started"), resolve);
+    });
+    assert.ok(failed instanceof NoIndexError);
+    await live.close();
+    const once = await createDatabase({ name: "first-find", collections, requireIndex: true });
+    await assert.rejects(once.products.find(unindexed).exec(), NoIndexError);
+    await once.close();
+  });
+
+  test("an option left out keeps its value, and each read carries the options", async () => {
+    const warnings: string[] = [];
+    const db = await createDatabase({
+      name: "options",
+      collections,
+      requireIndex: true,
+      on: { slowQuery: (w) => warnings.push(w.collection) },
+    });
+    const unindexed = { where: { stock: 1 } };
+    await assert.rejects(db.products.count(unindexed).exec(), NoIndexError);
+    // Turning on development mode leaves requireIndex on.
+    await db.setQueryOptions({ development: true });
+    await assert.rejects(db.products.find(unindexed).exec(), NoIndexError);
+    await db.setQueryOptions({ requireIndex: false });
+    assert.equal(await db.products.count(unindexed).exec(), 0);
+    assert.deepEqual(warnings, ["products"]);
+    // A live query started under requireIndex is refused; turning it off lets the next start.
+    await db.setQueryOptions({ requireIndex: true });
+    const failed = await new Promise<unknown>((resolve) => {
+      db.products.find(unindexed).subscribe(() => resolve("started"), resolve);
+    });
+    assert.ok(failed instanceof NoIndexError);
+    await db.setQueryOptions({ requireIndex: false });
+    const started = await new Promise<unknown>((resolve) => {
+      db.products.find(unindexed).subscribe(() => resolve("started"), resolve);
+    });
+    assert.equal(started, "started");
+    // Turned on again, requireIndex leaves the running live query alone, after any read.
+    let ended: unknown;
+    let updates = 0;
+    db.products.find(unindexed).subscribe(
+      () => updates++,
+      (e) => {
+        ended = e;
+      },
+    );
+    await settle(db);
+    await db.setQueryOptions({ requireIndex: true });
+    await assert.rejects(db.products.find(unindexed).exec(), NoIndexError);
+    await db.products.insert({ id: "tea", name: "Tea", stock: 1 });
+    await settle(db);
+    assert.equal(ended, undefined);
+    assert.equal(updates, 2);
+    // A schema move re-runs it too.
+    await assert.rejects(db.products.find(unindexed).exec(), NoIndexError);
+    await db.addCollections({
+      other: { schema: { primaryKey: "id", fields: { id: { type: "string" } } } },
+    });
+    await settle(db);
+    assert.equal(ended, undefined);
+    await db.close();
   });
 });
 
@@ -325,9 +517,11 @@ describe("conflicts and sync", { skip }, () => {
   });
 
   test("a custom merge rule written in JavaScript", async () => {
+    const seen: RuleInput["versions"] = [];
     const rules = {
       // The greatest value. Values are bigint, which Math.max does not take.
-      max: ({ versions }: { versions: { value: unknown }[] }) => {
+      max: ({ versions }: RuleInput) => {
+        seen.push(...versions);
         let best = BigInt(versions[0]?.value as bigint);
         for (const { value } of versions) if ((value as bigint) > best) best = value as bigint;
         return best;
@@ -344,6 +538,13 @@ describe("conflicts and sync", { skip }, () => {
       const x = await db.products.get("x");
       assert.equal(x?.best, 7n);
       assert.equal(x?.inConflict, false);
+    }
+    // Each version says who wrote it, and with which write.
+    assert.ok(seen.length > 0);
+    for (const version of seen) {
+      assert.ok("author" in version);
+      assert.equal(typeof version.write.number, "number");
+      assert.equal(version.write.device, version.device);
     }
     await a.close();
     await b.close();

@@ -9,7 +9,11 @@
 //! The record database also remembers the writes forwarded from other tabs ([`Forwarded`]): the
 //! request id of each, with its write number and result, stored before the transaction commits.
 //! A tab that resends a write after the tab holding the database closed can then learn whether
-//! it was stored, so no write is stored twice.
+//! it was stored, so no write is stored twice. A transaction that takes no write number (one
+//! that writes only local-only collections) is remembered just after it commits, under write
+//! number 0, which every version vector holds; if the tab ends between the two, a resend of it
+//! is stored again (it is not yet atomic with the commit). When write numbers are given back after a failed
+//! commit, the requests stored with them are forgotten.
 //!
 //! Files are removed through SQLite's default file system ([`remove_file`]), which is OPFS in a
 //! browser Worker and `node:fs` in Node: `std::fs` does not exist on this target.
@@ -130,9 +134,41 @@ impl WebPlatform {
         *lock(&self.pending) = Some((request, result));
     }
 
-    /// Forgets the pending request, whether or not its transaction committed.
-    pub fn clear_pending(&self) {
-        lock(&self.pending).take();
+    /// Takes the pending request, if the transaction did not record it with a write number.
+    pub fn take_pending(&self) -> Option<(String, String)> {
+        lock(&self.pending).take()
+    }
+
+    /// Remembers the forwarded request `request` of a committed transaction that took no write
+    /// number, with its result, under `device` and write number 0.
+    pub fn remember_committed(
+        &self,
+        device: &DeviceId,
+        request: String,
+        result: String,
+    ) -> Result<()> {
+        match &mut *lock(&self.store) {
+            Store::Memory { forwarded, .. } => {
+                forwarded.insert(
+                    request,
+                    Forwarded {
+                        device: *device,
+                        number: 0,
+                        result,
+                    },
+                );
+                Ok(())
+            }
+            Store::File(conn) => {
+                conn.execute(
+                    "INSERT OR REPLACE INTO forwarded (request, device, number, result)
+                     VALUES (?1, ?2, 0, ?3)",
+                    params![request, device.as_slice(), result],
+                )
+                .map_err(|e| sqlite(&e))?;
+                trim_forwarded(conn)
+            }
+        }
     }
 
     /// The forwarded request `request`, if the record holds it.
@@ -245,6 +281,10 @@ impl Platform for WebPlatform {
                     return Ok(false);
                 }
                 numbers.insert(*device, number);
+                if number < expected {
+                    // Given back: the requests stored with those numbers were not stored.
+                    forwarded.retain(|_, f| f.device != *device || f.number <= number);
+                }
                 if let Some((request, result)) = pending.take() {
                     forwarded.insert(
                         request,
@@ -268,6 +308,14 @@ impl Platform for WebPlatform {
                 if changed == 0 {
                     return Ok(false);
                 }
+                if number < expected {
+                    // Given back: the requests stored with those numbers were not stored.
+                    tx.execute(
+                        "DELETE FROM forwarded WHERE device = ?1 AND number > ?2",
+                        params![device.as_slice(), to_i64(number)?],
+                    )
+                    .map_err(|e| sqlite(&e))?;
+                }
                 if let Some((request, result)) = pending.take() {
                     tx.execute(
                         "INSERT OR REPLACE INTO forwarded (request, device, number, result)
@@ -275,11 +323,7 @@ impl Platform for WebPlatform {
                         params![request, device.as_slice(), to_i64(number)?, result],
                     )
                     .map_err(|e| sqlite(&e))?;
-                    tx.execute(
-                        "DELETE FROM forwarded WHERE rowid <= (SELECT max(rowid) FROM forwarded) - ?1",
-                        [FORWARDED_KEPT],
-                    )
-                    .map_err(|e| sqlite(&e))?;
+                    trim_forwarded(&tx)?;
                 }
                 tx.commit().map_err(|e| sqlite(&e))?;
                 Ok(true)
@@ -312,6 +356,16 @@ impl Platform for WebPlatform {
     }
 }
 
+/// Keeps the newest [`FORWARDED_KEPT`] forwarded requests.
+fn trim_forwarded(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM forwarded WHERE rowid <= (SELECT max(rowid) FROM forwarded) - ?1",
+        [FORWARDED_KEPT],
+    )
+    .map(|_| ())
+    .map_err(|e| sqlite(&e))
+}
+
 /// Removes the file at `path` through SQLite's default file system, the one the databases are
 /// opened through. A file that does not exist is not an error.
 pub(crate) fn remove_file(path: &Path) -> Result<()> {
@@ -339,10 +393,13 @@ pub(crate) fn remove_file(path: &Path) -> Result<()> {
             None => return Err(failed("no SQLite file system is installed")),
         }
     };
-    if code == ffi::SQLITE_OK || code == ffi::SQLITE_IOERR_DELETE_NOENT {
-        Ok(())
-    } else {
-        Err(failed(&format!("SQLite error {code}")))
+    match code {
+        ffi::SQLITE_OK | ffi::SQLITE_IOERR_DELETE_NOENT => Ok(()),
+        ffi::SQLITE_IOERR_DELETE => Err(failed(
+            "the file system refused; close any program that has it open, check that its folder \
+             can be written, then delete the database again",
+        )),
+        _ => Err(failed(&format!("SQLite error {code}"))),
     }
 }
 

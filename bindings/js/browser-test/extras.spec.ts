@@ -265,4 +265,20 @@ test("deleting a database in OPFS, and refusing while another tab has it", async
   }, PACKAGE);
   expect(count).toBe(0);
   expect(await hasDirectory(page)).toBe(false);
+
+  // Opened without collections, it is deleted all the same, also at once after opening.
+  const bare = await page.evaluate(async (PACKAGE) => {
+    const { createDatabase } = await import(PACKAGE);
+    const notes = { notes: { schema: { primaryKey: "id", fields: { id: { type: "string" } } } } };
+    const db = await createDatabase({ name: "doomed", collections: notes });
+    await db.notes.insert({ id: "a" });
+    await db.close();
+    const again = await createDatabase({ name: "doomed" });
+    await again.deleteDatabase();
+    const fresh = await createDatabase({ name: "doomed", collections: notes });
+    const n = await fresh.notes.count().exec();
+    await fresh.close();
+    return n;
+  }, PACKAGE);
+  expect(bare).toBe(0);
 });

@@ -14,6 +14,12 @@
 //! 64 bits. A `Date` is read as its milliseconds. Object properties whose value is `undefined`
 //! are left out, as JSON leaves them out.
 //!
+//! A value nested deeper than [`MAX_DEPTH`] arrays and objects is refused with `invalidValue`,
+//! so a value that contains itself, or one built to be very deep, cannot overflow the stack. So
+//! is a value with more than [`MAX_VALUES`] values in all, counting a value each time it is
+//! reached: arrays that hold the same array twice, level after level, are small in JavaScript
+//! but would take for ever to walk.
+//!
 //! What a custom migration function returns is read in its exact form instead
 //! ([`exact_value_from_js`], `spec/migrations.md` section 3.4): a `number` is always a float, and
 //! only a `bigint` is an integer.
@@ -41,6 +47,74 @@ pub fn error_object(code: &str, message: &str) -> JsValue {
     set(&object, "code", &JsValue::from_str(code));
     set(&object, "message", &JsValue::from_str(message));
     object.into()
+}
+
+/// How deep arrays and objects may nest in a value JavaScript gives. Schemas allow objects 8
+/// levels deep (`spec/data-model.md` section 6.3), with arrays inside, so 64 leaves a wide margin.
+pub(crate) const MAX_DEPTH: usize = 64;
+
+/// How many values, nested ones included, one value JavaScript gives may hold.
+pub(crate) const MAX_VALUES: usize = 1_000_000;
+
+std::thread_local! {
+    /// The values the current write may still read, while one runs: its writes share
+    /// [`MAX_VALUES`] (see [`with_shared_budget`]).
+    static SHARED_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `body` with one budget of [`MAX_VALUES`] for every value it reads from JavaScript, so
+/// a list of writes, or a bulk write, cannot read more than one value may.
+pub(crate) fn with_shared_budget<T>(body: impl FnOnce() -> T) -> T {
+    let outer = SHARED_LEFT.with(|left| left.replace(Some(MAX_VALUES)));
+    let result = body();
+    SHARED_LEFT.with(|left| left.set(outer));
+    result
+}
+
+/// Where a conversion is: how deep, and how many values it may still read.
+struct Walk {
+    depth: usize,
+    left: usize,
+}
+
+impl Walk {
+    /// A walk with the shared budget, if one is running, else [`MAX_VALUES`] of its own.
+    fn new() -> Self {
+        Self {
+            depth: 0,
+            left: SHARED_LEFT.with(std::cell::Cell::get).unwrap_or(MAX_VALUES),
+        }
+    }
+
+    /// Steps into an array or object, or fails if it is too deep.
+    fn enter(&mut self) -> Result<(), Error> {
+        if self.depth >= MAX_DEPTH {
+            return Err(too_deep());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// Counts one value read, or fails if there were too many.
+    fn count(&mut self) -> Result<(), Error> {
+        self.left = self.left.checked_sub(1).ok_or_else(|| {
+            invalid(format!(
+                "a value holding more than {MAX_VALUES} values (a value held in two places counts twice): store less in one value"
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+impl Drop for Walk {
+    /// Gives what is left back to the shared budget, if one is running.
+    fn drop(&mut self) {
+        SHARED_LEFT.with(|left| {
+            if left.get().is_some() {
+                left.set(Some(self.left));
+            }
+        });
+    }
 }
 
 /// An `invalidValue` error for a value JavaScript gave.
@@ -125,10 +199,11 @@ pub fn object_to_js(fields: &BTreeMap<String, Value>) -> Object {
 /// # Errors
 ///
 /// `invalidValue` for a value with no CairnDB form: a `bigint` beyond 64 bits, a symbol, a
-/// function, an invalid `Date`, or an object that is not a plain object, an array, a
-/// `Uint8Array` or a `Date`.
+/// function, an invalid `Date`, an object that is not a plain object, an array, a `Uint8Array`
+/// or a `Date`, or arrays and objects nested deeper than [`MAX_DEPTH`] (a value that contains
+/// itself is one).
 pub fn value_from_js(value: &JsValue) -> Result<Value, Error> {
-    from_js(value, false)
+    from_js(value, false, &mut Walk::new())
 }
 
 /// A JavaScript value as a core value, in the exact form of `spec/migrations.md` section 3.4: a
@@ -139,10 +214,19 @@ pub fn value_from_js(value: &JsValue) -> Result<Value, Error> {
 ///
 /// As [`value_from_js`].
 pub fn exact_value_from_js(value: &JsValue) -> Result<Value, Error> {
-    from_js(value, true)
+    from_js(value, true, &mut Walk::new())
 }
 
-fn from_js(value: &JsValue, exact: bool) -> Result<Value, Error> {
+/// The error for a value nested too deep.
+fn too_deep() -> Error {
+    invalid(format!(
+        "arrays and objects nested more than {MAX_DEPTH} levels deep, or a value that contains itself: flatten it, or remove the reference to itself"
+    ))
+}
+
+/// `value` as a core value.
+fn from_js(value: &JsValue, exact: bool, walk: &mut Walk) -> Result<Value, Error> {
+    walk.count()?;
     if value.is_undefined() || value.is_null() {
         return Ok(Value::Null);
     }
@@ -179,15 +263,17 @@ fn from_js(value: &JsValue, exact: bool) -> Result<Value, Error> {
         };
     }
     if Array::is_array(value) {
+        walk.enter()?;
         let array: &Array = value.unchecked_ref();
-        return array
+        let items = array
             .iter()
-            .map(|item| from_js(&item, exact))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array);
+            .map(|item| from_js(&item, exact, walk))
+            .collect::<Result<Vec<_>, _>>()?;
+        walk.depth -= 1;
+        return Ok(Value::Array(items));
     }
     if is_plain_object(value) {
-        return fields_from_js(value, exact).map(Value::Object);
+        return fields_from_js(value, exact, walk).map(Value::Object);
     }
     Err(invalid(
         "a value CairnDB cannot store (use strings, numbers, bigints, booleans, Uint8Array, Date, arrays and plain objects)",
@@ -204,10 +290,12 @@ fn is_plain_object(value: &JsValue) -> bool {
     prototype.is_null() || Object::get_prototype_of(&prototype).is_null()
 }
 
+/// The largest whole number a JavaScript number holds exactly: 2^53 − 1.
+pub(crate) const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
 /// A float that holds a whole number in the safe range is an integer.
 fn number(n: f64) -> Value {
-    const SAFE: f64 = 9_007_199_254_740_991.0;
-    if n.fract() == 0.0 && n.abs() <= SAFE {
+    if n.fract() == 0.0 && n.abs() <= MAX_SAFE_INTEGER {
         #[allow(
             clippy::cast_possible_truncation,
             reason = "a whole float within ±(2^53 − 1) converts exactly"
@@ -224,13 +312,19 @@ fn number(n: f64) -> Value {
 ///
 /// As [`value_from_js`], for any property.
 pub fn object_from_js(value: &JsValue) -> Result<BTreeMap<String, Value>, Error> {
-    fields_from_js(value, false)
+    fields_from_js(value, false, &mut Walk::new())
 }
 
-fn fields_from_js(value: &JsValue, exact: bool) -> Result<BTreeMap<String, Value>, Error> {
+/// A plain object's fields.
+fn fields_from_js(
+    value: &JsValue,
+    exact: bool,
+    walk: &mut Walk,
+) -> Result<BTreeMap<String, Value>, Error> {
     if !is_plain_object(value) {
         return Err(invalid("expected a plain object"));
     }
+    walk.enter()?;
     let mut fields = BTreeMap::new();
     let object: &Object = value.unchecked_ref();
     for name in Object::keys::<JsValue>(object).iter() {
@@ -240,9 +334,10 @@ fn fields_from_js(value: &JsValue, exact: bool) -> Result<BTreeMap<String, Value
         }
         let name = name.as_string().unwrap_or_default();
         let converted =
-            from_js(&item, exact).map_err(|e| invalid(format!("{name}: {}", e.message())))?;
+            from_js(&item, exact, walk).map_err(|e| invalid(format!("{name}: {}", e.message())))?;
         fields.insert(name, converted);
     }
+    walk.depth -= 1;
     Ok(fields)
 }
 

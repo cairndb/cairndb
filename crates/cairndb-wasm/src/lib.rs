@@ -9,6 +9,13 @@
 //! Values cross into JavaScript in their exact form: 64-bit integers and dates as `bigint`,
 //! scaled counters as decimal strings, bytes as `Uint8Array` (see [`convert`]).
 //!
+//! Panics: the wasm build aborts on a panic (`panic = "abort"`), so the core's `catch_unwind`,
+//! which keeps a panicking live-query callback to its own subscription, does not apply here,
+//! and a panic ends the whole wasm instance. The bridge is written so that none can cross into
+//! the core: live results go through the core's channel delivery (`subscribe_channel`), not a
+//! callback, and the JavaScript functions the core calls (custom merge rules, migration
+//! functions, the logger) report a thrown exception as an error value, never as a panic.
+//!
 //! On targets other than `wasm32-unknown-unknown` the crate is empty.
 
 #![cfg(all(target_family = "wasm", target_os = "unknown"))]

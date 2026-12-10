@@ -6,10 +6,12 @@ import assert from "node:assert/strict";
 import {
   closeSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -32,6 +34,7 @@ import {
   MigrationFailedError,
   NotFoundError,
   type SchemaVersion,
+  StorageError,
   StorageFullError,
 } from "../src/node.ts";
 import { checkDerivedTables, createTestDatabase, deviceId, sync } from "../src/testing-node.ts";
@@ -362,6 +365,69 @@ describe("deleting a database", { skip }, () => {
     const memory = await createDatabase({ name: "gone", collections: shop });
     await memory.deleteDatabase();
     await deleteDatabase({ name: "gone" });
+  });
+
+  test("a name that is not a database name is refused before anything is stored", async () => {
+    const dir = tempDir();
+    const path = join(dir, "Shop.cairndb");
+    await assert.rejects(
+      createDatabase({ name: "Shop", path, deviceFolder: join(dir, "devices") }),
+      InvalidValueError,
+    );
+    assert.deepEqual(readdirSync(dir), []);
+    await assert.rejects(deleteDatabase({ name: "Shop", path }), InvalidValueError);
+  });
+
+  test("a database opened without collections is deleted too", async () => {
+    const dir = tempDir();
+    const path = join(dir, "shop.cairndb");
+    const deviceFolder = join(dir, "devices");
+    const db = await createDatabase({ name: "shop", path, deviceFolder, collections: shop });
+    await db.products.insert({ id: "tea", name: "Tea" });
+    await db.close();
+    const bare = await createDatabase({ name: "shop", path, deviceFolder });
+    await bare.deleteDatabase();
+    assert.equal(existsSync(path), false);
+    assert.deepEqual(readdirSync(deviceFolder), []);
+    await assert.rejects(bare.addCollections(shop), CairnDBError);
+    // Never written at all: nothing to delete.
+    const empty = await createDatabase({ name: "empty", path: join(dir, "empty.cairndb") });
+    await empty.deleteDatabase();
+    const memory = await createDatabase({ name: "memory" });
+    await memory.deleteDatabase();
+  });
+
+  test("a file that cannot be removed fails the delete, which can be done again", async () => {
+    const dir = tempDir();
+    const path = join(dir, "stuck.cairndb");
+    const deviceFolder = join(dir, "devices");
+    // A folder where SQLite's file beside the database would be: removing it fails, on every
+    // operating system, the way a file held open or a read-only folder does.
+    const blocker = `${path}-shm`;
+    const close = async () => {
+      const db = await createDatabase({ name: "stuck", path, deviceFolder, collections: shop });
+      await db.products.insert({ id: "tea", name: "Tea" });
+      await db.close();
+    };
+    await close();
+    mkdirSync(blocker);
+    await assert.rejects(
+      deleteDatabase({ name: "stuck", path, deviceFolder }),
+      (error: unknown) => error instanceof StorageError && error.message.includes(blocker),
+    );
+    rmdirSync(blocker);
+    await deleteDatabase({ name: "stuck", path, deviceFolder });
+    assert.equal(existsSync(path), false);
+
+    // The same through an open database.
+    await close();
+    const db = await createDatabase({ name: "stuck", path, deviceFolder, collections: shop });
+    mkdirSync(blocker);
+    await assert.rejects(db.deleteDatabase(), StorageError);
+    rmdirSync(blocker);
+    await deleteDatabase({ name: "stuck", path, deviceFolder });
+    assert.equal(existsSync(path), false);
+    assert.deepEqual(readdirSync(deviceFolder), []);
   });
 });
 

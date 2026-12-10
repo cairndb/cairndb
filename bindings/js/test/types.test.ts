@@ -2,11 +2,14 @@
  * The types derived from a schema. These checks run when TypeScript checks the package
  * (`pnpm run typecheck`); the test itself only opens the database.
  */
+import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   type BulkResult,
   type CollectionsInput,
   createDatabase,
+  type Database,
+  type RecordMethods,
   type WriteResult,
 } from "../src/node.ts";
 import { wasmMissing } from "./wasm-available.ts";
@@ -130,5 +133,61 @@ test("types follow the schema", { skip: wasmMissing() }, async () => {
     });
     expectType<Equal<typeof all, WriteResult[]>>(true);
   });
+  await db.close();
+});
+
+test("names that clash with the API are typed as they behave", {
+  skip: wasmMissing(),
+}, async () => {
+  const db = await createDatabase({
+    name: "types-clash",
+    collections: {
+      // Named like a member every object has.
+      toString: { schema: { primaryKey: "id", fields: { id: { type: "string" } } } },
+      // Named like the field Database.name.
+      name: { schema: { primaryKey: "id", fields: { id: { type: "string" } } } },
+      // Named like Database.export, and with a field named like a record's method.
+      export: {
+        schema: {
+          primaryKey: "id",
+          fields: { id: { type: "string" }, conflicts: { type: "string" } },
+        },
+      },
+    },
+  });
+  assert.equal(db.name, "types-clash");
+  const dbName: string = db.name;
+  // @ts-expect-error: `db.name` is the database's name, not the collection.
+  void db.name.insert;
+  void dbName;
+  await db.collection("name").insert({ id: "a" });
+  assert.equal(typeof `${db}`, "string");
+  // @ts-expect-error: `db.toString` is the method, not the collection.
+  void db.toString.insert;
+  // A collection TypeScript does not know gives records with every method.
+  const untyped = await db.collection("name" as string).get("a");
+  if (untyped) {
+    const flag: boolean = untyped.inConflict;
+    void [flag, untyped.resolve, untyped.conflicts];
+  }
+  // `db.export` stays the method; the collection is reached by name.
+  assert.equal(typeof db.export, "function");
+  expectType<Equal<typeof db.export, Database["export"]>>(true);
+  const exported = db.collection("export");
+  await exported.insert({ id: "a", conflicts: "none" });
+  const record = await exported.get("a");
+  assert.equal(record?.conflicts, "none");
+  if (record) {
+    // The field hides the method of the same name, and the type says so.
+    const text: string | undefined = record.conflicts;
+    // @ts-expect-error: not the record's conflict list.
+    const list: RecordMethods["conflicts"] = record.conflicts;
+    void [text, list];
+    expectType<Equal<typeof record.inConflict, boolean>>(true);
+  }
+  await db.transaction((tx) => {
+    tx.export.update("a", { conflicts: "some" });
+  });
+  assert.equal((await exported.get("a"))?.conflicts, "some");
   await db.close();
 });

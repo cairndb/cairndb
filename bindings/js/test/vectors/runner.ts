@@ -11,7 +11,8 @@
  * - Merge vectors: devices write and sync; every device must show the expected state, and no
  *   record that is not listed. The data migration vectors (`migrate-*`) move devices to schema
  *   versions with `migrate` steps through `addSchemaVersion`. Vectors with `text` fields are
- *   reported as skipped: they wait for collaborative text (decision 24).
+ *   reported as skipped: they wait for collaborative text (`spec/merge-rules.md` section 5.5,
+ *   ADR 0006).
  */
 
 /** What the runner needs from `cairndb` and `cairndb/testing`. */

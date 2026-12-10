@@ -38,6 +38,12 @@ async function open(page: Page, name = "tabs"): Promise<void> {
 // biome-ignore lint/suspicious/noExplicitAny: the page's database, typed loosely in tests
 type Db = any;
 
+/** One update of a live query: its records' keys, and the keys its changes add. */
+interface Update {
+  records: string[];
+  added: string[];
+}
+
 test("tabs share a database and hand it over", async ({ context, page, browserName }) => {
   await page.goto(PAGE);
   // Only Playwright's WebKit on Windows may lack OPFS; every other browser must have it.
@@ -100,6 +106,119 @@ test("tabs share a database and hand it over", async ({ context, page, browserNa
     );
   });
   expect(reloaded).toEqual(["a:20", "b:0"]);
+});
+
+test("a following tab's live query repeats nothing after a hand-over", async ({
+  context,
+  page,
+  browserName,
+}) => {
+  await page.goto(PAGE);
+  test.skip(
+    browserName === "webkit" && !(await hasOpfs(page)),
+    "no OPFS sync access handles in this WebKit",
+  );
+  // Three tabs in this order: the first leads, the second takes over when it closes, and the
+  // third follows both, with a live query.
+  const second = await context.newPage();
+  const third = await context.newPage();
+  await open(page, "follow");
+  await open(second, "follow");
+  await open(third, "follow");
+  await third.evaluate(() => {
+    const db = (globalThis as unknown as { db: Db }).db;
+    const seen: Update[] = [];
+    (globalThis as unknown as { seen: Update[] }).seen = seen;
+    db.notes
+      .find({ sort: [{ id: "asc" }] })
+      .subscribe((r: { id: string }[], changes: { type: string; record?: { id: string } }[]) =>
+        seen.push({
+          records: r.map((x) => x.id),
+          added: changes.flatMap((c) => (c.type === "added" && c.record ? [c.record.id] : [])),
+        }),
+      );
+  });
+  await page.evaluate(() =>
+    (globalThis as unknown as { db: Db }).db.notes.insert({ id: "a", text: "first" }),
+  );
+  const last = () =>
+    third.evaluate(() => (globalThis as unknown as { seen: Update[] }).seen.at(-1)?.records);
+  await expect.poll(last).toEqual(["a"]);
+  await page.close();
+  // The second tab leads now; the third sends it its live query again.
+  await second.evaluate(() =>
+    (globalThis as unknown as { db: Db }).db.notes.insert({ id: "b", text: "second" }),
+  );
+  await expect.poll(last).toEqual(["a", "b"]);
+  await third.evaluate(() =>
+    (globalThis as unknown as { db: Db }).db.notes.insert({ id: "c", text: "third" }),
+  );
+  await expect.poll(last).toEqual(["a", "b", "c"]);
+  // No update repeats the one before it, or adds a record the one before it had
+  // (`spec/query.md` section 11).
+  const updates = await third.evaluate(() => (globalThis as unknown as { seen: Update[] }).seen);
+  expect(updates.map((u) => u.records)).toEqual([[], ["a"], ["a", "b"], ["a", "b", "c"]]);
+  expect(updates.map((u) => u.added)).toEqual([[], ["a"], ["b"], ["c"]]);
+  await third.evaluate(() => (globalThis as unknown as { db: Db }).db.close());
+  await second.evaluate(() => (globalThis as unknown as { db: Db }).db.close());
+});
+
+test("each tab's query options apply to its own reads", async ({ context, page, browserName }) => {
+  await page.goto(PAGE);
+  test.skip(
+    browserName === "webkit" && !(await hasOpfs(page)),
+    "no OPFS sync access handles in this WebKit",
+  );
+  const second = await context.newPage();
+  // The first tab leads, with requireIndex on; the second follows, with it off.
+  for (const [tab, requireIndex] of [
+    [page, true],
+    [second, false],
+  ] as const) {
+    await tab.goto(PAGE);
+    await tab.evaluate(
+      async ([PACKAGE, requireIndex]) => {
+        const { createDatabase } = await import(PACKAGE);
+        (globalThis as unknown as { db: Db }).db = await createDatabase({
+          name: "options",
+          requireIndex,
+          collections: {
+            notes: {
+              schema: {
+                primaryKey: "id",
+                fields: { id: { type: "string" }, text: { type: "string" } },
+              },
+            },
+          },
+        });
+      },
+      [PACKAGE, requireIndex] as const,
+    );
+  }
+  /** What an unindexed count gives in `tab`: the count, or the error's code. */
+  const count = (tab: Page) =>
+    tab.evaluate(async () => {
+      const db = (globalThis as unknown as { db: Db }).db;
+      try {
+        return await db.notes.count({ where: { text: "x" } }).exec();
+      } catch (error) {
+        return (error as { code?: string }).code;
+      }
+    });
+  expect(await count(page)).toBe("noIndex");
+  expect(await count(second)).toBe(0);
+  await second.evaluate(() =>
+    (globalThis as unknown as { db: Db }).db.setQueryOptions({ requireIndex: true }),
+  );
+  await page.evaluate(() =>
+    (globalThis as unknown as { db: Db }).db.setQueryOptions({ requireIndex: false }),
+  );
+  expect(await count(page)).toBe(0);
+  expect(await count(second)).toBe("noIndex");
+  // The second tab leads now, and keeps its own options.
+  await page.close();
+  expect(await count(second)).toBe("noIndex");
+  await second.evaluate(() => (globalThis as unknown as { db: Db }).db.close());
 });
 
 test("an invalid schema is refused in OPFS too", async ({ page, browserName }) => {

@@ -90,7 +90,16 @@ let engine: Engine | undefined;
 let fatal: ErrorData | undefined;
 /** The tab that leads, as far as this tab knows. */
 let leader: string | undefined;
+/** Settles once this tab knows which tab leads, or that it cannot lead. */
+let leaderKnown: () => void = () => {};
+const leaderFound = new Promise<void>((resolve) => {
+  leaderKnown = resolve;
+});
+/** How long a delete just after opening waits to learn which tab leads. */
+const LEADER_WAIT_MS = 5_000;
 let releaseLock: (() => void) | undefined;
+/** Releases this tab's own lock, which tells the leader this tab has gone. */
+let releaseTabLock: (() => void) | undefined;
 let closing = false;
 /** Set while the leader checks whether it may delete the database. */
 let deleting: { helloHeard: boolean } | undefined;
@@ -180,6 +189,22 @@ async function deleteHeld(request: Request): Promise<void> {
     serve(tab, request);
     return;
   }
+  // Just opened: wait until this tab leads, or learns that another does; a leader that does
+  // not answer in time (a frozen tab) counts as another tab holding the database.
+  if (!engine && !fatal && leader === undefined) {
+    const answered = await Promise.race([
+      leaderFound.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), LEADER_WAIT_MS)),
+    ]);
+    if (!answered) {
+      throw {
+        code: "databaseLocked",
+        message:
+          "no tab answered in time to say whether another tab has the database open: try again once the database has opened",
+      };
+    }
+  }
+  if (fatal) throw fatal;
   // A second delete while one checks the locks waits for nothing: it is refused.
   if (!engine || deleting) throw databaseLocked();
   const own = `cairndb:${options.name}:tab:${tab}`;
@@ -210,7 +235,7 @@ async function deleteHeld(request: Request): Promise<void> {
   fatal = failure
     ? {
         code: "storage",
-        message: `the database is closed; deleting it failed (${toErrorData(failure).message}): delete it by name to finish`,
+        message: `the database is closed; deleting it failed (${toErrorData(failure).message}): finish with the deleteDatabase function of \`cairndb\`, given the options it was opened with`,
       }
     : { code: "storage", message: "the database was deleted" };
   releaseFiles();
@@ -272,8 +297,12 @@ async function handleLocal(id: number, request: Request): Promise<void> {
 function followNewLeader(from: string): void {
   if (from === leader) return;
   leader = from;
+  leaderKnown();
+  // Taken before the schemas and live queries are forwarded below: `forward` sends them at once
+  // and adds them to `inFlight`, and sending them a second time would repeat their results.
+  const resend = [...inFlight];
   // The schemas and live queries, unless a request in flight carries them already.
-  const carried = new Set<Request>([...inFlight.values()].map((entry) => entry.request));
+  const carried = new Set<Request>(resend.map(([, entry]) => entry.request));
   if (schemasRequest && !carried.has(schemasRequest)) forward(schemasRequest).catch(() => {});
   for (const [subscription, request] of subscriptions) {
     // Still in flight: its first answer is yet to come, so nothing restarts.
@@ -286,7 +315,7 @@ function followNewLeader(from: string): void {
     });
   }
   // Requests in flight go again, and settle with the new leader's answer.
-  for (const [id, entry] of inFlight) {
+  for (const [id, entry] of resend) {
     const error = notRepeated(entry.request);
     if (error) {
       inFlight.delete(id);
@@ -352,7 +381,6 @@ async function lead(): Promise<void> {
       path: memory ? undefined : DATABASE_FILE,
       recordPath: memory ? undefined : RECORD_FILE,
       test: options.test,
-      requireIndex: options.requireIndex,
       development: options.development,
       rules,
       migrations,
@@ -360,8 +388,12 @@ async function lead(): Promise<void> {
       log: options.log,
     },
     emit,
+    () => {
+      if (!memory) wasm.deleteDatabaseFile(DATABASE_FILE, RECORD_FILE);
+    },
   );
   leader = tab;
+  leaderKnown();
   // This tab's requests that waited for a leader run here now, and settle with their own
   // answer; a write already stored by the previous leader is recognised by its request id.
   const carried = new Set<Request>([...inFlight.values()].map((entry) => entry.request));
@@ -431,7 +463,9 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
     navigator.locks
       .request(`cairndb:${options.name}:tab:${tab}`, () => {
         held();
-        return new Promise<void>(() => {});
+        return new Promise<void>((resolve) => {
+          releaseTabLock = resolve;
+        });
       })
       .catch(failed);
   });
@@ -443,6 +477,7 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
         await lead();
       } catch (error) {
         fatal = toErrorData(error);
+        leaderKnown();
         for (const entry of inFlight.values()) entry.reject(fatal);
         inFlight.clear();
         return;
@@ -494,6 +529,7 @@ function close(id: number): void {
   } finally {
     engine = undefined;
     releaseLock?.();
+    releaseTabLock?.();
     channel?.close();
   }
   post({ kind: "response", id, ok: true, value: undefined });

@@ -193,8 +193,8 @@ type FieldsValue<Fs, Key> = Simplify<
   }
 >;
 
-/** A record of collection schema `S`, as reads give it. */
-export type RecordOf<S> = S extends {
+/** The fields of a record of collection schema `S`, as reads give them. */
+export type SchemaRecordOf<S> = S extends {
   readonly fields: infer Fs;
   readonly primaryKey: infer Key;
 }
@@ -329,7 +329,7 @@ export type SetsOf<S> =
 /** The record and input types of each collection in `C`. */
 export type Shapes<C extends CollectionsInput> = {
   [K in keyof C]: {
-    record: RecordOf<C[K]["schema"]>;
+    record: SchemaRecordOf<C[K]["schema"]>;
     insert: InsertOf<C[K]["schema"]>;
     update: UpdateOf<C[K]["schema"]>;
     upsert: UpsertInputOf<C[K]["schema"]>;
