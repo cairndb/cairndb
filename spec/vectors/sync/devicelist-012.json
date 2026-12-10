@@ -1,0 +1,207 @@
+{
+  "id": "devicelist-012",
+  "description": "A reset keeps P and Q: the thief's unseen add is void and its device removed; a device added at the same time by a kept device stays.",
+  "spec": [
+    "sync.md#64-the-state-of-a-set-of-entries",
+    "sync.md#65-epochs"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "d60761f6fcc6be165c58175dd5d1f6c26cf6a0a1fd1bda631bd2df6597d9bd95",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "P",
+      "ids": [
+        "p1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "9825098e1feb8275bc2a2588989faf04edc283484cc090d4565cc110afaca3e9",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "T",
+      "ids": [
+        "t1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "7b169b96978a7c504542000bb0998a0480951b4ec37b1b9d3933b95822523718",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "Q",
+      "ids": [
+        "q1"
+      ]
+    },
+    {
+      "name": "e4",
+      "hash": "665ba184892a41a699accedda320df752f51a3868d1ef75a6e823d9a0c91cea3",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "T",
+      "kind": "addDevice",
+      "device": "T2",
+      "ids": [
+        "t2"
+      ]
+    },
+    {
+      "name": "e5",
+      "hash": "46b7650dfd4f9e65506246d2564286fb975ec8669e689974892ec3fc9044e6c3",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "Q",
+      "kind": "addDevice",
+      "device": "R",
+      "ids": [
+        "r1"
+      ]
+    },
+    {
+      "name": "e6",
+      "hash": "985c2b16118dd0537c07ae669fe55c3aced65b77a3689a7c9918ae266ce913ae",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "identity",
+      "kind": "reset",
+      "keep": [
+        "P",
+        "Q"
+      ],
+      "cutoffs": {
+        "t1": [
+          6,
+          "hash t1#6"
+        ]
+      },
+      "epoch": 2
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2",
+        "e3",
+        "e4",
+        "e5"
+      ],
+      "expect": {
+        "current": [
+          "P",
+          "Q",
+          "R",
+          "T",
+          "T2"
+        ],
+        "removed": [],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ],
+          "Q": [
+            "q1"
+          ],
+          "R": [
+            "r1"
+          ],
+          "T": [
+            "t1"
+          ],
+          "T2": [
+            "t2"
+          ]
+        },
+        "cutoffs": {},
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 1,
+          "entry": "e1"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e5",
+          "e4"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e6"
+      ],
+      "expect": {
+        "current": [
+          "P",
+          "Q",
+          "R"
+        ],
+        "removed": [
+          "T"
+        ],
+        "void": [
+          "e4"
+        ],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ],
+          "Q": [
+            "q1"
+          ],
+          "R": [
+            "r1"
+          ]
+        },
+        "cutoffs": {
+          "t1": [
+            6,
+            "hash t1#6"
+          ]
+        },
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 2,
+          "entry": "e6"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e5",
+          "e4",
+          "e6"
+        ]
+      }
+    }
+  ]
+}

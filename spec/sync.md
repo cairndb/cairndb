@@ -1,0 +1,803 @@
+# Sync
+
+- **Status:** draft (phase 2)
+- **Covers:** how devices sync a database through a relay or through the developer's own storage: objects, transport, messages and their encoding, the device list and how its forks merge, logging in, creating and joining a database, pairing, sending and taking in batches, removal and reset, reports, stability, compaction and snapshots, the relay's rules, the storage interface, state machines, errors, limits, sync status and options.
+- **Related:** [ADR 0012](../decisions/0012-sync-protocol.md), [ADR 0011](../decisions/0011-encryption.md), [ADR 0009](../decisions/0009-format-1-keeps-the-whole-log.md), [threat-model.md](threat-model.md), [storage.md](storage.md), [data-model.md](data-model.md). The sealed batch, grants, fingerprints, key derivation and signatures are defined in `encryption.md` (being written beside this document); section numbers given for it are those of its current draft.
+
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
+
+## 1. Overview
+
+A database that syncs has a random 16-byte **sync id**. Its devices send their transactions in sealed, signed **batches**, and keep a signed **device list** that says which devices may write and which key epoch is current. A **relay** stores these objects and passes them on; it can read the device list and the clear headers, nothing else. Every device checks every object it receives and computes the same state from the same objects, so the relay is trusted with nothing but availability.
+
+- Devices learn what is new by asking for batches above the numbers they hold, per device id (section 7.4).
+- The device list is a set of entries that can fork when devices are offline; its state is a function of the set (section 6).
+- Each device publishes a sealed **report** of what it holds; from the reports, devices know when a batch is **stable** and old log entries may be removed, and a joining device can start from a **snapshot** (section 8).
+- The developer can use their own object storage instead of a relay, through a four-operation interface (section 11).
+- CairnDB returns sync status and notices as data; the app decides what to show (section 15).
+
+## 2. Terms and conventions
+
+- **Device id, sync id, snapshot id, mailbox id:** 16 bytes. **Hashes, fingerprints, nonces, tokens:** 32 bytes.
+- **Fingerprint:** the name of a key set, a device's or the identity's (encryption.md section 4.3). Devices are named by their fingerprint in the device list, in logins, in grants and in reports. A device makes a new key set for each database it syncs ([ADR 0012](../decisions/0012-sync-protocol.md) decision 3), and one device's keys are never used by two copies of its database (7.9).
+- **Batch, epoch, grant, suite, key check value, committed seal, hybrid signature, `derive`:** as in [ADR 0011](../decisions/0011-encryption.md) and encryption.md (sections 3, 4.2, 7, 8 and 9).
+- **Batch vector:** a map from device id to batch number: for each device id, the highest batch number such that the device has **processed** every batch from 1 to it: stored it, and taken in or quarantined each of its transactions (7.6). A device's **fetched vector** is the same over the batches it has stored, processed or not; it asks the relay for batches above it.
+- **Current device:** a device that the state of the device list (section 6.4) counts as current.
+- **Labelled hash:** `H(label, x)` = SHA-256(`"cairndb/s1/" || label || 0x00 || x`).
+- **Times** are milliseconds since 1970-01-01 UTC, as unsigned integers.
+
+**Encoding.** Messages, device list entries, report contents and snapshot headers are **deterministic CBOR** ([RFC 8949 section 4.2.1](https://www.rfc-editor.org/rfc/rfc8949#section-4.2.1)), as the log's values are ([storage.md section 6.1](storage.md#61-in-the-log-deterministic-cbor)): definite lengths, the shortest form of every integer and length, map keys in the order of their encoded bytes and never repeated, no tags. Only these items are allowed: unsigned integers, byte strings, arrays, maps, `false`, `true` and `null`; no negative integers, text strings, floating-point numbers, `undefined` or other simple values. A receiver MUST refuse with `malformed` any item that is not in this form, that has bytes after it, that nests deeper than 16 levels, or whose array has another length than its type defines. Byte strings have the length their field names (16 or 32) where one is given. Lists of hashes, fingerprints and device ids that this document calls **sorted** are in increasing byte order with no repeats.
+
+Objects defined by encryption.md (sealed batches, grants) are carried as byte strings, unchanged.
+
+## 3. Objects
+
+| Object | Defined in | Who can read it | Kept by the relay |
+|---|---|---|---|
+| Sealed batch | encryption.md section 9 | Its 47-byte header: everyone. The rest: holders of the epoch's key | By device id and batch number |
+| Grant | encryption.md section 8 | Its 87-byte header: everyone. The key: its recipient | By recipient |
+| Device list entry | section 6.1 | Everyone (signed, not sealed) | All, for good |
+| Report | section 8.1 | Its header: everyone. The rest: holders of the epoch's key | The latest per device |
+| Snapshot header | section 8.4 | Everyone (signed) | The current one, and those it replaced until deleted |
+| Blob | section 8.4 and the attachments spec | Its address and size: everyone | By address |
+| Mailbox body | section 9 | The two devices that pair | Ten minutes |
+
+The relay reads the clear headers to store and serve objects. It never holds a database key.
+
+## 4. Transport
+
+### 4.1 Endpoints
+
+A relay serves one origin (scheme, host and port), for example `https://relay.example.org`, over TLS only.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /v1/sync`, WebSocket upgrade | Messages in both directions, pushes included (4.2) |
+| `POST /v1/sync` | One request message in the body, its reply in the response (4.3) |
+| `PUT /v1/blobs/{syncId}/{address}` | Upload a blob; `Content-Range` allowed for resuming |
+| `HEAD /v1/blobs/{syncId}/{address}` | Whether a blob exists, and how many bytes of it are stored |
+| `GET /v1/blobs/{syncId}/{address}` | Download a blob, with `Range` |
+| `GET /v1/health` | `ok`, for the operator |
+
+`{syncId}` and `{address}` are lower-case hexadecimal. Blob requests carry the session token as `Authorization: Bearer` followed by the token in unpadded base64url ([RFC 4648 section 5](https://www.rfc-editor.org/rfc/rfc4648#section-5)). The relay MUST check that the SHA-256 of an uploaded blob equals its address, else `addressMismatch`, and that the session holds the database.
+
+The protocol version is the `/v1/` in the path. A relay that does not serve a version answers HTTP 404; a device then reports `unsupportedVersion` (section 13). A new version may change any message; sealed batches, grants and entries keep their own formats and suite ids.
+
+### 4.2 WebSocket
+
+- Every WebSocket message is one **binary** message holding one CBOR message (section 5). A text message, or a message that is not valid, closes the connection with close code 1002 after an `error` message `malformed`.
+- On opening, the relay sends `challenge` (request id 0). The device logs in (7.1) before any other request but `getChallenge`, `createDatabase`, `mailboxPut`, `mailboxGet` and `ping`; another request before login gets `unauthenticated`.
+- The relay handles one connection's requests in order and replies in that order. A device MAY send further requests before earlier replies arrive, up to the limit of section 14.
+- **Keepalive.** Browsers cannot send WebSocket pings from script, so keepalive is a message. A device sends `ping` when it has sent nothing for 25 seconds, and treats 60 seconds without any message from the relay as a dead connection. The relay closes a connection that has sent nothing for 90 seconds.
+- **Reconnecting.** After a close or a failure, the device waits a random time from 0 to *b*, where *b* starts at 1 second and doubles after each failure up to 60 seconds; *b* goes back to 1 second once a connection has lasted 60 seconds. A `goodbye` or an error with a retry time sets the least wait.
+- **One connection per relay** carries every database the device syncs there, unless the app asks for one per database (section 16).
+
+### 4.3 Plain HTTPS requests
+
+Where a WebSocket cannot be used, a device sends each request as `POST /v1/sync` with `Content-Type: application/cbor` and gets the reply as the response body, with HTTP status 200 for every reply that is a message, `error` included. `getChallenge` gives a nonce valid for 60 seconds; `login` then gives a token, which every later request carries as on blob requests. There are no pushes: the device sends `getHeads` on its timer (section 16) or when the app asks.
+
+### 4.4 Other transports
+
+Messages are independent of how they travel. Phase 3 carries the same batches, entries and reports between devices directly; the device then plays the relay's part for what it holds, with the same checks on the receiving side.
+
+## 5. Messages
+
+### 5.1 Form
+
+Every message is a CBOR array whose first item is its **type** and whose second is its **request id**:
+
+`[type, requestId, field, field, …]`
+
+- A device gives each request a request id from 1 to 2³² − 1, not used by another request still waiting for its reply on the connection. A reply carries its request's id. Pushes from the relay (`challenge` on opening, `heads`, `goodbye`) carry 0. A request with id 0 or above 2³² − 1 is `malformed`; one whose id is already waiting gets `error` `malformed` and is not run. A `ping` from the relay uses the relay's own ids, from 1, which the device only echoes.
+- Each type has a fixed number of fields, in the order of 5.2. An unknown type, another number of fields, or a field of the wrong kind is `malformed`.
+
+Field kinds: `uint` (an unsigned integer up to 2⁶⁴ − 1), `bool`, `null`, `bytes` (a byte string; `bytes16` and `bytes32` have that exact length), `list<T>`, `map<K, V>` (keys sorted as CBOR requires), and `T | null`.
+
+### 5.2 Types
+
+C: from the device. R: from the relay.
+
+| Type | Name | From | Fields after the request id | Reply |
+|---|---|---|---|---|
+| 1 | `challenge` | R | `version uint` (1), `nonce bytes32` | — |
+| 2 | `getChallenge` | C | — | `challenge` |
+| 3 | `login` | C | `clientNonce bytes32`, `signer bytes32` (fingerprint), `syncIds list<bytes16>`, `suite uint`, `signature bytes` | `loginResult` |
+| 4 | `loginResult` | R | `token bytes32`, `expires uint` (time), `results map<bytes16, uint>` (error code per sync id; 0 when opened) | — |
+| 5 | `findDatabases` | C | — | `databases` |
+| 6 | `databases` | R | `syncIds list<bytes16>` | — |
+| 10 | `createDatabase` | C | `syncId bytes16`, `entry bytes`, `grants list<bytes>`, `admission bytes \| null` | `ok` |
+| 11 | `appendEntries` | C | `syncId bytes16`, `entries list<bytes>`, `grants list<bytes>` | `results` |
+| 12 | `results` | R | `results list<[code uint, value]>` | — |
+| 13 | `fetchEntries` | C | `syncId bytes16`, `heads list<bytes32>`, `want list<bytes32>` | `entries` |
+| 14 | `entries` | R | `syncId bytes16`, `entries list<bytes>`, `more bool` | — |
+| 15 | `fetchGrants` | C | `syncId bytes16`, `have list<bytes32>` | `grants` |
+| 16 | `grants` | R | `syncId bytes16`, `grants list<bytes>`, `more bool` | — |
+| 20 | `putBatches` | C | `syncId bytes16`, `batches list<bytes>` | `results` |
+| 22 | `fetchBatches` | C | `syncId bytes16`, `since map<bytes16, uint>`, `maxBytes uint` | `batches` |
+| 23 | `batches` | R | `syncId bytes16`, `batches list<bytes>`, `more bool` | — |
+| 24 | `getHeads` | C | `syncIds list<bytes16>` | `heads` |
+| 25 | `heads` | R | `databases list<[syncId bytes16, batchHeads map<bytes16, uint>, entryHeads list<bytes32>, reports uint, snapshot bytes16 \| null]>` | — |
+| 30 | `putReport` | C | `syncId bytes16`, `report bytes` | `ok` |
+| 31 | `fetchReports` | C | `syncId bytes16` | `reports` |
+| 32 | `reports` | R | `syncId bytes16`, `reports list<bytes>` | — |
+| 40 | `putSnapshot` | C | `syncId bytes16`, `header bytes` | `ok` |
+| 41 | `fetchSnapshot` | C | `syncId bytes16` | `snapshot` |
+| 42 | `snapshot` | R | `syncId bytes16`, `header bytes \| null` | — |
+| 50 | `mailboxPut` | C | `mailbox bytes16`, `slot uint` (1 to 4), `body bytes` | `ok` |
+| 51 | `mailboxGet` | C | `mailbox bytes16`, `slot uint` | `mailboxBody` |
+| 52 | `mailboxBody` | R | `body bytes \| null` | — |
+| 60 | `ping` | C or R | — | `pong` |
+| 61 | `pong` | C or R | — | — |
+| 70 | `goodbye` | R | `code uint`, `retryAfter uint` (milliseconds) | — (the relay closes) |
+| 98 | `ok` | R | — | — |
+| 99 | `error` | R | `code uint`, `value` | — |
+
+Any request may get `error` instead of its reply. `value` in `error` and in each item of `results` is a `uint`, `bytes` or `null`, as the code's row in section 13 says. In `results`, code 0 means stored, with value 0 if it was new and 1 if the relay already held the same bytes.
+
+- **`login`** signs the message of section 7.1. A device's keys belong to one database, so a device's login opens exactly one; the identity's login MAY open many. `results` says which opened. A device logs in again on the same connection, with a fresh `challenge`, for each further database; the connection then holds one session per sync id, and each request acts as the signer that opened its sync id.
+- **`fetchEntries`** returns, in an order where parents come first, every entry the relay holds that is neither one of `heads` nor an ancestor of one, plus every entry named in `want`, up to 4 MiB; `more` is true if any was left out, and the device asks again with its new heads. A head the relay does not know is ignored. `want` lets a device ask for an entry it saw named in a report (section 6.8).
+- **`fetchGrants`** returns the grants whose recipient is the signer of the session for that sync id and whose SHA-256 is not in `have`, up to 4 MiB; `more` as for entries.
+- **`fetchBatches`** returns batches of the database with, for each device id, a number above `since` (the device's fetched vector; 0 for a device id not in `since`), the lowest first for each id, and ids in byte order, until adding the next batch would pass `maxBytes`; at least one batch is returned if any is due. `more` is true if any was left out.
+- **`heads`** gives, per database, the highest batch number stored per device id, the heads of the device list (6.4), a counter that grows when a report is stored, and the current snapshot's id. The relay pushes it, with request id 0, to every connection that has the database open, when any of these change, at most once per second per connection, leaving out the change's own sender.
+
+Vectors: `message-001` to `message-005` give every type with its encoding; `message-006` gives encodings a receiver MUST refuse.
+
+## 6. The device list
+
+The device list of a database is a set of signed **entries**. Each entry names the entries its signer held when it made it (its **parents**), so the entries form a graph in which an entry comes after its ancestors. Devices offline at the same time can add entries from the same parents: the list **forks**. There is no entry that merges a fork. The state of the list (6.4) is a function of the set of entries a device holds, so devices and the relay that hold the same set compute the same state, whatever order the entries arrived in.
+
+### 6.1 Entries
+
+An entry is the CBOR array `[suite uint, body bytes, signature bytes]`:
+
+- `body` is the deterministic CBOR of the array `[syncId bytes16, number uint, parents list<bytes32>, signer bytes32, kind uint, …the kind's fields]`.
+- `signature` is a hybrid signature (encryption.md section 7) by the signer's keys over `M = "cairndb/s1/device-list" || 0x00 || suite (u16) || body`, with `"cairndb/s1/device-list"` as the ML-DSA context.
+- The entry's **hash** is SHA-256(`M`). Parents and heads name entries by it. It covers everything but the signature, so the same entry signed twice (signatures may be randomised) has one hash.
+- `parents` is sorted, holds from 1 to 256 hashes, and names heads (6.4) of the set the signer held: all of them, or, if there are more than 256, a choice that together sees every removal point the signer holds (6.4 step 3). `number` is 1 for `create` and otherwise one more than the highest number among the parents.
+- `signer` is the fingerprint of the identity or of a device.
+
+| Kind | Name | Fields after `kind` | Signer |
+|---|---|---|---|
+| 1 | `create` | `suite uint`, `identityKeys`, `deviceKeys`, `deviceIds list<bytes16>`, `keyCheck bytes32` | the identity |
+| 2 | `addDevice` | `deviceKeys` | a current device or the identity |
+| 4 | `removeDevice` | `device bytes32` (fingerprint), `cutoffs map<bytes16, [number uint, hash bytes32 \| null]>`, `epoch uint \| null`, `keyCheck bytes32 \| null` | a current device or the identity |
+| 5 | `rotate` | `epoch uint`, `keyCheck bytes32` | a current device or the identity |
+| 6 | `reset` | `keep list<bytes32>`, `cutoffs map<bytes16, [number uint, hash bytes32 \| null]>`, `epoch uint`, `keyCheck bytes32` | the identity |
+
+- `identityKeys` and `deviceKeys` are `[ed25519 bytes32, mldsa65 bytes, xwing bytes]`, the public keys (32, 1,952 and 1,216 bytes in suite 1). A device's fingerprint is computed from them.
+- **Device ids.** The first device's ids are those `create` lists (sorted, not empty): the ids its log already uses. A device added later has exactly one device id, derived from its keys: the first 16 bytes of `H("device-id", syncId || fingerprint)`. So no device can claim another's id, and a device that needs another id (a copy, 7.9) makes new keys.
+- `create` starts epoch 1; its `keyCheck` is epoch 1's key check value (encryption.md section 8.1), and its `suite` is the database's suite.
+- `cutoffs` names, for each device id of the removed devices, the last batch that stays accepted: its number and hash, or `[0, null]` if none.
+- A `removeDevice` whose signer is the device it removes (a device leaving by itself) has `epoch` and `keyCheck` null: it cannot give a key it holds itself to the others, so another device rotates (6.5). Every other `removeDevice`, every `rotate` and every `reset` starts a new epoch, with its key check value.
+- `keep` is sorted and not empty.
+- Kind 3 is not used. Kinds 7 (a change of suite) and 8 to 31 (phase 4: members, roles) are reserved. A device that holds an entry of a kind it does not know MUST stop syncing the database and report `unsupportedVersion`: it cannot compute the state without it. The relay refuses such an entry with `unsupportedVersion` until it knows the kind.
+
+Vector: `entry-001` gives each kind's encoding and hash.
+
+### 6.2 Checking an entry on receipt
+
+A device and the relay MUST check, before they keep an entry:
+
+1. It is a well-formed entry (else `malformed`) of a known kind and suite (else `unsupportedVersion` or `unsupportedSuite`), of this database's sync id (else `invalidEntry`).
+2. Every parent is held. If not, the entry is kept aside until its parents arrive, or refused by the relay with `unknownParent` and the first missing hash. A device keeps at most 4,096 entries aside per database, dropping the newest beyond that; it asks for their parents again at its next exchange.
+3. Its signature is valid under the signer's keys, as the state of its ancestors (6.4) gives them; for `create`, under the identity keys it carries (else `badSignature`). Every public key in an entry MUST pass encryption.md section 7's checks before it is kept.
+4. It is **authorized** (6.3) in the state of its ancestors (else `invalidEntry`, or `removed` when its signer is not current there).
+
+An entry that fails is not kept, and neither is any entry that has it as an ancestor; the device reports `invalidEntry` to the app. Honest devices never build on such an entry.
+
+### 6.3 Authorized entries
+
+For an entry `e`, let `S(e)` be the state (6.4) of the set of `e`'s ancestors. A device is **known** in `S(e)` if a `create` or `addDevice` among `e`'s ancestors adds it, void or not. `e` is authorized if all of these hold:
+
+- **Number and parents.** As 6.1 says. Only `create` has no parents, and a database has one `create`: the one the relay stored when the database was created. (Among several, a device takes the one whose identity fingerprint it was given, section 7.3, and refuses the others.)
+- **Signer.** The identity, for any kind; or a device that is current in `S(e)`, for kinds 2, 4 and 5.
+- **`create`:** number 1, epoch 1.
+- **`addDevice`:** the device is neither current nor removed in `S(e)`. (A removed device comes back only by a reset that keeps it.)
+- **`removeDevice`:** the device is current in `S(e)`; `cutoffs` names exactly its device ids; `epoch` is null if the signer is the removed device, and otherwise one more than the highest epoch in `S(e)`.
+- **`rotate`:** `epoch` is one more than the highest epoch in `S(e)`.
+- **`reset`:** every fingerprint in `keep` is known in `S(e)`; `cutoffs` names exactly the device ids of the devices known in `S(e)` and not kept; `epoch` is one more than the highest epoch in `S(e)`.
+
+The **highest epoch** of a state is the highest `epoch` of any authorized entry in its set, void or not (6.4).
+
+### 6.4 The state of a set of entries
+
+The state of a set `T` of entries (each authorized, with all its ancestors in `T`) is computed in these steps. "`e` saw `p`" means that `e` is `p` or an ancestor of `p`.
+
+1. **Superseded.** A `removeDevice` or `reset` that some later `reset` saw (it is that reset's ancestor) is **superseded**: a reset restates the whole list as of what it saw, so the removals before it count only through it.
+2. **Void by a reset.** An entry `e` signed by a device `D` is **void** if some `reset` `z` did not see `e`, `D` is known in `S(z)` and not in `z`'s `keep`, and no reset that saw both `z` and `e` keeps `D`.
+3. **Removal points.** Each `removeDevice` that is neither void nor superseded is a removal point of the device it names. Each `reset` that is not superseded is a removal point of every device known in it and not kept. These, and the resets that are not superseded, are the **removal points** of the set.
+4. **Cascade.** Repeat until nothing changes: a device `W` that has no removal point, whose every `addDevice` that is not void (step 2) is signed by a device with removal points none of which saw that `addDevice`, gets the removal points of those signers. (A device added by a removed device unseen is removed with it, unless another add of it stands.)
+5. **Removed** devices are those with at least one removal point.
+6. **Void by a removal.** An entry `e` that is not a `removeDevice`, signed by a removed device `D`, is void if none of `D`'s removal points saw it.
+7. **Current** devices are those added by a `create` or `addDevice` that is not void, and not removed. A device's **device ids** are those its `create` lists, or the one derived from its keys.
+8. **Cut-offs.** A removal point is **trusted** if it is a `reset`, or its signer is the identity or not removed, or one of its signer's removal points saw it. For each device id of a removed device, the cut-off comes from the trusted removal points that name it: the **lowest** number named, with its hash. If they name that number with different hashes, the id's cut-off is **disputed** (6.6). If none names it (a device removed by the cascade, or only by untrusted removals), the cut-off is `[0, null]`.
+9. **Reset advised** if some removal point is not trusted, or a cut-off is disputed: devices disagreed about who removes whom, or a device signed two histories, and only a reset (7.8) settles the cut-offs. CairnDB reports `resetAdvised`.
+10. **Epoch.** See 6.5.
+11. **Heads** are the entries of `T` that are no entry's parent, sorted by hash.
+
+What the rules give:
+
+- **Removals add up** (step 5): a device named by any removal is removed. Two devices that remove each other at the same time are both removed. No tie-break decides a race, so an attacker cannot win one by choosing an entry's bytes.
+- **A removed device's unseen work is void** (step 6), except its removals: a removal by a device that is itself being removed still counts, so a race removes both rather than neither. But its cut-offs are not trusted (step 8): a removed device cannot make more of its own late batches, or of anyone's, accepted.
+- **The lowest cut-off counts.** A cut-off only shrinks as removals arrive, and an honest device names every batch it holds, so it never cuts below a batch that was stable (8.2).
+- **Devices that a removed device added unseen are removed with it** (step 4), however far the chain goes, unless a device that stands added them too. Those it added in entries that a removal saw stay current; CairnDB returns them to the app with the removal (section 15), and the app decides whether to offer removing them.
+- **A reset restates the list** (steps 1 and 2): it keeps the devices it names, even ones removed before, removes every other device it knows, sets their cut-offs, and voids what it did not see from devices it does not keep. Devices added at the same time by devices it keeps are not affected.
+- **Removed devices come back only by a reset.** A removed device that wants to sync again otherwise makes new keys and is added as a new device.
+
+Each step depends only on the steps before it and on the authorized entries: steps 1 and 2 only on resets, which are never void; steps 3 to 5 only add devices to the removed set; step 6 only adds entries to the void set; step 8 reads the result. So the state is unique, whatever order the entries arrived in.
+
+Vectors: `devicelist-001` to `devicelist-016`.
+
+### 6.5 Epochs
+
+An **epoch entry** is a `create`, `removeDevice` (with an epoch), `rotate` or `reset` that is not void.
+
+- An epoch entry is **safe** if it saw every removal point of the set (6.4 step 3).
+- Let `K` be the highest epoch among the epoch entries. The **current epoch** is `K`, with the key of the safe epoch entry of epoch `K` whose hash is lowest.
+- If no epoch entry of epoch `K` is safe, the database **needs a rotation**. A device MUST NOT seal a new batch until the list has a current epoch. A current device that holds the grants it needs MUST then add a `rotate` whose parents see every removal point; it is safe. Two devices may do this at the same time; the lowest hash wins, as above. If no choice of 256 heads sees every removal point, the database needs a reset.
+- If no device is current, the database **needs a reset** (7.8), and CairnDB reports `needsReset`: only the identity can act.
+
+Two epoch entries can start the same epoch number on two branches of a fork. Batches sealed under either key stay readable: a device holds the grants of both, and the committed seal (encryption.md section 4.2) tells which key opens a batch, so a device tries the keys of the batch's epoch number one after the other. New batches use the current epoch's key only.
+
+**Grants.** An epoch entry gives its key, as grants, to the devices current in its own state and to the identity: a `removeDevice` to those current in `S(e)` other than the removed device, a `reset` to the kept devices. A device that adds another MUST also give it grants for every epoch it holds, so the new device can read older batches. The grants go to the relay with the entry, in the same request. Because the list forks, some current device can still lack a key (it was added, or kept by a reset, on another branch than the epoch entry). Each report says which epochs' keys its device lacks (8.1, `missing`); a current device that holds such a key and reads that report from a current device MUST grant it to that device. Several devices may do so; the grants carry the same key, and the relay keeps them all.
+
+**Grants are not part of authorization.** An entry counts whether or not its grants arrived. A current device that, after fetching grants, still lacks the current epoch's key for three exchanges in a row adds a `rotate` (it needs no old key to make one), so a device that withholds grants cannot stop others from sealing.
+
+### 6.6 Cut-offs and batches of removed devices
+
+- A device takes in batches of a removed device's id up to its cut-off only. If the cut-off names number `n` with hash `h`, the accepted batches are batch `n`, which MUST have hash `h`, and the batches it chains back to (through each batch's `previous`). If the cut-off is disputed, the accepted batches are those that every named batch at `n` chains back to.
+- Batches above that, already taken in, are quarantined with every transaction that depends on them ([storage.md section 5.7](storage.md#57-quarantine), reason `removed`); if any of this device's own transactions is among them, it makes new keys and is added again (7.9).
+- **Equivocation.** If two batches under one device id and number are both validly signed, or a removal point names a batch whose chain does not pass through a lower named batch, the removed device's keys signed two histories. The device keeps the batches as proof ([storage.md](storage.md) `cairn_batch_proofs`) and reports `equivocation`. The cut-off rule above already accepts only what every named chain agrees on.
+- **Cut-offs follow the state.** Entries arriving later can lower a cut-off (a second removal that names an earlier batch) or restate it (a reset). Whenever the state changes, the device computes the cut-offs again, quarantines what they exclude, and takes back in, as received transactions ([storage.md section 9.2](storage.md#92-a-transaction-from-another-device)), the transactions it quarantined for reason `removed` (and those quarantined as `dependent` on them) that no cut-off excludes any more, unless they are late (8.4). So devices that hold the same entries, batches and snapshots hold the same writes, whatever order they arrived in.
+
+### 6.7 What the relay stores
+
+The relay runs the checks of 6.2 and computes the state of the set it holds. In addition it refuses, with `removed`, an entry signed by a device that is not current in the state of everything it already holds, even if the entry was authorized in its own state: a device that was removed meanwhile gets no more entries in. Entries signed by the identity are never refused for this.
+
+**The race window.** Two devices can remove each other at nearly the same time, each before it learns of the other's removal. So that whichever reaches the relay first does not simply win (removals add up, 6.4), the relay accepts a `removeDevice` from a device it removed less than the **race window** ago (10 minutes by default, an operator setting), if the entry is authorized in its own state. For that window, a removed device may still log in to that database and may send only `appendEntries` with such entries. Outside the window, the rules of 6.4 matter only when entries reach devices by other paths (a relay that does not refuse, the developer's own storage, or direct sync in phase 3).
+
+After it stores a removal, the relay refuses logins of the removed devices (except as above), and refuses their batches above the cut-off with `beyondCutoff`. It keeps those it already holds, because a reset may restate the cut-off; they count against the quota, and the operator MAY delete them after 90 days. After it stores a `reset`, it does the same for the devices the reset removes, and lets devices the reset keeps log in again.
+
+The relay also limits device list entries: at most 100 per device per day and 10,000 per database (operator settings), refused beyond with `rateLimited`. Entries signed by the identity count only against the database limit.
+
+### 6.8 Forks shown by a relay
+
+A relay that shows different devices different sets of entries cannot forge entries, but can hide some. Devices find out by comparing: each report (8.1) names the heads of the device list its device holds. A device that reads a report naming a head it does not hold asks for it with `fetchEntries` (`want`). If the relay does not return it, the device tries again at its next exchange; after three exchanges without it, it reports `forkSuspected` with the report's device. A relay that hides reports too cannot be detected this way ([threat-model.md section 5.2](threat-model.md#52-things-the-relay-can-still-do)).
+
+A device also keeps every entry it has held; a relay that later serves fewer cannot make it forget them.
+
+## 7. Sessions and flows
+
+### 7.1 Logging in
+
+1. The relay sends `challenge` with a fresh random `nonce` (on a WebSocket, at once; over HTTPS, in reply to `getChallenge`). A nonce is valid for 60 seconds and for one `login`.
+2. The device sends `login` with a fresh random `clientNonce`, its fingerprint as `signer` (or the identity's), the sync ids it opens (sorted; exactly one for a device, at most 256 for the identity), the suite of its signature, and a hybrid signature over
+
+   `"cairndb/s1/login" || 0x00 || suite (u16) || SHA-256(origin) || nonce || clientNonce || signer || SHA-256(CBOR of syncIds)`
+
+   with `"cairndb/s1/login"` as the ML-DSA context. `origin` is the relay's origin as the app configured it, in the ASCII serialisation of [RFC 6454 section 6.2](https://www.rfc-editor.org/rfc/rfc6454#section-6.2) (lower-case scheme and host, the port only if it is not the scheme's default), for example `https://relay.example.org`. The relay is configured with its own public origin and uses that, so a reverse proxy in front of it changes nothing. Binding the origin stops a hostile relay from passing a real relay's challenge to a device and replaying the answer there.
+3. The relay checks that the nonce is current and unused (else `unauthenticated`) and, for each sync id, that the database exists (else `unknownDatabase` for that id) and that `signer` is a current device of it, or its identity (else `notDevice`, or `removed` for a removed device, which may still open the database within the race window, 6.7). It then checks the signature with the keys from the device list (else `badLogin` for that id). A login whose every id fails is refused with `error` and the relay closes the connection; otherwise it replies `loginResult` with a token and the code of each id.
+4. The token holds at least 128 random bits. It is valid for 24 hours from the login, but no longer than 10 minutes after the WebSocket that made it closes, so a blob transfer can finish across a short reconnect. At its expiry the relay sends `goodbye` `sessionExpired`; the device logs in again.
+
+A device logs in with the identity only to recover or reset (7.3, 7.8). An identity login with no sync ids is allowed: the relay checks its signature against the identity keys of any `create` that names that fingerprint, and refuses it (`notDevice`) if there is none. The identity may then send `findDatabases` (the relay returns the sync ids whose `create` names this identity), `fetchEntries`, `fetchGrants`, `appendEntries` and `fetchBatches`; nothing else.
+
+### 7.2 Creating a database
+
+When an app turns sync on for a database that has never synced:
+
+1. The device makes the recovery root (returned to the app, encryption.md section 6), the identity's keys, its own device keys for this database, a random sync id and epoch 1's database key.
+2. It signs a `create` with the identity, naming its own keys and its device id, and makes grants of epoch 1 to itself and to the identity.
+3. It sends `createDatabase` with the entry, the grants and the app's admission value. The relay checks the entry (6.2) and that no database has this sync id (else `databaseExists`), and asks its admission policy (10.3; else `admissionRefused`). Then it stores all of it in one transaction.
+4. It logs in, and syncs its log as batches like any device (7.5).
+
+Unless the app keeps it (encryption.md section 11), the device then forgets the root and the identity's private keys.
+
+### 7.3 Joining
+
+A device joins a database that already syncs with an **empty** database: CairnDB refuses to join with a database that holds data (`databaseNotEmpty`). Its own earlier writes were made without seeing any of the synced writes; after compaction (section 8) they could no longer be merged the way they would have been. An app that wants to keep such data reads it and writes it again after joining.
+
+A device joins in one of two ways:
+
+- **Pairing** with a current device (section 9). The current device adds it with `addDevice`, grants it every epoch's key, and tells it the sync id, the identity's fingerprint and its own batch vector.
+- **Recovery** with the words: the device derives the identity, logs in as the identity (7.1), finds the database with `findDatabases`, fetches the entries and the identity's grants, adds itself with an `addDevice` signed by the identity, grants itself every epoch's key (signed by the identity), and logs in again as itself.
+
+Either way, the device checks that the list's `create` names the identity fingerprint it was given (it computes the state only from that `create`), and then catches up (7.4): first the current snapshot, if there is one (8.4), then every batch the relay offers, at least up to the batch vector its pairing partner gave it, or, when recovering, up to the highest `held` of every current device's latest report (8.1). If the relay cannot produce those batches, the device keeps trying and reports `forkSuspected`. Only then does CairnDB open the database for writing; until then the app sees it as joining (section 15).
+
+### 7.4 Learning what is new
+
+After logging in, and after each `heads` push, the device, for each open database:
+
+1. compares the relay's entry heads with its own and, if they differ, sends `fetchEntries` with its own heads, checks and keeps what comes back (6.2), again while `more` is true, and sends `fetchGrants` if it lacks the key of an epoch entry it holds;
+2. compares the relay's batch heads with its fetched vector and, for any id where the relay holds more, sends `fetchBatches` with its fetched vector and the room it has (the memory option, section 16, at most 4 MiB), again while `more` is true;
+3. takes in what it fetched (7.6);
+4. fetches reports when the reports counter changed (8.1), and the snapshot only when it joins or gets `snapshotRequired`.
+
+With plain HTTPS or the developer's storage, the device does the same on its timer and when the app asks.
+
+### 7.5 Sending
+
+**Batching.** A device gathers its own transactions into batches, not one per transaction, because each batch carries about 3.4 KB of signatures that stay in every log:
+
+- The first transaction after a quiet time is sealed and sent at once, which starts a **window** (the batching window, 2,000 ms by default, section 16). Transactions made during the window wait; when it ends they are sealed into one batch and sent, which starts the next window.
+- A batch holds whole transactions, made under one device id, consecutive, up to the largest batch size (1 MiB of canonical encodings by default). A transaction larger than that is a batch on its own. No transaction may be larger than 4 MiB (section 14).
+- The app can end the window at once (`flushSync`, section 15); bindings do so when the app goes to the background or closes, where the platform tells them.
+- Waiting loses nothing: a waiting transaction is already in the log, and the next start of sync sends it.
+
+**Sealing.** Before a batch is sent for the first time, the device numbers it, signs it, records it in the database and in the record outside the file, and seals it under the current epoch (encryption.md section 9, [ADR 0011](../decisions/0011-encryption.md) decision 1.2). It keeps the sealed bytes until the relay has acknowledged them, and sends **the same bytes** every time, so that a resend after a lost reply is acknowledged as the same batch. It never seals a batch again after a rotation; a batch sealed under an older epoch is still stored and read. If the list needs a rotation (6.5), the device seals nothing until it has one.
+
+**Order.** In one exchange, a device sends first its device list entries and their grants (`appendEntries`), then batches (`putBatches`), each device id in increasing number. A batch under a device id needs the entry that adds its device; a batch under an epoch needs the entry that starts it; the relay refuses with `unknownDevice` or `unknownEpoch` otherwise, and the device sends the entry first and then the batch again.
+
+**Passing on.** A device sends, whole, other devices' batches that it holds and the relay lacks (as `heads` shows), as the sealed bytes it received. It never passes on a batch above a cut-off. A device that has compacted no longer holds whole batches below its snapshot frontier, and passes on only those above it; a relay that lost older batches serves the snapshot instead. Since every device takes in a transaction only with what it saw, and sends what it holds, every batch a transaction depends on reaches the relay before or with it.
+
+**Results.** For each batch, `results` says: stored (`0`); `gap` (send from the number given); `conflict` (the relay holds other bytes under this number: if the relay's batch opens and is this device's own signed batch with the same transactions, sealed twice, for example after a crash before the reply, it counts as stored; otherwise the device stops sending that id, keeps the relay's batch as possible proof, reports `equivocation` if both are validly signed, and otherwise reports `batchConflict`, since another current device wrote under its id; it then makes new keys (7.9) and sends what waits under its new id); `unknownEpoch` or `unknownDevice` (send the entries first); `beyondCutoff` (drop it: the id's device was removed); `tooLarge`, `quotaExceeded`, `rateLimited` (section 13).
+
+### 7.6 Taking in
+
+A device takes in fetched batches at the level of transactions, across all the batches it fetched:
+
+1. Each batch is checked as encryption.md section 9.4 says, and against cut-offs (6.6).
+2. The device repeatedly takes, from any batch, the next transaction not yet held whose dependencies it holds ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)), until none is left that can go in. Transactions of different batches can depend on each other in both directions (a batch of device A holds a transaction that a transaction in B's batch saw, and the reverse); taking in transaction by transaction never blocks on that, because the transactions themselves never depend on each other in a circle.
+3. A batch counts as processed, and the batch vector moves past it, when each of its transactions is held or quarantined (for any reason). A batch with transactions still waiting for others is kept in memory up to the memory option; beyond that it is dropped and fetched again later with a `since` just below it, its held transactions skipped by digest. The fetched vector moves past every batch stored, so a waiting batch never blocks the ones after it.
+4. Several transactions MAY go in one SQLite transaction, each in its own savepoint ([storage.md section 9.2](storage.md#92-a-transaction-from-another-device)).
+
+Transactions that wait are counted in the sync status (section 15). A device that waits for the same transaction through three exchanges in which the relay offered nothing new reports it as waiting, with the device ids it waits for.
+
+### 7.7 Removing a device
+
+To remove a device `X` (the app asks; CairnDB never removes a device on its own):
+
+1. The device fetches every batch of `X`'s device ids that the relay offers, so the cut-off loses as little as it can.
+2. It adds a `removeDevice` naming, for each of `X`'s device ids, the last batch it holds, by number and hash, and a new epoch; it makes grants of the new epoch to every other current device and to the identity; it sends them with `appendEntries`. To remove several devices, it adds one `removeDevice` for each, in one request; the last one's epoch is the one others seal under, and devices that `X` added stay current until removed in the same way.
+3. It quarantines its batches of `X` above the cut-offs (none, since it named what it holds), and seals its next batches under the new epoch.
+4. CairnDB returns the devices `X` added in entries that the removal saw, for the app to offer removing them too.
+
+A relay that under-reports `X`'s batches in step 1 only makes more of `X`'s late work set aside; one that claims batches it never produces is waited for and then ignored. Neither can make a batch accepted that the remover did not hold, because the cut-off is pinned by hash.
+
+A device leaving by itself sends a `removeDevice` naming itself, with no epoch; the next current device to sync rotates (6.5).
+
+### 7.8 A reset with the recovery words
+
+When the person has lost control of the list (a thief holds a device, mutual removals left no device, or a removed device keeps adding entries through a relay or storage that does not refuse it), the app MAY offer a reset (CairnDB reports `needsReset` when no device is current):
+
+1. A device derives the identity from the words and logs in as the identity.
+2. It fetches every entry and every batch the relay offers.
+3. It adds itself with `addDevice` signed by the identity if it is not current, then a `reset`, signed by the identity, with every head as parent where it can. The reset keeps the devices the app chose: at least itself, and possibly devices that were removed before, which it brings back. It names the cut-off of every device id of every other device known in the list: the last batch it holds of each (for a device removed long before, the cut-off it had). It starts a new epoch, granted to the kept devices and the identity.
+4. It logs in again as itself, and forgets the identity's private keys unless the app keeps them.
+
+Every entry that the reset did not see, signed by a device that existed before it and that it does not keep, is void (6.4 step 2), whenever it arrives. The removals the reset saw count no more (6.4 step 1): what it keeps is current, with all its batches, except those that are late (8.4).
+
+A removed device whose sync is on tries to log in once a day; when a reset has kept it, the login works again, the device fetches the list, sees itself current, and CairnDB reports `reinstated`. Other devices grant it the epochs it lacks once its report says so (6.5).
+
+### 7.9 A copied or restored database
+
+[storage.md section 4.5](storage.md#45-a-copied-or-restored-database) detects a database that was copied or restored from a backup. In a database that syncs, the copy, or a device that finds its own device id in another device's `refused` (8.1), MUST NOT go on under its keys: two copies under one fingerprint would mix their reports and could seal two different batches under one number. It makes new device keys for the database and adds itself with an `addDevice` signed by its old keys (which are still current), so its new device id is derived from its new keys, and writes only under that id from then on. Its old keys stay with the other copy, if there is one. A device whose old keys no other copy uses stops reporting under them, and CairnDB names that device in the status as blocking compaction, so the app can offer removing it.
+
+## 8. Reports, stability, compaction and snapshots
+
+### 8.1 Reports
+
+A **report** tells the other devices what its device holds. It is signed by the device, so no one else can make one in its name (stability and compaction depend on it), and sealed, so the relay learns only its header.
+
+- **Header**, 63 bytes, readable by the relay: `0x03 || suite (u16) || sync id || epoch (u32) || fingerprint (32) || sequence (u64)`.
+- **Report key:** `derive(epoch's database key, "report-key", sync id || epoch (u32))`.
+- **Plaintext:** `length (u32) || inner`, padded with zeros as sealed batches are (encryption.md section 4.4), where `inner` is the CBOR array `[content bytes, signature bytes]`, `signature` is the device's hybrid signature over `"cairndb/s1/report" || 0x00 || header || content` (with that label as the ML-DSA context), and `content` is the deterministic CBOR of
+
+  `[fingerprint bytes32, sequence uint, time uint, held map<bytes16, [number uint, hash bytes32]>, heads list<bytes32>, schema uint, quarantined uint, refused list<bytes16>, missing list<[epoch uint, keyCheck bytes32]>]`
+
+  - `held`: for every device id, the device's own ids included, the highest batch of its batch vector (it has processed every batch up to it) and that batch's hash. For its own ids, these are the batches it has sealed.
+  - `heads`: the heads of the device list it holds.
+  - `schema`: the newest schema version it holds; `quarantined`: how many transactions it has quarantined; `refused`: the device ids whose transactions it refuses with `writeIdReused` ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)), sorted; `missing`: the epoch entries of the list whose key it lacks, by epoch and key check value, sorted (6.5).
+- The report is `header || seal(report key, associated data = header, plaintext)` (encryption.md section 4.2), under the current epoch, or under the newest epoch whose key the device holds if it lacks the current one.
+
+A device sends a report after an exchange in which it took in new batches or sent its own, at most once per report interval (60 seconds by default), and always after sealing its waiting transactions, so its `held` for its own ids covers every transaction it made before the report. `sequence` is the larger of the previous sequence plus one and the current time in milliseconds, and the device keeps it in the record outside the database file, so it still grows after a restore. The relay keeps, per fingerprint, the report with the highest sequence, and refuses one with a sequence not above the stored one (`conflict`). A receiving device MUST check the signature, that the header's fingerprint and sequence equal the content's, that the fingerprint is a current device of the list (it ignores reports of removed devices), and that the sequence is not below one it has already read from that device (else it ignores the report and reports `forkSuspected`). It keeps, per device, the latest report and the latest settled one (8.2).
+
+What a device does with reports:
+
+- **Stability** (8.2) and the sync status of each device (section 15).
+- **Forks:** heads it does not hold (6.8); a `held` hash that differs from the hash of the batch it holds under that number (it reports `forkSuspected`, or `equivocation` once it holds both batches).
+- **Its own refused ids:** a device that finds its own current device id in another device's `refused` MUST take a new device id ([storage.md section 4.5](storage.md#45-a-copied-or-restored-database)): another copy of it used those write numbers.
+
+### 8.2 Stability
+
+A device decides stability from the reports it keeps (8.1), using only valid reports whose `heads` it holds all of (so it knows every device those reports' devices knew). Let `C` be the current devices, and for each device `Q` in `C` let its usable reports be those it keeps.
+
+- For each device id `i`, `F[i]` is the lowest, over the devices `Q` of `C`, of the highest `held[i]` in `Q`'s reports (0 if `Q` has none).
+- A report `R` of `Q` is **settled** if, for every one of `Q`'s own device ids `j`, `F[j]` is at least `R.held[j]`: everything `Q` had sealed when it reported is held by every current device.
+- Batch `n` of id `i` is **stable** if every device `Q` of `C` has a settled report with `held[i]` at least `n`, and, for every device id of a removed device, `F` is at least its cut-off.
+
+A stable batch is held by every current device, and every transaction still to arrive from a current device was made after its device held it, so saw it. A current device that has never reported keeps everything unstable; CairnDB names it in the sync status (`blocksCompaction`), and the app decides whether to offer removing it. A device added while others compute stability is counted once they hold the entry that adds it; until it reports, nothing more becomes stable.
+
+Vectors: `stability-001` to `stability-003`.
+
+### 8.3 Compaction
+
+With compaction on (section 16), a device MAY remove from its log entries that stable writes replaced, under the rules storage.md gives for it (listed in section 17): only whole lives for deleted records, counter additions folded into totals with the write numbers they are folded through, and, for each batch, its bounds, digests, previous hash and signature kept so that the chain can still be checked and the batch described.
+
+A device compacts only up to the frontier of a valid snapshot (8.4), its own or another's, and never while it holds transactions quarantined for `schemaMismatch` (they would go in later, against writes it removed). The snapshot is what makes compaction safe for everyone: once it exists, every device refuses the same late transactions (8.4), whether it compacts or not, so devices that compact and devices that do not compute the same records ([ADR 0009](../decisions/0009-format-1-keeps-the-whole-log.md)). Compaction itself is local and changes no object on the relay.
+
+### 8.4 Snapshots
+
+A **snapshot** lets a device that joins catch up without every batch from the start.
+
+- **Content:** the device's compacted log at a frontier of stable batches, in the export form that storage.md defines for it (section 17), encrypted as an attachment's stream (encryption.md section 10) under `derive(epoch's database key, "snapshot-key", sync id || epoch (u32) || snapshot id)`, and uploaded as a blob.
+- **Header:** the CBOR array `[suite uint, body bytes, signature bytes]`, where `body` is the deterministic CBOR of `[syncId bytes16, snapshotId bytes16, previous bytes16 | null, heads list<bytes32>, frontier map<bytes16, [number uint, hash bytes32]>, epoch uint, address bytes32, size uint, signer bytes32]`, signed by a current device over `"cairndb/s1/snapshot" || 0x00 || suite (u16) || body`. `heads` are the heads of the device list the signer held; `frontier` names, for every device id, the last batch the content covers and its hash; `address` and `size` are the blob's.
+- **Valid:** a header whose signature checks with the keys of a device that is current in the state of the entries `heads` names (the checking device fetches them first), and whose frontier is stable by the reports the signer held. Devices cannot check the second part; a current device that publishes a frontier beyond what was stable makes others' concurrent writes late, which a current device can do worse than ([threat-model.md section 5.3](threat-model.md#53-an-unlocked-device)).
+- **Upload:** the device uploads the blob, then sends `putSnapshot`. The relay checks the signature with the device list (else `badSignature`), that the signer is current (else `removed` or `notDevice`), that `previous` is the current snapshot's id (or null if there is none) and that no number in `frontier` is below the current snapshot's (else `snapshotConflict` with the current id), and that the blob is stored (else `notFound`). Then it makes it current.
+- **When:** a device MAY make a snapshot when its stable frontier has moved by more than 10,000 transactions or 64 MiB of batches since the current snapshot. Only one device needs to; a `snapshotConflict` tells the others one exists.
+- **Using one:** a joining device fetches the header, checks that it is valid, downloads and opens the content, takes it in as its starting log, checks each id's frontier hash against the batches that follow it, and fetches batches above the frontier. A device that is not joining and gets `snapshotRequired` takes the snapshot only if it is valid and its frontier is above its own batch vector for every id; otherwise it reports `forkSuspected`.
+
+**Late transactions.** A transaction is **late** if some valid snapshot's frontier names, for a device id `i`, a batch `n` whose transactions the transaction did not see, while the transaction lies above that frontier for its own device id. Every device MUST quarantine late transactions (reason `late`) whenever it learns of the snapshot, and MUST NOT take them in, whether it compacts or not; if one of its own transactions is late, it makes new keys (7.9). A transaction from a device that was current throughout is never late, because a snapshot covers only stable batches (8.2). Late ones come from a device whose writes a reset brought back after others moved on, or from a snapshot published beyond what was stable. So devices that hold the same snapshots, entries and batches hold the same writes, and compaction never meets a write that needs what it removed.
+
+**The relay deletes covered batches** (those at or below the current snapshot's frontier) only after the snapshot has been current for its grace period (30 days by default, an operator setting), and keeps the highest deleted number per id. It answers `snapshotRequired` to a `fetchBatches` whose `since` is below a deleted number. Since a snapshot covers only stable batches, every current device already holds them: only a joining device, or one restored from an old backup (which makes new keys anyway, 7.9), ever needs one.
+
+Snapshots replaced by a newer one are deleted with their blobs after the same grace period.
+
+## 9. Pairing
+
+Pairing adds a new device `N` to a database through a current device `E`. `E` makes a code, which the app carries to `N` (as a QR code to scan, or as text to type; CairnDB returns the code and draws nothing). The two devices then talk through a **mailbox** on the relay: four write-once slots under a mailbox id that only holders of the code can compute.
+
+A device's public keys are about 3.2 KB, too large for a QR code, so the code holds a secret and `E`'s side of the facts, and `N`'s keys travel through the mailbox, protected as below. (This reverses the direction described in [ADR 0011](../decisions/0011-encryption.md) decision 4.5; see section 17.)
+
+### 9.1 Scanned codes
+
+- **The code:** the deterministic CBOR of `[1, secret bytes32, syncId bytes16, identity bytes32]`, with a fresh random secret. CairnDB returns these bytes; the app shows them as it likes.
+- **Keys from the secret:** mailbox id = the first 16 bytes of `derive(secret, "pairing-mailbox", "")`; MAC key = `derive(secret, "pairing-mac", "")`.
+- **A slot body** is the CBOR array `[payload bytes, mac bytes32]`, where `mac = HMAC-SHA-256(MAC key, slot (u8) || payload)`. A device MUST check the MAC in constant time and ignore a body that fails.
+
+Steps:
+
+1. `N` reads the code, makes its device keys for this database, and puts in slot 1 the payload `[deviceKeys]`. Its device id follows from its keys (6.1).
+2. `E` reads slot 1 and checks it. CairnDB returns to `E`'s app that a device asks to join, with its fingerprint, and goes on once the app confirms (the app may confirm at once; anyone who saw the code within its 10 minutes could have written slot 1 first). `E` then adds `N` with `addDevice`, with grants of every epoch it holds (6.5), and puts in slot 2 the payload `[addEntry bytes32, held map<bytes16, uint>]`: the hash of the `addDevice` and its batch vector.
+3. `N` reads slot 2, logs in (retrying with backoff while the relay answers `notDevice`), fetches the entries, checks that the list's `create` names the code's identity and sync id and that the entry `addEntry` adds its own keys, and joins (7.3).
+
+The relay sees the mailbox id and the bodies but cannot compute the MAC key, so it cannot change `N`'s keys or `E`'s answer.
+
+### 9.2 Typed codes
+
+- **The code:** 12 characters of Crockford base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`) holding a 60-bit random secret, most significant bits first. When reading one, CairnDB ignores case, spaces and hyphens and reads `I` and `L` as `1` and `O` as `0`; anything else is `invalidValue`. The secret, as key material, is the 8-byte big-endian number.
+- **Mailbox id:** as for scanned codes, from this secret.
+- Sixty bits are too few to keep a MAC safe from a relay that tries every secret, so the facts are exchanged with a commitment before they are revealed, and the person compares a short code on both screens, as [ADR 0011](../decisions/0011-encryption.md) decision 4.5 requires.
+
+Steps, with `H` the labelled hash of section 2:
+
+1. `N` makes its keys and a random 32-byte `rN`, with `payloadN` = CBOR `[deviceKeys]`, and puts in slot 1 `commitN = H("pairing-commit", payloadN || rN)`.
+2. `E`, after reading slot 1, makes a random `rE`, with `payloadE` = CBOR `[syncId, identity, held]` (`held` its batch vector), and puts in slot 2 `commitE = H("pairing-commit", payloadE || rE)`.
+3. `N`, after reading slot 2, puts in slot 3 the CBOR `[payloadN, rN]`.
+4. `E` reads slot 3 and checks it against `commitN`, then puts in slot 4 `[payloadE, rE]`.
+5. `N` reads slot 4 and checks it against `commitE`.
+6. Both compute the **comparison code**: the first four bytes of `H("pairing-code", commitN || commitE || rN || rE)`, read as a big-endian number, modulo 1,000,000, written as six digits with leading zeros. CairnDB returns it to each app. Only after the app on `E` confirms that the person saw the same code on both devices does `E` add `N` with `addDevice` and grants of every epoch it holds; it writes no further slot. `N`, once its own app confirms, logs in (retrying with backoff while the relay answers `notDevice`), fetches the entries, finds the `addDevice` of its own keys, checks that the list's `create` names `payloadE`'s identity and sync id, and joins (7.3), catching up at least to `payloadE`'s batch vector.
+
+Each side commits before it sees the other's random value, so a relay in the middle gets one guess at a six-digit code per pairing: one chance in a million.
+
+### 9.3 The mailbox on the relay
+
+- `mailboxPut` and `mailboxGet` need no login. A slot can be written once; a second put with other bytes gets `slotTaken`, one with the same bytes `ok`. `mailboxGet` of an empty slot returns null.
+- A mailbox exists from its first put for 10 minutes, then the relay deletes it. Bodies are at most 16 KiB.
+- The relay limits mailbox requests per IP address (section 14), and keeps no other record of them.
+
+Vectors: `pairing-001` (scanned) and `pairing-002` (typed).
+
+## 10. The relay
+
+### 10.1 What it stores
+
+Per database: the entries and the state computed from them; grants; for each device id, the batches by number with their epoch, and the highest number deleted; the latest report per fingerprint; the current snapshot header and those it replaced, until deleted; blobs; storage used; creation time. Outside databases: sessions (a hash of each token, its fingerprint, its databases, its expiry) and mailboxes. The relay MUST NOT write IP addresses to its database or logs; it MAY keep them in memory for rate limits.
+
+The relay stores an object and commits before it tells anyone of it (`heads`), so a device never hears of a batch it then cannot fetch.
+
+### 10.2 `putBatches`
+
+For each batch in order, the relay reads its header (encryption.md section 9.3) and gives the first of these results that applies:
+
+1. The header is malformed, or names another sync id: `malformed`.
+2. The batch is larger than the limit (section 14): `tooLarge`, with the limit.
+3. Its device id is not a device id of a device known in the list: `unknownDevice`.
+4. Its device id belongs to a removed device and its number is above the cut-off: `beyondCutoff`, with the cut-off number.
+5. The relay holds a batch under this device id and number: stored (`0`, value 1) if the bytes are the same; otherwise `conflict`, with the SHA-256 of the stored bytes.
+6. The number is not one above the highest stored or deleted for this device id: `gap`, with the number expected.
+7. The epoch is above the highest epoch of the list: `unknownEpoch`, with the highest epoch.
+8. The database's quota would be passed: `quotaExceeded`.
+9. Otherwise it is stored (`0`, value 0).
+
+The uploader may be any current device: a device passes on others' batches (7.5). The relay cannot check a batch's signature, which is inside the seal; a current device that uploads junk under another's number makes the real batch meet `conflict`, which devices report as `equivocation` once they hold both. A current device can do worse than that anyway ([threat-model.md section 5.3](threat-model.md#53-an-unlocked-device)).
+
+Vector: `relay-001`.
+
+### 10.3 Other requests
+
+- **`appendEntries`:** each entry is checked as 6.2 and 6.7 say (the race window and the entry limits included), in order; each grant then needs its epoch's entry (`unknownEpoch`), its sync id (`malformed`), and a maker that is the identity or a device of the list (`invalidEntry`); the relay does not open grants. Results come in order, entries first. The relay stores an entry and the grants sent with it together.
+- **`putReport`:** the header's fingerprint MUST be the signer of the session for that sync id (else `notDevice`), its epoch one of the list (else `unknownEpoch`), and its sequence as 8.1. The relay cannot check the signature inside the seal; devices do.
+- **Admission.** Who may create a database is the operator's policy, outside this protocol: open, a token in `admission` that the operator checks (for example one the app's own server signs), or closed. The open-source relay offers these three. The project's public demo relay is for trying example apps only: no promise of uptime, data may be deleted, low limits.
+- **Quotas:** the operator sets bytes per database and databases per admission value. A refused upload stores nothing.
+- **Deletion:** batches above a cut-off, after 90 days (6.7); covered batches and replaced snapshots after the grace period (8.4); mailboxes after 10 minutes. A database the operator deletes is gone for every device; devices keep their copies.
+
+Vector: `relay-002` (entries the relay accepts and refuses).
+
+## 11. The developer's own storage
+
+### 11.1 The interface
+
+Instead of a relay, the app MAY give CairnDB an object store with four operations:
+
+| Operation | Does |
+|---|---|
+| `put(key, bytes)` | Stores the bytes at the key. Storing the same bytes again is harmless. |
+| `get(key)` | Returns the bytes, or nothing. |
+| `list(prefix, after, limit)` | Returns up to `limit` keys that start with `prefix` and come after `after`, in byte order, each with the time the store says it was written. |
+| `delete(key)` | Removes the key. |
+
+Keys are ASCII. Object stores of the usual kinds (on a server, in the cloud, or a folder) offer these operations; how the app authenticates to its store is the app's business.
+
+### 11.2 Keys
+
+Everything in hexadecimal is lower-case; numbers are 16 hexadecimal digits, so that byte order is number order.
+
+| Key | Holds |
+|---|---|
+| `cairndb/v1/{syncId}/entries/{hash}` | A device list entry |
+| `cairndb/v1/{syncId}/grants/{recipient fingerprint}/{SHA-256 of the grant}` | A grant |
+| `cairndb/v1/{syncId}/batches/{deviceId}/{number}/{SHA-256 of the sealed batch}` | A sealed batch |
+| `cairndb/v1/{syncId}/reports/{fingerprint}/{sequence}/{SHA-256 of the report}` | A report |
+| `cairndb/v1/{syncId}/snapshots/{SHA-256 of the header}` | A snapshot header |
+| `cairndb/v1/{syncId}/blobs/{address}` | A blob |
+| `cairndb/v1/identities/{identity fingerprint}/{syncId}` | Empty: lets recovery find the database |
+| `cairndb/v1/mailboxes/{mailbox}/{slot}/{SHA-256 of the body}` | A pairing slot body |
+
+Each key names its object's content, so no key ever holds two different objects and nothing can be overwritten or taken by someone else first. Two objects where one is expected show up as two keys: two sealed batches under one device id and number (the device checks both, and if both are validly signed it keeps them as proof and reports `equivocation`), or two bodies in one mailbox slot (pairing fails, as `slotTaken` would). A store has no compare-and-set, so the **current snapshot** there is the valid one whose frontier numbers add up to the most, the lowest hash among equals; the late rule (8.4) counts every valid snapshot anyway.
+
+Vector: `storage-001` gives the keys of a set of objects.
+
+### 11.3 How devices use it
+
+- Devices check what a relay would have checked, as far as it concerns what they read: entries as 6.2 says, batches against cut-offs and the device list. A device ignores objects that fail. The relay's extra refusal of 6.7 (an entry signed by a device removed since) does not apply: with a store every device reads the same objects, so each keeps every authorized entry and the rules of 6.4 decide its effect, which keeps all devices in agreement.
+- New objects are found by listing: entries (all keys; the list is small), batches per device id after the batch vector, reports per device. Devices list on the timer and when the app asks; the store pushes nothing.
+- Times come from `list`. Batches above a cut-off are deleted after 90 days by any current device. A device that makes a snapshot deletes, after the grace period, the batches it covers and the snapshots its frontier is above. Mailbox slots are deleted by the device that read the last slot, and by any device that finds one older than 10 minutes. A device writing a report deletes its own reports but the latest two.
+
+### 11.4 What a store cannot do
+
+The documentation states these limits plainly:
+
+- **It refuses no one.** A removed device that still has the app's credentials for the store can write entries and batches, and delete objects; devices put back, from what they hold, what disappears (as they pass on batches to a relay, 7.5), but objects only it held are lost. Devices ignore what is not authorized, but a removed device can still sign removals as if it had not yet learned of its own removal; those count (6.4), and the person may need a reset with the recovery words (7.8). The app should take a removed device's store credentials away; CairnDB returns the removal as data so it can.
+- **It pushes nothing.** Other devices see changes at their next listing.
+- **It keeps no quota** and runs no grace period on its own.
+
+## 12. State machines
+
+### 12.1 A device, per relay or store
+
+| State | What happens | Moves to |
+|---|---|---|
+| `off` | Sync is off or paused for every database here | `connecting` when the app starts sync |
+| `connecting` | Opening the WebSocket (or, for HTTPS and stores, the first request) | `loggingIn`; `waiting` on failure |
+| `loggingIn` | `challenge`, `login` (7.1) | `catchingUp`; `waiting` on a network failure; per database `stopped` on `notDevice`, `removed`, `badLogin`, `unknownDatabase` |
+| `catchingUp` | For each database: entries and grants, batches while `more`, taking in, then sending what waits (7.4 to 7.6) | `live` when nothing is due; `waiting` on failure |
+| `live` | Waiting for `heads` (or the timer), the batching window, or the app; each runs the steps of `catchingUp` for that database | `catchingUp`; `waiting` on failure; `off` when the app stops |
+| `waiting` | Backoff (4.2) before connecting again; with no network, until the platform says it is back | `connecting` |
+| `stopped` | A database needs the app: removed (it still tries to log in once a day, 7.8), unknown, refused login, `unsupportedVersion`, or `needsReset`. Others on the same relay carry on | `off` when the app stops sync; `connecting` after the app changes something (for example after a reset) |
+
+A device MUST NOT drop a transaction or a sealed batch because of an error. Its log keeps everything, and the next exchange sends what is left.
+
+### 12.2 The relay, per connection
+
+| State | Accepts | Moves to |
+|---|---|---|
+| `new` | Sends `challenge`; accepts `getChallenge`, `login`, `createDatabase`, `mailboxPut`, `mailboxGet`, `ping` | `ready` on a login that opened a database; closed after a refused login or 90 seconds of silence |
+| `ready` | Every request for the databases the sessions opened (one session per sync id); `login` again to open more | closed on `goodbye` (session expired, device removed, the relay stopping) or silence |
+
+When a device is removed or reset away, the relay sends its connections `goodbye` `removed` and closes them, and its tokens stop working.
+
+## 13. Errors
+
+Each error has a code, a name, the `value` it carries, and what a device does about it: **retry** (later, with backoff), **fix** (send what is missing, then try again), **report** (stop that item or database and tell the app), or **login** (log in again).
+
+| Code | Name | Value | When | Device |
+|---|---|---|---|---|
+| 1 | `malformed` | null | A message or object is not in its form | report: a bug |
+| 2 | `unsupportedVersion` | uint: highest version served | The relay does not serve the version, or a kind is unknown | report: update the app |
+| 3 | `unauthenticated` | null | No login, an old or used nonce, or a token that is not valid | login |
+| 4 | `badLogin` | null | The login signature does not check | report |
+| 5 | `notDevice` | null | The signer is not a device of the database | retry while joining (9.1); report otherwise |
+| 6 | `removed` | null | The signer was removed | report: this device is removed |
+| 7 | `unknownDatabase` | null | No database has this sync id | report |
+| 8 | `databaseExists` | null | `createDatabase` for a sync id in use | report (a new sync id is random, so this is a bug) |
+| 9 | `admissionRefused` | null | The relay's admission policy said no | report |
+| 10 | `gap` | uint: number expected | A batch number leaves a gap | fix: send from that number |
+| 11 | `conflict` | bytes32: SHA-256 of what is stored | Other bytes are stored under the same batch number, or a report's sequence is not new | report (7.5) |
+| 12 | `unknownEpoch` | uint: highest epoch known | A batch or grant of an epoch the list does not have | fix: send the entry first |
+| 13 | `unknownDevice` | null | A batch of a device id that no device of the list has | fix: send the entry first |
+| 14 | `unknownParent` | bytes32: a missing parent | An entry whose parent the relay lacks | fix: send the parents first |
+| 15 | `invalidEntry` | null | An entry or grant that fails 6.2, 6.3 or 10.3 | report |
+| 16 | `beyondCutoff` | uint: the cut-off | A batch of a removed device above its cut-off | drop the batch |
+| 17 | `snapshotRequired` | bytes16: current snapshot id | Batches asked for were deleted | fix: take the snapshot (8.4) |
+| 18 | `snapshotConflict` | bytes16 \| null: current snapshot id | `previous` is not the current snapshot | drop this snapshot |
+| 19 | `notFound` | null | No such blob | report for that blob |
+| 20 | `tooLarge` | uint: the limit | Over a limit of section 14 | report for that item |
+| 21 | `rateLimited` | uint: milliseconds | Too many requests, or more device list entries than 6.7 allows | retry after at least the value |
+| 22 | `quotaExceeded` | null | The database's quota is used up | report |
+| 23 | `unavailable` | uint: milliseconds | The relay cannot serve now | retry after at least the value |
+| 24 | `internal` | null | A fault in the relay | retry |
+| 25 | `sessionExpired` | null | The session is over (in `goodbye`) | login |
+| 26 | `slotTaken` | null | A mailbox slot holds other bytes | report: pairing failed |
+| 27 | `addressMismatch` | null | A blob's SHA-256 is not its address | retry once, then report |
+| 28 | `badSignature` | null | An entry's, snapshot's or other object's signature does not check (6.2) | report |
+| 29 | `unsupportedSuite` | uint: the highest suite served | An entry, grant or batch of a suite the receiver does not know ([ADR 0011](../decisions/0011-encryption.md)) | report: update the app |
+
+Messages carry no text: what a device shows is the app's choice, from the code and the data of section 15.
+
+## 14. Limits
+
+These limits stop memory exhaustion and abuse. A relay MAY set lower ones for uploads and returns its own in `tooLarge`; devices MUST accept the sizes given here.
+
+| Item | Limit |
+|---|---|
+| A transaction's canonical encoding | 4 MiB (4,194,304 bytes); the core refuses a larger transaction when it is written, whether or not sync is on (section 17) |
+| A sealed batch | 5 MiB (5,242,880 bytes) |
+| A message | 6 MiB (6,291,456 bytes); a WebSocket message above it closes the connection with code 1009 |
+| `maxBytes` in `fetchBatches` | at most 4 MiB; at least one batch is returned, so a reply stays under a message's limit |
+| Entries or grants in one `entries` or `grants` reply | 4 MiB, then `more` |
+| Parents of an entry | 256 |
+| Device list entries | 100 a day per device, 10,000 per database (6.7) |
+| Entries kept aside for missing parents | 4,096 per database (6.2) |
+| Batches in one `putBatches` | 256 |
+| Entries in one `appendEntries` | 64, each at most 64 KiB; grants at most 256 |
+| `heads` and `want` in `fetchEntries` | 64 each |
+| Sync ids in one `login` | 1 for a device; 256 for the identity |
+| A report | 64 KiB |
+| A mailbox slot | 16 KiB; 10 minutes |
+| Requests waiting for replies on one connection | 32; more get `rateLimited` |
+| Logins | 10 a minute per IP address |
+| Mailbox requests | 60 a minute per IP address |
+| Batches stored | 50 a second per device, bursts of 500 |
+| Blobs | as the attachments spec sets; snapshots up to the operator's quota |
+| A retry time in `goodbye` or an error | at most 24 hours; a device treats a larger value as 24 hours |
+
+## 15. Sync status for the app
+
+CairnDB is a library: it returns the status as data and emits an event when it changes, and the app decides what, if anything, to show ([ADR 0012](../decisions/0012-sync-protocol.md) decision 9). Names are API-neutral; each binding spells them in its language's style.
+
+**Per database:**
+
+| Field | Holds |
+|---|---|
+| `state` | `off`, `joining`, `connecting`, `syncing`, `upToDate`, `waiting` (backoff or no network), `stopped` |
+| `pendingUp` | Own transactions not yet acknowledged by the relay or store |
+| `pendingDown` | Batches the relay announced that are not yet held |
+| `waitingFor` | Transactions held back, with the device ids they wait for (7.6) |
+| `lastExchange` | Time of the last exchange that succeeded |
+| `error` | The last error: its name (section 13), and when the device will try again, if it will |
+| `notices` | The list below, each with its data, until the app clears it |
+| `devices` | The list below |
+
+**Each device of the list:** its fingerprint; its device ids; whether it is this device; `current` or `removed`; the entries that added it and who signed them; for a removed device, the removal's time as its remover's report gave it and the devices it added that stay current; the time and schema version of its latest report; `blocksCompaction` if it is current and has no settled report.
+
+**Notices:**
+
+| Notice | Data | Means |
+|---|---|---|
+| `removed` | the removing device | This device was removed; sync for the database stops |
+| `needsReset` | — | No device is current; only the recovery words can go on (7.8) |
+| `resetAdvised` | the removals not trusted, the disputed device ids | Devices removed each other, or a device signed two histories; some writes stay set aside until a reset settles it (6.4 step 9) |
+| `reinstated` | the reset | A reset kept this device after it had been removed; sync goes on (7.8) |
+| `batchConflict` | device id, batch number | The relay holds another device's bytes under this device's batch number (7.5) |
+| `equivocation` | device id, batch number | A device's keys signed two different batches (6.6, 7.5); writes beyond the point were set aside |
+| `forkSuspected` | the report's device | The relay seems to show this device another history (6.8, 8.1) |
+| `quarantined` | how many transactions, why (`removed`, `late`, `schemaMismatch`, `invalidValue`) | Writes were set aside, as storage.md section 5.7 says |
+| `invalidEntry` | the entry's hash | A device list entry failed its checks |
+| `unsupportedVersion` | — | Another device uses a newer protocol or entry kind; this app needs updating |
+
+**Helpers** the app calls: start, pause and stop sync; `flushSync` (end the batching window now); `syncNow` (exchange now); make a pairing code and read one (section 9); the comparison code and confirming it; remove a device; reset with the recovery words. Each returns data or an error; none decides what the person sees.
+
+## 16. Options
+
+Every trade-off is an option with a default ([ADR 0012](../decisions/0012-sync-protocol.md) decision 10). Names are API-neutral.
+
+| Option | Values | Default |
+|---|---|---|
+| `sync` | `on`, `off`, per database; `pause` and `resume` at any time | `off` |
+| Per collection | a local-only collection never syncs ([data-model.md section 3.1](data-model.md#31-local-only-collections)) | synced |
+| `relay` or `store` | a relay origin, or an object store (section 11) | none: the app gives one to turn sync on |
+| `when` | `live`, `interval`, `manual` | `live` |
+| `interval` | milliseconds between exchanges with a store, over HTTPS, or in `interval` mode | 30,000 |
+| `batchWindow` | milliseconds, 0 or more (0: every transaction is its own batch) | 2,000 |
+| `maxBatchBytes` | bytes of canonical encodings per batch, from 64 KiB to 4 MiB | 1 MiB |
+| `catchUpMemory` | bytes of fetched batches held while waiting (7.6), at least 8 MiB | 64 MiB |
+| `reportInterval` | milliseconds, at least 10,000 | 60,000 |
+| `compaction` | `on`, `off` | `on` |
+| `connection` | `shared` (one per relay), `perDatabase` | `shared` |
+
+Relay operator settings (not app options): its public origin (7.1), admission policy, quotas, the snapshot grace period (default 30 days), the race window (default 10 minutes, 6.7), device list entry limits (6.7), rate limits below section 14's, allowed origins for browsers (CORS).
+
+**Safety floors, not options:** sealing and signing (encryption.md); every check of sections 6 to 10 on receipt; no gaps and the order of section 7; a sealed batch sent only as the same bytes; the device list rules of section 6; the relay's refusals.
+
+## 17. Changes needed elsewhere
+
+`spec/storage.md`, `spec/encryption.md`, `spec/data-model.md`, [`decisions/0011-encryption.md`](../decisions/0011-encryption.md) and [`spec/threat-model.md`](threat-model.md) are being edited in parallel or are not part of this change. Once both changes are in, they need these additions so that the specs agree.
+
+**encryption.md**
+
+1. New signature labels: `"cairndb/s1/device-list"` (6.1), `"cairndb/s1/login"` (7.1), `"cairndb/s1/report"` (8.1), `"cairndb/s1/snapshot"` (8.4).
+2. New `derive` labels: `report-key` (context sync id || epoch), `snapshot-key` (sync id || epoch || snapshot id), `pairing-mailbox` and `pairing-mac` (no context; the key is the pairing secret). Labelled hashes `device-id` (6.1), `pairing-commit` and `pairing-code` (section 9).
+3. Object kind byte `0x03` for reports (8.1), beside `0x01` batches and `0x02` grants.
+4. Grants (section 8.3): a grant of an earlier epoch is also valid when its maker was current at the entry that added the recipient, or is current when it answers a report's `missing` (6.5). Two epoch entries can start the same epoch number on two branches of a fork (6.5): a grant is checked against the key check value of either; a batch's epoch number may have two keys, tried in turn, the committed seal deciding.
+5. Section 13's list of what is left to other specs: the device list, pairing and the wire format are now in this document.
+
+**storage.md** (section 15.1, tables for sync; section 4.5)
+
+6. `cairn_grants` keyed by epoch and key check value, not epoch alone (two keys for one epoch number, 6.5).
+7. Per database sync state: the relay or store, whether sync is on, the batch vector and the fetched vector (section 2), and per device the latest report and the latest settled one (8.1); this device's report sequence, also kept in the record outside the database file.
+8. Own sealed batches kept until acknowledged, as the bytes sent (7.5), with an acknowledged flag.
+9. Quarantine reasons `removed` (6.6) and `late` (8.4) beside `schemaMismatch`, `invalidValue` and `dependent`; quarantines for `removed` are taken back in when a cut-off allows (6.6).
+10. A **transaction size limit** of 4 MiB of canonical encoding, checked when the app writes, whether or not sync is on, so that every transaction can later be sent (section 14).
+11. Section 5.5's "telling the device that made them is the sync protocol's job": now done by reports (8.1, `refused`).
+12. Section 15's "removing log entries": stability is defined in 8.2 and compaction stops at a snapshot's frontier (8.3); storage.md defines which entries a device may remove and the snapshot content (8.3, 8.4), including whole lives, folded counters and what is kept of each batch.
+13. Section 4.5: in a database that syncs, a copy makes new device keys and adds itself (7.9) instead of only taking a new device id; a device added to a synced database takes the device id derived from its keys (6.1).
+
+**data-model.md** (section 10, errors)
+
+14. New errors for the app: `databaseNotEmpty` (joining with data, 7.3), `transactionTooLarge` (over 4 MiB, section 14; or `invalidValue` with a hint, if preferred), `deviceRemoved` (a sync call on a removed device), `pairingFailed` (a mailbox slot taken, a MAC or commitment that fails, a code not confirmed, or 10 minutes passed), `needsReset`.
+
+**ADR 0011** (as an amendment, once accepted)
+
+15. Decision 4.3: device keys are made per database (ADR 0012 decision 3); the device's signing keys also sign its logins, where decision 4.2 foresaw separate keys.
+16. Decision 4.5: the pairing code is made by the existing device and read by the new one; the new device's keys, too large for a QR code, travel through the mailbox under a MAC (scanned codes) or a commitment and comparison code (typed codes); grants need no extra tag, since the new device checks the signed `addDevice` (section 9).
+17. Decision 5.3: the merge of concurrent entries is defined in section 6.4; a removal and its rotation are one entry; a device leaving by itself does not rotate; a reset restates the list and may keep devices removed before.
+18. Decision 4.2: grants are not part of an entry's authorization; a rotation whose grants have not arrived still counts, and a device that lacks the current key rotates (6.5), instead of refusing the rotation.
+
+**threat-model.md**
+
+19. Section 5.1: the relay can link the databases of one identity (each list's `create` names it) and the databases that share a connection; device keys are per database.
+20. Section 5.2: the relay can hold back reports, which hides forks and stops compaction. A thief, or a removed device that still reaches a relay that does not refuse it or the app's storage, can remove the person's devices and set their writes aside until a reset with the recovery words, which restores them; it keeps no device of its own past that reset.
+21. Section 5.3: a current device can publish a snapshot beyond what is stable, which sets aside other devices' concurrent writes as late, even after it is removed (8.4).
+22. Section 4, claim 3: forks of the device list are noticed when devices read each other's reports (6.8).
+23. With the developer's own storage, removed devices are not refused, and can delete objects (11.4).
+24. If the app keeps the recovery root on a device (encryption.md section 11), a thief who takes that device can reset the list whenever it likes, until the person resets with new words.
+
+**Other**
+
+25. ADR 0009 gets a note pointing to ADR 0012 for when entries become removable.
+26. `spec/README.md` and `spec/vectors/README.md` list this document and its vectors (done in this change).
+
+## 18. Left to later phases
+
+- **Bringing devices back to one schema** after quarantines for `schemaMismatch` or `invalidValue`: reports carry each device's schema version and quarantine count, and the app gets them; deciding what happens to quarantined transactions is left to a later decision.
+- **Attachments:** their sync (when content is uploaded and fetched, merging of a record's attachments) belongs to the attachments spec; this document gives only the blob endpoints.
+- **Backups** made by CairnDB.
+- **Direct sync** (phase 3): the same objects between devices, with the receiving checks.
+- **Members and roles** (phase 4): device list kinds 8 to 31.
+- **A suite change** (kind 7).
+- **Pushing small batches inline** with `heads`, to save a round trip.
+
+## 19. Test vectors
+
+Vectors are under [`vectors/sync/`](vectors/sync/), in the format of [`vectors/sync/README.md`](vectors/sync/README.md):
+
+| Vectors | Test |
+|---|---|
+| `message-001` to `message-006` | Every message type's encoding, and encodings a receiver refuses (section 5) |
+| `entry-001` | Device list entry encodings and hashes (6.1) |
+| `devicelist-001` to `devicelist-016` | The state of a set of entries: current and removed devices, void and superseded entries, trusted and disputed cut-offs, epoch, rotation and reset needed or advised (6.2 to 6.5) |
+| `relay-001`, `relay-002` | The relay's results for batches and entries, the race window included (6.7, 10.2) |
+| `stability-001` to `stability-003` | Stable batches from reports (8.2) |
+| `report-001` | A report's header, content, signed message and plaintext (8.1) |
+| `pairing-001`, `pairing-002` | Pairing derivations, MACs, commitments and the comparison code (section 9) |
+| `storage-001` | Object keys in the developer's storage (11.2) |
+
+Signatures in these vectors are placeholders: encryption.md's vectors test signing. A runner treats every signature as valid and uses the hashes the vectors give.
+
+## 20. Checklist for implementations
+
+- Messages and entries in deterministic CBOR, with fixed field counts, refused otherwise (sections 2, 5).
+- The device list's state computed from the set of entries by the steps of 6.4, with the epoch rule of 6.5; nothing decided by arrival order on devices.
+- Entries checked on receipt (6.2); the relay also refuses entries of devices removed since, except removals within the race window, and limits entries (6.7).
+- Cut-offs only from trusted removal points, the lowest counting; a reset restates the list (6.4, 6.6).
+- Batches sealed once and sent as the same bytes; entries before batches; ids in order (7.5).
+- Taking in transaction by transaction across fetched batches (7.6); the batch vector moves only past processed batches, the fetched vector past stored ones.
+- Cut-offs checked by hash; equivocation kept as proof (6.6).
+- No new batch while the list needs a rotation (6.5).
+- Joining only with an empty database, and writing only after the first catch-up (7.3).
+- Reports signed, after flushing; stability only from settled reports whose heads are held (8.1, 8.2).
+- Compaction only up to a valid snapshot's frontier; late transactions quarantined by every device (8.3, 8.4).
+- A copy makes new keys (7.9); a device login opens one database (7.1).
+- The relay's results in the order of 10.2; nothing announced before it is committed (10.1).
+- With the developer's storage, content-named keys, and every check made by devices (section 11).
+- Status and notices returned as data; no screen, no automatic removal (section 15).

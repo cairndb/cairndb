@@ -1,0 +1,44 @@
+{
+  "id": "stability-003",
+  "description": "A removed device's batches up to its cut-off are not yet held by every current device: nothing is stable.",
+  "spec": [
+    "sync.md#82-stability"
+  ],
+  "kind": "stability",
+  "current": [
+    "A",
+    "B"
+  ],
+  "ownIds": {
+    "A": [
+      "a1"
+    ],
+    "B": [
+      "b1"
+    ]
+  },
+  "removedCutoffs": {
+    "x1": 4
+  },
+  "reports": {
+    "A": [
+      {
+        "a1": 2,
+        "b1": 2,
+        "x1": 4
+      }
+    ],
+    "B": [
+      {
+        "a1": 2,
+        "b1": 2,
+        "x1": 3
+      }
+    ]
+  },
+  "expect": {
+    "a1": 0,
+    "b1": 0,
+    "x1": 0
+  }
+}

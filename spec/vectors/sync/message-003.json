@@ -1,0 +1,180 @@
+{
+  "id": "message-003",
+  "description": "Batch messages: putBatches, results, fetchBatches, batches, getHeads, heads (as a reply and as a push).",
+  "spec": [
+    "sync.md#5-messages",
+    "sync.md#74-learning-what-is-new"
+  ],
+  "kind": "messages",
+  "cases": [
+    {
+      "name": "putBatches",
+      "fields": [
+        "type",
+        "requestId",
+        "syncId",
+        "batches"
+      ],
+      "value": [
+        20,
+        14,
+        "4d89bf2a8f32d8fc04f59706cdd2e24c",
+        [
+          "0100014d89bf2a8f32d8fc04f59706cdd2e24c8fa9b6bd0bd547e7af783b37ee1bcf7700000000000000010000000192378145b236de06b2e4b0c87ef5532b8d0160762560eee950b1a80f0addd1894df32e7f3b80b845c4c887b4f86700f806fd1caf4f5011e1d0bc08787404f9f941a90a626e4ee5703c9582f3e2a1dd40463b7aef26d98f7d7de26b8b2079beba561a6a25",
+          "0100014d89bf2a8f32d8fc04f59706cdd2e24c8fa9b6bd0bd547e7af783b37ee1bcf7700000000000000020000000183fc493af7f7b826e109f52a39a2715151072793a2030e025265ce5696b06ccf7a3ae8487d9a34c1e7bfee6ea3680ed579b2bee72015d44f45b62778a4c4f3f9398d6ac93f1c2a7281660bac9e6dd2e2b6284727a798f8673243a42bf9e6097bd21d447b"
+        ]
+      ],
+      "diagnostic": "[20, 14, h'4d89bf2a8f32d8fc04f59706cdd2e24c', [h'0100014d89bf2a8f32d8fc04f59706cdd2e24c8fa9b6bd0bd547e7af783b37ee1bcf7700000000000000010000000192378145b236de06b2e4b0c87ef5532b8d0160762560eee950b1a80f0addd1894df32e7f3b80b845c4c887b4f86700f806fd1caf4f5011e1d0bc08787404f9f941a90a626e4ee5703c9582f3e2a1dd40463b7aef26d98f7d7de26b8b2079beba561a6a25', h'0100014d89bf2a8f32d8fc04f59706cdd2e24c8fa9b6bd0bd547e7af783b37ee1bcf7700000000000000020000000183fc493af7f7b826e109f52a39a2715151072793a2030e025265ce5696b06ccf7a3ae8487d9a34c1e7bfee6ea3680ed579b2bee72015d44f45b62778a4c4f3f9398d6ac93f1c2a7281660bac9e6dd2e2b6284727a798f8673243a42bf9e6097bd21d447b']]",
+      "cbor": "84140e504d89bf2a8f32d8fc04f59706cdd2e24c8258930100014d89bf2a8f32d8fc04f59706cdd2e24c8fa9b6bd0bd547e7af783b37ee1bcf7700000000000000010000000192378145b236de06b2e4b0c87ef5532b8d0160762560eee950b1a80f0addd1894df32e7f3b80b845c4c887b4f86700f806fd1caf4f5011e1d0bc08787404f9f941a90a626e4ee5703c9582f3e2a1dd40463b7aef26d98f7d7de26b8b2079beba561a6a2558930100014d89bf2a8f32d8fc04f59706cdd2e24c8fa9b6bd0bd547e7af783b37ee1bcf7700000000000000020000000183fc493af7f7b826e109f52a39a2715151072793a2030e025265ce5696b06ccf7a3ae8487d9a34c1e7bfee6ea3680ed579b2bee72015d44f45b62778a4c4f3f9398d6ac93f1c2a7281660bac9e6dd2e2b6284727a798f8673243a42bf9e6097bd21d447b"
+    },
+    {
+      "name": "results",
+      "fields": [
+        "type",
+        "requestId",
+        "results"
+      ],
+      "value": [
+        12,
+        14,
+        [
+          [
+            0,
+            0
+          ],
+          [
+            10,
+            1
+          ]
+        ]
+      ],
+      "note": "the second batch got gap, expected number 1",
+      "diagnostic": "[12, 14, [[0, 0], [10, 1]]]",
+      "cbor": "830c0e82820000820a01"
+    },
+    {
+      "name": "fetchBatches",
+      "fields": [
+        "type",
+        "requestId",
+        "syncId",
+        "since",
+        "maxBytes"
+      ],
+      "value": [
+        22,
+        15,
+        "4d89bf2a8f32d8fc04f59706cdd2e24c",
+        {
+          "8fa9b6bd0bd547e7af783b37ee1bcf77": 0,
+          "b412748fc6dcbe56b3c7215e6e33a4d7": 3
+        },
+        4194304
+      ],
+      "diagnostic": "[22, 15, h'4d89bf2a8f32d8fc04f59706cdd2e24c', {h'8fa9b6bd0bd547e7af783b37ee1bcf77': 0, h'b412748fc6dcbe56b3c7215e6e33a4d7': 3}, 4194304]",
+      "cbor": "85160f504d89bf2a8f32d8fc04f59706cdd2e24ca2508fa9b6bd0bd547e7af783b37ee1bcf770050b412748fc6dcbe56b3c7215e6e33a4d7031a00400000"
+    },
+    {
+      "name": "batches",
+      "fields": [
+        "type",
+        "requestId",
+        "syncId",
+        "batches",
+        "more"
+      ],
+      "value": [
+        23,
+        15,
+        "4d89bf2a8f32d8fc04f59706cdd2e24c",
+        [
+          "0100014d89bf2a8f32d8fc04f59706cdd2e24c8fa9b6bd0bd547e7af783b37ee1bcf7700000000000000010000000192378145b236de06b2e4b0c87ef5532b8d0160762560eee950b1a80f0addd1894df32e7f3b80b845c4c887b4f86700f806fd1caf4f5011e1d0bc08787404f9f941a90a626e4ee5703c9582f3e2a1dd40463b7aef26d98f7d7de26b8b2079beba561a6a25"
+        ],
+        true
+      ],
+      "diagnostic": "[23, 15, h'4d89bf2a8f32d8fc04f59706cdd2e24c', [h'0100014d89bf2a8f32d8fc04f59706cdd2e24c8fa9b6bd0bd547e7af783b37ee1bcf7700000000000000010000000192378145b236de06b2e4b0c87ef5532b8d0160762560eee950b1a80f0addd1894df32e7f3b80b845c4c887b4f86700f806fd1caf4f5011e1d0bc08787404f9f941a90a626e4ee5703c9582f3e2a1dd40463b7aef26d98f7d7de26b8b2079beba561a6a25'], true]",
+      "cbor": "85170f504d89bf2a8f32d8fc04f59706cdd2e24c8158930100014d89bf2a8f32d8fc04f59706cdd2e24c8fa9b6bd0bd547e7af783b37ee1bcf7700000000000000010000000192378145b236de06b2e4b0c87ef5532b8d0160762560eee950b1a80f0addd1894df32e7f3b80b845c4c887b4f86700f806fd1caf4f5011e1d0bc08787404f9f941a90a626e4ee5703c9582f3e2a1dd40463b7aef26d98f7d7de26b8b2079beba561a6a25f5"
+    },
+    {
+      "name": "getHeads",
+      "fields": [
+        "type",
+        "requestId",
+        "syncIds"
+      ],
+      "value": [
+        24,
+        16,
+        [
+          "4d89bf2a8f32d8fc04f59706cdd2e24c",
+          "cde16611bdd50db3e71491dabb00d314"
+        ]
+      ],
+      "diagnostic": "[24, 16, [h'4d89bf2a8f32d8fc04f59706cdd2e24c', h'cde16611bdd50db3e71491dabb00d314']]",
+      "cbor": "8318181082504d89bf2a8f32d8fc04f59706cdd2e24c50cde16611bdd50db3e71491dabb00d314"
+    },
+    {
+      "name": "heads",
+      "fields": [
+        "type",
+        "requestId",
+        "databases"
+      ],
+      "value": [
+        25,
+        16,
+        [
+          [
+            "4d89bf2a8f32d8fc04f59706cdd2e24c",
+            {
+              "8fa9b6bd0bd547e7af783b37ee1bcf77": 2,
+              "b412748fc6dcbe56b3c7215e6e33a4d7": 0
+            },
+            [
+              "f2266bcd09064ad8f44c352c8ca4dea61df5b85124b19f326e1fb6ee7f7e167b"
+            ],
+            3,
+            null
+          ],
+          [
+            "cde16611bdd50db3e71491dabb00d314",
+            {},
+            [],
+            0,
+            "8a9bcac6763316f2740bbe4fbbb59681"
+          ]
+        ]
+      ],
+      "diagnostic": "[25, 16, [[h'4d89bf2a8f32d8fc04f59706cdd2e24c', {h'8fa9b6bd0bd547e7af783b37ee1bcf77': 2, h'b412748fc6dcbe56b3c7215e6e33a4d7': 0}, [h'f2266bcd09064ad8f44c352c8ca4dea61df5b85124b19f326e1fb6ee7f7e167b'], 3, null], [h'cde16611bdd50db3e71491dabb00d314', {}, [], 0, h'8a9bcac6763316f2740bbe4fbbb59681']]]",
+      "cbor": "831819108285504d89bf2a8f32d8fc04f59706cdd2e24ca2508fa9b6bd0bd547e7af783b37ee1bcf770250b412748fc6dcbe56b3c7215e6e33a4d700815820f2266bcd09064ad8f44c352c8ca4dea61df5b85124b19f326e1fb6ee7f7e167b03f68550cde16611bdd50db3e71491dabb00d314a08000508a9bcac6763316f2740bbe4fbbb59681"
+    },
+    {
+      "name": "heads",
+      "fields": [
+        "type",
+        "requestId",
+        "databases"
+      ],
+      "value": [
+        25,
+        0,
+        [
+          [
+            "4d89bf2a8f32d8fc04f59706cdd2e24c",
+            {
+              "8fa9b6bd0bd547e7af783b37ee1bcf77": 3
+            },
+            [
+              "f2266bcd09064ad8f44c352c8ca4dea61df5b85124b19f326e1fb6ee7f7e167b"
+            ],
+            4,
+            null
+          ]
+        ]
+      ],
+      "note": "a push",
+      "diagnostic": "[25, 0, [[h'4d89bf2a8f32d8fc04f59706cdd2e24c', {h'8fa9b6bd0bd547e7af783b37ee1bcf77': 3}, [h'f2266bcd09064ad8f44c352c8ca4dea61df5b85124b19f326e1fb6ee7f7e167b'], 4, null]]]",
+      "cbor": "831819008185504d89bf2a8f32d8fc04f59706cdd2e24ca1508fa9b6bd0bd547e7af783b37ee1bcf7703815820f2266bcd09064ad8f44c352c8ca4dea61df5b85124b19f326e1fb6ee7f7e167b04f6"
+    }
+  ]
+}

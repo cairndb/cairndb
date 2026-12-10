@@ -1,0 +1,217 @@
+{
+  "id": "relay-002",
+  "description": "Entries sent to a relay one by one: what it stores and what it refuses (an entry of a device removed meanwhile, an unknown parent, a wrong epoch), and a removal by a device removed meanwhile that arrives within the race window.",
+  "spec": [
+    "sync.md#62-checking-an-entry-on-receipt",
+    "sync.md#67-what-the-relay-stores"
+  ],
+  "kind": "relayEntries",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "d932aa00d1d13a7c192df78647aeab14016ea127f574e48cb23e49e1f2b7c8e8",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "P",
+      "ids": [
+        "p1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "17541cb634915768d849e7d75445be5938e4230da493a637ea29fd0bef7abcf6",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "T",
+      "ids": [
+        "t1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "58a7c76b1f079d3572e53055c193710d23e1b7762632184d3e55bba99088c520",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "Q",
+      "ids": [
+        "q1"
+      ]
+    },
+    {
+      "name": "e4",
+      "hash": "9da8f2922554dbbafdec58afa369f9a68d2fef55ef85abd715477324b13d13b4",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "P",
+      "kind": "removeDevice",
+      "device": "T",
+      "cutoffs": {
+        "t1": [
+          2,
+          "hash t1#2"
+        ]
+      },
+      "epoch": 2
+    },
+    {
+      "name": "e5",
+      "hash": "7f5fd9e28484a9f8ab46d8cbb4ccbe5aa90052e9197a85001e15f8f4361659af",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "T",
+      "kind": "addDevice",
+      "device": "T2",
+      "ids": [
+        "t2"
+      ]
+    },
+    {
+      "name": "e6",
+      "hash": "0f317dbb9ac2701725fa97d508ebd5b7db0905a2242ff00ddd1d143eae4dbe7c",
+      "number": 5,
+      "parents": [
+        "e4"
+      ],
+      "signer": "identity",
+      "kind": "addDevice",
+      "device": "N",
+      "ids": [
+        "n1"
+      ]
+    },
+    {
+      "name": "e7",
+      "hash": "e2d8561902787024e72ff18ffc4830e44bb32018dfbc797f9955ae0ccee80504",
+      "number": 2,
+      "parents": [
+        "x"
+      ],
+      "signer": "Q",
+      "kind": "rotate",
+      "epoch": 2
+    },
+    {
+      "name": "e8",
+      "hash": "84fa9cdcdd011c27417fe22f088f5c013a3f0f9c5384a98181f7aa53d8acc174",
+      "number": 6,
+      "parents": [
+        "e6"
+      ],
+      "signer": "Q",
+      "kind": "rotate",
+      "epoch": 9
+    },
+    {
+      "name": "e9",
+      "hash": "b9526db67aea48abef29143c715d43d1e0e632f891b66635411f13f319fb5544",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "T",
+      "kind": "removeDevice",
+      "device": "Q",
+      "cutoffs": {
+        "q1": [
+          0,
+          null
+        ]
+      },
+      "epoch": 2
+    },
+    {
+      "name": "e10",
+      "hash": "a4cad4dcf4dba1c6965ebee5480856d240cc41701b8225aeef811c087ea1cead",
+      "number": 6,
+      "parents": [
+        "e6"
+      ],
+      "signer": "Q",
+      "kind": "rotate",
+      "epoch": 3
+    },
+    {
+      "name": "e11",
+      "hash": "a22fcc735e32e4742ea356c8204513346a7be78233c9aa647093d5519a6b1480",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "T",
+      "kind": "removeDevice",
+      "device": "P",
+      "cutoffs": {
+        "p1": [
+          5,
+          "hash p1#5"
+        ]
+      },
+      "epoch": 2
+    }
+  ],
+  "missing": [
+    "x"
+  ],
+  "steps": [
+    {
+      "entry": "e1",
+      "expect": "stored"
+    },
+    {
+      "entry": "e2",
+      "expect": "stored"
+    },
+    {
+      "entry": "e3",
+      "expect": "stored"
+    },
+    {
+      "entry": "e4",
+      "expect": "stored"
+    },
+    {
+      "entry": "e5",
+      "expect": "removed"
+    },
+    {
+      "entry": "e6",
+      "expect": "stored"
+    },
+    {
+      "entry": "e7",
+      "expect": "unknownParent"
+    },
+    {
+      "entry": "e8",
+      "expect": "invalidEntry"
+    },
+    {
+      "entry": "e9",
+      "expect": "removed"
+    },
+    {
+      "entry": "e10",
+      "expect": "stored"
+    },
+    {
+      "entry": "e11",
+      "expect": "stored",
+      "withinRaceWindow": true
+    }
+  ]
+}

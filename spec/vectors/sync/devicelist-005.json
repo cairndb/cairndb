@@ -1,0 +1,267 @@
+{
+  "id": "devicelist-005",
+  "description": "A thief's device T, removed by P, adds T2 unseen, and T2 removes Q: T2 is removed with T, and its removal of Q still counts, but its cut-off is not trusted, so a reset is advised; P rotates.",
+  "spec": [
+    "sync.md#64-the-state-of-a-set-of-entries",
+    "sync.md#65-epochs"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "33cc4f83fb9018d84d5b13a87a3c9818ae03cb218408a54d530e6fc16dc108ac",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "P",
+      "ids": [
+        "p1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "90588c7a3a48253f84165dea9292eb81e2884386fd97b868c8cc42cc54ff2691",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "T",
+      "ids": [
+        "t1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "71d5e60a4b1c9863f85c1b281d1422b757538b5f6717b960796bd4281ca3fdb4",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "Q",
+      "ids": [
+        "q1"
+      ]
+    },
+    {
+      "name": "e4",
+      "hash": "3c4f3995865d8a2ff15108dc372abe42ed51f7d9bd3d499d8a7af388f820e663",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "P",
+      "kind": "removeDevice",
+      "device": "T",
+      "cutoffs": {
+        "t1": [
+          3,
+          "hash t1#3"
+        ]
+      },
+      "epoch": 2
+    },
+    {
+      "name": "e5",
+      "hash": "54ea3ea040be7eae16ef3b6a6058a335c3a515b626b6acdfc0c6664a8599b331",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "T",
+      "kind": "addDevice",
+      "device": "T2",
+      "ids": [
+        "t2"
+      ]
+    },
+    {
+      "name": "e6",
+      "hash": "3643239e9f4c6b3da0c57e722a65371aa100cce91b18847ec5629ecba4ac3973",
+      "number": 5,
+      "parents": [
+        "e5"
+      ],
+      "signer": "T2",
+      "kind": "removeDevice",
+      "device": "Q",
+      "cutoffs": {
+        "q1": [
+          1,
+          "hash q1#1"
+        ]
+      },
+      "epoch": 2
+    },
+    {
+      "name": "e7",
+      "hash": "49344c0f471bd025a0d84f9d02e367488eaf058ba8dfd2acef260abdcf7190cc",
+      "number": 6,
+      "parents": [
+        "e4",
+        "e6"
+      ],
+      "signer": "P",
+      "kind": "rotate",
+      "epoch": 3
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2",
+        "e3",
+        "e4"
+      ],
+      "expect": {
+        "current": [
+          "P",
+          "Q"
+        ],
+        "removed": [
+          "T"
+        ],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ],
+          "Q": [
+            "q1"
+          ]
+        },
+        "cutoffs": {
+          "t1": [
+            3,
+            "hash t1#3"
+          ]
+        },
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 2,
+          "entry": "e4"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e4"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e5",
+        "e6"
+      ],
+      "expect": {
+        "current": [
+          "P"
+        ],
+        "removed": [
+          "Q",
+          "T",
+          "T2"
+        ],
+        "void": [
+          "e5"
+        ],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ]
+        },
+        "cutoffs": {
+          "q1": [
+            0,
+            null
+          ],
+          "t1": [
+            3,
+            "hash t1#3"
+          ],
+          "t2": [
+            0,
+            null
+          ]
+        },
+        "superseded": [],
+        "untrusted": [
+          "e6"
+        ],
+        "epoch": null,
+        "needsRotation": true,
+        "needsReset": false,
+        "resetAdvised": true,
+        "addedByRemoved": {},
+        "heads": [
+          "e6",
+          "e4"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e7"
+      ],
+      "expect": {
+        "current": [
+          "P"
+        ],
+        "removed": [
+          "Q",
+          "T",
+          "T2"
+        ],
+        "void": [
+          "e5"
+        ],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ]
+        },
+        "cutoffs": {
+          "q1": [
+            0,
+            null
+          ],
+          "t1": [
+            3,
+            "hash t1#3"
+          ],
+          "t2": [
+            0,
+            null
+          ]
+        },
+        "superseded": [],
+        "untrusted": [
+          "e6"
+        ],
+        "epoch": {
+          "number": 3,
+          "entry": "e7"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": true,
+        "addedByRemoved": {},
+        "heads": [
+          "e7"
+        ]
+      }
+    }
+  ]
+}

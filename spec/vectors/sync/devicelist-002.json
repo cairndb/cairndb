@@ -1,0 +1,172 @@
+{
+  "id": "devicelist-002",
+  "description": "Two devices add a device each while offline: the list forks and both stay; a later entry has both heads as parents.",
+  "spec": [
+    "sync.md#64-the-state-of-a-set-of-entries",
+    "sync.md#65-epochs"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "02d5d6ece4249d99bf9e5550c5191bcd4a7397e5172f80175ebe286397ad8da7",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "A",
+      "ids": [
+        "a1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "db2d09bf76694b61f9782d2562bd4136994d1a639383913eb9769c338b5075b3",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "A",
+      "kind": "addDevice",
+      "device": "B",
+      "ids": [
+        "b1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "59b9771b119a3361956d5dc6df0eed99b7cbf32bdee019cd3e14a021aca00a2a",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "A",
+      "kind": "addDevice",
+      "device": "C",
+      "ids": [
+        "c1"
+      ]
+    },
+    {
+      "name": "e4",
+      "hash": "6c6238e752c7e5c731c42be2428cd2006069dbfda817490acf4f2c316c470bd7",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "B",
+      "kind": "addDevice",
+      "device": "D",
+      "ids": [
+        "d1"
+      ]
+    },
+    {
+      "name": "e5",
+      "hash": "d23933c30e1162a1f371219f564153ba6f2414c6bb318d919c930778b4bef6ea",
+      "number": 4,
+      "parents": [
+        "e3",
+        "e4"
+      ],
+      "signer": "C",
+      "kind": "rotate",
+      "epoch": 2
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2",
+        "e3",
+        "e4"
+      ],
+      "expect": {
+        "current": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "removed": [],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "A": [
+            "a1"
+          ],
+          "B": [
+            "b1"
+          ],
+          "C": [
+            "c1"
+          ],
+          "D": [
+            "d1"
+          ]
+        },
+        "cutoffs": {},
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 1,
+          "entry": "e1"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e3",
+          "e4"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e5"
+      ],
+      "expect": {
+        "current": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "removed": [],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "A": [
+            "a1"
+          ],
+          "B": [
+            "b1"
+          ],
+          "C": [
+            "c1"
+          ],
+          "D": [
+            "d1"
+          ]
+        },
+        "cutoffs": {},
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 2,
+          "entry": "e5"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e5"
+        ]
+      }
+    }
+  ]
+}

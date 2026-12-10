@@ -1,0 +1,86 @@
+{
+  "id": "message-006",
+  "description": "Encodings a receiver MUST refuse as malformed.",
+  "spec": [
+    "sync.md#2-terms-and-conventions",
+    "sync.md#51-form"
+  ],
+  "kind": "invalidMessages",
+  "cases": [
+    {
+      "cbor": "8218621801",
+      "error": "malformed",
+      "why": "request id 1 written in two bytes"
+    },
+    {
+      "cbor": "9f186201ff",
+      "error": "malformed",
+      "why": "an array of indefinite length"
+    },
+    {
+      "cbor": "851601504d89bf2a8f32d8fc04f59706cdd2e24ca250b412748fc6dcbe56b3c7215e6e33a4d702508fa9b6bd0bd547e7af783b37ee1bcf77011864",
+      "error": "malformed",
+      "why": "map keys out of order"
+    },
+    {
+      "cbor": "851601504d89bf2a8f32d8fc04f59706cdd2e24ca2508fa9b6bd0bd547e7af783b37ee1bcf7701508fa9b6bd0bd547e7af783b37ee1bcf77011864",
+      "error": "malformed",
+      "why": "the same map key twice"
+    },
+    {
+      "cbor": "c282186201",
+      "error": "malformed",
+      "why": "a tag"
+    },
+    {
+      "cbor": "82183cf93c00",
+      "error": "malformed",
+      "why": "a floating-point number"
+    },
+    {
+      "cbor": "8318620100",
+      "error": "malformed",
+      "why": "ok with an extra field"
+    },
+    {
+      "cbor": "82186101",
+      "error": "malformed",
+      "why": "type 97 is not defined"
+    },
+    {
+      "cbor": "8218620100",
+      "error": "malformed",
+      "why": "bytes after the message"
+    },
+    {
+      "cbor": "820200",
+      "error": "malformed",
+      "why": "getChallenge with request id 0"
+    },
+    {
+      "cbor": "831829014f000000000000000000000000000000",
+      "error": "malformed",
+      "why": "a sync id of 15 bytes"
+    },
+    {
+      "cbor": "831829017000000000000000000000000000000000",
+      "error": "malformed",
+      "why": "a sync id as a text string"
+    },
+    {
+      "cbor": "8318291b00000001000000005000000000000000000000000000000000",
+      "error": "malformed",
+      "why": "request id 2^32"
+    },
+    {
+      "cbor": "851601504d89bf2a8f32d8fc04f59706cdd2e24ca0f5",
+      "error": "malformed",
+      "why": "maxBytes given as true"
+    },
+    {
+      "cbor": "821862",
+      "error": "malformed",
+      "why": "a message cut short"
+    }
+  ]
+}

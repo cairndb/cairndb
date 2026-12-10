@@ -1,0 +1,138 @@
+{
+  "id": "devicelist-016",
+  "description": "Two removals name the same batch number of X with different hashes: X signed two histories; the cut-off is disputed (both hashes listed) and a reset is advised.",
+  "spec": [
+    "sync.md#64-the-state-of-a-set-of-entries",
+    "sync.md#65-epochs"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "88c4c88dad02c8a1f6d6c65eb469f895796e8575f22f387580e950837e28c3ce",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "P",
+      "ids": [
+        "p1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "ac047d75325c9b0402689ba4778fabc00134c84ac9958495c02d955700a74e72",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "Q",
+      "ids": [
+        "q1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "6de291653e4b31a046962c583ebe0e2597512ca72673d9568046a02a60b2841b",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "X",
+      "ids": [
+        "x1"
+      ]
+    },
+    {
+      "name": "e4",
+      "hash": "ada80c35c753317f63ac1c6036fc312a4a851ece2c07aae496d8c043bd2bef50",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "P",
+      "kind": "removeDevice",
+      "device": "X",
+      "cutoffs": {
+        "x1": [
+          4,
+          "hash x1#4"
+        ]
+      },
+      "epoch": 2
+    },
+    {
+      "name": "e5",
+      "hash": "9bd21c562a10ef0fc74c91fae2a50ab7ce03e2e7aadcbf8528016e334039c733",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "Q",
+      "kind": "removeDevice",
+      "device": "X",
+      "cutoffs": {
+        "x1": [
+          4,
+          "other hash x1#4"
+        ]
+      },
+      "epoch": 2
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2",
+        "e3",
+        "e4",
+        "e5"
+      ],
+      "expect": {
+        "current": [
+          "P",
+          "Q"
+        ],
+        "removed": [
+          "X"
+        ],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ],
+          "Q": [
+            "q1"
+          ]
+        },
+        "cutoffs": {
+          "x1": [
+            4,
+            [
+              "hash x1#4",
+              "other hash x1#4"
+            ]
+          ]
+        },
+        "superseded": [],
+        "untrusted": [],
+        "epoch": null,
+        "needsRotation": true,
+        "needsReset": false,
+        "resetAdvised": true,
+        "addedByRemoved": {},
+        "heads": [
+          "e5",
+          "e4"
+        ]
+      }
+    }
+  ]
+}

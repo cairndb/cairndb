@@ -1,0 +1,206 @@
+{
+  "id": "devicelist-006",
+  "description": "After a reset, a removed device signs a removal on old parents: it is void, because the reset did not see it and does not keep its signer.",
+  "spec": [
+    "sync.md#64-the-state-of-a-set-of-entries",
+    "sync.md#65-epochs"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "6589c096565cbd8a1740795a01a88682ccf12b46ddc68beaf7c60a244c2694ac",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "P",
+      "ids": [
+        "p1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "91c03dc5b2499ca785538a189afa2454a8e0c316cdae2269e6fb5b6356cfc21e",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "T",
+      "ids": [
+        "t1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "aaf07475e2913812cdf7db228db4243d02de38265d61a3c225098a6b70af2ce4",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "Q",
+      "ids": [
+        "q1"
+      ]
+    },
+    {
+      "name": "e4",
+      "hash": "d3b199d6e19c04ae01352ff15e5db25b2d0a4544ec40ad943e657b6622644e73",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "P",
+      "kind": "removeDevice",
+      "device": "T",
+      "cutoffs": {
+        "t1": [
+          2,
+          "hash t1#2"
+        ]
+      },
+      "epoch": 2
+    },
+    {
+      "name": "e5",
+      "hash": "c8495cf38f005c9e73a364db30b75a47ecf09d03a5303f7e0d1407f8aadbfafc",
+      "number": 5,
+      "parents": [
+        "e4"
+      ],
+      "signer": "identity",
+      "kind": "reset",
+      "keep": [
+        "P",
+        "Q"
+      ],
+      "cutoffs": {},
+      "epoch": 3
+    },
+    {
+      "name": "e6",
+      "hash": "6d1030c3e3878f82f96025fbcee84a49919019edbd1ffc8604dcb861426e5282",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "T",
+      "kind": "removeDevice",
+      "device": "P",
+      "cutoffs": {
+        "p1": [
+          7,
+          "hash p1#7"
+        ]
+      },
+      "epoch": 2
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2",
+        "e3",
+        "e4",
+        "e5"
+      ],
+      "expect": {
+        "current": [
+          "P",
+          "Q"
+        ],
+        "removed": [
+          "T"
+        ],
+        "void": [],
+        "refused": {
+          "e5": "invalidEntry"
+        },
+        "ids": {
+          "P": [
+            "p1"
+          ],
+          "Q": [
+            "q1"
+          ]
+        },
+        "cutoffs": {
+          "t1": [
+            2,
+            "hash t1#2"
+          ]
+        },
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 2,
+          "entry": "e4"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e4"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e6"
+      ],
+      "expect": {
+        "current": [
+          "Q"
+        ],
+        "removed": [
+          "P",
+          "T"
+        ],
+        "void": [],
+        "refused": {
+          "e5": "invalidEntry"
+        },
+        "ids": {
+          "Q": [
+            "q1"
+          ]
+        },
+        "cutoffs": {
+          "p1": [
+            0,
+            null
+          ],
+          "t1": [
+            0,
+            null
+          ]
+        },
+        "superseded": [],
+        "untrusted": [
+          "e4",
+          "e6"
+        ],
+        "epoch": null,
+        "needsRotation": true,
+        "needsReset": false,
+        "resetAdvised": true,
+        "addedByRemoved": {
+          "P": [
+            "Q"
+          ]
+        },
+        "heads": [
+          "e6",
+          "e4"
+        ]
+      }
+    }
+  ]
+}

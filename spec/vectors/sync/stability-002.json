@@ -1,0 +1,43 @@
+{
+  "id": "stability-002",
+  "description": "A's latest report is not settled (B lacks a1 batch 5), so an older, settled report of A decides.",
+  "spec": [
+    "sync.md#82-stability"
+  ],
+  "kind": "stability",
+  "current": [
+    "A",
+    "B"
+  ],
+  "ownIds": {
+    "A": [
+      "a1"
+    ],
+    "B": [
+      "b1"
+    ]
+  },
+  "removedCutoffs": {},
+  "reports": {
+    "A": [
+      {
+        "a1": 4,
+        "b1": 2
+      },
+      {
+        "a1": 5,
+        "b1": 3
+      }
+    ],
+    "B": [
+      {
+        "a1": 4,
+        "b1": 3
+      }
+    ]
+  },
+  "expect": {
+    "a1": 4,
+    "b1": 2
+  }
+}

@@ -1,4 +1,5 @@
 # Words the spell check accepts in this repository. One per line, sorted.
+ABCDEFGHJKMNPQRSTVWXYZ
 bindgen
 cairndb
 CAIRNKEY
@@ -8,7 +9,10 @@ chacha
 clippy
 CNSA
 collab
+cutoff
+cutoffs
 dalek
+devicelist
 DPAPI
 eseed
 FIPS
@@ -18,6 +22,7 @@ Hoang
 HPKE
 instr
 irtf
+keepalive
 keepboth
 libcrux
 libsodium

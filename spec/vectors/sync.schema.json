@@ -1,0 +1,289 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cairndb.dev/spec/vectors/sync.schema.json",
+  "title": "Sync test vector",
+  "description": "One test vector of spec/sync.md. See spec/vectors/sync/README.md.",
+  "type": "object",
+  "required": ["id", "description", "spec", "kind"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z]+-[0-9]{3}$" },
+    "description": { "type": "string", "minLength": 1 },
+    "spec": { "type": "array", "items": { "type": "string", "pattern": "^sync\\.md#" }, "minItems": 1 },
+    "kind": {
+      "enum": [
+        "messages",
+        "invalidMessages",
+        "entries",
+        "deviceList",
+        "relayBatches",
+        "relayEntries",
+        "stability",
+        "report",
+        "pairingScan",
+        "pairingTyped",
+        "storageKeys"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "messages" } } },
+      "then": {
+        "required": ["cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["name", "fields", "value", "diagnostic", "cbor"],
+              "properties": {
+                "name": { "type": "string" },
+                "fields": { "type": "array", "items": { "type": "string" } },
+                "value": { "type": "array", "minItems": 2 },
+                "note": { "type": "string" },
+                "diagnostic": { "type": "string" },
+                "cbor": { "$ref": "#/$defs/hex" }
+              },
+              "additionalProperties": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "invalidMessages" } } },
+      "then": {
+        "required": ["cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["cbor", "error", "why"],
+              "properties": {
+                "cbor": { "$ref": "#/$defs/hex" },
+                "error": { "const": "malformed" },
+                "why": { "type": "string" }
+              },
+              "additionalProperties": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "entries" } } },
+      "then": {
+        "required": ["suite", "syncId", "keys", "cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "body", "bodyCbor", "signedMessage", "hash", "entry"],
+              "properties": {
+                "hash": { "$ref": "#/$defs/hash" },
+                "bodyCbor": { "$ref": "#/$defs/hex" },
+                "signedMessage": { "$ref": "#/$defs/hex" },
+                "entry": { "$ref": "#/$defs/hex" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "deviceList" } } },
+      "then": {
+        "required": ["entries", "steps"],
+        "properties": {
+          "entries": { "type": "array", "items": { "$ref": "#/$defs/abstractEntry" } },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["add", "expect"],
+              "properties": {
+                "add": { "type": "array", "items": { "type": "string" } },
+                "expect": { "$ref": "#/$defs/deviceListState" }
+              },
+              "additionalProperties": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "relayBatches" } } },
+      "then": {
+        "required": ["syncId", "list", "limits", "steps"],
+        "properties": {
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["why", "batch", "expect"],
+              "properties": {
+                "batch": { "$ref": "#/$defs/hex" },
+                "expect": {
+                  "type": "object",
+                  "required": ["code", "name", "value"],
+                  "properties": {
+                    "code": { "type": "integer", "minimum": 0 },
+                    "name": { "type": "string" },
+                    "value": { "type": ["integer", "string", "null"] }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "relayEntries" } } },
+      "then": {
+        "required": ["entries", "steps"],
+        "properties": {
+          "entries": { "type": "array", "items": { "$ref": "#/$defs/abstractEntry" } },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["entry", "expect"],
+              "properties": {
+                "entry": { "type": "string" },
+                "expect": { "enum": ["stored", "removed", "invalidEntry", "unknownParent"] },
+                "withinRaceWindow": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "stability" } } },
+      "then": {
+        "required": ["current", "ownIds", "removedCutoffs", "reports", "expect"],
+        "properties": {
+          "expect": {
+            "type": "object",
+            "additionalProperties": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "report" } } },
+      "then": {
+        "required": ["syncId", "epoch", "databaseKey", "reportKey", "content", "contentCbor", "header", "plaintext", "paddedLength"]
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "pairingScan" } } },
+      "then": { "required": ["secret", "syncId", "identity", "code", "mailbox", "macKey", "slots"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "pairingTyped" } } },
+      "then": {
+        "required": ["code", "secret", "readings", "mailbox", "slot1", "slot2", "slot3", "slot4", "comparisonCode"],
+        "properties": { "comparisonCode": { "type": "string", "pattern": "^[0-9]{6}$" } }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "storageKeys" } } },
+      "then": {
+        "required": ["syncId", "cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["object", "key"],
+              "properties": { "key": { "type": "string", "pattern": "^cairndb/v1/[0-9a-z/]+$" } }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "hex": { "type": "string", "pattern": "^([0-9a-f]{2})*$" },
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "cutoff": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "integer", "minimum": 0 },
+        { "oneOf": [{ "type": ["string", "null"] }, { "type": "array", "items": { "type": "string" }, "minItems": 2 }] }
+      ],
+      "items": false,
+      "minItems": 2
+    },
+    "abstractEntry": {
+      "type": "object",
+      "required": ["name", "hash", "number", "parents", "signer", "kind"],
+      "properties": {
+        "name": { "type": "string" },
+        "hash": { "$ref": "#/$defs/hash" },
+        "number": { "type": "integer", "minimum": 1 },
+        "parents": { "type": "array", "items": { "type": "string" } },
+        "signer": { "type": "string" },
+        "kind": { "enum": ["create", "addDevice", "removeDevice", "rotate", "reset"] },
+        "device": { "type": "string" },
+        "ids": { "type": "array", "items": { "type": "string" } },
+        "keep": { "type": "array", "items": { "type": "string" } },
+        "cutoffs": { "type": "object", "additionalProperties": { "$ref": "#/$defs/cutoff" } },
+        "epoch": { "type": ["integer", "null"], "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "deviceListState": {
+      "type": "object",
+      "required": [
+        "current",
+        "removed",
+        "void",
+        "refused",
+        "ids",
+        "cutoffs",
+        "superseded",
+        "untrusted",
+        "epoch",
+        "needsRotation",
+        "needsReset",
+        "resetAdvised",
+        "addedByRemoved",
+        "heads"
+      ],
+      "properties": {
+        "current": { "type": "array", "items": { "type": "string" } },
+        "removed": { "type": "array", "items": { "type": "string" } },
+        "void": { "type": "array", "items": { "type": "string" } },
+        "refused": { "type": "object", "additionalProperties": { "enum": ["invalidEntry", "removed", "unknownParent"] } },
+        "ids": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
+        "cutoffs": { "type": "object", "additionalProperties": { "$ref": "#/$defs/cutoff" } },
+        "superseded": { "type": "array", "items": { "type": "string" } },
+        "untrusted": { "type": "array", "items": { "type": "string" } },
+        "resetAdvised": { "type": "boolean" },
+        "epoch": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["number", "entry"],
+              "properties": { "number": { "type": "integer", "minimum": 1 }, "entry": { "type": "string" } },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "needsRotation": { "type": "boolean" },
+        "needsReset": { "type": "boolean" },
+        "addedByRemoved": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
+        "heads": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    }
+  }
+}

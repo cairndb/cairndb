@@ -7,6 +7,7 @@ Test vectors are test cases written as data, so that every implementation and ev
 | [`merge/`](merge/) | [merge-rules.md](../merge-rules.md), the merging parts of [data-model.md](../data-model.md), and [migrations.md](../migrations.md) (files `migrate-…`) | [`merge.schema.json`](merge.schema.json) |
 | [`query/`](query/) | [query.md](../query.md) | [`query.schema.json`](query.schema.json) |
 | [`encryption/`](encryption/) | [encryption.md](../encryption.md) | [`encryption.schema.json`](encryption.schema.json) |
+| [`sync/`](sync/) | [sync.md](../sync.md) | [`sync.schema.json`](sync.schema.json); the fields of each kind are in [`sync/README.md`](sync/README.md) |
 
 ## Merge vectors
 

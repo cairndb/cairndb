@@ -1,0 +1,209 @@
+{
+  "id": "devicelist-013",
+  "description": "A thief's device removes both of the person's devices with cut-offs of nothing; a reset that keeps them brings them back with all their batches and removes the thief's device.",
+  "spec": [
+    "sync.md#64-the-state-of-a-set-of-entries",
+    "sync.md#65-epochs"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "2cedc3c08779ad8e68d3711d4bc9a376d20abd8461fc6e37cec7a473967a5547",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "A",
+      "ids": [
+        "a1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "539453a7d35f7caa784ad859fc151cb9eab196365790159342e35587e7925076",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "A",
+      "kind": "addDevice",
+      "device": "B",
+      "ids": [
+        "b1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "c37ea3b1da674271cfc4afc87d7567dd7a33d85983e33713b70e2beb084af8cb",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "A",
+      "kind": "addDevice",
+      "device": "T",
+      "ids": [
+        "t1"
+      ]
+    },
+    {
+      "name": "e4",
+      "hash": "ff90bcfd04cbcb3b07bc77885887be61ab1c34f02a7b6110802ec7420d65c837",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "T",
+      "kind": "removeDevice",
+      "device": "A",
+      "cutoffs": {
+        "a1": [
+          0,
+          null
+        ]
+      },
+      "epoch": 2
+    },
+    {
+      "name": "e5",
+      "hash": "ff9c3b512ab336183a95562a44a1aa5a2aea7384531df408aa23c59edf54789a",
+      "number": 5,
+      "parents": [
+        "e4"
+      ],
+      "signer": "T",
+      "kind": "removeDevice",
+      "device": "B",
+      "cutoffs": {
+        "b1": [
+          0,
+          null
+        ]
+      },
+      "epoch": 3
+    },
+    {
+      "name": "e6",
+      "hash": "0df40f96c4b8b005cd45138b8446efb8b17281666b74ce93b39157f3d2559181",
+      "number": 6,
+      "parents": [
+        "e5"
+      ],
+      "signer": "identity",
+      "kind": "reset",
+      "keep": [
+        "A",
+        "B"
+      ],
+      "cutoffs": {
+        "t1": [
+          4,
+          "hash t1#4"
+        ]
+      },
+      "epoch": 4
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2",
+        "e3",
+        "e4",
+        "e5"
+      ],
+      "expect": {
+        "current": [
+          "T"
+        ],
+        "removed": [
+          "A",
+          "B"
+        ],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "T": [
+            "t1"
+          ]
+        },
+        "cutoffs": {
+          "a1": [
+            0,
+            null
+          ],
+          "b1": [
+            0,
+            null
+          ]
+        },
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 3,
+          "entry": "e5"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {
+          "A": [
+            "T"
+          ]
+        },
+        "heads": [
+          "e5"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e6"
+      ],
+      "expect": {
+        "current": [
+          "A",
+          "B"
+        ],
+        "removed": [
+          "T"
+        ],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "A": [
+            "a1"
+          ],
+          "B": [
+            "b1"
+          ]
+        },
+        "cutoffs": {
+          "t1": [
+            4,
+            "hash t1#4"
+          ]
+        },
+        "superseded": [
+          "e4",
+          "e5"
+        ],
+        "untrusted": [],
+        "epoch": {
+          "number": 4,
+          "entry": "e6"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e6"
+        ]
+      }
+    }
+  ]
+}

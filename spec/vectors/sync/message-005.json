@@ -1,0 +1,98 @@
+{
+  "id": "message-005",
+  "description": "Messages at the edges: the highest request id, the largest number, empty lists and maps.",
+  "spec": [
+    "sync.md#5-messages"
+  ],
+  "kind": "messages",
+  "cases": [
+    {
+      "name": "fetchBatches",
+      "fields": [
+        "type",
+        "requestId",
+        "syncId",
+        "since",
+        "maxBytes"
+      ],
+      "value": [
+        22,
+        4294967295,
+        "4d89bf2a8f32d8fc04f59706cdd2e24c",
+        {},
+        4194304
+      ],
+      "note": "highest request id, empty since, the largest maxBytes",
+      "diagnostic": "[22, 4294967295, h'4d89bf2a8f32d8fc04f59706cdd2e24c', {}, 4194304]",
+      "cbor": "85161affffffff504d89bf2a8f32d8fc04f59706cdd2e24ca01a00400000"
+    },
+    {
+      "name": "loginResult",
+      "fields": [
+        "type",
+        "requestId",
+        "token",
+        "expires",
+        "results"
+      ],
+      "value": [
+        4,
+        1,
+        "a7ba4456d497f7ca3dc4f17ddb9073ab3c192af3247410d775b233a965244215",
+        18446744073709551615,
+        {}
+      ],
+      "note": "largest uint",
+      "diagnostic": "[4, 1, h'a7ba4456d497f7ca3dc4f17ddb9073ab3c192af3247410d775b233a965244215', 18446744073709551615, {}]",
+      "cbor": "8504015820a7ba4456d497f7ca3dc4f17ddb9073ab3c192af3247410d775b233a9652442151bffffffffffffffffa0"
+    },
+    {
+      "name": "batches",
+      "fields": [
+        "type",
+        "requestId",
+        "syncId",
+        "batches",
+        "more"
+      ],
+      "value": [
+        23,
+        2,
+        "4d89bf2a8f32d8fc04f59706cdd2e24c",
+        [],
+        false
+      ],
+      "note": "nothing due",
+      "diagnostic": "[23, 2, h'4d89bf2a8f32d8fc04f59706cdd2e24c', [], false]",
+      "cbor": "851702504d89bf2a8f32d8fc04f59706cdd2e24c80f4"
+    },
+    {
+      "name": "results",
+      "fields": [
+        "type",
+        "requestId",
+        "results"
+      ],
+      "value": [
+        12,
+        3,
+        [
+          [
+            16,
+            4
+          ],
+          [
+            11,
+            "590a847924a93009c4dc966f79470e55ae86483560ae5626a67c37615bd2f818"
+          ],
+          [
+            0,
+            0
+          ]
+        ]
+      ],
+      "diagnostic": "[12, 3, [[16, 4], [11, h'590a847924a93009c4dc966f79470e55ae86483560ae5626a67c37615bd2f818'], [0, 0]]]",
+      "cbor": "830c0383821004820b5820590a847924a93009c4dc966f79470e55ae86483560ae5626a67c37615bd2f818820000"
+    }
+  ]
+}

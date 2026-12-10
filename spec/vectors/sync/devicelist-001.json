@@ -1,0 +1,143 @@
+{
+  "id": "devicelist-001",
+  "description": "A plain chain: create, add two devices, rotate.",
+  "spec": [
+    "sync.md#64-the-state-of-a-set-of-entries",
+    "sync.md#65-epochs"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "4bc9f8ac77ee6908dd8fdc04ba6b47e564b990ca9c79eaba4828216e2df6dde5",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "A",
+      "ids": [
+        "a1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "461d70fd2fda14c524df4ff4d2403c2558da842b2b24e6175236b3b8b381bed0",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "A",
+      "kind": "addDevice",
+      "device": "B",
+      "ids": [
+        "b1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "4a81511c7b5c92258690e3d21ca2e979bf2e802576c40aad4f9018ae35e26ad4",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "B",
+      "kind": "addDevice",
+      "device": "C",
+      "ids": [
+        "c1"
+      ]
+    },
+    {
+      "name": "e4",
+      "hash": "df840a73edbade3edeb9784b7065dfd2f49ca8a147fab28fd74b0a0bddeaaa37",
+      "number": 4,
+      "parents": [
+        "e3"
+      ],
+      "signer": "A",
+      "kind": "rotate",
+      "epoch": 2
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2"
+      ],
+      "expect": {
+        "current": [
+          "A",
+          "B"
+        ],
+        "removed": [],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "A": [
+            "a1"
+          ],
+          "B": [
+            "b1"
+          ]
+        },
+        "cutoffs": {},
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 1,
+          "entry": "e1"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e2"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e3",
+        "e4"
+      ],
+      "expect": {
+        "current": [
+          "A",
+          "B",
+          "C"
+        ],
+        "removed": [],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "A": [
+            "a1"
+          ],
+          "B": [
+            "b1"
+          ],
+          "C": [
+            "c1"
+          ]
+        },
+        "cutoffs": {},
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "number": 2,
+          "entry": "e4"
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e4"
+        ]
+      }
+    }
+  ]
+}
