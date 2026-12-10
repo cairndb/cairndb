@@ -1,0 +1,94 @@
+---
+title: Database
+---
+
+# Database
+
+A **database** is everything your app keeps on this device under one name: its collections and their records. You open it with `createDatabase`, use it through its collections, and close it when you are done.
+
+## Open a database
+
+```ts file=samples/run/database.ts region=open
+```
+
+`createDatabase` opens the database named `shop`, or creates it the first time. It resolves once the database is ready. Each collection you declare becomes a property of the database: `db.products`.
+
+The first time a database is created on a device, it gets a **device id**: a random number that tells this copy apart from copies on other devices.
+
+## Close it
+
+```ts file=samples/run/database.ts region=close
+```
+
+Closing stops every live query. Calls made after closing fail with a `storage` error.
+
+## Keep it in a file (Node)
+
+```ts file=samples/run/node.ts region=file
+```
+
+In browsers, a database is kept in the origin private file system (OPFS) by default. In Node, it is kept in memory unless you give a `path`. See [Web](../platforms/web.md) and [Node](../platforms/node.md).
+
+A database file is open in one place at a time. Opening it while another process, or another connection in the same process, has it open fails at once with [`databaseLocked`](../generated/errors.md#database-locked). In browsers, the tabs of one site share one open database, so this does not happen between tabs.
+
+## Delete a database
+
+```ts file=samples/run/node.ts region=delete
+```
+
+Deleting removes **this device's copy**: its storage and its record of **write numbers** (the numbers the device gives its own changes, kept apart from the database file). Copies on other devices are not touched. Opening the same name again creates a new, empty database with a new device id.
+
+To delete a database that is not open, for example one that fails to open, give its location:
+
+```ts file=samples/run/node.ts region=delete-closed
+```
+
+## Options
+
+The options of `createDatabase`:
+
+| Name | Type | Default | What it does |
+|---|---|---|---|
+| `name` | string | (required) | The database name: 1 to 64 characters from `a-z`, `0-9`, `-` and `_`, starting with a letter. In browsers it also names the database's storage. |
+| `collections` | object | none | The collections and their schemas. See [Schema](schema.md). |
+| `schemas` | list | none | Instead of `collections`: every schema version, oldest first, for apps that change their schema. See [Schema changes](schema-changes.md). |
+| `storage` | `"opfs"`, `"file"` or `"memory"` | browsers: `"opfs"`; Node: `"file"` with a `path`, else `"memory"` | Where the database is kept. `"memory"` is gone when the page or process ends. |
+| `path` | string | none | Node: the database file. |
+| `deviceFolder` | string | a per-user folder | Node: where this device's write-number record is kept, apart from the database file. See [Node](../platforms/node.md). |
+| `rules` | object or URL | none | Custom merge rules by name. See [Conflicts](conflicts.md#write-your-own-merge-rule). |
+| `migrations` | object or URL | none | Custom migration functions by name. See [Schema changes](schema-changes.md). |
+| `functionsBuild` | string | none | A version of your rules and migration functions. Change it whenever they change: opening with a new value tries failed migrations again. |
+| `requireIndex` | boolean | `false` | Queries with conditions or a sort fail with `noIndex` when no index serves them. See [Queries](queries.md#indexes). |
+| `development` | boolean | `false` | Development mode: warnings about slow queries, and a failing migration function stops the database from opening. Never in release builds. |
+| `log` | object | none | A log callback. See [Events and logs](events-and-logs.md). |
+| `on` | object | none | Event listeners, connected before the database opens. See [Events and logs](events-and-logs.md). |
+
+Methods of the database:
+
+| Method | What it does |
+|---|---|
+| `db.<collection>` or `db.collection(name)` | A collection. Use `collection(name)` for a name TypeScript does not know, or one taken by a method. |
+| `transaction(body)` | Several writes as one. See [Transactions](transactions.md). |
+| `addCollections(collections)` | Adds collections to an open database, as a new schema version. |
+| `addSchemaVersion(version)` | Moves an open database to a new schema version. |
+| `schemaVersion()` | The schema version the database runs. |
+| `export(options?)`, `import(input)` | See [Export and import](export-import.md). |
+| `on(event, listener)` | See [Events and logs](events-and-logs.md). |
+| `setQueryOptions({ requireIndex, development })` | Sets those two options on an open database. An option left out is turned off. |
+| `retryMigrations()` | Tries failed migrations again. See [Schema changes](schema-changes.md#when-a-migration-function-fails). |
+| `deleteDatabase()` | Closes the database and deletes this device's copy. |
+| `close()` | Closes the database. |
+
+## Limits
+
+- `collections` is schema version 1, and each `addCollections` call adds the next version. Make the same calls, in the same order, every time your app opens the database, and never change a version once used: see [Schema changes](schema-changes.md#from-collections-to-schemas).
+- Opening with a name of the wrong form fails with [`invalidValue`](../generated/errors.md#invalid-value).
+- A database written by a newer version of CairnDB fails to open with [`formatTooNew`](../generated/errors.md#format-too-new), and is left untouched.
+- A database that a newer build of your app moved to a newer schema version fails to open with [`schemaTooOld`](../generated/errors.md#schema-too-old).
+- When the disk or the browser's storage quota is full, writes fail with [`storageFull`](../generated/errors.md#storage-full); nothing is written and the database stays usable.
+
+## Learn more
+
+- [Glossary](../getting-started/glossary.md): the terms these pages use.
+- [Several databases](several-databases.md)
+- [Data model, section 2](../generated/spec/data-model.md#2-database)

@@ -1,0 +1,21 @@
+/* The site's colours, on top of the Docusaurus theme. */
+:root {
+  --ifm-color-primary: #2f6f5e;
+  --ifm-color-primary-dark: #2a6455;
+  --ifm-color-primary-darker: #285e50;
+  --ifm-color-primary-darkest: #214d42;
+  --ifm-color-primary-light: #347a67;
+  --ifm-color-primary-lighter: #36806c;
+  --ifm-color-primary-lightest: #3d917a;
+  --ifm-code-font-size: 95%;
+}
+
+[data-theme="dark"] {
+  --ifm-color-primary: #6cc3a8;
+  --ifm-color-primary-dark: #53b99a;
+  --ifm-color-primary-darker: #48b192;
+  --ifm-color-primary-darkest: #3a9279;
+  --ifm-color-primary-light: #85cdb6;
+  --ifm-color-primary-lighter: #91d2bd;
+  --ifm-color-primary-lightest: #b5e1d3;
+}

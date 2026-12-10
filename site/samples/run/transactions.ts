@@ -1,0 +1,57 @@
+// Samples of the page "Transactions" (docs/core/transactions.md). Run in Node.
+import assert from "node:assert/strict"; // hide
+// #region open
+import { createDatabase, NotFoundError } from "cairndb";
+
+const db = await createDatabase({
+  name: "shop",
+  collections: {
+    products: {
+      schema: {
+        primaryKey: "id",
+        fields: {
+          id: { type: "string" },
+          name: { type: "string", required: true },
+          stock: { type: "counter" },
+        },
+      },
+    },
+    orders: {
+      schema: {
+        primaryKey: "id",
+        fields: {
+          id: { type: "string" },
+          product: { type: "string", required: true },
+          amount: { type: "integer", required: true },
+        },
+      },
+    },
+  },
+});
+
+await db.products.insert({ id: "tea", name: "Green tea", stock: 12 });
+// #endregion open
+
+// #region transaction
+const [orderKey] = await db.transaction((tx) => {
+  tx.orders.insert({ product: "tea", amount: 2 });
+  tx.products.add("tea", "stock", -2);
+});
+console.log("order", orderKey);
+// #endregion transaction
+assert.equal(typeof orderKey, "string"); // hide
+assert.equal((await db.products.get("tea"))?.stock, 10n); // hide
+
+// #region all-or-nothing
+try {
+  await db.transaction((tx) => {
+    tx.orders.insert({ product: "matcha", amount: 1 });
+    tx.products.add("matcha", "stock", -1); // there is no "matcha": fails
+  });
+} catch (error) {
+  if (error instanceof NotFoundError) console.log(error.message);
+}
+console.log(await db.orders.count().exec()); // 1: the first order only
+// #endregion all-or-nothing
+assert.equal(await db.orders.count().exec(), 1); // hide
+await db.close(); // hide

@@ -1,0 +1,98 @@
+---
+title: Collections and writes
+---
+
+# Collections and writes
+
+A **collection** is a group of records of the same kind, like a table: `products`, `orders`. You reach it as a property of the database (`db.products`) and use its methods to insert, change and delete records. Every write is checked against the collection's [schema](schema.md) and stored at once on the device.
+
+The examples on this page use this database:
+
+```ts file=samples/run/writes.ts region=open
+```
+
+## Insert a record
+
+```ts file=samples/run/writes.ts region=insert
+```
+
+`insert` stores a new record and returns its **key**. Give the key yourself when your app has a natural one, or leave it out and CairnDB makes a unique one (a UUIDv7, which starts with the time, so records made close together sort close together).
+
+Inserting a key that already exists fails with [`exists`](../generated/errors.md#exists). Leaving out a `required` field fails with [`required`](../generated/errors.md#required).
+
+## Read a record by its key
+
+```ts file=samples/run/writes.ts region=get
+```
+
+`get` gives the record, or `undefined`. To find records by their values, use a [query](queries.md).
+
+## Change fields
+
+```ts file=samples/run/writes.ts region=update
+```
+
+`update` changes only the fields you give; the others keep their values. `null` removes a field's value. A nested field can be given as an object (`{ supplier: { country: "JP" } }`) or by its path (`{ "supplier.country": "JP" }`).
+
+Updating a record that does not exist fails with [`notFound`](../generated/errors.md#not-found). The key, counters and sets cannot be changed with `update`.
+
+## Add to a counter
+
+```ts file=samples/run/writes.ts region=counter
+```
+
+`add` adds an amount to a counter; a negative amount subtracts. For a counter with a `scale`, give a decimal string such as `"-2.50"`.
+
+## Add to and remove from a set
+
+```ts file=samples/run/writes.ts region=set
+```
+
+## Insert or update
+
+```ts file=samples/run/writes.ts region=upsert
+```
+
+`upsert` inserts the record if no record has its key. Otherwise it changes the fields it gives, like `update`. It needs the key. Counters and sets cannot be given for a record that exists.
+
+## Delete a record
+
+```ts file=samples/run/writes.ts region=delete
+```
+
+A deleted record is gone from reads and queries. CairnDB keeps a small marker of the delete, so that other devices learn of it when sync comes. You can insert the same key again later: it starts a new record, with nothing carried over.
+
+## Write many records at once
+
+```ts file=samples/run/writes.ts region=bulk
+```
+
+`bulkInsert`, `bulkUpsert` and `bulkDelete` write a list in one transaction and give **one result per item**: `{ ok: true, key }`, or `{ ok: false, error }` for an item that failed a check. An item that fails is left out; the others are stored together. Only a failure of the storage itself fails the whole call, and then nothing is stored.
+
+## Methods
+
+| Method | What it does |
+|---|---|
+| `insert(record)` | Stores a new record; returns its key. |
+| `get(key)` | The record, or `undefined`. |
+| `update(key, fields)` | Changes the fields given. |
+| `upsert(record)` | Inserts, or changes the fields given if the key exists; returns the key. |
+| `delete(key)` | Deletes the record. |
+| `add(key, field, amount)` | Adds to a counter. |
+| `setAdd(key, field, value)`, `setRemove(key, field, value)` | Adds a value to a set, or removes it. |
+| `bulkInsert(records)`, `bulkUpsert(records)`, `bulkDelete(keys)` | Many writes in one transaction, one result per item. |
+| `find(query)`, `findOne(query)`, `count(query)` | Queries. See [Queries](queries.md). |
+| `resolve(key, field, value)`, `resolveDelete(key, keep)`, `conflicts(key)` | Conflicts. See [Conflicts](conflicts.md). |
+| `history(key)` | The record's changes. See [Records](records.md#read-a-records-history). |
+
+## Limits
+
+- Every write is checked against the schema: a field the schema does not have, or a value of the wrong type, fails with [`invalidValue`](../generated/errors.md#invalid-value), and nothing is written.
+- A counter total that would no longer fit 64 bits on this device fails with [`counterOverflow`](../generated/errors.md#counter-overflow).
+- Two devices that insert the same key without seeing each other's insert do not fail: once sync comes (planned), the two records merge field by field. If your app wants two separate records, let CairnDB make the keys.
+
+## Learn more
+
+- [Glossary](../getting-started/glossary.md): the terms these pages use.
+- [Transactions](transactions.md): several writes as one.
+- [Data model, sections 5 and 11](../generated/spec/data-model.md#11-upsert-and-bulk-writes)

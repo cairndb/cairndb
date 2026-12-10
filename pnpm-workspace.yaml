@@ -2,3 +2,8 @@ packages:
   - bindings/js
   - bindings/react
   - examples/*
+  - site
+
+# Install scripts that may run. core-js only prints a message.
+allowBuilds:
+  core-js: false

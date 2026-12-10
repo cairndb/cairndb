@@ -1,0 +1,33 @@
+{
+  "name": "cairndb-site",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The documentation site, built with Docusaurus. Not published to npm.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "generate": "node scripts/generate.ts",
+    "build": "node scripts/generate.ts && tsc -p tsconfig.json && docusaurus build",
+    "start": "node scripts/generate.ts && docusaurus start --port 4180 --no-open",
+    "serve": "docusaurus serve --port 4181 --no-open",
+    "test:samples": "node scripts/run-samples.ts"
+  },
+  "dependencies": {
+    "@docusaurus/core": "3.10.2",
+    "@docusaurus/plugin-content-docs": "3.10.2",
+    "@docusaurus/theme-classic": "3.10.2",
+    "@mdx-js/react": "3.1.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@cairndb/react": "workspace:*",
+    "@docusaurus/types": "3.10.2",
+    "@types/node": "22.20.7",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "cairndb": "workspace:*",
+    "typescript": "7.0.2",
+    "vite": "8.4.2"
+  }
+}

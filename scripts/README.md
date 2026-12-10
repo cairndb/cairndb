@@ -17,7 +17,7 @@ Repository scripts: checks now; release and code generation later.
 | Group | Checks |
 |---|---|
 | `rust` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, crate layers, a build of the crates for `wasm32-unknown-unknown` with clippy for the wasm crate, `cargo deny check` (licenses and advisories, settings in `deny.toml`) |
-| `js` | Biome lint and format, TypeScript type checks, the npm package's wasm build, tests (with the query and merge vectors), build, the README quickstart run as written in Node ([`examples/readme`](../examples/readme/)), and the browser tests in Chromium, Firefox and WebKit (with the README quickstart and the to-do example app) |
+| `js` | Biome lint and format, TypeScript type checks, the npm package's wasm build, tests (with the query and merge vectors), build, the README quickstart run as written in Node ([`examples/readme`](../examples/readme/)), and the browser tests in Chromium, Firefox and WebKit (with the README quickstart and the to-do example app); then the documentation site ([`site/`](../site/)): its build, which fails on a broken link or anchor and type-checks the code samples, and the samples run in Node |
 | `repo` | Spelling of every Markdown file (cSpell, British English; add words to `.cspell/project-words.txt`), `actionlint` for workflows, `shellcheck` for shell scripts |
 
 ## What you need

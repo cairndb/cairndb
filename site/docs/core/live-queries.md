@@ -1,0 +1,61 @@
+---
+title: Live queries
+---
+
+# Live queries
+
+A **live query** is a query that keeps its result up to date. Your function gets the result as soon as it is ready, then again each time a change alters it. Use live queries to keep what your app shows in step with the data, without reading it again after every write.
+
+The examples on this page use this collection:
+
+```ts file=samples/run/live.ts region=open
+```
+
+## Run a live query
+
+```ts file=samples/run/live.ts region=subscribe
+```
+
+Any `find`, `findOne` or `count` becomes live with `subscribe` instead of `exec`. Your function is called:
+
+- once with the first result, as soon as it is ready;
+- again after each committed change that alters the result: records added or removed, a different order, a changed value, or a changed conflict. A change that leaves the result as it was gives no call.
+
+A [transaction](transactions.md) gives at most one call, however many records it changes. In browsers, a write in one tab reaches the live queries of every tab of the same site.
+
+## See what changed
+
+```ts file=samples/run/live.ts region=changes
+```
+
+A live `find` also passes the changes since the result before: `added` and `changed` records with their position, `removed` keys, and `moved` keys with their old and new positions. Use them to update a long list without redrawing it. The first call lists every record as `added`.
+
+## Count live
+
+```ts file=samples/run/live.ts region=count
+```
+
+## Handle errors
+
+```ts file=samples/run/live.ts region=error
+```
+
+The second function gets the error when the query is not valid, or stops being valid (for example after a schema change removes a field it uses). The live query has then ended. Without an error function, the error is reported: in browsers through `reportError`, as an uncaught error; in Node with `console.error`.
+
+## Stop a live query
+
+```ts file=samples/run/live.ts region=unsubscribe
+```
+
+Stop a live query when its result is no longer shown: each running live query runs again after each change that can affect it.
+
+## Limits
+
+- A live query runs again in full after each change that may alter its result. Keep live queries on indexed fields, and few at a time on large collections. See [Performance](../performance.md).
+- A live `find` result has no `cursor`. To page, take cursors from a one-time `find`.
+
+## Learn more
+
+- [Glossary](../getting-started/glossary.md): the terms these pages use.
+- [React](../integrations/react.md): hooks that share one live query between components that ask for the same query.
+- [Query format, section 11](../generated/spec/query.md#11-live-queries): live queries.

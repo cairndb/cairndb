@@ -1,0 +1,64 @@
+---
+title: Records
+---
+
+# Records
+
+A **record** is one entry in a collection: its key and a value for each field that has one. Reads (`get`, `find`, `findOne`, live queries) give records as plain JavaScript objects, with a few extra properties for [conflicts](conflicts.md). Each record also keeps a **history** of the changes made to it.
+
+The examples on this page use this collection:
+
+```ts file=samples/run/records.ts region=open
+```
+
+## Read a record
+
+```ts file=samples/run/records.ts region=read
+```
+
+- Each field with a value is an own property of the object, so you can spread or serialise the record.
+- A field with no value is `undefined`; it is not a property at all. Counters and sets always have a value.
+- Values come in the types of the [schema](schema.md#write-and-read-typed-values): `bigint` for integers, dates and counters, `Uint8Array` for bytes.
+- A record is a snapshot. Changing its properties changes nothing in the database: write with the collection's methods.
+
+## Read a record's conflicts
+
+Besides its fields, every record you read has:
+
+| Property or method | What it gives or does |
+|---|---|
+| `inConflict` | `true` while the record has an open conflict on any field, or a delete conflict. |
+| `conflicts` | The open field conflicts, by field path: each with `base`, `versions` and `provisional`. Empty when there are none. |
+| `deleteConflict` | The open delete conflict, if any: the deletes, with their device and time. |
+| `resolve(field, value)` | Resolves a field's conflict. |
+| `resolveDelete(keep)` | Resolves the delete conflict. |
+
+These are not own properties, so spreading a record leaves them out. A field named like one of them hides it; use the collection's `resolve`, `resolveDelete` and `conflicts(key)` then. See [Conflicts](conflicts.md).
+
+## Read a record's history
+
+```ts file=samples/run/records.ts region=history
+```
+
+`history(key)` gives the record's changes, oldest first. An insert sets every field of the record, so its entry also lists the fields you left out, set to `undefined`. Each entry has:
+
+| Name | What it holds |
+|---|---|
+| `kind` | `insert`, `update`, `delete`, `resolve`, or `keep` (a deleted record kept by `resolveDelete(true)`). |
+| `changes` | The fields changed: for each, `op` (`set`, `add`, `setAdd` or `setRemove`) and `value`. |
+| `time` | When, in milliseconds since 1970, by the clock of the device that made the change. |
+| `device` | The id of the device that made it. |
+| `author` | Who made it. `undefined` until shared spaces, which are planned ([roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)). |
+| `write` | The change's id: its device and that device's number for it. |
+
+The collection's `history` setting decides how far back reads go: by default, 90 days. `{ changes: n }` keeps the last *n* changes of each record, `"forever"` all, `"off"` none.
+
+## Limits
+
+- The `history` setting hides old entries from reads, but does not free space yet: the database keeps every change, because merging with another device may still need it. Removing old changes comes with sync.
+- Restoring an old value from history is not offered by the JavaScript package yet: write the value again with `update`.
+
+## Learn more
+
+- [Glossary](../getting-started/glossary.md): the terms these pages use.
+- [Data model, section 8](../generated/spec/data-model.md#8-history): history.

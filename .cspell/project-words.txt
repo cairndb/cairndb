@@ -21,6 +21,7 @@ irtf
 keepboth
 libcrux
 libsodium
+LOCALAPPDATA
 mldsa
 mmap
 Nikitin
