@@ -14,7 +14,7 @@ Terms from [ADR 0011](../decisions/0011-encryption.md) (identity, recovery root,
 
 - **The person:** the user of an app built on CairnDB, who owns the data on their devices.
 - **The app:** the program a developer builds with CairnDB. It runs on the person's devices and sees all their data in plain form.
-- **The relay:** the server that stores and forwards sealed batches and attachments: CairnDB's hosted relay, a relay the developer runs, or the developer's own server or storage used in its place.
+- **The relay:** the server that stores and forwards sealed batches and attachments: CairnDB's open-source relay, run by the developer or by anyone they choose, or the developer's own server or storage used in its place.
 - **Unlocked device:** a device on which the database is open, or can be opened without anything the person has to type or present.
 - **Locked device:** a device that is switched off, or that has not been unlocked since it was started, so its key store is still closed. A phone that was unlocked once since start-up and then locked again counts as unlocked for the claims below, because the key store stays open so that sync can run in the background.
 
