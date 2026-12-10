@@ -3,10 +3,10 @@
 //!
 //! It holds the symmetric building blocks of sections 3 and 4 (key derivation and its labels, the
 //! labels of signatures and hashes, the committed seal, fingerprints, padding and the kind
-//! bytes), the passphrase slot's Argon2id (5.1), the recovery root and its words (6), a device's
-//! or the identity's keys (6.2), hybrid signatures (7) and grants (8). Random bytes come from a
-//! [`RandomSource`] the caller gives (the platform's secure generator); the crate has no
-//! generator of its own.
+//! bytes), the key file, its slots and the passphrase slot's Argon2id (5.1, 5.2), the recovery
+//! root and its words (6), a device's or the identity's keys (6.2), hybrid signatures (7) and
+//! grants (8). Random bytes come from a [`RandomSource`] the caller gives (the platform's secure
+//! generator); the crate has no generator of its own.
 //!
 //! ```
 //! use cairndb_crypto::{DeriveLabel, Key, RandomSource, derive, open, seal};
@@ -33,6 +33,7 @@ mod error;
 mod fingerprint;
 mod grant;
 mod key;
+mod key_file;
 mod keys;
 mod kind;
 #[cfg(test)]
@@ -55,6 +56,10 @@ pub use grant::{
     database_key_check, make_grant, open_grant, verify_grant,
 };
 pub use key::{KEY_LENGTH, Key};
+pub use key_file::{
+    COPY_LENGTH, CopyPosition, KEY_FILE_LENGTH, KeyFile, KeyFileChange, MAX_SLOT_IDENTIFIER_LENGTH,
+    MAX_SLOTS, NewKeyFile, NewSlot, Slot, SlotKind, SlotRandomness, Unlock, UnlockedKeyFile,
+};
 pub use keys::{PrivateKeys, PublicKeys, Seeds};
 pub use kind::{AtRestKind, ObjectKind};
 pub use labels::{HashLabel, SignatureLabel, labelled_hash, slot_challenge};

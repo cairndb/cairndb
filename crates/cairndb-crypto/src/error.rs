@@ -13,6 +13,9 @@
 /// - A passphrase slot's cost outside the limits, or memory the device cannot give, is
 ///   `storage`; recovery words or a root that are not valid, or a passphrase too long to
 ///   stretch, are `invalidValue`.
+/// - The key file's own cases have their names: `storage` when no copy is readable or the key
+///   is right but the file is damaged, `formatTooNew`, `wrongKey`, and `invalidValue` for a
+///   change the key file's limits refuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -56,6 +59,27 @@ pub enum Error {
     UnknownWord,
     /// The recovery words' checksum does not match.
     WordChecksum,
+    /// No copy of the key file is readable: both are torn, cut short or changed.
+    KeyFileUnreadable,
+    /// A copy of the key file has a version higher than this version knows, and no copy is
+    /// readable.
+    FormatTooNew,
+    /// The key or the slot's secret is right, but no copy of the key file is whole: a slot's
+    /// commitment or a copy's key check value matched, and its tag or MAC did not.
+    KeyFileDamaged,
+    /// The key, or the secret given for a key slot, does not open the key file.
+    WrongKey,
+    /// The key file has no slot of the id and kind asked for.
+    NoSuchSlot,
+    /// Adding the slot would pass a key file's limits: 16 slots, an identifier of 1,024 bytes,
+    /// or a copy of 4,096 bytes.
+    SlotLimit,
+    /// The key file already has a slot with the new slot's id.
+    SlotIdTaken,
+    /// Removing the slot would leave the key file with none.
+    LastSlot,
+    /// A page size that is not a power of two from 512 to 65,536.
+    PageSize,
 }
 
 impl Error {
@@ -77,13 +101,23 @@ impl Error {
             | Self::PublicKey => "tampered",
             Self::BadSignature => "badSignature",
             Self::UnsupportedSuite => "unsupportedSuite",
-            Self::CostOutOfLimits | Self::OutOfMemory => "storage",
+            Self::CostOutOfLimits
+            | Self::OutOfMemory
+            | Self::KeyFileUnreadable
+            | Self::KeyFileDamaged => "storage",
+            Self::FormatTooNew => "formatTooNew",
+            Self::WrongKey => "wrongKey",
             Self::PassphraseTooLong
             | Self::RootLength
             | Self::WordCharacter
             | Self::WrongWordCount
             | Self::UnknownWord
-            | Self::WordChecksum => "invalidValue",
+            | Self::WordChecksum
+            | Self::NoSuchSlot
+            | Self::SlotLimit
+            | Self::SlotIdTaken
+            | Self::LastSlot
+            | Self::PageSize => "invalidValue",
         }
     }
 }
@@ -118,6 +152,18 @@ impl std::fmt::Display for Error {
             Self::WordChecksum => {
                 "the recovery words' checksum does not match: a word is wrong or out of order"
             }
+            Self::KeyFileUnreadable => "no copy of the key file is readable",
+            Self::FormatTooNew => "the key file is in a newer version than this one knows",
+            Self::KeyFileDamaged => "the key is right, but the key file is damaged",
+            Self::WrongKey => "the key or secret given does not open the key file",
+            Self::NoSuchSlot => "the key file has no such slot",
+            Self::SlotLimit => {
+                "a key file has at most 16 slots, identifiers of at most 1,024 bytes, and each \
+                 copy fits in 4,096 bytes"
+            }
+            Self::SlotIdTaken => "the key file already has a slot with this id",
+            Self::LastSlot => "the key file's last slot cannot be removed",
+            Self::PageSize => "a page size is a power of two from 512 to 65,536",
         })
     }
 }
