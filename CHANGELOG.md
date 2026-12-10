@@ -26,6 +26,7 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 - JavaScript: upsert and bulk writes, local-only collections, deleting a database, JSON Lines export and import, a log option, data migrations with custom step functions, and events (`db.on`) for migration progress and failures, quarantine, rule failures and slow queries.
 - React: `@cairndb/react` with typed hooks for live queries, records, counts and conflicts, Suspense and server rendering, and an example to-do app.
 - Benchmarks comparing CairnDB with plain SQLite, measuring known slow spots as data grows, and size on disk, with a script comparing two commits and an on-demand CI workflow.
+- Faster core: an index on the change log by transaction (storage format 2), less work per write, and received transactions taken in within one SQLite transaction. Applying 10,000 received transactions went from about 9 s to 1.6 s; listing transactions for another device no longer slows down with the square of the log.
 - CI builds the core for the web (wasm32) on every runner.
 - Tooling: Rust and JavaScript workspaces with placeholder `cairndb` crate and package, `scripts/check.sh` running every check, CI on Linux, macOS and Windows, Renovate.
 
