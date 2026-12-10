@@ -85,4 +85,4 @@ const closing: string[] = []; // hide
 const onClose = (error: { code: string }) => closing.push(error.code); // hide
 db.products.count().subscribe(() => {}, onClose); // hide
 await db.close(); // hide
-assert.deepEqual(closing, ["storage"]); // hide
+assert.deepEqual(closing, ["databaseClosed"]); // hide

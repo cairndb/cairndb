@@ -27,12 +27,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use cairndb::{
-    Conflicts, DeviceId, Error, ErrorKind, HistoryChange, HistoryEntry, HistoryKind, Record, Value,
-    Version, WriteId,
-};
+use cairndb::{Conflicts, DeviceId, Error, HistoryEntry, Record, Value, Version, WriteId};
 use js_sys::{Array, BigInt, Object, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
+
+use crate::errors::invalid;
 
 /// An error as JavaScript receives it: `{ code, message }`, where `code` is the spec's name.
 #[must_use]
@@ -115,11 +114,6 @@ impl Drop for Walk {
             }
         });
     }
-}
-
-/// An `invalidValue` error for a value JavaScript gave.
-fn invalid(message: impl Into<String>) -> Error {
-    Error::new(ErrorKind::InvalidValue, message)
 }
 
 /// Sets `object[name] = value`. Setting a property of a plain object cannot fail.
@@ -453,14 +447,7 @@ pub fn history_to_js(entries: &[HistoryEntry]) -> Array {
         .map(|entry| {
             let object = Object::new();
             set(&object, "write", &write_to_js(&entry.write));
-            let kind = match entry.kind {
-                HistoryKind::Insert => "insert",
-                HistoryKind::Update => "update",
-                HistoryKind::Delete => "delete",
-                HistoryKind::Resolve => "resolve",
-                HistoryKind::Keep => "keep",
-            };
-            set(&object, "kind", &JsValue::from_str(kind));
+            set(&object, "kind", &JsValue::from_str(entry.kind.name()));
             set(&object, "author", &author_to_js(entry.author.as_ref()));
             set(
                 &object,
@@ -470,15 +457,9 @@ pub fn history_to_js(entries: &[HistoryEntry]) -> Array {
             set(&object, "time", &time_to_js(entry.time));
             let changes = Object::new();
             for (path, change) in &entry.changes {
-                let (name, value) = match change {
-                    HistoryChange::Set(v) => ("set", v),
-                    HistoryChange::Add(v) => ("add", v),
-                    HistoryChange::SetAdd(v) => ("setAdd", v),
-                    HistoryChange::SetRemove(v) => ("setRemove", v),
-                };
                 let item = Object::new();
-                set(&item, "op", &JsValue::from_str(name));
-                set(&item, "value", &value_to_js(value));
+                set(&item, "op", &JsValue::from_str(change.op()));
+                set(&item, "value", &value_to_js(change.value()));
                 set(&changes, path, &item);
             }
             set(&object, "changes", &changes);
@@ -490,14 +471,14 @@ pub fn history_to_js(entries: &[HistoryEntry]) -> Array {
 /// JSON as JavaScript reads it: numbers, strings, booleans, `null`, arrays and plain objects.
 #[must_use]
 pub fn json_to_js(json: &serde_json::Value) -> JsValue {
-    use serde_json::Value as Json;
+    use serde_json::Value as JsonValue;
     match json {
-        Json::Null => JsValue::NULL,
-        Json::Bool(b) => JsValue::from_bool(*b),
-        Json::Number(n) => n.as_f64().map_or(JsValue::NULL, JsValue::from_f64),
-        Json::String(s) => JsValue::from_str(s),
-        Json::Array(items) => items.iter().map(json_to_js).collect::<Array>().into(),
-        Json::Object(fields) => {
+        JsonValue::Null => JsValue::NULL,
+        JsonValue::Bool(b) => JsValue::from_bool(*b),
+        JsonValue::Number(n) => n.as_f64().map_or(JsValue::NULL, JsValue::from_f64),
+        JsonValue::String(s) => JsValue::from_str(s),
+        JsonValue::Array(items) => items.iter().map(json_to_js).collect::<Array>().into(),
+        JsonValue::Object(fields) => {
             let object = Object::new();
             for (name, value) in fields {
                 set(&object, name, &json_to_js(value));
@@ -505,4 +486,41 @@ pub fn json_to_js(json: &serde_json::Value) -> JsValue {
             object.into()
         }
     }
+}
+
+/// A count, write number or file offset as a JavaScript number.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "counts, write numbers and file offsets stay far below 2^53"
+)]
+pub(crate) fn float(n: u64) -> f64 {
+    n as f64
+}
+
+/// A length or index as a JavaScript number.
+pub(crate) fn usize_float(n: usize) -> f64 {
+    float(u64::try_from(n).unwrap_or(u64::MAX))
+}
+
+/// A whole, non-negative JavaScript number as `u64`.
+pub(crate) fn whole(value: &JsValue, what: &str) -> Result<u64, Error> {
+    let n = value
+        .as_f64()
+        .ok_or_else(|| invalid(format!("{what} must be a number")))?;
+    if n.fract() != 0.0 || !(0.0..=MAX_SAFE_INTEGER).contains(&n) {
+        return Err(invalid(format!("{what} must be a whole number from 0")));
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "checked to be whole and within 0..2^53"
+    )]
+    Ok(n as u64)
+}
+
+/// The string property `name` of `value`.
+pub(crate) fn string(value: &JsValue, name: &str) -> Result<String, Error> {
+    get(value, name)
+        .as_string()
+        .ok_or_else(|| invalid(format!("`{name}` must be a string")))
 }

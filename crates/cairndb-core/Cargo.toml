@@ -23,7 +23,6 @@ rusqlite = { workspace = true, features = ["bundled"] }
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 rusqlite = { workspace = true, features = ["ffi-sqlite-wasm-rs"] }
 
-
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["bundled"] }
 # The crate's own tests use `TestPlatform`.

@@ -45,6 +45,7 @@ export type { MigrationFunction, RuleFunction, RuleInput } from "./engine.ts";
 export {
   CairnDBError,
   CounterOverflowError,
+  DatabaseClosedError,
   DatabaseLockedError,
   type ErrorCode,
   ExistsError,

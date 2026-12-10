@@ -9,16 +9,18 @@
 use std::cell::Cell;
 
 use rsqlite_vfs::{
-    AccessMode, LockLevel, OpenOptions, OpenRequest, OpenedFile, SQLiteIoMethods, SQLiteVfs,
-    SyncOptions, VfsError, VfsErrorCode, VfsFile, VfsResult, VfsStore, register_vfs,
+    AccessMode, LockLevel, OpenAccess, OpenOptions, OpenRequest, OpenedFile, SQLiteIoMethods,
+    SQLiteVfs, SyncOptions, VfsError, VfsErrorCode, VfsFile, VfsResult, VfsStore, register_vfs,
 };
 use sqlite_wasm_rs::WasmOsCallback;
 use wasm_bindgen::prelude::*;
 
+use crate::convert::float;
+
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = open)]
-    fn fs_open(path: &str, create: bool, exclusive: bool) -> i32;
+    fn fs_open(path: &str, create: bool, exclusive: bool, read_only: bool) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = close)]
     fn fs_close(fd: i32);
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = read)]
@@ -39,15 +41,6 @@ extern "C" {
     fn fs_unlink(path: &str) -> i32;
     #[wasm_bindgen(js_namespace = __cairndbNodeFs, js_name = tempPath)]
     fn fs_temp_path(n: u32) -> String;
-}
-
-/// Offsets and sizes cross into JavaScript as floats; files stay far below 2^53 bytes.
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "file offsets stay far below 2^53 bytes"
-)]
-fn float(n: u64) -> f64 {
-    n as f64
 }
 
 fn io_error(code: VfsErrorCode, what: &'static str) -> VfsError {
@@ -148,7 +141,10 @@ impl VfsStore for Store {
             fs_temp_path(data.temp.get())
         };
         let create = options.create() || request.filename.is_none();
-        let fd = fs_open(&path, create, options.exclusive());
+        // A file SQLite opens read-only (checking another app's file, for one) is opened for
+        // reading only, so that a file this device may only read can be checked too.
+        let read_only = options.access() == OpenAccess::ReadOnly;
+        let fd = fs_open(&path, create, options.exclusive(), read_only);
         if fd < 0 {
             return Err(VfsError::new(
                 VfsErrorCode::CantOpen,
@@ -223,11 +219,33 @@ thread_local! {
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// The name this file system is registered under.
+const NAME: &str = "cairndb-nodefs";
+
+/// Whether this file system is SQLite's default, the one databases are opened through.
+fn is_default() -> bool {
+    use rusqlite::ffi;
+    // SAFETY: `sqlite3_vfs_find(NULL)` returns SQLite's default file system or NULL. A file
+    // system stays registered while the wasm instance lives (`install` here and `storage.rs`),
+    // and wasm here is single-threaded, so nothing unregisters it while its name is read. The
+    // name is a NUL-terminated string SQLite keeps for as long.
+    #[allow(
+        unsafe_code,
+        reason = "reading SQLite's default file system is an FFI call"
+    )]
+    unsafe {
+        let vfs = ffi::sqlite3_vfs_find(std::ptr::null());
+        !vfs.is_null()
+            && !(*vfs).zName.is_null()
+            && std::ffi::CStr::from_ptr((*vfs).zName).to_bytes() == NAME.as_bytes()
+    }
+}
+
 /// Whether anything is at `path` (a file, a folder, or a link, even one to nothing), if this
-/// file system is installed: `None` if it is not, `Some(Err(()))` if Node cannot say. SQLite's
-/// own checks follow links instead (`access`), as on native targets.
+/// file system is installed and SQLite's default: `None` if not, `Some(Err(()))` if Node cannot
+/// say. SQLite's own checks follow links instead (`access`), as on native targets.
 pub(crate) fn present(path: &str) -> Option<Result<bool, ()>> {
-    if !INSTALLED.with(Cell::get) {
+    if !INSTALLED.with(Cell::get) || !is_default() {
         return None;
     }
     Some(match fs_present(path) {
@@ -246,9 +264,8 @@ pub fn install() -> Result<(), String> {
     // as the VFS stays registered while SQLite may use it: it is never unregistered, so it lives
     // as long as the wasm instance, and wasm here is single-threaded.
     #[allow(unsafe_code, reason = "registering a SQLite VFS is an FFI call")]
-    let _registration =
-        unsafe { register_vfs::<Io, Vfs>("cairndb-nodefs", AppData::default(), true) }
-            .map_err(|e| format!("{e:?}"))?;
+    let _registration = unsafe { register_vfs::<Io, Vfs>(NAME, AppData::default(), true) }
+        .map_err(|e| format!("{e:?}"))?;
     INSTALLED.with(|i| i.set(true));
     Ok(())
 }

@@ -29,18 +29,18 @@ use std::rc::Rc;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, params};
 
-use crate::chain::{CollectionId, FieldId};
 use crate::database::{Database, View};
-use crate::derive::{Derived, FailureRow, MigratedChange, MigratedRow};
+use crate::encoding::typed::{FieldValue, column_to_value};
 use crate::error::{Error, ErrorKind, Result};
 use crate::merge::WriteId;
-use crate::merge::log::{LogChange, LogWrite, RecordLog};
 use crate::merge::record::{self, Collapse, Input};
+use crate::merge::record_log::{LogChange, LogWrite, RecordLog};
 use crate::migrate::steps::Step;
 use crate::migrate::{MigrationFailure, run};
+use crate::schema::chain::{CollectionId, FieldId};
 use crate::schema::{CollectionDef, FieldDef};
+use crate::storage::derived::{Derived, FailureRow, MigratedChange, MigratedRow};
 use crate::storage::{kind, op};
-use crate::typed::{FieldValue, column_to_value};
 use crate::value::Value;
 
 /// CBOR `null`.

@@ -5,7 +5,11 @@ use std::io::Cursor as Bytes;
 use std::sync::Arc;
 
 use cairndb_core::{Database, ErrorKind, Location, Query, Schema, TestPlatform, Value};
-use serde_json::{Value as Json, json};
+use serde_json::{Value as JsonValue, json};
+
+mod support;
+
+use support::record;
 
 fn schemas() -> Vec<Schema> {
     let v1 = json!({ "version": 1, "collections": {
@@ -35,13 +39,6 @@ fn schemas() -> Vec<Schema> {
         } }
     } });
     vec![Schema::from_json(&v1).unwrap()]
-}
-
-fn record(json: &Json) -> BTreeMap<String, Value> {
-    match Value::from_json(json) {
-        Value::Object(map) => map,
-        _ => panic!("a record is an object"),
-    }
 }
 
 fn open(seed: u64) -> Database {
@@ -319,8 +316,72 @@ fn the_header_gives_the_name_recorded_at_creation() {
     open_as("shop").close().unwrap();
     let db = open_as("other");
     let text = export(&db, Some(&["notes"]));
-    let header: Json = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let header: JsonValue = serde_json::from_str(text.lines().next().unwrap()).unwrap();
     assert_eq!(header["database"], "shop");
     drop(db);
     remove();
+}
+
+/// Notes of about 1 KiB each, written in transactions under the size limit, `count` in all.
+fn many_notes(db: &mut Database, count: usize) {
+    let text = "x".repeat(1_000);
+    for batch in 0..count / 1_000 {
+        db.write(|tx| {
+            for i in 0..1_000 {
+                let id = format!("n{:06}", batch * 1_000 + i);
+                tx.insert("notes", &record(&json!({ "id": id, "text": text })))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn an_export_larger_than_a_transaction_may_be_is_imported_again() {
+    let mut source = open(1);
+    many_notes(&mut source, 6_000);
+    let text = export(&source, None);
+    assert!(text.len() > 6 * 1024 * 1024, "{}", text.len());
+    let mut copy = open(2);
+    let device = copy.device_id();
+    assert_eq!(import(&mut copy, &text).unwrap(), 6_000);
+    assert_eq!(export(&copy, None), text);
+    assert_eq!(
+        copy.device_id(),
+        device,
+        "the write numbers were recorded in turn"
+    );
+    // Each of its transactions is one another device takes in.
+    let entries = copy.entries_since(&BTreeMap::new()).unwrap();
+    assert!(entries.len() > 1, "{} transactions", entries.len());
+    let mut other = open(3);
+    other.apply(&entries).unwrap();
+    assert_eq!(export(&other, None), text);
+    // Writes after it are numbered after its last.
+    copy.insert("notes", &record(&json!({ "id": "after", "text": "" })))
+        .unwrap();
+    assert_eq!(copy.device_id(), device);
+}
+
+#[test]
+fn a_large_import_that_fails_late_stores_nothing() {
+    let mut source = open(1);
+    many_notes(&mut source, 6_000);
+    let mut text = export(&source, None);
+    text.push_str(
+        "{\"collection\":\"notes\",\"key\":\"bad\",\"values\":{\"id\":\"bad\",\"text\":1}}\n",
+    );
+    let mut copy = open(2);
+    let device = copy.device_id();
+    let vector = copy.version_vector().unwrap();
+    let error = import(&mut copy, &text).expect_err("refused");
+    assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
+    assert!(error.to_string().contains("line 6002"), "{error}");
+    assert_eq!(copy.version_vector().unwrap(), vector);
+    assert_eq!(export(&copy, None).lines().count(), 1, "only the header");
+    // The write numbers recorded for the transactions before the failure were given back.
+    copy.insert("notes", &record(&json!({ "id": "after", "text": "" })))
+        .unwrap();
+    assert_eq!(copy.device_id(), device);
 }

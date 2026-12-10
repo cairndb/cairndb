@@ -13,12 +13,12 @@ use std::collections::BTreeSet;
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::chain::CollectionId;
 use crate::database::{Database, SqlTransaction, set_meta};
-use crate::derive;
 use crate::error::{ErrorKind, Result, err};
 use crate::migrate::MigrationProgress;
 use crate::migrate::translate::{Reuse, Rows, compute_at, replace_rows};
+use crate::schema::chain::CollectionId;
+use crate::storage::derived;
 
 /// The collections with steps in `version`, by id.
 fn collections_with_steps(db: &Database, version: u32) -> Vec<CollectionId> {
@@ -354,5 +354,5 @@ fn recompute_failed(db: &Database) -> Result<()> {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    derive::recompute_with(db, records, Reuse::Succeeded)
+    derived::recompute_with(db, records, Reuse::Succeeded)
 }

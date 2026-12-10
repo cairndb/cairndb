@@ -4,7 +4,6 @@
 
 #![allow(clippy::too_many_lines, reason = "tests play whole scenarios")]
 
-use std::collections::BTreeMap;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
@@ -12,14 +11,18 @@ use cairndb_core::{
     Database, ErrorKind, LiveChange, LiveEvent, LiveResult, Location, Query, QueryOptions, Read,
     Schema, TestPlatform, Value,
 };
-use serde_json::{Value as Json, json};
+use serde_json::{Value as JsonValue, json};
+
+mod support;
+
+use support::record;
 
 struct Device {
     db: Database,
     platform: Arc<TestPlatform>,
 }
 
-fn items(version: u32, fields: &Json, indexes: &Json) -> Schema {
+fn items(version: u32, fields: &JsonValue, indexes: &JsonValue) -> Schema {
     let mut all = json!({
         "id": { "type": "string" },
         "name": { "type": "string" },
@@ -54,13 +57,6 @@ fn open(letter: u8, schemas: &[Schema]) -> Device {
     Device { db, platform }
 }
 
-fn record(json: &Json) -> BTreeMap<String, Value> {
-    match Value::from_json(json) {
-        Value::Object(map) => map,
-        _ => panic!("a record is an object"),
-    }
-}
-
 fn insert(device: &mut Device, id: &str, name: &str, price: f64) {
     device
         .db
@@ -71,7 +67,7 @@ fn insert(device: &mut Device, id: &str, name: &str, price: f64) {
         .expect("inserts");
 }
 
-fn query(json: &Json) -> Query {
+fn query(json: &JsonValue) -> Query {
     Query::from_json(json).expect("a valid query")
 }
 
@@ -95,9 +91,9 @@ fn keys(event: &LiveEvent) -> Vec<String> {
     match event {
         LiveEvent::Update(update) => match &update.result {
             LiveResult::Records(records) => records.iter().map(|r| r.key.clone()).collect(),
-            LiveResult::Count(_) => panic!("a count"),
+            other => panic!("not records: {other:?}"),
         },
-        LiveEvent::Ended(e) => panic!("ended: {e}"),
+        other => panic!("not an update: {other:?}"),
     }
 }
 
@@ -123,10 +119,7 @@ fn an_invalid_live_query_fails_when_subscribed() {
         )
         .expect_err("count takes no sort");
     assert_eq!(error.kind(), ErrorKind::InvalidQuery);
-    a.db.set_query_options(QueryOptions {
-        require_index: true,
-        ..QueryOptions::default()
-    });
+    a.db.set_query_options(QueryOptions::default().with_require_index(true));
     let error =
         a.db.subscribe_channel(
             "items",
@@ -387,11 +380,11 @@ fn slow_query_warnings_come_once_per_subscription() {
     let mut a = open(b'A', &[v1()]);
     let warnings = Arc::new(Mutex::new(0));
     let count = Arc::clone(&warnings);
-    a.db.set_query_options(QueryOptions {
-        development: true,
-        on_slow_query: Some(Box::new(move |_| *count.lock().expect("lock") += 1)),
-        ..QueryOptions::default()
-    });
+    a.db.set_query_options(
+        QueryOptions::default()
+            .with_development(true)
+            .with_slow_query_handler(Box::new(move |_| *count.lock().expect("lock") += 1)),
+    );
     let (_, events) =
         a.db.subscribe_channel(
             "items",
@@ -533,10 +526,7 @@ fn turning_on_require_index_ends_a_live_query_with_no_usable_index() {
         )
         .expect("subscribes");
     drain(&events);
-    a.db.set_query_options(QueryOptions {
-        require_index: true,
-        ..QueryOptions::default()
-    });
+    a.db.set_query_options(QueryOptions::default().with_require_index(true));
     insert(&mut a, "tea", "tea", 1.0);
     assert!(matches!(
         &drain(&events)[..],

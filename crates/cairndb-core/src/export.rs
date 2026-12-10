@@ -3,7 +3,8 @@
 //! An export is UTF-8 text, one canonical JSON object per line: a header, then one line per
 //! record, collections by name and records by key. It holds each record's current values, not
 //! its history. An import reads one back into a database whose schema has its collections,
-//! checking every record like an insert, in one transaction. Both stream: neither holds more
+//! checking every record like an insert, all or nothing: stored in as many transactions as the
+//! size limit of a transaction needs, committed together. Both stream: neither holds more
 //! than one record in memory.
 
 use std::collections::BTreeMap;
@@ -13,12 +14,12 @@ use rusqlite::types::Value as SqlValue;
 use serde_json::Value as JsonValue;
 
 use crate::database::{Database, View};
+use crate::encoding::json::{Json, base64, base64_decode};
+use crate::encoding::typed::column_to_value;
 use crate::error::{Error, ErrorKind, Result, err};
-use crate::json::{Json, base64, base64_decode};
 use crate::log::LogLevel;
 use crate::schema::{FieldType, ItemType};
 use crate::storage;
-use crate::typed::column_to_value;
 use crate::value::Value;
 
 /// The version of the export format this core writes and the newest it reads.
@@ -161,9 +162,12 @@ impl Database {
         Ok(count)
     }
 
-    /// Reads an export written by [`Database::export`] and inserts its records, in one
-    /// transaction: all of them or, if any fails, none (`spec/data-model.md` section 12).
-    /// Each record is checked against this database's schema, as an insert is.
+    /// Reads an export written by [`Database::export`] and inserts its records: all of them or,
+    /// if any fails, none (`spec/data-model.md` section 12). Each record is checked against
+    /// this database's schema, as an insert is. The records are stored as several
+    /// transactions if one would be larger than a transaction may be, all in one SQLite
+    /// transaction, so an export of any size can be imported again, as long as each record's
+    /// encoding fits in a transaction.
     ///
     /// # Errors
     ///
@@ -182,6 +186,7 @@ impl Database {
         };
         let collections = self.read_header(&header)?;
         let records = self.write(|tx| {
+            tx.split_when_full();
             let mut count = 0;
             for (index, line) in lines.enumerate() {
                 let number = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(2);

@@ -42,7 +42,7 @@ A live `find` also passes the **live changes** since the result before, each a `
 
 The second function gets the error when the query is not valid, or stops being valid (for example after a schema change removes a field it uses). The live query has then ended. Without an error function, the error is reported: in browsers through `reportError`, as an uncaught error; in Node with `console.error`.
 
-Closing the database ends every live query too. Each error function gets a [`storage`](../generated/errors.md#storage) error saying the database is closed; a live query without one ends quietly.
+Closing the database ends every live query too. Each error function gets a [`databaseClosed`](../generated/errors.md#database-closed) error; a live query without one ends quietly.
 
 ## Stop a live query
 

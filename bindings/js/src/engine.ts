@@ -8,7 +8,7 @@
 import type { ErrorData } from "./errors.ts";
 import type { EngineEvent, LogLevel, QueryOptions, Request, VersionData } from "./protocol.ts";
 
-/** The wasm database (`crates/cairndb-wasm`, class `Db`). */
+/** The wasm database (`crates/cairndb-wasm`, `WasmDatabase`, class `Db`). */
 export interface WasmDb {
   migrate(schemas: string): void;
   schemaVersion(): number;
@@ -25,7 +25,6 @@ export interface WasmDb {
   takeEvents(): EngineEvent[];
   conflicts(collection: string, key: string): unknown;
   history(collection: string, key: string): unknown;
-  registerRule(name: string, rule: (input: unknown) => unknown): void;
   versionVector(): [string, number][];
   entriesSince(vector: [string, number][]): Uint8Array[];
   apply(entries: Uint8Array[]): unknown;
@@ -39,7 +38,7 @@ export interface WasmDb {
   free(): void;
 }
 
-/** What opening a wasm database takes (see `Db::open` in the wasm crate). */
+/** What opening a wasm database takes (see `WasmDatabase::open` in the wasm crate). */
 export interface WasmOpenConfig {
   name: string;
   schemas: string;
@@ -47,6 +46,8 @@ export interface WasmOpenConfig {
   recordPath?: string | undefined;
   test?: { time: number; seed: number; deviceByte: number } | undefined;
   migrations?: Record<string, MigrationFunction> | undefined;
+  /** The custom merge rules, in place before the database computes anything while it opens. */
+  rules?: Record<string, RuleFunction> | undefined;
   functionsBuild?: string | undefined;
   development?: boolean | undefined;
   log?: { level: LogLevel; recordData: boolean } | undefined;
@@ -80,7 +81,6 @@ const NO_QUERY_OPTIONS: QueryOptions = { requireIndex: false, development: false
 /** How the engine opens its database. */
 export interface EngineConfig extends Omit<WasmOpenConfig, "schemas" | "notify"> {
   development: boolean;
-  rules?: Record<string, RuleFunction> | undefined;
 }
 
 /** A session's subscription, by the session's own number. */
@@ -269,7 +269,7 @@ export class Engine {
   #runDelete(remove: () => void): void {
     try {
       remove();
-      this.#gone = { code: "storage", message: "the database was deleted" };
+      this.#gone = { code: "databaseClosed", message: "the database was deleted" };
     } catch (error) {
       const message = (error as { message?: string }).message ?? String(error);
       this.#gone = {
@@ -305,23 +305,11 @@ export class Engine {
   /** Opens the database with `schemas`, or moves it to them if they differ. */
   #schemasRequest(schemas: string): number {
     if (!this.#db) {
-      const { development, rules, ...open } = this.#config;
-      const db = this.#open({
-        ...open,
+      this.#db = this.#open({
+        ...this.#config,
         schemas,
-        development,
         notify: (event) => this.#broadcast(event),
       });
-      try {
-        for (const [name, rule] of Object.entries(rules ?? {})) {
-          db.registerRule(name, rule as (input: unknown) => unknown);
-        }
-      } catch (error) {
-        db.close();
-        db.free();
-        throw error;
-      }
-      this.#db = db;
       this.#schemas = schemas;
       this.#queryOptions = { requireIndex: false, development: false };
     } else if (schemas !== this.#schemas) {

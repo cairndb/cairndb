@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::database::Database;
-use crate::derive;
 use crate::error::{ErrorKind, Result, err};
 use crate::merge::WriteId;
 use crate::platform::DeviceId;
+use crate::storage::derived;
 use crate::value::Value;
 
 /// One current version of a field in conflict, or given to a custom rule.
@@ -191,7 +191,7 @@ impl Database {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
         // A step's input may read a field the rule merges: translations too are computed again.
-        derive::recompute_with(self, records, crate::migrate::Reuse::None)
+        derived::recompute_with(self, records, crate::migrate::Reuse::None)
     }
 }
 

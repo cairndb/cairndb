@@ -1,0 +1,165 @@
+//! A database: opening and creating it, moving it to newer schema versions, and reading records
+//! (`spec/storage.md` sections 4, 7 and 10).
+//!
+//! - [`open`]: opening and creating a database, with its options, and closing it.
+//! - [`path`]: database paths as SQLite is given them: file paths, never URIs.
+//! - [`probe`]: telling a CairnDB database from another file before opening or deleting it.
+//! - [`meta`]: the settings in `cairn_meta`.
+//! - [`moves`]: moving a database to a newer schema version.
+//! - [`read`]: reading records, and the version vector.
+//! - [`copies`]: a copy of the file open beside the original takes a new device id.
+//! - [`local_id`]: the second device id, of local-only collections.
+//! - [`delete`]: deleting a whole database.
+
+mod copies;
+mod delete;
+pub(crate) mod local_id;
+mod meta;
+mod moves;
+mod open;
+mod path;
+mod probe;
+mod read;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rusqlite::Connection;
+
+use crate::error::Result;
+use crate::merge::custom::{RuleFailure, RuleFunction};
+use crate::merge::quarantine::QuarantineReport;
+use crate::platform::{DeviceId, Platform};
+use crate::schema::CollectionDef;
+use crate::schema::chain::{Chain, CollectionId, FieldId};
+use local_id::LocalDevice;
+
+pub(crate) use meta::{meta_i64, set_meta, write_number_to_i64};
+pub use open::OpenOptions;
+
+/// Where a database is stored.
+#[derive(Clone, Copy, Debug)]
+pub enum Location<'a> {
+    /// In memory, gone when the database is closed.
+    Memory,
+    /// In a file. On the web, a path in the platform's SQLite file system. The path is always a
+    /// file path, never a SQLite URI: one that starts with `file:` names a file of that name.
+    File(&'a Path),
+}
+
+/// One CairnDB database on one device.
+///
+/// It is opened with the app's full list of schema versions, oldest first, and moves itself to
+/// the newest. All writes go through [`Database::write`] or its one-write shorthands.
+pub struct Database {
+    pub(crate) conn: Connection,
+    pub(crate) platform: Box<dyn Platform>,
+    pub(crate) chain: Chain,
+    pub(crate) version: u32,
+    /// This device's id, which its writes are numbered under (`spec/storage.md` section 4.5).
+    pub(crate) device: DeviceId,
+    /// The row of [`Database::device`] in `cairn_devices`: the number the log stores its
+    /// writes under.
+    pub(crate) device_row: i64,
+    /// The highest write number this device has used under its id.
+    pub(crate) held: u64,
+    /// This device's last clock reading, wall and count (`spec/merge-rules.md` section 3.2).
+    pub(crate) clock: (i64, i64),
+    /// Custom rules the app registered, by name.
+    pub(crate) rules: BTreeMap<String, Arc<RuleFunction>>,
+    /// Custom rule failures not yet taken by the app.
+    pub(crate) rule_failures: RefCell<Vec<RuleFailure>>,
+    /// Quarantines not yet taken by the app.
+    pub(crate) quarantine_reports: Vec<QuarantineReport>,
+    pub(crate) query_options: crate::query::ActiveQueryOptions,
+    /// The live queries subscribed (`spec/query.md` section 11).
+    pub(crate) live: crate::live::Live,
+    /// Migration functions, settings and reports (`spec/migrations.md`).
+    pub(crate) migrations: crate::migrate::State,
+    /// The database's name, as the app gave it when opening.
+    pub(crate) name: String,
+    /// The database file, or `None` in memory.
+    pub(crate) path: Option<PathBuf>,
+    /// The device id of local-only collections (`spec/storage.md` section 4.7).
+    pub(crate) local: LocalDevice,
+    /// How many local edits took the shortcut of `spec/storage.md` section 9.1, for tests.
+    #[cfg(test)]
+    pub(crate) local_edits: std::cell::Cell<u64>,
+    /// How many times `apply` tried an entry, for tests.
+    #[cfg(test)]
+    pub(crate) apply_tries: std::cell::Cell<usize>,
+}
+
+impl std::fmt::Debug for Database {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Database")
+            .field("version", &self.version)
+            .field("device", &self.device)
+            .field("held", &self.held)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A view of one collection in the schema version the device runs.
+pub(crate) struct View<'a> {
+    pub id: CollectionId,
+    pub name: &'a str,
+    pub def: &'a CollectionDef,
+    pub ids: &'a BTreeMap<String, FieldId>,
+}
+
+impl View<'_> {
+    /// The fields that have a column, with their ids.
+    pub fn value_fields(
+        &self,
+    ) -> impl Iterator<Item = (&String, FieldId, &crate::schema::FieldDef)> {
+        self.def
+            .fields
+            .iter()
+            .filter(|(_, f)| f.has_value())
+            .map(|(path, f)| (path, self.ids[path], f))
+    }
+}
+
+/// An SQLite transaction that rolls back unless committed.
+pub(crate) struct SqlTransaction<'c> {
+    conn: &'c Connection,
+    done: bool,
+}
+
+impl<'c> SqlTransaction<'c> {
+    pub fn begin(conn: &'c Connection) -> Result<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self { conn, done: false })
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for SqlTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+impl Database {
+    /// This device's id.
+    #[must_use]
+    pub fn device_id(&self) -> DeviceId {
+        self.device
+    }
+
+    /// The schema version the database runs.
+    #[must_use]
+    pub fn schema_version(&self) -> u32 {
+        self.version
+    }
+}

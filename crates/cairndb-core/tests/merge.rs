@@ -11,24 +11,24 @@ use cairndb_core::{
     CustomInput, Database, Entry, ErrorKind, HistoryChange, HistoryKind, Location, Schema,
     TestPlatform, Value,
 };
-use serde_json::{Value as Json, json};
+use serde_json::{Value as JsonValue, json};
+
+mod support;
+
+use support::{record, schema};
 
 struct Device {
     db: Database,
     platform: Arc<TestPlatform>,
 }
 
-fn schema(json: &Json) -> Schema {
-    Schema::from_json(json).unwrap_or_else(|e| panic!("schema refused: {e}"))
-}
-
-fn items(version: u32, extra: &Json) -> Schema {
+fn items(version: u32, extra: &JsonValue) -> Schema {
     let mut collection = json!({ "primaryKey": "id", "fields": {
         "id": { "type": "string" },
         "name": { "type": "string" },
         "price": { "type": "number" }
     } });
-    if let Json::Object(more) = extra {
+    if let JsonValue::Object(more) = extra {
         for (k, v) in more {
             if k == "fields" {
                 for (f, d) in v.as_object().expect("fields") {
@@ -52,13 +52,6 @@ fn open(letter: u8, schemas: &[Schema]) -> Device {
     )
     .expect("opens");
     Device { db, platform }
-}
-
-fn record(json: &Json) -> BTreeMap<String, Value> {
-    match Value::from_json(json) {
-        Value::Object(map) => map,
-        _ => panic!("a record is an object"),
-    }
 }
 
 fn entries(from: &Device, to: &Device) -> Vec<Entry> {

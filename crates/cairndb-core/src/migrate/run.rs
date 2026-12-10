@@ -9,10 +9,10 @@ use std::collections::BTreeMap;
 
 use serde_json::Value as JsonValue;
 
+use crate::encoding::typed::{FieldValue, coerce};
 use crate::migrate::Migrations;
 use crate::migrate::steps::{Action, Expr, Step};
 use crate::schema::{FieldDef, FieldType, ItemType, bytes_as_base64};
-use crate::typed::{FieldValue, coerce};
 use crate::value::Value;
 
 /// A step's failure, with a message for the app.

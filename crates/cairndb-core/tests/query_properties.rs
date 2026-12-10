@@ -23,7 +23,7 @@ use cairndb_core::{
     Cursor, Database, Decimal, ErrorKind, Location, Query, Read, Record, Schema, TestPlatform,
     Value,
 };
-use serde_json::{Value as Json, json};
+use serde_json::{Value as JsonValue, json};
 
 const SCHEMA: &str = r#"{"version": 1, "collections": {"items": {
     "primaryKey": "id",
@@ -129,7 +129,7 @@ fn random_value(rng: &mut Random, ty: Ty) -> Value {
 }
 
 /// A value in the query form, through the cursor's own conversion.
-fn query_json(value: &Value) -> Json {
+fn query_json(value: &Value) -> JsonValue {
     Cursor {
         values: vec![value.clone()],
         key: String::new(),
@@ -231,10 +231,10 @@ fn send(from: &Database, to: &mut Database) {
 
 // ---- Random queries ----
 
-fn random_field_cond(rng: &mut Random) -> (String, Json) {
+fn random_field_cond(rng: &mut Random) -> (String, JsonValue) {
     let (path, ty) = *rng.pick(&FIELDS);
     let value = |rng: &mut Random| query_json(&random_value(rng, ty));
-    let op: Json = match ty {
+    let op: JsonValue = match ty {
         Ty::Set | Ty::Arr => match rng.below(3) {
             0 => json!({ "$exists": rng.chance(50) }),
             _ => json!({ "$has": value(rng) }),
@@ -243,17 +243,17 @@ fn random_field_cond(rng: &mut Random) -> (String, Json) {
             let text = matches!(ty, Ty::Key | Ty::Str);
             match rng.below(if text { 14 } else { 12 }) {
                 0 => value(rng),
-                1 => Json::Null,
+                1 => JsonValue::Null,
                 2 => json!({ "$eq": value(rng) }),
-                3 => json!({ "$ne": if rng.chance(20) { Json::Null } else { value(rng) } }),
+                3 => json!({ "$ne": if rng.chance(20) { JsonValue::Null } else { value(rng) } }),
                 4 => json!({ "$gt": value(rng) }),
                 5 => json!({ "$gte": value(rng) }),
                 6 => json!({ "$lt": value(rng) }),
                 7 => json!({ "$lte": value(rng), "$gt": value(rng) }),
                 8 | 9 => {
-                    let mut list: Vec<Json> = (0..=rng.below(3)).map(|_| value(rng)).collect();
+                    let mut list: Vec<JsonValue> = (0..=rng.below(3)).map(|_| value(rng)).collect();
                     if rng.chance(30) {
-                        list.push(Json::Null);
+                        list.push(JsonValue::Null);
                     }
                     let name = if rng.below(2) == 0 { "$in" } else { "$nin" };
                     json!({ name: list })
@@ -267,7 +267,7 @@ fn random_field_cond(rng: &mut Random) -> (String, Json) {
     (path.to_owned(), op)
 }
 
-fn random_where(rng: &mut Random, depth: usize) -> Json {
+fn random_where(rng: &mut Random, depth: usize) -> JsonValue {
     let mut object = serde_json::Map::new();
     for _ in 0..rng.below(3) {
         let choice = if depth >= 3 { 0 } else { rng.below(6) };
@@ -280,29 +280,29 @@ fn random_where(rng: &mut Random, depth: usize) -> Json {
                 let list = (0..=rng.below(3))
                     .map(|_| random_where(rng, depth + 1))
                     .collect();
-                object.insert("$and".into(), Json::Array(list));
+                object.insert("$and".into(), JsonValue::Array(list));
             }
             4 => {
                 let list = (0..=rng.below(3))
                     .map(|_| random_where(rng, depth + 1))
                     .collect();
-                object.insert("$or".into(), Json::Array(list));
+                object.insert("$or".into(), JsonValue::Array(list));
             }
             _ => {
                 object.insert("$not".into(), random_where(rng, depth + 1));
             }
         }
     }
-    Json::Object(object)
+    JsonValue::Object(object)
 }
 
-fn random_query(rng: &mut Random, records: &[Record]) -> Json {
+fn random_query(rng: &mut Random, records: &[Record]) -> JsonValue {
     let mut query = serde_json::Map::new();
     if rng.chance(85) {
         query.insert("where".into(), random_where(rng, 0));
     }
     if rng.chance(15) {
-        query.insert("hasConflicts".into(), Json::Bool(rng.chance(50)));
+        query.insert("hasConflicts".into(), JsonValue::Bool(rng.chance(50)));
     }
     let sortable: Vec<(&str, Ty)> = FIELDS
         .iter()
@@ -334,31 +334,31 @@ fn random_query(rng: &mut Random, records: &[Record]) -> Json {
                 (*rng.pick(&KEYS)).to_owned()
             };
             let from = records.iter().find(|r| r.key == key);
-            let values: Vec<Json> = paths
+            let values: Vec<JsonValue> = paths
                 .iter()
                 .map(|(path, ty)| {
                     let own = from.and_then(|r| field(r, path)).filter(|_| rng.chance(70));
                     match own {
                         Some(v) => query_json(&v),
-                        None if rng.chance(30) => Json::Null,
+                        None if rng.chance(30) => JsonValue::Null,
                         None => query_json(&random_value(rng, *ty)),
                     }
                 })
                 .collect();
             query.insert("after".into(), json!({ "values": values, "key": key }));
         }
-        query.insert("sort".into(), Json::Array(sort));
+        query.insert("sort".into(), JsonValue::Array(sort));
     }
     if rng.chance(30) {
-        query.insert("limit".into(), Json::from(rng.below(6)));
+        query.insert("limit".into(), JsonValue::from(rng.below(6)));
     }
     if rng.chance(20) {
-        query.insert("skip".into(), Json::from(rng.below(4)));
+        query.insert("skip".into(), JsonValue::from(rng.below(4)));
     }
     if rng.chance(15) {
         query.insert("select".into(), json!(["s", "o.t", "c"]));
     }
-    Json::Object(query)
+    JsonValue::Object(query)
 }
 
 // ---- The evaluator ----
@@ -381,7 +381,7 @@ fn ty_of(path: &str) -> Ty {
 }
 
 /// A query value read back as the record's value type.
-fn typed(json: &Json, ty: Ty) -> Value {
+fn typed(json: &JsonValue, ty: Ty) -> Value {
     match ty {
         Ty::Key | Ty::Str | Ty::Set => Value::String(json.as_str().expect("a string").into()),
         Ty::Num => Value::Number(json.as_f64().expect("a number")),
@@ -417,8 +417,8 @@ fn compare(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-fn op_holds(value: Option<&Value>, op: &str, arg: &Json, ty: Ty) -> bool {
-    let eq = |v: Option<&Value>, arg: &Json| match (v, arg.is_null()) {
+fn op_holds(value: Option<&Value>, op: &str, arg: &JsonValue, ty: Ty) -> bool {
+    let eq = |v: Option<&Value>, arg: &JsonValue| match (v, arg.is_null()) {
         (None, true) => true,
         (Some(_), true) | (None, false) => false,
         (Some(v), false) => compare(v, &typed(arg, ty)) == Ordering::Equal,
@@ -460,7 +460,7 @@ fn op_holds(value: Option<&Value>, op: &str, arg: &Json, ty: Ty) -> bool {
     }
 }
 
-fn where_holds(record: &Record, filter: &Json) -> bool {
+fn where_holds(record: &Record, filter: &JsonValue) -> bool {
     filter
         .as_object()
         .expect("a where object")
@@ -485,7 +485,7 @@ fn where_holds(record: &Record, filter: &Json) -> bool {
                     field(record, path)
                 };
                 match value {
-                    Json::Object(ops) => ops
+                    JsonValue::Object(ops) => ops
                         .iter()
                         .all(|(op, arg)| op_holds(own.as_ref(), op, arg, ty)),
                     plain => op_holds(own.as_ref(), "$eq", plain, ty),
@@ -495,16 +495,16 @@ fn where_holds(record: &Record, filter: &Json) -> bool {
 }
 
 /// `(path, descending, empty first)` per sort entry.
-fn sort_entries(query: &Json) -> Vec<(String, bool, bool)> {
+fn sort_entries(query: &JsonValue) -> Vec<(String, bool, bool)> {
     query
         .get("sort")
-        .and_then(Json::as_array)
+        .and_then(JsonValue::as_array)
         .map(|list| {
             list.iter()
                 .map(|entry| {
                     let (path, how) = entry.as_object().unwrap().iter().next().unwrap();
                     let (order, empty) = match how {
-                        Json::String(o) => (o.as_str(), None),
+                        JsonValue::String(o) => (o.as_str(), None),
                         long => (long["order"].as_str().unwrap(), long.get("empty")),
                     };
                     let descending = order == "desc";
@@ -565,10 +565,10 @@ fn position(record: &Record, entries: &[(String, bool, bool)]) -> Vec<Option<Val
 }
 
 /// The keys `find` must return, and the number `count` must return for the same conditions.
-fn evaluate(records: &[Record], query: &Json) -> (Vec<String>, usize) {
+fn evaluate(records: &[Record], query: &JsonValue) -> (Vec<String>, usize) {
     let empty = json!({});
     let filter = query.get("where").unwrap_or(&empty);
-    let conflicts = query.get("hasConflicts").and_then(Json::as_bool);
+    let conflicts = query.get("hasConflicts").and_then(JsonValue::as_bool);
     let mut matching: Vec<&Record> = records
         .iter()
         .filter(|r| where_holds(r, filter) && conflicts.is_none_or(|c| c == r.in_conflict))
@@ -596,10 +596,10 @@ fn evaluate(records: &[Record], query: &Json) -> (Vec<String>, usize) {
                 == Ordering::Greater
         });
     }
-    let skip = query.get("skip").and_then(Json::as_u64).unwrap_or(0) as usize;
+    let skip = query.get("skip").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
     let limit = query
         .get("limit")
-        .and_then(Json::as_u64)
+        .and_then(JsonValue::as_u64)
         .map_or(usize::MAX, |l| l as usize);
     let keys = matching
         .iter()
@@ -689,7 +689,7 @@ fn random_queries_agree_with_the_evaluator() {
             // findOne is the first of find with limit 1.
             let one = db.find_one("items", &query).expect("findOne");
             let mut first_json = json.clone();
-            first_json["limit"] = Json::from(1);
+            first_json["limit"] = JsonValue::from(1);
             let (first, _) = evaluate(&records, &first_json);
             assert_eq!(
                 one.map(|r| r.key),
@@ -703,7 +703,7 @@ fn random_queries_agree_with_the_evaluator() {
                     count_json.insert(part.into(), v.clone());
                 }
             }
-            let count_query = Query::from_json(&Json::Object(count_json)).unwrap();
+            let count_query = Query::from_json(&JsonValue::Object(count_json)).unwrap();
             assert_eq!(
                 db.count("items", &count_query).expect("count"),
                 expected_count as u64,

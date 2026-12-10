@@ -1,0 +1,371 @@
+//! An entry's canonical encoding (`spec/storage.md` section 5.6): built from the log for the
+//! entries another device lacks, and decoded and checked for its encoding when received
+//! (check 1 of section 5.5).
+
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
+
+use super::{Entry, encoding};
+use crate::database::Database;
+use crate::encoding::cbor::{self, DecodeError, Encoder, Item, Walker};
+use crate::error::{ErrorKind, Result, err};
+use crate::platform::DeviceId;
+use crate::schema::chain::CollectionId;
+
+/// One received write.
+pub(super) struct ReceivedWrite {
+    pub(super) wall: i64,
+    pub(super) count: i64,
+    pub(super) kind: i64,
+    pub(super) collection: CollectionId,
+    pub(super) key: String,
+    pub(super) on_delete: i64,
+    pub(super) changes: Vec<ReceivedChange>,
+}
+
+/// One received change.
+pub(super) struct ReceivedChange {
+    pub(super) field: i64,
+    pub(super) op: i64,
+    pub(super) rule: Option<String>,
+    /// The value's bytes, as they arrived.
+    pub(super) value: Vec<u8>,
+    pub(super) item: Item,
+}
+
+/// A received transaction, decoded.
+pub(super) struct Received {
+    pub(super) device: DeviceId,
+    pub(super) first: i64,
+    pub(super) last: i64,
+    pub(super) saw: Vec<(DeviceId, i64)>,
+    pub(super) saw_bytes: Vec<u8>,
+    pub(super) schema: u32,
+    pub(super) hash: [u8; 32],
+    pub(super) digest: [u8; 32],
+    pub(super) writes: Vec<ReceivedWrite>,
+}
+
+/// A transaction's writes, in order. The index `cairn_writes_txn` serves it: no scan, no sort.
+pub(super) const WRITES_OF_TRANSACTION: &str =
+    "SELECT number, wall, count, kind, collection, key, onDelete
+     FROM cairn_writes WHERE txn = ?1 ORDER BY number";
+
+/// The most bytes a CBOR integer, or the head of a text, byte string or array, takes.
+const MAX_HEAD: usize = 9;
+
+/// The most bytes the encoding of a transaction with no writes takes, with `saw` of
+/// `saw_bytes` bytes: what [`encode_transaction`] writes before the first write.
+pub(crate) fn transaction_bound(saw_bytes: usize) -> usize {
+    // The array of six, the device id, `first`, `saw`, the schema version, the hash, and the
+    // head of the array of writes.
+    1 + (MAX_HEAD + 16) + MAX_HEAD + saw_bytes + MAX_HEAD + (MAX_HEAD + 32) + MAX_HEAD
+}
+
+/// The most bytes a write of a record with a key of `key_bytes` bytes adds to its
+/// transaction's encoding, given each change's rule name length, if it has a rule, and value
+/// length: what [`encode_transaction`] writes for it.
+pub(crate) fn write_bound(
+    key_bytes: usize,
+    changes: impl Iterator<Item = (Option<usize>, usize)>,
+) -> usize {
+    // The array of seven, the clock reading, the kind, the collection, the key, `onDelete`,
+    // and the head of the array of changes.
+    let head = 1 + 4 * MAX_HEAD + (MAX_HEAD + key_bytes) + MAX_HEAD + MAX_HEAD;
+    head + changes
+        .map(|(rule, value)| 1 + 2 * MAX_HEAD + rule.map_or(1, |r| MAX_HEAD + r) + value)
+        .sum::<usize>()
+}
+
+/// Builds the canonical encoding of the transaction with local number `txn` from the log.
+pub(crate) fn encode_transaction(conn: &Connection, txn: i64) -> Result<Vec<u8>> {
+    let (dev, first, saw, schema, hash, device): (i64, i64, Vec<u8>, i64, Vec<u8>, Vec<u8>) = conn
+        .prepare_cached(
+            "SELECT t.dev, t.first, t.saw, t.schema, t.hash, d.id
+             FROM cairn_transactions t JOIN cairn_devices d ON d.dev = t.dev WHERE t.txn = ?1",
+        )?
+        .query_row([txn], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+    let mut writes = conn.prepare_cached(WRITES_OF_TRANSACTION)?;
+    let writes = writes
+        .query_map([txn], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut changes = conn.prepare_cached(
+        "SELECT c.field, c.op, r.name, c.value FROM cairn_changes c
+         LEFT JOIN cairn_rules r ON r.rule = c.rule
+         WHERE c.dev = ?1 AND c.number = ?2 ORDER BY c.field",
+    )?;
+    let mut e = Encoder::new();
+    e.array(6);
+    e.bytes(&device);
+    e.integer(first);
+    e.raw(&saw);
+    e.integer(schema);
+    e.bytes(&hash);
+    e.array(writes.len());
+    for (number, wall, count, write_kind, collection, key, on_delete) in writes {
+        let rows = changes
+            .query_map(params![dev, number], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        e.array(7);
+        e.integer(wall);
+        e.integer(count);
+        e.integer(write_kind);
+        e.integer(collection);
+        e.text(&key);
+        e.integer(on_delete);
+        e.array(rows.len());
+        for (field, change_op, rule, value) in rows {
+            e.array(4);
+            e.integer(field);
+            e.integer(change_op);
+            match rule {
+                Some(name) => e.text(&name),
+                None => e.null(),
+            }
+            e.raw(&value);
+        }
+    }
+    Ok(e.into_bytes())
+}
+
+impl Database {
+    /// The change log entries this device holds that a device with `vector` lacks, in an order in
+    /// which they can be applied (each after every entry it saw).
+    ///
+    /// **Unstable**: for tests and experiments, until sync between devices is built in a
+    /// later version. It may change or go in any version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// `storage` if SQLite fails or the log does not match its stored digests.
+    pub fn entries_since(&self, vector: &BTreeMap<DeviceId, u64>) -> Result<Vec<Entry>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT t.txn, t.last, t.digest, d.id FROM cairn_transactions t
+             JOIN cairn_devices d ON d.dev = t.dev WHERE d.local = 0 ORDER BY t.txn",
+        )?;
+        let rows = statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (txn, last, digest, device) in rows {
+            let held = DeviceId::try_from(device.as_slice())
+                .ok()
+                .and_then(|id| vector.get(&id).copied())
+                .unwrap_or(0);
+            if u64::try_from(last).is_ok_and(|last| last <= held) {
+                continue;
+            }
+            let bytes = encode_transaction(&self.conn, txn)?;
+            if Sha256::digest(&bytes).as_slice() != digest.as_slice() {
+                return err(
+                    ErrorKind::Storage,
+                    format!("transaction {txn} does not match its stored digest"),
+                );
+            }
+            out.push(Entry { bytes });
+        }
+        Ok(out)
+    }
+}
+
+/// The largest entry taken in: 4 MiB, the largest canonical transaction there may be
+/// (`spec/sync.md` section 14). A larger one is refused before it is decoded, so that its
+/// decoded form, some 32 bytes for each byte of a flat array, is never built.
+pub(crate) const MAX_ENTRY_BYTES: usize = 4 << 20;
+
+/// Decodes an entry and checks its encoding (check 1 of `spec/storage.md` section 5.5).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass over the canonical encoding, part by part"
+)]
+pub(super) fn decode(bytes: &[u8]) -> Result<Received> {
+    if bytes.len() > MAX_ENTRY_BYTES {
+        return Err(encoding(format!(
+            "an entry of {} bytes, larger than the largest transaction ({MAX_ENTRY_BYTES} bytes)",
+            bytes.len()
+        )));
+    }
+    let item = cbor::decode(bytes).map_err(|e| encoding(format!("not deterministic CBOR: {e}")))?;
+    let Item::Array(parts) = item else {
+        return Err(encoding("a transaction is a CBOR array"));
+    };
+    let [device, first, saw, schema, hash, writes] = parts.as_slice() else {
+        return Err(encoding("a transaction has six parts"));
+    };
+    let device: DeviceId = match device {
+        Item::Bytes(b) => b.as_slice().try_into().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| encoding("the device id is 16 bytes"))?;
+    let first = positive(first).ok_or_else(|| encoding("`first` is a write number from 1"))?;
+    let Item::Map(pairs) = saw else {
+        return Err(encoding("`saw` is a CBOR map"));
+    };
+    let mut seen = Vec::with_capacity(pairs.len());
+    for (key, number) in pairs {
+        let id: DeviceId = match key {
+            Item::Bytes(b) => b.as_slice().try_into().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| encoding("`saw` maps 16-byte device ids"))?;
+        let number =
+            positive(number).ok_or_else(|| encoding("`saw` maps to write numbers from 1"))?;
+        if id == device {
+            return Err(encoding("`saw` holds the sending device's own id"));
+        }
+        seen.push((id, number));
+    }
+    let schema = positive(schema)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| encoding("`schema` is a version from 1"))?;
+    let hash: [u8; 32] = match hash {
+        Item::Bytes(b) => b.as_slice().try_into().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| encoding("`hash` is 32 bytes"))?;
+    let Item::Array(write_items) = writes else {
+        return Err(encoding("`writes` is a CBOR array"));
+    };
+    if write_items.is_empty() {
+        return Err(encoding("a transaction has at least one write"));
+    }
+    let count = i64::try_from(write_items.len()).map_err(|_| encoding("too many writes"))?;
+    let last = first
+        .checked_add(count - 1)
+        .ok_or_else(|| encoding("write numbers beyond 64 bits"))?;
+    // The raw bytes of `saw` and of every value, as they arrived.
+    let mut walker = Walker::new(bytes);
+    walked(walker.head())?;
+    walked(walker.skip())?;
+    walked(walker.skip())?;
+    let saw_bytes = walked(walker.span())?.to_vec();
+    walked(walker.skip())?;
+    walked(walker.skip())?;
+    walked(walker.head())?;
+    let mut out = Vec::with_capacity(write_items.len());
+    for write in write_items {
+        let Item::Array(fields) = write else {
+            return Err(encoding("a write is a CBOR array"));
+        };
+        let [wall, count, write_kind, collection, key, on_delete, changes] = fields.as_slice()
+        else {
+            return Err(encoding("a write has seven parts"));
+        };
+        let int = |item: &Item, what: &str| {
+            item.as_i64()
+                .ok_or_else(|| encoding(format!("a write's {what} is a 64-bit integer")))
+        };
+        let Item::Text(key) = key else {
+            return Err(encoding("a write's key is a text string"));
+        };
+        let Item::Array(change_items) = changes else {
+            return Err(encoding("a write's changes are a CBOR array"));
+        };
+        walked(walker.head())?;
+        for _ in 0..6 {
+            walked(walker.skip())?;
+        }
+        walked(walker.head())?;
+        let mut parsed = Vec::with_capacity(change_items.len());
+        for change in change_items {
+            let Item::Array(parts) = change else {
+                return Err(encoding("a change is a CBOR array"));
+            };
+            let [field, change_op, rule, value] = parts.as_slice() else {
+                return Err(encoding("a change has four parts"));
+            };
+            let field = int(field, "field id")?;
+            if parsed
+                .last()
+                .is_some_and(|c: &ReceivedChange| c.field >= field)
+            {
+                return Err(encoding("changes are in order of field id, one per field"));
+            }
+            let rule = match rule {
+                Item::Null => None,
+                Item::Text(name) => Some(name.clone()),
+                _ => return Err(encoding("a change's rule is a name or null")),
+            };
+            walked(walker.head())?;
+            for _ in 0..3 {
+                walked(walker.skip())?;
+            }
+            parsed.push(ReceivedChange {
+                field,
+                op: int(change_op, "operation")?,
+                rule,
+                value: walked(walker.span())?.to_vec(),
+                item: value.clone(),
+            });
+        }
+        out.push(ReceivedWrite {
+            wall: int(wall, "clock reading")?,
+            count: int(count, "clock count")?,
+            kind: int(write_kind, "kind")?,
+            collection: int(collection, "collection id")?,
+            key: key.clone(),
+            on_delete: int(on_delete, "delete rule")?,
+            changes: parsed,
+        });
+    }
+    Ok(Received {
+        device,
+        first,
+        last,
+        saw: seen,
+        saw_bytes,
+        schema,
+        hash,
+        digest: Sha256::digest(bytes).into(),
+        writes: out,
+    })
+}
+
+/// A whole number from 1 that fits a signed 64-bit integer.
+pub(super) fn positive(item: &Item) -> Option<i64> {
+    match item {
+        Item::Unsigned(n) if *n >= 1 => i64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+/// A step of the [`Walker`] over bytes already decoded once: an error there is still the
+/// entry's encoding's.
+pub(super) fn walked<T>(result: std::result::Result<T, DecodeError>) -> Result<T> {
+    result.map_err(|e| encoding(e.to_string()))
+}

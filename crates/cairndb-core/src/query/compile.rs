@@ -9,15 +9,15 @@
 use std::fmt::Write as _;
 
 use rusqlite::types::Value as SqlValue;
-use serde_json::Value as Json;
+use serde_json::Value as JsonValue;
 
 use super::parse::{After, Cond, Op, Query, SortEntry, Where, invalid};
 use crate::database::View;
+use crate::encoding::json::base64_decode;
+use crate::encoding::typed::{coerce, coerce_set_item, exact_integer, total_bytes};
 use crate::error::Result;
-use crate::json::base64_decode;
 use crate::schema::{FieldDef, FieldType, ItemType};
 use crate::storage;
-use crate::typed::{coerce, coerce_set_item, exact_integer, total_bytes};
 use crate::value::{Decimal, Value};
 
 /// The alias of the record table in compiled SQL.
@@ -139,7 +139,7 @@ pub(crate) struct Columns<'v> {
 
 impl<'v> Columns<'v> {
     /// The collection's id.
-    pub fn collection(&self) -> crate::chain::CollectionId {
+    pub fn collection(&self) -> crate::schema::chain::CollectionId {
         self.view.id
     }
 
@@ -341,7 +341,7 @@ fn op_sql(field: Field<'_>, op: &Op, negated: bool, at: &str, out: &mut Sql) -> 
     let c = field.column;
     let allowed = match op {
         // `null`, `$eq: null` and `$ne: null` are `$exists`, which every type takes.
-        Op::Exists(_) | Op::Eq(Json::Null) | Op::Ne(Json::Null) => true,
+        Op::Exists(_) | Op::Eq(JsonValue::Null) | Op::Ne(JsonValue::Null) => true,
         Op::Has(_) => field.kind == Kind::Array,
         Op::StartsWith(_) | Op::Contains(_) => field.kind == Kind::Text,
         _ => field.kind != Kind::Array,
@@ -354,14 +354,14 @@ fn op_sql(field: Field<'_>, op: &Op, negated: bool, at: &str, out: &mut Sql) -> 
     }
     match op {
         // Counters, sets and the primary key always have a value.
-        Op::Eq(Json::Null) | Op::Exists(false) if field.always => {
+        Op::Eq(JsonValue::Null) | Op::Exists(false) if field.always => {
             out.push(if negated { "1" } else { "0" });
         }
-        Op::Ne(Json::Null) | Op::Exists(true) if field.always => {
+        Op::Ne(JsonValue::Null) | Op::Exists(true) if field.always => {
             out.push(if negated { "0" } else { "1" });
         }
-        Op::Eq(Json::Null) | Op::Exists(false) => exists_sql(c, negated, out),
-        Op::Ne(Json::Null) | Op::Exists(true) => exists_sql(c, !negated, out),
+        Op::Eq(JsonValue::Null) | Op::Exists(false) => exists_sql(c, negated, out),
+        Op::Ne(JsonValue::Null) | Op::Exists(true) => exists_sql(c, !negated, out),
         Op::Eq(value) | Op::Ne(value) => {
             let value = sql_value(field, value, at)?;
             // $ne is the exact negation of $eq.
@@ -512,11 +512,11 @@ fn check_string(s: &str, at: &str) -> Result<()> {
 }
 
 /// Converts a query value to the value of the field's column, or fails with `invalidQuery`.
-pub(crate) fn sql_value(field: Field<'_>, json: &Json, at: &str) -> Result<SqlValue> {
+pub(crate) fn sql_value(field: Field<'_>, json: &JsonValue, at: &str) -> Result<SqlValue> {
     column_value(field.def, field.kind == Kind::Text, json, at)
 }
 
-fn column_value(def: &FieldDef, text: bool, json: &Json, at: &str) -> Result<SqlValue> {
+fn column_value(def: &FieldDef, text: bool, json: &JsonValue, at: &str) -> Result<SqlValue> {
     let wrong = || {
         invalid(
             at,
@@ -561,16 +561,16 @@ fn column_value(def: &FieldDef, text: bool, json: &Json, at: &str) -> Result<Sql
 
 /// A counter value in units of the scale: a whole number, or a decimal string with at most
 /// `scale` decimal places. Exact up to 128 bits, as totals are.
-fn counter_value(json: &Json, scale: u8) -> Option<i128> {
+fn counter_value(json: &JsonValue, scale: u8) -> Option<i128> {
     let decimal = match json {
-        Json::Number(n) => n
+        JsonValue::Number(n) => n
             .as_i64()
             .map(i128::from)
             .or_else(|| n.as_u64().map(i128::from))
             // A whole float such as `12.0`, as writes take it.
             .or_else(|| n.as_f64().and_then(exact_integer).map(i128::from))
             .and_then(|i| Decimal::new(i, 0))?,
-        Json::String(s) => Decimal::parse(s)?,
+        JsonValue::String(s) => Decimal::parse(s)?,
         _ => return None,
     };
     if decimal.scale() > scale {
@@ -581,7 +581,7 @@ fn counter_value(json: &Json, scale: u8) -> Option<i128> {
 
 /// Converts a `$has` value to the item as `json_each` reads it from the column's canonical
 /// JSON: bytes stay base64 text, booleans become 0 or 1.
-fn item_value(def: &FieldDef, json: &Json, at: &str) -> Result<SqlValue> {
+fn item_value(def: &FieldDef, json: &JsonValue, at: &str) -> Result<SqlValue> {
     let items = def.items.unwrap_or(ItemType::String);
     if items == ItemType::Bytes {
         return match json.as_str() {
@@ -719,15 +719,18 @@ mod tests {
 
     #[test]
     fn counter_values_are_exact() {
-        assert_eq!(counter_value(&Json::from("12.5"), 2), Some(1250));
-        assert_eq!(counter_value(&Json::from("12.50"), 2), Some(1250));
-        assert_eq!(counter_value(&Json::from(3), 2), Some(300));
-        assert_eq!(counter_value(&Json::from("1.005"), 2), None);
-        assert_eq!(counter_value(&Json::from(1.5), 2), None);
-        assert_eq!(counter_value(&Json::from(12.0), 2), Some(1200));
-        assert_eq!(counter_value(&Json::from(-3.0), 0), Some(-3));
+        assert_eq!(counter_value(&JsonValue::from("12.5"), 2), Some(1250));
+        assert_eq!(counter_value(&JsonValue::from("12.50"), 2), Some(1250));
+        assert_eq!(counter_value(&JsonValue::from(3), 2), Some(300));
+        assert_eq!(counter_value(&JsonValue::from("1.005"), 2), None);
+        assert_eq!(counter_value(&JsonValue::from(1.5), 2), None);
+        assert_eq!(counter_value(&JsonValue::from(12.0), 2), Some(1200));
+        assert_eq!(counter_value(&JsonValue::from(-3.0), 0), Some(-3));
         assert_eq!(
-            counter_value(&Json::from("170141183460469231731687303715884105727"), 0),
+            counter_value(
+                &JsonValue::from("170141183460469231731687303715884105727"),
+                0
+            ),
             Some(i128::MAX)
         );
     }

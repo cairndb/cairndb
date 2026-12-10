@@ -50,59 +50,64 @@ pub enum LiveChange {
     },
 }
 
-/// The changes that turn `old` into `new`, in the order: removed, added, moved, changed, each
-/// by index.
-pub(crate) fn between(old: &[Record], new: &[Record]) -> Vec<LiveChange> {
-    let old_index: BTreeMap<&str, usize> = old
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (r.key.as_str(), i))
-        .collect();
-    let new_keys: BTreeMap<&str, usize> = new
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (r.key.as_str(), i))
-        .collect();
-    let mut changes: Vec<LiveChange> = old
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| !new_keys.contains_key(r.key.as_str()))
-        .map(|(index, r)| LiveChange::Removed {
-            index,
-            key: r.key.clone(),
-        })
-        .collect();
-    // The records in both, in the new order, with their old index.
-    let mut kept = Vec::new();
-    for (index, record) in new.iter().enumerate() {
-        match old_index.get(record.key.as_str()) {
-            Some(&from) => kept.push((index, from)),
-            None => changes.push(LiveChange::Added {
+impl LiveChange {
+    /// The changes that turn `old` into `new`, in the order: removed, added, moved, changed, each
+    /// by index (`spec/query.md` section 11). As few records as can be are moved: those outside
+    /// one longest run that keeps its order. A binding that has a live query's last result, and a
+    /// new one, gets the changes between them from here.
+    #[must_use]
+    pub fn between(old: &[Record], new: &[Record]) -> Vec<LiveChange> {
+        let old_index: BTreeMap<&str, usize> = old
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.key.as_str(), i))
+            .collect();
+        let new_keys: BTreeMap<&str, usize> = new
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.key.as_str(), i))
+            .collect();
+        let mut changes: Vec<LiveChange> = old
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !new_keys.contains_key(r.key.as_str()))
+            .map(|(index, r)| LiveChange::Removed {
                 index,
-                record: record.clone(),
-            }),
+                key: r.key.clone(),
+            })
+            .collect();
+        // The records in both, in the new order, with their old index.
+        let mut kept = Vec::new();
+        for (index, record) in new.iter().enumerate() {
+            match old_index.get(record.key.as_str()) {
+                Some(&from) => kept.push((index, from)),
+                None => changes.push(LiveChange::Added {
+                    index,
+                    record: record.clone(),
+                }),
+            }
         }
-    }
-    let olds: Vec<usize> = kept.iter().map(|&(_, from)| from).collect();
-    let stays = longest_increasing(&olds);
-    for (n, &(to, from)) in kept.iter().enumerate() {
-        if !stays[n] {
-            changes.push(LiveChange::Moved {
-                key: new[to].key.clone(),
-                from,
-                to,
-            });
+        let olds: Vec<usize> = kept.iter().map(|&(_, from)| from).collect();
+        let stays = longest_increasing(&olds);
+        for (n, &(to, from)) in kept.iter().enumerate() {
+            if !stays[n] {
+                changes.push(LiveChange::Moved {
+                    key: new[to].key.clone(),
+                    from,
+                    to,
+                });
+            }
         }
-    }
-    for &(to, from) in &kept {
-        if old[from] != new[to] {
-            changes.push(LiveChange::Changed {
-                index: to,
-                record: new[to].clone(),
-            });
+        for &(to, from) in &kept {
+            if old[from] != new[to] {
+                changes.push(LiveChange::Changed {
+                    index: to,
+                    record: new[to].clone(),
+                });
+            }
         }
+        changes
     }
-    changes
 }
 
 /// Marks the items of one longest strictly increasing subsequence of `items`.
@@ -169,7 +174,7 @@ pub(crate) fn apply(old: &[Record], changes: &[LiveChange]) -> Vec<Record> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{LiveChange, apply, between, longest_increasing};
+    use super::{LiveChange, apply, longest_increasing};
     use crate::value::{Record, Value};
 
     fn record(key: &str, n: i64) -> Record {
@@ -198,7 +203,7 @@ mod tests {
     fn one_insert_at_the_top_moves_nothing() {
         let old = list(&[("a", 1), ("b", 1), ("c", 1)]);
         let new = list(&[("z", 1), ("a", 1), ("b", 1), ("c", 1)]);
-        let changes = between(&old, &new);
+        let changes = LiveChange::between(&old, &new);
         assert_eq!(
             changes,
             [LiveChange::Added {
@@ -213,7 +218,7 @@ mod tests {
     fn every_kind_at_once() {
         let old = list(&[("a", 1), ("b", 1), ("c", 1), ("d", 1)]);
         let new = list(&[("d", 1), ("e", 1), ("a", 2), ("c", 1)]);
-        let changes = between(&old, &new);
+        let changes = LiveChange::between(&old, &new);
         assert_eq!(
             changes,
             [
@@ -243,7 +248,7 @@ mod tests {
     fn reversed() {
         let old = list(&[("a", 1), ("b", 1), ("c", 1), ("d", 1)]);
         let new = list(&[("d", 1), ("c", 1), ("b", 1), ("a", 1)]);
-        let changes = between(&old, &new);
+        let changes = LiveChange::between(&old, &new);
         assert_eq!(changes.len(), 3);
         assert_eq!(apply(&old, &changes), new);
     }

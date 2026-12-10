@@ -7,6 +7,7 @@ import { describe, test } from "node:test";
 import {
   CairnDBError,
   createDatabase,
+  DatabaseClosedError,
   InvalidQueryError,
   InvalidSchemaError,
   InvalidValueError,
@@ -14,7 +15,6 @@ import {
   NotFoundError,
   RequiredError,
   type RuleInput,
-  StorageError,
   VERSION,
 } from "../src/node.ts";
 import { createTestDatabase, setTime, sync } from "../src/testing-node.ts";
@@ -250,6 +250,14 @@ describe("history", { skip }, () => {
 });
 
 describe("closing", { skip }, () => {
+  test("calls still running or made after closing fail with DatabaseClosedError", async () => {
+    const db = await createDatabase({ name: "closing-calls", collections });
+    const running = db.products.get("x");
+    await db.close();
+    await assert.rejects(running, DatabaseClosedError);
+    await assert.rejects(db.products.get("x"), DatabaseClosedError);
+  });
+
   test("live queries end with an error when their database closes", async () => {
     const db = await createDatabase({ name: "closing", collections });
     const ended: unknown[] = [];
@@ -264,7 +272,7 @@ describe("closing", { skip }, () => {
     db.products.count().subscribe(() => {});
     await db.close();
     assert.equal(ended.length, 1);
-    assert.ok(ended[0] instanceof StorageError);
+    assert.ok(ended[0] instanceof DatabaseClosedError);
     assert.match((ended[0] as Error).message, /closed/);
   });
 });

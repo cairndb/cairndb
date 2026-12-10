@@ -7,7 +7,7 @@
 //! this API; apps never call it directly.
 //!
 //! Values cross into JavaScript in their exact form: 64-bit integers and dates as `bigint`,
-//! scaled counters as decimal strings, bytes as `Uint8Array` (see [`convert`]).
+//! scaled counters as decimal strings, bytes as `Uint8Array` (the `convert` module).
 //!
 //! Panics: the wasm build aborts on a panic (`panic = "abort"`), so the core's `catch_unwind`,
 //! which keeps a panicking live-query callback to its own subscription, does not apply here,
@@ -20,13 +20,18 @@
 
 #![cfg(all(target_family = "wasm", target_os = "unknown"))]
 
-pub mod convert;
+mod callbacks;
+mod convert;
 mod database;
+mod errors;
+mod events;
 mod nodefs;
+mod ops;
 mod platform;
 mod storage;
+mod stream;
 
-pub use database::Db;
+pub use database::WasmDatabase;
 pub use storage::{install_nodefs, install_opfs, opfs_capacity};
 
 use wasm_bindgen::prelude::wasm_bindgen;

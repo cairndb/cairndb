@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::chain::{CollectionId, FieldId};
+use crate::schema::chain::{CollectionId, FieldId};
 
 /// The records written to, by collection and key, and the fields each write changed.
 #[derive(Debug, Default)]

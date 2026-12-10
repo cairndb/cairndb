@@ -90,7 +90,7 @@ Fixed after the first measurements:
 - **The log is indexed by transaction** (`cairn_writes_txn`). Finding a transaction's writes, on each commit (the digest) and for each transaction listed for another device, scanned the whole log, so listing grew with the square of the log. Now listing grows in step with it (about 33 µs per transaction), and an insert no longer slows as the log grows.
 - **Less work per write**: SQLite keeps its temporary tables in memory, the connection keeps 128 prepared statements instead of 16, and a database that never translated a write skips deleting a record's migration rows (`replace_rows` in `crates/cairndb-core/src/migrate/translate.rs`).
 - **Applying** takes in all the transactions of one call in one SQLite transaction, a savepoint each, instead of committing and flushing each.
-- **A plain local edit updates its record in place** (`local_edit` in `crates/cairndb-core/src/derive.rs`): a local update of value fields or counters no longer computes the record from its whole log, so it costs the same whatever the record's history. Records with a delete write, collections with migration steps and databases with custom rules still take the full computation. The partial index `cairn_writes_deletes` finds a record's deletes in one lookup.
+- **A plain local edit updates its record in place** (`local_edit` in `crates/cairndb-core/src/storage/derived.rs`): a local update of value fields or counters no longer computes the record from its whole log, so it costs the same whatever the record's history. Records with a delete write, collections with migration steps and databases with custom rules still take the full computation. The partial index `cairn_writes_deletes` finds a record's deletes in one lookup.
 
 Still open:
 

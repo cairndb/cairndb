@@ -16,6 +16,7 @@ const API = [
   "CountQuery",
   "createDatabase",
   "Database",
+  "DatabaseClosedError",
   "DatabaseLockedError",
   "deleteDatabase",
   "ExistsError",

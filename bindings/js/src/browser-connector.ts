@@ -120,7 +120,7 @@ export const browserConnector: Connector = {
         } finally {
           worker.terminate();
           // Requests the Worker never answered.
-          const error = { code: "storage", message: "the database is closed" };
+          const error = { code: "databaseClosed", message: "the database is closed" };
           for (const entry of waiting.values()) entry.reject(error);
           waiting.clear();
         }

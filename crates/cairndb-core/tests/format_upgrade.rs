@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex};
 use cairndb_core::{
     Database, Decimal, ErrorKind, Location, LogLevel, Logger, Schema, TestPlatform, Value,
 };
-use serde_json::{Value as Json, json};
+use serde_json::{Value as JsonValue, json};
 
-fn products(version: u32, title: &str, renamed: bool) -> Json {
+fn products(version: u32, title: &str, renamed: bool) -> JsonValue {
     let mut title_field = json!({ "type": "string", "required": true });
     if renamed {
         title_field["renamedFrom"] = json!("name");

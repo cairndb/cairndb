@@ -5,8 +5,8 @@
 //! runner also checks with `EXPLAIN QUERY PLAN` that SQLite really uses an index.
 //!
 //! - Vectors with more than one device open one database per device; a `sync` step exchanges
-//!   log entries between the listed devices until none lacks any. The read runs on the first
-//!   device. Every record returned in conflict must carry its conflicts (`spec/query.md`
+//!   change log entries between the listed devices until none lacks any. The read runs on the
+//!   first device. Every record returned in conflict must carry its conflicts (`spec/query.md`
 //!   section 9).
 //! - Live vectors subscribe to their query. The first result delivered must be the vector's
 //!   `expect`. After each step, the subscriber must have received nothing if the step gives no
@@ -31,23 +31,23 @@ use cairndb_core::{
     Database, LiveChange, LiveEvent, LiveResult, Location, Query, QueryOptions, Read, Record,
     Schema, TestPlatform, Value,
 };
-use serde_json::Value as Json;
+use serde_json::Value as JsonValue;
 
 fn vectors_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/query")
 }
 
-fn read_json(path: &PathBuf) -> Json {
+fn read_json(path: &PathBuf) -> JsonValue {
     serde_json::from_str(&std::fs::read_to_string(path).expect("readable")).expect("JSON")
 }
 
 /// Declares `text` fields as `string`; returns whether there was one.
-fn text_as_string(json: &mut Json) -> bool {
+fn text_as_string(json: &mut JsonValue) -> bool {
     match json {
-        Json::Object(map) => {
+        JsonValue::Object(map) => {
             let mut found = false;
-            if map.get("type").and_then(Json::as_str) == Some("text") {
-                map.insert("type".into(), Json::from("string"));
+            if map.get("type").and_then(JsonValue::as_str) == Some("text") {
+                map.insert("type".into(), JsonValue::from("string"));
                 found = true;
             }
             for value in map.values_mut() {
@@ -55,7 +55,7 @@ fn text_as_string(json: &mut Json) -> bool {
             }
             found
         }
-        Json::Array(items) => items
+        JsonValue::Array(items) => items
             .iter_mut()
             .map(text_as_string)
             .collect::<Vec<_>>()
@@ -64,7 +64,7 @@ fn text_as_string(json: &mut Json) -> bool {
     }
 }
 
-fn map(json: &Json) -> BTreeMap<String, Value> {
+fn map(json: &JsonValue) -> BTreeMap<String, Value> {
     match Value::from_json(json) {
         Value::Object(map) => map,
         other => panic!("expected an object, got {other:?}"),
@@ -72,27 +72,27 @@ fn map(json: &Json) -> BTreeMap<String, Value> {
 }
 
 /// A value as the vectors write it: scaled counters as decimal strings.
-fn to_json(value: &Value) -> Json {
+fn to_json(value: &Value) -> JsonValue {
     match value {
-        Value::Null => Json::Null,
-        Value::Bool(b) => Json::Bool(*b),
-        Value::Integer(i) => Json::from(*i),
-        Value::Number(n) => Json::from(*n),
-        Value::String(s) => Json::String(s.clone()),
-        Value::Bytes(b) => Json::Array(b.iter().map(|&x| Json::from(x)).collect()),
-        Value::Array(items) => Json::Array(items.iter().map(to_json).collect()),
+        Value::Null => JsonValue::Null,
+        Value::Bool(b) => JsonValue::Bool(*b),
+        Value::Integer(i) => JsonValue::from(*i),
+        Value::Number(n) => JsonValue::from(*n),
+        Value::String(s) => JsonValue::String(s.clone()),
+        Value::Bytes(b) => JsonValue::Array(b.iter().map(|&x| JsonValue::from(x)).collect()),
+        Value::Array(items) => JsonValue::Array(items.iter().map(to_json).collect()),
         Value::Object(map) => {
-            Json::Object(map.iter().map(|(k, v)| (k.clone(), to_json(v))).collect())
+            JsonValue::Object(map.iter().map(|(k, v)| (k.clone(), to_json(v))).collect())
         }
         Value::Decimal(d) if d.scale() == 0 => {
-            Json::from(i64::try_from(d.units()).expect("a counter in 64 bits"))
+            JsonValue::from(i64::try_from(d.units()).expect("a counter in 64 bits"))
         }
-        Value::Decimal(d) => Json::String(d.to_string()),
+        Value::Decimal(d) => JsonValue::String(d.to_string()),
     }
 }
 
-fn record_json(record: &Record) -> Json {
-    Json::Object(
+fn record_json(record: &Record) -> JsonValue {
+    JsonValue::Object(
         record
             .values
             .iter()
@@ -102,13 +102,13 @@ fn record_json(record: &Record) -> Json {
 }
 
 /// JSON equality with numbers compared by value, so `12` equals `12.0`.
-fn same(a: &Json, b: &Json) -> bool {
+fn same(a: &JsonValue, b: &JsonValue) -> bool {
     match (a, b) {
-        (Json::Number(x), Json::Number(y)) => x.as_f64() == y.as_f64(),
-        (Json::Array(x), Json::Array(y)) => {
+        (JsonValue::Number(x), JsonValue::Number(y)) => x.as_f64() == y.as_f64(),
+        (JsonValue::Array(x), JsonValue::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same(a, b))
         }
-        (Json::Object(x), Json::Object(y)) => {
+        (JsonValue::Object(x), JsonValue::Object(y)) => {
             x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
         }
         _ => a == b,
@@ -169,8 +169,8 @@ fn sync(devices: &mut BTreeMap<String, Device>, names: &[String]) {
 }
 
 /// Runs one step: a write on its device, or a sync.
-fn run_step(devices: &mut BTreeMap<String, Device>, step: &Json) {
-    if let Some(names) = step.get("sync").and_then(Json::as_array) {
+fn run_step(devices: &mut BTreeMap<String, Device>, step: &JsonValue) {
+    if let Some(names) = step.get("sync").and_then(JsonValue::as_array) {
         let names: Vec<String> = names
             .iter()
             .map(|n| n.as_str().expect("a device").to_owned())
@@ -182,7 +182,7 @@ fn run_step(devices: &mut BTreeMap<String, Device>, step: &Json) {
     run_write(devices.get_mut(name).expect("a known device"), step);
 }
 
-fn run_write(device: &mut Device, step: &Json) {
+fn run_write(device: &mut Device, step: &JsonValue) {
     device
         .platform
         .set_time(step["time"].as_i64().expect("a time"));
@@ -217,7 +217,7 @@ fn run_write(device: &mut Device, step: &Json) {
 }
 
 /// The result of a read in the vector form.
-fn result(db: &Database, read: Read, collection: &str, query: &Json) -> Json {
+fn result(db: &Database, read: Read, collection: &str, query: &JsonValue) -> JsonValue {
     let query = match Query::from_json(query) {
         Ok(q) => q,
         Err(e) => return serde_json::json!({ "error": e.name() }),
@@ -254,7 +254,7 @@ fn result(db: &Database, read: Read, collection: &str, query: &Json) -> Json {
 }
 
 /// A live result in the vector form.
-fn live_json(result: &LiveResult, read: Read) -> Json {
+fn live_json(result: &LiveResult, read: Read) -> JsonValue {
     match result {
         LiveResult::Count(n) => serde_json::json!({ "count": n }),
         LiveResult::Records(records) => {
@@ -264,6 +264,7 @@ fn live_json(result: &LiveResult, read: Read) -> Json {
                 "records": records.iter().map(record_json).collect::<Vec<_>>(),
             })
         }
+        other => panic!("a result the vectors do not cover: {other:?}"),
     }
 }
 
@@ -331,7 +332,7 @@ fn take_updates(
     updates
 }
 
-fn matches(actual: &Json, expect: &Json) -> bool {
+fn matches(actual: &JsonValue, expect: &JsonValue) -> bool {
     expect
         .as_object()
         .expect("an expected result is an object")
@@ -361,22 +362,29 @@ enum Outcome {
     LivePassed,
 }
 
-fn run_vector(vector: &Json, datasets: &BTreeMap<String, Json>, text: &mut Vec<String>) -> Outcome {
+fn run_vector(
+    vector: &JsonValue,
+    datasets: &BTreeMap<String, JsonValue>,
+    text: &mut Vec<String>,
+) -> Outcome {
     let id = vector["id"].as_str().expect("an id");
-    let mut steps: Vec<Json> = vector
+    let mut steps: Vec<JsonValue> = vector
         .get("steps")
-        .and_then(Json::as_array)
+        .and_then(JsonValue::as_array)
         .cloned()
         .unwrap_or_default();
-    let names: Vec<String> = vector.get("devices").and_then(Json::as_array).map_or_else(
-        || vec!["A".to_owned()],
-        |d| {
-            d.iter()
-                .map(|n| n.as_str().expect("a device").to_owned())
-                .collect()
-        },
-    );
-    let mut devices = if let Some(name) = vector.get("dataset").and_then(Json::as_str) {
+    let names: Vec<String> = vector
+        .get("devices")
+        .and_then(JsonValue::as_array)
+        .map_or_else(
+            || vec!["A".to_owned()],
+            |d| {
+                d.iter()
+                    .map(|n| n.as_str().expect("a device").to_owned())
+                    .collect()
+            },
+        );
+    let mut devices = if let Some(name) = vector.get("dataset").and_then(JsonValue::as_str) {
         let dataset = &datasets[name];
         let mut schema_json = dataset["schema"].clone();
         if text_as_string(&mut schema_json) {
@@ -406,10 +414,10 @@ fn run_vector(vector: &Json, datasets: &BTreeMap<String, Json>, text: &mut Vec<S
             .get_mut(&first)
             .expect("the first device")
             .db
-            .set_query_options(QueryOptions {
-                require_index: options["requireIndex"].as_bool().unwrap_or(false),
-                ..QueryOptions::default()
-            });
+            .set_query_options(
+                QueryOptions::default()
+                    .with_require_index(options["requireIndex"].as_bool().unwrap_or(false)),
+            );
     }
     for step in steps.drain(..) {
         run_step(&mut devices, &step);
@@ -450,7 +458,7 @@ fn run_vector(vector: &Json, datasets: &BTreeMap<String, Json>, text: &mut Vec<S
             );
         }
     }
-    let Some(live) = vector.get("live").and_then(Json::as_array) else {
+    let Some(live) = vector.get("live").and_then(JsonValue::as_array) else {
         return Outcome::Passed { index_checked };
     };
     let parsed = Query::from_json(query).expect("a live query is valid");

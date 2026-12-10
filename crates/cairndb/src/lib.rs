@@ -4,9 +4,10 @@
 //! This crate is the public facade: it re-exports the core's API and adds a platform for
 //! native programs, [`SystemPlatform`]. Queries run once ([`Database::find`]) or live
 //! ([`Database::subscribe`]). Network sync follows (see the repository's `ROADMAP.md`); until
-//! then, [`Database::entries_since`] and [`Database::apply`] exchange log entries between
+//! then, [`Database::entries_since`] and [`Database::apply`] exchange change log entries between
 //! databases for tests. They are **unstable**, as are [`Database::version_vector`],
-//! [`Database::check_derived_tables`] and [`Database::explain`]: each may change or go in any version, without notice.
+//! [`Database::check_derived_tables`] and [`Database::explain`]: each may change or go in any
+//! version, without notice.
 //!
 //! ```no_run
 //! use std::collections::BTreeMap;

@@ -14,71 +14,9 @@
  * ```
  */
 
-/** The error names of the spec. */
-export type ErrorCode =
-  | "formatTooNew"
-  | "schemaTooOld"
-  | "invalidSchema"
-  | "schemaChangeNotAllowed"
-  | "invalidValue"
-  | "required"
-  | "exists"
-  | "notFound"
-  | "counterOverflow"
-  | "notSupported"
-  | "storage"
-  | "noConflict"
-  | "schemaMismatch"
-  | "invalidEncoding"
-  | "writeIdReused"
-  | "invalidQuery"
-  | "noIndex"
-  | "migrationFailed"
-  | "storageFull"
-  | "databaseLocked";
+import { docsAnchors, type ErrorCode, hints } from "./error-kinds.ts";
 
-/**
- * The hint of each error, as the core gives it (`spec/data-model.md` section 10). The tests
- * check that they are the same.
- */
-const hints: Record<ErrorCode, string> = {
-  formatTooNew: "Update the app to a version of CairnDB that knows this storage format.",
-  schemaTooOld: "A newer version of the app has used this database: update the app.",
-  invalidSchema: "Fix the schema as the message says; nothing in it was applied.",
-  schemaChangeNotAllowed:
-    "Never change a schema version once used; add a new version. To change a field's type, add a new field and fill it with a migration.",
-  invalidValue:
-    "Check the value against the field's type, and the collection and field names, in the schema.",
-  required: "Give the field a value, or make it optional in a new schema version.",
-  exists:
-    "Use update or upsert to change a record that exists, or leave the key out to get a new one.",
-  notFound: "Check the key: the record may have been deleted, on this device or another.",
-  counterOverflow:
-    "Keep each device's total of the counter within 64 bits, for example with a smaller scale.",
-  notSupported: "Use a string field until collaborative text is offered.",
-  storage:
-    "Check that the database file can be read and written and is not damaged; the message says what failed.",
-  noConflict: "Read the record's conflicts again: another write may have resolved this one.",
-  schemaMismatch:
-    "Two builds of the app use different schemas under one version number: give every change a new version.",
-  invalidEncoding:
-    "The entry was damaged on the way or made by faulty code: get it again from the sender.",
-  writeIdReused:
-    "A copy of a database wrote under another copy's device id; the docs on copied databases say what to do.",
-  invalidQuery: "Fix the part of the query the message names.",
-  noIndex: "Declare an index the query can use, in a new schema version, or turn off requireIndex.",
-  migrationFailed:
-    "Fix the migration function the message names, or its examples; in release builds the step's outputs keep older values until a retry succeeds.",
-  storageFull:
-    "Free space on the device or remove data, then try again; nothing was written and the database is still usable.",
-  databaseLocked:
-    "Close the other connection to this database first: a database file is open once at a time.",
-};
-
-/** The docs anchor of an error: `errors#` and its name in lower case with hyphens. */
-export function docsAnchor(code: ErrorCode): string {
-  return `errors#${code.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
-}
+export type { ErrorCode };
 
 /** Any error CairnDB reports. `code` is the spec's error name. */
 export class CairnDBError extends Error {
@@ -96,7 +34,7 @@ export class CairnDBError extends Error {
     this.code = code;
     this.name = new.target.name;
     this.hint = hints[code] ?? hints.storage;
-    this.docsAnchor = docsAnchor(code);
+    this.docsAnchor = docsAnchors[code] ?? docsAnchors.storage;
   }
 }
 
@@ -140,6 +78,8 @@ export class MigrationFailedError extends CairnDBError {}
 export class StorageFullError extends CairnDBError {}
 /** The database is open elsewhere: in another tab, process or connection. */
 export class DatabaseLockedError extends CairnDBError {}
+/** A call was made on a database after it was closed or deleted. */
+export class DatabaseClosedError extends CairnDBError {}
 
 const classes: Record<ErrorCode, new (code: ErrorCode, message: string) => CairnDBError> = {
   formatTooNew: FormatTooNewError,
@@ -162,6 +102,7 @@ const classes: Record<ErrorCode, new (code: ErrorCode, message: string) => Cairn
   migrationFailed: MigrationFailedError,
   storageFull: StorageFullError,
   databaseLocked: DatabaseLockedError,
+  databaseClosed: DatabaseClosedError,
 };
 
 /** An error as it crosses from the wasm core or a Worker: the spec name and a message. */

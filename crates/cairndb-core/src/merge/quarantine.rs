@@ -10,12 +10,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::params;
 
-use crate::cbor;
-use crate::chain::{CollectionId, FieldId};
 use crate::database::Database;
+use crate::encoding::cbor;
 use crate::error::Result;
 use crate::merge::exchange::{check_change, encode_transaction};
-use crate::merge::log::{device_numbers, read_vector};
+use crate::merge::record_log::{device_numbers, read_vector};
+use crate::schema::chain::{CollectionId, FieldId};
 
 /// What a move to a schema version set aside. The app gets one for each move that quarantined
 /// transactions; their writes no longer show in reads or history.
@@ -229,6 +229,6 @@ fn move_out(
     Ok(Outcome {
         touched,
         count: bad.len(),
-        own: lowest.contains_key(&db.dev),
+        own: lowest.contains_key(&db.device_row),
     })
 }

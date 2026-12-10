@@ -1,0 +1,80 @@
+//! Exchanging change log entries between devices, in one process (`spec/storage.md` sections
+//! 5.5, 5.6 and 9.2).
+//!
+//! An [`Entry`] is one transaction in its canonical encoding: the bytes whose SHA-256 is the
+//! transaction's digest. A device tells another what it holds with its version vector
+//! ([`Database::version_vector`]); the other answers with the entries it lacks
+//! ([`Database::entries_since`]); the first applies them ([`Database::apply`]). Applying is
+//! idempotent and does not depend on the order the entries come in. This is the interface sync
+//! will use; framing, signing and sending them is the wire format's job (phase 2).
+//!
+//! - [`entry`]: an entry's canonical encoding, written from the log and read back, and the
+//!   entries a device lacks.
+//! - [`apply`]: applying entries, each in a savepoint of one SQLite transaction.
+//! - [`queue`]: the order entries are tried in, each once it holds what it needs.
+//! - [`checks`]: the checks a received entry's writes must pass (`spec/storage.md` section 5.5).
+
+mod apply;
+mod checks;
+mod entry;
+mod queue;
+
+pub(crate) use checks::check_change;
+pub(crate) use entry::{MAX_ENTRY_BYTES, encode_transaction, transaction_bound, write_bound};
+
+use crate::error::{Error, ErrorKind};
+
+/// One transaction of the change log, in its canonical encoding (`spec/storage.md` section 5.6).
+///
+/// **Unstable**, as [`Database::entries_since`] and [`Database::apply`] are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    bytes: Vec<u8>,
+}
+
+impl Entry {
+    /// An entry from its bytes, as another device sent them. Nothing is checked until it is
+    /// applied.
+    #[must_use]
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+
+    /// The entry's bytes: the transaction's canonical encoding.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The entry's bytes, taken out.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// What applying a list of entries did.
+///
+/// **Unstable**, as [`Database::apply`] is.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ApplyReport {
+    /// Entries taken in.
+    pub applied: usize,
+    /// Entries this device already held: sent again, and ignored.
+    pub already_held: usize,
+    /// Entries not taken in yet, because this device lacks a transaction before them or one
+    /// they saw. They are not stored; send them again later.
+    pub held_back: usize,
+    /// Entries refused, by their place in the list, with the reason: `invalidEncoding`,
+    /// `schemaMismatch`, `invalidValue` or `writeIdReused`. Nothing of them is stored.
+    pub refused: Vec<(usize, Error)>,
+}
+
+fn encoding(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidEncoding, message)
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidValue, message)
+}

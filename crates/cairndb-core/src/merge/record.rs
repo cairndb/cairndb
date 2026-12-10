@@ -27,18 +27,18 @@ use std::rc::Rc;
 
 use rusqlite::types::Value as SqlValue;
 
-use crate::cbor::{self, Item};
-use crate::chain::FieldId;
 use crate::database::{Database, View};
-use crate::derive::{ConflictRow, Derived, role};
+use crate::encoding::cbor::{self, Item};
+use crate::encoding::json::Json;
+use crate::encoding::typed::{FieldValue, decode_field, sort_set, total_bytes};
 use crate::error::{Error, ErrorKind, Result};
-use crate::json::Json;
 use crate::merge::custom::{CustomInput, RuleFailure, Version};
-use crate::merge::log::{LogChange, LogWrite, RecordLog};
+use crate::merge::record_log::{LogChange, LogWrite, RecordLog};
 use crate::merge::{WriteId, to_value};
+use crate::schema::chain::FieldId;
 use crate::schema::{FieldDef, FieldType};
+use crate::storage::derived::{ConflictRow, Derived, role};
 use crate::storage::{kind, op};
-use crate::typed::{FieldValue, decode_field, sort_set, total_bytes};
 use crate::value::Value;
 
 /// `onDelete` as the log stores it (`spec/storage.md` section 5.2).
@@ -763,7 +763,7 @@ impl FieldContext<'_> {
             Ok(Value::Null) => Err(format!(
                 "custom:{name} returned no value for a required field"
             )),
-            Ok(value) => crate::typed::coerce(&value, self.def, self.path)
+            Ok(value) => crate::encoding::typed::coerce(&value, self.def, self.path)
                 .map(Some)
                 .map_err(|e| format!("custom:{name} returned a value that does not fit: {e}")),
             Err(message) => Err(message),

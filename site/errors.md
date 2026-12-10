@@ -30,6 +30,14 @@ In Node, the message can also name a **lock file** (`<path>.lock`) that a proces
 
 **Fix:** Fix the migration function the message names, or its examples; in release builds the step's outputs keep older values until a retry succeeds.
 
+## Closed databases
+
+### Database closed
+
+`databaseClosed` (`DatabaseClosedError`). A call was made on a database after `close()` or `deleteDatabase()`, or was still running when the database closed. Live queries that were running end with it, and so do exports still being read.
+
+**Fix:** Open the database again, or make the call before closing it: a closed database takes no calls.
+
 ## Schemas
 
 ### Invalid schema
@@ -90,7 +98,7 @@ In Node, the message can also name a **lock file** (`<path>.lock`) that a proces
 
 ### Storage
 
-`storage` (`StorageError`). The database file or the platform's storage failed: SQLite reported an error, a file could not be read or written, or the file does not hold what CairnDB wrote. The message says what failed. It is also the error of every call on a closed database, and the error that ends each live query when its database closes.
+`storage` (`StorageError`). The database file or the platform's storage failed: SQLite reported an error, a file could not be read or written, or the file does not hold what CairnDB wrote. The message says what failed.
 
 **Fix:** Check that the database file can be read and written and is not damaged; the message says what failed.
 

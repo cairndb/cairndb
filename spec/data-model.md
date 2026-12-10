@@ -301,7 +301,7 @@ Every error carries four things, and bindings MUST pass all four on:
 | `counterOverflow` | A device's own counter total would leave 64 bits (section 6.5). |
 | `noConflict` | `resolve` or `resolveDelete` finds no open conflict to resolve on this device ([merge-rules.md sections 7 and 8](merge-rules.md#7-resolving-a-conflict)). |
 | `databaseLocked` | A database is opened or deleted while it is open in another connection, or while a lock is left that the binding cannot prove stale (section 2). |
-| `databaseClosed` | A call is made on a database that was closed (section 2). This is the rule; today such a call fails with `storage`. |
+| `databaseClosed` | A call is made on a database that was closed or deleted (section 2), or was still running when it closed. |
 | `storage` | The database file or the platform failed: SQLite reported an error, the platform's storage could not be read or written, the file does not hold what the core wrote, or a database to open or delete is at a location that cannot be opened (section 2). The message says what failed. |
 | `wrongKey` | **Phase 2.** The key the app gives, or the secret given for a key slot (passphrase, passkey, platform key), does not open an encrypted database's key file ([encryption.md section 5.2](encryption.md#52-opening-the-key-file)). |
 | `keyUnavailable` | **Phase 2.** The platform's key store holds no key for the database, or the person cancelled the prompt (encryption.md section 5.2). |
@@ -356,7 +356,7 @@ A field in conflict is exported with the value it shows ([merge-rules.md section
 An import:
 
 - inserts each record (section 5) into the collection of the same name in the database's current schema, checking it like any insert. Fields are matched by name, so the schema may differ from the exporting database's as long as each record fits it. A `number` is read as the float its text gives, as written by section 6.3 of storage.md (`1152921504606847000` is 2⁶⁰), and a counter's value is the insert's starting amount. `values` MAY give the primary key, but only with the value of `key`;
-- is all or nothing: if any line fails, nothing is stored. The error's message names the line (`line 7: …`). The rule is that an import writes its records in as many transactions as it needs, each within the size limit of section 6.2, all inside one SQLite transaction that is committed only when every line is in, so that an export of any size can be imported again. (Today an import is one transaction, so a large export can fail with `invalidValue`.)
+- is all or nothing: if any line fails, nothing is stored. The error's message names the line (`line 7: …`). The rule is that an import writes its records in as many transactions as it needs, each within the size limit of section 6.2, all inside one SQLite transaction that is committed only when every line is in, so that an export of any size can be imported again.
 - fails with `invalidValue` if the first line is not a header, the header lists a collection the schema does not have, or a line is not JSON or not a record of a listed collection; with `formatTooNew` if `cairndbExport` is higher than the newest export format the implementation knows; with `exists` if the database holds a live record with the key; and with the other errors of an insert. Blank lines are skipped.
 
 Imported records are new writes of the importing device, and sync like any others. Implementations SHOULD write and read exports as streams, so their size is not limited by memory.

@@ -58,8 +58,9 @@ function fsFailure(error: unknown): number {
  * failure is a return value.
  */
 const nodeFs = {
-  open(path: string, create: boolean, exclusive: boolean): number {
+  open(path: string, create: boolean, exclusive: boolean, readOnly: boolean): number {
     try {
+      if (readOnly) return openSync(path, "r");
       if (create && exclusive) return openSync(path, "wx+");
       try {
         return openSync(path, "r+");
@@ -319,7 +320,7 @@ export const nodeConnector: Connector = {
             let failure: unknown;
             let failed = false;
             try {
-              if (closed) throw { code: "storage", message: "the database is closed" };
+              if (closed) throw { code: "databaseClosed", message: "the database is closed" };
               result = engine.handle("local", request);
               // A deleted database leaves no write-number record behind.
               if (request.op === "deleteDatabase" && recordPath) removeRecordFile(recordPath);

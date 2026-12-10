@@ -136,11 +136,11 @@ fn development_mode_warns_about_slow_queries() {
     let mut db = open();
     let seen: Arc<Mutex<Vec<SlowQuery>>> = Arc::default();
     let sink = Arc::clone(&seen);
-    db.set_query_options(QueryOptions {
-        development: true,
-        on_slow_query: Some(Box::new(move |w| sink.lock().unwrap().push(w.clone()))),
-        ..QueryOptions::default()
-    });
+    db.set_query_options(
+        QueryOptions::default()
+            .with_development(true)
+            .with_slow_query_handler(Box::new(move |w| sink.lock().unwrap().push(w.clone()))),
+    );
     db.find(
         "notes",
         &q(r#"{"where": {"rank": 1}, "sort": [{"title": "asc"}]}"#),
@@ -171,10 +171,7 @@ fn development_mode_warns_about_slow_queries() {
 #[test]
 fn require_index_fails_find_and_count_with_no_index() {
     let mut db = open();
-    db.set_query_options(QueryOptions {
-        require_index: true,
-        ..QueryOptions::default()
-    });
+    db.set_query_options(QueryOptions::default().with_require_index(true));
     for read in [
         r#"{"where": {"rank": 1}}"#,
         r#"{"sort": [{"rank": "asc"}]}"#,
@@ -377,4 +374,18 @@ fn null_on_arrays_means_no_value() {
         Vec::<String>::new()
     );
     assert_eq!(keys(&db, r#"{"where": {"$not": {"id": null}}}"#).len(), 6);
+}
+
+#[test]
+fn query_options_left_out_keep_their_values() {
+    let mut db = open();
+    let rank = q(r#"{"where": {"rank": 1}}"#);
+    db.set_query_options(QueryOptions::default().with_require_index(true));
+    db.set_query_options(QueryOptions::default().with_development(true));
+    assert_eq!(
+        db.find("notes", &rank).unwrap_err().kind(),
+        ErrorKind::NoIndex
+    );
+    db.set_query_options(QueryOptions::default().with_require_index(false));
+    assert!(db.find("notes", &rank).is_ok());
 }

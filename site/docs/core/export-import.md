@@ -32,7 +32,7 @@ In Node, the database writes the whole export first, then the stream gives it, s
 
 `import` takes the text as a string, bytes, a `Blob`, a stream or an async iterable (such as a Node file stream). It inserts each record into the collection of the same name, checked like any insert, and reports how many it inserted. Fields are matched by name, so the importing database's schema may differ, as long as each record fits it.
 
-An import is one transaction: if any line fails, nothing is stored, and the error message names the line.
+An import is all or nothing: if any line fails, nothing is stored, and the error message names the line.
 
 ## Options
 
@@ -46,7 +46,8 @@ An import is one transaction: if any line fails, nothing is stored, and the erro
 - Imported records are new records of the importing device. A key the database already holds fails the import with [`exists`](../generated/errors.md#exists).
 - An input that is not an export of collections the schema has fails with [`invalidValue`](../generated/errors.md#invalid-value); an export in a newer format fails with [`formatTooNew`](../generated/errors.md#format-too-new).
 - In the alpha, an import reads its whole input into memory before it writes, so very large imports need the memory to hold them. In Node, an export is also made in memory in full.
-- An import is one transaction, so its records in collections that sync (every collection but [local-only](local-only.md) ones) may take at most 4 MiB less 64 bytes (4,194,240 bytes) once CairnDB has encoded them. A larger import fails with [`invalidValue`](../generated/errors.md#invalid-value) and stores nothing: split the export's record lines into several inputs, each with the header line, and import them one after another. Each input is then a transaction of its own, so the import as a whole is no longer all or nothing: if one input fails, the inputs before it stay stored, and importing them again fails with `exists`. Fix the failing input and import it and the ones after it.
+- An import of any size is stored in as many transactions as the size limit of a transaction needs (4 MiB less 64 bytes once CairnDB has encoded them), all committed together. One record whose encoding alone is over that limit fails the import with [`invalidValue`](../generated/errors.md#invalid-value) and stores nothing.
+- Other devices receive a large import as several transactions, so a device that takes them in may hold part of the import for a while before the rest arrives.
 
 ## Learn more
 

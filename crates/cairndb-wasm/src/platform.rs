@@ -12,8 +12,8 @@
 //! it was stored, so no write is stored twice. A transaction that takes no write number (one
 //! that writes only local-only collections) is remembered just after it commits, under write
 //! number 0, which every version vector holds; if the tab ends between the two, a resend of it
-//! is stored again (it is not yet atomic with the commit). When write numbers are given back after a failed
-//! commit, the requests stored with them are forgotten.
+//! is stored again (it is not yet atomic with the commit). When write numbers are given back
+//! after a failed commit, the requests stored with them are forgotten.
 //!
 //! Files are removed through SQLite's default file system ([`remove_file`]), which is OPFS in a
 //! browser Worker and `node:fs` in Node: `std::fs` does not exist on this target.
@@ -107,7 +107,8 @@ impl WebPlatform {
         }
     }
 
-    /// A platform whose record is the SQLite database at `path`, created if missing.
+    /// A platform whose record is the SQLite database at `path`, created if missing. The path is
+    /// absolute (the package resolves it), so SQLite never reads it as a `file:` URI.
     pub fn in_file(path: &Path, logger: Option<Logger>) -> Result<Self> {
         let conn = Connection::open(path).map_err(|e| sqlite(&e))?;
         conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))

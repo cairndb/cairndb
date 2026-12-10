@@ -29,7 +29,7 @@ use cairndb_core::{
     Database, LiveChange, LiveEvent, LiveResult, Location, Query, Read, Record, Result, Schema,
     TestPlatform, Value,
 };
-use serde_json::{Value as Json, json};
+use serde_json::{Value as JsonValue, json};
 
 const KEYS: [&str; 8] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"];
 const CATEGORIES: [&str; 3] = ["a", "b", "c"];
@@ -90,7 +90,7 @@ fn open(letter: u8, seed: u64, v1: &Schema) -> Device {
 }
 
 /// A random condition on one field.
-fn condition(rng: &mut Random) -> Json {
+fn condition(rng: &mut Random) -> JsonValue {
     match rng.below(9) {
         0 => json!({ "cat": rng.pick(&CATEGORIES) }),
         1 => json!({ "cat": { "$in": [rng.pick(&CATEGORIES), rng.pick(&CATEGORIES)] } }),
@@ -105,11 +105,11 @@ fn condition(rng: &mut Random) -> Json {
 }
 
 /// A random read and query.
-fn live_query(rng: &mut Random) -> (Read, Json) {
+fn live_query(rng: &mut Random) -> (Read, JsonValue) {
     let read = *rng.pick(&[Read::Find, Read::Find, Read::FindOne, Read::Count]);
     let mut query = serde_json::Map::new();
     if rng.chance(70) {
-        let mut parts: Vec<Json> = (0..=rng.below(2)).map(|_| condition(rng)).collect();
+        let mut parts: Vec<JsonValue> = (0..=rng.below(2)).map(|_| condition(rng)).collect();
         let filter = if parts.len() == 1 {
             parts.remove(0)
         } else if rng.chance(50) {
@@ -120,7 +120,7 @@ fn live_query(rng: &mut Random) -> (Read, Json) {
         query.insert("where".into(), filter);
     }
     if rng.chance(15) {
-        query.insert("hasConflicts".into(), Json::Bool(rng.chance(50)));
+        query.insert("hasConflicts".into(), JsonValue::Bool(rng.chance(50)));
     }
     if read != Read::Count {
         if rng.chance(70) {
@@ -129,10 +129,10 @@ fn live_query(rng: &mut Random) -> (Read, Json) {
             query.insert("sort".into(), json!([{ *field: order }]));
         }
         if rng.chance(40) {
-            query.insert("limit".into(), Json::from(1 + rng.below(3)));
+            query.insert("limit".into(), JsonValue::from(1 + rng.below(3)));
         }
         if rng.chance(20) {
-            query.insert("skip".into(), Json::from(rng.below(2)));
+            query.insert("skip".into(), JsonValue::from(rng.below(2)));
         }
         if rng.chance(40) {
             let mut fields: Vec<&str> = ["cat", "n", "price", "stock", "tags", "box", "box.colour"]
@@ -145,7 +145,7 @@ fn live_query(rng: &mut Random) -> (Read, Json) {
             query.insert("select".into(), json!(fields));
         }
     }
-    (read, Json::Object(query))
+    (read, JsonValue::Object(query))
 }
 
 /// One planned write.

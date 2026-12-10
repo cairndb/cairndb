@@ -1,0 +1,359 @@
+//! Opening a database: its options, the connection, creating a new database, and the checks
+//! made before it is used (`spec/storage.md` section 4).
+
+use std::cell::RefCell;
+
+use rusqlite::{Connection, OpenFlags};
+
+use super::local_id::LocalDevice;
+use super::meta::{meta_i64, set_meta, to_u64};
+use super::path::open_file;
+use super::probe::{check_file_is_cairndb, check_is_cairndb};
+use super::{Database, Location, SqlTransaction};
+use crate::error::{Error, ErrorKind, Result, err};
+use crate::log::LogLevel;
+use crate::merge::custom::Rules;
+use crate::migrate::{Migrations, ProgressHandler};
+use crate::platform::{DeviceId, Platform};
+use crate::schema::Schema;
+use crate::schema::chain::Chain;
+use crate::storage::{self, CREATE_TABLES};
+
+/// How many prepared statements a connection keeps for reuse: every statement of a write and
+/// of the common reads, for a few collections.
+pub(super) const STATEMENT_CACHE: usize = 128;
+
+/// Settings for opening a database ([`Database::open_with`]). Build them with
+/// [`OpenOptions::default`] and the `with_*` methods.
+#[non_exhaustive]
+pub struct OpenOptions {
+    /// The custom migration functions of every schema version the app lists.
+    pub migrations: Migrations,
+    /// The **functions build**: a string the app changes whenever it changes its custom
+    /// migration functions or merge rules. When it differs from the last opening, the
+    /// translations that failed are tried again (`spec/migrations.md` section 4.4).
+    pub functions_build: String,
+    /// Development mode: a migration function that fails while the database moves to a new
+    /// version makes the move fail with `migrationFailed`, and the database stays on the
+    /// version it had. Off by default; never on in release builds.
+    pub development: bool,
+    /// Told the progress of each move to a version with migration steps
+    /// (`spec/migrations.md` section 5.2).
+    pub on_progress: Option<Box<ProgressHandler>>,
+    /// About how many writes one batch translates, each batch in its own SQLite transaction,
+    /// before the move's last transaction. At least 1.
+    pub batch_writes: usize,
+    /// The custom merge rules, in place before the database computes anything while it opens
+    /// (a migration step that reads a field merged by one sees its result, not `keepBoth`).
+    /// None by default. When the functions build differs from the last opening's, the records
+    /// these rules merge are computed again; change the build whenever the rules change.
+    pub rules: Rules,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            migrations: Migrations::new(),
+            functions_build: String::new(),
+            development: false,
+            on_progress: None,
+            batch_writes: 1000,
+            rules: Rules::new(),
+        }
+    }
+}
+
+impl OpenOptions {
+    /// Sets the custom migration functions.
+    #[must_use]
+    pub fn with_migrations(mut self, migrations: Migrations) -> Self {
+        self.migrations = migrations;
+        self
+    }
+
+    /// Sets the functions build.
+    #[must_use]
+    pub fn with_functions_build(mut self, build: impl Into<String>) -> Self {
+        self.functions_build = build.into();
+        self
+    }
+
+    /// Sets development mode.
+    #[must_use]
+    pub fn with_development(mut self, on: bool) -> Self {
+        self.development = on;
+        self
+    }
+
+    /// Tells `handler` the progress of each move to a version with migration steps.
+    #[must_use]
+    pub fn with_progress_handler(mut self, handler: Box<ProgressHandler>) -> Self {
+        self.on_progress = Some(handler);
+        self
+    }
+
+    /// Sets the custom merge rules.
+    #[must_use]
+    pub fn with_rules(mut self, rules: Rules) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    /// Sets about how many writes one batch of a move translates (at least 1).
+    #[must_use]
+    pub fn with_batch_writes(mut self, writes: usize) -> Self {
+        self.batch_writes = writes;
+        self
+    }
+}
+
+impl std::fmt::Debug for OpenOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenOptions")
+            .field("migrations", &self.migrations)
+            .field("functions_build", &self.functions_build)
+            .field("development", &self.development)
+            .field("batch_writes", &self.batch_writes)
+            .field("rules", &self.rules)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Database {
+    /// Opens the database at `location`, creating it if it does not exist, and moves it to the
+    /// newest of `schemas`: the app's every schema version, version 1 first, with no gap.
+    ///
+    /// The database name is stored when the database is created.
+    ///
+    /// # Errors
+    ///
+    /// - `invalidSchema` if `schemas` does not start at 1, has a gap, or breaks a rule;
+    /// - `schemaChangeNotAllowed` if a version the database holds differs from the app's, or a
+    ///   change between versions is not allowed;
+    /// - `schemaTooOld` if the database holds a version newer than the newest in `schemas`;
+    /// - `formatTooNew` if the database was written by a newer storage format;
+    /// - `invalidValue` if `name` is not a valid database name, or the file exists and is not
+    ///   a CairnDB database (another app's SQLite database is left as it is);
+    /// - `databaseLocked` if the file is open in another connection, in this process or
+    ///   another;
+    /// - `storage` if SQLite or the platform fails.
+    pub fn open(
+        location: Location<'_>,
+        name: &str,
+        schemas: &[Schema],
+        platform: Box<dyn Platform>,
+    ) -> Result<Self> {
+        Self::open_with(location, name, schemas, platform, OpenOptions::default())
+    }
+
+    /// Checks a database name: 1 to 64 characters from `a-z`, `0-9`, `-` and `_`, starting with a
+    /// letter (`spec/data-model.md` section 2). Opening checks it; a binding that uses the name
+    /// for its own storage, such as a folder or a lock file, checks it first with this.
+    ///
+    /// # Errors
+    ///
+    /// `invalidValue` if `name` is not a database name.
+    pub fn check_name(name: &str) -> Result<()> {
+        let valid = (1..=64).contains(&name.len())
+            && name.as_bytes()[0].is_ascii_lowercase()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+        if valid {
+            Ok(())
+        } else {
+            err(
+                ErrorKind::InvalidValue,
+                "a database name is 1 to 64 characters from a-z, 0-9, - and _, starting with a letter",
+            )
+        }
+    }
+
+    /// Opens the database as [`Database::open`] does, with the app's migration functions and
+    /// settings (`spec/migrations.md`). Moving to a version with migration steps translates
+    /// the writes made under older versions before this returns.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::open`], and:
+    /// - `invalidSchema` if a migration step names a function `options` does not register;
+    /// - `invalidValue` if a rule in `options` has a name that is not a valid rule name;
+    /// - `migrationFailed` in development mode, if a migration function fails while the
+    ///   database moves to a new version. It then stays on the version it had.
+    pub fn open_with(
+        location: Location<'_>,
+        name: &str,
+        schemas: &[Schema],
+        platform: Box<dyn Platform>,
+        mut options: OpenOptions,
+    ) -> Result<Self> {
+        Self::check_name(name)?;
+        let rules = std::mem::take(&mut options.rules).functions;
+        for name in rules.keys() {
+            crate::merge::custom::check_rule_name(name)?;
+        }
+        let chain = Chain::build(schemas)?;
+        if let Location::File(path) = location {
+            check_file_is_cairndb(path)?;
+        }
+        let conn = connect(location)?;
+        let exists = check_is_cairndb(&conn)?;
+        if !exists {
+            create(&conn, name, platform.as_ref())?;
+        }
+        crate::storage::format::check_and_upgrade(&conn, platform.as_ref(), name)?;
+        // WAL only once the format is known, so a newer file is refused untouched.
+        conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        check_held_versions(&conn, &chain)?;
+        let dev = meta_i64(&conn, "device")?;
+        let (device, held): (Vec<u8>, i64) = conn.query_row(
+            "SELECT id, held FROM cairn_devices WHERE dev = ?1",
+            [dev],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let device: DeviceId = device
+            .try_into()
+            .map_err(|_| Error::new(ErrorKind::Storage, "a device id that is not 16 bytes"))?;
+        let local = LocalDevice::load(&conn)?;
+        let mut db = Self {
+            conn,
+            platform,
+            chain,
+            version: 0,
+            device,
+            device_row: dev,
+            held: to_u64(held)?,
+            clock: (0, 0),
+            rules,
+            rule_failures: RefCell::new(Vec::new()),
+            quarantine_reports: Vec::new(),
+            query_options: crate::query::ActiveQueryOptions::default(),
+            live: crate::live::Live::default(),
+            migrations: crate::migrate::State::new(options),
+            name: name.to_owned(),
+            path: match location {
+                Location::Memory => None,
+                Location::File(path) => Some(path.to_owned()),
+            },
+            local,
+            #[cfg(test)]
+            local_edits: std::cell::Cell::new(0),
+            #[cfg(test)]
+            apply_tries: std::cell::Cell::new(0),
+        };
+        db.migrations.check(&db.chain)?;
+        db.version = u32::try_from(meta_i64(&db.conn, "schemaVersion")?)
+            .map_err(|_| Error::new(ErrorKind::Storage, "a schema version beyond 32 bits"))?;
+        db.clock = (
+            meta_i64(&db.conn, "clockWall")?,
+            meta_i64(&db.conn, "clockCount")?,
+        );
+        db.check_copied()?;
+        db.check_pending()?;
+        for version in db.version + 1..=db.chain.newest() {
+            db.move_to(version)?;
+        }
+        db.check_functions_build()?;
+        db.log(LogLevel::Info, "opened", |_| {
+            format!("opened at schema version {}", db.version)
+        });
+        Ok(db)
+    }
+
+    /// Closes the database.
+    ///
+    /// # Errors
+    ///
+    /// `storage` if SQLite cannot close it cleanly.
+    pub fn close(self) -> Result<()> {
+        self.conn.close().map_err(|(_, e)| e.into())
+    }
+}
+
+/// Opens a SQLite connection to `location` with the settings every database uses.
+pub(super) fn connect(location: Location<'_>) -> Result<Connection> {
+    let conn = match location {
+        Location::Memory => Connection::open_in_memory()?,
+        Location::File(path) => open_file(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?,
+    };
+    set_exclusive(&conn)?;
+    // SQLite's temporary tables (for `IN (SELECT ...)`, sorting and the like) are small
+    // here; in memory they cost a few microseconds, in a file tens.
+    conn.execute_batch("PRAGMA temp_store = MEMORY")?;
+    // A write uses more statements than rusqlite's default cache of 16 holds; with it,
+    // statements would be prepared again on every write.
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+    Ok(conn)
+}
+
+/// The settings every connection to a database takes before its first read, whether it opens
+/// the database or deletes it.
+pub(super) fn set_exclusive(conn: &Connection) -> Result<()> {
+    // A database file open in another connection is refused at once, not waited for
+    // (`spec/data-model.md` section 2).
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    // Exclusive locking first, before any read: a database in WAL mode can be read on a file
+    // system without shared memory (the web's) only in exclusive locking mode.
+    conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
+    Ok(())
+}
+
+/// Creates the tables of a new database, with a new device id.
+pub(super) fn create(conn: &Connection, name: &str, platform: &dyn Platform) -> Result<()> {
+    let mut device: DeviceId = [0; 16];
+    platform.fill_random(&mut device)?;
+    let tx = SqlTransaction::begin(conn)?;
+    conn.execute_batch(CREATE_TABLES)?;
+    conn.execute(
+        "INSERT INTO cairn_devices (dev, id, held) VALUES (1, ?1, 0)",
+        [device.to_vec()],
+    )?;
+    set_meta(conn, "format", storage::FORMAT)?;
+    set_meta(conn, "database", name)?;
+    set_meta(conn, "device", 1)?;
+    set_meta(conn, "clockWall", 0)?;
+    set_meta(conn, "clockCount", 0)?;
+    set_meta(conn, "schemaVersion", 0)?;
+    crate::database::local_id::add_local_device(conn, platform)?;
+    platform.store_write_number(&device, 0)?;
+    tx.commit()
+}
+
+/// Checks the versions the database holds against the app's list (`spec/storage.md` section
+/// 4.4, steps 2 and 3).
+pub(super) fn check_held_versions(conn: &Connection, chain: &Chain) -> Result<()> {
+    let mut statement = conn.prepare("SELECT version, hash FROM cairn_schemas ORDER BY version")?;
+    let held = statement
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Step 2 before step 3: a database newer than the app is `schemaTooOld`, whatever else.
+    if let Some((newest, _)) = held.last()
+        && *newest > i64::from(chain.newest())
+    {
+        return err(
+            ErrorKind::SchemaTooOld,
+            format!(
+                "the database holds schema version {newest}; the app's newest is {}",
+                chain.newest()
+            ),
+        );
+    }
+    for (version, hash) in held {
+        let version = u32::try_from(version)
+            .map_err(|_| Error::new(ErrorKind::Storage, "a schema version beyond 32 bits"))?;
+        if hash != chain.hash(version) {
+            return err(
+                ErrorKind::SchemaChangeNotAllowed,
+                format!(
+                    "schema version {version} differs from the one the database holds; a used version never changes"
+                ),
+            );
+        }
+    }
+    Ok(())
+}

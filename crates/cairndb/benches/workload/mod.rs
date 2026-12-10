@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use cairndb::TestPlatform;
 use cairndb::{Database, Location, Schema, SystemPlatform, Value};
 use rusqlite::{Connection, params};
-use serde_json::{Value as Json, json};
+use serde_json::{Value as JsonValue, json};
 
 /// How many categories the records are spread over: a category holds 1 in 100 records.
 pub const CATEGORIES: usize = 100;
@@ -47,11 +47,11 @@ impl Drop for TempDir {
     }
 }
 
-fn schema(json: &Json) -> Schema {
+fn schema(json: &JsonValue) -> Schema {
     Schema::from_json(json).unwrap_or_else(|e| panic!("schema refused: {e}"))
 }
 
-fn items_collection(history: &str) -> Json {
+fn items_collection(history: &str) -> JsonValue {
     json!({
         "primaryKey": "id",
         "history": history,

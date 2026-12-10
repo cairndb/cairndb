@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value as JsonValue};
 
+use crate::encoding::json::Json;
 use crate::error::{Error, ErrorKind, Result, err};
-use crate::json::Json;
 use crate::schema::{FieldType, Rule, Schema};
 
 /// One step of a collection's `migrate` list.

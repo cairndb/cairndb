@@ -1,9 +1,9 @@
 //! Runs the merge test vectors of `spec/vectors/merge/` (described in `spec/vectors/README.md`).
 //!
 //! Each device is a database in memory. The runner plays the steps in order; a `sync` step
-//! exchanges log entries between the listed devices until none of them lacks any. Every step
-//! must behave as the vector says, and after each step the record tables must equal what the
-//! change log gives. Vectors with `text` fields are skipped: `text` is not offered yet
+//! exchanges change log entries between the listed devices until none of them lacks any. Every step
+//! must behave as the vector says, and after each step the record tables must equal what the change
+//! log gives. Vectors with `text` fields are skipped: `text` is not offered yet
 //! (`spec/data-model.md` section 6.2, `spec/merge-rules.md` section 5.5).
 
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cairndb_core::{CustomInput, Database, ErrorKind, Location, Schema, TestPlatform, Value};
-use serde_json::{Value as Json, json};
+use serde_json::{Value as JsonValue, json};
 
 struct Device {
     db: Database,
@@ -28,7 +28,7 @@ fn vectors_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/merge")
 }
 
-fn map(json: &Json) -> BTreeMap<String, Value> {
+fn map(json: &JsonValue) -> BTreeMap<String, Value> {
     match Value::from_json(json) {
         Value::Object(map) => map,
         other => panic!("expected an object, got {other:?}"),
@@ -36,35 +36,35 @@ fn map(json: &Json) -> BTreeMap<String, Value> {
 }
 
 /// A value as the vectors write it: scaled counters as decimal strings, others as JSON.
-fn to_json(value: &Value) -> Json {
+fn to_json(value: &Value) -> JsonValue {
     match value {
-        Value::Null => Json::Null,
-        Value::Bool(b) => Json::Bool(*b),
-        Value::Integer(i) => Json::from(*i),
-        Value::Number(n) => Json::from(*n),
-        Value::String(s) => Json::String(s.clone()),
-        Value::Bytes(b) => Json::Array(b.iter().map(|&x| Json::from(x)).collect()),
-        Value::Array(items) => Json::Array(items.iter().map(to_json).collect()),
+        Value::Null => JsonValue::Null,
+        Value::Bool(b) => JsonValue::Bool(*b),
+        Value::Integer(i) => JsonValue::from(*i),
+        Value::Number(n) => JsonValue::from(*n),
+        Value::String(s) => JsonValue::String(s.clone()),
+        Value::Bytes(b) => JsonValue::Array(b.iter().map(|&x| JsonValue::from(x)).collect()),
+        Value::Array(items) => JsonValue::Array(items.iter().map(to_json).collect()),
         Value::Object(map) => {
-            Json::Object(map.iter().map(|(k, v)| (k.clone(), to_json(v))).collect())
+            JsonValue::Object(map.iter().map(|(k, v)| (k.clone(), to_json(v))).collect())
         }
         Value::Decimal(d) if d.scale() == 0 => {
-            Json::from(i64::try_from(d.units()).expect("a counter in 64 bits"))
+            JsonValue::from(i64::try_from(d.units()).expect("a counter in 64 bits"))
         }
-        Value::Decimal(d) => Json::String(d.to_string()),
+        Value::Decimal(d) => JsonValue::String(d.to_string()),
     }
 }
 
 /// JSON equality with numbers compared by value, so `12` equals `12.0`.
-fn same(a: &Json, b: &Json) -> bool {
+fn same(a: &JsonValue, b: &JsonValue) -> bool {
     match (a, b) {
-        (Json::Number(x), Json::Number(y)) => {
+        (JsonValue::Number(x), JsonValue::Number(y)) => {
             x.as_f64() == y.as_f64() && (x.as_i64() == y.as_i64() || x.is_f64() || y.is_f64())
         }
-        (Json::Array(x), Json::Array(y)) => {
+        (JsonValue::Array(x), JsonValue::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same(a, b))
         }
-        (Json::Object(x), Json::Object(y)) => {
+        (JsonValue::Object(x), JsonValue::Object(y)) => {
             x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
         }
         _ => a == b,
@@ -78,16 +78,16 @@ fn letter(device: &[u8; 16]) -> String {
 }
 
 /// A record's open conflicts in the vectors' form.
-fn conflicts_json(db: &Database, collection: &str, key: &str) -> (Json, Json) {
+fn conflicts_json(db: &Database, collection: &str, key: &str) -> (JsonValue, JsonValue) {
     let conflicts = db
         .conflicts(collection, key)
         .expect("reading conflicts")
         .expect("the record exists");
-    let fields: serde_json::Map<String, Json> = conflicts
+    let fields: serde_json::Map<String, JsonValue> = conflicts
         .fields
         .iter()
         .map(|(path, c)| {
-            let versions: Vec<Json> = c
+            let versions: Vec<JsonValue> = c
                 .versions
                 .iter()
                 .map(|v| json!({ "value": to_json(&v.value), "device": letter(&v.device), "time": v.time }))
@@ -95,23 +95,26 @@ fn conflicts_json(db: &Database, collection: &str, key: &str) -> (Json, Json) {
             (path.clone(), json!({ "base": to_json(&c.base), "versions": versions }))
         })
         .collect();
-    let delete = conflicts.delete.as_ref().map_or(Json::Null, |d| {
+    let delete = conflicts.delete.as_ref().map_or(JsonValue::Null, |d| {
         let last = d
             .deletes
             .last()
             .expect("a delete conflict lists its deletes");
         json!({ "device": letter(&last.device), "time": last.time })
     });
-    (Json::Object(fields), delete)
+    (JsonValue::Object(fields), delete)
 }
 
 /// Checks a device against an expected state. Records it holds that are not listed are not
 /// checked here: listing a collection's records arrives with queries.
-fn check_state(id: &str, device: &str, db: &Database, expect: &Json) {
+fn check_state(id: &str, device: &str, db: &Database, expect: &JsonValue) {
     for (collection, records) in expect.as_object().expect("a state is an object") {
         for (key, record) in records.as_object().expect("records are an object") {
             let actual = db.get(collection, key).expect("reading a record");
-            let exists = record.get("exists").and_then(Json::as_bool).unwrap_or(true);
+            let exists = record
+                .get("exists")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
             match (exists, actual) {
                 (false, None) => {}
                 (false, Some(r)) => panic!(
@@ -120,7 +123,7 @@ fn check_state(id: &str, device: &str, db: &Database, expect: &Json) {
                 ),
                 (true, None) => panic!("{id}: device {device}: `{key}` should exist"),
                 (true, Some(r)) => {
-                    let values = Json::Object(
+                    let values = JsonValue::Object(
                         r.values
                             .iter()
                             .map(|(k, v)| (k.clone(), to_json(v)))
@@ -137,8 +140,10 @@ fn check_state(id: &str, device: &str, db: &Database, expect: &Json) {
                         same(&fields, &expected_fields),
                         "{id}: device {device}: `{key}` has conflicts {fields}, expected {expected_fields}"
                     );
-                    let expected_delete =
-                        record.get("deleteConflict").cloned().unwrap_or(Json::Null);
+                    let expected_delete = record
+                        .get("deleteConflict")
+                        .cloned()
+                        .unwrap_or(JsonValue::Null);
                     assert!(
                         same(&delete, &expected_delete),
                         "{id}: device {device}: `{key}` has delete conflict {delete}, expected {expected_delete}"
@@ -208,7 +213,7 @@ fn sync(id: &str, devices: &mut BTreeMap<String, Device>, names: &[String]) {
     }
 }
 
-fn run_write(device: &mut Device, step: &Json) -> cairndb_core::Result<()> {
+fn run_write(device: &mut Device, step: &JsonValue) -> cairndb_core::Result<()> {
     let s = |k: &str| step[k].as_str().unwrap_or_default().to_owned();
     let collection = s("collection");
     let key = s("key");
@@ -248,7 +253,7 @@ fn run_write(device: &mut Device, step: &Json) -> cairndb_core::Result<()> {
     }
 }
 
-fn run_vector(vector: &Json) -> Outcome {
+fn run_vector(vector: &JsonValue) -> Outcome {
     let id = vector["id"].as_str().expect("an id");
     let schema = match Schema::from_json(&vector["schema"]) {
         Ok(schema) => schema,
@@ -324,7 +329,7 @@ fn run_vector(vector: &Json) -> Outcome {
                 .set_time(step["time"].as_i64().expect("a time"));
             run_write(device, step)
         };
-        match (step.get("expectError").and_then(Json::as_str), result) {
+        match (step.get("expectError").and_then(JsonValue::as_str), result) {
             (None, Ok(())) => {}
             (Some(name), Err(e)) => assert_eq!(
                 e.name(),
@@ -355,7 +360,7 @@ fn merge_vectors() {
     assert!(!files.is_empty(), "no merge vectors found");
     let (mut passed, mut text) = (Vec::new(), Vec::new());
     for file in &files {
-        let vector: Json =
+        let vector: JsonValue =
             serde_json::from_str(&std::fs::read_to_string(file).expect("readable")).expect("JSON");
         let id = vector["id"].as_str().expect("an id").to_owned();
         match run_vector(&vector) {

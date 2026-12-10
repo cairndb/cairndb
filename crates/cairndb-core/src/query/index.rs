@@ -83,8 +83,8 @@ fn direct_condition(conds: &[&Cond], first: &BTreeSet<&str>) -> bool {
 /// table in primary key order to sorting fewer records.
 ///
 /// The index whose first field has the best condition is taken: `$eq`, then `$in`, then a
-/// range, then `$exists: false`; then the one with the most leading fields constrained; then the first
-/// declared.
+/// range, then `$exists: false`; then the one with the most leading fields constrained; then
+/// the first declared.
 pub(crate) fn chosen_index<'d>(query: &Query, def: &'d CollectionDef) -> Option<&'d Vec<String>> {
     let mut best: std::collections::BTreeMap<&str, u8> = std::collections::BTreeMap::new();
     for cond in conjunctive(&query.filter) {

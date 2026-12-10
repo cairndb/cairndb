@@ -823,9 +823,10 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   }
 
   /**
-   * Reads an export into the database (`spec/data-model.md` section 12), as one transaction:
-   * each record is inserted into the collection of the same name, checked like any insert. If
-   * any line fails, nothing is stored, and the error's message names the line.
+   * Reads an export into the database (`spec/data-model.md` section 12), all or nothing, in as
+   * many transactions as its size needs: each record is inserted into the collection of the
+   * same name, checked like any insert. If any line fails, nothing is stored, and the error's
+   * message names the line.
    *
    * @throws {ExistsError} if the database holds a record with a key the export has.
    * @throws {InvalidValueError} if the input is not an export of collections the schema has.
@@ -875,10 +876,10 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
    * `slowQuery` warning. In browsers each tab's database has its own options, whichever tab
    * holds the database.
    *
-   * @throws {StorageError} if the database is closed.
+   * @throws {DatabaseClosedError} if the database is closed.
    */
   async setQueryOptions(options: { requireIndex?: boolean; development?: boolean }): Promise<void> {
-    if (this.#closed) throw toError({ code: "storage", message: "the database is closed" });
+    if (this.#closed) throw toError({ code: "databaseClosed", message: "the database is closed" });
     this.#queryOptions = {
       requireIndex: options.requireIndex ?? this.#queryOptions.requireIndex,
       development: options.development ?? this.#queryOptions.development,
@@ -901,12 +902,12 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
 
   /**
    * Closes the database. Live queries end: each one's error listener, if it has one, gets a
-   * `StorageError` saying the database is closed. Later calls fail.
+   * `DatabaseClosedError`. Later calls fail with it.
    */
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    const closed = toError({ code: "storage", message: "the database is closed" });
+    const closed = toError({ code: "databaseClosed", message: "the database is closed" });
     const live = [...this.#live.values()];
     this.#live.clear();
     for (const state of live) {
@@ -920,7 +921,7 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
 
   async #request(request: Request): Promise<unknown> {
     if (this.#closed) {
-      throw toError({ code: "storage", message: "the database is closed" });
+      throw toError({ code: "databaseClosed", message: "the database is closed" });
     }
     try {
       return await this.#connection.request(request);

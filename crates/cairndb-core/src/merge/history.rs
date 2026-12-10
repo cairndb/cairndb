@@ -1,8 +1,8 @@
 //! A record's history, read from the change log, and restoring a value from it
 //! (`spec/data-model.md` section 8, `spec/storage.md` section 12).
 //!
-//! In storage formats 1 and 2 nothing is removed from the log: the collection's history setting only
-//! decides which writes history reads return. Writes it leaves out are **expired**; they stay
+//! In storage formats 1 and 2 nothing is removed from the log: the collection's history setting
+//! only decides which writes history reads return. Writes it leaves out are **expired**; they stay
 //! in the log, are sent to other devices, and merging uses them like any other write
 //! (`spec/storage.md` section 12.2).
 
@@ -10,16 +10,16 @@ use std::collections::BTreeMap;
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::cbor::{self, Item};
-use crate::chain::FieldId;
 use crate::database::{Database, View};
+use crate::encoding::cbor::{self, Item};
+use crate::encoding::typed::decode_field;
 use crate::error::{Error, ErrorKind, Result, err};
-use crate::merge::log::RecordLog;
+use crate::merge::record_log::RecordLog;
 use crate::merge::{WriteId, to_value};
 use crate::platform::DeviceId;
+use crate::schema::chain::FieldId;
 use crate::schema::{FieldDef, FieldType, History};
 use crate::storage::{kind, op};
-use crate::typed::decode_field;
 use crate::value::{Decimal, Value};
 use crate::write::Transaction;
 
@@ -28,6 +28,7 @@ const DAY: i64 = 86_400_000;
 
 /// The kind of a history entry (`spec/data-model.md` section 8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HistoryKind {
     /// The record was inserted.
     Insert,
@@ -41,8 +42,23 @@ pub enum HistoryKind {
     Keep,
 }
 
+impl HistoryKind {
+    /// The kind's name as the spec writes it, such as `insert`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Update => "update",
+            Self::Delete => "delete",
+            Self::Resolve => "resolve",
+            Self::Keep => "keep",
+        }
+    }
+}
+
 /// What one write did to one field.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum HistoryChange {
     /// The field was set to this value; [`Value::Null`] if it was unset. For a set in an
     /// insert, its starting values.
@@ -53,6 +69,27 @@ pub enum HistoryChange {
     SetAdd(Value),
     /// This value was removed from a set.
     SetRemove(Value),
+}
+
+impl HistoryChange {
+    /// The operation's name as the spec writes it: `set`, `add`, `setAdd` or `setRemove`.
+    #[must_use]
+    pub fn op(&self) -> &'static str {
+        match self {
+            Self::Set(_) => "set",
+            Self::Add(_) => "add",
+            Self::SetAdd(_) => "setAdd",
+            Self::SetRemove(_) => "setRemove",
+        }
+    }
+
+    /// The value the operation set, added or removed.
+    #[must_use]
+    pub fn value(&self) -> &Value {
+        match self {
+            Self::Set(v) | Self::Add(v) | Self::SetAdd(v) | Self::SetRemove(v) => v,
+        }
+    }
 }
 
 /// One history entry: one write with its changes to the fields this device's schema knows.

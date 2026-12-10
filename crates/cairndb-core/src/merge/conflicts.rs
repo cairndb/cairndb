@@ -8,17 +8,17 @@ use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::cbor::{self, Item};
-use crate::chain::FieldId;
 use crate::database::{Database, View};
-use crate::derive::role;
+use crate::encoding::cbor::{self, Item};
+use crate::encoding::typed::{FieldValue, coerce, decode_field};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::merge::custom::Version;
 use crate::merge::{WriteId, to_value};
 use crate::platform::DeviceId;
+use crate::schema::chain::FieldId;
 use crate::schema::{FieldDef, FieldType};
+use crate::storage::derived::role;
 use crate::storage::{kind, op};
-use crate::typed::{FieldValue, coerce, decode_field};
 use crate::value::Value;
 use crate::write::{Change, Transaction};
 
@@ -159,7 +159,7 @@ impl Database {
     /// with id `collection`.
     pub(crate) fn attach_conflicts(
         &self,
-        collection: crate::chain::CollectionId,
+        collection: crate::schema::chain::CollectionId,
         records: &mut [crate::value::Record],
     ) -> Result<()> {
         let Some(view) = self.view_by_id(collection) else {

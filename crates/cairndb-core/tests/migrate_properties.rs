@@ -138,11 +138,9 @@ fn open(index: usize, schemas: &[Schema], version: usize) -> Device {
         "test",
         &schemas[..version],
         Box::new(Arc::clone(&platform)),
-        OpenOptions {
-            migrations: migrations(),
-            batch_writes: 3,
-            ..OpenOptions::default()
-        },
+        OpenOptions::default()
+            .with_migrations(migrations())
+            .with_batch_writes(3),
     )
     .expect("opens");
     Device {

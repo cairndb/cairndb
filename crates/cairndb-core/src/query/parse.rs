@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::{Map, Value as Json};
+use serde_json::{Map, Value as JsonValue};
 
 use crate::error::{Error, ErrorKind, Result};
 
@@ -75,15 +75,15 @@ pub(crate) enum Cond {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Op {
     /// `$eq`, or the shorthand: a plain value or `null`.
-    Eq(Json),
+    Eq(JsonValue),
     /// `$ne`.
-    Ne(Json),
+    Ne(JsonValue),
     /// `$gt`, `$gte`, `$lt` or `$lte`.
-    Cmp(Cmp, Json),
+    Cmp(Cmp, JsonValue),
     /// `$in`.
-    In(Vec<Json>),
+    In(Vec<JsonValue>),
     /// `$nin`.
-    Nin(Vec<Json>),
+    Nin(Vec<JsonValue>),
     /// `$exists`.
     Exists(bool),
     /// `$startsWith`.
@@ -91,7 +91,7 @@ pub(crate) enum Op {
     /// `$contains`.
     Contains(String),
     /// `$has`.
-    Has(Json),
+    Has(JsonValue),
 }
 
 /// A range comparison.
@@ -165,7 +165,7 @@ impl SortEntry {
 /// A cursor as the query gives it: values as written, and a key.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct After {
-    pub values: Vec<Json>,
+    pub values: Vec<JsonValue>,
     pub key: String,
 }
 
@@ -201,7 +201,7 @@ impl Query {
     ///
     /// `invalidQuery` if the text is not JSON or the query's shape is wrong.
     pub fn parse(text: &str) -> Result<Self> {
-        let json: Json = serde_json::from_str(text)
+        let json: JsonValue = serde_json::from_str(text)
             .map_err(|e| invalid("query", format_args!("not JSON: {e}")))?;
         Self::from_json(&json)
     }
@@ -213,7 +213,7 @@ impl Query {
     /// `invalidQuery` if the query's shape is wrong: a part that is not listed in
     /// `spec/query.md` section 2.1, or a part of the wrong shape. Paths and values are checked
     /// against the schema when the query runs.
-    pub fn from_json(json: &Json) -> Result<Self> {
+    pub fn from_json(json: &JsonValue) -> Result<Self> {
         let object = json
             .as_object()
             .ok_or_else(|| invalid("query", "a query is an object"))?;
@@ -255,26 +255,34 @@ impl Query {
             self.not_for_count.push("after");
         }
         self.after = Some(After {
-            values: cursor.values.iter().map(super::value_to_json).collect(),
+            values: cursor
+                .values
+                .iter()
+                .map(super::read::value_to_json)
+                .collect(),
             key: cursor.key.clone(),
         });
         self
     }
 }
 
-fn whole_number(json: &Json, at: &str) -> Result<u64> {
+fn whole_number(json: &JsonValue, at: &str) -> Result<u64> {
     if let Some(n) = json.as_u64() {
         return Ok(n);
     }
     match json.as_f64() {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the float is whole and between 0 and the largest 64-bit unsigned integer"
+        )]
         Some(f) if f.fract() == 0.0 && (0.0..1.8e19).contains(&f) => Ok(f as u64),
         _ => Err(invalid(at, "must be a whole number from 0 up")),
     }
 }
 
 /// Reads a where object. `depth` is the number of logical operators around it.
-fn parse_where(json: &Json, at: &str, depth: usize) -> Result<Where> {
+fn parse_where(json: &JsonValue, at: &str, depth: usize) -> Result<Where> {
     let object = json
         .as_object()
         .ok_or_else(|| invalid(at, "a where object is an object"))?;
@@ -304,7 +312,7 @@ fn parse_where(json: &Json, at: &str, depth: usize) -> Result<Where> {
     Ok(Where(conds))
 }
 
-fn parse_where_list(json: &Json, at: &str, depth: usize) -> Result<Vec<Where>> {
+fn parse_where_list(json: &JsonValue, at: &str, depth: usize) -> Result<Vec<Where>> {
     let list = json
         .as_array()
         .ok_or_else(|| invalid(at, "must be a list of where objects"))?;
@@ -318,7 +326,7 @@ fn parse_where_list(json: &Json, at: &str, depth: usize) -> Result<Vec<Where>> {
 }
 
 /// Reads a field's condition: a plain value, `null`, or an operator object.
-fn parse_ops(json: &Json, at: &str) -> Result<Vec<Op>> {
+fn parse_ops(json: &JsonValue, at: &str) -> Result<Vec<Op>> {
     let Some(object) = json.as_object() else {
         // A plain value or null: shorthand for $eq (section 3.1).
         return Ok(vec![Op::Eq(json.clone())]);
@@ -335,7 +343,7 @@ fn parse_ops(json: &Json, at: &str) -> Result<Vec<Op>> {
         .collect()
 }
 
-fn parse_op(name: &str, value: &Json, at: &str) -> Result<Op> {
+fn parse_op(name: &str, value: &JsonValue, at: &str) -> Result<Op> {
     let no_null = || {
         if value.is_null() {
             Err(invalid(at, "does not take null"))
@@ -376,7 +384,7 @@ fn parse_op(name: &str, value: &Json, at: &str) -> Result<Op> {
     })
 }
 
-fn value_list(json: &Json, at: &str) -> Result<Vec<Json>> {
+fn value_list(json: &JsonValue, at: &str) -> Result<Vec<JsonValue>> {
     let list = json
         .as_array()
         .ok_or_else(|| invalid(at, "takes a list of values"))?;
@@ -389,7 +397,7 @@ fn value_list(json: &Json, at: &str) -> Result<Vec<Json>> {
     Ok(list.clone())
 }
 
-fn parse_sort(json: &Json) -> Result<Vec<SortEntry>> {
+fn parse_sort(json: &JsonValue) -> Result<Vec<SortEntry>> {
     let at = "sort";
     let list = json
         .as_array()
@@ -413,8 +421,8 @@ fn parse_sort(json: &Json) -> Result<Vec<SortEntry>> {
             return Err(invalid(&here, format_args!("`{path}` is sorted on twice")));
         }
         let (descending, empty_first) = match how {
-            Json::String(order) => (direction(order, &here)?, None),
-            Json::Object(long) => long_sort(long, &here)?,
+            JsonValue::String(order) => (direction(order, &here)?, None),
+            JsonValue::Object(long) => long_sort(long, &here)?,
             _ => {
                 return Err(invalid(
                     &here,
@@ -439,24 +447,24 @@ fn direction(order: &str, at: &str) -> Result<bool> {
     }
 }
 
-fn long_sort(long: &Map<String, Json>, at: &str) -> Result<(bool, Option<bool>)> {
+fn long_sort(long: &Map<String, JsonValue>, at: &str) -> Result<(bool, Option<bool>)> {
     if let Some(key) = long.keys().find(|k| *k != "order" && *k != "empty") {
         return Err(invalid(at, format_args!("`{key}` is not order or empty")));
     }
     let order = long
         .get("order")
-        .and_then(Json::as_str)
+        .and_then(JsonValue::as_str)
         .ok_or_else(|| invalid(at, "the long form needs `order`"))?;
     let empty = match long.get("empty") {
         None => None,
-        Some(Json::String(e)) if e == "first" => Some(true),
-        Some(Json::String(e)) if e == "last" => Some(false),
+        Some(JsonValue::String(e)) if e == "first" => Some(true),
+        Some(JsonValue::String(e)) if e == "last" => Some(false),
         Some(_) => return Err(invalid(at, "`empty` is \"first\" or \"last\"")),
     };
     Ok((direction(order, at)?, empty))
 }
 
-fn parse_after(json: &Json) -> Result<After> {
+fn parse_after(json: &JsonValue) -> Result<After> {
     let at = "after";
     let object = json
         .as_object()
@@ -466,11 +474,11 @@ fn parse_after(json: &Json) -> Result<After> {
     }
     let values = object
         .get("values")
-        .and_then(Json::as_array)
+        .and_then(JsonValue::as_array)
         .ok_or_else(|| invalid(at, "a cursor needs a list `values`"))?;
     let key = object
         .get("key")
-        .and_then(Json::as_str)
+        .and_then(JsonValue::as_str)
         .ok_or_else(|| invalid(at, "a cursor needs a string `key`"))?;
     Ok(After {
         values: values.clone(),
@@ -478,7 +486,7 @@ fn parse_after(json: &Json) -> Result<After> {
     })
 }
 
-fn parse_select(json: &Json) -> Result<Vec<String>> {
+fn parse_select(json: &JsonValue) -> Result<Vec<String>> {
     let at = "select";
     let list = json
         .as_array()
@@ -519,11 +527,11 @@ mod tests {
             vec![
                 Cond::Field {
                     path: "a".into(),
-                    ops: vec![Op::Eq(Json::from("x"))]
+                    ops: vec![Op::Eq(JsonValue::from("x"))]
                 },
                 Cond::Field {
                     path: "b".into(),
-                    ops: vec![Op::Eq(Json::Null)]
+                    ops: vec![Op::Eq(JsonValue::Null)]
                 },
             ]
         );

@@ -19,6 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
+import { hints } from "../src/error-kinds.ts";
 import { toError } from "../src/errors.ts";
 import * as api from "../src/node.ts";
 import {
@@ -586,7 +587,12 @@ describe("errors", { skip }, () => {
     const db = await createDatabase({ name: "hints", collections: shop });
     const glue = await importGlue();
     const kinds = glue.errorKinds();
-    assert.equal(kinds.length, 20);
+    // `src/error-kinds.ts` is written from the core when the wasm file is built.
+    assert.deepEqual(
+      Object.entries(hints),
+      kinds.map(({ code, hint }) => [code, hint]),
+      "src/error-kinds.ts is out of date: build the wasm file again",
+    );
     for (const { code, hint, docsAnchor } of kinds) {
       const error = new CairnDBError(code as ErrorCode, "x");
       assert.equal(error.hint, hint, code);

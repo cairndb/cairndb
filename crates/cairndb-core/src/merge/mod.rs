@@ -1,7 +1,9 @@
 //! Merging: several devices of one database agree (`spec/merge-rules.md`).
 //!
-//! - [`exchange`]: a device's version vector, the log entries another device lacks, and
+//! - [`clock`]: clock readings, this device's own and received ones.
+//! - [`exchange`]: a device's version vector, the change log entries another device lacks, and
 //!   applying entries received from another device (`spec/storage.md` sections 5.5, 5.6, 9.2).
+//! - [`record_log`]: a record's writes as the change log holds them, and what each saw.
 //! - [`record`]: computing a record from its writes, by the field rules, with conflicts, delete
 //!   conflicts and counter totals (`spec/storage.md` section 9.3).
 //! - [`conflicts`]: reading a record's conflicts, and resolving them.
@@ -10,19 +12,20 @@
 //! - [`quarantine`]: setting aside received transactions that a schema move finds bad
 //!   (`spec/storage.md` section 5.7).
 
+pub(crate) mod clock;
 pub(crate) mod conflicts;
 pub(crate) mod custom;
 pub(crate) mod exchange;
 pub(crate) mod history;
-pub(crate) mod log;
 pub(crate) mod quarantine;
 pub(crate) mod record;
+pub(crate) mod record_log;
 
-use crate::chain::{CollectionId, FieldId};
 use crate::database::{Database, View};
+use crate::encoding::typed::{FieldValue, column_to_value};
 use crate::platform::DeviceId;
 use crate::schema::FieldDef;
-use crate::typed::{FieldValue, column_to_value};
+use crate::schema::chain::{CollectionId, FieldId};
 use crate::value::Value;
 
 /// A write id: the device that made the write and its write number

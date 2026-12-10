@@ -20,7 +20,7 @@ The first time a database is created on a device, it gets a **device id**: a ran
 ```ts file=samples/run/database.ts region=close
 ```
 
-Closing ends every live query, and every export still in progress. Each live query's error function, if it has one, gets a [`storage`](../generated/errors.md#storage) error saying the database is closed. Calls made after closing fail with the same error.
+Closing ends every live query, and every export still in progress. Each live query's error function, if it has one, gets a [`databaseClosed`](../generated/errors.md#database-closed) error. Calls made after closing fail with the same error.
 
 ## Keep it in a file (Node)
 

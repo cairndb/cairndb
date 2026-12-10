@@ -145,7 +145,7 @@ function watch(session: string): void {
 
 /** Runs a request as leader. */
 function serve(session: string, request: Request): unknown {
-  if (!engine) throw fatal ?? { code: "storage", message: "the database is closed" };
+  if (!engine) throw fatal ?? { code: "databaseClosed", message: "the database is closed" };
   return engine.handle(session, request);
 }
 
@@ -237,7 +237,7 @@ async function deleteHeld(request: Request): Promise<void> {
         code: "storage",
         message: `the database is closed; deleting it failed (${toErrorData(failure).message}): finish with the deleteDatabase function of \`cairndb\`, given the options it was opened with`,
       }
-    : { code: "storage", message: "the database was deleted" };
+    : { code: "databaseClosed", message: "the database was deleted" };
   releaseFiles();
   if (!failure) await removeDirectory(options.name);
   releaseLock?.();
@@ -512,7 +512,7 @@ async function deleteClosed(target: DeleteOptions): Promise<void> {
 
 function close(id: number): void {
   closing = true;
-  const closed = { code: "storage", message: "the database is closed" };
+  const closed = { code: "databaseClosed", message: "the database is closed" };
   for (const entry of inFlight.values()) entry.reject(closed);
   inFlight.clear();
   try {

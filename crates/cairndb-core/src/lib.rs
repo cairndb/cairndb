@@ -30,21 +30,11 @@
 //! # Ok::<(), cairndb_core::Error>(())
 //! ```
 
-mod bulk;
-mod cbor;
-mod chain;
-mod copies;
 mod database;
-mod delete_database;
-mod derive;
+mod encoding;
 mod error;
 mod export;
-mod format;
-#[cfg(test)]
-mod incremental_properties;
-mod json;
 mod live;
-mod local;
 mod log;
 mod merge;
 mod migrate;
@@ -56,11 +46,10 @@ mod storage;
 mod test_platform;
 #[cfg(test)]
 mod test_random;
-mod typed;
 mod value;
 mod write;
 
-pub use database::{Database, Location};
+pub use database::{Database, Location, OpenOptions};
 pub use error::{Error, ErrorKind, Result};
 pub use export::{EXPORT_FORMAT, ImportReport};
 pub use live::{LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate};
@@ -72,8 +61,7 @@ pub use merge::exchange::{ApplyReport, Entry};
 pub use merge::history::{HistoryChange, HistoryEntry, HistoryKind};
 pub use merge::quarantine::QuarantineReport;
 pub use migrate::{
-    MigrationFailure, MigrationFunction, MigrationProgress, Migrations, OpenOptions,
-    ProgressHandler,
+    MigrationFailure, MigrationFunction, MigrationProgress, Migrations, ProgressHandler,
 };
 pub use platform::{DeviceId, Platform};
 pub use query::{

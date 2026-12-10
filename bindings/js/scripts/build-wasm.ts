@@ -1,6 +1,8 @@
 /**
  * Builds the wasm file of the package: `crates/cairndb-wasm` for `wasm32-unknown-unknown`, then
- * its JavaScript glue with `wasm-bindgen`, into `src/wasm/` (not committed).
+ * its JavaScript glue with `wasm-bindgen`, into `src/wasm/` (not committed). Then writes
+ * `src/error-kinds.ts` (committed) from the core's list of errors, so that the package's error
+ * names and hints are the core's; a test checks that the file is up to date.
  *
  * Needs: the Rust target `wasm32-unknown-unknown`, LLVM clang with the wasm32 target (on PATH,
  * in `C:/Program Files/LLVM/bin`, or named by `CLANG_DIR`), and `wasm-bindgen-cli` at the
@@ -13,8 +15,8 @@
  * Run: node scripts/build-wasm.ts
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const out = fileURLToPath(new URL("../src/wasm/", import.meta.url));
@@ -57,3 +59,49 @@ execFileSync(
   { stdio: "inherit" },
 );
 console.log(`wasm build written to ${out}`);
+
+/** One item of the glue's `errorKinds()`, which lists the core's errors in its order. */
+interface ErrorKind {
+  code: string;
+  hint: string;
+  docsAnchor: string;
+}
+
+const glue = (await import(pathToFileURL(`${out}cairndb_wasm.js`).href)) as {
+  initSync(options: { module: BufferSource }): unknown;
+  errorKinds(): ErrorKind[];
+};
+glue.initSync({ module: readFileSync(`${out}cairndb_wasm_bg.wasm`) });
+const kinds = glue.errorKinds();
+const errorKindsFile = fileURLToPath(new URL("../src/error-kinds.ts", import.meta.url));
+writeFileSync(
+  errorKindsFile,
+  [
+    "/**",
+    " * The core's errors (`spec/data-model.md` section 10): written by `scripts/build-wasm.ts` from",
+    " * the core's `ErrorKind::ALL`. Do not edit; build the wasm file again instead.",
+    " */",
+    "",
+    "/** The error names of the spec. */",
+    "export type ErrorCode =",
+    ...kinds.map(
+      ({ code }, i) => `  | ${JSON.stringify(code)}${i === kinds.length - 1 ? ";" : ""}`,
+    ),
+    "",
+    "/** The hint of each error, as the core gives it. */",
+    "export const hints: Record<ErrorCode, string> = {",
+    ...kinds.map(({ code, hint }) => {
+      // As the repository's formatter writes it: on one line if it fits in 100 columns.
+      const line = `  ${code}: ${JSON.stringify(hint)},`;
+      return line.length <= 100 ? line : `  ${code}:\n    ${JSON.stringify(hint)},`;
+    }),
+    "};",
+    "",
+    "/** The section of each error on the documentation's error page. */",
+    "export const docsAnchors: Record<ErrorCode, string> = {",
+    ...kinds.map(({ code, docsAnchor }) => `  ${code}: ${JSON.stringify(docsAnchor)},`),
+    "};",
+    "",
+  ].join("\n"),
+);
+console.log(`error kinds written to ${errorKindsFile}`);

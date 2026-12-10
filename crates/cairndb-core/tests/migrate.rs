@@ -10,11 +10,11 @@ use cairndb_core::{
     Database, ErrorKind, HistoryChange, LiveEvent, Location, MigrationProgress, Migrations,
     OpenOptions, Query, Read, Schema, TestPlatform, Value,
 };
-use serde_json::{Value as Json, json};
+use serde_json::{Value as JsonValue, json};
 
-fn schema(json: &Json) -> Schema {
-    Schema::from_json(json).unwrap_or_else(|e| panic!("schema refused: {e}"))
-}
+mod support;
+
+use support::schema;
 
 /// Version 1: a name in two fields.
 fn v1() -> Schema {
@@ -225,11 +225,9 @@ fn a_failure_is_reported_once_and_a_retry_or_a_new_build_tries_again() {
     let path = file("failure");
     fill(&path, &[("p1", "Ada", "Lovelace"), ("p2", "Bad", "Name")]);
     let options = |function: fn(&BTreeMap<String, Value>) -> Result<Value, String>, build: &str| {
-        OpenOptions {
-            migrations: Migrations::new().with("app.join", function),
-            functions_build: build.to_owned(),
-            ..OpenOptions::default()
-        }
+        OpenOptions::default()
+            .with_migrations(Migrations::new().with("app.join", function))
+            .with_functions_build(build)
     };
     {
         let db = open(
@@ -310,12 +308,10 @@ fn a_failure_is_reported_once_and_a_retry_or_a_new_build_tries_again() {
 fn in_development_mode_a_failure_stops_the_move() {
     let path = file("development");
     fill(&path, &[("p1", "Ada", "Lovelace"), ("p2", "Bad", "Name")]);
-    let options = OpenOptions {
-        migrations: Migrations::new().with("app.join", join),
-        development: true,
-        batch_writes: 1,
-        ..OpenOptions::default()
-    };
+    let options = OpenOptions::default()
+        .with_migrations(Migrations::new().with("app.join", join))
+        .with_development(true)
+        .with_batch_writes(1);
     let e = open(Location::File(&path), &[v1(), v2_custom()], options).expect_err("fails");
     assert_eq!(e.kind(), ErrorKind::MigrationFailed);
     assert!(e.to_string().contains("a bad name"), "{e}");
@@ -331,11 +327,9 @@ fn in_development_mode_a_failure_stops_the_move() {
     let mut db = open(
         Location::File(&path),
         &[v1()],
-        OpenOptions {
-            migrations: Migrations::new().with("app.join", join),
-            development: true,
-            ..OpenOptions::default()
-        },
+        OpenOptions::default()
+            .with_migrations(Migrations::new().with("app.join", join))
+            .with_development(true),
     )
     .expect("opens at version 1");
     let e = db.migrate(&[v1(), v2_custom()]).expect_err("fails");
@@ -362,14 +356,12 @@ fn a_move_a_crash_interrupts_goes_on_from_the_batches_done() {
     fill(&path, &borrowed);
     let events = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&events);
-    let crashing = OpenOptions {
-        batch_writes: 2,
-        on_progress: Some(Box::new(move |p: &MigrationProgress| {
+    let crashing = OpenOptions::default()
+        .with_batch_writes(2)
+        .with_progress_handler(Box::new(move |p: &MigrationProgress| {
             seen.lock().expect("a lock").push(*p);
             assert!(p.translated < 4, "a crash in the middle of the move");
-        })),
-        ..OpenOptions::default()
-    };
+        }));
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         open(Location::File(&path), &[v1(), v2_join()], crashing)
     }));
@@ -384,13 +376,11 @@ fn a_move_a_crash_interrupts_goes_on_from_the_batches_done() {
     let db = open(
         Location::File(&path),
         &[v1(), v2_join()],
-        OpenOptions {
-            batch_writes: 2,
-            on_progress: Some(Box::new(move |p: &MigrationProgress| {
+        OpenOptions::default()
+            .with_batch_writes(2)
+            .with_progress_handler(Box::new(move |p: &MigrationProgress| {
                 seen.lock().expect("a lock").push(*p);
             })),
-            ..OpenOptions::default()
-        },
     )
     .expect("opens");
     let after = events_after.lock().expect("a lock").clone();
@@ -423,15 +413,13 @@ fn a_move_a_crash_interrupts_goes_on_from_the_batches_done() {
 fn pending_rows_of_another_build_are_dropped() {
     let path = file("pending");
     fill(&path, &[("p1", "Ada", "Lovelace"), ("p2", "Bo", "Cy")]);
-    let crashing = OpenOptions {
-        migrations: Migrations::new().with("app.join", join),
-        functions_build: "1".to_owned(),
-        batch_writes: 1,
-        on_progress: Some(Box::new(|p: &MigrationProgress| {
+    let crashing = OpenOptions::default()
+        .with_migrations(Migrations::new().with("app.join", join))
+        .with_functions_build("1")
+        .with_batch_writes(1)
+        .with_progress_handler(Box::new(|p: &MigrationProgress| {
             assert!(p.translated < 1, "a crash after the first batch");
-        })),
-        ..OpenOptions::default()
-    };
+        }));
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         open(Location::File(&path), &[v1(), v2_custom()], crashing)
     }));
@@ -445,14 +433,12 @@ fn pending_rows_of_another_build_are_dropped() {
     let db = open(
         Location::File(&path),
         &[v1(), v2_custom()],
-        OpenOptions {
-            migrations: Migrations::new().with("app.join", join_all),
-            functions_build: "2".to_owned(),
-            on_progress: Some(Box::new(move |p: &MigrationProgress| {
+        OpenOptions::default()
+            .with_migrations(Migrations::new().with("app.join", join_all))
+            .with_functions_build("2")
+            .with_progress_handler(Box::new(move |p: &MigrationProgress| {
                 seen.lock().expect("a lock").push(*p);
             })),
-            ..OpenOptions::default()
-        },
     )
     .expect("opens");
     assert_eq!(
@@ -643,13 +629,11 @@ fn an_interrupted_move_leaves_the_rows_in_use_of_the_version_before() {
         )
         .expect("opens"),
     );
-    let crashing = OpenOptions {
-        batch_writes: 1,
-        on_progress: Some(Box::new(|p: &MigrationProgress| {
+    let crashing = OpenOptions::default()
+        .with_batch_writes(1)
+        .with_progress_handler(Box::new(|p: &MigrationProgress| {
             assert!(p.translated < 1, "a crash after the first batch");
-        })),
-        ..OpenOptions::default()
-    };
+        }));
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         open(
             Location::File(&path),
@@ -691,14 +675,12 @@ fn an_interrupted_move_leaves_the_rows_in_use_of_the_version_before() {
 fn failures_found_before_a_crash_are_reported_when_the_move_ends() {
     let path = file("crash-failure");
     fill(&path, &[("p1", "Bad", "Name"), ("p2", "Bo", "Cy")]);
-    let crashing = OpenOptions {
-        migrations: Migrations::new().with("app.join", join),
-        batch_writes: 1,
-        on_progress: Some(Box::new(|p: &MigrationProgress| {
+    let crashing = OpenOptions::default()
+        .with_migrations(Migrations::new().with("app.join", join))
+        .with_batch_writes(1)
+        .with_progress_handler(Box::new(|p: &MigrationProgress| {
             assert!(p.translated < 1, "a crash after the first batch");
-        })),
-        ..OpenOptions::default()
-    };
+        }));
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         open(Location::File(&path), &[v1(), v2_custom()], crashing)
     }));
@@ -725,14 +707,12 @@ fn failures_found_before_a_crash_are_reported_when_the_move_ends() {
     // In development mode, the same crash then fails the move when it goes on.
     remove(&path);
     fill(&path, &[("p1", "Bad", "Name"), ("p2", "Bo", "Cy")]);
-    let crashing = OpenOptions {
-        migrations: Migrations::new().with("app.join", join),
-        batch_writes: 1,
-        on_progress: Some(Box::new(|p: &MigrationProgress| {
+    let crashing = OpenOptions::default()
+        .with_migrations(Migrations::new().with("app.join", join))
+        .with_batch_writes(1)
+        .with_progress_handler(Box::new(|p: &MigrationProgress| {
             assert!(p.translated < 1, "a crash after the first batch");
-        })),
-        ..OpenOptions::default()
-    };
+        }));
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         open(Location::File(&path), &[v1(), v2_custom()], crashing)
     }));
@@ -740,10 +720,7 @@ fn failures_found_before_a_crash_are_reported_when_the_move_ends() {
     let e = open(
         Location::File(&path),
         &[v1(), v2_custom()],
-        with_join(OpenOptions {
-            development: true,
-            ..OpenOptions::default()
-        }),
+        with_join(OpenOptions::default().with_development(true)),
     )
     .expect_err("fails");
     assert_eq!(e.kind(), ErrorKind::MigrationFailed);
@@ -751,10 +728,7 @@ fn failures_found_before_a_crash_are_reported_when_the_move_ends() {
 }
 
 fn with_join(options: OpenOptions) -> OpenOptions {
-    OpenOptions {
-        migrations: Migrations::new().with("app.join", join),
-        ..options
-    }
+    options.with_migrations(Migrations::new().with("app.join", join))
 }
 
 #[test]
@@ -795,10 +769,7 @@ fn an_old_failure_is_not_reported_again_by_a_later_move() {
     let db = open(
         Location::File(&path),
         &[v1(), v2_custom(), v3],
-        with_join(OpenOptions {
-            development: true,
-            ..OpenOptions::default()
-        }),
+        with_join(OpenOptions::default().with_development(true)),
     )
     .expect("the old failure does not stop the move");
     assert_eq!(db.take_migration_failures(), Vec::new());
@@ -866,7 +837,7 @@ fn registering_a_rule_merges_step_outputs_that_use_it() {
 
 #[test]
 fn local_only_collections_and_exports_use_the_translated_writes() {
-    let local = |version: u32, fields: Json, migrate: Option<Json>| {
+    let local = |version: u32, fields: JsonValue, migrate: Option<JsonValue>| {
         let mut collection = json!({ "primaryKey": "id", "local": true, "fields": fields });
         if let Some(steps) = migrate {
             collection["migrate"] = steps;
@@ -992,11 +963,9 @@ fn a_new_build_whose_retry_stops_is_retried_at_the_next_opening() {
     let path = file("build-retry");
     fill(&path, &[("p2", "Bad", "Name")]);
     let options = |function: fn(&BTreeMap<String, Value>) -> Result<Value, String>, build: &str| {
-        OpenOptions {
-            migrations: Migrations::new().with("app.join", function),
-            functions_build: build.to_owned(),
-            ..OpenOptions::default()
-        }
+        OpenOptions::default()
+            .with_migrations(Migrations::new().with("app.join", function))
+            .with_functions_build(build)
     };
     drop(
         open(

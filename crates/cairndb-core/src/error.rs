@@ -53,6 +53,9 @@ pub enum ErrorKind {
     /// The database file is open in another connection, in this process or another
     /// (`spec/data-model.md` section 2).
     DatabaseLocked,
+    /// A call was made on a database after it was closed or deleted. Bindings whose handle can
+    /// outlive the database report it; in Rust, closing takes the database.
+    DatabaseClosed,
 }
 
 impl ErrorKind {
@@ -80,6 +83,7 @@ impl ErrorKind {
         Self::MigrationFailed,
         Self::StorageFull,
         Self::DatabaseLocked,
+        Self::DatabaseClosed,
     ];
 
     /// The error's name as the spec writes it, such as `invalidValue`.
@@ -106,6 +110,7 @@ impl ErrorKind {
             Self::MigrationFailed => "migrationFailed",
             Self::StorageFull => "storageFull",
             Self::DatabaseLocked => "databaseLocked",
+            Self::DatabaseClosed => "databaseClosed",
         }
     }
 
@@ -166,6 +171,9 @@ impl ErrorKind {
             }
             Self::MigrationFailed => {
                 "Fix the migration function the message names, or its examples; in release builds the step's outputs keep older values until a retry succeeds."
+            }
+            Self::DatabaseClosed => {
+                "Open the database again, or make the call before closing it: a closed database takes no calls."
             }
         }
     }
@@ -298,9 +306,10 @@ mod tests {
             ErrorKind::MigrationFailed => 17,
             ErrorKind::StorageFull => 18,
             ErrorKind::DatabaseLocked => 19,
+            ErrorKind::DatabaseClosed => 20,
         };
         let places: Vec<usize> = ErrorKind::ALL.iter().map(|k| place(*k)).collect();
-        assert_eq!(places, (0..20).collect::<Vec<_>>());
+        assert_eq!(places, (0..21).collect::<Vec<_>>());
     }
 
     #[test]
@@ -322,6 +331,13 @@ mod tests {
 
     #[test]
     fn every_error_has_a_hint_and_an_anchor() {
+        for kind in ErrorKind::ALL {
+            assert!(!kind.hint().is_empty(), "{kind:?} has no hint");
+            assert!(
+                kind.docs_anchor().starts_with("errors#"),
+                "{kind:?} has no anchor on the errors page"
+            );
+        }
         assert_eq!(
             ErrorKind::InvalidValue.docs_anchor(),
             "errors#invalid-value"
@@ -332,72 +348,5 @@ mod tests {
         );
         assert_eq!(ErrorKind::NoIndex.docs_anchor(), "errors#no-index");
         assert!(ErrorKind::StorageFull.hint().ends_with("usable."));
-    }
-
-    /// A full disk is a page limit here: SQLite reports both as `SQLITE_FULL`.
-    #[test]
-    fn a_full_storage_rolls_the_transaction_back_and_the_database_stays_usable() {
-        full_storage(crate::Location::Memory);
-        let dir = std::env::temp_dir().join(format!("cairndb-full-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        full_storage(crate::Location::File(&dir.join("full.sqlite")));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn full_storage(location: crate::Location<'_>) {
-        use std::collections::BTreeMap;
-
-        use crate::{Database, Platform, Schema, TestPlatform, Value};
-
-        let schema = Schema::parse(
-            r#"{"version": 1, "collections": {"notes": {"primaryKey": "id",
-                "fields": {"id": {"type": "string"}, "text": {"type": "string"}}}}}"#,
-        )
-        .unwrap();
-        let platform = std::sync::Arc::new(TestPlatform::new(1_000, 1));
-        let mut db = Database::open(
-            location,
-            "full",
-            &[schema],
-            Box::new(std::sync::Arc::clone(&platform)),
-        )
-        .unwrap();
-        let note = |id: &str, size: usize| {
-            BTreeMap::from([
-                ("id".to_owned(), Value::from(id)),
-                ("text".to_owned(), Value::from("x".repeat(size))),
-            ])
-        };
-        db.insert("notes", &note("small", 10)).unwrap();
-        let pages: i64 = db
-            .conn
-            .query_row("PRAGMA page_count", [], |r| r.get(0))
-            .unwrap();
-        db.conn
-            .pragma_update(None, "max_page_count", pages + 2)
-            .unwrap();
-        let vector = db.version_vector().unwrap();
-        let full = db.write(|tx| {
-            tx.insert("notes", &note("a", 10))?;
-            tx.insert("notes", &note("big", 200_000))?;
-            Ok(())
-        });
-        assert_eq!(full.unwrap_err().kind(), ErrorKind::StorageFull);
-        assert!(db.get("notes", "a").unwrap().is_none());
-        assert_eq!(db.version_vector().unwrap(), vector);
-        assert_eq!(
-            platform.load_write_number(&db.device_id()).unwrap(),
-            Some(1)
-        );
-        db.check_derived_tables().unwrap();
-        // Small writes still fit, and with room again, so does the big one.
-        db.insert("notes", &note("a", 10)).unwrap();
-        db.conn
-            .pragma_update(None, "max_page_count", 1_000_000)
-            .unwrap();
-        db.insert("notes", &note("big", 200_000)).unwrap();
-        db.check_derived_tables().unwrap();
-        assert_eq!(db.version_vector().unwrap()[&db.device_id()], 3);
     }
 }
