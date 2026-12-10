@@ -219,15 +219,18 @@ test("a tab closed while it changes the key leaves the database under the old ke
     const changing = await context.newPage();
     await changing.goto(PAGE);
     await setUp(changing);
-    void changing.evaluate(
-      ({ current, next }) => {
-        const g = globalThis as Any;
-        g.enc
-          .changeEncryptionKey({ name: "changing" }, g.unlock(current), g.unlock(next))
-          .catch(() => {});
-      },
-      { current, next },
-    );
+    // The tab may close before this call returns, which rejects it: that is the point of the test.
+    void changing
+      .evaluate(
+        ({ current, next }) => {
+          const g = globalThis as Any;
+          g.enc
+            .changeEncryptionKey({ name: "changing" }, g.unlock(current), g.unlock(next))
+            .catch(() => {});
+        },
+        { current, next },
+      )
+      .catch(() => {});
     await changing.waitForTimeout(delay);
     await changing.close();
 
