@@ -65,6 +65,9 @@ pub struct Database {
     pub(crate) path: Option<PathBuf>,
     /// The device id of local-only collections (`spec/storage.md` section 4.7).
     pub(crate) local: LocalDevice,
+    /// How many local edits took the shortcut of `spec/storage.md` section 9.1, for tests.
+    #[cfg(test)]
+    pub(crate) local_edits: std::cell::Cell<u64>,
 }
 
 impl std::fmt::Debug for Database {
@@ -75,6 +78,23 @@ impl std::fmt::Debug for Database {
             .field("held", &self.held)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether a collection has an open conflict on one of `fields`.
+fn any_conflict_on<'f>(
+    conn: &Connection,
+    collection: CollectionId,
+    fields: impl IntoIterator<Item = &'f FieldId>,
+) -> Result<bool> {
+    let mut statement = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM cairn_conflicts WHERE collection = ?1 AND field = ?2)",
+    )?;
+    for field in fields {
+        if statement.query_row(params![collection, field], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A view of one collection in the schema version the device runs.
@@ -304,6 +324,8 @@ impl Database {
                 Location::File(path) => Some(path.to_owned()),
             },
             local,
+            #[cfg(test)]
+            local_edits: std::cell::Cell::new(0),
         };
         db.migrations.check(&db.chain)?;
         db.version = u32::try_from(meta_i64(&db.conn, "schemaVersion")?)
@@ -545,6 +567,10 @@ impl Database {
                             needs_refresh |= field.default.is_some();
                         }
                     }
+                    // A removed field's open conflicts end with it (section 8 of the storage
+                    // spec): its records are computed again, which drops their rows.
+                    let kept: BTreeSet<FieldId> = paths.values().copied().collect();
+                    needs_refresh |= any_conflict_on(conn, id, old_ids.difference(&kept))?;
                     if needs_refresh {
                         refresh.push(name.clone());
                     }

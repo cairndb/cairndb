@@ -186,7 +186,7 @@ An upgrade is one way: an upgraded database refuses older cores with `formatTooN
 | Format | Changes from the format before |
 |---|---|
 | 1 | The first format. |
-| 2 | Adds the `local` column of `cairn_devices` and the row of the local id (section 4.7), the tables of migrated writes (section 13), role 4 of `cairn_conflicts` (section 8), and the index `cairn_writes_txn` (section 5). Rows of `cairn_conflicts` are kept. Early format 2 files lack the index: a core MUST create it when it opens a format 2 file without it. |
+| 2 | Adds the `local` column of `cairn_devices` and the row of the local id (section 4.7), the tables of migrated writes (section 13), role 4 of `cairn_conflicts` (section 8), and the indexes `cairn_writes_txn` and `cairn_writes_deletes` (section 5). Rows of `cairn_conflicts` are kept. Early format 2 files lack one or both indexes: a core MUST create them when it opens a format 2 file without them. |
 
 ### 4.7 Local-only collections
 
@@ -236,6 +236,7 @@ CREATE TABLE cairn_writes (
 
 CREATE INDEX cairn_writes_record ON cairn_writes (collection, key);
 CREATE INDEX cairn_writes_txn ON cairn_writes (txn, number);  -- a transaction's writes
+CREATE INDEX cairn_writes_deletes ON cairn_writes (collection, key) WHERE kind = 3;  -- a record's deletes
 
 CREATE TABLE cairn_changes (
   dev    INTEGER NOT NULL,
@@ -561,7 +562,7 @@ Moving to the next schema version is one SQLite transaction. In it, the core:
 5. drops the removed indexes and creates the new ones;
 6. for each collection that has steps in the new version, translates every write made under an older version, unless it has a pending translation for the new version already (section 13, [migrations.md section 5.2](migrations.md#52-moving-up)), and removes its older shape. Shapes at versions between a write's and the new one are worked out as the translation needs them ([migrations.md section 4.3](migrations.md#43-several-versions)), and are not kept. Collections with no steps in the new version keep their shapes as they are;
 7. fills the new tables and columns from the log: the device may already hold values for them, received from devices on newer versions (section 11). Fields with no write in a record's current life show their default;
-8. computes again (section 9.3) every record whose result can change: records with writes made under a version newer than the one the device ran before (a base that is a default can now come from that version, section 8), records of a collection where a field's `default` changed, and records with writes translated in step 6;
+8. computes again (section 9.3) every record whose result can change: records with writes made under a version newer than the one the device ran before (a base that is a default can now come from that version, section 8), records of a collection where a field's `default` changed, records with an open conflict on a field the new version removes (whose conflict rows end with it, section 8), and records with writes translated in step 6;
 9. sets `schemaVersion` in `cairn_meta`, and removes `migrating`, `migratingHash` and `migratingBuild`.
 
 When the new version has migration steps, the core MAY translate in batches before this transaction, each batch in its own SQLite transaction, as pending translations for the new version (section 13). It first sets `migrating`, `migratingHash` and `migratingBuild` to the new version, its chained hash and the functions build. If a crash stops the move, the next opening finds `migrating`: it keeps the pending translations and pending failures if all three equal what it moves to now, and removes them otherwise. While moving, the core reports progress to the app ([migrations.md section 5.2](migrations.md#52-moving-up)). A migration function that fails in development mode stops the move: the transaction above is rolled back, and the pending translations are removed ([migrations.md section 4.4](migrations.md#44-when-a-function-fails)).

@@ -3,7 +3,9 @@
 //!
 //! The computation itself, by the merge rules, is [`crate::merge::record::compute`]. Every write,
 //! local or received, computes the records it touched again from the log, so the derived tables
-//! are always a function of the log (`spec/storage.md` section 1).
+//! are always a function of the log (`spec/storage.md` section 1). The one exception is the
+//! common local edit, which updates the rows it changes in place ([`local_edit`]) with the same
+//! result.
 
 use crate::migrate::Reuse;
 use std::collections::BTreeMap;
@@ -11,12 +13,13 @@ use std::collections::BTreeMap;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 
+use crate::cbor::{self, Item};
 use crate::chain::{CollectionId, FieldId};
 use crate::database::{Database, View};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::schema::FieldType;
-use crate::storage;
-use crate::typed::{total_bytes, total_from_bytes};
+use crate::storage::{self, kind, op};
+use crate::typed::{decode_field, total_bytes, total_from_bytes};
 
 /// Roles of `cairn_conflicts` rows (`spec/storage.md` section 8).
 pub(crate) mod role {
@@ -253,6 +256,305 @@ pub(crate) fn write(db: &Database, view: &View<'_>, key: &str, derived: &Derived
         db.conn.execute(&insert, params_from_iter(&values))?;
     }
     Ok(())
+}
+
+/// Whether a record has a delete write as the app stores it. `kind = 3` (`kind::DELETE`) is
+/// written out, so the partial index `cairn_writes_deletes` serves it: one lookup, however many
+/// writes the record has.
+pub(crate) const ANY_DELETE: &str =
+    "SELECT EXISTS (SELECT 1 FROM cairn_writes WHERE collection = ?1 AND key = ?2 AND kind = 3)";
+
+/// The shortcut of `spec/storage.md` section 9.1 for a local edit, already in the log: updates
+/// the record's derived rows from the rows it holds, without reading its log. Returns `false`,
+/// having changed nothing, when the write is not one the shortcut covers; the caller then
+/// computes the record from its log.
+///
+/// A local write saw every write its device holds. So a value it sets is the field's only
+/// current version, which closes any conflict on the field, and an addition it makes counts in
+/// its own device's counter total. Nothing else of the record changes, as long as:
+///
+/// - the write is an update (`kind::UPDATE`): it neither starts a new life nor closes a delete;
+/// - each change sets a value field or adds to a counter;
+/// - the collection has no migration steps, so no write is translated (`spec/storage.md`
+///   section 13);
+/// - the database knows no rule but `keepBoth` and `lastWins`: a custom rule's function would
+///   run again, and could fail again, on fields the write does not touch;
+/// - the record has no delete write: a new edit can change which delete rule applies to an
+///   open delete (`spec/storage.md` section 9.3, step 3).
+/// - the record has no conflict rows of a removed field, which a schema move can leave until
+///   the record is computed again.
+///
+/// In debug builds the result is checked against the full computation.
+pub(crate) fn local_edit(
+    db: &Database,
+    view: &View<'_>,
+    key: &str,
+    write_kind: i64,
+    changes: &[crate::write::Change],
+    dev: i64,
+) -> Result<bool> {
+    if write_kind != kind::UPDATE || changes.is_empty() || db.last_steps(db.version, view.id) != 0 {
+        return Ok(false);
+    }
+    let Some(edit) = Edit::of(view, changes)? else {
+        return Ok(false);
+    };
+    if !edit_allowed(db, view, key)? {
+        return Ok(false);
+    }
+    // Everything is read and computed before anything is written, so `false` changes nothing.
+    let Some(held) = HeldForEdit::read(db, view, key, &edit.additions, dev)? else {
+        return Ok(false);
+    };
+    if held.conflict && has_conflicts_of_removed_fields(db, view, key)? {
+        // A schema move that only removes fields leaves their conflict rows until the record
+        // is computed again: the full computation drops them (`spec/storage.md` section 8).
+        return Ok(false);
+    }
+    edit.write(db, view, key, dev, &held)?;
+    #[cfg(debug_assertions)]
+    {
+        let expected = compute_fresh(db, view, key)?;
+        let actual = self::held(db, view, key)?;
+        // A mismatch is a bug in the core. An error, not a panic: the write is rolled back and
+        // an app's debug build keeps running; tests fail on it all the same.
+        if expected != actual {
+            return err(
+                ErrorKind::Storage,
+                format!(
+                    "collection `{}`, record `{key}`: the shortcut of a local edit gave {actual:?}, the log gives {expected:?}; please report this bug",
+                    view.name
+                ),
+            );
+        }
+    }
+    #[cfg(test)]
+    db.local_edits.set(db.local_edits.get() + 1);
+    Ok(true)
+}
+
+/// Whether the record has conflict rows of fields the running version does not have.
+fn has_conflicts_of_removed_fields(db: &Database, view: &View<'_>, key: &str) -> Result<bool> {
+    let fields = db
+        .conn
+        .prepare_cached(
+            "SELECT DISTINCT field FROM cairn_conflicts WHERE collection = ?1 AND key = ?2",
+        )?
+        .query_map(params![view.id, key], |r| r.get::<_, FieldId>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(fields
+        .iter()
+        .any(|&field| !view.value_fields().any(|(_, id, _)| id == field)))
+}
+
+/// Whether the database and the record allow the shortcut: no rule but `keepBoth` and
+/// `lastWins` is known, and the record has no delete write.
+fn edit_allowed(db: &Database, view: &View<'_>, key: &str) -> Result<bool> {
+    let other_rules: bool = db
+        .conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM cairn_rules WHERE name NOT IN ('keepBoth', 'lastWins'))",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if other_rules {
+        return Ok(false);
+    }
+    let any_delete: bool = db
+        .conn
+        .prepare_cached(ANY_DELETE)?
+        .query_row(params![view.id, key], |r| r.get(0))?;
+    Ok(!any_delete)
+}
+
+/// A local edit's changes, as the shortcut applies them.
+struct Edit {
+    /// Value fields set, with their new columns.
+    sets: Vec<(FieldId, SqlValue)>,
+    /// Counter additions.
+    additions: Vec<(FieldId, i64)>,
+}
+
+impl Edit {
+    /// The changes, or `None` if one of them is not a value set or a counter addition of a
+    /// field the running version knows.
+    fn of(view: &View<'_>, changes: &[crate::write::Change]) -> Result<Option<Self>> {
+        let mut edit = Self {
+            sets: Vec::new(),
+            additions: Vec::new(),
+        };
+        for change in changes {
+            let Some(def) = view
+                .value_fields()
+                .find_map(|(_, id, def)| (id == change.field).then_some(def))
+            else {
+                return Ok(None);
+            };
+            match change.op {
+                op::SET if def.ty != FieldType::Counter && !def.is_set() => {
+                    // The column as the merge decodes it (`merge::record`).
+                    let item = cbor::decode(&change.value)
+                        .map_err(|_| corrupt("a value that is not deterministic CBOR"))?;
+                    let column = if matches!(item, Item::Null) {
+                        SqlValue::Null
+                    } else {
+                        decode_field(&item, def)
+                            .ok_or_else(|| corrupt("a value that does not fit its field"))?
+                            .to_sql()
+                    };
+                    edit.sets.push((change.field, column));
+                }
+                op::ADD if def.ty == FieldType::Counter => {
+                    let amount = cbor::decode(&change.value)
+                        .ok()
+                        .and_then(|item| item.as_i64())
+                        .ok_or_else(|| corrupt("a counter amount that is not a 64-bit integer"))?;
+                    edit.additions.push((change.field, amount));
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(edit))
+    }
+
+    /// Writes the edit's rows: counter totals, closed conflicts, then the record row.
+    fn write(
+        self,
+        db: &Database,
+        view: &View<'_>,
+        key: &str,
+        dev: i64,
+        held: &HeldForEdit,
+    ) -> Result<()> {
+        for &(field, own, _) in &held.totals {
+            if own == 0 {
+                db.conn
+                    .prepare_cached(
+                        "DELETE FROM cairn_counters
+                         WHERE collection = ?1 AND key = ?2 AND field = ?3 AND dev = ?4",
+                    )?
+                    .execute(params![view.id, key, field, dev])?;
+            } else {
+                db.conn
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO cairn_counters (collection, key, field, dev, total)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )?
+                    .execute(params![view.id, key, field, dev, total_bytes(own)])?;
+            }
+        }
+        let mut conflict = held.conflict;
+        if conflict {
+            let mut close = db.conn.prepare_cached(
+                "DELETE FROM cairn_conflicts WHERE collection = ?1 AND key = ?2 AND field = ?3",
+            )?;
+            for &(field, _) in &self.sets {
+                close.execute(params![view.id, key, field])?;
+            }
+            // No delete write, so no delete conflict: only field conflicts can be left.
+            conflict = db
+                .conn
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM cairn_conflicts WHERE collection = ?1 AND key = ?2)",
+                )?
+                .query_row(params![view.id, key], |r| r.get(0))?;
+        }
+        let mut values = vec![
+            SqlValue::Text(key.to_owned()),
+            SqlValue::Integer(i64::from(conflict)),
+        ];
+        let mut assignments = Vec::with_capacity(self.sets.len() + held.totals.len());
+        for (field, column) in self.sets {
+            values.push(column);
+            assignments.push(format!("{} = ?{}", storage::column(field), values.len()));
+        }
+        for &(field, _, sum) in &held.totals {
+            values.push(SqlValue::Blob(total_bytes(sum)));
+            assignments.push(format!("{} = ?{}", storage::column(field), values.len()));
+        }
+        db.conn
+            .prepare_cached(&format!(
+                "UPDATE {} SET conflict = ?2, {} WHERE key = ?1",
+                storage::table(view.id),
+                assignments.join(", ")
+            ))?
+            .execute(params_from_iter(&values))?;
+        Ok(())
+    }
+}
+
+/// What a local edit needs of the record's derived rows.
+struct HeldForEdit {
+    /// The record row's `conflict` flag.
+    conflict: bool,
+    /// For each counter added to: its field, this device's new total and the column's new sum.
+    totals: Vec<(FieldId, i128, i128)>,
+}
+
+impl HeldForEdit {
+    /// Reads the rows, or `None` if the record has no row or a counter column is not a total.
+    fn read(
+        db: &Database,
+        view: &View<'_>,
+        key: &str,
+        additions: &[(FieldId, i64)],
+        dev: i64,
+    ) -> Result<Option<Self>> {
+        let counter_columns: Vec<String> = additions
+            .iter()
+            .map(|&(field, _)| storage::column(field))
+            .collect();
+        let sql = format!(
+            "SELECT conflict{}{} FROM {} WHERE key = ?1",
+            if counter_columns.is_empty() { "" } else { ", " },
+            counter_columns.join(", "),
+            storage::table(view.id)
+        );
+        let Some(row) = db
+            .conn
+            .prepare_cached(&sql)?
+            .query_row([key], |r| {
+                (0..=additions.len())
+                    .map(|i| r.get::<_, SqlValue>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut totals = Vec::with_capacity(additions.len());
+        for (&(field, amount), column) in additions.iter().zip(&row[1..]) {
+            let SqlValue::Blob(bytes) = column else {
+                return Ok(None);
+            };
+            let Some(sum) = total_from_bytes(bytes) else {
+                return Ok(None);
+            };
+            let own: Option<Vec<u8>> = db
+                .conn
+                .prepare_cached(
+                    "SELECT total FROM cairn_counters
+                     WHERE collection = ?1 AND key = ?2 AND field = ?3 AND dev = ?4",
+                )?
+                .query_row(params![view.id, key, field, dev], |r| r.get(0))
+                .optional()?;
+            let own = match own {
+                None => 0,
+                Some(bytes) => total_from_bytes(&bytes)
+                    .ok_or_else(|| corrupt("a counter total that is not 16 bytes"))?,
+            };
+            let (Some(own), Some(sum)) = (
+                own.checked_add(i128::from(amount)),
+                sum.checked_add(i128::from(amount)),
+            ) else {
+                return Ok(None);
+            };
+            totals.push((field, own, sum));
+        }
+        Ok(Some(Self {
+            conflict: matches!(row[0], SqlValue::Integer(1)),
+            totals,
+        }))
+    }
 }
 
 /// Computes the records `(collection id, key)` again and writes them. Records of collections

@@ -321,7 +321,7 @@ fn an_upgraded_database_has_the_tables_of_a_new_one_and_translates_old_writes() 
 }
 
 #[test]
-fn a_format_2_file_without_the_transaction_index_gains_it_on_open() {
+fn a_format_2_file_without_the_later_indexes_gains_them_on_open() {
     let path = std::env::temp_dir().join(format!(
         "cairndb-format-upgrade-{}-no-index.sqlite",
         std::process::id()
@@ -351,17 +351,18 @@ fn a_format_2_file_without_the_transaction_index_gains_it_on_open() {
         rusqlite::Connection::open(&path)
             .unwrap()
             .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'cairn_writes_txn'",
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index'
+                 AND name IN ('cairn_writes_txn', 'cairn_writes_deletes')",
                 [],
                 |r| r.get(0),
             )
             .unwrap()
     };
-    assert_eq!(has_index(), 1, "a new file has the index");
+    assert_eq!(has_index(), 2, "a new file has both indexes");
     // A format 2 file as the first format 2 cores made it.
     rusqlite::Connection::open(&path)
         .unwrap()
-        .execute_batch("DROP INDEX cairn_writes_txn")
+        .execute_batch("DROP INDEX cairn_writes_txn; DROP INDEX cairn_writes_deletes;")
         .unwrap();
     assert_eq!(has_index(), 0);
     let db = open();
@@ -369,6 +370,6 @@ fn a_format_2_file_without_the_transaction_index_gains_it_on_open() {
     db.check_derived_tables().unwrap();
     db.close().unwrap();
     assert_eq!(meta_format(&path), 2);
-    assert_eq!(has_index(), 1, "opening made the index");
+    assert_eq!(has_index(), 2, "opening made both indexes");
     let _ = std::fs::remove_file(&path);
 }

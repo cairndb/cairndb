@@ -3,8 +3,10 @@
 //! transaction.
 //!
 //! Each write goes into the log as soon as it is checked, and the record it touched is computed
-//! again from the log ([`crate::derive`]). So the derived tables always equal what the log gives,
-//! and each later write of the transaction is checked against the state the earlier ones left.
+//! again from the log ([`crate::derive`]), or for a plain edit updated in place with the same
+//! result ([`crate::derive::local_edit`]). So the derived tables always equal what the log
+//! gives, and each later write of the transaction is checked against the state the earlier ones
+//! left.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -565,14 +567,12 @@ impl Transaction<'_> {
         // of the fields it writes, and the record's existence only through an open delete
         // (its `onDelete` can differ from theirs), which is checked after it is computed.
         let edit = matches!(write_kind, kind::UPDATE | kind::RESOLVE);
-        let existed = if edit {
+        if edit {
             self.touched
                 .fields(view.id, key, changes.iter().map(|c| c.field));
-            Some(self.exists(view, key)?)
         } else {
             self.touched.whole(view.id, key);
-            None
-        };
+        }
         let (wall, count) = self.tick();
         let db = self.db;
         let local = view.def.local;
@@ -641,6 +641,16 @@ impl Transaction<'_> {
                     change.value
                 ])?;
         }
+        if derive::local_edit(db, view, key, write_kind, &changes, dev)? {
+            // The shortcut changes no record's existence.
+            return Ok(());
+        }
+        // The log rows just added leave the record table as it was.
+        let existed = if edit {
+            Some(self.exists(view, key)?)
+        } else {
+            None
+        };
         let derived = derive::compute(db, view, key)?;
         derive::write(db, view, key, &derived)?;
         if let Some(before) = existed

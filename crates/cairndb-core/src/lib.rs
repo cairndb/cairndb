@@ -39,6 +39,8 @@ mod derive;
 mod error;
 mod export;
 mod format;
+#[cfg(test)]
+mod incremental_properties;
 mod json;
 mod live;
 mod local;

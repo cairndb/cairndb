@@ -11,7 +11,7 @@ use crate::database::{SqlTransaction, meta_i64, set_meta};
 use crate::error::{ErrorKind, Result, err};
 use crate::log::{LogLevel, log_to};
 use crate::platform::Platform;
-use crate::storage::{CREATE_WRITES_TXN_INDEX, FORMAT};
+use crate::storage::{CREATE_WRITES_DELETES_INDEX, CREATE_WRITES_TXN_INDEX, FORMAT};
 
 /// Checks the format of an open database file and upgrades it to [`FORMAT`] if it is older.
 pub(crate) fn check_and_upgrade(
@@ -35,9 +35,11 @@ pub(crate) fn check_and_upgrade(
         );
     }
     if format == FORMAT {
-        // Format 2 files made before the index `cairn_writes_txn` was part of the format gain it
-        // here. It changes nothing an older core of format 2 would misread.
+        // Format 2 files made before the indexes `cairn_writes_txn` and `cairn_writes_deletes`
+        // were part of the format gain them here. They change nothing an older core of format 2
+        // would misread.
         conn.execute_batch(CREATE_WRITES_TXN_INDEX)?;
+        conn.execute_batch(CREATE_WRITES_DELETES_INDEX)?;
         return Ok(());
     }
     let tx = SqlTransaction::begin(conn)?;
@@ -46,6 +48,7 @@ pub(crate) fn check_and_upgrade(
     }
     // Also after an upgrade from an early format 2 file, once there is a format 3.
     conn.execute_batch(CREATE_WRITES_TXN_INDEX)?;
+    conn.execute_batch(CREATE_WRITES_DELETES_INDEX)?;
     set_meta(conn, "format", FORMAT)?;
     tx.commit()?;
     log_to(platform, database, LogLevel::Info, "formatUpgraded", |_| {
