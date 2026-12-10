@@ -92,6 +92,94 @@ pub trait Platform: Send {
     fn logger(&self) -> Option<&crate::log::Logger> {
         None
     }
+
+    /// Reads at most `limit` bytes from the start of the file at `path`, or `None` if there is
+    /// no file. Encrypted databases read their key file, and the first page of a database file,
+    /// with it; the core reads the marker of a change of files (`spec/encryption.md` section
+    /// 5.8). The default reads nothing.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the file exists and cannot be read; `notSupported` (the default) on a
+    /// platform that keeps no encrypted database.
+    fn read_file(&self, path: &std::path::Path, limit: usize) -> Result<Option<Vec<u8>>> {
+        let _ = (path, limit);
+        Err(no_file_access())
+    }
+
+    /// Makes `path` hold `bytes`, so that a stop at any point leaves the file as it was or
+    /// whole: written to a file with another name, synced, renamed to `path`, and the folder
+    /// synced (`spec/encryption.md` section 5.1). A file at `path` is replaced.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the file cannot be written; `notSupported` (the default) on a platform
+    /// that keeps no encrypted database.
+    fn create_file(&self, path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+        let _ = (path, bytes);
+        Err(no_file_access())
+    }
+
+    /// Writes `bytes` at `offset` of the existing file at `path`, and syncs the file before it
+    /// returns: a change of an encrypted database's key file (`spec/encryption.md` section
+    /// 5.1).
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the file cannot be written; `notSupported` (the default) on a platform
+    /// that keeps no encrypted database.
+    fn write_file_at(&self, path: &std::path::Path, offset: u64, bytes: &[u8]) -> Result<()> {
+        let _ = (path, offset, bytes);
+        Err(no_file_access())
+    }
+
+    /// Renames the file `from` to `to`, replacing a file at `to`, and makes the rename durable
+    /// (the folder synced) before it returns (`spec/encryption.md` section 5.8).
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the file cannot be renamed; `notSupported` (the default) on a platform
+    /// that keeps no encrypted database.
+    fn rename_file(&self, from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+        let _ = (from, to);
+        Err(no_file_access())
+    }
+
+    /// Syncs the file at `path` to the disk (`spec/encryption.md` section 5.8).
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the file cannot be synced; `notSupported` (the default) on a platform
+    /// that keeps no encrypted database.
+    fn sync_file(&self, path: &std::path::Path) -> Result<()> {
+        let _ = path;
+        Err(no_file_access())
+    }
+
+    /// Takes an exclusive lock on the file at `path`, made empty if there is none, and keeps it
+    /// until the returned guard is dropped. It does not wait: a lock another process or
+    /// connection holds fails at once. The core and the facade hold the lock of an encrypted
+    /// database's files while they create, repair or swap them, until SQLite's own lock is held
+    /// (`spec/encryption.md` sections 5.6 and 5.8). The file is never deleted, so every locker
+    /// locks the same file.
+    ///
+    /// # Errors
+    ///
+    /// `databaseLocked` when another holds the lock; `storage` when the file cannot be made or
+    /// locked; `notSupported` (the default) on a platform that keeps no encrypted database.
+    #[must_use = "the lock is released when the guard is dropped"]
+    fn lock_file(&self, path: &std::path::Path) -> Result<Box<dyn std::any::Any + Send>> {
+        let _ = path;
+        Err(no_file_access())
+    }
+}
+
+/// The error of the file methods a platform does not give.
+fn no_file_access() -> crate::error::Error {
+    crate::error::Error::new(
+        crate::error::ErrorKind::NotSupported,
+        "this platform keeps no encrypted database's files",
+    )
 }
 
 /// Sharing one platform between several databases (each database owns a `Box<dyn Platform>`).
@@ -135,5 +223,29 @@ impl<P: Platform + Sync + ?Sized> Platform for std::sync::Arc<P> {
 
     fn logger(&self) -> Option<&crate::log::Logger> {
         (**self).logger()
+    }
+
+    fn read_file(&self, path: &std::path::Path, limit: usize) -> Result<Option<Vec<u8>>> {
+        (**self).read_file(path, limit)
+    }
+
+    fn create_file(&self, path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+        (**self).create_file(path, bytes)
+    }
+
+    fn write_file_at(&self, path: &std::path::Path, offset: u64, bytes: &[u8]) -> Result<()> {
+        (**self).write_file_at(path, offset, bytes)
+    }
+
+    fn rename_file(&self, from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+        (**self).rename_file(from, to)
+    }
+
+    fn sync_file(&self, path: &std::path::Path) -> Result<()> {
+        (**self).sync_file(path)
+    }
+
+    fn lock_file(&self, path: &std::path::Path) -> Result<Box<dyn std::any::Any + Send>> {
+        (**self).lock_file(path)
     }
 }

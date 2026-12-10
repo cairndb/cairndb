@@ -200,6 +200,9 @@ fn keyfile_002() {
                 CopyPosition::B
             };
             assert_eq!(unlocked.read_from(), from, "{note}");
+            if let Some(needs_repair) = expect.get("needsRepair") {
+                assert_eq!(unlocked.needs_repair(), *needs_repair, "{note}");
+            }
             assert_eq!(
                 unlocked.file_key().as_bytes(),
                 key(&base["fileKey"]).as_bytes()

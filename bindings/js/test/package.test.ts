@@ -27,6 +27,7 @@ const API = [
   "InvalidQueryError",
   "InvalidSchemaError",
   "InvalidValueError",
+  "KeyUnavailableError",
   "MigrationFailedError",
   "NoConflictError",
   "NoIndexError",
@@ -38,8 +39,10 @@ const API = [
   "SchemaTooOldError",
   "StorageError",
   "StorageFullError",
+  "UnsupportedSuiteError",
   "VERSION",
   "WriteIdReusedError",
+  "WrongKeyError",
 ].sort();
 
 /** The values `cairndb/testing` exports, on every platform. */

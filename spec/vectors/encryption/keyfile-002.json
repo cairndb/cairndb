@@ -215,6 +215,100 @@
         "sequence": 5,
         "fromCopy": "B"
       }
+    },
+    {
+      "note": "a change removed slot 3 and stopped after writing copy B (sequence 7, without slot 3): slot 3 no longer opens, though copy A still has it",
+      "set": [
+        [
+          4096,
+          "434149524e4b455900010001013d0000000000000007b66ced19763f96c7322ee265186af4200000100028b95442d3e27cb8ab8b56ab93e2aa292e8416504bf42cc97033f47d096c202802020113bba1f902c35824000061bfc5b33b0fa424c4c5842d1244648162bb1ee614c48ea6d5a9fa31d010186c276521baeed898dd9bb2f3253859fa6b2996f831553e871a5f892236e77b94c6ef3c8d87e4dd1e10db434fb5975be3ccba7cf949abbce3b3dad707ce60394b244460fbb2fcf4041d02e0c7adad1df33d700019000100000000000301343fe5abe82c00ba5a0b2cfceba45d9e2e050e7c3df7f3a2f4ccac49dc53965fa84c4a2bc87df313fec94cdb06c0f4af921802cfc97624e455bcf2e64cb4238964715e7d0e8dd0c85084d042526c5ade42040aa887e8b0ea7d1fa0d3cc4310fdaa4a11fadd5d73355827364da8a1f63f96659c7f42cecf71d795e2af4119646f608def1d64fc30819300c019b41d92c68c6d0f255e952167"
+        ]
+      ],
+      "unlock": {
+        "slot": 3,
+        "platformHmacKey": "3722a05177202e5e426a59006134ed82a4b25160383504f700474248d5d521aa"
+      },
+      "expect": {
+        "error": "wrongKey"
+      }
+    },
+    {
+      "note": "the same file opened with slot 1: copy B, the newest whole copy, and copy A needs repair",
+      "set": [
+        [
+          4096,
+          "434149524e4b455900010001013d0000000000000007b66ced19763f96c7322ee265186af4200000100028b95442d3e27cb8ab8b56ab93e2aa292e8416504bf42cc97033f47d096c202802020113bba1f902c35824000061bfc5b33b0fa424c4c5842d1244648162bb1ee614c48ea6d5a9fa31d010186c276521baeed898dd9bb2f3253859fa6b2996f831553e871a5f892236e77b94c6ef3c8d87e4dd1e10db434fb5975be3ccba7cf949abbce3b3dad707ce60394b244460fbb2fcf4041d02e0c7adad1df33d700019000100000000000301343fe5abe82c00ba5a0b2cfceba45d9e2e050e7c3df7f3a2f4ccac49dc53965fa84c4a2bc87df313fec94cdb06c0f4af921802cfc97624e455bcf2e64cb4238964715e7d0e8dd0c85084d042526c5ade42040aa887e8b0ea7d1fa0d3cc4310fdaa4a11fadd5d73355827364da8a1f63f96659c7f42cecf71d795e2af4119646f608def1d64fc30819300c019b41d92c68c6d0f255e952167"
+        ]
+      ],
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "f48140386876193ec818cdb4945efc3d7d86e06695969ca19b97548311956cf0"
+      },
+      "expect": {
+        "sequence": 7,
+        "fromCopy": "B",
+        "needsRepair": true
+      }
+    },
+    {
+      "note": "copy A's key check value changed: the slot opens but copy A is not whole, so it opens from copy B and copy A needs repair",
+      "flip": [
+        43
+      ],
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "f48140386876193ec818cdb4945efc3d7d86e06695969ca19b97548311956cf0"
+      },
+      "expect": {
+        "sequence": 5,
+        "fromCopy": "B",
+        "needsRepair": true
+      }
+    },
+    {
+      "note": "both copies' key check values changed: the slot opens, no copy is whole, the file is damaged",
+      "flip": [
+        43,
+        4139
+      ],
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "f48140386876193ec818cdb4945efc3d7d86e06695969ca19b97548311956cf0"
+      },
+      "expect": {
+        "error": "storage"
+      }
+    },
+    {
+      "note": "two whole copies with one sequence number (6) that differ: copy A is used and the file needs repair",
+      "set": [
+        [
+          4096,
+          "434149524e4b45590001000100b10000000000000006b66ced19763f96c7322ee265186af4200000100028b95442d3e27cb8ab8b56ab93e2aa292e8416504bf42cc97033f47d096c202802010113bba1f902c35824000061bfc5b33b0fa424c4c5842d1244648162bb1ee614c48ea6d5a9fa31d010186c276521baeed898dd9bb2f3253859fa6b2996f831553e871a5f892236e77b94c6ef3c8d87e4dd1e10db434fb5975be3ccba7cf949abbce3b3dad707ce60394b244460fbb2fcf4041d3520e6781455472ae22385bae56979050880f6f2f30f569bc16926c3163b181d0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      ],
+      "unlock": {
+        "slot": 1,
+        "wrappingKey": "f48140386876193ec818cdb4945efc3d7d86e06695969ca19b97548311956cf0"
+      },
+      "expect": {
+        "sequence": 6,
+        "fromCopy": "A",
+        "needsRepair": true
+      }
+    },
+    {
+      "note": "copy A's file id changed: copy A's challenge slot now asks another challenge, and no copy asks the slot's own, so its answer finds no slot",
+      "flip": [
+        22
+      ],
+      "unlock": {
+        "slot": 3,
+        "platformHmacKey": "3722a05177202e5e426a59006134ed82a4b25160383504f700474248d5d521aa"
+      },
+      "expect": {
+        "error": "invalidValue"
+      }
     }
   ]
 }

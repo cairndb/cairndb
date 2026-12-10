@@ -3,9 +3,9 @@
 //!
 //! It holds the symmetric building blocks of sections 3 and 4 (key derivation and its labels, the
 //! labels of signatures and hashes, the committed seal, fingerprints, padding and the kind
-//! bytes), the key file, its slots and the passphrase slot's Argon2id (5.1, 5.2), the recovery
-//! root and its words (6), a device's or the identity's keys (6.2), hybrid signatures (7) and
-//! grants (8). Random bytes come from a [`RandomSource`] the caller gives (the platform's secure
+//! bytes), the key file, its slots and the passphrase slot's Argon2id (5.1, 5.2), sealed pages
+//! and WAL frames (5.3, 5.4), the recovery root and its words (6), a device's or the identity's
+//! keys (6.2), hybrid signatures (7) and grants (8). Random bytes come from a [`RandomSource`] the caller gives (the platform's secure
 //! generator); the crate has no generator of its own.
 //!
 //! ```
@@ -28,6 +28,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod at_rest;
 mod derive;
 mod error;
 mod fingerprint;
@@ -46,6 +47,7 @@ mod recovery;
 mod seal;
 mod signature;
 
+pub use at_rest::{PAGE_RESERVED_BYTES, PageKey, WAL_FRAME_HEADER_LENGTH};
 pub use derive::{DeriveLabel, derive};
 pub use error::Error;
 pub use fingerprint::{

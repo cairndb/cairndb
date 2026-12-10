@@ -11,18 +11,24 @@ publish.workspace = true
 [features]
 # Re-exports `TestPlatform`, a platform for tests whose random bytes are not secure.
 test-platform = ["cairndb-core/test-platform"]
+# Encryption at rest for native programs (`encryption` module, `spec/encryption.md` section 5).
+encryption = ["dep:cairndb-crypto", "dep:rusqlite", "dep:zeroize"]
 
 [dependencies]
 cairndb-core.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 getrandom.workspace = true
+cairndb-crypto = { workspace = true, optional = true }
+# The core's SQLite, for the encrypting layer's file system (its `ffi`).
+rusqlite = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 # The benchmarks: CairnDB beside plain SQLite doing the same work, and the slow spots
 # (benches/README.md). Plain SQLite is the same bundled build the core uses.
 [dev-dependencies]
 # The benchmarks use the facade's TestPlatform.
-cairndb = { path = ".", features = ["test-platform"] }
+cairndb = { path = ".", features = ["test-platform", "encryption"] }
 criterion.workspace = true
 rusqlite = { workspace = true, features = ["bundled"] }
 serde_json.workspace = true
@@ -37,6 +43,10 @@ harness = false
 
 [[bench]]
 name = "size"
+harness = false
+
+[[bench]]
+name = "encryption"
 harness = false
 
 [lints]

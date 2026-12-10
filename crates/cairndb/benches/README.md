@@ -7,12 +7,13 @@ What CairnDB costs beside plain SQLite doing the same work, as [ADR 0006](../../
 | [`compare.rs`](compare.rs) | Writes, receiving another device's transactions, queries and a live query update, each beside plain SQLite. Files on disk. |
 | [`slow_spots.rs`](slow_spots.rs) | Costs that grow: a write as its record's history grows, a commit as the log grows, listing transactions for another device, a schema move, concurrent writes on one record, migrations. In memory, so the numbers are the core's own work. |
 | [`size.rs`](size.rs) | Size on disk of 100,000 records. Prints a table; not a criterion benchmark. |
+| [`encryption.rs`](encryption.rs) | What encryption at rest costs: one write per transaction and a cold query, on a plain and an encrypted database file. |
 | [`workload/`](workload/) | The workload they share: the schema, records, databases and plain SQLite table. |
 
 ## Running them
 
 ```sh
-cargo bench -p cairndb                        # all three, about an hour
+cargo bench -p cairndb                        # all four, about an hour
 cargo bench -p cairndb --bench compare        # one file
 cargo bench -p cairndb --bench compare -- "insert one"   # benchmarks whose name contains the text
 scripts/bench-compare.sh main                 # the working tree against main

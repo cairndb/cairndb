@@ -5,6 +5,7 @@ use std::cell::RefCell;
 
 use rusqlite::{Connection, OpenFlags};
 
+use super::layer::{self, FileLayer};
 use super::local_id::LocalDevice;
 use super::meta::{meta_i64, set_meta, to_u64};
 use super::path::check_path;
@@ -49,6 +50,9 @@ pub struct OpenOptions {
     /// None by default. When the functions build differs from the last opening's, the records
     /// these rules merge are computed again; change the build whenever the rules change.
     pub rules: Rules,
+    /// A layer the database's files go through: the facade's encryption at rest. None by
+    /// default. A database in memory takes none.
+    pub file_layer: Option<Box<dyn FileLayer>>,
 }
 
 impl Default for OpenOptions {
@@ -60,6 +64,7 @@ impl Default for OpenOptions {
             on_progress: None,
             batch_writes: 1000,
             rules: Rules::new(),
+            file_layer: None,
         }
     }
 }
@@ -100,6 +105,13 @@ impl OpenOptions {
         self
     }
 
+    /// Opens the database file through `layer`: the facade's encryption at rest.
+    #[must_use]
+    pub fn with_file_layer(mut self, layer: Box<dyn FileLayer>) -> Self {
+        self.file_layer = Some(layer);
+        self
+    }
+
     /// Sets about how many writes one batch of a move translates (at least 1).
     #[must_use]
     pub fn with_batch_writes(mut self, writes: usize) -> Self {
@@ -116,6 +128,7 @@ impl std::fmt::Debug for OpenOptions {
             .field("development", &self.development)
             .field("batch_writes", &self.batch_writes)
             .field("rules", &self.rules)
+            .field("file_layer", &self.file_layer.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -180,7 +193,9 @@ impl Database {
     /// - `invalidSchema` if a migration step names a function `options` does not register;
     /// - `invalidValue` if a rule in `options` has a name that is not a valid rule name;
     /// - `migrationFailed` in development mode, if a migration function fails while the
-    ///   database moves to a new version. It then stays on the version it had.
+    ///   database moves to a new version. It then stays on the version it had;
+    /// - `invalidValue` if `options` has a file layer and `location` is in memory;
+    /// - any error of the file layer.
     pub fn open_with(
         location: Location<'_>,
         name: &str,
@@ -194,12 +209,40 @@ impl Database {
             crate::merge::custom::check_rule_name(name)?;
         }
         let chain = Chain::build(schemas)?;
-        if let Location::File(path) = location {
-            check_path(path)?;
-            check_file_is_cairndb(path)?;
-        }
-        let conn = connect(location)?;
+        let mut layer = options.file_layer.take();
+        // Held until SQLite's own exclusive lock is, after the layer's `opened`.
+        let mut files_lock = None;
+        let conn = match location {
+            Location::File(path) => {
+                check_path(path)?;
+                files_lock = super::swap::lock_for_open(path, platform.as_ref(), layer.is_some())?;
+                // Only under the lock: with nothing left to finish or clean up, there is none.
+                if files_lock.is_some() {
+                    super::swap::finish(path, platform.as_ref())?;
+                }
+                if let Some(layer) = &mut layer {
+                    // An encrypted file is not SQLite to anyone without its key: the layer
+                    // checks it, page by page.
+                    let settings = layer.prepare(path, platform.as_ref())?;
+                    layer::connect(path, &settings)?
+                } else {
+                    check_file_is_cairndb(path)?;
+                    connect(location)?
+                }
+            }
+            Location::Memory if layer.is_some() => {
+                return err(
+                    ErrorKind::InvalidValue,
+                    "a database in memory has no files for a file layer to go through",
+                );
+            }
+            Location::Memory => connect(location)?,
+        };
         let exists = check_is_cairndb(&conn)?;
+        if let Some(layer) = &mut layer {
+            layer.opened(platform.as_ref())?;
+        }
+        drop(files_lock);
         if !exists {
             create(&conn, name, platform.as_ref())?;
         }
@@ -242,6 +285,7 @@ impl Database {
             local_edits: std::cell::Cell::new(0),
             #[cfg(test)]
             apply_tries: std::cell::Cell::new(0),
+            layer,
         };
         db.migrations.check(&db.chain)?;
         db.version = u32::try_from(meta_i64(&db.conn, "schemaVersion")?)
@@ -256,6 +300,10 @@ impl Database {
             db.move_to(version)?;
         }
         db.check_functions_build()?;
+        let entries = db.layer.as_mut().map(|l| l.take_log()).unwrap_or_default();
+        for (event, message) in entries {
+            db.log(LogLevel::Warn, event, |_| message);
+        }
         db.log(LogLevel::Info, "opened", |_| {
             format!("opened at schema version {}", db.version)
         });

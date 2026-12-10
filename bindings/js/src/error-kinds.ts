@@ -25,7 +25,10 @@ export type ErrorCode =
   | "migrationFailed"
   | "storageFull"
   | "databaseLocked"
-  | "databaseClosed";
+  | "databaseClosed"
+  | "wrongKey"
+  | "keyUnavailable"
+  | "unsupportedSuite";
 
 /** The hint of each error, as the core gives it. */
 export const hints: Record<ErrorCode, string> = {
@@ -62,6 +65,11 @@ export const hints: Record<ErrorCode, string> = {
     "Close the other connection to this database first: a database file is open once at a time.",
   databaseClosed:
     "Open the database again, or make the call before closing it: a closed database takes no calls.",
+  wrongKey:
+    "Give the key, passphrase or other secret this database was encrypted with; nothing was changed.",
+  keyUnavailable:
+    "The key store has no key for this database, or the person cancelled: ask again, or unlock it another way.",
+  unsupportedSuite: "Update the app to a version of CairnDB that knows this encryption suite.",
 };
 
 /** The section of each error on the documentation's error page. */
@@ -87,4 +95,7 @@ export const docsAnchors: Record<ErrorCode, string> = {
   storageFull: "errors#storage-full",
   databaseLocked: "errors#database-locked",
   databaseClosed: "errors#database-closed",
+  wrongKey: "errors#wrong-key",
+  keyUnavailable: "errors#key-unavailable",
+  unsupportedSuite: "errors#unsupported-suite",
 };

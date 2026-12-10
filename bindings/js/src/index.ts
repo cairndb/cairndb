@@ -26,6 +26,7 @@ export {
   InvalidQueryError,
   InvalidSchemaError,
   InvalidValueError,
+  KeyUnavailableError,
   MigrationFailedError,
   NoConflictError,
   NoIndexError,
@@ -37,7 +38,9 @@ export {
   SchemaTooOldError,
   StorageError,
   StorageFullError,
+  UnsupportedSuiteError,
   WriteIdReusedError,
+  WrongKeyError,
 } from "./errors.ts";
 export type { ErrorListener, LiveQuery } from "./live.ts";
 export type { LogEntry, LogOptions } from "./log.ts";

@@ -171,6 +171,116 @@ impl Platform for SystemPlatform {
     fn logger(&self) -> Option<&Logger> {
         self.logger.as_deref()
     }
+
+    fn read_file(&self, path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(storage(path, &e)),
+        };
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, u64::try_from(limit).unwrap_or(u64::MAX)),
+            &mut bytes,
+        )
+        .map_err(|e| storage(path, &e))?;
+        Ok(Some(bytes))
+    }
+
+    fn create_file(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        // A name of its own for each write, so two writers never share a temporary file.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(format!(
+            ".new-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let temporary = PathBuf::from(temporary);
+        let mut file = std::fs::File::create(&temporary).map_err(|e| storage(&temporary, &e))?;
+        let written = std::io::Write::write_all(&mut file, bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| storage(&temporary, &e));
+        drop(file);
+        let renamed = written.and_then(|()| self.rename_file(&temporary, path));
+        if renamed.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        renamed
+    }
+
+    fn write_file_at(&self, path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| storage(path, &e))?;
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset))
+            .and_then(|_| std::io::Write::write_all(&mut file, bytes))
+            .and_then(|()| file.sync_all())
+            .map_err(|e| storage(path, &e))
+    }
+
+    fn rename_file(&self, from: &Path, to: &Path) -> Result<()> {
+        std::fs::rename(from, to).map_err(|e| storage(to, &e))?;
+        sync_folder(to)
+    }
+
+    fn lock_file(&self, path: &Path) -> Result<Box<dyn std::any::Any + Send>> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map_err(|e| storage(path, &e))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(Error::new(
+                    ErrorKind::DatabaseLocked,
+                    format!(
+                        "{}: the database's files are being opened or changed by another \
+                         connection",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(storage(path, &e)),
+        }
+        // Dropping the file closes it, which releases the lock.
+        Ok(Box::new(file))
+    }
+
+    fn sync_file(&self, path: &Path) -> Result<()> {
+        // Windows syncs a file only through a handle that may write it.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| storage(path, &e))
+    }
+}
+
+/// Syncs the folder holding `path`, so that a rename into it is on the disk. On Windows the
+/// folder is opened as a folder (`FILE_FLAG_BACKUP_SEMANTICS`) and flushed, which writes its
+/// entries through.
+fn sync_folder(path: &Path) -> Result<()> {
+    let folder = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options
+        .open(folder)
+        .and_then(|folder| folder.sync_all())
+        .map_err(|e| storage(folder, &e))
 }
 
 #[cfg(test)]
@@ -247,6 +357,29 @@ mod tests {
         platform.remove_file(&file).unwrap();
         assert!(!file.exists());
         platform.remove_file(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn files_are_created_whole_written_in_place_read_and_renamed() {
+        let folder =
+            std::env::temp_dir().join(format!("cairndb-system-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let platform = SystemPlatform::new(&folder).unwrap();
+        let file = folder.join("data-key");
+        assert_eq!(platform.read_file(&file, 10).unwrap(), None);
+        platform.create_file(&file, b"abcdef").unwrap();
+        platform.create_file(&file, b"ghijkl").unwrap();
+        assert!(!folder.join("data-key.new").exists());
+        platform.write_file_at(&file, 2, b"XY").unwrap();
+        assert_eq!(platform.read_file(&file, 100).unwrap().unwrap(), b"ghXYkl");
+        assert_eq!(platform.read_file(&file, 3).unwrap().unwrap(), b"ghX");
+        platform.sync_file(&file).unwrap();
+        let moved = folder.join("moved");
+        platform.rename_file(&file, &moved).unwrap();
+        assert_eq!(platform.read_file(&file, 1).unwrap(), None);
+        assert_eq!(platform.read_file(&moved, 1).unwrap().unwrap(), b"g");
+        assert!(platform.write_file_at(&file, 0, b"x").is_err());
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

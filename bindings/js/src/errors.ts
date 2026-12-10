@@ -80,6 +80,12 @@ export class StorageFullError extends CairnDBError {}
 export class DatabaseLockedError extends CairnDBError {}
 /** A call was made on a database after it was closed or deleted. */
 export class DatabaseClosedError extends CairnDBError {}
+/** The key or secret given does not open an encrypted database's key file. */
+export class WrongKeyError extends CairnDBError {}
+/** The key store has no key for an encrypted database, or the person cancelled. */
+export class KeyUnavailableError extends CairnDBError {}
+/** An encrypted database or object names an encryption suite this version does not know. */
+export class UnsupportedSuiteError extends CairnDBError {}
 
 const classes: Record<ErrorCode, new (code: ErrorCode, message: string) => CairnDBError> = {
   formatTooNew: FormatTooNewError,
@@ -103,6 +109,9 @@ const classes: Record<ErrorCode, new (code: ErrorCode, message: string) => Cairn
   storageFull: StorageFullError,
   databaseLocked: DatabaseLockedError,
   databaseClosed: DatabaseClosedError,
+  wrongKey: WrongKeyError,
+  keyUnavailable: KeyUnavailableError,
+  unsupportedSuite: UnsupportedSuiteError,
 };
 
 /** An error as it crosses from the wasm core or a Worker: the spec name and a message. */

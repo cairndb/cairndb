@@ -56,6 +56,15 @@ pub enum ErrorKind {
     /// A call was made on a database after it was closed or deleted. Bindings whose handle can
     /// outlive the database report it; in Rust, closing takes the database.
     DatabaseClosed,
+    /// The key the app gives, or the secret given for a key slot, does not open an encrypted
+    /// database's key file (`spec/encryption.md` sections 5.2 and 12).
+    WrongKey,
+    /// The platform's key store has no key for this database, or the person cancelled the
+    /// prompt (`spec/encryption.md` section 12).
+    KeyUnavailable,
+    /// The key file, or an object, names an encryption suite this version of CairnDB does not
+    /// know (`spec/encryption.md` section 12).
+    UnsupportedSuite,
 }
 
 impl ErrorKind {
@@ -84,6 +93,9 @@ impl ErrorKind {
         Self::StorageFull,
         Self::DatabaseLocked,
         Self::DatabaseClosed,
+        Self::WrongKey,
+        Self::KeyUnavailable,
+        Self::UnsupportedSuite,
     ];
 
     /// The error's name as the spec writes it, such as `invalidValue`.
@@ -111,6 +123,9 @@ impl ErrorKind {
             Self::StorageFull => "storageFull",
             Self::DatabaseLocked => "databaseLocked",
             Self::DatabaseClosed => "databaseClosed",
+            Self::WrongKey => "wrongKey",
+            Self::KeyUnavailable => "keyUnavailable",
+            Self::UnsupportedSuite => "unsupportedSuite",
         }
     }
 
@@ -174,6 +189,15 @@ impl ErrorKind {
             }
             Self::DatabaseClosed => {
                 "Open the database again, or make the call before closing it: a closed database takes no calls."
+            }
+            Self::WrongKey => {
+                "Give the key, passphrase or other secret this database was encrypted with; nothing was changed."
+            }
+            Self::KeyUnavailable => {
+                "The key store has no key for this database, or the person cancelled: ask again, or unlock it another way."
+            }
+            Self::UnsupportedSuite => {
+                "Update the app to a version of CairnDB that knows this encryption suite."
             }
         }
     }
@@ -307,9 +331,12 @@ mod tests {
             ErrorKind::StorageFull => 18,
             ErrorKind::DatabaseLocked => 19,
             ErrorKind::DatabaseClosed => 20,
+            ErrorKind::WrongKey => 21,
+            ErrorKind::KeyUnavailable => 22,
+            ErrorKind::UnsupportedSuite => 23,
         };
         let places: Vec<usize> = ErrorKind::ALL.iter().map(|k| place(*k)).collect();
-        assert_eq!(places, (0..21).collect::<Vec<_>>());
+        assert_eq!(places, (0..24).collect::<Vec<_>>());
     }
 
     #[test]

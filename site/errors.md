@@ -30,6 +30,26 @@ In Node, the message can also name a **lock file** (`<path>.lock`) that a proces
 
 **Fix:** Fix the migration function the message names, or its examples; in release builds the step's outputs keep older values until a retry succeeds.
 
+## Encrypted databases
+
+### Wrong key
+
+`wrongKey` (`WrongKeyError`). The key, passphrase or other secret given does not open the encrypted database's key file. Nothing was changed. A key that is right but a key file that is damaged is a [`storage`](#storage) error instead.
+
+**Fix:** Give the key, passphrase or other secret this database was encrypted with; nothing was changed.
+
+### Key unavailable
+
+`keyUnavailable` (`KeyUnavailableError`). The platform's key store has no key for this database, or the person cancelled the prompt that asks for it.
+
+**Fix:** The key store has no key for this database, or the person cancelled: ask again, or unlock it another way.
+
+### Unsupported suite
+
+`unsupportedSuite` (`UnsupportedSuiteError`). The encrypted database's key file names an encryption suite this version of CairnDB does not know.
+
+**Fix:** Update the app to a version of CairnDB that knows this encryption suite.
+
 ## Closed databases
 
 ### Database closed

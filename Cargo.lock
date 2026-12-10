@@ -134,10 +134,12 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "cairndb",
  "cairndb-core",
+ "cairndb-crypto",
  "criterion",
  "getrandom",
  "rusqlite",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

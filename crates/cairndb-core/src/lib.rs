@@ -49,7 +49,7 @@ mod test_random;
 mod value;
 mod write;
 
-pub use database::{Database, Location, OpenOptions};
+pub use database::{Database, FileChange, FileLayer, LayerSettings, Location, OpenOptions};
 pub use error::{Error, ErrorKind, Result};
 pub use export::{EXPORT_FORMAT, ImportReport};
 pub use live::{LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate};

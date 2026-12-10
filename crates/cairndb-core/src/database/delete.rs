@@ -44,8 +44,9 @@ fn remove_side_files(platform: &dyn Platform, path: &Path) -> Result<()> {
 }
 
 impl Database {
-    /// Closes the database and deletes it: its file and SQLite's journal files beside it, and
-    /// the platform's write-number record of its device id. A database in memory is closed.
+    /// Closes the database and deletes it: its file and SQLite's journal files beside it, the
+    /// files of its file layer (an encrypted database's key file), and the platform's
+    /// write-number record of its device id. A database in memory is closed.
     ///
     /// Deleting removes this copy only. Other devices keep their copies, and this device can
     /// sync again into a new database.
@@ -63,12 +64,27 @@ impl Database {
             path,
             device,
             name,
+            layer,
             ..
         } = self;
+        // An encrypted database's files are removed under its lock, as they are created
+        // (`spec/encryption.md` section 5.6), so no open creates a key file meanwhile.
+        let files_lock = match (&layer, &path) {
+            (Some(_), Some(path)) => {
+                Some(platform.lock_file(&super::swap::FileChange::lock_file(path))?)
+            }
+            _ => None,
+        };
         conn.close().map_err(|(_, e)| Error::from(e))?;
         if let Some(path) = &path {
             remove_files(platform.as_ref(), path)?;
         }
+        // The layer's files (an encrypted database's key file) go after the database file: a
+        // key file left alone is a creation that did not finish, which a new database replaces.
+        for file in layer.iter().flat_map(|layer| layer.files()) {
+            platform.remove_file(&file)?;
+        }
+        drop(files_lock);
         platform.remove_write_number(&device)?;
         log_to(platform.as_ref(), &name, LogLevel::Info, "deleted", |_| {
             "deleted the database".to_owned()

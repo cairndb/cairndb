@@ -1,0 +1,795 @@
+//! Encryption at rest on native targets (`spec/encryption.md` section 5): creating, opening and
+//! refusing encrypted databases, the key file's repair, a torn page 1 and a dropped WAL frame,
+//! the copies that turn encryption on and off and change the file key, and a workload on an
+//! encrypted database.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cairndb::encryption::{
+    Encryption, FileChange, Key, KeyStore, PassphraseCost, Unlock, change_file_key,
+    decrypt_database_file, encrypt_database_file,
+};
+use cairndb::{
+    Database, ErrorKind, Location, LogLevel, Logger, OpenOptions, Query, Schema, SystemPlatform,
+    Value,
+};
+use serde_json::json;
+
+/// A folder in the system's temporary folder, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "cairndb-encryption-{}-{tag}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// The names of the files in the folder, sorted.
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn schema() -> Schema {
+    Schema::from_json(&json!({"version": 1, "collections": {"notes": {
+        "primaryKey": "id",
+        "fields": {"id": {"type": "string"}, "title": {"type": "string"}, "n": {"type": "integer"}},
+        "indexes": [["n"]]
+    }}}))
+    .unwrap()
+}
+
+fn note(id: &str, title: &str, n: i64) -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("id".to_owned(), Value::from(id)),
+        ("title".to_owned(), Value::from(title)),
+        ("n".to_owned(), Value::Integer(n)),
+    ])
+}
+
+fn key(byte: u8) -> Key {
+    Key::from_bytes([byte; 32])
+}
+
+fn app_key(byte: u8) -> Encryption {
+    Encryption::new(Unlock::app_key("main", key(byte)))
+}
+
+/// The log entries at warn and above, as `event: message`.
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn platform(dir: &TempDir, log: &Log) -> SystemPlatform {
+    let log = Arc::clone(log);
+    SystemPlatform::new(dir.file("device"))
+        .unwrap()
+        .with_logger(Logger::new(LogLevel::Warn, move |entry| {
+            log.lock()
+                .unwrap()
+                .push(format!("{}: {}", entry.event, entry.message));
+        }))
+}
+
+fn open(
+    dir: &TempDir,
+    name: &str,
+    encryption: Option<Encryption>,
+    log: &Log,
+) -> cairndb::Result<Database> {
+    let mut options = OpenOptions::default();
+    if let Some(encryption) = encryption {
+        options = options.with_file_layer(Box::new(encryption));
+    }
+    Database::open_with(
+        Location::File(&dir.file(name)),
+        "notes",
+        &[schema()],
+        Box::new(platform(dir, log)),
+        options,
+    )
+}
+
+fn new_log() -> Log {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+/// The events logged at warn and above, but `copied`: the tests copy open databases' files, as
+/// a stop would leave them, and the copies open as copies.
+fn events(log: &Log) -> Vec<String> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .map(|line| line.split(':').next().unwrap().to_owned())
+        .filter(|event| event != "copied")
+        .collect()
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn title(db: &Database, id: &str) -> Option<String> {
+    db.get("notes", id)
+        .unwrap()
+        .map(|record| match &record.values["title"] {
+            Value::String(text) => text.clone(),
+            other => panic!("{other:?}"),
+        })
+}
+
+/// Copies the database file, its WAL and its key file at `from` to `to`, while the database is
+/// open: the state of its last commit, as a stop would leave it.
+fn snapshot(dir: &TempDir, from: &str, to: &str) {
+    for suffix in ["", "-wal", "-key"] {
+        let source = dir.file(&format!("{from}{suffix}"));
+        if source.exists() {
+            std::fs::copy(&source, dir.file(&format!("{to}{suffix}"))).unwrap();
+        }
+    }
+}
+
+const MARKER: &str = "a title no disk byte may show";
+
+#[test]
+fn an_encrypted_database_is_created_reopened_and_shows_no_plaintext() {
+    let dir = TempDir::new("create");
+    let log = new_log();
+    let mut db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    for i in 0..200 {
+        db.insert(
+            "notes",
+            &note(&format!("n{i}"), &format!("{MARKER} {i}"), i),
+        )
+        .unwrap();
+    }
+    // While open: the database file, its WAL, the key file and the lock file; no shared memory
+    // nor journal.
+    assert_eq!(
+        dir.names(),
+        ["a.db", "a.db-key", "a.db-lock", "a.db-wal", "device"]
+    );
+    for name in ["a.db", "a.db-wal", "a.db-key"] {
+        let bytes = std::fs::read(dir.file(name)).unwrap();
+        assert!(!contains(&bytes, MARKER.as_bytes()), "{name}");
+        assert!(!contains(&bytes, b"SQLite format 3"), "{name}");
+        assert!(!contains(&bytes, b"cairn_meta"), "{name}");
+    }
+    db.close().unwrap();
+    let bytes = std::fs::read(dir.file("a.db")).unwrap();
+    assert_eq!(bytes.len() % 4096, 0);
+    assert!(!contains(&bytes, MARKER.as_bytes()));
+
+    let db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    assert_eq!(title(&db, "n7").unwrap(), format!("{MARKER} 7"));
+    db.check_derived_tables().unwrap();
+    db.close().unwrap();
+    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+}
+
+#[test]
+fn a_wrong_key_a_lost_key_file_and_the_wrong_options_are_refused() {
+    let dir = TempDir::new("refuse");
+    let log = new_log();
+    let mut db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    db.insert("notes", &note("x", "y", 1)).unwrap();
+    db.close().unwrap();
+    let before = std::fs::read(dir.file("a.db")).unwrap();
+
+    let wrong = open(&dir, "a.db", Some(app_key(2)), &log).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::WrongKey, "{wrong}");
+    // Another identifier has no slot.
+    let other = Encryption::new(Unlock::app_key("other", key(1)));
+    assert_eq!(
+        open(&dir, "a.db", Some(other), &log).unwrap_err().kind(),
+        ErrorKind::WrongKey
+    );
+    // Without the encryption options, the file is not SQLite.
+    let plain = open(&dir, "a.db", None, &log).unwrap_err();
+    assert_eq!(plain.kind(), ErrorKind::InvalidValue, "{plain}");
+    assert!(plain.to_string().contains("encrypted"), "{plain}");
+    // The open in progress holds the file: a second open is refused.
+    let db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    let twice = open(&dir, "a.db", Some(app_key(1)), &log).unwrap_err();
+    assert_eq!(twice.kind(), ErrorKind::DatabaseLocked, "{twice}");
+    db.close().unwrap();
+
+    // Without its key file, the database is refused and left as it is (decision 207).
+    std::fs::rename(dir.file("a.db-key"), dir.file("kept-key")).unwrap();
+    let lost = open(&dir, "a.db", Some(app_key(1)), &log).unwrap_err();
+    assert_eq!(lost.kind(), ErrorKind::InvalidValue, "{lost}");
+    assert!(!dir.file("a.db-key").exists());
+    // An unreadable key file is refused too.
+    std::fs::write(dir.file("a.db-key"), vec![0u8; 8192]).unwrap();
+    let unreadable = open(&dir, "a.db", Some(app_key(1)), &log).unwrap_err();
+    assert_eq!(unreadable.kind(), ErrorKind::Storage, "{unreadable}");
+    std::fs::rename(dir.file("kept-key"), dir.file("a.db-key")).unwrap();
+    let after = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    assert_eq!(title(&after, "x").unwrap(), "y");
+    after.close().unwrap();
+    assert_eq!(before.len(), std::fs::read(dir.file("a.db")).unwrap().len());
+
+    // A plain database given encryption options has no key file: refused, untouched.
+    let mut plain = open(&dir, "plain.db", None, &log).unwrap();
+    plain.insert("notes", &note("p", "q", 1)).unwrap();
+    plain.close().unwrap();
+    let refused = open(&dir, "plain.db", Some(app_key(1)), &log).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidValue, "{refused}");
+    assert!(!dir.file("plain.db-key").exists());
+}
+
+#[test]
+fn a_passphrase_opens_its_database_and_a_cost_outside_the_limits_is_refused() {
+    let dir = TempDir::new("passphrase");
+    let log = new_log();
+    let passphrase = || Encryption::new(Unlock::passphrase("correct horse battery staple"));
+    let mut db = open(&dir, "a.db", Some(passphrase()), &log).unwrap();
+    db.insert("notes", &note("x", "y", 1)).unwrap();
+    db.close().unwrap();
+    let db = open(&dir, "a.db", Some(passphrase()), &log).unwrap();
+    db.close().unwrap();
+    let wrong = Encryption::new(Unlock::passphrase("wrong horse"));
+    assert_eq!(
+        open(&dir, "a.db", Some(wrong), &log).unwrap_err().kind(),
+        ErrorKind::WrongKey
+    );
+
+    // A second way, tried after the first: the app key opens it when the passphrase is wrong.
+    let both = || Encryption::new(Unlock::passphrase("p")).or(Unlock::app_key("k", key(9)));
+    open(&dir, "b.db", Some(both()), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    let key_only = Encryption::new(Unlock::passphrase("not it")).or(Unlock::app_key("k", key(9)));
+    open(&dir, "b.db", Some(key_only), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    let passphrase_only = Encryption::new(Unlock::passphrase("p"));
+    open(&dir, "b.db", Some(passphrase_only), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+
+    for cost in [
+        PassphraseCost {
+            memory_kib: 1024,
+            ..PassphraseCost::MINIMUM
+        },
+        PassphraseCost {
+            passes: 65,
+            ..PassphraseCost::MINIMUM
+        },
+        PassphraseCost {
+            lanes: 0,
+            ..PassphraseCost::MINIMUM
+        },
+    ] {
+        let encryption = passphrase().with_passphrase_cost(cost);
+        let e = open(&dir, "c.db", Some(encryption), &log).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
+        assert!(e.to_string().contains("passphraseCost"), "{e}");
+        assert!(!dir.file("c.db-key").exists());
+    }
+}
+
+/// A key store in memory.
+#[derive(Default)]
+struct MemoryStore(Mutex<BTreeMap<Vec<u8>, [u8; 32]>>);
+
+impl KeyStore for MemoryStore {
+    fn get(&self, identifier: &[u8]) -> cairndb::Result<Option<Key>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .get(identifier)
+            .map(|b| Key::from_bytes(*b)))
+    }
+
+    fn put(&self, identifier: &[u8], key: &Key) -> cairndb::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(identifier.to_vec(), *key.as_bytes());
+        Ok(())
+    }
+}
+
+#[test]
+fn a_key_store_keeps_the_wrapping_key_and_an_empty_one_is_key_unavailable() {
+    let dir = TempDir::new("key-store");
+    let log = new_log();
+    let store = Arc::new(MemoryStore::default());
+    let with = |store: &Arc<MemoryStore>| {
+        Encryption::new(Unlock::key_store(
+            "device key",
+            Arc::clone(store) as Arc<dyn KeyStore>,
+        ))
+    };
+    let mut db = open(&dir, "a.db", Some(with(&store)), &log).unwrap();
+    db.insert("notes", &note("x", "y", 1)).unwrap();
+    db.close().unwrap();
+    assert_eq!(store.0.lock().unwrap().len(), 1);
+    open(&dir, "a.db", Some(with(&store)), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    let empty = Arc::new(MemoryStore::default());
+    let e = open(&dir, "a.db", Some(with(&empty)), &log).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::KeyUnavailable, "{e}");
+}
+
+#[test]
+fn a_damaged_or_older_copy_of_the_key_file_is_repaired_once_the_database_is_locked() {
+    let dir = TempDir::new("repair");
+    let log = new_log();
+    open(&dir, "a.db", Some(app_key(1)), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    let path = dir.file("a.db-key");
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), 8192);
+    bytes[4096 + 100] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+
+    open(&dir, "a.db", Some(app_key(1)), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    assert_eq!(events(&log), ["keyFileRepaired"]);
+    let repaired = std::fs::read(&path).unwrap();
+    assert_eq!(repaired[..4096], repaired[4096..]);
+    open(&dir, "a.db", Some(app_key(1)), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    assert_eq!(events(&log), ["keyFileRepaired"]);
+}
+
+#[test]
+fn page_one_torn_while_the_wal_holds_it_opens_from_the_wal() {
+    let dir = TempDir::new("torn");
+    let log = new_log();
+    let mut db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    db.insert("notes", &note("x", "kept", 1)).unwrap();
+    snapshot(&dir, "a.db", "b.db");
+    db.close().unwrap();
+
+    // Page 1 of the file does not open, and the WAL's valid part holds page 1.
+    let mut bytes = std::fs::read(dir.file("b.db")).unwrap();
+    bytes[50] ^= 1;
+    std::fs::write(dir.file("b.db"), &bytes).unwrap();
+    let db = open(&dir, "b.db", Some(app_key(1)), &log).unwrap();
+    assert_eq!(title(&db, "x").unwrap(), "kept");
+    db.check_derived_tables().unwrap();
+    db.close().unwrap();
+    assert_eq!(events(&log), ["pageOneHealed"]);
+    open(&dir, "b.db", Some(app_key(1)), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    assert_eq!(events(&log), ["pageOneHealed"]);
+
+    // Without a WAL that holds it, the open fails with a storage error, and nothing is deleted.
+    let mut bytes = std::fs::read(dir.file("a.db")).unwrap();
+    assert!(bytes.len() > 4096);
+    bytes[50] ^= 1;
+    std::fs::write(dir.file("a.db"), &bytes).unwrap();
+    let e = open(&dir, "a.db", Some(app_key(1)), &log).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Storage, "{e}");
+    assert_eq!(std::fs::read(dir.file("a.db")).unwrap(), bytes);
+}
+
+#[test]
+fn a_changed_wal_frame_before_later_ones_is_dropped_and_logged() {
+    let dir = TempDir::new("frame");
+    let log = new_log();
+    open(&dir, "a.db", Some(app_key(1)), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    let mut db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    db.insert("notes", &note("a", "first", 1)).unwrap();
+    let frames_before = (std::fs::metadata(dir.file("a.db-wal")).unwrap().len() - 32) / (24 + 4096);
+    db.insert("notes", &note("b", "second", 2)).unwrap();
+    db.insert("notes", &note("c", "third", 3)).unwrap();
+    snapshot(&dir, "a.db", "b.db");
+    db.close().unwrap();
+
+    let mut wal = std::fs::read(dir.file("b.db-wal")).unwrap();
+    let at = usize::try_from(32 + frames_before * (24 + 4096) + 30).unwrap();
+    wal[at] ^= 1;
+    std::fs::write(dir.file("b.db-wal"), &wal).unwrap();
+    let db = open(&dir, "b.db", Some(app_key(1)), &log).unwrap();
+    assert_eq!(title(&db, "a").unwrap(), "first");
+    assert_eq!(title(&db, "b"), None);
+    assert_eq!(title(&db, "c"), None);
+    db.close().unwrap();
+    assert_eq!(events(&log), ["walFrameDropped"]);
+}
+
+#[test]
+fn a_creation_that_did_not_finish_is_made_again() {
+    let dir = TempDir::new("creation");
+    let log = new_log();
+    open(&dir, "a.db", Some(app_key(1)), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    // A key file with no database: the next open, with any key, makes a new database.
+    std::fs::remove_file(dir.file("a.db")).unwrap();
+    let mut db = open(&dir, "a.db", Some(app_key(2)), &log).unwrap();
+    db.insert("notes", &note("x", "y", 1)).unwrap();
+    db.close().unwrap();
+    assert_eq!(events(&log), Vec::<String>::new());
+
+    // A first page that never opened, with no WAL frame, beside a key file never changed.
+    open(&dir, "b.db", Some(app_key(1)), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    std::fs::write(dir.file("b.db"), vec![7u8; 4096]).unwrap();
+    let db = open(&dir, "b.db", Some(app_key(1)), &log).unwrap();
+    db.close().unwrap();
+    assert_eq!(events(&log), ["creationDiscarded"]);
+
+    // Two pages are a database that existed: a storage error, nothing deleted.
+    std::fs::write(dir.file("b.db"), vec![7u8; 8192]).unwrap();
+    let e = open(&dir, "b.db", Some(app_key(1)), &log).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Storage, "{e}");
+    assert_eq!(std::fs::read(dir.file("b.db")).unwrap().len(), 8192);
+}
+
+#[test]
+fn encryption_is_turned_on_the_key_changed_and_encryption_turned_off_by_copies() {
+    let dir = TempDir::new("copies");
+    let log = new_log();
+    let path = dir.file("a.db");
+    let platform = platform(&dir, &log);
+    let mut db = open(&dir, "a.db", None, &log).unwrap();
+    for i in 0..300 {
+        db.insert(
+            "notes",
+            &note(&format!("n{i}"), &format!("{MARKER} {i}"), i),
+        )
+        .unwrap();
+    }
+    db.close().unwrap();
+
+    encrypt_database_file(&path, &platform, &app_key(1)).unwrap();
+    assert_eq!(dir.names(), ["a.db", "a.db-key", "a.db-lock", "device"]);
+    assert!(!contains(&std::fs::read(&path).unwrap(), MARKER.as_bytes()));
+    let db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    assert_eq!(title(&db, "n299").unwrap(), format!("{MARKER} 299"));
+    // Open: a copy is refused.
+    let e = encrypt_database_file(&path, &platform, &app_key(3)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::DatabaseLocked, "{e}");
+    db.close().unwrap();
+    assert_eq!(dir.names(), ["a.db", "a.db-key", "a.db-lock", "device"]);
+
+    // A wrong key changes nothing.
+    let e = change_file_key(&path, &platform, &app_key(9), &app_key(2)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::WrongKey, "{e}");
+    let old_key_file = std::fs::read(dir.file("a.db-key")).unwrap();
+    change_file_key(&path, &platform, &app_key(1), &app_key(2)).unwrap();
+    assert_ne!(std::fs::read(dir.file("a.db-key")).unwrap(), old_key_file);
+    assert_eq!(
+        open(&dir, "a.db", Some(app_key(1)), &log)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::WrongKey
+    );
+    let db = open(&dir, "a.db", Some(app_key(2)), &log).unwrap();
+    assert_eq!(title(&db, "n0").unwrap(), format!("{MARKER} 0"));
+    db.check_derived_tables().unwrap();
+    db.close().unwrap();
+
+    decrypt_database_file(&path, &platform, &app_key(2)).unwrap();
+    assert_eq!(dir.names(), ["a.db", "a.db-lock", "device"]);
+    let mut db = open(&dir, "a.db", None, &log).unwrap();
+    assert_eq!(title(&db, "n150").unwrap(), format!("{MARKER} 150"));
+    db.insert("notes", &note("new", "after", 1)).unwrap();
+    db.check_derived_tables().unwrap();
+    db.close().unwrap();
+    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+
+    // Not a database: refused, nothing made but the lock file.
+    std::fs::write(dir.file("other"), b"not a database at all").unwrap();
+    let e = encrypt_database_file(&dir.file("other"), &platform, &app_key(1)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
+    assert_eq!(
+        dir.names(),
+        ["a.db", "a.db-lock", "device", "other", "other-lock"]
+    );
+}
+
+#[test]
+fn a_change_of_files_stopped_after_its_marker_is_finished_at_the_next_open() {
+    let dir = TempDir::new("swap");
+    let log = new_log();
+    // The plain database, and an encrypted one standing for its copy.
+    let mut plain = open(&dir, "a.db", None, &log).unwrap();
+    plain.insert("notes", &note("x", "plain", 1)).unwrap();
+    plain.close().unwrap();
+    let mut copy = open(&dir, "copy.db", Some(app_key(1)), &log).unwrap();
+    copy.insert("notes", &note("x", "encrypted", 1)).unwrap();
+    copy.close().unwrap();
+    std::fs::remove_file(dir.file("copy.db-lock")).unwrap();
+    std::fs::rename(dir.file("copy.db"), dir.file("a.db.next")).unwrap();
+    std::fs::rename(dir.file("copy.db-key"), dir.file("a.db.next-key")).unwrap();
+    // Stopped after the marker and the first rename.
+    std::fs::write(dir.file("a.db.swap"), [1]).unwrap();
+    std::fs::rename(dir.file("a.db"), dir.file("a.db.old")).unwrap();
+
+    let db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    assert_eq!(title(&db, "x").unwrap(), "encrypted");
+    db.close().unwrap();
+    assert_eq!(dir.names(), ["a.db", "a.db-key", "a.db-lock", "device"]);
+
+    // Files a copy left before its marker are removed, the database kept.
+    std::fs::write(dir.file("a.db.next"), b"partial").unwrap();
+    std::fs::write(dir.file("a.db.next-key"), b"partial").unwrap();
+    let db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    assert_eq!(title(&db, "x").unwrap(), "encrypted");
+    db.close().unwrap();
+    assert_eq!(dir.names(), ["a.db", "a.db-key", "a.db-lock", "device"]);
+
+    // Without a marker, `.old` files are not CairnDB's: an app's own backup stays.
+    std::fs::write(dir.file("a.db.old"), b"the app's backup").unwrap();
+    open(&dir, "a.db", Some(app_key(1)), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    assert_eq!(
+        std::fs::read(dir.file("a.db.old")).unwrap(),
+        b"the app's backup"
+    );
+    let mut plain = open(&dir, "b.db", None, &log).unwrap();
+    plain.insert("notes", &note("x", "y", 1)).unwrap();
+    plain.close().unwrap();
+    std::fs::write(dir.file("b.db.old"), b"the app's backup").unwrap();
+    open(&dir, "b.db", None, &log).unwrap().close().unwrap();
+    assert!(dir.file("b.db.old").exists());
+    // A plain database with nothing to finish gets no lock file.
+    assert!(!dir.file("b.db-lock").exists());
+    // A change would rename over it: refused, nothing changed.
+    let platform = platform(&dir, &log);
+    let e = encrypt_database_file(&dir.file("b.db"), &platform, &app_key(1)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
+    assert_eq!(
+        std::fs::read(dir.file("b.db.old")).unwrap(),
+        b"the app's backup"
+    );
+    assert!(!dir.file("b.db-key").exists());
+}
+
+#[test]
+fn a_swap_whose_copy_is_gone_fails_and_changes_nothing() {
+    let dir = TempDir::new("swap-gone");
+    let log = new_log();
+    let platform = platform(&dir, &log);
+    let path = dir.file("a.db");
+    let mut plain = open(&dir, "a.db", None, &log).unwrap();
+    plain.insert("notes", &note("x", "plain", 1)).unwrap();
+    plain.close().unwrap();
+    let e = FileChange::EncryptionOn.swap(&path, &platform).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Storage, "{e}");
+    assert!(!dir.file("a.db.swap").exists());
+    let db = open(&dir, "a.db", None, &log).unwrap();
+    assert_eq!(title(&db, "x").unwrap(), "plain");
+    db.close().unwrap();
+}
+
+#[test]
+fn deleting_an_encrypted_database_removes_its_key_file_and_keeps_its_lock_file() {
+    let dir = TempDir::new("delete");
+    let log = new_log();
+    let mut db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    db.insert("notes", &note("x", "y", 1)).unwrap();
+    db.delete_database().unwrap();
+    // The lock file stays: a new one at its name would let two connections each hold a lock.
+    assert_eq!(dir.names(), ["a.db-lock", "device"]);
+}
+
+/// The workload of the core's tests, in brief, on an encrypted database: inserts, updates,
+/// deletes, queries over an index, a reopen, history and an export.
+#[test]
+fn a_workload_runs_on_an_encrypted_database() {
+    let dir = TempDir::new("workload");
+    let log = new_log();
+    let mut db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    let records: Vec<_> = (0..3000)
+        .map(|i| note(&format!("n{i:05}"), &format!("title {i}"), i % 100))
+        .collect();
+    for result in db.bulk_insert("notes", &records).unwrap() {
+        result.unwrap();
+    }
+    for i in (0..3000).step_by(7) {
+        db.update(
+            "notes",
+            &format!("n{i:05}"),
+            &BTreeMap::from([("title".to_owned(), Value::from("changed"))]),
+        )
+        .unwrap();
+    }
+    for i in (0..3000).step_by(11) {
+        db.delete("notes", &format!("n{i:05}")).unwrap();
+    }
+    let query = |json| Query::from_json(&json).unwrap();
+    let in_forty_two = query(json!({"where": {"n": 42}}));
+    let expected = (0..3000).filter(|i| i % 100 == 42 && i % 11 != 0).count() as u64;
+    assert_eq!(db.count("notes", &in_forty_two).unwrap(), expected);
+    db.close().unwrap();
+
+    let db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    assert_eq!(db.count("notes", &in_forty_two).unwrap(), expected);
+    let changed = db
+        .count("notes", &query(json!({"where": {"title": "changed"}})))
+        .unwrap();
+    let expected_changed = (0..3000).filter(|i| i % 7 == 0 && i % 11 != 0).count() as u64;
+    assert_eq!(changed, expected_changed);
+    let found = db
+        .find(
+            "notes",
+            &query(json!({"where": {"n": {"$gte": 98}}, "sort": [{"n": "desc"}], "limit": 5})),
+        )
+        .unwrap();
+    assert_eq!(found.records.len(), 5);
+    assert_ne!(db.history("notes", "n00007").unwrap().len(), 0);
+    let mut export = Vec::new();
+    db.export(None, &mut export).unwrap();
+    assert!(contains(&export, b"title 1"));
+    db.check_derived_tables().unwrap();
+    db.close().unwrap();
+    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+}
+
+#[test]
+fn two_opens_of_one_new_database_never_lose_its_key_file() {
+    // The same key (both may open, one after the other) and different keys (only one may).
+    for (round, keys) in [[1u8, 1], [1, 2]].into_iter().cycle().take(20).enumerate() {
+        let dir = Arc::new(TempDir::new(&format!("race-{round}")));
+        let log = new_log();
+        let threads: Vec<_> = keys
+            .into_iter()
+            .enumerate()
+            .map(|(thread, byte)| {
+                let dir = Arc::clone(&dir);
+                let log = Arc::clone(&log);
+                std::thread::spawn(move || {
+                    let mut db = open(&dir, "a.db", Some(app_key(byte)), &log)?;
+                    db.insert("notes", &note(&format!("t{thread}"), "kept", 1))?;
+                    db.close().map(|()| (thread, byte))
+                })
+            })
+            .collect();
+        let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let winners: Vec<(usize, u8)> = results
+            .iter()
+            .filter_map(|r| r.as_ref().ok().copied())
+            .collect();
+        assert!(!winners.is_empty(), "{results:?}");
+        for result in &results {
+            if let Err(e) = result {
+                assert!(
+                    matches!(e.kind(), ErrorKind::WrongKey | ErrorKind::DatabaseLocked),
+                    "{e}"
+                );
+            }
+        }
+        // Every open that succeeded wrote data that opens again.
+        let db = open(&dir, "a.db", Some(app_key(winners[0].1)), &log).unwrap();
+        for (thread, _) in &winners {
+            assert_eq!(title(&db, &format!("t{thread}")).unwrap(), "kept");
+        }
+        db.close().unwrap();
+    }
+}
+
+/// One transaction larger than SQLite's page cache: SQLite spills pages to the WAL before the
+/// commit, writes some again in place, and rewrites frame checksums, all through the layer.
+#[test]
+fn a_transaction_larger_than_the_page_cache_commits_and_reopens() {
+    let dir = TempDir::new("spill");
+    let log = new_log();
+    let mut db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    let title = "x".repeat(300);
+    let records: Vec<_> = (0..9_000)
+        .map(|i| note(&format!("n{i:05}"), &title, i % 100))
+        .collect();
+    for result in db.bulk_insert("notes", &records).unwrap() {
+        result.unwrap();
+    }
+    let wal = std::fs::metadata(dir.file("a.db-wal")).unwrap().len();
+    assert!(wal > 4 * 1024 * 1024, "{wal}");
+    db.close().unwrap();
+    let db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    let all = Query::from_json(&json!({})).unwrap();
+    assert_eq!(db.count("notes", &all).unwrap(), 9_000);
+    db.check_derived_tables().unwrap();
+    db.close().unwrap();
+}
+
+/// Sets up a stopped change of `a.db`'s files: `from` is the database before the change (or
+/// none), `to` the copy as `a.db.next` with its key file `a.db.next-key` (or none).
+fn stopped_change(dir: &TempDir, from: Option<u8>, to: Option<u8>, log: &Log) {
+    let mut db = open(dir, "a.db", from.map(app_key), log).unwrap();
+    db.insert("notes", &note("x", "before", 1)).unwrap();
+    db.close().unwrap();
+    let mut copy = open(dir, "copy.db", to.map(app_key), log).unwrap();
+    copy.insert("notes", &note("x", "after", 1)).unwrap();
+    copy.close().unwrap();
+    let _ = std::fs::remove_file(dir.file("copy.db-lock"));
+    std::fs::rename(dir.file("copy.db"), dir.file("a.db.next")).unwrap();
+    if to.is_some() {
+        std::fs::rename(dir.file("copy.db-key"), dir.file("a.db.next-key")).unwrap();
+    }
+}
+
+#[test]
+fn a_new_file_key_stopped_after_the_old_key_file_moved_is_finished() {
+    let dir = TempDir::new("swap-3");
+    let log = new_log();
+    stopped_change(&dir, Some(1), Some(2), &log);
+    std::fs::write(dir.file("a.db.swap"), [3]).unwrap();
+    std::fs::rename(dir.file("a.db"), dir.file("a.db.old")).unwrap();
+    std::fs::rename(dir.file("a.db-key"), dir.file("a.db.old-key")).unwrap();
+    let db = open(&dir, "a.db", Some(app_key(2)), &log).unwrap();
+    assert_eq!(title(&db, "x").unwrap(), "after");
+    db.close().unwrap();
+    assert_eq!(dir.names(), ["a.db", "a.db-key", "a.db-lock", "device"]);
+}
+
+#[test]
+fn encryption_off_stopped_after_the_copy_took_the_name_is_finished() {
+    let dir = TempDir::new("swap-2");
+    let log = new_log();
+    stopped_change(&dir, Some(1), None, &log);
+    std::fs::write(dir.file("a.db.swap"), [2]).unwrap();
+    std::fs::rename(dir.file("a.db"), dir.file("a.db.old")).unwrap();
+    std::fs::rename(dir.file("a.db-key"), dir.file("a.db.old-key")).unwrap();
+    std::fs::rename(dir.file("a.db.next"), dir.file("a.db")).unwrap();
+    let db = open(&dir, "a.db", None, &log).unwrap();
+    assert_eq!(title(&db, "x").unwrap(), "after");
+    db.close().unwrap();
+    assert_eq!(dir.names(), ["a.db", "a.db-lock", "device"]);
+}
+
+#[test]
+fn a_change_whose_copy_is_gone_while_only_the_old_file_holds_the_database_deletes_nothing() {
+    let dir = TempDir::new("swap-lost");
+    let log = new_log();
+    stopped_change(&dir, None, Some(1), &log);
+    std::fs::write(dir.file("a.db.swap"), [1]).unwrap();
+    std::fs::rename(dir.file("a.db"), dir.file("a.db.old")).unwrap();
+    std::fs::remove_file(dir.file("a.db.next")).unwrap();
+    let e = open(&dir, "a.db", Some(app_key(1)), &log).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Storage, "{e}");
+    assert!(dir.file("a.db.old").exists());
+    assert!(dir.file("a.db.swap").exists());
+}

@@ -80,13 +80,14 @@ pub(crate) fn check_is_cairndb(conn: &Connection) -> Result<bool> {
 pub(crate) fn check_file_is_cairndb(path: &Path) -> Result<()> {
     match read_immutable(path)? {
         Probe::Missing | Probe::Kind(FileKind::CairnDb) => Ok(()),
-        Probe::Kind(FileKind::Foreign) | Probe::NotSqlite => Err(not_cairndb()),
+        Probe::Kind(FileKind::Foreign) => Err(not_cairndb()),
+        Probe::NotSqlite => Err(not_sqlite()),
         Probe::Kind(FileKind::Empty) => {
             let mut log = path.as_os_str().to_owned();
             log.push("-wal");
             // A log with writes is no SQLite database; a missing or empty one holds nothing.
             match read_immutable(Path::new(&log))? {
-                Probe::NotSqlite => Err(not_cairndb()),
+                Probe::NotSqlite => Err(not_sqlite()),
                 _ => Ok(()),
             }
         }
@@ -189,6 +190,18 @@ pub(crate) fn cannot_be_opened(cause: &dyn std::fmt::Display) -> Error {
             "a file of the database could not be opened ({cause}), and was left as it is; check \
              that it is a file this device may read and write"
         ),
+    )
+}
+
+/// The error for a file that is not SQLite to the core: another app's file, or an encrypted
+/// database, whose pages open only with its key file and its key (`spec/encryption.md` section
+/// 5.7). Opening and deleting leave it as they find it.
+pub(crate) fn not_sqlite() -> Error {
+    Error::new(
+        ErrorKind::InvalidValue,
+        "the file is not a CairnDB database, and was left as it is; it may be an encrypted \
+         database, which opens only with its encryption options and its key file (one whose key \
+         file is lost cannot be opened)",
     )
 }
 

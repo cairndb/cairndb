@@ -10,9 +10,12 @@
 //! - [`copies`]: a copy of the file open beside the original takes a new device id.
 //! - [`local_id`]: the second device id, of local-only collections.
 //! - [`delete`]: deleting a whole database.
+//! - [`layer`]: a layer the database's files go through (encryption at rest), and its connection.
+//! - [`swap`]: changing the database's files by copying them into new ones.
 
 mod copies;
 mod delete;
+mod layer;
 pub(crate) mod local_id;
 mod meta;
 mod moves;
@@ -20,6 +23,7 @@ mod open;
 mod path;
 mod probe;
 mod read;
+mod swap;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -36,8 +40,10 @@ use crate::schema::CollectionDef;
 use crate::schema::chain::{Chain, CollectionId, FieldId};
 use local_id::LocalDevice;
 
+pub use layer::{FileLayer, LayerSettings};
 pub(crate) use meta::{meta_i64, set_meta, write_number_to_i64};
 pub use open::OpenOptions;
+pub use swap::FileChange;
 
 /// Where a database is stored.
 #[derive(Clone, Copy, Debug)]
@@ -90,6 +96,9 @@ pub struct Database {
     /// How many times `apply` tried an entry, for tests.
     #[cfg(test)]
     pub(crate) apply_tries: std::cell::Cell<usize>,
+    /// The layer the database's files go through, if any. It is the last field, so that it is
+    /// dropped after the connection that uses it.
+    pub(crate) layer: Option<Box<dyn FileLayer>>,
 }
 
 impl std::fmt::Debug for Database {
