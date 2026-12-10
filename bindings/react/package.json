@@ -1,9 +1,22 @@
 {
   "name": "@cairndb/react",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0-alpha.1",
   "description": "React hooks for CairnDB: live queries that re-render only when their result changes.",
   "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/cairndb/cairndb#readme",
+  "bugs": "https://github.com/cairndb/cairndb/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cairndb/cairndb.git",
+    "directory": "bindings/react"
+  },
+  "keywords": [
+    "database",
+    "local-first",
+    "offline",
+    "react",
+    "hooks"
+  ],
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -13,20 +26,26 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
   ],
   "engines": {
     "node": ">=22.18.0"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "build:browser-test": "vite build --config browser-test/vite.config.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test \"test/**/*.test.ts\"",
-    "test:browser": "playwright test"
+    "test:browser": "playwright test",
+    "prepack": "node ../../scripts/prepack.ts && tsc -p tsconfig.build.json"
   },
   "peerDependencies": {
-    "cairndb": "workspace:*",
+    "cairndb": "0.1.0-alpha.1",
     "react": "^19.0.0"
   },
   "devDependencies": {

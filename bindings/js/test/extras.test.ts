@@ -406,6 +406,26 @@ describe("errors", { skip }, () => {
     assert.ok(thrown.hint.length > 0);
     await db.close();
   });
+
+  test("the errors page has a section for every error, with its name and hint", async () => {
+    const page = readFileSync(new URL("../../../site/errors.md", import.meta.url), "utf8");
+    // Each `### ` heading and its text, keyed by the anchor a Markdown renderer gives it.
+    const sections = new Map<string, string>();
+    for (const part of page.split(/^### /m).slice(1)) {
+      const [heading = "", ...body] = part.split("\n");
+      sections.set(heading.trim().toLowerCase().replace(/ /g, "-"), body.join("\n"));
+    }
+    // Opening a database loads the wasm module, which `errorKinds` needs.
+    await (await createDatabase({ name: "page", collections: shop })).close();
+    const kinds = (await importGlue()).errorKinds();
+    assert.equal(sections.size, kinds.length);
+    for (const { code, hint, docsAnchor } of kinds) {
+      const section = sections.get(docsAnchor.replace("errors#", ""));
+      assert.ok(section, `no section for ${docsAnchor}`);
+      assert.ok(section.includes(`\`${code}\``), code);
+      assert.ok(section.includes(`**Fix:** ${hint}`), code);
+    }
+  });
 });
 
 const v1: SchemaVersion = {

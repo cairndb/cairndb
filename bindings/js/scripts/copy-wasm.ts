@@ -1,8 +1,10 @@
 /**
  * Copies the wasm file and its glue from `src/wasm/` into `dist/wasm/` after the TypeScript
- * build, and prints the package's size, raw and gzipped.
+ * build, and prints the package's size, raw and gzipped. Without a wasm build it only warns, unless
+ * `REQUIRE_WASM` is set or `--require` is given (as `prepack` does, so a package is never packed
+ * without its wasm file).
  *
- * Run: node scripts/copy-wasm.ts
+ * Run: node scripts/copy-wasm.ts [--require]
  */
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -13,8 +15,13 @@ const from = fileURLToPath(new URL("../src/wasm/", import.meta.url));
 const dist = fileURLToPath(new URL("../dist/", import.meta.url));
 const files = ["cairndb_wasm.js", "cairndb_wasm_bg.wasm"];
 
+const required = Boolean(process.env.REQUIRE_WASM) || process.argv.includes("--require");
+if (required && !existsSync(join(dist, "node.js"))) {
+  console.error("no TypeScript build in dist: run `pnpm run build` first");
+  process.exit(1);
+}
 if (!files.every((f) => existsSync(join(from, f)))) {
-  if (process.env.REQUIRE_WASM) {
+  if (required) {
     console.error("no wasm build in src/wasm: run `pnpm run build:wasm` first");
     process.exit(1);
   }

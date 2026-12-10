@@ -55,7 +55,18 @@ mod tests {
     use super::VERSION;
 
     #[test]
-    fn version_has_three_parts() {
-        assert_eq!(VERSION.split('.').count(), 3);
+    fn version_is_three_numbers_with_an_optional_pre_release() {
+        let (release, pre) = VERSION.split_once('-').unwrap_or((VERSION, ""));
+        let numbers: Vec<&str> = release.split('.').collect();
+        assert_eq!(numbers.len(), 3, "{VERSION}");
+        assert!(
+            numbers.iter().all(|n| n.parse::<u64>().is_ok()),
+            "{VERSION}"
+        );
+        let tags = ["alpha.", "beta.", "rc."];
+        assert!(
+            pre.is_empty() || tags.iter().any(|t| pre.starts_with(t)),
+            "{VERSION}"
+        );
     }
 }

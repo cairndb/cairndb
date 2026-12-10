@@ -1,0 +1,139 @@
+# Errors
+
+Every CairnDB error has a **name** that is the same in every language, a **message** that says what was wrong and where, a short **hint** on how to fix it, and a **docs anchor** that links to its section on this page (`errors#invalid-value`). In JavaScript each name has its own class, all extending `CairnDBError`; `error.code` holds the name. The spec defines them: [data-model.md section 10](../spec/data-model.md#10-errors), [storage.md section 14](../spec/storage.md#14-errors), [query.md section 12](../spec/query.md#12-errors) and [migrations.md section 4.4](../spec/migrations.md#44-when-a-function-fails).
+
+The page will move to the documentation site when it exists; the anchors stay the same.
+
+## Opening a database
+
+### Format too new
+
+`formatTooNew` (`FormatTooNewError`). The database was written by a newer version of CairnDB, in a storage format this version does not know. The file is left untouched.
+
+**Fix:** Update the app to a version of CairnDB that knows this storage format.
+
+### Schema too old
+
+`schemaTooOld` (`SchemaTooOldError`). The database holds a schema version newer than the newest the app gives: a newer build of the app has opened it.
+
+**Fix:** A newer version of the app has used this database: update the app.
+
+### Database locked
+
+`databaseLocked` (`DatabaseLockedError`). The database is open in another connection, in this process or another, and a database file is open once at a time. In browsers, deleting a database fails so while another tab has it open.
+
+**Fix:** Close the other connection to this database first: a database file is open once at a time.
+
+### Migration failed
+
+`migrationFailed` (`MigrationFailedError`). In development mode, a custom migration function failed, or its examples did not match, while the database moved to a new schema version. Opening fails and the database stays on the version it had. Outside development mode the same name arrives as an event (`db.on("migrationFailed")`), and opening goes on.
+
+**Fix:** Fix the migration function the message names, or its examples; in release builds the step's outputs keep older values until a retry succeeds.
+
+## Schemas
+
+### Invalid schema
+
+`invalidSchema` (`InvalidSchemaError`). A schema breaks a rule of the data model: for example a field type that does not exist, a primary key that is not a field, an index on a field that cannot be indexed, or schema versions that do not start at 1. Nothing in the schema was applied.
+
+**Fix:** Fix the schema as the message says; nothing in it was applied.
+
+### Schema change not allowed
+
+`schemaChangeNotAllowed` (`SchemaChangeNotAllowedError`). A schema version that the database already holds was changed, or a new version makes a change that is not allowed, such as changing a field's type.
+
+**Fix:** Never change a schema version once used; add a new version. To change a field's type, add a new field and fill it with a migration.
+
+### Not supported
+
+`notSupported` (`NotSupportedError`). The schema uses something this version of CairnDB does not offer yet. In the alpha that is a `text` field (collaborative text): declare the field as a `string`.
+
+**Fix:** Use a string field until collaborative text is offered.
+
+## Writes
+
+### Invalid value
+
+`invalidValue` (`InvalidValueError`). A value does not fit its field, or a write is malformed. For example: a string holding U+0000, a field the schema does not have, a field given twice or no field at all, a changed primary key, a counter or set given in an update, `null` for a counter or set in an insert, a collection the schema does not have, a database name of the wrong form, an upsert without a key, an import that is not an export of this schema's collections, or a database to delete that is not a CairnDB database. A received change with such a value is not taken in.
+
+**Fix:** Check the value against the field's type, and the collection and field names, in the schema.
+
+### Required
+
+`required` (`RequiredError`). A write leaves a `required` field without a value.
+
+**Fix:** Give the field a value, or make it optional in a new schema version.
+
+### Exists
+
+`exists` (`ExistsError`). An insert gives a key that a live record already has on this device.
+
+**Fix:** Use update or upsert to change a record that exists, or leave the key out to get a new one.
+
+### Not found
+
+`notFound` (`NotFoundError`). An update, delete, counter addition, set change or restore names a record that does not exist: it was deleted, here or on another device, or never made. A restore that names a write which did not set that field fails so too.
+
+**Fix:** Check the key: the record may have been deleted, on this device or another.
+
+### Counter overflow
+
+`counterOverflow` (`CounterOverflowError`). This device's own total of a counter would no longer fit in 64 bits, in units of the counter's scale.
+
+**Fix:** Keep each device's total of the counter within 64 bits, for example with a smaller scale.
+
+### Storage full
+
+`storageFull` (`StorageFullError`). The device's storage is full. The transaction was rolled back: nothing of it was written, and the database stays usable.
+
+**Fix:** Free space on the device or remove data, then try again; nothing was written and the database is still usable.
+
+### Storage
+
+`storage` (`StorageError`). The database file or the platform's storage failed: SQLite reported an error, a file could not be read or written, or the file does not hold what CairnDB wrote. The message says what failed.
+
+**Fix:** Check that the database file can be read and written and is not damaged; the message says what failed.
+
+## Conflicts
+
+### No conflict
+
+`noConflict` (`NoConflictError`). `resolve` or `resolveDelete` found no open conflict on the record: another write, here or on another device, may have resolved it already.
+
+**Fix:** Read the record's conflicts again: another write may have resolved this one.
+
+## Queries
+
+### Invalid query
+
+`invalidQuery` (`InvalidQueryError`). The query's shape is wrong, a path does not name a field, an operator does not fit the field's type, a value does not fit the field, or a cursor does not fit the sort.
+
+**Fix:** Fix the part of the query the message names.
+
+### No index
+
+`noIndex` (`NoIndexError`). `requireIndex` is on, and no index of the collection can serve the query.
+
+**Fix:** Declare an index the query can use, in a new schema version, or turn off requireIndex.
+
+## Received changes
+
+These come with sync, from changes other devices made. A change refused so is not taken in, and the app is told. A change found to differ only when this device moves to a newer schema version is quarantined instead, and the database opens.
+
+### Schema mismatch
+
+`schemaMismatch` (`SchemaMismatchError`). A received change was made under another schema with the same version number: two builds of the app gave different schemas one number.
+
+**Fix:** Two builds of the app use different schemas under one version number: give every change a new version.
+
+### Invalid encoding
+
+`invalidEncoding` (`InvalidEncodingError`). A received change is not in the exact encoding CairnDB writes: it was damaged on the way, or made by faulty code.
+
+**Fix:** The entry was damaged on the way or made by faulty code: get it again from the sender.
+
+### Write id reused
+
+`writeIdReused` (`WriteIdReusedError`). A received change uses write ids that this device already holds for a different change. This happens when a copy of a database file writes under the same device id as the original.
+
+**Fix:** A copy of a database wrote under another copy's device id; the docs on copied databases say what to do.

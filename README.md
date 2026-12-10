@@ -4,12 +4,12 @@
 </p>
 
 <p align="center">
-  <img alt="status: design" src="https://img.shields.io/badge/status-design-orange?style=flat-square" />
+  <img alt="status: alpha" src="https://img.shields.io/badge/status-alpha-orange?style=flat-square" />
   &nbsp;
   <img alt="license: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue?style=flat-square" />
 </p>
 
-> **CairnDB is being designed.** Nothing is published yet, and the code below shows the **planned** API. Follow the [roadmap](ROADMAP.md) and the [decisions](decisions/) as they are made.
+> **CairnDB is in alpha.** The first alpha, `0.1.0-alpha.1`, is the local database for JavaScript and TypeScript, with React hooks: the [quickstart](#quickstart) runs today. Sync, encryption, sharing and the other platforms below are **planned**. Expect breaking changes between alphas. Follow the [roadmap](ROADMAP.md) and the [decisions](decisions/).
 
 <br />
 
@@ -50,21 +50,24 @@ Invite people into a **space**, give them a role (owner, editor, viewer), see th
 
 One Rust core, the same concepts on every platform.
 
-| Platform | Package |
-|---|---|
-| JavaScript and TypeScript: browser, Node, desktop web views | npm `cairndb` |
-| iOS and macOS | Swift package `CairnDB` |
-| Android | Maven `cairndb` |
-| Rust | crate `cairndb` |
+| Platform | Package | State |
+|---|---|---|
+| JavaScript and TypeScript: browser, Node, desktop web views | npm `cairndb` | alpha (Safari and its web views not tested yet) |
+| React | npm `@cairndb/react` | alpha |
+| iOS and macOS | Swift package `CairnDB` | planned |
+| Android | Maven `cairndb` | planned |
+| Rust | crate `cairndb` | in this repository; not on crates.io yet |
 
 <br />
 
-## Quickstart (planned API)
+## Quickstart
+
+The first alpha is the local database for JavaScript and TypeScript, in browsers and Node 22.18 or later. Sync and sharing come in the next phases.
 
 #### Install
 
 ```sh
-npm install cairndb
+npm install cairndb@alpha
 ```
 
 #### Store data
@@ -72,28 +75,36 @@ npm install cairndb
 ```ts
 import { createDatabase } from "cairndb";
 
-// create a database on this device
-const db = await createDatabase({ name: "shop" });
-
-// add collections with a schema
-await db.addCollections({
-  products: {
-    schema: {
-      primaryKey: "id",
-      fields: {
-        id:          { type: "string" },
-        name:        { type: "string" },                       // keepBoth: conflicts are kept
-        stock:       { type: "counter" },                      // tills add and subtract
-        description: { type: "text" },                         // edited together
+// open a database on this device, with collections and their schemas
+const db = await createDatabase({
+  name: "shop",
+  collections: {
+    products: {
+      schema: {
+        primaryKey: "id",
+        fields: {
+          id:          { type: "string" },
+          name:        { type: "string", required: true },    // keepBoth: conflicts are kept
+          stock:       { type: "counter" },                   // tills add and subtract
+          description: { type: "string" },                    // collaborative text comes later
+        },
+        indexes: [["stock"]],                                 // for the low-stock query
       },
-      indexes: [["stock"]],                                    // for the low-stock query
     },
   },
 });
 
-// insert a record
-await db.products.insert({ id: "tea", name: "Green tea", stock: 12 });
+// insert records, typed by the schema; the first time only, as the browser keeps them
+if ((await db.products.count().exec()) === 0) {
+  await db.products.insert({ id: "tea", name: "Green tea", stock: 12 });
+  await db.products.insert({ id: "matcha", name: "Matcha", stock: 3 });
+}
+
+// a sale: counters add, so sales on two devices both count
+await db.products.add("tea", "stock", -1);
 ```
+
+Where the data lives: in browsers, the origin private file system (OPFS), so it is still there after a reload; in Node, memory, unless `path` names a file. With Vite, set `worker: { format: "es" }` in `vite.config.ts`: the database runs in a module Worker.
 
 #### Query data once
 
@@ -106,9 +117,11 @@ const lowStock = await db.products
 #### Observe a query
 
 ```ts
-db.products
+const reorder = db.products
   .find({ where: { stock: { $lt: 5 } } })
-  .subscribe(products => showReorderList(products));
+  .subscribe((products) => console.log("reorder:", products.map((p) => p.name)));
+
+// when the list is no longer shown: reorder.unsubscribe();
 ```
 
 #### Resolve a conflict
@@ -117,13 +130,46 @@ db.products
 const inConflict = await db.products.find({ hasConflicts: true }).exec();
 
 for (const product of inConflict) {
-  const { base, versions } = product.conflicts.name;
-  // base: the value before both edits; versions: each value, who made it, when
-  await product.resolve("name", versions[0].value);
+  const conflict = product.conflicts.name;
+  if (!conflict) continue;
+  // conflict.base: the value before both edits; conflict.versions: each value, who made it, when
+  const latest = conflict.versions.at(-1);
+  if (latest) await product.resolve("name", latest.value);
 }
 ```
 
-#### Sync and share
+#### Use it in React
+
+```sh
+npm install @cairndb/react@alpha
+```
+
+```tsx
+import { createHooks } from "@cairndb/react";
+import { createRoot } from "react-dom/client";
+
+// hooks typed by the database's collections
+const { CairnDBProvider, useQuery } = createHooks<typeof db>();
+
+function ReorderList() {
+  // renders again only when the result changes, in this tab or another
+  const lowStock = useQuery("products", { where: { stock: { $lt: 5 } } });
+  if (lowStock.status !== "ready") return <p>Loading…</p>;
+  return <ul>{lowStock.data.map((p) => <li key={p.id}>{p.name}</li>)}</ul>;
+}
+
+createRoot(document.getElementById("root")!).render(
+  <CairnDBProvider database={db}>
+    <ReorderList />
+  </CairnDBProvider>,
+);
+```
+
+More in the package guides: [`cairndb`](bindings/js/README.md) and [`@cairndb/react`](bindings/react/README.md), and a complete [to-do app](examples/react-todo/). A test runs this quickstart as written, in Node and in browsers ([`examples/readme`](examples/readme/)).
+
+<br />
+
+## Coming next: sync and sharing (planned API)
 
 ```ts
 import { syncRelay } from "cairndb/sync-relay";

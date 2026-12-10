@@ -1,9 +1,22 @@
 {
   "name": "cairndb",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0-alpha.1",
   "description": "A local-first database: records stay on the device and sync with merge rules per field.",
   "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/cairndb/cairndb#readme",
+  "bugs": "https://github.com/cairndb/cairndb/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cairndb/cairndb.git",
+    "directory": "bindings/js"
+  },
+  "keywords": [
+    "database",
+    "local-first",
+    "offline",
+    "sync",
+    "wasm"
+  ],
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -29,10 +42,15 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
   ],
   "engines": {
     "node": ">=22.18.0"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "build:wasm": "node scripts/build-wasm.ts",
@@ -40,7 +58,8 @@
     "build:browser-test": "tsc -p tsconfig.browser-test.json",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test \"test/**/*.test.ts\"",
-    "test:browser": "playwright test"
+    "test:browser": "playwright test",
+    "prepack": "node ../../scripts/prepack.ts && tsc -p tsconfig.build.json && node scripts/copy-wasm.ts --require"
   },
   "devDependencies": {
     "@playwright/test": "1.65.2",

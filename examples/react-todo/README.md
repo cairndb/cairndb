@@ -16,4 +16,4 @@ pnpm --filter cairndb --filter @cairndb/react build
 pnpm --filter cairndb-example-react-todo dev
 ```
 
-Then open the address Vite prints. `pnpm --filter cairndb-example-react-todo build` writes the app to `dist/`.
+Then open the address Vite prints. `pnpm --filter cairndb-example-react-todo build` writes the app to `dist/`, and `pnpm --filter cairndb-example-react-todo test:browser` then uses it as a person would (add, tick, delete, reload) in headless Chromium, Firefox and WebKit.

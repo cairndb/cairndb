@@ -4,6 +4,18 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.1.0-alpha.1] - not yet released
+
+The first alpha: the local database, for JavaScript and TypeScript (npm `cairndb`) and React (npm `@cairndb/react`). Sync, encryption and sharing come in later phases ([roadmap](ROADMAP.md)). Expect breaking changes between alphas.
+
+### Notes for this alpha
+
+- `transaction()` resolves to a list with one result per write, in order: an insert's or upsert's key, a bulk write's results (`{ ok: true, key }` or `{ ok: false, error }` per item), or `undefined`.
+- In Node, opening a database blocks the thread, so `migrationProgress` events arrive only once opening ends. In browsers they arrive while it opens.
+- Safari (macOS and iOS) is not tested yet. The browser tests run in Chromium, Firefox and Playwright's WebKit, which is not Safari.
+- `text` fields (collaborative text) are refused with `notSupported`: declare such fields as `string` for now.
+- The Rust crates are not published to crates.io in this alpha.
+
 ### Added
 
 - Repository layout, licenses, contribution and security policies.
@@ -20,7 +32,7 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 - Core (Rust): `find`, `findOne` and `count` compiled to SQL over the record tables, with index checks and slow-query warnings.
 - Core (Rust): exchanging and merging transactions between devices by the field rules, conflicts, resolving, history and restore, custom rules, quarantine.
 - Core (Rust): live queries, updated after each committed transaction, local or received.
-- Core (Rust): upsert and bulk writes, local-only collections, several open databases and deleting a database, `storageFull`, storage format 2 with an upgrade from format 1, JSON Lines export and import, a fix hint on every error, a log callback.
+- Core (Rust): a write-number check against the platform before each commit (a required `Platform` method; `TestPlatform` only with the `test-platform` feature), upsert and bulk writes, local-only collections, several open databases and deleting a database, `storageFull`, storage format 2 with an upgrade from format 1, JSON Lines export and import, a fix hint on every error, a log callback.
 - Core (Rust): data migrations, translating writes made under older schema versions when they are read, with built-in and custom steps, progress, failure reports and retry.
 - JavaScript package `cairndb` for browsers (wasm in a Worker, OPFS storage, one leader tab) and Node, with typed records from schemas, live queries, conflicts, custom merge rules, typed errors and a testing helper with in-process sync. Browser tests in Chromium, Firefox and WebKit.
 - JavaScript: upsert and bulk writes, local-only collections, deleting a database, JSON Lines export and import, a log option, data migrations with custom step functions, and events (`db.on`) for migration progress and failures, quarantine, rule failures and slow queries.
@@ -28,8 +40,8 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 - Benchmarks comparing CairnDB with plain SQLite, measuring known slow spots as data grows, and size on disk, with a script comparing two commits and an on-demand CI workflow.
 - Faster core: an index on the change log by transaction (storage format 2), less work per write, and received transactions taken in within one SQLite transaction. Applying 10,000 received transactions went from about 9 s to 1.6 s; listing transactions for another device no longer slows down with the square of the log.
 - CI builds the core for the web (wasm32) on every runner.
-- Tooling: Rust and JavaScript workspaces with placeholder `cairndb` crate and package, `scripts/check.sh` running every check, CI on Linux, macOS and Windows, Renovate.
+- Tooling: Rust and JavaScript workspaces, `scripts/check.sh` running every check, CI on Linux, macOS and Windows, Renovate.
+- README quickstart for the alpha, with React hooks, run as written in Node and in Chromium, Firefox and WebKit by `scripts/check.sh`; a browser test of the to-do example app.
+- An errors page (`site/errors.md`) with a section for every error, which errors link to (`errors#invalid-value`).
+- The npm packages are ready to publish: their license files, source maps with their sources, and an exact `cairndb` version for `@cairndb/react`.
 
-### Changed
-
-- **Breaking:** `Platform` gains a required method for the write-number check before each commit; `TestPlatform` is exported only with the `test-platform` feature.

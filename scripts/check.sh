@@ -129,7 +129,18 @@ js_checks() {
   js_wasm_build
   step "js: tests" "${PNPM[@]}" -r run test
   step "js: build" "${PNPM[@]}" -r run build
+  js_readme_node
   js_browser_tests
+}
+
+# The README's quickstart, taken from the README and run as written in Node (examples/readme).
+# Its browser run is part of the browser tests.
+js_readme_node() {
+  if [ ! -f bindings/js/dist/wasm/cairndb_wasm_bg.wasm ]; then
+    skip "js: readme quickstart in Node" "no wasm build"
+    return
+  fi
+  step "js: readme quickstart in Node" "${PNPM[@]}" --filter cairndb-example-readme run test:node
 }
 
 repo_checks() {

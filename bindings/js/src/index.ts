@@ -41,4 +41,4 @@ export type { DeletionData, LogLevel, VersionData, WriteId } from "./protocol.ts
 export type * from "./schema.ts";
 
 /** The version of this package, shared by every CairnDB crate and package. */
-export const VERSION = "0.0.0";
+export const VERSION = "0.1.0-alpha.1";

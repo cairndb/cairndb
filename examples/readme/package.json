@@ -1,0 +1,28 @@
+{
+  "name": "cairndb-example-readme",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The README's quickstart, taken from the README and run as written in Node and in browsers.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "extract": "node scripts/extract.ts",
+    "build": "node scripts/extract.ts && tsc -p tsconfig.json && vite build",
+    "test:node": "node scripts/extract.ts && node scripts/run-node.ts",
+    "test:browser": "playwright test"
+  },
+  "dependencies": {
+    "@cairndb/react": "workspace:*",
+    "cairndb": "workspace:*",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@types/node": "22.20.7",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "typescript": "7.0.2",
+    "vite": "8.4.2"
+  }
+}

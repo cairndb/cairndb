@@ -1,6 +1,6 @@
 /** The JavaScript API in Node: values, errors, transactions, live queries, conflicts and files. */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -46,8 +46,16 @@ async function settle(db: { schemaVersion(): Promise<number> }): Promise<void> {
   await db.schemaVersion();
 }
 
-test("the version", () => {
-  assert.equal(VERSION, "0.0.0");
+test("the version is the package's and the crates' (one version, ADR 0004)", () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+  assert.equal(VERSION, JSON.parse(read("../package.json")).version);
+  const react = JSON.parse(read("../../react/package.json"));
+  assert.equal(react.version, VERSION);
+  assert.equal(react.peerDependencies.cairndb, VERSION);
+  assert.match(
+    read("../../../Cargo.toml"),
+    new RegExp(`^version = "${VERSION.replaceAll(".", "\\.")}"$`, "m"),
+  );
 });
 
 describe("values", { skip }, () => {

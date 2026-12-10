@@ -2,7 +2,7 @@
 
 CairnDB for JavaScript and TypeScript: the npm package `cairndb`. The Rust core runs as WebAssembly, the same build in browsers and in Node.
 
-- **State:** alpha work in progress. Not published.
+- **State:** alpha (`0.1.0-alpha.1`), on npm under the `alpha` tag: `npm install cairndb@alpha`.
 - **Depends on:** nothing at run time. The wasm file and its glue are built from [`crates/cairndb-wasm/`](../../crates/cairndb-wasm/).
 - **Runs in:** browsers with OPFS (the origin private file system) and Web Locks, and Node 22.18 or later. Chromium, Firefox and WebKit are tested through Playwright. WebKit on Windows is not Safari, and Safari itself is not tested yet.
 
@@ -47,7 +47,7 @@ const live = db.products.count().subscribe((n) => console.log(n, "products"));
 - **Logs** (section 13): `log: { callback, level, recordData }` in `createDatabase`. Entries hold no keys or values unless `recordData` is on.
 - **Deleting a database:** `db.deleteDatabase()` closes it and deletes this device's copy and its write-number record; `deleteDatabase({ name, path? })` deletes one that is not open. In browsers a tab can delete a database only while no other tab has it open (`DatabaseLockedError`).
 - **Conflicts:** a record that is read shows `inConflict`, `conflicts` and `deleteConflict`, and has `resolve` and `resolveDelete`. `find({ hasConflicts: true })` finds such records. Custom merge rules are JavaScript functions (`rules`). In Node, give an object of functions; in browsers, the URL of a module that exports `rules`, since the rules run in the database's Worker.
-- **Errors** are classes named for the spec's errors, all extending `CairnDBError` with its `code`, a short `hint` on how to fix it and its `docsAnchor` (`errors#not-found`): `NotFoundError` (`notFound`), `NoIndexError` (`noIndex`), `DatabaseLockedError` (`databaseLocked`, the database is open in another process or tab), `StorageFullError` (`storageFull`, nothing was written and the database stays usable) and the others of [`spec/data-model.md`](../../spec/data-model.md).
+- **Errors** are classes named for the spec's errors, all extending `CairnDBError` with its `code`, a short `hint` on how to fix it and its `docsAnchor` on the [errors page](../../site/errors.md) (`errors#not-found`): `NotFoundError` (`notFound`), `NoIndexError` (`noIndex`), `DatabaseLockedError` (`databaseLocked`, the database is open in another process or tab), `StorageFullError` (`storageFull`, nothing was written and the database stays usable) and the others of [`spec/data-model.md`](../../spec/data-model.md).
 - **Tabs.** The tabs of a site share a database: one tab's Worker holds it and the others forward to it, through Web Locks and a BroadcastChannel. When that tab closes, another takes over without losing or repeating a write, and live queries carry on.
 - **Tests:** `cairndb/testing` has `createTestDatabase` (a clock the test sets) and `sync`, which syncs databases in the same process. Tests can show merging without a network.
 

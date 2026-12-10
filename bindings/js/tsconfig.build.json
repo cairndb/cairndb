@@ -2,7 +2,9 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "rootDir": "src",
-    "outDir": "dist"
+    "outDir": "dist",
+    // Source maps carry the sources, which the package does not ship.
+    "inlineSources": true
   },
   "include": ["src"],
   "exclude": ["src/wasm"]

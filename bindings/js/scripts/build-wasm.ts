@@ -6,6 +6,10 @@
  * in `C:/Program Files/LLVM/bin`, or named by `CLANG_DIR`), and `wasm-bindgen-cli` at the
  * version the workspace pins (`cargo install wasm-bindgen-cli --version 0.2.129 --locked`).
  *
+ * Binaryen's `wasm-opt` is not run. Measured on 2026-12-10 (`-Oz`, version 132): the file got 8 %
+ * smaller raw but 5 % larger gzipped and brotli-compressed, and apps download it compressed. The
+ * Rust profile `wasm` already optimises for size.
+ *
  * Run: node scripts/build-wasm.ts
  */
 import { execFileSync } from "node:child_process";

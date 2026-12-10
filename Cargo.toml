@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -12,8 +12,8 @@ publish = false
 
 # Dependencies are pinned to exact versions (`=x.y.z`), as CONTRIBUTING.md section 5 asks.
 [workspace.dependencies]
-cairndb-core = { path = "crates/cairndb-core", version = "=0.0.0" }
-cairndb = { path = "crates/cairndb", version = "=0.0.0" }
+cairndb-core = { path = "crates/cairndb-core", version = "=0.1.0-alpha.1" }
+cairndb = { path = "crates/cairndb", version = "=0.1.0-alpha.1" }
 # SQLite with its C source compiled in, the same pinned version on every platform. On
 # wasm32-unknown-unknown it builds through sqlite-wasm-rs, which must stay on 0.6.x with
 # rusqlite 0.43; upgrade the two together.

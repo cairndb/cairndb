@@ -11,6 +11,10 @@ bindings/js/src/wasm/
 bindings/js/browser-test/build/
 test-results/
 playwright-report/
+# The license files the npm packages copy in when they are packed (scripts/prepack.ts)
+bindings/*/LICENSE-*
+# The README quickstart as examples/readme takes it out of the README
+examples/readme/generated/
 
 # Swift and Kotlin
 .build/

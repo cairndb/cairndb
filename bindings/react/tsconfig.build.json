@@ -3,6 +3,8 @@
   "compilerOptions": {
     "rootDir": "src",
     "outDir": "dist",
+    // Source maps carry the sources, which the package does not ship.
+    "inlineSources": true,
     "lib": ["es2023", "dom"]
   },
   "include": ["src"]
