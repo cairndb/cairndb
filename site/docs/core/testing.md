@@ -34,7 +34,7 @@ The example uses Node's own test runner; any runner works.
 
 ## Options
 
-The options of `createTestDatabase`, besides those of `createDatabase` (`collections`, `schemas`, `rules`, `migrations`, `functionsBuild`, `development`, `log`, `on`):
+The options of `createTestDatabase`, besides those of `createDatabase` (`collections`, `schemas`, `rules`, `migrations`, `functionsBuild`, `development`, `batchWrites`, `statementCache`, `log`, `on`):
 
 | Name | Type | Default | What it does |
 |---|---|---|---|

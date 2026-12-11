@@ -236,6 +236,10 @@ export interface ConnectOptions {
   log?: { level: LogLevel; recordData: boolean } | undefined;
   /** Development mode while opening: a failing migration function fails the move. */
   development: boolean;
+  /** About how many writes one batch of a move to a new schema version translates. */
+  batchWrites?: number | undefined;
+  /** How many prepared SQL statements the database keeps for reuse. */
+  statementCache?: number | undefined;
   /** Test databases: a clock the test sets, and a device id starting with `deviceByte`. */
   test?: { time: number; seed: number; deviceByte: number } | undefined;
   /** Encryption at rest, from `cairndb/encryption`. */

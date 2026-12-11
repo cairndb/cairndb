@@ -27,7 +27,7 @@ Size on disk, 100,000 records: 27.6 MB with one change per record, 69.8 MB with 
 - **Reads are close to plain SQLite** when an index serves the query: from 1.2 to 2.4 times its time, a few tens of microseconds.
 - **Writes cost 6 to 64 times more** than plain SQLite. Each one stores the change itself, updates the record and flushes a small file of **write numbers** (the numbers a device gives its own changes, kept apart from the database file) to disk. Most of a single write's cost is that flush (about 1.5 ms per insert here). A few milliseconds per write is fine for changes people make by hand; batch large loads into one transaction or a bulk write.
 - **Size grows with changes.** Every change is kept, whatever the `history` setting, because merging with another device may still need it. Removing changes no device can need comes with sync.
-- **A schema move or a migration computes every record again** while the database opens. Measured in memory, so without the disk: about 0.1 ms per record for a new field with a default, 0.3 ms per record for a migration step. 10,000 records take from 1.1 to 3.4 seconds.
+- **A schema move or a migration computes every record again** while the database opens. Measured in memory, so without the disk: about 0.1 ms per record for a new field with a default, 0.3 ms per record for a migration step. 10,000 records take from 1.1 to 3.4 seconds. The [`batchWrites`](core/database.md#options) option sets how many changes are translated and saved at a time.
 
 ## Tips
 

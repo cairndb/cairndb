@@ -51,6 +51,8 @@ export interface WasmOpenConfig {
   rules?: Record<string, RuleFunction> | undefined;
   functionsBuild?: string | undefined;
   development?: boolean | undefined;
+  batchWrites?: number | undefined;
+  statementCache?: number | undefined;
   log?: { level: LogLevel; recordData: boolean } | undefined;
   /** Told log entries and migration progress as they happen, even while opening. */
   notify?: ((event: EngineEvent) => void) | undefined;

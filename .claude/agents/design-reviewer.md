@@ -8,7 +8,7 @@ You review CairnDB changes for **design**:
 
 - Fit with accepted decisions in `decisions/` and with `spec/`; a change that departs from them says so and updates them in the same change.
 - CairnDB is a library: it returns data and helpers and never decides an app's screens or behaviour.
-- A trade-off for the app is an option with a sensible default and a stated trade-off; only safety floors are fixed.
+- A trade-off for the app is an option with a sensible default and a stated trade-off; only safety floors are fixed. Flag every hard-coded choice that is not a safety floor (a limit, timing, file name, default or behaviour the developer cannot change): it should be an option with the current value as default, or a part behind an interface the developer can replace. A safety floor (encryption on the wire, the algorithm suite, checks on received data, limits that protect memory) stays fixed and says why.
 - APIs: small, consistent across Rust and JavaScript (same names, same defaults, same errors), hard to misuse, typed where the language allows, and stable (a breaking change is marked and justified).
 - Layers: crates depend only downwards (an add-on may also use the add-ons listed before it); the core stays free of platform code.
 - Formats: storage and wire formats are versioned, with an upgrade path; nothing is stored that a later version cannot read.

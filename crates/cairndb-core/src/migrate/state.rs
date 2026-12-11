@@ -40,7 +40,7 @@ impl State {
             bad_steps: BTreeMap::new(),
             development: options.development,
             build: options.functions_build,
-            batch_writes: options.batch_writes.max(1),
+            batch_writes: options.batch_writes,
             progress: RefCell::new(options.on_progress),
             failures: RefCell::new(Vec::new()),
             reported: Cell::new(0),
@@ -51,6 +51,12 @@ impl State {
     /// Checks that every custom step of `chain` names a registered function, and runs every
     /// custom step's examples (`spec/migrations.md` sections 3.2 and 3.4).
     pub fn check(&mut self, chain: &Chain) -> Result<()> {
+        if self.batch_writes == 0 {
+            return err(
+                ErrorKind::InvalidValue,
+                "`batch_writes` must be at least 1: each batch translates at least one write",
+            );
+        }
         for name in self.functions.functions.keys() {
             check_name(name)?;
         }

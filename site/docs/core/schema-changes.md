@@ -87,6 +87,7 @@ Options of `createDatabase`:
 | `migrations` | object, or URL in browsers | none | The custom functions by name: in Node, an object of functions; in browsers, the URL of a module that exports `migrations`. |
 | `functionsBuild` | string | none | A version of your functions. Change it whenever a function changes: failed translations are tried again. |
 | `development` | boolean | `false` | A failing function stops opening. Never in release builds. |
+| `batchWrites` | whole number, at least 1 | `1000` | About how many changes one batch translates, each batch saved on its own. Lower it to use less memory and get `migrationProgress` more often; raise it to finish a large move sooner. |
 | `on.migrationProgress`, `on.migrationFailed` | functions | none | Listeners for the events sent while opening. |
 
 `db.addSchemaVersion(version)` moves an open database to the next version.

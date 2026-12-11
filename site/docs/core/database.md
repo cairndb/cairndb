@@ -75,6 +75,8 @@ The options of `createDatabase`:
 | `functionsBuild` | string | none | A version of your rules and migration functions. Change it whenever they change: opening with a new value tries failed migrations again. |
 | `requireIndex` | boolean | `false` | Queries with conditions or a sort fail with `noIndex` when no index serves them. See [Queries](queries.md#indexes). In browsers, for this tab's queries only. |
 | `development` | boolean | `false` | Development mode: warnings about slow queries, and a failing migration function stops the database from opening. Never in release builds. In browsers, the warnings are for this tab's queries, and the tab that holds the database decides what a failing migration function does. |
+| `batchWrites` | whole number, at least 1 | `1000` | When the database moves to a schema version with migration steps, about how many changes it translates in one batch. Lower it if a move uses too much memory or you want progress events more often; raise it to finish a large move sooner. In browsers, the tab that holds the database uses its own value. See [Schema changes](schema-changes.md). |
+| `statementCache` | whole number, 0 or more | `128` | How many database commands the database keeps ready to run again, so it does not prepare them anew on every read and write. Raise it if your app writes to many collections in turn; lower it to save memory. `0` keeps none, which makes every write slower. In browsers, the tab that holds the database uses its own value. |
 | `log` | object | none | A log callback. See [Events and logs](events-and-logs.md). |
 | `on` | object | none | Event listeners, connected before the database opens. See [Events and logs](events-and-logs.md). |
 

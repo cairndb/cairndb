@@ -53,8 +53,8 @@ pub(crate) fn forget(id: u32) {
 }
 
 /// The options of opening: the custom migration functions and merge rules (`migrations` and
-/// `rules`, objects of functions by name), `functionsBuild`, `development`, and progress
-/// through `notify`.
+/// `rules`, objects of functions by name), `functionsBuild`, `development`, `batchWrites`,
+/// `statementCache`, and progress through `notify`.
 pub(crate) fn open_options(id: u32, config: &JsValue) -> Result<OpenOptions, Error> {
     let mut migrations = Migrations::new();
     let given = get(config, "migrations");
@@ -86,7 +86,7 @@ pub(crate) fn open_options(id: u32, config: &JsValue) -> Result<OpenOptions, Err
             });
         }
     }
-    let options = OpenOptions::default()
+    let mut options = OpenOptions::default()
         .with_migrations(migrations)
         .with_rules(rules)
         .with_functions_build(
@@ -98,7 +98,28 @@ pub(crate) fn open_options(id: u32, config: &JsValue) -> Result<OpenOptions, Err
         .with_progress_handler(Box::new(move |progress: &MigrationProgress| {
             notify(id, &progress_event(progress));
         }));
+    // Left out, the core's own defaults stay.
+    if let Some(writes) = whole_number(config, "batchWrites", 1)? {
+        options = options.with_batch_writes(writes);
+    }
+    if let Some(statements) = whole_number(config, "statementCache", 0)? {
+        options = options.with_statement_cache(statements);
+    }
     with_encryption(options, config)
+}
+
+/// Reads the whole number `config` gives as `name`, if any: at least `least`, else
+/// `invalidValue`. The package checks it first; this keeps the binding safe on its own.
+fn whole_number(config: &JsValue, name: &str, least: u64) -> Result<Option<usize>, Error> {
+    let value = get(config, name);
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    let n = whole(&value, &format!("`{name}`"))?;
+    if n < least {
+        return Err(invalid(format!("`{name}` must be at least {least}")));
+    }
+    Ok(Some(usize::try_from(n).unwrap_or(usize::MAX)))
 }
 
 /// Adds encryption at rest to `options` when `config` has `encryption`.

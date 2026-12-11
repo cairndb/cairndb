@@ -75,6 +75,20 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput> 
    * database decides how a failing migration function is handled.
    */
   development?: boolean;
+  /**
+   * About how many changes one batch translates when the database moves to a schema version with
+   * migration steps, each batch saved on its own. A whole number, at least 1; default 1000.
+   * Smaller batches use less memory and report progress more often; larger ones finish sooner.
+   * In browsers the tab that holds the database uses its own value.
+   */
+  batchWrites?: number;
+  /**
+   * How many prepared SQL statements (database commands made ready to run again) the database
+   * keeps. A whole number, 0 or more; default 128. More helps an app that writes to many
+   * collections in turn; fewer saves memory. In browsers the tab that holds the database uses
+   * its own value.
+   */
+  statementCache?: number;
   /** A log callback (`spec/data-model.md` section 13). Without it, nothing is logged. */
   log?: LogOptions;
   /**
@@ -129,6 +143,8 @@ export async function openDatabase<const C extends CollectionsInput>(
       : typeof options.rules === "string"
         ? options.rules
         : undefined;
+  checkWholeNumber("batchWrites", options.batchWrites, 1);
+  checkWholeNumber("statementCache", options.statementCache, 0);
   const log = options.log;
   checkLogOptions(log);
   // The connector checks the name before it makes anything named after it.
@@ -143,6 +159,8 @@ export async function openDatabase<const C extends CollectionsInput>(
       functionsBuild: options.functionsBuild,
       log: log ? { level: log.level ?? "info", recordData: log.recordData ?? false } : undefined,
       development: options.development ?? false,
+      batchWrites: options.batchWrites,
+      statementCache: options.statementCache,
       test,
       encryption,
     })
@@ -165,6 +183,17 @@ export async function openDatabase<const C extends CollectionsInput>(
     throw error;
   }
   return db as unknown as Database<Shapes<C>>;
+}
+
+/** Refuses an option that is given but is not a whole number of at least `least`. */
+function checkWholeNumber(name: string, value: unknown, least: number): void {
+  if (value === undefined) return;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < least) {
+    throw new InvalidValueError(
+      "invalidValue",
+      `\`${name}\` must be a whole number of at least ${least}; got ${String(value)}`,
+    );
+  }
 }
 
 /** Deletes a database that is not open through `connector`. Used by each platform. */

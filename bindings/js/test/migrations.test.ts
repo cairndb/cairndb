@@ -121,6 +121,56 @@ describe("data migrations", { skip }, () => {
     await db.close();
   });
 
+  test("`batchWrites` sets how many writes one batch translates", async () => {
+    const counts: number[] = [];
+    for (const batchWrites of [undefined, 1]) {
+      const dir = tempDir();
+      const path = join(dir, "people.cairndb");
+      const deviceFolder = join(dir, "devices");
+      await filled(path, deviceFolder);
+      const progress: DatabaseEvents["migrationProgress"][] = [];
+      const db = await createDatabase({
+        name: "people",
+        path,
+        deviceFolder,
+        schemas: [v1, v2()],
+        migrations: functions,
+        ...(batchWrites === undefined ? {} : { batchWrites }),
+        on: { migrationProgress: (p) => progress.push(p) },
+      });
+      assert.equal((await db.collection("people").get("ada"))?.first, "Ada");
+      counts.push(progress.length);
+      await db.close();
+    }
+    // one write per batch reports after each of the two writes, the default after both
+    const [byDefault = 0, byOne = 0] = counts;
+    assert.ok(byOne > byDefault, counts.join());
+  });
+
+  test("`batchWrites` and `statementCache` refuse values that are not whole numbers", async () => {
+    for (const options of [
+      { batchWrites: 0 },
+      { batchWrites: 1.5 },
+      { statementCache: -1 },
+      { statementCache: Number.NaN },
+    ]) {
+      await assert.rejects(
+        createDatabase({ name: "people", storage: "memory", schemas: [v1], ...options }),
+        (error) => error instanceof CairnDBError && error.code === "invalidValue",
+        JSON.stringify(options),
+      );
+    }
+    const db = await createDatabase({
+      name: "people",
+      storage: "memory",
+      schemas: [v1],
+      statementCache: 0,
+    });
+    await db.collection("people").insert({ id: "ada", name: "Ada Lovelace", age: 36 });
+    assert.equal((await db.collection("people").get("ada"))?.age, 36n);
+    await db.close();
+  });
+
   test("the functions can come from a module, and a move on an open database runs them", async () => {
     const db = await createDatabase({
       name: "people",

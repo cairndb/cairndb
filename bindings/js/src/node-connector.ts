@@ -208,6 +208,8 @@ export const nodeConnector: Connector = {
         rules,
         migrations,
         functionsBuild: options.functionsBuild,
+        batchWrites: options.batchWrites,
+        statementCache: options.statementCache,
         log: options.log,
         encryption,
       },

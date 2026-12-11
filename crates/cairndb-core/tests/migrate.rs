@@ -305,6 +305,19 @@ fn a_failure_is_reported_once_and_a_retry_or_a_new_build_tries_again() {
 }
 
 #[test]
+fn batches_of_no_writes_are_refused() {
+    let path = file("no-batch");
+    fill(&path, &[("p1", "Ada", "Lovelace")]);
+    let options = OpenOptions::default()
+        .with_migrations(Migrations::new().with("app.join", join))
+        .with_batch_writes(0);
+    let e = open(Location::File(&path), &[v1(), v2_custom()], options).expect_err("fails");
+    assert_eq!(e.kind(), ErrorKind::InvalidValue);
+    assert!(e.to_string().contains("batch_writes"), "{e}");
+    remove(&path);
+}
+
+#[test]
 fn in_development_mode_a_failure_stops_the_move() {
     let path = file("development");
     fill(&path, &[("p1", "Ada", "Lovelace"), ("p2", "Bad", "Name")]);

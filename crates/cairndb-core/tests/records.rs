@@ -404,3 +404,33 @@ fn json_whole_numbers_beyond_64_bits_are_refused_not_rounded() {
     let query = Query::parse(r#"{"where": {"stock": 12.0}}"#).unwrap();
     assert_eq!(db.find("items", &query).unwrap().records.len(), 1);
 }
+
+#[test]
+fn the_statement_cache_size_does_not_change_results() {
+    use std::sync::Arc;
+
+    use cairndb_core::{Database, Location, OpenOptions, TestPlatform};
+
+    for statements in [0, 1, 512] {
+        let platform = Arc::new(TestPlatform::new(1_000, 1));
+        let mut db = Database::open_with(
+            Location::Memory,
+            "test",
+            &[support::shop::v1()],
+            Box::new(Arc::clone(&platform)),
+            OpenOptions::default().with_statement_cache(statements),
+        )
+        .unwrap();
+        for n in 0..20 {
+            db.insert(
+                "items",
+                &record(&json!({ "id": format!("r{n}"), "name": "Tea", "stock": n })),
+            )
+            .unwrap();
+            db.update("items", &format!("r{n}"), &record(&json!({ "price": 2.5 })))
+                .unwrap();
+        }
+        let query = Query::parse(r#"{ "where": { "price": 2.5 } }"#).unwrap();
+        assert_eq!(db.count("items", &query).unwrap(), 20, "{statements}");
+    }
+}

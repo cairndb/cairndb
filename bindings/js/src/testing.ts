@@ -38,6 +38,10 @@ export interface TestDatabaseOptions<C extends CollectionsInput> {
   functionsBuild?: string;
   /** Development mode, as `createDatabase` takes it. */
   development?: boolean;
+  /** As `createDatabase` takes it: 1 makes every change of a migration its own batch. */
+  batchWrites?: number;
+  /** As `createDatabase` takes it. */
+  statementCache?: number;
   /** A log callback, as `createDatabase` takes it. */
   log?: DatabaseOptions["log"];
   /** Event listeners connected before the database opens, as `createDatabase` takes them. */
@@ -63,6 +67,8 @@ export function openTestDatabase<const C extends CollectionsInput>(
       ...(options.migrations ? { migrations: options.migrations } : {}),
       ...(options.functionsBuild !== undefined ? { functionsBuild: options.functionsBuild } : {}),
       ...(options.development !== undefined ? { development: options.development } : {}),
+      ...(options.batchWrites !== undefined ? { batchWrites: options.batchWrites } : {}),
+      ...(options.statementCache !== undefined ? { statementCache: options.statementCache } : {}),
       ...(options.log ? { log: options.log } : {}),
       ...(options.on ? { on: options.on } : {}),
     },

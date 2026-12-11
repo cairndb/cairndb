@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::open::{STATEMENT_CACHE, set_exclusive};
+use super::open::set_exclusive;
 use super::path::sqlite_path;
 use crate::error::{Error, ErrorKind, Result};
 use crate::platform::Platform;
@@ -74,7 +74,12 @@ impl LayerSettings {
 /// locking, the reserved bytes, temporary storage in memory and no memory-mapped reads. A new
 /// file gets the page size and goes to WAL mode by way of an in-memory journal (5.7, step 2), so
 /// no journal file is ever made; an existing one must be in WAL mode with the page size given.
-pub(super) fn connect(path: &Path, settings: &LayerSettings) -> Result<Connection> {
+/// The connection keeps up to `statements` prepared statements for reuse.
+pub(super) fn connect(
+    path: &Path,
+    settings: &LayerSettings,
+    statements: usize,
+) -> Result<Connection> {
     let conn = Connection::open_with_flags_and_vfs(
         sqlite_path(path),
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -115,7 +120,7 @@ pub(super) fn connect(path: &Path, settings: &LayerSettings) -> Result<Connectio
             ));
         }
     }
-    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+    conn.set_prepared_statement_cache_capacity(statements);
     Ok(conn)
 }
 

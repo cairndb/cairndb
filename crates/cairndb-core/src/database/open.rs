@@ -21,9 +21,11 @@ use crate::schema::Schema;
 use crate::schema::chain::Chain;
 use crate::storage::{self, CREATE_TABLES};
 
-/// How many prepared statements a connection keeps for reuse: every statement of a write and
-/// of the common reads, for a few collections.
-pub(super) const STATEMENT_CACHE: usize = 128;
+/// How many prepared statements a connection keeps for reuse by default: every statement of a
+/// write and of the common reads, for a few collections. A write uses more statements than
+/// rusqlite's own default of 16 holds; with that, statements would be prepared again on every
+/// write.
+const DEFAULT_STATEMENT_CACHE: usize = 128;
 
 /// Settings for opening a database ([`Database::open_with`]). Build them with
 /// [`OpenOptions::default`] and the `with_*` methods.
@@ -43,7 +45,8 @@ pub struct OpenOptions {
     /// (`spec/migrations.md` section 5.2).
     pub on_progress: Option<Box<ProgressHandler>>,
     /// About how many writes one batch translates, each batch in its own SQLite transaction,
-    /// before the move's last transaction. At least 1.
+    /// before the move's last transaction. 1000 by default; 0 is refused when the database
+    /// opens (`invalidValue`).
     pub batch_writes: usize,
     /// The custom merge rules, in place before the database computes anything while it opens
     /// (a migration step that reads a field merged by one sees its result, not `keepBoth`).
@@ -53,6 +56,10 @@ pub struct OpenOptions {
     /// A layer the database's files go through: the facade's encryption at rest. None by
     /// default. A database in memory takes none.
     pub file_layer: Option<Box<dyn FileLayer>>,
+    /// How many prepared SQL statements the connection keeps for reuse: 128 by default. More
+    /// helps an app that writes to many collections in turn; fewer saves memory. 0 keeps none,
+    /// so every statement is prepared again each time it runs.
+    pub statement_cache: usize,
 }
 
 impl Default for OpenOptions {
@@ -65,6 +72,7 @@ impl Default for OpenOptions {
             batch_writes: 1000,
             rules: Rules::new(),
             file_layer: None,
+            statement_cache: DEFAULT_STATEMENT_CACHE,
         }
     }
 }
@@ -118,6 +126,13 @@ impl OpenOptions {
         self.batch_writes = writes;
         self
     }
+
+    /// Sets how many prepared SQL statements the connection keeps for reuse.
+    #[must_use]
+    pub fn with_statement_cache(mut self, statements: usize) -> Self {
+        self.statement_cache = statements;
+        self
+    }
 }
 
 impl std::fmt::Debug for OpenOptions {
@@ -129,6 +144,7 @@ impl std::fmt::Debug for OpenOptions {
             .field("batch_writes", &self.batch_writes)
             .field("rules", &self.rules)
             .field("file_layer", &self.file_layer.is_some())
+            .field("statement_cache", &self.statement_cache)
             .finish_non_exhaustive()
     }
 }
@@ -194,7 +210,8 @@ impl Database {
     /// - `invalidValue` if a rule in `options` has a name that is not a valid rule name;
     /// - `migrationFailed` in development mode, if a migration function fails while the
     ///   database moves to a new version. It then stays on the version it had;
-    /// - `invalidValue` if `options` has a file layer and `location` is in memory;
+    /// - `invalidValue` if `options` has a file layer and `location` is in memory, or its
+    ///   `batch_writes` is 0;
     /// - any error of the file layer.
     pub fn open_with(
         location: Location<'_>,
@@ -224,10 +241,10 @@ impl Database {
                     // An encrypted file is not SQLite to anyone without its key: the layer
                     // checks it, page by page.
                     let settings = layer.prepare(path, platform.as_ref())?;
-                    layer::connect(path, &settings)?
+                    layer::connect(path, &settings, options.statement_cache)?
                 } else {
                     check_file_is_cairndb(path)?;
-                    connect(location)?
+                    connect(location, options.statement_cache)?
                 }
             }
             Location::Memory if layer.is_some() => {
@@ -236,7 +253,7 @@ impl Database {
                     "a database in memory has no files for a file layer to go through",
                 );
             }
-            Location::Memory => connect(location)?,
+            Location::Memory => connect(location, options.statement_cache)?,
         };
         let exists = check_is_cairndb(&conn)?;
         if let Some(layer) = &mut layer {
@@ -320,8 +337,9 @@ impl Database {
     }
 }
 
-/// Opens a SQLite connection to `location` with the settings every database uses.
-pub(super) fn connect(location: Location<'_>) -> Result<Connection> {
+/// Opens a SQLite connection to `location` with the settings every database uses, keeping up to
+/// `statements` prepared statements for reuse.
+pub(super) fn connect(location: Location<'_>, statements: usize) -> Result<Connection> {
     let conn = match location {
         Location::Memory => Connection::open_in_memory()?,
         Location::File(path) => open_file(
@@ -335,9 +353,7 @@ pub(super) fn connect(location: Location<'_>) -> Result<Connection> {
     // SQLite's temporary tables (for `IN (SELECT ...)`, sorting and the like) are small
     // here; in memory they cost a few microseconds, in a file tens.
     conn.execute_batch("PRAGMA temp_store = MEMORY")?;
-    // A write uses more statements than rusqlite's default cache of 16 holds; with it,
-    // statements would be prepared again on every write.
-    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+    conn.set_prepared_statement_cache_capacity(statements);
     Ok(conn)
 }
 

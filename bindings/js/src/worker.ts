@@ -540,6 +540,8 @@ async function lead(): Promise<void> {
       rules,
       migrations,
       functionsBuild: options.functionsBuild,
+      batchWrites: options.batchWrites,
+      statementCache: options.statementCache,
       log: options.log,
       encryption,
     },
