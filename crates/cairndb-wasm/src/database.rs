@@ -14,8 +14,9 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use cairndb::{
-    CustomInput, Database, Error, ErrorKind, LiveEvent, LiveQuery, Location, MigrationProgress,
-    Migrations, OpenOptions, QueryOptions, Rules, Schema, SlowQuery, TestPlatform, Value,
+    Checkpoint, CustomInput, Database, Durability, Error, ErrorKind, LiveEvent, LiveQuery,
+    Location, MigrationProgress, Migrations, OpenOptions, QueryOptions, Rules, Schema, SlowQuery,
+    TestPlatform, Value,
 };
 use js_sys::{Function, Object};
 use serde_json::Value as JsonValue;
@@ -54,7 +55,8 @@ pub(crate) fn forget(id: u32) {
 
 /// The options of opening: the custom migration functions and merge rules (`migrations` and
 /// `rules`, objects of functions by name), `functionsBuild`, `development`, `batchWrites`,
-/// `statementCache`, and progress through `notify`.
+/// `statementCache`, the SQLite settings (`durability`, `checkpoint`, `cacheSize`,
+/// `pageSize`), and progress through `notify`.
 pub(crate) fn open_options(id: u32, config: &JsValue) -> Result<OpenOptions, Error> {
     let mut migrations = Migrations::new();
     let given = get(config, "migrations");
@@ -105,7 +107,57 @@ pub(crate) fn open_options(id: u32, config: &JsValue) -> Result<OpenOptions, Err
     if let Some(statements) = whole_number(config, "statementCache", 0)? {
         options = options.with_statement_cache(statements);
     }
+    let options = with_file_settings(options, config)?;
     with_encryption(options, config)
+}
+
+/// Adds the SQLite settings `config` gives to `options`: `durability` (`"full"` or
+/// `"normal"`), `checkpoint` (`{ pages, sizeLimit }`), `cacheSize` (KiB) and `pageSize`. The
+/// core checks their ranges.
+fn with_file_settings(mut options: OpenOptions, config: &JsValue) -> Result<OpenOptions, Error> {
+    let durability = get(config, "durability");
+    if !durability.is_undefined() && !durability.is_null() {
+        options = options.with_durability(match durability.as_string().as_deref() {
+            Some("full") => Durability::Full,
+            Some("normal") => Durability::Normal,
+            _ => return Err(invalid("`durability` must be \"full\" or \"normal\"")),
+        });
+    }
+    let checkpoint = get(config, "checkpoint");
+    if !checkpoint.is_undefined() && !checkpoint.is_null() {
+        if !checkpoint.is_object() {
+            return Err(invalid("`checkpoint` must be an object"));
+        }
+        let pages = whole_u32(&checkpoint, "checkpoint.pages", "pages")?
+            .unwrap_or(Checkpoint::DEFAULT.pages);
+        let limit = get(&checkpoint, "sizeLimit");
+        let size_limit = if limit.is_undefined() || limit.is_null() {
+            None
+        } else {
+            Some(whole(&limit, "`checkpoint.sizeLimit`")?)
+        };
+        options = options.with_checkpoint(Checkpoint::new(pages, size_limit));
+    }
+    if let Some(kib) = whole_u32(config, "cacheSize", "cacheSize")? {
+        options = options.with_cache_size(kib);
+    }
+    if let Some(bytes) = whole_u32(config, "pageSize", "pageSize")? {
+        options = options.with_page_size(bytes);
+    }
+    Ok(options)
+}
+
+/// Reads the whole number `object` gives as `key`, if any, as a `u32`; else `invalidValue`
+/// naming `name`.
+fn whole_u32(object: &JsValue, name: &str, key: &str) -> Result<Option<u32>, Error> {
+    let value = get(object, key);
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    let n = whole(&value, &format!("`{name}`"))?;
+    u32::try_from(n)
+        .map(Some)
+        .map_err(|_| invalid(format!("`{name}` must be at most {}", u32::MAX)))
 }
 
 /// Reads the whole number `config` gives as `name`, if any: at least `least`, else

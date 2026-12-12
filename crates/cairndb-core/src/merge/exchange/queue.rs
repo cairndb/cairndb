@@ -143,6 +143,36 @@ mod tests {
     }
 
     #[test]
+    fn a_database_opened_with_durability_normal_takes_nothing_in() {
+        use crate::database::{Durability, OpenOptions};
+        use crate::error::ErrorKind;
+
+        let mut sender = open(1);
+        let mut values = BTreeMap::new();
+        values.insert("id".to_owned(), Value::String("a".to_owned()));
+        sender.insert("items", &values).expect("inserts");
+        let entries = sender.entries_since(&BTreeMap::new()).expect("entries");
+
+        let schema = Schema::parse(
+            r#"{"version": 1, "collections": {"items": {"primaryKey": "id",
+                "fields": {"id": {"type": "string"}}}}}"#,
+        )
+        .expect("schema");
+        let platform = TestPlatform::new(1000, 2).with_device_byte(2);
+        let mut receiver = Database::open_with(
+            Location::Memory,
+            "test",
+            &[schema],
+            Box::new(platform),
+            OpenOptions::default().with_durability(Durability::Normal),
+        )
+        .expect("opens");
+        let error = receiver.apply(&entries).expect_err("refused");
+        assert_eq!(error.kind(), ErrorKind::InvalidValue);
+        assert!(receiver.get("items", "a").expect("reads").is_none());
+    }
+
+    #[test]
     fn a_chain_of_devices_sent_backwards_is_taken_in_with_one_try_per_entry() {
         // Each device takes in everything before it, then writes: each entry saw all the
         // devices before it, and the last saw them all. Their ids fall as the chain grows, so

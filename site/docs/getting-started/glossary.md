@@ -74,6 +74,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **OPFS.** The origin private file system: storage a browser gives each site, where CairnDB keeps its databases in browsers.
 
+**Page.** Of a database file: one of the blocks of the same size (4096 bytes by default) the file is made of. Not the same as a page of query results (see *cursor*).
+
 **Provisional value.** The value a field in conflict shows until the conflict is resolved: the later of the competing values.
 
 **Query.** A description of the records you want from one collection: conditions, an order, how many.
@@ -107,5 +109,7 @@ The words these pages use, each in one sentence. Every page uses them in these s
 **Worker.** A browser thread apart from the page, where CairnDB runs the database so the page stays responsive.
 
 **Write.** A method call that changes data (`insert`, `update`, `delete`, `add` and so on), and the change it stores.
+
+**Write-ahead log.** A file beside the database file (`<path>-wal` in Node) where recent changes go first; the database copies them into its file from time to time.
 
 **Write numbers.** The numbers a device gives its own changes, one after another. A small record of them is kept apart from the database file, so a copied file is never taken for the same device.

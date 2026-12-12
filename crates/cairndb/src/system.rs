@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairndb_core::{DeviceId, Error, ErrorKind, Logger, Platform, Result};
 
@@ -14,12 +14,18 @@ use cairndb_core::{DeviceId, Error, ErrorKind, Logger, Platform, Result};
 /// id in `folder`. Choose a folder that is **not** copied, synced or backed up together with the
 /// database files, such as a per-machine application data folder: if it travelled with them, a
 /// copied database could not notice it was copied. Each record has a lock file beside it, so
-/// that copies of one database open in several processes update it one at a time.
+/// that copies of one database open in several processes update it one at a time. A write
+/// waits for that lock with no limit, unless [`SystemPlatform::with_lock_wait`] sets one.
 #[derive(Clone, Debug)]
 pub struct SystemPlatform {
     folder: PathBuf,
     logger: Option<Arc<Logger>>,
+    lock_wait: Option<Duration>,
 }
+
+/// How long a wait for a record's lock sleeps between tries: far below any useful lock wait, and
+/// a try costs one system call, so it is not worth an option.
+const LOCK_RETRY: Duration = Duration::from_millis(5);
 
 impl SystemPlatform {
     /// A platform keeping its write-number records in `folder`, which is created if missing.
@@ -33,7 +39,19 @@ impl SystemPlatform {
         Ok(Self {
             folder,
             logger: None,
+            lock_wait: None,
         })
+    }
+
+    /// Sets how long a write (or taking a new device id) waits for the lock of its write-number
+    /// record while another process, with a copy of the same database open, holds it. After that
+    /// the write fails with `databaseLocked` and nothing of it is kept. No limit by default; a
+    /// zero wait fails at once, and a wait too long to count is no limit. Native only: in
+    /// JavaScript the record is held by one process or Worker and is never waited for.
+    #[must_use]
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = Some(wait);
+        self
     }
 
     /// Sends the core's log entries to `logger`.
@@ -68,6 +86,39 @@ fn remove(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(storage(path, &e)),
+    }
+}
+
+impl SystemPlatform {
+    /// Takes the exclusive lock of `lock` (the file at `path`), waiting at most the lock wait
+    /// if one is set.
+    fn take_lock(&self, lock: &std::fs::File, path: &Path) -> Result<()> {
+        let Some(wait) = self.lock_wait else {
+            return lock.lock().map_err(|e| storage(path, &e));
+        };
+        let Some(deadline) = Instant::now().checked_add(wait) else {
+            return lock.lock().map_err(|e| storage(path, &e));
+        };
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(storage(path, &e)),
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::new(
+                    ErrorKind::DatabaseLocked,
+                    format!(
+                        "{}: another process held the write-number record's lock for longer \
+                         than the lock wait ({} ms)",
+                        path.display(),
+                        wait.as_millis()
+                    ),
+                ));
+            }
+            std::thread::sleep(LOCK_RETRY.min(deadline - now));
+        }
     }
 }
 
@@ -110,11 +161,9 @@ impl Platform for SystemPlatform {
         // On Windows the rename can fail while another process has the record open for
         // reading; the write then fails with `storage` and the transaction is rolled back.
         std::fs::rename(&temporary, &path).map_err(|e| storage(&path, &e))?;
-        #[cfg(unix)]
-        std::fs::File::open(&self.folder)
-            .and_then(|folder| folder.sync_all())
-            .map_err(|e| storage(&self.folder, &e))?;
-        Ok(())
+        // The rename too, on every system, so the record is on the disk before the commit
+        // whatever the database's durability (`spec/storage.md` section 4.5).
+        sync_folder(&path)
     }
 
     fn compare_and_set_write_number(
@@ -132,7 +181,7 @@ impl Platform for SystemPlatform {
             .write(true)
             .open(&path)
             .map_err(|e| storage(&path, &e))?;
-        lock.lock().map_err(|e| storage(&path, &e))?;
+        self.take_lock(&lock, &path)?;
         if self.load_write_number(device)? != Some(expected) {
             return Ok(false);
         }
@@ -309,6 +358,45 @@ mod tests {
             std::os::unix::fs::symlink(folder.join("nowhere"), folder.join("link")).unwrap();
             assert!(platform.file_exists(&folder.join("link")).unwrap());
         }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_write_waits_for_the_record_lock_no_longer_than_the_lock_wait() {
+        let folder =
+            std::env::temp_dir().join(format!("cairndb-system-lock-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let device = [7; 16];
+        let platform = SystemPlatform::new(&folder)
+            .unwrap()
+            .with_lock_wait(Duration::from_millis(50));
+        platform.store_write_number(&device, 1).unwrap();
+        // Another process holding the lock, as a copy of the database open elsewhere would.
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(platform.file(&device).with_extension("lock"))
+            .unwrap();
+        held.lock().unwrap();
+        let started = Instant::now();
+        let error = platform
+            .compare_and_set_write_number(&device, 1, 2)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DatabaseLocked, "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(platform.load_write_number(&device).unwrap(), Some(1));
+        // Once the lock is free, the write goes through.
+        drop(held);
+        assert!(
+            platform
+                .compare_and_set_write_number(&device, 1, 2)
+                .unwrap()
+        );
+        assert_eq!(platform.load_write_number(&device).unwrap(), Some(2));
+        // A wait too long to count is no limit, not a panic.
+        let forever = platform.with_lock_wait(Duration::MAX);
+        assert!(forever.compare_and_set_write_number(&device, 2, 3).unwrap());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

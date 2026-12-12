@@ -240,6 +240,14 @@ export interface ConnectOptions {
   batchWrites?: number | undefined;
   /** How many prepared SQL statements the database keeps for reuse. */
   statementCache?: number | undefined;
+  /** SQLite settings: `"full"` or `"normal"`. */
+  durability?: "full" | "normal" | undefined;
+  /** When the write-ahead log is copied back into the file. */
+  checkpoint?: { pages?: number | undefined; sizeLimit?: number | undefined } | undefined;
+  /** The page cache in KiB. */
+  cacheSize?: number | undefined;
+  /** The page size of a new file. */
+  pageSize?: number | undefined;
   /** Test databases: a clock the test sets, and a device id starting with `deviceByte`. */
   test?: { time: number; seed: number; deviceByte: number } | undefined;
   /** Encryption at rest, from `cairndb/encryption`. */

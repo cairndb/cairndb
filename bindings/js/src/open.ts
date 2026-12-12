@@ -89,6 +89,39 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput> 
    * its own value.
    */
   statementCache?: number;
+  /**
+   * How durable a saved change is. `"full"` (default): every change is on the disk before the
+   * call that saves it returns. `"normal"`: the database file no longer waits for the disk at each
+   * save (the small write-number record still does), but a power cut or a crash of the operating
+   * system may lose the changes since the last checkpoint (see `checkpoint`; with `pages: 0`,
+   * since the database opened), never damage the file. In Node a crash of the app alone
+   * loses nothing; in browsers a crash of the browser may count as a power cut. If changes of this
+   * device were lost, the database takes a new device id when it opens; lost changes to local-only
+   * collections keep the id, and their write ids are given again to later changes. Sync (planned) will need `"full"`. Not used
+   * for a database in memory. In browsers the tab that holds the database uses its own value.
+   */
+  durability?: Durability;
+  /**
+   * When the database copies its log of recent changes (the write-ahead log) back into its file.
+   * `pages`: once the log holds about this many pages, default 1000; 0 copies it back only when
+   * the database closes, so the log grows until then. `sizeLimit`: the size in bytes the log
+   * file is cut back to after each copy, default none (it stays at the largest size it reached).
+   * In browsers the tab that holds the database uses its own value.
+   */
+  checkpoint?: CheckpointOptions;
+  /**
+   * The memory, in KiB, the database keeps for pages of its file it has read. A whole number,
+   * 0 or more; default 2000 (about 2 MB). More helps reads over large collections; less saves
+   * memory. In browsers the tab that holds the database uses its own value.
+   */
+  cacheSize?: number;
+  /**
+   * The page size of a new database file, in bytes: a power of two from 512 to 65536 (1024 or
+   * more when encrypted, even for a database that exists), default 4096. Larger pages suit large
+   * records; smaller ones suit small records changed one at a time. A database that already exists
+   * keeps its own page size, whatever this says.
+   */
+  pageSize?: number;
   /** A log callback (`spec/data-model.md` section 13). Without it, nothing is logged. */
   log?: LogOptions;
   /**
@@ -104,6 +137,17 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput> 
    * {@link Database.on} adds more later.
    */
   on?: { [K in keyof DatabaseEvents]?: (event: DatabaseEvents[K]) => void };
+}
+
+/** How durable a saved change is: see {@link DatabaseOptions.durability}. */
+export type Durability = "full" | "normal";
+
+/** When the database copies its write-ahead log back into its file: see {@link DatabaseOptions.checkpoint}. */
+export interface CheckpointOptions {
+  /** Copy the log back once it holds about this many pages. 0 or more; default 1000. */
+  pages?: number;
+  /** The size in bytes the log is cut back to after each copy. 0 or more; default none. */
+  sizeLimit?: number;
 }
 
 /** Options of `deleteDatabase`: the database's location, as `createDatabase` takes it. */
@@ -145,6 +189,13 @@ export async function openDatabase<const C extends CollectionsInput>(
         : undefined;
   checkWholeNumber("batchWrites", options.batchWrites, 1);
   checkWholeNumber("statementCache", options.statementCache, 0);
+  checkFileSettings(options);
+  if (encryption && options.pageSize !== undefined && options.pageSize < 1024) {
+    throw new InvalidValueError(
+      "invalidValue",
+      `\`pageSize\` of an encrypted database must be at least 1024; got ${options.pageSize}`,
+    );
+  }
   const log = options.log;
   checkLogOptions(log);
   // The connector checks the name before it makes anything named after it.
@@ -161,6 +212,10 @@ export async function openDatabase<const C extends CollectionsInput>(
       development: options.development ?? false,
       batchWrites: options.batchWrites,
       statementCache: options.statementCache,
+      durability: options.durability,
+      checkpoint: options.checkpoint,
+      cacheSize: options.cacheSize,
+      pageSize: options.pageSize,
       test,
       encryption,
     })
@@ -185,13 +240,55 @@ export async function openDatabase<const C extends CollectionsInput>(
   return db as unknown as Database<Shapes<C>>;
 }
 
-/** Refuses an option that is given but is not a whole number of at least `least`. */
-function checkWholeNumber(name: string, value: unknown, least: number): void {
+/** Refuses an option that is given but is not a whole number from `least` to `most`. */
+function checkWholeNumber(
+  name: string,
+  value: unknown,
+  least: number,
+  most = Number.MAX_SAFE_INTEGER,
+): void {
   if (value === undefined) return;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < least) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < least || value > most) {
+    const range =
+      most === Number.MAX_SAFE_INTEGER ? `at least ${least}` : `from ${least} to ${most}`;
     throw new InvalidValueError(
       "invalidValue",
-      `\`${name}\` must be a whole number of at least ${least}; got ${String(value)}`,
+      `\`${name}\` must be a whole number ${range}; got ${String(value)}`,
+    );
+  }
+}
+
+/** The largest value SQLite takes for a page count or a cache size. */
+const MAX_INT32 = 2 ** 31 - 1;
+
+/** Refuses `durability`, `checkpoint`, `cacheSize` or `pageSize` given with a wrong value. */
+function checkFileSettings(options: DatabaseOptions): void {
+  const { durability, checkpoint, pageSize } = options;
+  if (durability !== undefined && durability !== "full" && durability !== "normal") {
+    throw new InvalidValueError(
+      "invalidValue",
+      `\`durability\` must be "full" or "normal"; got ${String(durability)}`,
+    );
+  }
+  if (checkpoint !== undefined) {
+    if (typeof checkpoint !== "object" || checkpoint === null) {
+      throw new InvalidValueError("invalidValue", "`checkpoint` must be an object");
+    }
+    checkWholeNumber("checkpoint.pages", checkpoint.pages, 0, MAX_INT32);
+    checkWholeNumber("checkpoint.sizeLimit", checkpoint.sizeLimit, 0);
+  }
+  checkWholeNumber("cacheSize", options.cacheSize, 0, MAX_INT32);
+  if (
+    pageSize !== undefined &&
+    (typeof pageSize !== "number" ||
+      !Number.isSafeInteger(pageSize) ||
+      pageSize < 512 ||
+      pageSize > 65536 ||
+      (pageSize & (pageSize - 1)) !== 0)
+  ) {
+    throw new InvalidValueError(
+      "invalidValue",
+      `\`pageSize\` must be a power of two from 512 to 65536; got ${String(pageSize)}`,
     );
   }
 }

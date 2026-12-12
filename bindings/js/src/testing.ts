@@ -42,6 +42,10 @@ export interface TestDatabaseOptions<C extends CollectionsInput> {
   batchWrites?: number;
   /** As `createDatabase` takes it. */
   statementCache?: number;
+  /** As `createDatabase` takes it. */
+  cacheSize?: number;
+  /** As `createDatabase` takes it. */
+  pageSize?: number;
   /** A log callback, as `createDatabase` takes it. */
   log?: DatabaseOptions["log"];
   /** Event listeners connected before the database opens, as `createDatabase` takes them. */
@@ -69,6 +73,8 @@ export function openTestDatabase<const C extends CollectionsInput>(
       ...(options.development !== undefined ? { development: options.development } : {}),
       ...(options.batchWrites !== undefined ? { batchWrites: options.batchWrites } : {}),
       ...(options.statementCache !== undefined ? { statementCache: options.statementCache } : {}),
+      ...(options.cacheSize !== undefined ? { cacheSize: options.cacheSize } : {}),
+      ...(options.pageSize !== undefined ? { pageSize: options.pageSize } : {}),
       ...(options.log ? { log: options.log } : {}),
       ...(options.on ? { on: options.on } : {}),
     },

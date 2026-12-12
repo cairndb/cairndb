@@ -116,6 +116,10 @@ impl WebPlatform {
             .map_err(|e| sqlite(&e))?;
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
             .map_err(|e| sqlite(&e))?;
+        // On the disk before the database's commit, whatever its `durability`
+        // (`spec/storage.md` section 4.5).
+        conn.execute_batch("PRAGMA synchronous = FULL")
+            .map_err(|e| sqlite(&e))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS write_numbers (
                  device BLOB PRIMARY KEY, number INTEGER NOT NULL) STRICT;

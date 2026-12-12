@@ -16,8 +16,9 @@ use cairndb_crypto::{
 
 use super::{NewFile, Way};
 
-/// The page size of a new encrypted database.
-pub(super) const NEW_PAGE_SIZE: u32 = 4096;
+/// The smallest page size of a new encrypted database: SQLite needs 480 bytes of each page
+/// besides the 40 reserved for sealing, and page sizes are powers of two.
+pub(super) const MIN_PAGE_SIZE: u32 = 1024;
 
 /// The platform's secure random source, for the cryptography crate.
 pub(super) struct PlatformRandom<'a>(pub &'a dyn Platform);
@@ -50,6 +51,16 @@ pub(super) fn create(
     new_file: Option<&NewFile>,
     page_size: u32,
 ) -> Result<UnlockedKeyFile> {
+    // Every new encrypted file comes here, the copy that turns encryption on included.
+    if page_size < MIN_PAGE_SIZE {
+        return Err(Error::new(
+            ErrorKind::InvalidValue,
+            format!(
+                "an encrypted database needs pages of at least {MIN_PAGE_SIZE} bytes; this one's \
+                 are {page_size}"
+            ),
+        ));
+    }
     let random = PlatformRandom(platform);
     let file_key = match ways.iter().find_map(|way| match way {
         Way::FileKey(key) => Some(key.clone()),

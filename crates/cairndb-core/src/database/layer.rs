@@ -19,12 +19,21 @@ use crate::platform::Platform;
 /// [`OpenOptions::with_file_layer`]: super::OpenOptions::with_file_layer
 pub trait FileLayer: Send {
     /// Makes the layer ready for the database file at `path`, before SQLite opens it, and
-    /// returns how SQLite opens it. Encryption reads or creates the key file here.
+    /// returns how SQLite opens it. Encryption reads or creates the key file here. A new file
+    /// gets `page_size` (the app's [`OpenOptions::with_page_size`], checked to be a power of
+    /// two from 512 to 65,536); an existing one keeps its own.
+    ///
+    /// [`OpenOptions::with_page_size`]: super::OpenOptions::with_page_size
     ///
     /// # Errors
     ///
     /// Any error of the layer; the database is not opened.
-    fn prepare(&mut self, path: &Path, platform: &dyn Platform) -> Result<LayerSettings>;
+    fn prepare(
+        &mut self,
+        path: &Path,
+        platform: &dyn Platform,
+        page_size: u32,
+    ) -> Result<LayerSettings>;
 
     /// Called once the database file is open and this connection holds SQLite's exclusive lock
     /// on it, before the core reads anything else: no other connection, in this process or

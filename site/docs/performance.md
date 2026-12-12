@@ -35,6 +35,7 @@ Size on disk, 100,000 records: 27.6 MB with one change per record, 69.8 MB with 
 - **Group writes** that belong together into one [transaction](core/transactions.md) or bulk write: one flush instead of many, and one live query update.
 - **Stop live queries** that are no longer shown.
 - **Use cursors** (`after`), not `skip`, to page through long lists.
+- **Trade safety for speed only where you can.** With [`durability: "normal"`](core/database.md#options), the database file no longer waits for the disk at each save, so a power cut may lose the changes since the database last copied its write-ahead log into its file (with `checkpoint.pages` 0, every change since it opened). The write-number flush above stays, so a single write keeps most of its cost; a transaction with many writes gains more. It suits data you can get again. [`cacheSize`](core/database.md#options) and [`checkpoint`](core/database.md#options) trade memory and disk space against speed; this page's numbers use their defaults.
 
 ## Limits
 

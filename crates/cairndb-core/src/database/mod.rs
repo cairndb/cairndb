@@ -2,6 +2,7 @@
 //! (`spec/storage.md` sections 4, 7 and 10).
 //!
 //! - [`open`]: opening and creating a database, with its options, and closing it.
+//! - [`settings`]: the SQLite settings an app chooses: durability, checkpoints, cache, page size.
 //! - [`path`]: database paths as SQLite is given them: file paths, never URIs.
 //! - [`probe`]: telling a CairnDB database from another file before opening or deleting it.
 //! - [`meta`]: the settings in `cairn_meta`.
@@ -23,6 +24,7 @@ mod open;
 mod path;
 mod probe;
 mod read;
+mod settings;
 mod swap;
 
 use std::cell::RefCell;
@@ -43,6 +45,7 @@ use local_id::LocalDevice;
 pub use layer::{FileLayer, LayerSettings};
 pub(crate) use meta::{meta_i64, set_meta, write_number_to_i64};
 pub use open::OpenOptions;
+pub use settings::{Checkpoint, Durability};
 pub use swap::FileChange;
 
 /// Where a database is stored.
@@ -90,6 +93,8 @@ pub struct Database {
     pub(crate) path: Option<PathBuf>,
     /// The device id of local-only collections (`spec/storage.md` section 4.7).
     pub(crate) local: LocalDevice,
+    /// How durable a commit is, as the app opened it.
+    pub(crate) durability: Durability,
     /// How many local edits took the shortcut of `spec/storage.md` section 9.1, for tests.
     #[cfg(test)]
     pub(crate) local_edits: std::cell::Cell<u64>,
@@ -164,6 +169,13 @@ impl Database {
     #[must_use]
     pub fn device_id(&self) -> DeviceId {
         self.device
+    }
+
+    /// How durable a commit is, as the database was opened. Sync needs
+    /// [`Durability::Full`] (`spec/storage.md` section 4.5).
+    #[must_use]
+    pub fn durability(&self) -> Durability {
+        self.durability
     }
 
     /// The schema version the database runs.

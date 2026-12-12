@@ -53,6 +53,10 @@ export interface WasmOpenConfig {
   development?: boolean | undefined;
   batchWrites?: number | undefined;
   statementCache?: number | undefined;
+  durability?: "full" | "normal" | undefined;
+  checkpoint?: { pages?: number | undefined; sizeLimit?: number | undefined } | undefined;
+  cacheSize?: number | undefined;
+  pageSize?: number | undefined;
   log?: { level: LogLevel; recordData: boolean } | undefined;
   /** Told log entries and migration progress as they happen, even while opening. */
   notify?: ((event: EngineEvent) => void) | undefined;

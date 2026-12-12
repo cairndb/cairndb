@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::entry::{Received, decode};
 use super::queue::Queue;
 use super::{ApplyReport, Entry, encoding};
-use crate::database::{Database, set_meta};
+use crate::database::{Database, Durability, set_meta};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::merge::clock::{self, WallCache};
 use crate::schema::chain::CollectionId;
@@ -38,6 +38,11 @@ impl Database {
     ///
     /// # Errors
     ///
+    /// `invalidValue` if the database was opened with [`Durability::Normal`]: a power cut
+    /// could lose received transactions while the device keeps its id, so a database that
+    /// takes in other devices' transactions must be opened with [`Durability::Full`]
+    /// (`spec/storage.md` section 4.5). Nothing is taken in.
+    ///
     /// `storage` or `storageFull` if SQLite or the platform fails. The entries taken in before
     /// the failure stay stored, unless SQLite itself rolled the whole transaction back (as it
     /// may when the storage is full): then none of them is. Either way, sending the same
@@ -46,6 +51,13 @@ impl Database {
     ///
     /// Live queries get at most one update for the whole call, after the entries are in.
     pub fn apply(&mut self, entries: &[Entry]) -> Result<ApplyReport> {
+        if self.durability == Durability::Normal {
+            return err(
+                ErrorKind::InvalidValue,
+                "a database opened with durability normal cannot take in other devices' \
+                 transactions: open it with durability full",
+            );
+        }
         let report = self.apply_entries(entries);
         if let Ok(report) = &report {
             self.log_apply(report);

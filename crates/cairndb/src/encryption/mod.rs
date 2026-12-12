@@ -347,12 +347,13 @@ impl Encryption {
     }
 
     /// Reads the key file of the database file at `path` and unlocks it, creating both when
-    /// there is no database yet (sections 5.2 and 5.7).
+    /// there is no database yet (sections 5.2 and 5.7), a new one for pages of `page_size`.
     fn unlock_or_create(
         &self,
         path: &Path,
         platform: &dyn Platform,
         key_path: &Path,
+        page_size: u32,
     ) -> Result<cairndb_crypto::UnlockedKeyFile> {
         let no_database = platform
             .read_file(path, 1)?
@@ -364,7 +365,7 @@ impl Encryption {
                 &self.ways,
                 self.passphrase_cost,
                 self.new_file.as_ref(),
-                key_file::NEW_PAGE_SIZE,
+                page_size,
             )
         };
         let unlocked = match key_file::read(platform, key_path) {
@@ -397,7 +398,12 @@ impl std::fmt::Debug for Encryption {
 }
 
 impl FileLayer for Encryption {
-    fn prepare(&mut self, path: &Path, platform: &dyn Platform) -> Result<LayerSettings> {
+    fn prepare(
+        &mut self,
+        path: &Path,
+        platform: &dyn Platform,
+        page_size: u32,
+    ) -> Result<LayerSettings> {
         if self.open.is_some() {
             return Err(Error::new(
                 ErrorKind::InvalidValue,
@@ -407,8 +413,19 @@ impl FileLayer for Encryption {
         self.passphrase_cost
             .check()
             .map_err(|e| Error::new(ErrorKind::InvalidValue, format!("passphraseCost: {e}")))?;
+        // SQLite needs at least 480 bytes of each page besides the ones reserved for sealing.
+        if page_size < key_file::MIN_PAGE_SIZE {
+            return Err(Error::new(
+                ErrorKind::InvalidValue,
+                format!(
+                    "`page_size` (`pageSize` in JavaScript) of an encrypted database must be at \
+                     least {}; got {page_size}",
+                    key_file::MIN_PAGE_SIZE
+                ),
+            ));
+        }
         let key_path = key_file::key_path(path);
-        let unlocked = self.unlock_or_create(path, platform, &key_path)?;
+        let unlocked = self.unlock_or_create(path, platform, &key_path, page_size)?;
         let page_key = PageKey::new(unlocked.file_key(), unlocked.file_id());
         if key_file::creation_did_not_finish(platform, path, &unlocked, &page_key)? {
             platform.remove_file(&key_file::wal_path(path))?;

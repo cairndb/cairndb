@@ -11,6 +11,9 @@ use super::meta::{meta_i64, set_meta, to_u64};
 use super::path::check_path;
 use super::path::open_file;
 use super::probe::{check_file_is_cairndb, check_is_cairndb};
+use super::settings::{
+    Checkpoint, DEFAULT_CACHE_SIZE, DEFAULT_PAGE_SIZE, Durability, FileSettings, set_new_page_size,
+};
 use super::{Database, Location, SqlTransaction};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::log::LogLevel;
@@ -60,6 +63,17 @@ pub struct OpenOptions {
     /// helps an app that writes to many collections in turn; fewer saves memory. 0 keeps none,
     /// so every statement is prepared again each time it runs.
     pub statement_cache: usize,
+    /// How durable a commit is: [`Durability::Full`] by default.
+    pub durability: Durability,
+    /// When the write-ahead log is copied back into the database file: SQLite's defaults.
+    pub checkpoint: Checkpoint,
+    /// The size of SQLite's page cache in KiB: 2000 (SQLite's default) by default. More helps
+    /// reads over large collections; less saves memory. 0 keeps the fewest pages SQLite needs.
+    pub cache_size: u32,
+    /// The page size of a new database file, plain or encrypted: a power of two from 512 to
+    /// 65,536 (1,024 or more when encrypted), 4096 by default. An existing file keeps the page
+    /// size it was made with, whatever this says.
+    pub page_size: u32,
 }
 
 impl Default for OpenOptions {
@@ -73,6 +87,10 @@ impl Default for OpenOptions {
             rules: Rules::new(),
             file_layer: None,
             statement_cache: DEFAULT_STATEMENT_CACHE,
+            durability: Durability::Full,
+            checkpoint: Checkpoint::DEFAULT,
+            cache_size: DEFAULT_CACHE_SIZE,
+            page_size: DEFAULT_PAGE_SIZE,
         }
     }
 }
@@ -133,6 +151,44 @@ impl OpenOptions {
         self.statement_cache = statements;
         self
     }
+
+    /// Sets how durable a commit is.
+    #[must_use]
+    pub fn with_durability(mut self, durability: Durability) -> Self {
+        self.durability = durability;
+        self
+    }
+
+    /// Sets when the write-ahead log is copied back into the database file.
+    #[must_use]
+    pub fn with_checkpoint(mut self, checkpoint: Checkpoint) -> Self {
+        self.checkpoint = checkpoint;
+        self
+    }
+
+    /// Sets the size of SQLite's page cache, in KiB.
+    #[must_use]
+    pub fn with_cache_size(mut self, kib: u32) -> Self {
+        self.cache_size = kib;
+        self
+    }
+
+    /// Sets the page size of a new database file. An existing file keeps its own.
+    #[must_use]
+    pub fn with_page_size(mut self, bytes: u32) -> Self {
+        self.page_size = bytes;
+        self
+    }
+
+    /// The options that become SQLite settings.
+    fn file_settings(&self) -> FileSettings {
+        FileSettings {
+            durability: self.durability,
+            checkpoint: self.checkpoint,
+            cache_size: self.cache_size,
+            page_size: self.page_size,
+        }
+    }
 }
 
 impl std::fmt::Debug for OpenOptions {
@@ -145,6 +201,10 @@ impl std::fmt::Debug for OpenOptions {
             .field("rules", &self.rules)
             .field("file_layer", &self.file_layer.is_some())
             .field("statement_cache", &self.statement_cache)
+            .field("durability", &self.durability)
+            .field("checkpoint", &self.checkpoint)
+            .field("cache_size", &self.cache_size)
+            .field("page_size", &self.page_size)
             .finish_non_exhaustive()
     }
 }
@@ -211,7 +271,7 @@ impl Database {
     /// - `migrationFailed` in development mode, if a migration function fails while the
     ///   database moves to a new version. It then stays on the version it had;
     /// - `invalidValue` if `options` has a file layer and `location` is in memory, or its
-    ///   `batch_writes` is 0;
+    ///   `batch_writes` is 0, or its `page_size`, `checkpoint` or `cache_size` is out of range;
     /// - any error of the file layer.
     pub fn open_with(
         location: Location<'_>,
@@ -221,6 +281,8 @@ impl Database {
         mut options: OpenOptions,
     ) -> Result<Self> {
         Self::check_name(name)?;
+        let settings = options.file_settings();
+        settings.check()?;
         let rules = std::mem::take(&mut options.rules).functions;
         for name in rules.keys() {
             crate::merge::custom::check_rule_name(name)?;
@@ -228,33 +290,13 @@ impl Database {
         let chain = Chain::build(schemas)?;
         let mut layer = options.file_layer.take();
         // Held until SQLite's own exclusive lock is, after the layer's `opened`.
-        let mut files_lock = None;
-        let conn = match location {
-            Location::File(path) => {
-                check_path(path)?;
-                files_lock = super::swap::lock_for_open(path, platform.as_ref(), layer.is_some())?;
-                // Only under the lock: with nothing left to finish or clean up, there is none.
-                if files_lock.is_some() {
-                    super::swap::finish(path, platform.as_ref())?;
-                }
-                if let Some(layer) = &mut layer {
-                    // An encrypted file is not SQLite to anyone without its key: the layer
-                    // checks it, page by page.
-                    let settings = layer.prepare(path, platform.as_ref())?;
-                    layer::connect(path, &settings, options.statement_cache)?
-                } else {
-                    check_file_is_cairndb(path)?;
-                    connect(location, options.statement_cache)?
-                }
-            }
-            Location::Memory if layer.is_some() => {
-                return err(
-                    ErrorKind::InvalidValue,
-                    "a database in memory has no files for a file layer to go through",
-                );
-            }
-            Location::Memory => connect(location, options.statement_cache)?,
-        };
+        let (conn, files_lock) = connect_with(
+            location,
+            platform.as_ref(),
+            layer.as_deref_mut(),
+            &settings,
+            options.statement_cache,
+        )?;
         let exists = check_is_cairndb(&conn)?;
         if let Some(layer) = &mut layer {
             layer.opened(platform.as_ref())?;
@@ -266,6 +308,7 @@ impl Database {
         crate::storage::format::check_and_upgrade(&conn, platform.as_ref(), name)?;
         // WAL only once the format is known, so a newer file is refused untouched.
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        settings.apply(&conn)?;
         check_held_versions(&conn, &chain)?;
         let dev = meta_i64(&conn, "device")?;
         let (device, held): (Vec<u8>, i64) = conn.query_row(
@@ -298,6 +341,7 @@ impl Database {
                 Location::File(path) => Some(path.to_owned()),
             },
             local,
+            durability: settings.durability,
             #[cfg(test)]
             local_edits: std::cell::Cell::new(0),
             #[cfg(test)]
@@ -337,9 +381,52 @@ impl Database {
     }
 }
 
+/// The lock on the files beside a database file while it opens, if it needs one.
+type FilesLock = Option<Box<dyn std::any::Any + Send>>;
+
+/// Opens the connection of [`Database::open_with`]: through `layer` if there is one, after
+/// finishing or cleaning up a change of the files under their lock, which it returns.
+fn connect_with(
+    location: Location<'_>,
+    platform: &dyn Platform,
+    layer: Option<&mut (dyn FileLayer + 'static)>,
+    settings: &FileSettings,
+    statements: usize,
+) -> Result<(Connection, FilesLock)> {
+    let Location::File(path) = location else {
+        if layer.is_some() {
+            return err(
+                ErrorKind::InvalidValue,
+                "a database in memory has no files for a file layer to go through",
+            );
+        }
+        return Ok((connect(location, statements, settings.page_size)?, None));
+    };
+    check_path(path)?;
+    let files_lock = super::swap::lock_for_open(path, platform, layer.is_some())?;
+    // Only under the lock: with nothing left to finish or clean up, there is none.
+    if files_lock.is_some() {
+        super::swap::finish(path, platform)?;
+    }
+    let conn = if let Some(layer) = layer {
+        // An encrypted file is not SQLite to anyone without its key: the layer checks it, page
+        // by page.
+        let layer_settings = layer.prepare(path, platform, settings.page_size)?;
+        layer::connect(path, &layer_settings, statements)?
+    } else {
+        check_file_is_cairndb(path)?;
+        connect(location, statements, settings.page_size)?
+    };
+    Ok((conn, files_lock))
+}
+
 /// Opens a SQLite connection to `location` with the settings every database uses, keeping up to
-/// `statements` prepared statements for reuse.
-pub(super) fn connect(location: Location<'_>, statements: usize) -> Result<Connection> {
+/// `statements` prepared statements for reuse. A new file gets `page_size`.
+pub(super) fn connect(
+    location: Location<'_>,
+    statements: usize,
+    page_size: u32,
+) -> Result<Connection> {
     let conn = match location {
         Location::Memory => Connection::open_in_memory()?,
         Location::File(path) => open_file(
@@ -353,6 +440,7 @@ pub(super) fn connect(location: Location<'_>, statements: usize) -> Result<Conne
     // SQLite's temporary tables (for `IN (SELECT ...)`, sorting and the like) are small
     // here; in memory they cost a few microseconds, in a file tens.
     conn.execute_batch("PRAGMA temp_store = MEMORY")?;
+    set_new_page_size(&conn, page_size)?;
     conn.set_prepared_statement_cache_capacity(statements);
     Ok(conn)
 }

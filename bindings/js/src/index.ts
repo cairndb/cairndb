@@ -45,7 +45,13 @@ export {
 } from "./errors.ts";
 export type { ErrorListener, LiveQuery } from "./live.ts";
 export type { LogEntry, LogOptions } from "./log.ts";
-export type { DatabaseOptions, DeleteDatabaseOptions, StorageKind } from "./open.ts";
+export type {
+  CheckpointOptions,
+  DatabaseOptions,
+  DeleteDatabaseOptions,
+  Durability,
+  StorageKind,
+} from "./open.ts";
 export type { DeletionData, LogLevel, VersionData, WriteId } from "./protocol.ts";
 export {
   CountQuery,

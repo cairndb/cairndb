@@ -24,6 +24,8 @@ Every CairnDB error has a **name** that is the same in every language, a **messa
 
 In Node, the message can also name a **lock file** (`<path>.lock`) that a process left behind and that CairnDB cannot take over by itself, for example after a container or host restart, from another host or container, from a worker thread ended by `terminate()`, from a lock file that does not name a process, or with a `<path>.lock.break` file left by a process that ended while taking over a lock. Once you are sure that no process uses the database, delete the files the message names. See [The lock file](docs/platforms/node.md#the-lock-file).
 
+In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock_wait`), a write also fails with `databaseLocked` when another process, with a copy of the same database open, held the record of write numbers for longer than that wait. Nothing of the write is kept; try it again.
+
 ### Migration failed
 
 `migrationFailed` (`MigrationFailedError`). In development mode, a custom migration function failed, or its examples did not match, while the database moved to a new schema version. Opening fails and the database stays on the version it had. Outside development mode the same name arrives as an event (`db.on("migrationFailed")`), and opening goes on.

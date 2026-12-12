@@ -48,8 +48,9 @@ pub trait Platform: Send {
     ///
     /// # Errors
     ///
-    /// When the platform's storage cannot be read or written. The transaction is then rolled
-    /// back.
+    /// When the platform's storage cannot be read or written, or (`databaseLocked`) when the
+    /// platform waits for another process's hold on the record no longer than the app allows.
+    /// The transaction is then rolled back.
     fn compare_and_set_write_number(
         &self,
         device: &DeviceId,

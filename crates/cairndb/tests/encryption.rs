@@ -885,3 +885,60 @@ fn a_change_whose_copy_is_gone_while_only_the_old_file_holds_the_database_delete
     assert!(dir.file("a.db.old").exists());
     assert!(dir.file("a.db.swap").exists());
 }
+
+#[test]
+fn a_new_encrypted_file_takes_the_page_size_and_512_is_refused() {
+    let dir = TempDir::new("page-size");
+    let log = new_log();
+    let open_sized = |name: &str, page_size: u32, byte: u8| {
+        Database::open_with(
+            Location::File(&dir.file(name)),
+            "notes",
+            &[schema()],
+            Box::new(platform(&dir, &log)),
+            OpenOptions::default()
+                .with_page_size(page_size)
+                .with_file_layer(Box::new(app_key(byte))),
+        )
+    };
+    let mut db = open_sized("big.db", 16_384, 1).unwrap();
+    db.insert("notes", &note("a", MARKER, 1)).unwrap();
+    db.close().unwrap();
+    assert!(!contains(
+        &std::fs::read(dir.file("big.db")).unwrap(),
+        MARKER.as_bytes()
+    ));
+    // An existing file keeps its page size, whatever the options say.
+    let db = open_sized("big.db", 4096, 1).unwrap();
+    assert_eq!(title(&db, "a").as_deref(), Some(MARKER));
+    db.close().unwrap();
+    // Turned back into a plain file, its pages are still those it was made with.
+    decrypt_database_file(&dir.file("big.db"), &platform(&dir, &log), &app_key(1)).unwrap();
+    let page_size: i64 = rusqlite::Connection::open(dir.file("big.db"))
+        .unwrap()
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(page_size, 16_384);
+
+    let error = open_sized("small.db", 512, 2).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
+    assert!(!dir.file("small.db-key").exists());
+
+    // A plain file of 512-byte pages cannot be encrypted, and is left as it was.
+    let mut plain = Database::open_with(
+        Location::File(&dir.file("plain.db")),
+        "notes",
+        &[schema()],
+        Box::new(platform(&dir, &log)),
+        OpenOptions::default().with_page_size(512),
+    )
+    .unwrap();
+    plain.insert("notes", &note("b", "plain", 2)).unwrap();
+    plain.close().unwrap();
+    let error = encrypt_database_file(&dir.file("plain.db"), &platform(&dir, &log), &app_key(3))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
+    let db = open(&dir, "plain.db", None, &log).unwrap();
+    assert_eq!(title(&db, "b").as_deref(), Some("plain"));
+    db.close().unwrap();
+}
