@@ -1,6 +1,6 @@
 <p align="center">
   <h1 align="center">CairnDB</h1>
-  <h3 align="center">A local-first database for apps that keep working offline.<br />End-to-end encrypted sync, collaboration, iOS and Android are planned.</h3>
+  <h3 align="center">A local-first database with end-to-end encrypted sync: your server never sees your users' data.<br />For apps where people create and share notes, documents and boards. Sync, collaboration, iOS and Android are planned.</h3>
 </p>
 
 <p align="center">
