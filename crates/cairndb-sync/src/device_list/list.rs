@@ -206,8 +206,9 @@ impl DeviceList {
     /// The list without the entry `hash` and every entry held that descends from it: built
     /// again from the other entries held, each taken in again after its parents, with the
     /// returned hashes left out (`hash` first). Entries kept aside are not carried over; they
-    /// come again when their parents are asked for. A device takes back an entry of its own
-    /// that the relay refused for good, so that its list stays the one the others hold.
+    /// come again when their parents are asked for. The entries remembered as refused are
+    /// carried over. A device takes back an entry of its own that the relay refused for good,
+    /// so that its list stays the one the others hold.
     #[must_use]
     pub fn without(&self, hash: &Hash) -> (Self, Vec<Hash>) {
         let mut left_out = vec![*hash];
@@ -224,6 +225,9 @@ impl DeviceList {
             }
         }
         let mut list = Self::new(self.sync_id, self.identity);
+        // The entries refused before stay refused: the relay may serve them again.
+        list.refused.clone_from(&self.refused);
+        list.refused_order.clone_from(&self.refused_order);
         let mut waiting: Vec<&Entry> = self
             .entries
             .iter()

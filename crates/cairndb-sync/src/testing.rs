@@ -95,15 +95,20 @@ pub(crate) const A_ID: [u8; 16] = [0xa1; 16];
 pub(crate) struct World {
     pub(crate) random: Counter,
     pub(crate) identity: PrivateKeys,
-    pub(crate) devices: [PrivateKeys; 3],
+    pub(crate) devices: Vec<PrivateKeys>,
 }
 
 impl World {
     pub(crate) fn new() -> Self {
+        Self::with_devices(3)
+    }
+
+    /// A world with `count` devices: `'A'`, `'B'`, `'C'` and then those [`World::at`] names.
+    pub(crate) fn with_devices(count: usize) -> Self {
         let random = Counter::new();
         let keys = || PrivateKeys::from_seeds(&Seeds::generate(&random).unwrap());
         let identity = keys();
-        let devices = [keys(), keys(), keys()];
+        let devices = (0..count).map(|_| keys()).collect();
         Self {
             random,
             identity,
@@ -111,9 +116,28 @@ impl World {
         }
     }
 
-    /// Device `'A'`, `'B'` or `'C'`.
+    /// Device `'A'`, `'B'` or `'C'`, or another letter in a larger world.
     pub(crate) fn device(&self, name: char) -> &PrivateKeys {
         &self.devices[usize::from(u8::try_from(name).unwrap() - b'A')]
+    }
+
+    /// The name of device `index` (0 is `'A'`), as the other helpers take it.
+    pub(crate) fn at(index: usize) -> char {
+        char::from(b'A' + u8::try_from(index).unwrap())
+    }
+
+    /// `signer` adds `device` after `parents`.
+    pub(crate) fn add_after(
+        &self,
+        signer: char,
+        device: char,
+        number: u64,
+        parents: &[&Entry],
+    ) -> Entry {
+        let kind = Kind::AddDevice {
+            device_keys: KeyBytes::of(self.device(device).public_keys()),
+        };
+        self.sign(self.device(signer), number, parents, kind)
     }
 
     pub(crate) fn fingerprint(&self, name: char) -> Fingerprint {
@@ -200,8 +224,22 @@ impl World {
     /// The identity resets the list after `parent`, keeping A only and cutting `device`'s id
     /// off before its first batch, and starts `epoch`.
     pub(crate) fn reset(&self, device: char, epoch: u32, number: u64, parent: &Entry) -> Entry {
+        self.reset_keeping(&['A'], device, epoch, number, parent)
+    }
+
+    /// As [`World::reset`], keeping the devices `keep`.
+    pub(crate) fn reset_keeping(
+        &self,
+        keep: &[char],
+        device: char,
+        epoch: u32,
+        number: u64,
+        parent: &Entry,
+    ) -> Entry {
+        let mut keep: Vec<Fingerprint> = keep.iter().map(|&d| self.fingerprint(d)).collect();
+        keep.sort_unstable();
         let kind = Kind::Reset {
-            keep: vec![self.fingerprint('A')],
+            keep,
             cutoffs: [(
                 self.id(device),
                 LastBatch {

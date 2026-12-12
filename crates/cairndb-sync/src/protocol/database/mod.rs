@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use cairndb_crypto::{Key, PrivateKeys, RandomSource, database_key_check, make_grant};
 
 use super::codes::{ErrorCode, Handling};
-use super::events::{Action, NewKeysReason, Unacknowledged};
+use super::events::{Action, NewKeysReason, SealingHeld, Unacknowledged};
 use super::message::{
     Body, DatabaseHeads, MAX_APPEND_ENTRIES, MAX_APPEND_GRANTS, MAX_FETCH_BYTES, MAX_FETCH_HASHES,
     Outcome, Value,
@@ -144,6 +144,8 @@ pub struct Stored {
     /// This device's earlier keys, from [`Action::ForgetPreviousKeys`]: their fingerprint and
     /// the report sequence when they were replaced.
     pub earlier_keys: Vec<(Fingerprint, u64)>,
+    /// The hold on sealing after a refused own epoch entry, from [`Action::SealingHeld`].
+    pub sealing_held: Option<SealingHeld>,
 }
 
 /// What a request was, to read its reply.
@@ -234,6 +236,16 @@ pub struct DatabaseSync {
     /// Own batches the relay answered `conflict` for, whose relay bytes are to be fetched and
     /// judged (7.5).
     conflicts: BTreeSet<(DeviceId, u64)>,
+    /// Own batches whose relay bytes after `conflict` wait for their epoch's key, with the
+    /// exchanges waited: judged again at the next exchange (7.5 step 1).
+    conflict_waits: BTreeMap<(DeviceId, u64), u64>,
+    /// The cut-offs of other devices' ids last given to the caller ([`Action::Cutoff`]).
+    cutoffs_given: BTreeMap<DeviceId, (crate::device_list::Cutoff, u64)>,
+    /// Entries of other devices put in the outbox because the relay lacked them: a refusal of
+    /// one does not take it out of this device's list.
+    passed_on: BTreeSet<Hash>,
+    /// The cut-offs whose batch was found held under another hash, already reported (6.6).
+    splits_noticed: BTreeSet<(DeviceId, u64)>,
     create: Option<Body>,
     outbox_entries: VecDeque<Vec<u8>>,
     outbox_grants: VecDeque<Vec<u8>>,
@@ -394,6 +406,7 @@ impl DatabaseSync {
             leaving,
             new_keys_needed,
             earlier_keys,
+            sealing_held,
         } = stored;
         check_device_ids(&device_ids)?;
         let written = device_ids.clone();
@@ -457,8 +470,13 @@ impl DatabaseSync {
         if let Some(previous) = previous_device {
             sync.resume_previous_keys(previous)?;
         }
-        sync.resume_lifecycle(leaving, new_keys_needed, earlier_keys);
+        sync.resume_lifecycle(leaving, new_keys_needed, earlier_keys, sealing_held);
         sync.removal_after_list_change();
+        // Every cut-off again: a crash may have come between storing an entry and the core
+        // carrying out the action it led to.
+        let mut out = Vec::new();
+        sync.give_cutoffs(true, &mut out);
+        sync.queued.extend(out);
         Ok(sync)
     }
 
@@ -486,6 +504,17 @@ impl DatabaseSync {
             .into_iter()
             .filter(|((id, number), _)| *number <= self.processed.get(id).copied().unwrap_or(0))
             .collect();
+        // Batches stored as quarantined that an accepted batch after them names were taken in
+        // again before a crash, or were about to be: they are fetched and taken in again.
+        let accepted: Vec<_> = self
+            .held
+            .iter()
+            .filter(|(_, link)| !link.quarantined)
+            .map(|(&(id, number), link)| (id, number, link.previous))
+            .collect();
+        for (id, number, previous) in accepted.into_iter().rev() {
+            self.take_again_below(id, number, previous);
+        }
     }
 
     fn new(
@@ -526,6 +555,10 @@ impl DatabaseSync {
             hold: 0,
             append_after: 0,
             conflicts: BTreeSet::new(),
+            conflict_waits: BTreeMap::new(),
+            cutoffs_given: BTreeMap::new(),
+            passed_on: BTreeSet::new(),
+            splits_noticed: BTreeSet::new(),
             create: None,
             outbox_entries: VecDeque::new(),
             outbox_grants: VecDeque::new(),
@@ -766,10 +799,22 @@ impl DatabaseSync {
         Ok(())
     }
 
+    /// Stores the outbox. Entries passed on because the relay lacked them (7.5) are left out:
+    /// after a restart they are sent again only when the relay is found lacking them again, so
+    /// a refusal is never taken for the refusal of an entry made here, which would be forgotten.
     fn keep_outbox(&self, out: &mut Vec<Action>) {
         out.push(Action::Outbox {
             sync_id: self.sync_id,
-            entries: self.outbox_entries.iter().cloned().collect(),
+            entries: self
+                .outbox_entries
+                .iter()
+                .filter(|bytes| {
+                    self.passed_on.is_empty()
+                        || Entry::decode(bytes)
+                            .is_ok_and(|entry| !self.passed_on.contains(&entry.hash()))
+                })
+                .cloned()
+                .collect(),
             grants: self.outbox_grants.iter().cloned().collect(),
         });
     }
@@ -888,6 +933,7 @@ impl DatabaseSync {
                 self.last_exchange = Some(now);
                 self.list.end_exchange();
                 self.end_report_exchange();
+                self.end_conflict_waits();
                 if self.blocked.is_empty()
                     && self.put_after == 0
                     && self.append_after == 0
@@ -925,6 +971,7 @@ impl DatabaseSync {
             return Some(self.append_request());
         }
         if self.entries_due {
+            let checked = self.wanted_new_keys_entry();
             let heads = self
                 .list
                 .state()
@@ -933,10 +980,9 @@ impl DatabaseSync {
                 .take(MAX_FETCH_HASHES)
                 .copied()
                 .collect();
-            let want = self
-                .list
-                .missing_parents()
+            let want = checked
                 .into_iter()
+                .chain(self.list.missing_parents())
                 .chain(self.wanted_heads())
                 .take(MAX_FETCH_HASHES)
                 .collect();
@@ -1120,6 +1166,7 @@ impl DatabaseSync {
             blocked,
             report,
             self.lifecycle_wakes_at(),
+            self.waiting_wakes_at(),
         ]
         .into_iter()
         .flatten()
@@ -1152,6 +1199,7 @@ impl DatabaseSync {
                         .get(fingerprint)
                         .map(|added| added.iter().copied().collect())
                         .unwrap_or_default(),
+                    removed_at: self.reports.removed_at.get(fingerprint).copied(),
                     report_time: report.map(|r| r.time),
                     report_schema: report.map(|r| r.schema),
                     earlier_keys_of_this_device: earlier.contains(fingerprint),
@@ -1174,6 +1222,9 @@ impl DatabaseSync {
             error: self.error,
             notices: self.notices.clone(),
             devices,
+            pending_entries: self.outbox_entries.len(),
+            identity_needed: self.lifecycle.is_identity_needed(),
+            leaving: self.lifecycle.is_leaving(),
         }
     }
 
@@ -1199,7 +1250,9 @@ impl DatabaseSync {
     fn after_list_change(&mut self) {
         let state = self.list.state();
         let (needs_reset, reset_advised) = (state.needs_reset(), state.reset_advised());
+        let epoch = state.epoch();
         self.removal_after_list_change();
+        self.reports.epoch_now(epoch);
         if needs_reset {
             self.notice(Notice::NeedsReset);
         }
@@ -1208,8 +1261,116 @@ impl DatabaseSync {
         }
         self.grants_due = true;
         let mut out = Vec::new();
+        self.give_cutoffs(false, &mut out);
         self.retry_waiting_reports(&mut out);
         self.queued.extend(out);
+    }
+
+    /// Gives the caller the cut-offs of other devices' ids whose cut-off or last write accepted
+    /// changed since it was last told (a batch taken in can raise it), or every one with `all`
+    /// ([`Action::Cutoff`], 6.6).
+    pub(super) fn give_cutoffs(&mut self, all: bool, out: &mut Vec<Action>) {
+        let now: BTreeMap<DeviceId, (crate::device_list::Cutoff, u64)> = self
+            .list
+            .state()
+            .cutoffs()
+            .iter()
+            .filter(|(id, _)| !self.own_ids.contains(id))
+            .map(|(id, cutoff)| (*id, (cutoff.clone(), self.last_write_accepted(*id, cutoff))))
+            .collect();
+        let ids: BTreeSet<DeviceId> = now
+            .keys()
+            .chain(self.cutoffs_given.keys())
+            .copied()
+            .collect();
+        for id in ids {
+            let given = now.get(&id);
+            // The batch held at the cut-off's number is not the one a removal named: the
+            // removed device signed two batches under that number (6.6). Reported once,
+            // whichever arrived first.
+            if let Some((cutoff, _)) = given
+                && !cutoff.is_disputed()
+                && self.cutoff_split(id, cutoff)
+                && self.splits_noticed.insert((id, cutoff.number))
+            {
+                self.notice(Notice::Equivocation {
+                    device_id: id,
+                    number: cutoff.number,
+                });
+            }
+            if !all && given == self.cutoffs_given.get(&id) {
+                continue;
+            }
+            out.push(Action::Cutoff {
+                sync_id: self.sync_id,
+                device_id: id,
+                last_write: given.map(|(_, last_write)| *last_write),
+            });
+        }
+        self.cutoffs_given = now;
+    }
+
+    /// The last write number of `id` that `cutoff` accepts and that the batches held prove: a
+    /// batch held but quarantined is not proven to be on the chain up to the batch named (9.4
+    /// step 7), so nothing from its first write on is accepted yet. Below that: the cut-off's
+    /// batch when it is taken in with the hash named, else the last batch taken in below it,
+    /// else nothing. Writes not held were never given to the core, so a gap does not matter.
+    /// When the cut-off is disputed, or the batch held at its number has another hash than the
+    /// one named, the id's chains split somewhere at or below that number, and nothing held is
+    /// proven to be on the named one: nothing is accepted (6.6).
+    fn last_write_accepted(&self, id: DeviceId, cutoff: &crate::device_list::Cutoff) -> u64 {
+        if self.cutoff_split(id, cutoff) {
+            return 0;
+        }
+        let held = || {
+            self.held
+                .range((id, 0)..=(id, u64::MAX))
+                .map(|(_, link)| link)
+        };
+        let named = self
+            .held
+            .get(&(id, cutoff.number))
+            .filter(|link| {
+                !link.quarantined
+                    && !cutoff.is_disputed()
+                    && cutoff.hashes.first() == Some(&link.hash)
+            })
+            .map(|link| link.last_write);
+        let accepted = named.unwrap_or_else(|| {
+            self.held
+                .range((id, 0)..(id, cutoff.number))
+                .rfind(|(_, link)| !link.quarantined)
+                .map_or(0, |(_, link)| link.last_write)
+        });
+        let unproven = held()
+            .filter(|link| link.quarantined)
+            .map(|link| link.first_write.saturating_sub(1))
+            .min();
+        unproven.map_or(accepted, |cap| accepted.min(cap))
+    }
+
+    /// Whether the chain of `id` splits at or below its cut-off: the cut-off is disputed, or the
+    /// batch held at its number has another hash than the one named.
+    fn cutoff_split(&self, id: DeviceId, cutoff: &crate::device_list::Cutoff) -> bool {
+        cutoff.number > 0
+            && (cutoff.is_disputed()
+                || self
+                    .held
+                    .get(&(id, cutoff.number))
+                    .is_some_and(|link| !cutoff.hashes.contains(&link.hash)))
+    }
+
+    /// The exchange ended: the relay's bytes waiting for a key after `conflict` are fetched and
+    /// judged again in a new exchange, each at most three times (7.5 step 1).
+    fn end_conflict_waits(&mut self) {
+        if self.conflict_waits.is_empty() {
+            return;
+        }
+        for (slot, waited) in &mut self.conflict_waits {
+            *waited += 1;
+            self.conflicts.insert(*slot);
+        }
+        self.heads_due = self.session == Session::Open;
     }
 
     /// What the core holds that reports tell (8.1).

@@ -10,7 +10,7 @@ use cairndb_crypto::{RandomSource, make_grant};
 use super::DatabaseSync;
 use crate::SendError;
 use crate::batch::Received;
-use crate::device_list::{DeviceId, Fingerprint, Hash};
+use crate::device_list::{DeviceId, Fingerprint, Hash, Kind};
 use crate::error::Error;
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, NewKeysReason};
@@ -27,9 +27,14 @@ const WANTED_EXCHANGES: u64 = 3;
 /// The most grants remembered as given to devices whose reports lacked a key; beyond, they are
 /// forgotten and may be given again.
 const MAX_GRANTED: usize = 4_096;
+/// How often one other device's `refused` can make this device ask for new keys: once a day.
+/// A device that keeps refusing every new id this device takes cannot make it change keys
+/// without end; a copy that is really made is still caught by the next day.
+const REFUSED_KEYS_EVERY: u64 = 24 * 60 * 60 * 1000;
 
 /// What a database holds of reports: its own sequence and timing, and the other devices'.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct Reports {
     /// The sequence of the last report made.
     pub(super) sequence: u64,
@@ -37,8 +42,9 @@ pub(super) struct Reports {
     pub(super) last_made: Option<u64>,
     /// Whether batches were taken in or own batches acknowledged since the last report.
     pub(super) wanted: bool,
-    /// A sealed report to send.
+    /// A sealed report to send, with the current epoch it was sealed in.
     ready: Option<Vec<u8>>,
+    ready_epoch: Option<crate::device_list::Epoch>,
     /// The relay's report counter when the reports were last fetched.
     counter: Option<u64>,
     /// Whether the reports are to be fetched.
@@ -54,9 +60,22 @@ pub(super) struct Reports {
     /// Heads named by reports and not held: the report's device, and the exchanges ended since.
     wanted_heads: BTreeMap<Hash, (Fingerprint, u64)>,
     /// Grants owed to devices whose reports said they lack a key: recipient, epoch, key check.
-    owed: BTreeSet<(Fingerprint, u32, [u8; 32])>,
+    pub(super) owed: BTreeSet<(Fingerprint, u32, [u8; 32])>,
     /// Grants already given for such reports.
     granted: BTreeSet<(Fingerprint, u32, [u8; 32])>,
+    /// The time of the first report that held each removed device's removal, read from its
+    /// remover or made by this device (section 15).
+    pub(super) removed_at: BTreeMap<Fingerprint, u64>,
+    /// When each device's `refused` last made this device ask for new keys.
+    forced_keys: BTreeMap<Fingerprint, u64>,
+    /// The time of the last reports read from the relay.
+    now: u64,
+    /// The kept reports are being read again at a restart: they force no new keys, since that
+    /// would happen again at every restart; the next report from the relay still can.
+    restoring: bool,
+    /// A last change of keys dated ahead of the clock, and when this run first read a report
+    /// while it was the last: the day is counted from then.
+    clock_behind_since: Option<(u64, u64)>,
     /// What the core said it holds ([`Event::CoreState`](crate::protocol::Event::CoreState)).
     pub(super) schema: u64,
     pub(super) quarantined: u64,
@@ -67,6 +86,22 @@ impl Reports {
     /// The latest report read from `device`.
     pub(super) fn latest(&self, device: &Fingerprint) -> Option<&Content> {
         self.latest.get(device)
+    }
+
+    /// This device started a new epoch: a report sealed and not sent is dropped, and made
+    /// again under the new epoch. Its sequence was kept, so the next one is higher.
+    pub(super) fn epoch_started(&mut self) {
+        if self.ready.take().is_some() {
+            self.wanted = true;
+        }
+    }
+
+    /// The list changed: a report sealed in another current epoch than `epoch` is dropped
+    /// and made again, whichever device started the new one.
+    pub(super) fn epoch_now(&mut self, epoch: Option<crate::device_list::Epoch>) {
+        if self.ready.is_some() && self.ready_epoch != epoch {
+            self.epoch_started();
+        }
     }
 }
 
@@ -110,6 +145,7 @@ impl DatabaseSync {
             && self.nothing_due()
             && self.reports.core_known
             && !self.lifecycle.is_new_keys_needed()
+            && !self.lifecycle.is_epoch_refused()
             && self.own_batches_settled()
     }
 
@@ -165,12 +201,15 @@ impl DatabaseSync {
                     sequence,
                 });
                 self.reports.ready = Some(object);
+                self.reports.ready_epoch = self.list.state().epoch();
             }
             // Too many device ids for 64 KiB: no report goes, the app is told, and sync goes
             // on without stability moving (8.1).
             Err(SendError::Refused(error)) => self.set_error(error.name(), None, None),
             Err(SendError::Random(error)) => return Err(error),
         }
+        let heads: Vec<Hash> = self.list.state().heads().iter().copied().collect();
+        self.note_removals(self.fingerprint, &heads, now);
         self.reports.sequence = sequence;
         self.reports.last_made = Some(now);
         self.reports.wanted = false;
@@ -216,7 +255,7 @@ impl DatabaseSync {
 
     /// Gives the grants owed to devices whose reports said they lack a key this device holds
     /// (6.5, "Grants"), in the outbox.
-    fn give_owed_grants<R: RandomSource + ?Sized>(
+    pub(super) fn give_owed_grants<R: RandomSource + ?Sized>(
         &mut self,
         random: &R,
         out: &mut Vec<Action>,
@@ -228,11 +267,15 @@ impl DatabaseSync {
         let mut made = false;
         for (at, owed_grant) in owed.iter().enumerate() {
             let (recipient, epoch, check) = owed_grant;
-            // Only to a device still current: it may have been removed since its report.
-            let (Some(key), Some(keys), true) = (
+            // Only to a device still current: it may have been removed since its report. Only a
+            // key an epoch entry of the list names, and none to a device a refused removal of
+            // this device's named (7.9).
+            let (Some(key), Some(keys), true, true, false) = (
                 self.keys.with_check(*epoch, check),
                 self.list.public_keys(recipient),
                 self.list.state().is_current(recipient),
+                self.list.epoch_key_checks(*epoch).contains(check),
+                self.lifecycle.holds_for(recipient),
             ) else {
                 continue;
             };
@@ -261,7 +304,8 @@ impl DatabaseSync {
     }
 
     /// The relay's `reports`: each read with the checks of 8.1.
-    pub(crate) fn on_reports(&mut self, reports: &[Vec<u8>], out: &mut Vec<Action>) {
+    pub(crate) fn on_reports(&mut self, reports: &[Vec<u8>], now: u64, out: &mut Vec<Action>) {
+        self.reports.now = now;
         for report in reports {
             self.read_report(report, out);
         }
@@ -342,6 +386,7 @@ impl DatabaseSync {
             report: object.to_vec(),
         });
         self.check_report(content);
+        self.note_removals(device, &content.heads, content.time);
         self.reports.latest.insert(device, content.clone());
     }
 
@@ -375,7 +420,34 @@ impl DatabaseSync {
             .get(&self.fingerprint)
             .is_some_and(|ids| ids.iter().any(|id| content.refused.contains(id)));
         let both_current = state.is_current(&self.fingerprint) && state.is_current(&device);
-        if own_current {
+        let now = self.reports.now;
+        // The last change of keys is known across a restart: the report sequence then, which
+        // is at least the time in milliseconds (8.1), kept with the earlier keys.
+        // A sequence ahead of the clock (the clock was ahead, then set back) counts as a change
+        // made when this run first read a report: the change is held off a day from then.
+        let recently = self.reports.restoring
+            || self
+                .reports
+                .forced_keys
+                .get(&device)
+                .is_some_and(|&at| now < at.saturating_add(REFUSED_KEYS_EVERY))
+            || self.lifecycle.last_key_change().is_some_and(|at| {
+                let at = if at > now {
+                    match self.reports.clock_behind_since {
+                        Some((change, since)) if change == at => since,
+                        _ => {
+                            // A new change of keys, still ahead of the clock: counted from now.
+                            self.reports.clock_behind_since = Some((at, now));
+                            now
+                        }
+                    }
+                } else {
+                    at
+                };
+                now < at.saturating_add(REFUSED_KEYS_EVERY)
+            });
+        if own_current && !recently && self.lifecycle.is_settled() {
+            self.reports.forced_keys.insert(device, now);
             self.needs_new_keys(NewKeysReason::Refused);
         }
         // Keys it lacks that this device holds are granted to it (6.5).
@@ -387,6 +459,50 @@ impl DatabaseSync {
                 }
             }
         }
+    }
+
+    /// Notes `time` as the removal's time of each removed device that `remover` removed with a
+    /// `removeDevice` its report's `heads` saw, unless one is noted already.
+    fn note_removals(&mut self, remover: Fingerprint, heads: &[Hash], time: u64) {
+        let state = self.list.state();
+        let removals: Vec<(Fingerprint, Hash)> = self
+            .list
+            .entries()
+            .filter_map(|entry| match &entry.body().kind {
+                Kind::RemoveDevice { device, .. }
+                    if entry.body().signer == remover
+                        && state.removed().contains(device)
+                        && !self.reports.removed_at.contains_key(device)
+                        && !state.void().contains(&entry.hash()) =>
+                {
+                    Some((*device, entry.hash()))
+                }
+                _ => None,
+            })
+            .collect();
+        if removals.is_empty() {
+            return;
+        }
+        let seen = self.ancestors(heads);
+        for (device, removal) in removals {
+            if seen.contains(&removal) {
+                self.reports.removed_at.insert(device, time);
+            }
+        }
+    }
+
+    /// The entries held that `heads` are or descend from (what they saw, 6.4).
+    pub(super) fn ancestors(&self, heads: &[Hash]) -> BTreeSet<Hash> {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<Hash> = heads.to_vec();
+        while let Some(hash) = stack.pop() {
+            if let Some(entry) = self.list.entry(&hash)
+                && seen.insert(hash)
+            {
+                stack.extend(entry.body().parents.iter().copied());
+            }
+        }
+        seen
     }
 
     /// The heads named by reports that are still not held, to ask for with `fetchEntries`.
@@ -425,9 +541,11 @@ impl DatabaseSync {
     /// it (8.1).
     pub(super) fn restore_reports(&mut self, reports: &[Vec<u8>]) {
         let mut out = Vec::new();
+        self.reports.restoring = true;
         for report in reports {
             self.read_report(report, &mut out);
         }
+        self.reports.restoring = false;
         // Grants are owed for the reports read from the relay, not for these again at each
         // restart: a device that still lacks a key says so in its next report.
         self.reports.owed.clear();

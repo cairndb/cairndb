@@ -5,7 +5,7 @@
 //! Each entry made here goes into the list, is stored, and goes into the outbox with its
 //! grants, as entries from pairing do ([`DatabaseSync::append`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cairndb_crypto::{Key, PrivateKeys, RandomSource, database_key_check, make_grant};
 
@@ -17,7 +17,7 @@ use crate::device_list::{
 };
 use crate::error::Error;
 use crate::protocol::codes::ErrorCode;
-use crate::protocol::events::{Action, NewKeysReason};
+use crate::protocol::events::{Action, NewKeysReason, SealingHeld};
 use crate::protocol::status::Notice;
 
 /// The cut-off the list already holds for a device id, if any.
@@ -37,7 +37,7 @@ pub(super) struct Lifecycle {
     identity: Option<PrivateKeys>,
     /// This device's old keys while the entry that adds its new keys waits to be stored: the
     /// database logs in with them until then (7.9).
-    previous: Option<Previous>,
+    pub(super) previous: Option<Previous>,
     /// Why new keys are needed, once asked for; cleared when they are given.
     new_keys_needed: Option<NewKeysReason>,
     /// Where this device stands about its own removal.
@@ -51,7 +51,7 @@ pub(super) struct Lifecycle {
     /// An entry of this device that starts an epoch (a removal, a rotation, a reset), refused
     /// for good and taken out of the list: nothing is sealed until one is stored, so that no
     /// write goes under a key a removed device holds.
-    epoch_refused: Option<Hash>,
+    pub(super) epoch_refused: Option<SealingHeld>,
     /// When a removed device logs in again (7.8).
     retry_login_at: Option<u64>,
     /// The hash of the `rotate` this device made and has not seen stored yet.
@@ -65,30 +65,56 @@ pub(super) struct Lifecycle {
 
 /// Where a device stands about its own removal.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // each flag is one independent fact about the removal
 struct Removal {
     /// The device is removed but its own removal waits in the outbox (it leaves by itself):
     /// it stops once the outbox is sent.
     stop_when_sent: bool,
-    /// The device was removed: a reset that keeps it is `reinstated` (7.8).
+    /// The device list shows this device removed: a reset that keeps it is `reinstated` (7.8).
+    /// Set from the list only, never from the relay's word.
     was_removed: bool,
+    /// The relay refused this device with `deviceRemoved`: the database stops and logs in once
+    /// a day (7.8), but nothing is `reinstated` on the relay's word alone.
+    relay_says_removed: bool,
     /// The device left by itself: once stopped, it does not log in daily to learn of a reset.
     left: bool,
 }
 
 /// The old keys, until the entry adding the new ones is stored.
 #[derive(Debug)]
-struct Previous {
+pub(super) struct Previous {
     keys: PrivateKeys,
     /// The hash of the `addDevice` of the new keys while it waits in the outbox; none after a
     /// restart once it has left the outbox, when the relay's answer is not known: the database
     /// then logs in with the new keys, and a login that works says the entry was stored.
-    add: Option<Hash>,
+    pub(super) add: Option<Hash>,
+    /// The relay refused that entry, or the new keys' login (`notDevice`): the relay's word
+    /// alone could make the device forget keys an entry the others hold names. The old keys log
+    /// in and ask for the entry by hash; the new keys are given up only if the relay does not
+    /// serve it.
+    checking: Option<Checking>,
+}
+
+/// A refusal of the entry adding new keys, being checked against the list the relay serves.
+#[derive(Clone, Copy, Debug)]
+struct Checking {
+    add: Hash,
+    /// The relay's code, for the status if the refusal stands.
+    code: ErrorCode,
+    /// Whether a `fetchEntries` asking for the entry went in this session: only its reply
+    /// decides.
+    asked: bool,
 }
 
 impl Lifecycle {
     /// Whether no reset or change of keys is under way.
     pub(super) fn is_settled(&self) -> bool {
         self.identity.is_none() && self.previous.is_none() && !self.identity_needed
+    }
+
+    /// Whether the app asked this device to leave and the entry is not made yet.
+    pub(super) fn is_leaving(&self) -> bool {
+        self.leaving
     }
 
     /// Whether a reset waits for the identity's keys, given again after a restart.
@@ -100,6 +126,22 @@ impl Lifecycle {
     /// stored since: nothing is sealed.
     pub(super) fn is_epoch_refused(&self) -> bool {
         self.epoch_refused.is_some()
+    }
+
+    /// When this device last changed its keys, as the report sequence then (at least the time
+    /// in milliseconds): none before the first change.
+    pub(super) fn last_key_change(&self) -> Option<u64> {
+        self.earlier_keys
+            .iter()
+            .map(|&(_, sequence)| sequence)
+            .max()
+    }
+
+    /// Whether `device` is one a refused removal of this device's named: it gets no grant.
+    pub(super) fn holds_for(&self, device: &Fingerprint) -> bool {
+        self.epoch_refused
+            .as_ref()
+            .is_some_and(|held| held.devices.contains(device))
     }
 
     /// Whether new keys are asked for and not given: nothing is sealed under this device's id.
@@ -124,7 +166,7 @@ impl DatabaseSync {
                 .lifecycle
                 .previous
                 .as_ref()
-                .filter(|p| p.add.is_some())
+                .filter(|p| p.add.is_some() || p.checking.is_some())
                 .map(|p| &p.keys))
             .unwrap_or(&self.device)
     }
@@ -147,8 +189,9 @@ impl DatabaseSync {
 
     /// Removes the current devices `devices` (7.7): one `removeDevice` each, in one request,
     /// each naming as cut-offs the last batch this device holds of each of the device's ids,
-    /// and starting a new epoch granted to the identity (inside the entry) and to every other
-    /// device current before it. The last one's epoch is the one sealed under.
+    /// and starting a new epoch granted to the identity (inside the entry) and to every device
+    /// current before it that the request does not remove. The last one's epoch is the one
+    /// sealed under.
     ///
     /// The cut-offs come from the batches held now: an app that wants as little of a removed
     /// device's work set aside as can be asks for an exchange first and removes once the status
@@ -187,10 +230,11 @@ impl DatabaseSync {
         for device in devices {
             let state = self.list.state();
             let cutoffs = self.cutoffs_of(device, None);
+            // None of the devices this request removes gets the key of any of its epochs.
             let recipients: Vec<Fingerprint> = state
                 .current()
                 .iter()
-                .filter(|d| *d != device)
+                .filter(|d| !devices.contains(d))
                 .copied()
                 .collect();
             let epoch = state.highest_epoch() + 1;
@@ -302,7 +346,12 @@ impl DatabaseSync {
         leaving: bool,
         new_keys_needed: Option<NewKeysReason>,
         earlier_keys: Vec<(Fingerprint, u64)>,
+        sealing_held: Option<SealingHeld>,
     ) {
+        if let Some(held) = sealing_held {
+            self.set_error(held.error.name(), Some(held.error), None);
+            self.lifecycle.epoch_refused = Some(held);
+        }
         let current_ids = self.known_ids(&self.fingerprint);
         let kept: Vec<DeviceId> = self
             .own_ids
@@ -319,12 +368,22 @@ impl DatabaseSync {
         self.lifecycle.earlier_keys = earlier_keys;
         self.lifecycle.leaving = leaving && self.is_current_device();
         let identity = self.list.identity();
-        let reset_waits = self.outbox_entries.iter().any(|bytes| {
-            Entry::decode(bytes).is_ok_and(|entry| {
-                entry.body().signer == identity && matches!(entry.body().kind, Kind::Reset { .. })
-            })
+        let reset_waits = self.outbox_entries.iter().find_map(|bytes| {
+            Entry::decode(bytes)
+                .ok()
+                .filter(|entry| {
+                    entry.body().signer == identity
+                        && matches!(entry.body().kind, Kind::Reset { .. })
+                })
+                .map(|entry| entry.hash())
         });
-        if reset_waits {
+        if let Some(reset) = reset_waits {
+            // Whether the reset brings this device back is read from the list without it, so
+            // `reinstated` still comes once the relay stores it.
+            let (before, _) = self.list.without(&reset);
+            self.lifecycle.reinstate_when_sent =
+                before.state().removed().contains(&self.fingerprint);
+            self.lifecycle.reset = Some(reset);
             self.lifecycle.identity_needed = true;
             self.queued.push(Action::IdentityNeeded {
                 sync_id: self.sync_id,
@@ -392,8 +451,9 @@ impl DatabaseSync {
             return Err(refused(Error::InvalidValue));
         }
         let mut cutoffs = BTreeMap::new();
+        let by_cascade = self.removed_by_trusted_cascade();
         for device in known.keys().filter(|d| !kept.contains(d)) {
-            let existing = |id: &DeviceId| state.cutoffs().get(id).cloned();
+            let existing = |id: &DeviceId| self.trusted_cutoff(id, &by_cascade);
             cutoffs.extend(self.cutoffs_of(device, Some(&existing)));
         }
         let epoch = state.highest_epoch() + 1;
@@ -480,6 +540,7 @@ impl DatabaseSync {
         self.lifecycle.previous = Some(Previous {
             keys: old,
             add: Some(add),
+            checking: None,
         });
         self.lifecycle.new_keys_needed = None;
         Ok(())
@@ -510,6 +571,7 @@ impl DatabaseSync {
         self.lifecycle.previous = Some(Previous {
             keys: previous,
             add,
+            checking: None,
         });
         Ok(())
     }
@@ -523,18 +585,76 @@ impl DatabaseSync {
     /// it, 7.9), and asks for other keys ([`NewKeysReason::KeysRefused`]); a reset is possible
     /// meanwhile.
     pub(super) fn own_entry_answered(&mut self, hash: &Hash, code: u64, out: &mut Vec<Action>) {
+        // Another device's entry, passed on because the relay lacked it: its refusal is the
+        // relay's business, not a reason to change this device's list.
+        let made_here = self.list.entry(hash).is_some_and(|entry| {
+            let signer = entry.body().signer;
+            let previous = self
+                .lifecycle
+                .previous
+                .as_ref()
+                .map(|p| p.keys.public_keys().fingerprint());
+            signer == self.fingerprint
+                || Some(signer) == previous
+                || (signer == self.list.identity() && self.lifecycle.reset == Some(*hash))
+        });
+        if self.passed_on.remove(hash) || !made_here {
+            return;
+        }
+        let adds_new_keys = self
+            .lifecycle
+            .previous
+            .as_ref()
+            .is_some_and(|previous| previous.add == Some(*hash));
+        if adds_new_keys && code != 0 {
+            // Not forgotten on the relay's word: checked against the list it serves first.
+            let code = ErrorCode::from_code(code).unwrap_or(ErrorCode::InvalidEntry);
+            self.check_new_keys_refusal(*hash, code);
+            return;
+        }
         let starts_epoch = self
             .list
             .entry(hash)
             .is_some_and(|entry| entry.body().epoch().is_some());
         if starts_epoch {
             if code == 0 {
-                self.lifecycle.epoch_refused = None;
+                self.end_epoch_refusal(true);
             } else {
                 // The removal (or rotation, or reset) did not happen: no write goes under the
-                // epoch key it replaced, which a removed device may hold, until the app acts.
-                self.lifecycle.epoch_refused = Some(*hash);
+                // epoch key it replaced, which a removed device may hold, nor under a later one
+                // granted to that device, until the app removes it again or resets.
+                let before = self.list.state();
+                let (after, _) = self.list.without(hash);
+                let devices: Vec<Fingerprint> = before
+                    .known_device_ids()
+                    .keys()
+                    .filter(|d| !before.is_current(d) && after.state().is_current(d))
+                    .copied()
+                    .collect();
                 let code = ErrorCode::from_code(code).unwrap_or(ErrorCode::InvalidEntry);
+                // Added to any hold already there: every device a refused entry removed
+                // stays out of what is sealed.
+                let mut held = self.lifecycle.epoch_refused.take().unwrap_or(SealingHeld {
+                    entries: Vec::new(),
+                    devices: Vec::new(),
+                    rotation: false,
+                    error: code,
+                });
+                let rotation = self
+                    .list
+                    .entry(hash)
+                    .is_some_and(|entry| matches!(entry.body().kind, Kind::Rotate(_)));
+                held.entries.push(*hash);
+                held.devices.extend(devices);
+                held.devices.sort_unstable();
+                held.devices.dedup();
+                held.rotation |= rotation;
+                held.error = code;
+                self.lifecycle.epoch_refused = Some(held.clone());
+                out.push(Action::SealingHeld {
+                    sync_id: self.sync_id,
+                    held: Some(held),
+                });
                 self.set_error(code.name(), Some(code), None);
             }
         }
@@ -562,8 +682,75 @@ impl DatabaseSync {
         if code == 0 {
             self.keys_replaced(out);
             self.relogin();
+        }
+    }
+
+    /// The relay refused the entry `add` that adds the new keys, with `code`: the old keys log
+    /// in and ask for it by hash, and the answer decides ([`DatabaseSync::new_keys_checked`]).
+    fn check_new_keys_refusal(&mut self, add: Hash, code: ErrorCode) {
+        let Some(previous) = self.lifecycle.previous.as_mut() else {
+            return;
+        };
+        previous.add = None;
+        previous.checking = Some(Checking {
+            add,
+            code,
+            asked: false,
+        });
+        self.relogin();
+    }
+
+    /// The entry adding the new keys, while a refusal of it is checked: asked for by hash at
+    /// the next `fetchEntries`.
+    pub(super) fn wanted_new_keys_entry(&mut self) -> Option<Hash> {
+        let checking = self.lifecycle.previous.as_mut()?.checking.as_mut()?;
+        checking.asked = self.session == Session::Open;
+        Some(checking.add)
+    }
+
+    /// The relay's `entries`, while a refusal of the entry adding new keys is checked: if they
+    /// hold it, the relay stores it after all, and the old keys may go; if the reply asked for
+    /// it and is the last, the refusal stands ([`DatabaseSync::new_keys_refused`]).
+    pub(super) fn new_keys_checked(
+        &mut self,
+        entries: &[Vec<u8>],
+        more: bool,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(checking) = self.lifecycle.previous.as_ref().and_then(|p| p.checking) else {
+            return;
+        };
+        if !checking.asked {
+            return;
+        }
+        let served = entries
+            .iter()
+            .any(|bytes| Entry::decode(bytes).is_ok_and(|entry| entry.hash() == checking.add));
+        if served {
+            self.keys_replaced(out);
+            self.relogin();
+        } else if !more {
+            self.set_error(checking.code.name(), Some(checking.code), None);
+            self.new_keys_refused(out);
+        }
+    }
+
+    /// The new keys' login after a restart was refused with `notDevice`: checked as a refusal
+    /// of the entry that adds them, from the list.
+    pub(crate) fn new_keys_login_refused(&mut self, out: &mut Vec<Action>) {
+        let new = self.fingerprint;
+        let add = self
+            .list
+            .entries()
+            .find(|entry| {
+                matches!(&entry.body().kind, Kind::AddDevice { device_keys }
+                    if device_keys.fingerprint() == new)
+            })
+            .map(Entry::hash);
+        if let Some(add) = add {
+            self.check_new_keys_refusal(add, ErrorCode::NotDevice);
         } else {
-            let code = ErrorCode::from_code(code).unwrap_or(ErrorCode::InvalidEntry);
+            let code = ErrorCode::NotDevice;
             self.set_error(code.name(), Some(code), None);
             self.new_keys_refused(out);
         }
@@ -576,6 +763,22 @@ impl DatabaseSync {
             return;
         }
         let (list, left_out) = self.list.without(hash);
+        // The keys of epochs those entries started go too: no entry names them any more, so
+        // nothing is sealed under them, and no device is granted them.
+        let started: Vec<(u32, [u8; 32])> = left_out
+            .iter()
+            .filter_map(|left| self.list.entry(left))
+            .filter_map(|entry| {
+                let epoch = entry.body().epoch()?;
+                let (check, _) = entry.body().key_check_and_grant()?;
+                Some((epoch, *check))
+            })
+            .collect();
+        for (epoch, check) in &started {
+            if !list.epoch_key_checks(*epoch).contains(check) {
+                self.keys.forget(*epoch, check);
+            }
+        }
         self.list = list;
         self.outbox_entries.retain(|bytes| {
             Entry::decode(bytes).map_or(true, |entry| !left_out.contains(&entry.hash()))
@@ -611,7 +814,8 @@ impl DatabaseSync {
             return;
         };
         let new = self.fingerprint;
-        let add = previous.add.or_else(|| {
+        let checked = previous.checking.map(|checking| checking.add);
+        let add = previous.add.or(checked).or_else(|| {
             self.outbox_entries
                 .iter()
                 .filter_map(|bytes| Entry::decode(bytes).ok())
@@ -642,12 +846,22 @@ impl DatabaseSync {
         self.lifecycle
             .previous
             .as_ref()
-            .is_some_and(|p| p.add.is_none())
+            .is_some_and(|p| p.add.is_none() && p.checking.is_none())
     }
 
     /// The session opened: after a restart, a login with the new keys says the relay stored
     /// the entry adding them, so the old ones may go.
     pub(super) fn lifecycle_logged_in(&mut self) {
+        self.lifecycle.removal.relay_says_removed = false;
+        if let Some(checking) = self
+            .lifecycle
+            .previous
+            .as_mut()
+            .and_then(|p| p.checking.as_mut())
+        {
+            checking.asked = false;
+            self.entries_due = true;
+        }
         if self.is_confirming_keys() {
             let mut out = Vec::new();
             self.keys_replaced(&mut out);
@@ -694,9 +908,46 @@ impl DatabaseSync {
         }
     }
 
+    /// Ends the hold on sealing after refused own epoch entries when the relay serves every one
+    /// after all, or when no device they removed is current any more and no refused rotation
+    /// waits; `stored`: an own epoch entry was just stored, which is what a refused rotation
+    /// waits for. The caller is told of each change, to keep the hold.
+    fn end_epoch_refusal(&mut self, stored: bool) {
+        let Some(held) = &mut self.lifecycle.epoch_refused else {
+            return;
+        };
+        let state = self.list.state();
+        // A refused rotation is done once an own epoch entry is stored, or another device's
+        // rotation gave the list a current epoch again.
+        let rotation_done =
+            held.rotation && (stored || (!state.needs_rotation() && state.epoch().is_some()));
+        if rotation_done {
+            held.rotation = false;
+        }
+        let served = held
+            .entries
+            .iter()
+            .all(|entry| self.list.entry(entry).is_some());
+        let ends = served
+            || (!held.rotation && !held.devices.iter().any(|device| state.is_current(device)));
+        let now = if ends {
+            self.lifecycle.epoch_refused = None;
+            None
+        } else if rotation_done {
+            Some(held.clone())
+        } else {
+            return;
+        };
+        self.queued.push(Action::SealingHeld {
+            sync_id: self.sync_id,
+            held: now,
+        });
+    }
+
     /// After the list changed: this device removed (it stops, or once its own removal is sent),
     /// or kept again by a reset (`reinstated`).
     pub(super) fn removal_after_list_change(&mut self) {
+        self.end_epoch_refusal(false);
         let removed = self.list.state().removed().contains(&self.fingerprint);
         if removed {
             self.lifecycle.removal.was_removed = !self.lifecycle.removal.left;
@@ -708,6 +959,7 @@ impl DatabaseSync {
         } else if self.is_current_device()
             && std::mem::take(&mut self.lifecycle.removal.was_removed)
         {
+            self.lifecycle.removal.relay_says_removed = false;
             self.lifecycle.retry_login_at = None;
             self.lifecycle.removal.stop_when_sent = false;
             self.notice(Notice::Reinstated);
@@ -718,15 +970,17 @@ impl DatabaseSync {
         }
     }
 
-    /// The database was stopped because this device is removed: it logs in once a day to learn
-    /// whether a reset kept it (7.8).
+    /// The database was stopped because this device is removed, in its list or on the relay's
+    /// word: it logs in once a day to learn whether a reset kept it (7.8).
     pub(super) fn stopped_removed(&mut self) {
-        self.lifecycle.removal.was_removed = !self.lifecycle.removal.left;
+        self.lifecycle.removal.relay_says_removed = !self.lifecycle.removal.left;
     }
 
     /// Timers of the lifetime: a removed device's daily login.
     pub(crate) fn lifecycle_tick(&mut self, now: u64) {
-        if self.session != Session::Stopped || !self.lifecycle.removal.was_removed {
+        let removal = &self.lifecycle.removal;
+        if self.session != Session::Stopped || !(removal.was_removed || removal.relay_says_removed)
+        {
             self.lifecycle.retry_login_at = None;
             return;
         }
@@ -836,6 +1090,9 @@ impl DatabaseSync {
         self.append(vec![entry], grants, out)
             .map_err(SendError::Refused)?;
         self.keys.insert(epoch, key);
+        // A report sealed under the epoch this one replaces would go out under a key a removed
+        // device may hold: it is made again under the new epoch.
+        self.reports.epoch_started();
         if let Some(grant) = own {
             out.push(Action::StoreGrant {
                 sync_id: self.sync_id,
@@ -873,6 +1130,146 @@ impl DatabaseSync {
         Entry::sign(body, keys, random)
             .map(|entry| entry.encode())
             .map_err(SendError::Random)
+    }
+
+    /// The cut-off of `id` that a reset keeps (6.4 steps 8 and 9). A `[0, null]` named only by
+    /// removals that are not trusted (void, superseded or untrusted) is no cut-off: those
+    /// removals could not set the id's work aside, so a reset names what this device holds
+    /// instead, as for a device no removal named. A `[0, null]` no removal names, or of a
+    /// device in `by_cascade` (the cascade removes it when only trusted removal points count,
+    /// [`DatabaseSync::removed_by_trusted_cascade`]), is kept, so a removal signed by a
+    /// removed device cannot bring back what the cascade set aside.
+    fn trusted_cutoff(&self, id: &DeviceId, by_cascade: &BTreeSet<Fingerprint>) -> Option<Cutoff> {
+        let state = self.list.state();
+        let cutoff = state.cutoffs().get(id)?;
+        if cutoff.number > 0 {
+            return Some(cutoff.clone());
+        }
+        let mut named_at_all = false;
+        for entry in self.list.entries() {
+            let names = match &entry.body().kind {
+                Kind::RemoveDevice { cutoffs, .. } | Kind::Reset { cutoffs, .. } => {
+                    cutoffs.contains_key(id)
+                }
+                _ => false,
+            };
+            if !names {
+                continue;
+            }
+            let hash = entry.hash();
+            named_at_all = true;
+            if !state.void().contains(&hash)
+                && !state.superseded().contains(&hash)
+                && !state.untrusted().contains(&hash)
+            {
+                return Some(cutoff.clone());
+            }
+        }
+        let device = state
+            .known_device_ids()
+            .iter()
+            .find(|(_, ids)| ids.contains(id))
+            .map(|(device, _)| *device);
+        let by_cascade = device.is_some_and(|device| by_cascade.contains(&device));
+        (!named_at_all || by_cascade).then(|| cutoff.clone())
+    }
+
+    /// The devices the cascade (6.4 step 4) removes when only trusted removal points count, as
+    /// a fixed point computed once: a device with no trusted removal point of its own, whose
+    /// every `create` or `addDevice` that counts is an add signed by a device with trusted
+    /// removal points (its own or, by the cascade, its adders') none of which saw that add.
+    /// A `create`, or an add by the identity or by a device not removed, stands.
+    fn removed_by_trusted_cascade(&self) -> BTreeSet<Fingerprint> {
+        let state = self.list.state();
+        let mut points: BTreeMap<Fingerprint, BTreeSet<Hash>> = BTreeMap::new();
+        for entry in self.list.entries() {
+            let hash = entry.hash();
+            if state.void().contains(&hash)
+                || state.superseded().contains(&hash)
+                || state.untrusted().contains(&hash)
+            {
+                continue;
+            }
+            match &entry.body().kind {
+                Kind::RemoveDevice { device, .. } => {
+                    points.entry(*device).or_default().insert(hash);
+                }
+                Kind::Reset { keep, .. } => {
+                    // A point of every device known in what it saw and not kept (6.4 step 3).
+                    let seen = self.ancestors(&[hash]);
+                    let known: BTreeSet<Fingerprint> = seen
+                        .iter()
+                        .filter_map(|seen| self.list.entry(seen))
+                        .filter_map(|entry| match &entry.body().kind {
+                            Kind::Create { device_keys, .. } | Kind::AddDevice { device_keys } => {
+                                Some(device_keys.fingerprint())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for device in known.iter().filter(|d| !keep.contains(d)) {
+                        points.entry(*device).or_default().insert(hash);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Each device's adds that count: (hash, signer), or none when a `create` adds it.
+        let mut adds: BTreeMap<Fingerprint, Option<Vec<(Hash, Fingerprint)>>> = BTreeMap::new();
+        for entry in self.list.entries() {
+            let hash = entry.hash();
+            let signer = entry.body().signer;
+            // An add void by a reset (step 2) does not count; one void because its signer is
+            // removed (step 6) still does, since step 4 reads the adds before that step.
+            if state.void().contains(&hash) && !state.removed().contains(&signer) {
+                continue;
+            }
+            match &entry.body().kind {
+                Kind::Create { device_keys, .. } => {
+                    adds.insert(device_keys.fingerprint(), None);
+                }
+                Kind::AddDevice { device_keys } => {
+                    if let Some(list) = adds
+                        .entry(device_keys.fingerprint())
+                        .or_insert(Some(Vec::new()))
+                    {
+                        list.push((hash, signer));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut saw = Saw::new(&self.list);
+        let mut cascaded = BTreeSet::new();
+        loop {
+            let mut grew = false;
+            for (device, device_adds) in &adds {
+                let Some(device_adds) = device_adds else {
+                    continue;
+                };
+                if device_adds.is_empty() || points.contains_key(device) {
+                    continue;
+                }
+                let removes = device_adds.iter().all(|(add, signer)| {
+                    points.get(signer).is_some_and(|signer_points| {
+                        !signer_points.is_empty()
+                            && !signer_points.iter().any(|point| saw.saw(point, add))
+                    })
+                });
+                if removes {
+                    let inherited: BTreeSet<Hash> = device_adds
+                        .iter()
+                        .flat_map(|(_, signer)| points[signer].iter().copied())
+                        .collect();
+                    points.insert(*device, inherited);
+                    cascaded.insert(*device);
+                    grew = true;
+                }
+            }
+            if !grew {
+                return cascaded;
+            }
+        }
     }
 
     /// The device ids of `device` in the list.
@@ -946,7 +1343,11 @@ impl DatabaseSync {
         }
         number = number.min(cap);
         while number > 0 {
-            if let Some(link) = self.held.get(&(id, number)) {
+            // A quarantined batch is not proven to be the id's (9.4 step 7: only the accepted
+            // batch after it, naming it, proves it): only batches taken in are named.
+            if let Some(link) = self.held.get(&(id, number))
+                && !link.quarantined
+            {
                 return LastBatch {
                     number,
                     hash: Some(link.hash),
@@ -958,5 +1359,58 @@ impl DatabaseSync {
             number: 0,
             hash: None,
         }
+    }
+}
+
+/// What entries saw (6.4), worked out from the side of the earlier entry: once per entry
+/// asked about (an add), its descendants as one bit per entry held. Adds asked about are few
+/// next to removal points, so a list a thief made long with removals costs one walk per add.
+struct Saw {
+    index: BTreeMap<Hash, usize>,
+    children: Vec<Vec<usize>>,
+    descendants: BTreeMap<usize, Vec<u64>>,
+}
+
+impl Saw {
+    fn new(list: &crate::device_list::DeviceList) -> Self {
+        let index: BTreeMap<Hash, usize> = list
+            .entries()
+            .enumerate()
+            .map(|(at, entry)| (entry.hash(), at))
+            .collect();
+        let mut children = vec![Vec::new(); index.len()];
+        for (at, entry) in list.entries().enumerate() {
+            for parent in &entry.body().parents {
+                if let Some(&p) = index.get(parent) {
+                    children[p].push(at);
+                }
+            }
+        }
+        Self {
+            index,
+            children,
+            descendants: BTreeMap::new(),
+        }
+    }
+
+    /// Whether `later` saw `earlier`: it is `earlier`, or has it as an ancestor.
+    fn saw(&mut self, later: &Hash, earlier: &Hash) -> bool {
+        let (Some(&from), Some(&to)) = (self.index.get(earlier), self.index.get(later)) else {
+            return false;
+        };
+        let children = &self.children;
+        let bits = self.descendants.entry(from).or_insert_with(|| {
+            let mut bits = vec![0u64; children.len().div_ceil(64)];
+            let mut stack = vec![from];
+            while let Some(i) = stack.pop() {
+                if bits[i / 64] & (1 << (i % 64)) != 0 {
+                    continue;
+                }
+                bits[i / 64] |= 1 << (i % 64);
+                stack.extend(children[i].iter().copied());
+            }
+            bits
+        });
+        bits[to / 64] & (1 << (to % 64)) != 0
     }
 }

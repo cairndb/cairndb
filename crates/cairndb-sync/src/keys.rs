@@ -46,6 +46,17 @@ impl EpochKeys {
         }
     }
 
+    /// Forgets the key of `epoch` whose key check value is `check`: its epoch entry left the
+    /// list (the relay refused this device's own entry for good).
+    pub fn forget(&mut self, epoch: u32, check: &[u8; 32]) {
+        if let Some(keys) = self.keys.get_mut(&epoch) {
+            keys.retain(|(held, _)| !check_values_match(held, check));
+            if keys.is_empty() {
+                self.keys.remove(&epoch);
+            }
+        }
+    }
+
     /// The keys held of `epoch`: none, one, or two on a forked list.
     pub fn of_epoch(&self, epoch: u32) -> impl Iterator<Item = &Key> {
         self.keys

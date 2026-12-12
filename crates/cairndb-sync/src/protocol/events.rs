@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::batch::{Link, OwnChain};
 use crate::device_list::{DeviceId, Fingerprint, Hash, SyncId};
+use crate::protocol::codes::ErrorCode;
 
 /// Something that happened, for [`Connection::handle`](super::Connection::handle).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,7 +115,9 @@ pub enum Action {
         /// The transactions, as canonical encodings.
         transactions: Vec<Vec<u8>>,
     },
-    /// Quarantine these transactions (`spec/storage.md` section 5.7).
+    /// Quarantine these transactions (`spec/storage.md` section 5.7). One of them may come
+    /// again in an [`Action::Apply`], once the batch after its own is accepted (6.6): the core
+    /// then takes it in as a received transaction.
     Quarantine {
         /// The database.
         sync_id: SyncId,
@@ -230,6 +233,16 @@ pub enum Action {
         /// Why.
         reason: NewKeysReason,
     },
+    /// Sealing is held, or no longer held, because the relay refused for good an entry of this
+    /// device that starts an epoch (7.9). Keep `held` in
+    /// [`Stored::sealing_held`](super::Stored::sealing_held), replacing what was kept, so the
+    /// hold survives a restart: the refused entry has left the list by then.
+    SealingHeld {
+        /// The database.
+        sync_id: SyncId,
+        /// The refusal, or none once the hold ended.
+        held: Option<SealingHeld>,
+    },
     /// The relay stored the entry that adds this device's new keys (7.9): the old keys, kept
     /// for logging in until now, are no longer needed and may be forgotten.
     ForgetPreviousKeys {
@@ -265,6 +278,27 @@ pub enum Action {
         from: u64,
         /// The id's chain after the drop.
         chain: OwnChain,
+    },
+    /// The cut-off of another device's id appeared or changed (`spec/sync.md` section 6.6):
+    /// entries that arrived later lowered it, or a reset restated it; or the last write it
+    /// accepts changed, because batches held proved more of the id's chain (the cut-off's
+    /// batch arrived, or a quarantined batch below it was taken in). The core quarantines,
+    /// with reason `removed`, every transaction of `device_id` whose write number is above
+    /// `last_write`, with the transactions that depend on them, and takes back in, as received
+    /// transactions, those of `device_id` it quarantined for reason `removed` at or below it,
+    /// with those quarantined as dependent on them. `None`: the id has no cut-off any more (a
+    /// reset kept its device), and every such transaction is taken back in. The same action may
+    /// come again, after a restart too; carrying it out twice changes nothing. The core does not
+    /// offer this yet: until it does, a caller leaves the transactions where they are, and
+    /// devices that took a removed device's late work in before the removal keep it.
+    Cutoff {
+        /// The database.
+        sync_id: SyncId,
+        /// The other device's id.
+        device_id: DeviceId,
+        /// The last write number accepted: `Some(0)` accepts nothing yet; `None` means the id
+        /// has no cut-off any more, and everything is taken back in.
+        last_write: Option<u64>,
     },
     /// A reset waits in the outbox but the identity's keys are gone, because the caller
     /// restarted the machine before it was sent (7.8): give them again with
@@ -305,4 +339,20 @@ pub struct Failed<E> {
 pub enum QuarantineReason {
     /// Their device was removed, and they come after its cut-off.
     Removed,
+}
+
+/// Entries of this device that start an epoch, refused for good by the relay (7.9): nothing
+/// is sealed until none of `devices` is current in the list and, after a refused rotation,
+/// an entry of this device that starts an epoch is stored; or until the relay serves every
+/// refused entry after all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealingHeld {
+    /// The refused entries' hashes.
+    pub entries: Vec<Hash>,
+    /// The devices they removed, current again in this device's list.
+    pub devices: Vec<Fingerprint>,
+    /// Whether a refused rotation (which removes no one) waits for an own epoch entry stored.
+    pub rotation: bool,
+    /// The relay's error, for the status.
+    pub error: ErrorCode,
 }

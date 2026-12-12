@@ -13,7 +13,7 @@ use cairndb_crypto::{GrantHeader, open_grant};
 use sha2::{Digest, Sha256};
 
 use super::DatabaseSync;
-use crate::batch::{Header, Received, Waiting, span, take_in};
+use crate::batch::{Header, Received, Waiting, open, span, take_in};
 use crate::device_list::{DeviceId, Entry, Hash};
 use crate::error::Error;
 use crate::protocol::events::{Action, QuarantineReason};
@@ -23,12 +23,18 @@ use crate::protocol::status::Notice;
 /// to this device are remembered, a few per epoch.
 const MAX_GRANTS_SEEN: usize = 16_384;
 
+/// The most batches kept waiting under one device id and number: a second one may show that
+/// the id's keys signed two batches there (6.6), more only fill memory.
+const MAX_WAITING_PER_SLOT: usize = 2;
+
 /// A batch kept until a key or an entry arrives (7.6 step 3).
 #[derive(Debug)]
 pub(super) struct WaitingBatch {
     object: Vec<u8>,
     device_id: DeviceId,
     number: u64,
+    /// When it was fetched.
+    since: u64,
 }
 
 /// A batch taken in whose transactions the core has not all taken yet.
@@ -88,6 +94,7 @@ impl DatabaseSync {
             self.after_list_change();
             self.retry_waiting(out);
         }
+        self.new_keys_checked(entries, more, out);
     }
 
     fn refused_entry(&mut self, hash: Option<Hash>, error: Error) {
@@ -171,7 +178,13 @@ impl DatabaseSync {
     /// `catchUpMemory`, and all held batches at most all of it; beyond that, it and the later
     /// batches of its device id in this reply are dropped and fetched again. A batch that fails
     /// its checks stops its device id the same way, and is fetched again at the next exchange.
-    pub(crate) fn on_batches(&mut self, batches: Vec<Vec<u8>>, more: bool, out: &mut Vec<Action>) {
+    pub(crate) fn on_batches(
+        &mut self,
+        batches: Vec<Vec<u8>>,
+        more: bool,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
         let mut dropped: BTreeSet<DeviceId> = BTreeSet::new();
         for object in batches {
             let Ok(header) = Header::read(&object) else {
@@ -181,7 +194,15 @@ impl DatabaseSync {
             if header.sync_id != self.sync_id || dropped.contains(&device_id) {
                 continue;
             }
-            if self.held.contains_key(&(device_id, number)) || self.is_waiting(device_id, number) {
+            if self.held.contains_key(&(device_id, number)) {
+                self.second_batch(&object, device_id, number, out);
+                self.advance_fetched(device_id, number);
+                continue;
+            }
+            let waiting = self.waiting_at(device_id, number);
+            if waiting.iter().any(|batch| batch.object == object)
+                || waiting.len() >= MAX_WAITING_PER_SLOT
+            {
                 self.advance_fetched(device_id, number);
                 continue;
             }
@@ -190,7 +211,8 @@ impl DatabaseSync {
                 Taking::Refused => {
                     dropped.insert(device_id);
                 }
-                Taking::Waits(batch) => {
+                Taking::Waits(mut batch) => {
+                    batch.since = now;
                     let size = batch.object.len();
                     let memory = self.options.catch_up_memory;
                     if self.memory_used() + size > memory
@@ -206,6 +228,8 @@ impl DatabaseSync {
         }
         self.batches_due = more;
         self.hand_to_core(out);
+        // A batch taken in under a cut-off can raise the last write it accepts.
+        self.give_cutoffs(false, out);
         self.drop_held_back(self.options.catch_up_memory);
     }
 
@@ -251,6 +275,7 @@ impl DatabaseSync {
                         .collect();
                     self.pending
                         .insert((device_id, number), Pending { transactions });
+                    self.take_again_below(device_id, number, taken.link.previous);
                 }
                 Taking::Kept
             }
@@ -263,6 +288,7 @@ impl DatabaseSync {
                     object,
                     device_id,
                     number,
+                    since: 0,
                 })
             }
             Err(error) => {
@@ -287,6 +313,38 @@ impl DatabaseSync {
         }
     }
 
+    /// Batch `number` of a removed device's id was accepted and names `previous`: the held
+    /// batches below it that were quarantined only because the batch after them was not held yet
+    /// (9.4 step 7) are accepted now. They leave the batches held and are fetched again, to be
+    /// taken in as received transactions (6.6); the batch vector goes back below them.
+    pub(super) fn take_again_below(&mut self, device_id: DeviceId, number: u64, previous: Hash) {
+        if !self.list.state().cutoffs().contains_key(&device_id) {
+            return;
+        }
+        let mut lowest = None;
+        let mut named = previous;
+        let mut below = number;
+        while below > 1 {
+            below -= 1;
+            match self.held.get(&(device_id, below)) {
+                Some(link) if link.quarantined && link.hash == named => {
+                    named = link.previous;
+                    self.held.remove(&(device_id, below));
+                    self.done.remove(&(device_id, below));
+                    lowest = Some(below);
+                }
+                _ => break,
+            }
+        }
+        let Some(lowest) = lowest else {
+            return;
+        };
+        let processed = self.processed.entry(device_id).or_insert(0);
+        *processed = (*processed).min(lowest - 1);
+        self.lower_fetched(device_id, lowest);
+        self.batches_due = true;
+    }
+
     /// Tries the waiting batches again, after an entry or a key arrived.
     pub(super) fn retry_waiting(&mut self, out: &mut Vec<Action>) {
         let waiting = std::mem::take(&mut self.waiting);
@@ -295,22 +353,94 @@ impl DatabaseSync {
             let Ok(header) = Header::read(&batch.object) else {
                 continue;
             };
+            // A second batch at a slot whose first was just taken in.
+            if self.held.contains_key(&(batch.device_id, batch.number)) {
+                self.second_batch(&batch.object, batch.device_id, batch.number, out);
+                continue;
+            }
+            let since = batch.since;
             match self.take(batch.object, &header, out) {
                 Taking::Kept => any = true,
                 // Fetched again: the fetched vector moves below it.
                 Taking::Refused => self.lower_fetched(batch.device_id, batch.number),
-                Taking::Waits(batch) => self.waiting.push(batch),
+                Taking::Waits(mut batch) => {
+                    batch.since = since;
+                    self.waiting.push(batch);
+                }
             }
         }
         if any {
             self.hand_to_core(out);
+            self.give_cutoffs(false, out);
         }
     }
 
-    fn is_waiting(&self, device_id: DeviceId, number: u64) -> bool {
+    /// The batches waiting under `device_id` and `number`.
+    fn waiting_at(&self, device_id: DeviceId, number: u64) -> Vec<&WaitingBatch> {
         self.waiting
             .iter()
-            .any(|batch| batch.device_id == device_id && batch.number == number)
+            .filter(|batch| batch.device_id == device_id && batch.number == number)
+            .collect()
+    }
+
+    /// Another batch under the number of a batch held (6.6): if it opens and is signed by the
+    /// keys bound to its device id, those keys signed two batches there, and it is kept as
+    /// proof with an `equivocation` notice. Otherwise no holder of those keys made it, and it
+    /// is ignored.
+    fn second_batch(
+        &mut self,
+        object: &[u8],
+        device_id: DeviceId,
+        number: u64,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(held) = self.held.get(&(device_id, number)) else {
+            return;
+        };
+        if let Ok(Received::Ready(opened)) = open(object, &self.keys, &self.list)
+            && opened.hash != held.hash
+        {
+            out.push(Action::StoreProof {
+                sync_id: self.sync_id,
+                device_id,
+                number,
+                object: object.to_vec(),
+            });
+            self.notice(Notice::Equivocation { device_id, number });
+        }
+    }
+
+    /// Drops the batches that waited longer than `waitingBatchAge` for a key or an entry: they
+    /// are fetched again at the next exchange, and wait again if what they need has still not
+    /// come (7.6 step 3).
+    pub(crate) fn drop_old_waiting(&mut self, now: u64) {
+        let age = self.options.waiting_batch_age;
+        let old: Vec<(DeviceId, u64)> = self
+            .waiting
+            .iter()
+            .filter(|batch| now >= batch.since.saturating_add(age))
+            .map(|batch| (batch.device_id, batch.number))
+            .collect();
+        if old.is_empty() {
+            return;
+        }
+        self.waiting
+            .retain(|batch| now < batch.since.saturating_add(age));
+        for (device_id, number) in old {
+            self.lower_fetched(device_id, number);
+        }
+        self.batches_due = true;
+        self.grants_due = true;
+        self.entries_due = true;
+    }
+
+    /// When the oldest waiting batch reaches `waitingBatchAge`.
+    pub(super) fn waiting_wakes_at(&self) -> Option<u64> {
+        let age = self.options.waiting_batch_age;
+        self.waiting
+            .iter()
+            .map(|batch| batch.since.saturating_add(age))
+            .min()
     }
 
     /// Moves the fetched vector past batch `number` of `device_id` if it is the next one, and

@@ -34,7 +34,7 @@ use cairndb_sync::batch::{Link, OwnChain};
 use cairndb_sync::device_list::{Body, DeviceId, Entry, Fingerprint, KeyBytes, Kind, device_id};
 use cairndb_sync::protocol::{
     Action, Body as MessageBody, Connection, DatabaseSync, Event, Joining, Message, NewDatabase,
-    NewKeysReason, Notice, State, Stored, SyncOptions, Unacknowledged,
+    NewKeysReason, Notice, SealingHeld, State, Stored, SyncOptions, Unacknowledged,
 };
 use cairndb_sync::report::ReportHeader;
 
@@ -169,6 +169,11 @@ struct Record {
     reports: BTreeMap<Fingerprint, Vec<u8>>,
     new_keys_needed: Option<NewKeysReason>,
     earlier_keys: Vec<(Fingerprint, u64)>,
+    /// The old keys' seeds while a change of keys waits (`Stored::previous_device`).
+    previous: Option<[[u8; 32]; 3]>,
+    /// Whether the app asked to leave (`Stored::leaving`).
+    leaving: bool,
+    sealing_held: Option<SealingHeld>,
 }
 
 impl Record {
@@ -230,12 +235,14 @@ impl Record {
                 )
             }),
             Action::NewKeysNeeded { reason, .. } => self.new_keys_needed = Some(*reason),
+            Action::SealingHeld { held, .. } => self.sealing_held.clone_from(held),
             Action::ForgetPreviousKeys {
                 fingerprint,
                 sequence,
                 ..
             } => {
                 self.new_keys_needed = None;
+                self.previous = None;
                 self.earlier_keys.push((*fingerprint, *sequence));
             }
             _ => {}
@@ -638,10 +645,11 @@ fn stored(device: &Device) -> Stored {
         outbox_grants: record.outbox.1.clone(),
         report_sequence: record.report_sequence,
         reports: record.reports.values().cloned().collect(),
-        previous_device: None,
-        leaving: false,
+        previous_device: record.previous.as_ref().map(|bytes| keys(&seeds_of(bytes))),
+        leaving: record.leaving,
         new_keys_needed: record.new_keys_needed,
         earlier_keys: record.earlier_keys.clone(),
+        sealing_held: record.sealing_held.clone(),
     }
 }
 
@@ -653,6 +661,23 @@ fn records(db: &Database) -> Vec<Option<cairndb_core::Record>> {
 
 fn keys(seeds: &Seeds) -> PrivateKeys {
     PrivateKeys::from_seeds(seeds)
+}
+
+/// The bytes of `seeds`, to keep them in a record.
+fn seed_bytes(seeds: &Seeds) -> [[u8; 32]; 3] {
+    [
+        *seeds.ed25519.as_bytes(),
+        *seeds.mldsa65.as_bytes(),
+        *seeds.xwing.as_bytes(),
+    ]
+}
+
+fn seeds_of(bytes: &[[u8; 32]; 3]) -> Seeds {
+    Seeds {
+        ed25519: Key::from_bytes(bytes[0]),
+        mldsa65: Key::from_bytes(bytes[1]),
+        xwing: Key::from_bytes(bytes[2]),
+    }
 }
 
 /// `signer` adds `device` after `parent`, as pairing does, and grants it epoch 1's key.
@@ -906,8 +931,8 @@ fn a_removed_devices_late_work_is_set_aside() {
             .unwrap();
         world.carry(A, actions);
         // A's removal reaches the relay before B comes back. (Had B taken C's late work in
-        // first and written on top of it, B would have to set its own writes aside: taking
-        // held batches in again under a new cut-off is not done yet.)
+        // first and written on top of it, B would have to set its own writes aside: the core
+        // does not yet carry out `Action::Cutoff`, which takes held work in again.)
         world.go_offline(C);
         world.go_online(A);
         world.settle();
@@ -930,6 +955,11 @@ fn a_removed_devices_late_work_is_set_aside() {
             let removed: Vec<_> = status.devices.iter().filter(|d| !d.current).collect();
             assert_eq!(removed.len(), 1);
             assert_eq!(removed[0].fingerprint, c);
+            assert!(
+                removed[0].removed_at.is_some(),
+                "device {} has A's report of the removal",
+                device.name
+            );
             assert_eq!(status.error, None, "device {}", device.name);
         }
 
@@ -994,8 +1024,8 @@ fn a_reset_brings_a_removed_device_back() {
         assert_same_records(&world, A, &[C]);
         let status = world.devices[B].machine.status(&SYNC_ID).unwrap();
         assert_ne!(status.state, State::Stopped);
-        // Notices do not outlive a restart.
-        assert_eq!(status.notices.contains(&Notice::Reinstated), !restarts);
+        // Read from the list, `reinstated` comes after a restart too.
+        assert!(status.notices.contains(&Notice::Reinstated));
         for at in [A, B] {
             let status = world.devices[at].machine.status(&SYNC_ID).unwrap();
             let current: Vec<_> = status
@@ -1059,8 +1089,19 @@ fn a_copied_database_makes_new_keys() {
             "the entry adding the new keys waits to go"
         );
         world.carry(d, actions);
+        // The caller keeps the old keys until `ForgetPreviousKeys`.
+        world.devices[d].record.previous = Some(seed_bytes(&world.devices[C].seeds));
         world.handle(d, Event::Start);
+        // In one case of two D restarts before it learns whether the relay stored the entry
+        // adding its new keys.
+        if seed % 2 == 1 {
+            for _ in 0..random.below(200) {
+                world.step();
+            }
+            world.restart(d);
+        }
         world.settle();
+        assert_eq!(world.devices[d].record.previous, None, "the old keys went");
         for at in [A, C, d] {
             world.write(at, 2);
         }
@@ -1118,5 +1159,131 @@ fn a_device_that_leaves_by_itself_is_rotated_away() {
         }
         let status = world.devices[C].machine.status(&SYNC_ID).unwrap();
         assert_eq!(status.state, State::Stopped);
+    });
+}
+
+/// C asks to leave while its own writes still wait to be sent, then restarts: the leave is kept
+/// and made once they are acknowledged (7.7).
+#[test]
+fn a_leave_asked_before_a_restart_still_happens() {
+    cases(|seed| {
+        let random = Random(Cell::new(seed));
+        let (mut world, _) = world(seed, &random);
+        let c = world.fingerprint(C);
+        world.go_offline(C);
+        world.write(C, 2);
+        let actions = world.devices[C]
+            .machine
+            .leave(&SYNC_ID, world.now, &random)
+            .unwrap();
+        world.carry(C, actions);
+        world.devices[C].record.leaving = true;
+        let status = world.devices[C].machine.status(&SYNC_ID).unwrap();
+        assert!(status.leaving && status.pending_up > 0);
+        world.restart(C);
+        assert!(world.devices[C].machine.status(&SYNC_ID).unwrap().leaving);
+        world.go_online(C);
+        world.settle();
+        world.write(A, 2);
+        world.settle();
+        world.report();
+
+        let status = world.devices[C].machine.status(&SYNC_ID).unwrap();
+        assert_eq!(status.state, State::Stopped);
+        assert!(!status.leaving);
+        assert_eq!(status.pending_up, 0, "its writes went before it left");
+        assert_same_records(&world, A, &[C]);
+        for at in [A, B] {
+            let status = world.devices[at].machine.status(&SYNC_ID).unwrap();
+            assert!(
+                status
+                    .devices
+                    .iter()
+                    .any(|d| d.fingerprint == c && !d.current)
+            );
+        }
+    });
+}
+
+/// A removes B and C in one request (7.7): A goes on alone, under an epoch neither holds.
+#[test]
+fn several_devices_removed_at_once() {
+    cases(|seed| {
+        let random = Random(Cell::new(seed));
+        let (mut world, _) = world(seed, &random);
+        let (b, c) = (world.fingerprint(B), world.fingerprint(C));
+        let actions = world.devices[A]
+            .machine
+            .remove_devices(&SYNC_ID, &[b, c], world.now, &random)
+            .unwrap();
+        world.carry(A, actions);
+        world.settle();
+        world.write(A, 2);
+        world.settle();
+        world.report();
+
+        let status = world.devices[A].machine.status(&SYNC_ID).unwrap();
+        let current: Vec<_> = status.devices.iter().filter(|d| d.current).collect();
+        assert_eq!(current.len(), 1);
+        assert!(current[0].this_device);
+        assert_eq!(status.error, None);
+        assert_eq!(status.pending_up, 0);
+        assert_eq!(status.pending_entries, 0);
+        let list = world.devices[A]
+            .machine
+            .database(&SYNC_ID)
+            .unwrap()
+            .device_list();
+        assert!(list.state().epoch().unwrap().number >= 3);
+        for at in [B, C] {
+            let status = world.devices[at].machine.status(&SYNC_ID).unwrap();
+            assert_eq!(status.state, State::Stopped);
+            assert!(status.notices.contains(&Notice::DeviceRemoved));
+        }
+    });
+}
+
+/// A removes B; B, stopped, logs in once a day (7.8). A resets keeping B: at B's next daily
+/// login it learns the reset, is reinstated, and goes on writing to the same records as A.
+#[test]
+fn a_removed_device_learns_of_a_reset_at_its_daily_login() {
+    cases(|seed| {
+        let random = Random(Cell::new(seed));
+        let (mut world, identity) = world(seed, &random);
+        let b = world.fingerprint(B);
+        let actions = world.devices[A]
+            .machine
+            .remove_devices(&SYNC_ID, &[b], world.now, &random)
+            .unwrap();
+        world.carry(A, actions);
+        world.settle();
+        assert_eq!(
+            world.devices[B].machine.status(&SYNC_ID).unwrap().state,
+            State::Stopped
+        );
+        let actions = world.devices[A]
+            .machine
+            .reset(&SYNC_ID, keys(&identity), &[b], world.now, &random)
+            .unwrap();
+        world.carry(A, actions);
+        world.settle();
+        let status = world.devices[B].machine.status(&SYNC_ID).unwrap();
+        assert_eq!(
+            status.state,
+            State::Stopped,
+            "B learns nothing before its login"
+        );
+
+        world.now += 24 * 60 * 60 * 1000 + 1;
+        world.timers();
+        world.settle();
+        let status = world.devices[B].machine.status(&SYNC_ID).unwrap();
+        assert_ne!(status.state, State::Stopped);
+        assert!(status.notices.contains(&Notice::Reinstated));
+        world.write(A, 2);
+        world.write(B, 2);
+        world.settle();
+        world.report();
+        assert_same_records(&world, A, &[C]);
     });
 }

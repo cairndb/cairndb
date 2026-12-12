@@ -27,6 +27,16 @@ pub struct Status {
     pub notices: Vec<Notice>,
     /// The devices of the list.
     pub devices: Vec<DeviceStatus>,
+    /// Device list entries not yet stored by the relay: this device's (removals, a leave, a
+    /// reset, new keys, entries from pairing) and those it passes on because the relay lacks
+    /// them.
+    pub pending_entries: usize,
+    /// A reset waits to be sent and the identity's keys are gone (a restart): the app asks for
+    /// the recovery words and gives them back (7.8).
+    pub identity_needed: bool,
+    /// The app asked this device to leave, and the entry is not made yet: it waits for
+    /// `pending_up` to reach 0 (7.7).
+    pub leaving: bool,
 }
 
 /// Where sync of a database is.
@@ -151,6 +161,10 @@ pub struct DeviceStatus {
     /// For a removed device, the devices it added in entries that a removal saw, which stay
     /// current: the app decides whether to offer removing them too (7.7 step 4).
     pub added: Vec<Fingerprint>,
+    /// For a removed device, the removal's time as its remover's report gave it: the time of
+    /// the first report read from the remover that holds the removal (after a restart, of the
+    /// latest kept). None for a removal by a reset, or before such a report.
+    pub removed_at: Option<u64>,
     /// The time of its latest report read, if any (8.1).
     pub report_time: Option<u64>,
     /// The schema version its latest report read names, if any.

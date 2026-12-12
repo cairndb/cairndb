@@ -47,6 +47,10 @@ pub struct SyncOptions {
     /// `paddingMinimum` (`spec/encryption.md` section 11): the smallest padded length of a
     /// sealed batch or report, a power of two from 4,096 to 1,048,576. Default 4,096.
     pub padding_minimum: u64,
+    /// `waitingBatchAge`: milliseconds a fetched batch waits for its epoch's key or its
+    /// device's entry before it is dropped and fetched again (7.6); at least 1,000. Default
+    /// 600,000 (10 minutes).
+    pub waiting_batch_age: u64,
 }
 
 /// The smallest `catchUpMemory`: 8 MiB.
@@ -58,6 +62,9 @@ pub const MIN_REPORT_INTERVAL: u64 = 10_000;
 /// The smallest `interval`: 1 second.
 pub const MIN_INTERVAL: u64 = 1_000;
 
+/// The smallest `waitingBatchAge`: 1 second.
+pub const MIN_WAITING_BATCH_AGE: u64 = 1_000;
+
 impl Default for SyncOptions {
     fn default() -> Self {
         Self {
@@ -68,6 +75,7 @@ impl Default for SyncOptions {
             catch_up_memory: 64 << 20,
             report_interval: 60_000,
             padding_minimum: DEFAULT_PADDING_MINIMUM,
+            waiting_batch_age: 600_000,
         }
     }
 }
@@ -84,7 +92,8 @@ impl SyncOptions {
             && self.catch_up_memory >= MIN_CATCH_UP_MEMORY
             && self.report_interval >= MIN_REPORT_INTERVAL
             && self.padding_minimum.is_power_of_two()
-            && (4_096..=1_048_576).contains(&self.padding_minimum);
+            && (4_096..=1_048_576).contains(&self.padding_minimum)
+            && self.waiting_batch_age >= MIN_WAITING_BATCH_AGE;
         if valid {
             Ok(())
         } else {
@@ -127,6 +136,7 @@ mod tests {
             |o| o.padding_minimum = 5_000,
             |o| o.padding_minimum = 2_048,
             |o| o.padding_minimum = 2 << 20,
+            |o| o.waiting_batch_age = 999,
         ] {
             assert_eq!(with(change), Err(Error::InvalidValue));
         }

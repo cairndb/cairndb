@@ -561,6 +561,7 @@ impl Connection {
         for db in self.databases.values_mut() {
             db.poll_window(now, false, random, out)?;
             db.lifecycle_tick(now);
+            db.drop_old_waiting(now);
         }
         let timed_out = self
             .requests
@@ -833,7 +834,7 @@ impl Connection {
                     batches,
                     more,
                 },
-            ) if id == sync_id => db.on_batches(batches, more, out),
+            ) if id == sync_id => db.on_batches(batches, more, now, out),
             (Requested::Put(sent), Body::Results { results }) if results.len() == sent.len() => {
                 db.on_put_results(&sent, &results, now, out);
             }
@@ -851,7 +852,7 @@ impl Connection {
                     sync_id: id,
                     reports,
                 },
-            ) if id == sync_id => db.on_reports(&reports, out),
+            ) if id == sync_id => db.on_reports(&reports, now, out),
             (Requested::Report, Body::Ok) => {}
             // A refused report is not sent again: the next one goes after the interval (8.1).
             (Requested::Report, Body::Error { code, .. }) if report_refusal(code).is_some() => {
@@ -892,9 +893,9 @@ impl Connection {
             .get_mut(&sync_id)
             .expect("a database's request");
         if code == ErrorCode::NotDevice && db.is_confirming_keys() {
-            // After a restart the new keys logged in: the relay never stored the entry adding
-            // them. The old keys log in again, and other keys are asked for (7.9).
-            db.new_keys_refused(out);
+            // After a restart the new keys logged in, and the relay says it does not know them:
+            // the old keys log in again and ask for the entry adding them, which decides (7.9).
+            db.new_keys_login_refused(out);
             return;
         }
         if matches!(code, ErrorCode::NotDevice | ErrorCode::UnknownDatabase) && db.is_joining() {

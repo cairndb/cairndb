@@ -405,12 +405,28 @@ fn a_report_follows_the_first_acknowledged_batch() {
             < at(|a| matches!(a, Action::Send(_)))
     );
     let report = sent(&acked);
+    let report_id = report[0].request_id;
     let Body::PutReport { ref report, .. } = report[0].body else {
         panic!("putReport");
     };
     let header = crate::report::ReportHeader::read(report).unwrap();
     assert_eq!(header.fingerprint, f.device.public_keys().fingerprint());
     assert_eq!(header.epoch, 1);
+    // The relay holds a report with a sequence as high (another copy's): the refusal is noted,
+    // and the report is not sent again (8.1).
+    let conflict = super::codes::ErrorCode::Conflict;
+    let refused = f.receive(
+        report_id,
+        Body::Error {
+            code: conflict.code(),
+            value: Value::Bytes(vec![0; 32]),
+        },
+    );
+    assert_eq!(sent(&refused), []);
+    let status = f.connection.status(&SYNC_ID).unwrap();
+    assert_eq!(status.error.map(|e| e.name), Some("conflict"));
+    assert_eq!(status.state, super::State::UpToDate);
+    assert_eq!(f.wait(5_000), []);
 }
 
 #[test]

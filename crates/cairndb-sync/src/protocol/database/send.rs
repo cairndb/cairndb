@@ -8,8 +8,8 @@ use cairndb_crypto::RandomSource;
 
 use super::{DatabaseSync, RETRY_LATER, Requested};
 use crate::SendError;
-use crate::batch::{Header, OwnChain, Received, open, span};
-use crate::device_list::{DeviceId, Hash};
+use crate::batch::{Header, OwnChain, Received, Waiting, open, span};
+use crate::device_list::{DeviceId, Entry, Hash};
 use crate::error::Error;
 use crate::protocol::codes::{ErrorCode, Handling};
 use crate::protocol::events::{Action, NewKeysReason};
@@ -24,12 +24,19 @@ const PUT_MESSAGE_ROOM: usize = 64 << 10;
 /// The longest wait a relay's retry time may set: 24 hours (section 14).
 pub(crate) const MAX_RETRY_WAIT: u64 = 24 * 60 * 60 * 1000;
 
+/// The exchanges the relay's bytes after `conflict` wait for their epoch's grant before they
+/// count as the relay's fault (7.5 step 1).
+const CONFLICT_GRANT_EXCHANGES: u64 = 3;
+
 /// What the relay's bytes under an own batch's number are (7.5).
 enum Verdict {
     Stored,
     Conflict,
     Equivocation,
     RelayFault,
+    /// They need a key this device lacks: entries and grants are fetched, and they are judged
+    /// again at the next exchange.
+    Waits,
 }
 
 /// One of the device's own sealed batches, until the relay acknowledges it.
@@ -116,6 +123,18 @@ impl DatabaseSync {
         self.seal(random, out)
     }
 
+    /// Whether the current epoch was started by an entry of this device that the relay has not
+    /// stored yet: nothing is sealed under its key before, since the relay may refuse it, and
+    /// then the key must not have been used (7.9).
+    fn own_epoch_unstored(&self) -> bool {
+        let Some(epoch) = self.list.state().epoch() else {
+            return false;
+        };
+        self.outbox_entries
+            .iter()
+            .any(|bytes| Entry::decode(bytes).is_ok_and(|entry| entry.hash() == epoch.entry))
+    }
+
     /// Seals the groups of own transactions that wait, under the current epoch's key. Nothing
     /// is sealed while the list has no current epoch (it needs a rotation, 6.5) or this device
     /// lacks its key: the groups wait. A group that cannot be signed (not under one of this
@@ -133,6 +152,7 @@ impl DatabaseSync {
             || !self.lifecycle.is_settled()
             || self.lifecycle.is_new_keys_needed()
             || self.lifecycle.is_epoch_refused()
+            || self.own_epoch_unstored()
         {
             return Ok(());
         }
@@ -323,8 +343,9 @@ impl DatabaseSync {
                     self.set_error(code.name(), Some(code), None);
                 }
                 (ErrorCode::UnknownEpoch | ErrorCode::UnknownDevice, _) => {
-                    // The relay lacks an entry that another device sent first; the batches go
-                    // again later.
+                    // The relay lacks an entry: those this device holds and the relay's heads
+                    // do not cover go first, and the batches again later.
+                    self.send_entries_relay_lacks(out);
                     self.put_after = later;
                     self.set_error(code.name(), Some(code), Some(later));
                     break;
@@ -414,6 +435,11 @@ impl DatabaseSync {
                 h.sync_id == self.sync_id && h.device_id == device_id && h.number == number
             })
         });
+        let waited = self
+            .conflict_waits
+            .get(&(device_id, number))
+            .copied()
+            .unwrap_or(0);
         let verdict = theirs.map_or(Verdict::RelayFault, |object| {
             if *object == own_object {
                 return Verdict::Stored;
@@ -422,10 +448,29 @@ impl DatabaseSync {
                 Ok(Received::Ready(opened)) if Some(opened.hash) == own_hash => Verdict::Stored,
                 Ok(Received::Ready(_)) => Verdict::Equivocation,
                 Err(Error::BadSignature) => Verdict::Conflict,
+                // No key of the epoch the header names: an entry that starts it may come, then
+                // its grant, for three exchanges (7.5 step 1). Bytes naming an epoch no entry
+                // starts once entries were fetched are the relay's fault.
+                Ok(Received::Waiting(Waiting::Key { epoch })) => {
+                    let started = !self.list.epoch_key_checks(epoch).is_empty();
+                    if waited < CONFLICT_GRANT_EXCHANGES && (started || waited == 0) {
+                        Verdict::Waits
+                    } else {
+                        Verdict::RelayFault
+                    }
+                }
                 _ => Verdict::RelayFault,
             }
         });
+        if !matches!(verdict, Verdict::Waits) {
+            self.conflict_waits.remove(&(device_id, number));
+        }
         match verdict {
+            Verdict::Waits => {
+                self.conflict_waits.insert((device_id, number), waited);
+                self.entries_due = true;
+                self.grants_due = true;
+            }
             Verdict::Stored => {
                 self.blocked.remove(&device_id);
                 self.acknowledge(device_id, number, out);
@@ -500,6 +545,50 @@ impl DatabaseSync {
             from: number,
             chain,
         });
+    }
+
+    /// The relay answered `unknownDevice` or `unknownEpoch`: it lacks an entry this device
+    /// holds. Every entry held that is neither one of the relay's last heads nor an ancestor of
+    /// one goes into the outbox, parents first, unless it is there already (7.5, "Order").
+    fn send_entries_relay_lacks(&mut self, out: &mut Vec<Action>) {
+        let Some(relay) = &self.relay else {
+            self.heads_due = true;
+            return;
+        };
+        let mut covered: BTreeSet<Hash> = BTreeSet::new();
+        let mut stack: Vec<Hash> = relay.entry_heads.clone();
+        while let Some(hash) = stack.pop() {
+            if covered.insert(hash)
+                && let Some(entry) = self.list.entry(&hash)
+            {
+                stack.extend(entry.body().parents.iter().copied());
+            }
+        }
+        let queued: BTreeSet<Hash> = self
+            .outbox_entries
+            .iter()
+            .filter_map(|bytes| Entry::decode(bytes).ok())
+            .map(|entry| entry.hash())
+            .collect();
+        let mut lacking: Vec<&Entry> = self
+            .list
+            .entries()
+            .filter(|entry| {
+                let hash = entry.hash();
+                !covered.contains(&hash) && !queued.contains(&hash)
+            })
+            .collect();
+        lacking.sort_by_key(|entry| (entry.body().number, entry.hash()));
+        if lacking.is_empty() {
+            // The relay's heads may be older than what it holds: they are asked for again.
+            self.heads_due = true;
+            return;
+        }
+        let entries: Vec<Vec<u8>> = lacking.iter().map(|entry| entry.encode()).collect();
+        self.passed_on
+            .extend(lacking.iter().map(|entry| entry.hash()));
+        self.outbox_entries.extend(entries);
+        self.keep_outbox(out);
     }
 
     /// Whether this device's list holds a cut-off for `device_id` below `number`.

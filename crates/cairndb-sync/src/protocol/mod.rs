@@ -28,7 +28,9 @@ mod tests;
 pub use codes::{ErrorCode, Handling};
 pub use connection::{Connection, ConnectionState};
 pub use database::{DatabaseSync, Joining, NewDatabase, Stored};
-pub use events::{Action, Event, Failed, NewKeysReason, QuarantineReason, Unacknowledged};
+pub use events::{
+    Action, Event, Failed, NewKeysReason, QuarantineReason, SealingHeld, Unacknowledged,
+};
 pub use login::{check_login, login, login_fields};
 pub use message::{
     Body, DatabaseHeads, MAX_APPEND_ENTRIES, MAX_APPEND_GRANTS, MAX_FETCH_BYTES, MAX_FETCH_HASHES,
