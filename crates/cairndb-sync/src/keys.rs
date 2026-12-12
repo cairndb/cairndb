@@ -78,6 +78,31 @@ impl EpochKeys {
         checks.iter().any(|check| !self.holds_check(epoch, check))
     }
 
+    /// The key of `epoch` whose key check value is `check`, if held.
+    #[must_use]
+    pub fn with_check(&self, epoch: u32, check: &[u8; 32]) -> Option<&Key> {
+        self.keys
+            .get(&epoch)?
+            .iter()
+            .find(|(held, _)| check_values_match(held, check))
+            .map(|(_, key)| key)
+    }
+
+    /// Every key held, with its epoch, the lowest epoch first.
+    pub fn all(&self) -> impl Iterator<Item = (u32, &Key)> {
+        self.keys
+            .iter()
+            .flat_map(|(epoch, keys)| keys.iter().map(move |(_, key)| (*epoch, key)))
+    }
+
+    /// The key of the newest epoch held: what a report is sealed under when the device lacks
+    /// the current epoch's key (`spec/sync.md` section 8.1).
+    #[must_use]
+    pub fn newest(&self) -> Option<(u32, &Key)> {
+        let (epoch, keys) = self.keys.iter().next_back()?;
+        keys.first().map(|(_, key)| (*epoch, key))
+    }
+
     /// The key new batches and reports are sealed under: that of the current epoch of `list`
     /// (6.5), the one whose key check value the current epoch entry names. `None` when the list
     /// has no current epoch (it needs a rotation, and nothing is sealed until it has one) or this

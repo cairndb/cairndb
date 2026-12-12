@@ -12,7 +12,7 @@ use crate::batch::{Header, OwnChain, Received, open, span};
 use crate::device_list::{DeviceId, Hash};
 use crate::error::Error;
 use crate::protocol::codes::{ErrorCode, Handling};
-use crate::protocol::events::Action;
+use crate::protocol::events::{Action, NewKeysReason};
 use crate::protocol::message::{
     Body, MAX_FETCH_BYTES, MAX_MESSAGE_BYTES, MAX_PUT_BATCHES, Outcome, Value,
 };
@@ -41,6 +41,8 @@ pub(super) struct OwnBatch {
     transactions: usize,
     /// The signed batch's hash, when known.
     hash: Option<Hash>,
+    /// The hash of the batch before it under the same id, when known (zeros for batch 1).
+    previous: Option<Hash>,
 }
 
 impl OwnBatch {
@@ -50,6 +52,7 @@ impl OwnBatch {
         object: Vec<u8>,
         transactions: usize,
         hash: Option<Hash>,
+        previous: Option<Hash>,
     ) -> Self {
         Self {
             device_id,
@@ -57,11 +60,20 @@ impl OwnBatch {
             object,
             transactions,
             hash,
+            previous,
         }
+    }
+
+    pub(super) fn previous(&self) -> Option<Hash> {
+        self.previous
     }
 
     pub(super) fn number(&self) -> u64 {
         self.number
+    }
+
+    pub(super) fn device_id(&self) -> DeviceId {
+        self.device_id
     }
 }
 
@@ -114,6 +126,16 @@ impl DatabaseSync {
         random: &R,
         out: &mut Vec<Action>,
     ) -> Result<(), R::Error> {
+        // A removed device seals nothing more; one that needs new keys seals nothing under its
+        // id, and one changing its keys seals under the new id once the relay holds the entry
+        // that adds it (7.9).
+        if self.list.state().removed().contains(&self.fingerprint)
+            || !self.lifecycle.is_settled()
+            || self.lifecycle.is_new_keys_needed()
+            || self.lifecycle.is_epoch_refused()
+        {
+            return Ok(());
+        }
         let mut kept: VecDeque<Vec<Vec<u8>>> = VecDeque::new();
         let mut stuck: BTreeSet<Option<DeviceId>> = BTreeSet::new();
         let result = loop {
@@ -182,6 +204,7 @@ impl DatabaseSync {
                 object,
                 count,
                 Some(next.hash),
+                Some(chain.hash),
             ));
         };
         // The groups kept go back first, in their order, before those not tried.
@@ -189,6 +212,25 @@ impl DatabaseSync {
             self.unsealed.push_front(group);
         }
         result
+    }
+
+    /// The hash of own batch `number` of `device_id` while it waits for acknowledgement.
+    pub(super) fn unacked_hash(&self, device_id: DeviceId, number: u64) -> Option<Hash> {
+        self.unacked
+            .iter()
+            .find(|b| b.device_id == device_id && b.number == number)
+            .and_then(|b| b.hash)
+    }
+
+    /// Whether every own transaction past the batching window is sealed, and the relay has
+    /// acknowledged every batch under this device's current ids: batches under the ids of keys
+    /// replaced after a conflict do not hold reports or a leave back (7.9).
+    pub(super) fn own_batches_settled(&self) -> bool {
+        self.unsealed.iter().all(Vec::is_empty)
+            && self
+                .unacked
+                .iter()
+                .all(|batch| !self.own_ids.contains(&batch.device_id))
     }
 
     /// Own transactions not yet acknowledged: waiting in the window, waiting to be sealed, or
@@ -347,8 +389,8 @@ impl DatabaseSync {
     /// - anything else, or nothing: the relay's fault (`relayFault`); the batch goes again
     ///   later.
     ///
-    /// After `batchConflict` or `equivocation` the device id's batches are not sent again;
-    /// going on under new keys is for `sync-lifecycle` (7.9).
+    /// After `batchConflict` or `equivocation` the device id's batches are not sent again: the
+    /// relay's bytes are kept as proof, and the device asks for new keys (7.9).
     pub(crate) fn on_conflict_batches(
         &mut self,
         device_id: DeviceId,
@@ -389,8 +431,36 @@ impl DatabaseSync {
                 self.acknowledge(device_id, number, out);
                 self.error = None;
             }
-            Verdict::Conflict => self.notice(Notice::BatchConflict { device_id, number }),
-            Verdict::Equivocation => self.notice(Notice::Equivocation { device_id, number }),
+            Verdict::Conflict | Verdict::Equivocation => {
+                let (notice, reason) = if matches!(verdict, Verdict::Conflict) {
+                    (
+                        Notice::BatchConflict { device_id, number },
+                        NewKeysReason::BatchConflict,
+                    )
+                } else {
+                    (
+                        Notice::Equivocation { device_id, number },
+                        NewKeysReason::Equivocation,
+                    )
+                };
+                if let Some(object) = theirs {
+                    out.push(Action::StoreProof {
+                        sync_id: self.sync_id,
+                        device_id,
+                        number,
+                        object: object.clone(),
+                    });
+                }
+                self.notice(notice);
+                // Under an id of keys already replaced, new keys were made: nothing more to ask.
+                if self.own_ids.contains(&device_id) {
+                    self.needs_new_keys(reason);
+                }
+                // `NewKeysNeeded` goes before the chain goes back: a caller that stored the
+                // lowered chain has stored that nothing is sealed under the id any more.
+                out.append(&mut self.queued);
+                self.drop_own_batches(device_id, number, out);
+            }
             Verdict::RelayFault => {
                 let later = now.saturating_add(RETRY_LATER);
                 self.blocked.insert(device_id, later);
@@ -398,6 +468,38 @@ impl DatabaseSync {
                 self.set_error("relayFault", None, Some(later));
             }
         }
+    }
+
+    /// Own batches from `number` on under `device_id` that the relay will never take: it holds
+    /// another batch at `number` (`batchConflict`, `equivocation`), and the later ones chain on
+    /// this device's. They leave the batches to send, and the id's chain goes back to the last
+    /// batch the relay holds, so that cut-offs name it ([`Action::OwnBatchesDropped`]). Nothing
+    /// is sealed under the id again: new keys are asked for, or were made.
+    fn drop_own_batches(&mut self, device_id: DeviceId, number: u64, out: &mut Vec<Action>) {
+        let previous = self
+            .unacked
+            .iter()
+            .find(|b| b.device_id == device_id && b.number == number)
+            .and_then(OwnBatch::previous);
+        self.unacked
+            .retain(|b| !(b.device_id == device_id && b.number >= number));
+        self.blocked.remove(&device_id);
+        let mut chain = self
+            .chains
+            .get(&device_id)
+            .copied()
+            .unwrap_or_else(|| OwnChain::new(device_id));
+        if let Some(previous) = previous {
+            chain.number = number - 1;
+            chain.hash = previous;
+            self.chains.insert(device_id, chain);
+        }
+        out.push(Action::OwnBatchesDropped {
+            sync_id: self.sync_id,
+            device_id,
+            from: number,
+            chain,
+        });
     }
 
     /// Whether this device's list holds a cut-off for `device_id` below `number`.
@@ -414,6 +516,7 @@ impl DatabaseSync {
         self.unacked
             .retain(|b| !(b.device_id == device_id && b.number == number));
         if self.unacked.len() < before {
+            self.reports.wanted = true;
             out.push(Action::Acknowledged {
                 sync_id: self.sync_id,
                 device_id,

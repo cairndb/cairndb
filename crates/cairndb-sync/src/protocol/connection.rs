@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use cairndb_crypto::RandomSource;
+use cairndb_crypto::{PrivateKeys, RandomSource};
 
 use super::codes::{ErrorCode, Handling};
 use super::database::{DatabaseSync, RETRY_LATER, Requested};
@@ -17,7 +17,8 @@ use super::login::login;
 use super::message::{Body, Message, Value};
 use super::options::{SyncOptions, When};
 use super::status::{State as StatusState, Status};
-use crate::device_list::SyncId;
+use crate::SendError;
+use crate::device_list::{Fingerprint, SyncId};
 
 /// A device sends `ping` after this long without sending (4.2).
 const KEEPALIVE: u64 = 25_000;
@@ -230,10 +231,161 @@ impl Connection {
         random: &R,
     ) -> Result<Vec<Action>, Failed<R::Error>> {
         let mut out = Vec::new();
+        self.take_queued(&mut out);
+        let result = self.take_event(event, now, random, &mut out);
+        self.take_queued(&mut out);
+        match result {
+            Ok(()) => Ok(out),
+            Err(error) => Err(Failed {
+                actions: out,
+                error,
+            }),
+        }
+    }
+
+    /// Actions the databases made outside the actions of an event's steps.
+    fn take_queued(&mut self, out: &mut Vec<Action>) {
         for db in self.databases.values_mut() {
             out.extend(db.take_queued());
         }
-        match self.take_event(event, now, random, &mut out) {
+    }
+
+    /// Removes the current devices `devices` from a database (`spec/sync.md` section 7.7):
+    /// one `removeDevice` each, sent at the next chance. Returns what the caller does, as
+    /// [`Connection::handle`] does. The devices each removed device added stay current; the
+    /// status names them ([`DeviceStatus::added`](super::DeviceStatus::added)) for the app to
+    /// offer removing them too.
+    ///
+    /// # Errors
+    ///
+    /// [`Failed`], holding the actions up to the failure, which the caller still carries out
+    /// (entries already made stay made), and as its error: [`SendError::Refused`] with
+    /// [`crate::Error::InvalidValue`] for an unknown database, a device not current, or while
+    /// a reset or a change of keys is under way, or [`crate::Error::DeviceRemoved`] when this
+    /// device is removed; [`SendError::Random`] when the random source fails.
+    pub fn remove_devices<R: RandomSource + ?Sized>(
+        &mut self,
+        sync_id: &SyncId,
+        devices: &[Fingerprint],
+        now: u64,
+        random: &R,
+    ) -> Result<Vec<Action>, Failed<SendError<R::Error>>> {
+        self.lifecycle_step(sync_id, now, random, |db, out| {
+            db.remove_devices(devices, random, out)
+        })
+    }
+
+    /// This device leaves a database by itself (7.7). The `removeDevice` is made once every
+    /// own transaction is sealed and acknowledged (`pendingUp` is 0; the app stops writing to
+    /// the database and may end the batching window), and the database stops once it is sent;
+    /// another device rotates. This device's earlier keys
+    /// ([`DeviceStatus::earlier_keys_of_this_device`](super::DeviceStatus::earlier_keys_of_this_device))
+    /// are not removed with it: another copy may use them, and the app removes them if the
+    /// person says so. The caller sets [`Stored::leaving`](super::Stored::leaving) so
+    /// that a restart before then still leaves. A database that left does not log in again to
+    /// learn of a reset, until a restart; the app turns its sync off.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::remove_devices`].
+    pub fn leave<R: RandomSource + ?Sized>(
+        &mut self,
+        sync_id: &SyncId,
+        now: u64,
+        random: &R,
+    ) -> Result<Vec<Action>, Failed<SendError<R::Error>>> {
+        self.lifecycle_step(sync_id, now, random, |db, out| db.leave(random, out))
+    }
+
+    /// A reset of a database with the recovery words (7.8): `identity` is the identity's keys,
+    /// derived from them, and `keep` the devices the reset keeps besides this one. The database
+    /// logs in as the identity to send the reset, then forgets `identity` and logs in again as
+    /// this device.
+    ///
+    /// After a restart before the reset was sent, [`Action::IdentityNeeded`] asks for the
+    /// identity's keys again: give them with [`Connection::send_reset`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::remove_devices`]; [`crate::Error::InvalidValue`] also when `identity` is
+    /// not the database's, `keep` names a device no entry adds, or no entry adds this device (a
+    /// device recovering on a new install joins first, 7.3).
+    pub fn reset<R: RandomSource + ?Sized>(
+        &mut self,
+        sync_id: &SyncId,
+        identity: PrivateKeys,
+        keep: &[Fingerprint],
+        now: u64,
+        random: &R,
+    ) -> Result<Vec<Action>, Failed<SendError<R::Error>>> {
+        self.lifecycle_step(sync_id, now, random, |db, out| {
+            db.reset(identity, keep, random, out)
+        })
+    }
+
+    /// New device keys for a database (7.9): after [`Action::NewKeysNeeded`], or when the core
+    /// found the database copied or restored. The caller keeps `device` as the database's keys
+    /// and the old ones until [`Action::ForgetPreviousKeys`]; the core writes under the device
+    /// id derived from `device` from now on ([`crate::device_list::device_id`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::remove_devices`]; [`crate::Error::InvalidValue`] also when an entry
+    /// already adds `device`.
+    pub fn replace_keys<R: RandomSource + ?Sized>(
+        &mut self,
+        sync_id: &SyncId,
+        device: PrivateKeys,
+        now: u64,
+        random: &R,
+    ) -> Result<Vec<Action>, Failed<SendError<R::Error>>> {
+        self.lifecycle_step(sync_id, now, random, |db, out| {
+            db.replace_keys(device, random, out)
+        })
+    }
+
+    /// The identity's keys again, from the recovery words, for a reset that waits in the
+    /// outbox after a restart ([`Action::IdentityNeeded`], 7.8): the database logs in as the
+    /// identity, sends the reset, then forgets them and logs in as this device.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::remove_devices`]; [`crate::Error::InvalidValue`] when no reset waits
+    /// for them or `identity` is not the database's.
+    pub fn send_reset<R: RandomSource + ?Sized>(
+        &mut self,
+        sync_id: &SyncId,
+        identity: PrivateKeys,
+        now: u64,
+        random: &R,
+    ) -> Result<Vec<Action>, Failed<SendError<R::Error>>> {
+        self.lifecycle_step(sync_id, now, random, |db, _| {
+            db.give_identity(identity).map_err(SendError::Refused)
+        })
+    }
+
+    /// Runs one step of a database's lifetime, then sends what is due. On an error the
+    /// actions made up to it are kept, as [`Connection::handle`] keeps them.
+    fn lifecycle_step<R: RandomSource + ?Sized>(
+        &mut self,
+        sync_id: &SyncId,
+        now: u64,
+        random: &R,
+        step: impl FnOnce(&mut DatabaseSync, &mut Vec<Action>) -> Result<(), SendError<R::Error>>,
+    ) -> Result<Vec<Action>, Failed<SendError<R::Error>>> {
+        let mut out = Vec::new();
+        self.take_queued(&mut out);
+        let result = match self.databases.get_mut(sync_id) {
+            None => Err(SendError::Refused(crate::Error::InvalidValue)),
+            Some(db) => step(db, &mut out),
+        }
+        .and_then(|()| {
+            self.tick(now, random, &mut out)
+                .and_then(|()| self.pump(now, random, &mut out))
+                .map_err(SendError::Random)
+        });
+        self.take_queued(&mut out);
+        match result {
             Ok(()) => Ok(out),
             Err(error) => Err(Failed {
                 actions: out,
@@ -321,6 +473,16 @@ impl Connection {
                     db.set_error(error.name(), None, None);
                 }
             }
+            Event::CoreState {
+                sync_id,
+                schema,
+                quarantined,
+                refused,
+            } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.core_state(schema, quarantined, refused);
+                }
+            }
         }
         self.tick(now, random, out)?;
         self.pump(now, random, out)
@@ -398,6 +560,7 @@ impl Connection {
     ) -> Result<(), R::Error> {
         for db in self.databases.values_mut() {
             db.poll_window(now, false, random, out)?;
+            db.lifecycle_tick(now);
         }
         let timed_out = self
             .requests
@@ -470,7 +633,7 @@ impl Connection {
                 break;
             }
             let db = self.databases.get_mut(&sync_id).expect("listed");
-            db.seal(random, out)?;
+            db.prepare(now, random, out)?;
             if let Some((body, requested)) = db.next_request(now) {
                 self.send(body, Request::Database(sync_id, requested), now, out);
             }
@@ -500,7 +663,7 @@ impl Connection {
         match self.nonce {
             Some((nonce, at)) if now.saturating_sub(at) < NONCE_LIFETIME => {
                 let db = &self.databases[&sync_id];
-                let body = login(db.device_keys(), &self.origin, &nonce, sync_id, random)?;
+                let body = login(db.login_keys(), &self.origin, &nonce, sync_id, random)?;
                 self.nonce = None;
                 self.login_queue.pop_front();
                 self.logging_in = Some(sync_id);
@@ -682,6 +845,18 @@ impl Connection {
                     ..
                 },
             ) if id == sync_id => db.on_conflict_batches(device_id, number, &batches, now, out),
+            (
+                Requested::Reports,
+                Body::Reports {
+                    sync_id: id,
+                    reports,
+                },
+            ) if id == sync_id => db.on_reports(&reports, out),
+            (Requested::Report, Body::Ok) => {}
+            // A refused report is not sent again: the next one goes after the interval (8.1).
+            (Requested::Report, Body::Error { code, .. }) if report_refusal(code).is_some() => {
+                db.report_refused(report_refusal(code).expect("checked above"));
+            }
             (requested, Body::Error { code, value }) => {
                 match requested {
                     // Sent again by `pump` once the hold is over.
@@ -716,6 +891,12 @@ impl Connection {
             .databases
             .get_mut(&sync_id)
             .expect("a database's request");
+        if code == ErrorCode::NotDevice && db.is_confirming_keys() {
+            // After a restart the new keys logged in: the relay never stored the entry adding
+            // them. The old keys log in again, and other keys are asked for (7.9).
+            db.new_keys_refused(out);
+            return;
+        }
         if matches!(code, ErrorCode::NotDevice | ErrorCode::UnknownDatabase) && db.is_joining() {
             // Only this database waits: the connection, shared with others, stays open.
             let retry_at = now.saturating_add(JOIN_RETRY);
@@ -832,6 +1013,12 @@ fn origins_must_be_serialised() {
     ] {
         assert!(!is_serialized_origin(bad), "{bad}");
     }
+}
+
+/// The code of a refused report that the device notes and goes on from: any but those that
+/// log in again.
+fn report_refusal(code: u64) -> Option<ErrorCode> {
+    ErrorCode::from_code(code).filter(|code| code.handling() != Handling::Login)
 }
 
 /// Whether an error is about the database as a whole, not one request or item: the device

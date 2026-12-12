@@ -13,10 +13,11 @@
 //! - [`report`]: reports (8.1) and stability (8.2).
 //! - [`protocol`]: the protocol's messages (section 5) and a device's state machine for one
 //!   relay (12.1): logging in, creating and joining a database, learning what is new, sending
-//!   and taking in batches, with the status (15), options (16) and error codes (13).
+//!   and taking in batches, sending and reading reports (8.1), removing devices, leaving, a
+//!   reset with the recovery words and new keys for a copied database (7.7 to 7.9), with the
+//!   status (15), options (16) and error codes (13).
 //!
-//! Reports in the protocol, removal, reset, compaction, snapshots, pairing and the relay come
-//! later.
+//! Compaction, snapshots, pairing and the relay come later.
 
 pub mod batch;
 mod cbor;

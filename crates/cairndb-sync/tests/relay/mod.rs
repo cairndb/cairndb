@@ -1,7 +1,8 @@
 //! A relay in memory, for the protocol test: one database, the relay's rules that the test
-//! needs (`spec/sync.md` sections 7.1, 7.2, 10.2 and 5.2), and pushes of `heads`. It is not
-//! the relay server, which is its own program; it checks logins, entries and batch numbers,
-//! not quotas, rate limits, cut-offs or the race window.
+//! needs (`spec/sync.md` sections 7.1, 7.2, 8.1, 10.2 and 5.2), and pushes of `heads`. It is
+//! not the relay server, which is its own program; it checks logins (of devices and of the
+//! identity), entries, batch numbers and report sequences, not quotas, rate limits, cut-offs or
+//! the race window: so a removed device's late batches reach the others, which set them aside.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +12,7 @@ use cairndb_sync::device_list::{DeviceId, DeviceList, Entry, Fingerprint, Hash, 
 use cairndb_sync::protocol::{
     Body, DatabaseHeads, ErrorCode, Message, Outcome, Value, check_login,
 };
+use cairndb_sync::report::ReportHeader;
 use sha2::{Digest, Sha256};
 
 /// The relay's public origin.
@@ -21,6 +23,8 @@ pub const ORIGIN: &str = "https://relay.example.org";
 struct Session {
     nonce: Option<[u8; 32]>,
     signer: Option<Fingerprint>,
+    /// Logged in as the identity: only entries may be sent and fetched (7.1).
+    identity: bool,
 }
 
 /// The database the relay holds.
@@ -31,6 +35,9 @@ struct Stored {
     entries: Vec<(Hash, Vec<u8>, Vec<Hash>)>,
     grants: Vec<Vec<u8>>,
     batches: BTreeMap<(DeviceId, u64), Vec<u8>>,
+    /// The report with the highest sequence of each device, and how many were stored.
+    reports: BTreeMap<Fingerprint, (u64, Vec<u8>)>,
+    report_count: u64,
 }
 
 pub struct Relay {
@@ -54,9 +61,16 @@ impl Relay {
         self.sessions[at] = Some(Session {
             nonce: Some(nonce),
             signer: None,
+            identity: false,
         });
         let challenge = Body::Challenge { version: 1, nonce };
         vec![(at, Message::new(0, challenge).encode())]
+    }
+
+    /// Room for one more device's connection; returns its place.
+    pub fn add_device(&mut self) -> usize {
+        self.sessions.push(None);
+        self.sessions.len() - 1
     }
 
     pub fn disconnect(&mut self, at: usize) {
@@ -145,6 +159,8 @@ impl Relay {
                     entries: vec![(create.hash(), entry, Vec::new())],
                     grants,
                     batches: BTreeMap::new(),
+                    reports: BTreeMap::new(),
+                    report_count: 0,
                 });
                 (Body::Ok, true)
             }
@@ -153,6 +169,15 @@ impl Relay {
                 let Some(signer) = session.signer else {
                     return (refusal(ErrorCode::Unauthenticated), false);
                 };
+                let allowed = matches!(
+                    other,
+                    Body::AppendEntries { .. }
+                        | Body::FetchEntries { .. }
+                        | Body::FetchBatches { .. }
+                );
+                if session.identity && !allowed {
+                    return (refusal(ErrorCode::NotDevice), false);
+                }
                 let stored = self.database.as_mut().expect("logged in to it");
                 stored.request(signer, other)
             }
@@ -231,6 +256,31 @@ impl Stored {
                     false,
                 )
             }
+            Body::PutReport { report, .. } => {
+                let Ok(header) = ReportHeader::read(&report) else {
+                    return (refusal(ErrorCode::Malformed), false);
+                };
+                if header.fingerprint != signer {
+                    return (refusal(ErrorCode::BadSignature), false);
+                }
+                if self
+                    .reports
+                    .get(&signer)
+                    .is_some_and(|(sequence, _)| header.sequence <= *sequence)
+                {
+                    return (refusal(ErrorCode::Conflict), false);
+                }
+                self.reports.insert(signer, (header.sequence, report));
+                self.report_count += 1;
+                (Body::Ok, true)
+            }
+            Body::FetchReports { .. } => (
+                Body::Reports {
+                    sync_id: self.sync_id,
+                    reports: self.reports.values().map(|(_, r)| r.clone()).collect(),
+                },
+                false,
+            ),
             _ => (refusal(ErrorCode::Malformed), false),
         }
     }
@@ -347,7 +397,8 @@ fn login(
         return (refusal(ErrorCode::UnknownDatabase), false);
     };
     let state = stored.list.state();
-    if !state.is_current(signer) {
+    let identity = *signer == stored.list.identity();
+    if !identity && !state.is_current(signer) {
         let code = if state.removed().contains(signer) {
             ErrorCode::DeviceRemoved
         } else {
@@ -355,11 +406,15 @@ fn login(
         };
         return (refusal(code), false);
     }
-    let keys = stored.list.public_keys(signer).expect("a current device");
+    let keys = stored
+        .list
+        .public_keys(signer)
+        .expect("a current device or the identity");
     if check_login(body, ORIGIN, &nonce, keys).is_err() {
         return (refusal(ErrorCode::BadLogin), false);
     }
     session.signer = Some(*signer);
+    session.identity = identity;
     let token = nonce_of(random);
     let body = Body::LoginResult {
         token,
@@ -378,7 +433,7 @@ fn heads(stored: &Stored) -> DatabaseHeads {
         sync_id: stored.sync_id,
         batch_heads,
         entry_heads: stored.list.state().heads().iter().copied().collect(),
-        reports: 0,
+        reports: stored.report_count,
         snapshot: None,
     }
 }

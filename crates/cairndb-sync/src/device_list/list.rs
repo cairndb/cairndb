@@ -198,6 +198,62 @@ impl DeviceList {
         checks
     }
 
+    /// The entries held, in no order.
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.values()
+    }
+
+    /// The list without the entry `hash` and every entry held that descends from it: built
+    /// again from the other entries held, each taken in again after its parents, with the
+    /// returned hashes left out (`hash` first). Entries kept aside are not carried over; they
+    /// come again when their parents are asked for. A device takes back an entry of its own
+    /// that the relay refused for good, so that its list stays the one the others hold.
+    #[must_use]
+    pub fn without(&self, hash: &Hash) -> (Self, Vec<Hash>) {
+        let mut left_out = vec![*hash];
+        let mut out: HashSet<Hash> = HashSet::from([*hash]);
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (held, entry) in &self.entries {
+                if !out.contains(held) && entry.body().parents.iter().any(|p| out.contains(p)) {
+                    out.insert(*held);
+                    left_out.push(*held);
+                    grew = true;
+                }
+            }
+        }
+        let mut list = Self::new(self.sync_id, self.identity);
+        let mut waiting: Vec<&Entry> = self
+            .entries
+            .iter()
+            .filter(|(held, _)| !out.contains(*held))
+            .map(|(_, entry)| entry)
+            .collect();
+        waiting.sort_by_key(|entry| entry.body().number);
+        loop {
+            let before = waiting.len();
+            waiting.retain(|entry| {
+                if entry
+                    .body()
+                    .parents
+                    .iter()
+                    .all(|parent| list.entries.contains_key(parent))
+                {
+                    // Each was taken in once already, so it is taken in again.
+                    let _ = list.receive(&entry.encode());
+                    false
+                } else {
+                    true
+                }
+            });
+            if waiting.is_empty() || waiting.len() == before {
+                break;
+            }
+        }
+        (list, left_out)
+    }
+
     /// The public keys of a device or of the identity, once an entry that carries them is held.
     #[must_use]
     pub fn public_keys(&self, fingerprint: &Fingerprint) -> Option<&PublicKeys> {

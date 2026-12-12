@@ -282,10 +282,7 @@ fn own_batches_go_in_order_and_a_conflict_is_judged_from_the_relays_bytes() {
     // Recorded before it is sent.
     assert!(matches!(first[0], Action::RecordOwnBatch { ref chain, .. } if chain.number == 1));
     let put = sent(&first);
-    let Body::PutBatches { ref batches, .. } = put[0].body else {
-        panic!("putBatches");
-    };
-    assert_eq!(batches.len(), 1);
+    assert!(matches!(put[0].body, Body::PutBatches { ref batches, .. } if batches.len() == 1));
     // Acknowledged.
     let acked = f.receive(
         put[0].request_id,
@@ -379,6 +376,41 @@ fn own_batches_go_in_order_and_a_conflict_is_judged_from_the_relays_bytes() {
         number: 2
     }));
     assert_eq!(f.connection.status(&SYNC_ID).unwrap().pending_up, 0);
+}
+
+#[test]
+fn a_report_follows_the_first_acknowledged_batch() {
+    let mut f = Fixture::new();
+    f.logged_in();
+    // No report goes before the core has said what it holds.
+    f.handle(Event::CoreState {
+        sync_id: SYNC_ID,
+        schema: 1,
+        quarantined: 0,
+        refused: Vec::new(),
+    });
+    let put = sent(&f.handle(Event::Transactions {
+        sync_id: SYNC_ID,
+        transactions: vec![test_transaction(DEVICE_ID, 1, 1)],
+    }));
+    let ok = Outcome {
+        code: 0,
+        value: Value::Uint(0),
+    };
+    let acked = f.receive(put[0].request_id, Body::Results { results: vec![ok] });
+    // Its sequence is kept before it goes (8.1), and it goes last in the exchange.
+    let at = |want: fn(&Action) -> bool| acked.iter().position(want).unwrap();
+    assert!(
+        at(|a| matches!(a, Action::ReportSequence { sequence, .. } if *sequence >= 1_000_000))
+            < at(|a| matches!(a, Action::Send(_)))
+    );
+    let report = sent(&acked);
+    let Body::PutReport { ref report, .. } = report[0].body else {
+        panic!("putReport");
+    };
+    let header = crate::report::ReportHeader::read(report).unwrap();
+    assert_eq!(header.fingerprint, f.device.public_keys().fingerprint());
+    assert_eq!(header.epoch, 1);
 }
 
 #[test]

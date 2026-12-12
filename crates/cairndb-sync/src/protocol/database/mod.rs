@@ -6,16 +6,23 @@
 //! - `receive`: entries, grants and batches from the relay, and taking transactions in (7.4,
 //!   7.6).
 //! - `send`: the device's own transactions, gathered, sealed and sent (7.5).
+//! - `report`: this device's reports and the other devices' (8.1).
+//! - `lifecycle`: removing devices, leaving, a reset, new keys and rotations (6.5, 7.7 to
+//!   7.9).
 
+mod lifecycle;
 mod receive;
+mod report;
 mod send;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cairndb_crypto::{Key, PrivateKeys, RandomSource, database_key_check, make_grant};
 
 use super::codes::{ErrorCode, Handling};
-use super::events::{Action, Unacknowledged};
+use super::events::{Action, NewKeysReason, Unacknowledged};
 use super::message::{
     Body, DatabaseHeads, MAX_APPEND_ENTRIES, MAX_APPEND_GRANTS, MAX_FETCH_BYTES, MAX_FETCH_HASHES,
     Outcome, Value,
@@ -30,7 +37,9 @@ use crate::device_list::{
 use crate::error::Error;
 use crate::keys::EpochKeys;
 
+use lifecycle::Lifecycle;
 use receive::{Pending, WaitingBatch};
+use report::Reports;
 use send::OwnBatch;
 
 pub(crate) use send::MAX_RETRY_WAIT;
@@ -115,6 +124,26 @@ pub struct Stored {
     pub outbox_entries: Vec<Vec<u8>>,
     /// The grants of the last [`Action::Outbox`].
     pub outbox_grants: Vec<Vec<u8>>,
+    /// The sequence of the last [`Action::ReportSequence`]; 0 before the first report.
+    pub report_sequence: u64,
+    /// The reports of [`Action::StoreReport`], the latest of each device.
+    pub reports: Vec<Vec<u8>>,
+    /// This device's old keys while a change of keys waits (7.9): from
+    /// [`Connection::replace_keys`](super::Connection::replace_keys), when `device` became the
+    /// new keys, until [`Action::ForgetPreviousKeys`].
+    pub previous_device: Option<PrivateKeys>,
+    /// Whether the app asked this device to leave ([`Connection::leave`](super::Connection::leave)):
+    /// set when `leave` returns `Ok`, or `Failed` with [`SendError::Random`](crate::SendError::Random),
+    /// and kept; the leave is made once nothing waits to be sent. Once this device shows as
+    /// removed in the status the field has no effect, and the caller may clear it.
+    pub leaving: bool,
+    /// Why new keys are needed: from [`Action::NewKeysNeeded`] until the caller gives them with
+    /// [`Connection::replace_keys`](super::Connection::replace_keys) (it is not read while
+    /// `previous_device` is set). Nothing is sealed under this device's id meanwhile.
+    pub new_keys_needed: Option<NewKeysReason>,
+    /// This device's earlier keys, from [`Action::ForgetPreviousKeys`]: their fingerprint and
+    /// the report sequence when they were replaced.
+    pub earlier_keys: Vec<(Fingerprint, u64)>,
 }
 
 /// What a request was, to read its reply.
@@ -133,6 +162,10 @@ pub(crate) enum Requested {
     Put(Vec<(DeviceId, u64)>),
     /// The relay's bytes under an own batch's number, after `conflict` (7.5).
     Conflict(DeviceId, u64),
+    /// `fetchReports`.
+    Reports,
+    /// `putReport`.
+    Report,
 }
 
 /// Where the database's session with the relay is.
@@ -219,6 +252,8 @@ pub struct DatabaseSync {
     error: Option<StatusError>,
     notices: Vec<Notice>,
     options: SyncOptions,
+    reports: Reports,
+    lifecycle: Lifecycle,
 }
 
 impl DatabaseSync {
@@ -353,8 +388,15 @@ impl DatabaseSync {
             target,
             outbox_entries,
             outbox_grants,
+            report_sequence,
+            reports,
+            previous_device,
+            leaving,
+            new_keys_needed,
+            earlier_keys,
         } = stored;
         check_device_ids(&device_ids)?;
+        let written = device_ids.clone();
         let mut list = DeviceList::new(sync_id, identity);
         for entry in &entries {
             list.receive(entry)?;
@@ -375,15 +417,18 @@ impl DatabaseSync {
             // sign a second batch under a number already used.
             let chain = sync.chains.get(&header.device_id).map_or(0, |c| c.number);
             if header.sync_id != sync_id
-                || !sync.own_ids.contains(&header.device_id)
+                || !written.contains(&header.device_id)
                 || header.number > chain
             {
                 return Err(Error::InvalidValue);
             }
-            // Its hash, to tell it from the relay's bytes after a `conflict` (7.5).
-            let hash = match crate::batch::open(&batch.object, &sync.keys, &sync.list) {
-                Ok(crate::batch::Received::Ready(opened)) => Some(opened.hash),
-                _ => None,
+            // Its hash, to tell it from the relay's bytes after a `conflict` (7.5), and the one
+            // before it, the last the relay may hold.
+            let (hash, previous) = match crate::batch::open(&batch.object, &sync.keys, &sync.list) {
+                Ok(crate::batch::Received::Ready(opened)) => {
+                    (Some(opened.hash), Some(opened.batch.previous()))
+                }
+                _ => (None, None),
             };
             sync.unacked.push_back(OwnBatch::new(
                 header.device_id,
@@ -391,6 +436,7 @@ impl DatabaseSync {
                 batch.object,
                 batch.transactions,
                 hash,
+                previous,
             ));
         }
         sync.unacked.make_contiguous().sort_by_key(OwnBatch::number);
@@ -406,6 +452,13 @@ impl DatabaseSync {
         sync.target = target;
         sync.outbox_entries = outbox_entries.into();
         sync.outbox_grants = outbox_grants.into();
+        sync.reports.sequence = report_sequence;
+        sync.restore_reports(&reports);
+        if let Some(previous) = previous_device {
+            sync.resume_previous_keys(previous)?;
+        }
+        sync.resume_lifecycle(leaving, new_keys_needed, earlier_keys);
+        sync.removal_after_list_change();
         Ok(sync)
     }
 
@@ -490,6 +543,8 @@ impl DatabaseSync {
             error: None,
             notices: Vec::new(),
             options,
+            reports: Reports::default(),
+            lifecycle: Lifecycle::default(),
         })
     }
 
@@ -515,11 +570,6 @@ impl DatabaseSync {
     #[must_use]
     pub fn device_ids(&self) -> &[DeviceId] {
         &self.own_ids
-    }
-
-    /// The device's keys for this database.
-    pub(crate) fn device_keys(&self) -> &PrivateKeys {
-        &self.device
     }
 
     /// Actions made outside an event, to give with the next event's.
@@ -550,7 +600,10 @@ impl DatabaseSync {
     /// Whether the database should log in on the connection now: not while it is held back
     /// (a joining device the relay does not know yet).
     pub(crate) fn wants_login(&self, now: u64) -> bool {
-        self.session == Session::Closed && self.create.is_none() && now >= self.hold
+        self.session == Session::Closed
+            && self.create.is_none()
+            && now >= self.hold
+            && !self.lifecycle.is_identity_needed()
     }
 
     /// Whether the database is joining and the relay may not know it yet (`notDevice` is then
@@ -566,6 +619,7 @@ impl DatabaseSync {
         self.heads_due = true;
         self.grants_due = true;
         self.error = None;
+        self.lifecycle_logged_in();
     }
 
     /// The connection closed: requests in flight are lost, and the next connection logs in.
@@ -578,13 +632,15 @@ impl DatabaseSync {
         self.hold = 0;
     }
 
-    /// Stops the database until the app asks again, with the relay's `code`.
+    /// Stops the database until the app asks again, with the relay's `code`. A removed device
+    /// still logs in once a day (7.8).
     pub(crate) fn stop(&mut self, code: ErrorCode) {
         self.session = Session::Stopped;
         self.in_flight = false;
         self.set_error(code.name(), Some(code), None);
         if code == ErrorCode::DeviceRemoved {
             self.notice(Notice::DeviceRemoved);
+            self.stopped_removed();
         }
     }
 
@@ -647,7 +703,8 @@ impl DatabaseSync {
     }
 
     /// The app asks for an exchange now (`syncNow`): a stopped database logs in again, unless
-    /// this device was removed, and one held back after an error tries at once.
+    /// this device was removed (it logs in once a day, 7.8), and one held back after an error
+    /// tries at once.
     pub(crate) fn sync_now(&mut self) {
         let removed = self.list.state().removed().contains(&self.fingerprint);
         if self.session == Session::Stopped && !removed {
@@ -671,6 +728,7 @@ impl DatabaseSync {
             if self.relay_has_more(&heads) {
                 self.batches_due = true;
             }
+            self.on_report_counter(heads.reports);
         }
         self.relay = Some(heads);
     }
@@ -740,6 +798,18 @@ impl DatabaseSync {
         let mut again_grants = Vec::new();
         let mut wait = 0;
         for (place, outcome) in results.iter().enumerate() {
+            if place < entries
+                && let Some(hash) = sent_entries
+                    .get(place)
+                    .and_then(|bytes| Entry::decode(bytes).ok())
+                    .map(|entry| entry.hash())
+            {
+                let handling = ErrorCode::from_code(outcome.code).map(ErrorCode::handling);
+                if outcome.code == 0 || matches!(handling, Some(Handling::Report | Handling::Drop))
+                {
+                    self.own_entry_answered(&hash, outcome.code, out);
+                }
+            }
             if outcome.code == 0 {
                 continue;
             }
@@ -790,6 +860,7 @@ impl DatabaseSync {
             self.append_after = self.append_after.max(now.saturating_add(wait));
         }
         self.keep_outbox(out);
+        self.outbox_answered();
     }
 
     /// The next request of the exchange, if any is due and none is in flight (7.4, 7.5): heads,
@@ -810,11 +881,13 @@ impl DatabaseSync {
                 self.exchanging = true;
             }
             None if self.exchanging => {
-                // The exchange ended: entries kept aside count it (6.2). An error the device
-                // was to retry is over when nothing waits for its retry.
+                // The exchange ended: entries kept aside and heads named by reports count it
+                // (6.2, 6.8). An error the device was to retry is over when nothing waits for
+                // its retry.
                 self.exchanging = false;
                 self.last_exchange = Some(now);
                 self.list.end_exchange();
+                self.end_report_exchange();
                 if self.blocked.is_empty()
                     && self.put_after == 0
                     && self.append_after == 0
@@ -830,6 +903,14 @@ impl DatabaseSync {
 
     fn choose_request(&mut self, now: u64) -> Option<(Body, Requested)> {
         let sync_id = self.sync_id;
+        // Logged in as the identity, the database only sends the reset (7.1).
+        if self.lifecycle.is_identity_session() {
+            if self.outbox_entries.is_empty() && self.outbox_grants.is_empty() {
+                self.outbox_answered();
+                return None;
+            }
+            return (now >= self.append_after).then(|| self.append_request());
+        }
         if self.heads_due {
             self.heads_due = false;
             let body = Body::GetHeads {
@@ -856,6 +937,7 @@ impl DatabaseSync {
                 .list
                 .missing_parents()
                 .into_iter()
+                .chain(self.wanted_heads())
                 .take(MAX_FETCH_HASHES)
                 .collect();
             let body = Body::FetchEntries {
@@ -875,6 +957,10 @@ impl DatabaseSync {
         {
             return Some(request);
         }
+        if self.reports.due {
+            self.reports_fetched();
+            return Some((Body::FetchReports { sync_id }, Requested::Reports));
+        }
         // Kept until its reply is judged, so a lost reply asks again.
         if let Some(&(device_id, number)) = self.conflicts.first() {
             return Some(self.conflict_request(device_id, number));
@@ -882,9 +968,51 @@ impl DatabaseSync {
         if now >= self.put_after {
             self.put_after = 0;
             self.blocked.retain(|_, until| *until > now);
-            return self.put_request();
+            if let Some(request) = self.put_request() {
+                return Some(request);
+            }
         }
-        None
+        // Last: the report says what this exchange left this device holding (8.1).
+        let report = self.take_report()?;
+        Some((Body::PutReport { sync_id, report }, Requested::Report))
+    }
+
+    /// Whether nothing of an exchange is due: nothing to ask for, fetch, judge or send but a
+    /// report.
+    fn nothing_due(&self) -> bool {
+        !self.in_flight
+            && !self.heads_due
+            && !self.entries_due
+            && !self.batches_due
+            && !self.reports.due
+            && !self.applying
+            && self.outbox_entries.is_empty()
+            && self.outbox_grants.is_empty()
+            && self.conflicts.is_empty()
+    }
+
+    /// Work done between requests, which may need random bytes: sealing own transactions, a
+    /// rotation the list needs, grants owed, and the report.
+    ///
+    /// # Errors
+    ///
+    /// The random source's error; what was due stays due.
+    pub(crate) fn prepare<R: cairndb_crypto::RandomSource + ?Sized>(
+        &mut self,
+        now: u64,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) -> Result<(), R::Error> {
+        if self.session == Session::Stopped {
+            return Ok(());
+        }
+        self.rotate_if_needed(random, out)?;
+        self.seal(random, out)?;
+        self.leave_if_ready(random, out)?;
+        if self.session == Session::Open {
+            self.make_reports_and_grants(now, random, out)?;
+        }
+        Ok(())
     }
 
     fn append_request(&self) -> (Body, Requested) {
@@ -983,10 +1111,19 @@ impl DatabaseSync {
             .copied()
             .filter(|&until| open && until < u64::MAX)
             .min();
-        [self.gatherer.wakes_at(), hold, put, append, blocked]
-            .into_iter()
-            .flatten()
-            .min()
+        let report = self.report_wakes_at().filter(|_| open);
+        [
+            self.gatherer.wakes_at(),
+            hold,
+            put,
+            append,
+            blocked,
+            report,
+            self.lifecycle_wakes_at(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// The database's status for the app (section 15), given the connection's state.
@@ -999,14 +1136,26 @@ impl DatabaseSync {
             Session::Closed => connection,
         };
         let state_of = self.list.state();
+        let earlier = self.own_earlier_keys();
         let devices = state_of
             .known_device_ids()
             .iter()
-            .map(|(fingerprint, ids)| DeviceStatus {
-                fingerprint: *fingerprint,
-                device_ids: ids.iter().copied().collect(),
-                this_device: *fingerprint == self.fingerprint,
-                current: state_of.is_current(fingerprint),
+            .map(|(fingerprint, ids)| {
+                let report = self.reports.latest(fingerprint);
+                DeviceStatus {
+                    fingerprint: *fingerprint,
+                    device_ids: ids.iter().copied().collect(),
+                    this_device: *fingerprint == self.fingerprint,
+                    current: state_of.is_current(fingerprint),
+                    added: state_of
+                        .added_by_removed()
+                        .get(fingerprint)
+                        .map(|added| added.iter().copied().collect())
+                        .unwrap_or_default(),
+                    report_time: report.map(|r| r.time),
+                    report_schema: report.map(|r| r.schema),
+                    earlier_keys_of_this_device: earlier.contains(fingerprint),
+                }
             })
             .collect();
         let pending_down = self.relay.as_ref().map_or(0, |relay| {
@@ -1049,11 +1198,8 @@ impl DatabaseSync {
     /// tried again by the caller, grants asked for, own transactions sealed if they waited.
     fn after_list_change(&mut self) {
         let state = self.list.state();
-        let removed = state.removed().contains(&self.fingerprint);
         let (needs_reset, reset_advised) = (state.needs_reset(), state.reset_advised());
-        if removed {
-            self.stop(ErrorCode::DeviceRemoved);
-        }
+        self.removal_after_list_change();
         if needs_reset {
             self.notice(Notice::NeedsReset);
         }
@@ -1061,6 +1207,19 @@ impl DatabaseSync {
             self.notice(Notice::ResetAdvised);
         }
         self.grants_due = true;
+        let mut out = Vec::new();
+        self.retry_waiting_reports(&mut out);
+        self.queued.extend(out);
+    }
+
+    /// What the core holds that reports tell (8.1).
+    pub(crate) fn core_state(&mut self, schema: u64, quarantined: u64, mut refused: Vec<DeviceId>) {
+        refused.sort_unstable();
+        refused.dedup();
+        self.reports.schema = schema;
+        self.reports.quarantined = quarantined;
+        self.reports.refused = refused;
+        self.reports.core_known = true;
     }
 }
 

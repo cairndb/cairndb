@@ -79,6 +79,8 @@ pub enum Notice {
     NeedsReset,
     /// Devices removed each other, or a device signed two histories (6.4 step 9).
     ResetAdvised,
+    /// A reset kept this device after it had been removed; sync goes on (7.8).
+    Reinstated,
     /// The relay holds other bytes under this device's batch number (7.5).
     BatchConflict {
         /// The device id.
@@ -146,4 +148,16 @@ pub struct DeviceStatus {
     pub this_device: bool,
     /// Whether it is current (else removed).
     pub current: bool,
+    /// For a removed device, the devices it added in entries that a removal saw, which stay
+    /// current: the app decides whether to offer removing them too (7.7 step 4).
+    pub added: Vec<Fingerprint>,
+    /// The time of its latest report read, if any (8.1).
+    pub report_time: Option<u64>,
+    /// The schema version its latest report read names, if any.
+    pub report_schema: Option<u64>,
+    /// Whether these are this device's earlier keys, replaced after the database was copied
+    /// or restored (7.9), and no other copy reports under them since: they report no more and
+    /// hold compaction back, so the app may offer removing them. Another copy that is away
+    /// may still use them, so CairnDB does not remove them by itself.
+    pub earlier_keys_of_this_device: bool,
 }

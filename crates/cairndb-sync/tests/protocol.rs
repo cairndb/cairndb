@@ -11,6 +11,11 @@
 //! its actions (`DatabaseSync::resume`). The relay pings with ids that may equal the device's
 //! own, and refuses some requests for a while (`rateLimited`).
 //!
+//! Further tests start from such a world and go on with a device's lifetime: a device removed
+//! while its late work is on the relay (others set it aside), a reset with the recovery words
+//! that brings a removed device back, and a database copied to another machine that makes new
+//! keys. Reports go between the devices throughout (8.1).
+//!
 //! `CAIRNDB_PROTOCOL_CASES` (default 3) and `CAIRNDB_PROTOCOL_SEED` (default a fixed seed) set
 //! the number of cases and the seed; a failing case prints its seed.
 
@@ -29,8 +34,9 @@ use cairndb_sync::batch::{Link, OwnChain};
 use cairndb_sync::device_list::{Body, DeviceId, Entry, Fingerprint, KeyBytes, Kind, device_id};
 use cairndb_sync::protocol::{
     Action, Body as MessageBody, Connection, DatabaseSync, Event, Joining, Message, NewDatabase,
-    State, Stored, SyncOptions, Unacknowledged,
+    NewKeysReason, Notice, State, Stored, SyncOptions, Unacknowledged,
 };
+use cairndb_sync::report::ReportHeader;
 
 use relay::{ORIGIN, Relay};
 
@@ -150,7 +156,7 @@ fn open(seed: u64, id: Option<DeviceId>) -> Database {
 }
 
 /// What a device stored of the machine's actions, to resume after a restart.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Record {
     entries: Vec<Vec<u8>>,
     grants: Vec<Vec<u8>>,
@@ -159,6 +165,10 @@ struct Record {
     unacknowledged: BTreeMap<(DeviceId, u64), Unacknowledged>,
     created: bool,
     outbox: (Vec<Vec<u8>>, Vec<Vec<u8>>),
+    report_sequence: u64,
+    reports: BTreeMap<Fingerprint, Vec<u8>>,
+    new_keys_needed: Option<NewKeysReason>,
+    earlier_keys: Vec<(Fingerprint, u64)>,
 }
 
 impl Record {
@@ -197,6 +207,37 @@ impl Record {
             Action::Outbox {
                 entries, grants, ..
             } => self.outbox = (entries.clone(), grants.clone()),
+            Action::ReportSequence { sequence, .. } => self.report_sequence = *sequence,
+            Action::StoreReport { report, .. } => {
+                let header = ReportHeader::read(report).unwrap();
+                self.reports.insert(header.fingerprint, report.clone());
+            }
+            Action::OwnBatchesDropped {
+                device_id,
+                from,
+                chain,
+                ..
+            } => {
+                self.unacknowledged
+                    .retain(|(id, number), _| !(id == device_id && number >= from));
+                self.chains.insert(*device_id, *chain);
+            }
+            Action::ForgetEntries { hashes, .. } => self.entries.retain(|bytes| {
+                !hashes.contains(
+                    &cairndb_sync::device_list::Entry::decode(bytes)
+                        .unwrap()
+                        .hash(),
+                )
+            }),
+            Action::NewKeysNeeded { reason, .. } => self.new_keys_needed = Some(*reason),
+            Action::ForgetPreviousKeys {
+                fingerprint,
+                sequence,
+                ..
+            } => {
+                self.new_keys_needed = None;
+                self.earlier_keys.push((*fingerprint, *sequence));
+            }
             _ => {}
         }
     }
@@ -221,6 +262,8 @@ struct Device {
     /// Whether the device may write: it joined, or created the database.
     writes: bool,
     quarantined: usize,
+    /// Kept off the network by the test.
+    offline: bool,
 }
 
 struct World<'a> {
@@ -235,10 +278,29 @@ impl World<'_> {
     /// Gives `event` to device `at` and carries out every action it returns, and those of
     /// the events they lead to.
     fn handle(&mut self, at: usize, event: Event<'_>) {
+        if matches!(event, Event::Start) {
+            // What the core holds, as a binding says it once the database is open.
+            let core = Event::CoreState {
+                sync_id: SYNC_ID,
+                schema: 1,
+                quarantined: u64::try_from(self.devices[at].quarantined).unwrap(),
+                refused: Vec::new(),
+            };
+            let actions = self.devices[at]
+                .machine
+                .handle(core, self.now, self.random)
+                .unwrap();
+            self.carry(at, actions);
+        }
         let actions = self.devices[at]
             .machine
             .handle(event, self.now, self.random)
             .unwrap();
+        self.carry(at, actions);
+    }
+
+    /// Carries out device `at`'s actions, and those of the events they lead to.
+    fn carry(&mut self, at: usize, actions: Vec<Action>) {
         let mut queue: VecDeque<Action> = actions.into();
         while let Some(action) = queue.pop_front() {
             let device = &mut self.devices[at];
@@ -332,28 +394,8 @@ impl World<'_> {
         device.down.clear();
         self.relay.disconnect(at);
         let own = device.db.device_id();
+        let stored = stored(device);
         let record = std::mem::take(&mut device.record);
-        let stored = Stored {
-            sync_id: SYNC_ID,
-            identity: device.identity,
-            device: keys(&device.seeds),
-            device_ids: vec![own],
-            entries: record.entries.clone(),
-            grants: record.grants.clone(),
-            batches: record
-                .batches
-                .iter()
-                .map(|(&(id, number), &link)| (id, number, link))
-                .collect(),
-            version_vector: device.db.version_vector().unwrap(),
-            chains: record.chains.values().copied().collect(),
-            unacknowledged: record.unacknowledged.values().cloned().collect(),
-            created: record.created || device.name != 'A',
-            admission: None,
-            target: (!device.writes).then(BTreeMap::new),
-            outbox_entries: record.outbox.0.clone(),
-            outbox_grants: record.outbox.1.clone(),
-        };
         let sync = DatabaseSync::resume(stored, device.options).unwrap();
         device.handed_to = record.chains.get(&own).map_or(0, |chain| chain.last_write);
         device.record = record;
@@ -363,9 +405,28 @@ impl World<'_> {
         self.hand_own(at);
     }
 
+    /// Device `at` goes off the network, and stays off until `go_online`.
+    fn go_offline(&mut self, at: usize) {
+        let device = &mut self.devices[at];
+        device.offline = true;
+        if device.link.is_some() {
+            device.link = None;
+            device.up.clear();
+            device.down.clear();
+            self.relay.disconnect(at);
+            self.handle(at, Event::Closed);
+        }
+    }
+
+    fn go_online(&mut self, at: usize) {
+        self.devices[at].offline = false;
+        self.handle(at, Event::SyncNow);
+    }
+
     /// One random step.
     fn step(&mut self) {
-        let at = usize::try_from(self.random.below(3)).unwrap();
+        let count = self.devices.len() as u64;
+        let at = usize::try_from(self.random.below(count)).unwrap();
         match self.random.below(13) {
             12 if !self.healed => {
                 if self.random.below(3) == 0 {
@@ -401,7 +462,7 @@ impl World<'_> {
             }
             10 => {
                 if self.devices[at].link == Some(false) {
-                    if self.healed || self.random.below(4) > 0 {
+                    if !self.devices[at].offline && (self.healed || self.random.below(4) > 0) {
                         self.devices[at].link = Some(true);
                         for (to, message) in self.relay.connect(at, self.random) {
                             self.devices[to].down.push_back(message);
@@ -451,7 +512,7 @@ impl World<'_> {
     fn settle(&mut self) {
         // The network heals: every device ends its window and everything is delivered.
         self.healed = true;
-        for at in 0..3 {
+        for at in 0..self.devices.len() {
             self.handle(at, Event::Flush { sync_id: SYNC_ID });
         }
         let mut rounds = 0;
@@ -475,7 +536,7 @@ impl World<'_> {
             if rounds % 50 == 0 {
                 self.now += 1_000;
                 self.timers();
-                for at in 0..3 {
+                for at in 0..self.devices.len() {
                     self.handle(at, Event::SyncNow);
                     self.handle(at, Event::Flush { sync_id: SYNC_ID });
                 }
@@ -483,19 +544,43 @@ impl World<'_> {
         }
     }
 
-    /// Whether nothing is left to deliver, send or take in.
+    /// Whether nothing is left to deliver, send or take in. Devices kept offline are left out,
+    /// and a stopped device only needs its messages delivered.
     fn settled(&self) -> bool {
-        self.devices.iter().all(|d| {
-            d.up.is_empty()
-                && d.down.is_empty()
-                && d.link == Some(true)
-                && d.machine.status(&SYNC_ID).is_some_and(|s| {
-                    s.state == State::UpToDate
-                        && s.pending_up == 0
-                        && s.pending_down == 0
-                        && s.waiting_for.transactions == 0
-                })
+        self.devices.iter().filter(|d| !d.offline).all(|d| {
+            let status = d.machine.status(&SYNC_ID).unwrap();
+            let delivered = d.up.is_empty() && d.down.is_empty();
+            let stopped = status.state == State::Stopped;
+            delivered
+                && (stopped
+                    || d.link == Some(true)
+                        && status.state == State::UpToDate
+                        && status.pending_up == 0
+                        && status.pending_down == 0
+                        && status.waiting_for.transactions == 0)
         })
+    }
+
+    /// Lets a report interval pass and settles again, so every device that took in or sent
+    /// batches reports, and the others read the reports.
+    fn report(&mut self) {
+        for _ in 0..2 {
+            self.now += 61_000;
+            self.timers();
+            self.settle();
+        }
+    }
+
+    /// Device `at` writes `n` times and hands the transactions to its machine.
+    fn write(&mut self, at: usize, n: usize) {
+        for _ in 0..n {
+            random_write(self.random, &mut self.devices[at].db);
+        }
+        self.hand_own(at);
+    }
+
+    fn fingerprint(&self, at: usize) -> Fingerprint {
+        keys(&self.devices[at].seeds).public_keys().fingerprint()
     }
 }
 
@@ -526,6 +611,38 @@ fn random_write(random: &Random, db: &mut Database) {
         Ok(())
     })
     .expect("writes");
+}
+
+/// What `device` stored, as [`DatabaseSync::resume`] takes it.
+fn stored(device: &Device) -> Stored {
+    let record = &device.record;
+    Stored {
+        sync_id: SYNC_ID,
+        identity: device.identity,
+        device: keys(&device.seeds),
+        device_ids: vec![device.db.device_id()],
+        entries: record.entries.clone(),
+        grants: record.grants.clone(),
+        batches: record
+            .batches
+            .iter()
+            .map(|(&(id, number), &link)| (id, number, link))
+            .collect(),
+        version_vector: device.db.version_vector().unwrap(),
+        chains: record.chains.values().copied().collect(),
+        unacknowledged: record.unacknowledged.values().cloned().collect(),
+        created: record.created || device.name != 'A',
+        admission: None,
+        target: (!device.writes).then(BTreeMap::new),
+        outbox_entries: record.outbox.0.clone(),
+        outbox_grants: record.outbox.1.clone(),
+        report_sequence: record.report_sequence,
+        reports: record.reports.values().cloned().collect(),
+        previous_device: None,
+        leaving: false,
+        new_keys_needed: record.new_keys_needed,
+        earlier_keys: record.earlier_keys.clone(),
+    }
 }
 
 fn records(db: &Database) -> Vec<Option<cairndb_core::Record>> {
@@ -562,10 +679,19 @@ fn add(
 }
 
 /// Device A creates the database and adds B and C, which join with empty databases.
-fn setup(seed: u64, random: &Random) -> (Vec<Device>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+/// The devices, the entries adding B and C with their grants, and the identity's keys.
+struct Setup {
+    devices: Vec<Device>,
+    entries: Vec<Vec<u8>>,
+    grants: Vec<Vec<u8>>,
+    identity: Seeds,
+}
+
+fn setup(seed: u64, random: &Random) -> Setup {
     let mut options = SyncOptions::default();
     options.batch_window = random.below(3) * 1_000;
-    let identity = keys(&Seeds::generate(random).unwrap());
+    let identity_seeds = Seeds::generate(random).unwrap();
+    let identity = keys(&identity_seeds);
     let seeds = [(); 3].map(|()| Seeds::generate(random).unwrap());
     let device_keys = seeds.each_ref().map(keys);
     let epoch_key = Key::from_bytes([1; 32]);
@@ -642,16 +768,27 @@ fn setup(seed: u64, random: &Random) -> (Vec<Device>, Vec<Vec<u8>>, Vec<Vec<u8>>
             down: VecDeque::new(),
             writes: at == 0,
             quarantined: 0,
+            offline: false,
         });
     }
-    (devices, vec![add_b, add_c], vec![grant_b, grant_c])
+    Setup {
+        devices,
+        entries: vec![add_b, add_c],
+        grants: vec![grant_b, grant_c],
+        identity: identity_seeds,
+    }
 }
 
-fn run(seed: u64) {
-    let random = Random(Cell::new(seed));
-    let (devices, entries, grants) = setup(seed, &random);
+/// A world where A created the database and B and C joined, after random steps and settling.
+fn world(seed: u64, random: &Random) -> (World<'_>, Seeds) {
+    let Setup {
+        devices,
+        entries,
+        grants,
+        identity,
+    } = setup(seed, random);
     let mut world = World {
-        random: &random,
+        random,
         devices,
         relay: Relay::new(3),
         now: 10_000,
@@ -672,14 +809,44 @@ fn run(seed: u64) {
         world.step();
     }
     world.settle();
-    let expected = records(&world.devices[0].db);
-    for device in &world.devices {
-        assert_eq!(records(&device.db), expected, "device {}", device.name);
+    (world, identity)
+}
+
+/// Every device but those in `except` holds the same records as device `like`.
+fn assert_same_records(world: &World<'_>, like: usize, except: &[usize]) {
+    let expected = records(&world.devices[like].db);
+    for (at, device) in world.devices.iter().enumerate() {
+        if !except.contains(&at) {
+            assert_eq!(records(&device.db), expected, "device {}", device.name);
+        }
+    }
+}
+
+fn run(seed: u64) {
+    let random = Random(Cell::new(seed));
+    let (mut world, _) = world(seed, &random);
+    // Each device writes once more, so each has reports to make.
+    for at in 0..3 {
+        world.write(at, 1);
+    }
+    world.settle();
+    world.report();
+    assert_same_records(&world, 0, &[]);
+    for (at, device) in world.devices.iter().enumerate() {
         assert_eq!(device.quarantined, 0);
         let status = device.machine.status(&SYNC_ID).unwrap();
         assert_eq!(status.notices, [], "device {}", device.name);
         assert_eq!(status.error, None, "device {}", device.name);
         assert_eq!(status.devices.len(), 3);
+        for other in &status.devices {
+            assert!(other.current);
+            assert_eq!(
+                other.report_time.is_some(),
+                !other.this_device,
+                "device {} read the others' reports",
+                world.devices[at].name
+            );
+        }
     }
 }
 
@@ -697,4 +864,259 @@ fn devices_reach_the_same_records_through_a_relay() {
             "case with CAIRNDB_PROTOCOL_SEED={case_seed} and CAIRNDB_PROTOCOL_CASES=1 failed"
         );
     }
+}
+
+/// Runs `case` for `CAIRNDB_PROTOCOL_CASES` seeds (default 2 here).
+fn cases(case: fn(u64)) {
+    let cases: u64 = std::env::var("CAIRNDB_PROTOCOL_CASES")
+        .map_or(2, |cases| cases.parse().expect("a number of cases"));
+    let seed: u64 = std::env::var("CAIRNDB_PROTOCOL_SEED")
+        .map_or(0x11fe_c7c1, |seed| seed.parse().expect("a seed"));
+    for n in 0..cases {
+        let case_seed = seed.wrapping_add(n);
+        let outcome = std::panic::catch_unwind(|| case(case_seed));
+        assert!(
+            outcome.is_ok(),
+            "case with CAIRNDB_PROTOCOL_SEED={case_seed} and CAIRNDB_PROTOCOL_CASES=1 failed"
+        );
+    }
+}
+
+const A: usize = 0;
+const B: usize = 1;
+const C: usize = 2;
+
+/// C's late work reaches the relay while A and B are away; A, still away, removes C from the
+/// batches it holds (7.7). A sends the removal, then B comes back. A and B set C's late work
+/// aside and end with the same records; C, back online, learns it was removed and stops.
+#[test]
+fn a_removed_devices_late_work_is_set_aside() {
+    cases(|seed| {
+        let random = Random(Cell::new(seed));
+        let (mut world, _) = world(seed, &random);
+        world.go_offline(A);
+        world.go_offline(B);
+        world.write(C, 3);
+        world.settle();
+
+        let c = world.fingerprint(C);
+        let actions = world.devices[A]
+            .machine
+            .remove_devices(&SYNC_ID, &[c], world.now, &random)
+            .unwrap();
+        world.carry(A, actions);
+        // A's removal reaches the relay before B comes back. (Had B taken C's late work in
+        // first and written on top of it, B would have to set its own writes aside: taking
+        // held batches in again under a new cut-off is not done yet.)
+        world.go_offline(C);
+        world.go_online(A);
+        world.settle();
+        world.go_online(B);
+        world.settle();
+        world.write(A, 2);
+        world.write(B, 2);
+        world.settle();
+        world.report();
+
+        assert_same_records(&world, A, &[C]);
+        for at in [A, B] {
+            let device = &world.devices[at];
+            assert!(
+                device.quarantined > 0,
+                "device {} set C's work aside",
+                device.name
+            );
+            let status = device.machine.status(&SYNC_ID).unwrap();
+            let removed: Vec<_> = status.devices.iter().filter(|d| !d.current).collect();
+            assert_eq!(removed.len(), 1);
+            assert_eq!(removed[0].fingerprint, c);
+            assert_eq!(status.error, None, "device {}", device.name);
+        }
+
+        world.go_online(C);
+        world.settle();
+        let status = world.devices[C].machine.status(&SYNC_ID).unwrap();
+        assert_eq!(status.state, State::Stopped);
+        assert!(status.notices.contains(&Notice::DeviceRemoved));
+    });
+}
+
+/// A removes B; B, stopped, resets with the recovery words and keeps A (7.8). C, not kept, is
+/// removed by the reset. B is reinstated, and A and B go on writing to the same records.
+#[test]
+fn a_reset_brings_a_removed_device_back() {
+    cases(|seed| {
+        let random = Random(Cell::new(seed));
+        let (mut world, identity) = world(seed, &random);
+        let (a, b) = (world.fingerprint(A), world.fingerprint(B));
+        let actions = world.devices[A]
+            .machine
+            .remove_devices(&SYNC_ID, &[b], world.now, &random)
+            .unwrap();
+        world.carry(A, actions);
+        world.settle();
+        let status = world.devices[B].machine.status(&SYNC_ID).unwrap();
+        assert_eq!(status.state, State::Stopped);
+        assert!(status.notices.contains(&Notice::DeviceRemoved));
+
+        // In one case of two B restarts before the reset is sent: the identity's keys are gone,
+        // so B asks for them again and does not log in as itself meanwhile.
+        let restarts = seed % 2 == 1;
+        world.go_offline(B);
+        let actions = world.devices[B]
+            .machine
+            .reset(&SYNC_ID, keys(&identity), &[a], world.now, &random)
+            .unwrap();
+        world.carry(B, actions);
+        let waiting = world.devices[B].record.outbox.0.len();
+        assert!(waiting > 0, "the reset waits in the outbox");
+        if restarts {
+            world.restart(B);
+            world.go_online(B);
+            for _ in 0..300 {
+                world.step();
+            }
+            assert_eq!(world.devices[B].record.outbox.0.len(), waiting);
+            let actions = world.devices[B]
+                .machine
+                .send_reset(&SYNC_ID, keys(&identity), world.now, &random)
+                .unwrap();
+            world.carry(B, actions);
+        } else {
+            world.go_online(B);
+        }
+        world.settle();
+        world.write(A, 2);
+        world.write(B, 2);
+        world.settle();
+        world.report();
+
+        assert_same_records(&world, A, &[C]);
+        let status = world.devices[B].machine.status(&SYNC_ID).unwrap();
+        assert_ne!(status.state, State::Stopped);
+        // Notices do not outlive a restart.
+        assert_eq!(status.notices.contains(&Notice::Reinstated), !restarts);
+        for at in [A, B] {
+            let status = world.devices[at].machine.status(&SYNC_ID).unwrap();
+            let current: Vec<_> = status
+                .devices
+                .iter()
+                .filter(|d| d.current)
+                .map(|d| d.fingerprint)
+                .collect();
+            let mut expected = vec![a, b];
+            expected.sort_unstable();
+            assert_eq!(current, expected, "device {}", world.devices[at].name);
+            assert_eq!(status.pending_up, 0);
+        }
+        let status = world.devices[C].machine.status(&SYNC_ID).unwrap();
+        assert_eq!(status.state, State::Stopped);
+    });
+}
+
+/// C's database is copied to another machine, D, which starts from what C stored and makes new
+/// keys (7.9): it adds itself with C's old keys, which C goes on using. All four write and end
+/// with the same records.
+#[test]
+fn a_copied_database_makes_new_keys() {
+    cases(|seed| {
+        let random = Random(Cell::new(seed));
+        let (mut world, _) = world(seed, &random);
+        let seeds = Seeds::generate(&random).unwrap();
+        let new_id = device_id(&SYNC_ID, &keys(&seeds).public_keys().fingerprint());
+        let mut db = open(seed ^ 0xd, Some(new_id));
+        let log = world.devices[C].db.entries_since(&BTreeMap::new()).unwrap();
+        db.apply(&log).unwrap();
+        let options = world.devices[C].options;
+        let mut machine = Connection::new(ORIGIN, options).unwrap();
+        machine.add(DatabaseSync::resume(stored(&world.devices[C]), options).unwrap());
+        let d = world.relay.add_device();
+        world.devices.push(Device {
+            name: 'D',
+            identity: world.devices[C].identity,
+            options,
+            record: world.devices[C].record.clone(),
+            db,
+            machine,
+            handed_to: 0,
+            link: None,
+            up: VecDeque::new(),
+            down: VecDeque::new(),
+            writes: true,
+            quarantined: 0,
+            offline: false,
+            seeds,
+        });
+        let new_keys = keys(&world.devices[d].seeds);
+        let actions = world.devices[d]
+            .machine
+            .replace_keys(&SYNC_ID, new_keys, world.now, &random)
+            .unwrap_or_else(|failed| panic!("{:?}", failed.error));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::Outbox { entries, .. } if entries.len() == 1)),
+            "the entry adding the new keys waits to go"
+        );
+        world.carry(d, actions);
+        world.handle(d, Event::Start);
+        world.settle();
+        for at in [A, C, d] {
+            world.write(at, 2);
+        }
+        world.settle();
+        world.report();
+
+        assert_same_records(&world, A, &[]);
+        for device in &world.devices {
+            let status = device.machine.status(&SYNC_ID).unwrap();
+            assert_eq!(status.devices.len(), 4, "device {}", device.name);
+            assert!(status.devices.iter().all(|d| d.current));
+            assert_eq!(status.notices, [], "device {}", device.name);
+            assert_eq!(status.error, None, "device {}", device.name);
+        }
+    });
+}
+
+/// C leaves by itself (7.7): its removal names no epoch, so the list needs a rotation, which
+/// A or B adds (6.5). C stops once its entry is sent; A and B go on writing to the same records.
+#[test]
+fn a_device_that_leaves_by_itself_is_rotated_away() {
+    cases(|seed| {
+        let random = Random(Cell::new(seed));
+        let (mut world, _) = world(seed, &random);
+        let c = world.fingerprint(C);
+        let actions = world.devices[C]
+            .machine
+            .leave(&SYNC_ID, world.now, &random)
+            .unwrap();
+        world.carry(C, actions);
+        world.settle();
+        world.write(A, 2);
+        world.write(B, 2);
+        world.settle();
+        world.report();
+
+        assert_same_records(&world, A, &[C]);
+        for at in [A, B] {
+            let device = &world.devices[at];
+            let status = device.machine.status(&SYNC_ID).unwrap();
+            assert_eq!(
+                status.pending_up, 0,
+                "device {} sealed after the rotation",
+                device.name
+            );
+            assert!(
+                status
+                    .devices
+                    .iter()
+                    .any(|d| d.fingerprint == c && !d.current)
+            );
+            let list = device.machine.database(&SYNC_ID).unwrap().device_list();
+            assert!(!list.state().needs_rotation());
+            assert!(list.state().epoch().unwrap().number >= 2);
+        }
+        let status = world.devices[C].machine.status(&SYNC_ID).unwrap();
+        assert_eq!(status.state, State::Stopped);
+    });
 }

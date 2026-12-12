@@ -162,6 +162,7 @@ impl DatabaseSync {
         }
         if opened {
             self.retry_waiting(out);
+            self.retry_waiting_reports(out);
         }
     }
 
@@ -214,6 +215,7 @@ impl DatabaseSync {
         let (device_id, number) = (header.device_id, header.number);
         match take_in(&object, &self.keys, &self.list, &self.held) {
             Ok(Received::Ready(taken)) => {
+                self.reports.wanted = true;
                 self.held.insert((device_id, number), taken.link);
                 out.push(Action::StoreBatch {
                     sync_id: self.sync_id,
@@ -265,6 +267,13 @@ impl DatabaseSync {
             }
             Err(error) => {
                 self.notice(if error == Error::BrokenChain {
+                    // Both are signed by the device id's keys: kept as proof (6.6).
+                    out.push(Action::StoreProof {
+                        sync_id: self.sync_id,
+                        device_id,
+                        number,
+                        object,
+                    });
                     Notice::Equivocation { device_id, number }
                 } else {
                     Notice::BatchRefused {

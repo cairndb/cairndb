@@ -4,7 +4,8 @@
 //! - `connection`: [`Connection`], a device's state machine for one relay (12.1): connecting,
 //!   logging in each database, routing replies, keepalive and backoff.
 //! - `database`: [`DatabaseSync`], one database's sync on a connection: creating (7.2),
-//!   joining (7.3), learning what is new (7.4), sending (7.5) and taking in (7.6).
+//!   joining (7.3), learning what is new (7.4), sending (7.5), taking in (7.6), removing a
+//!   device (7.7), a reset (7.8), new keys (7.9) and reports (8.1).
 //! - `events`: what the caller gives the machine ([`Event`]) and what it gets back
 //!   ([`Action`]).
 //! - `message`: the protocol's messages, written and read in sync's deterministic CBOR, with
@@ -27,7 +28,7 @@ mod tests;
 pub use codes::{ErrorCode, Handling};
 pub use connection::{Connection, ConnectionState};
 pub use database::{DatabaseSync, Joining, NewDatabase, Stored};
-pub use events::{Action, Event, Failed, QuarantineReason, Unacknowledged};
+pub use events::{Action, Event, Failed, NewKeysReason, QuarantineReason, Unacknowledged};
 pub use login::{check_login, login, login_fields};
 pub use message::{
     Body, DatabaseHeads, MAX_APPEND_ENTRIES, MAX_APPEND_GRANTS, MAX_FETCH_BYTES, MAX_FETCH_HASHES,

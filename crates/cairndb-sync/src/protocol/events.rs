@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use crate::batch::{Link, OwnChain};
-use crate::device_list::{DeviceId, SyncId};
+use crate::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 
 /// Something that happened, for [`Connection::handle`](super::Connection::handle).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +61,39 @@ pub enum Event<'a> {
         /// The grants.
         grants: Vec<Vec<u8>>,
     },
+    /// What the core holds that this device's reports tell the others (`spec/sync.md` section
+    /// 8.1). The caller gives it after opening and whenever one of them changes; until then
+    /// reports say 0 and none.
+    CoreState {
+        /// The database.
+        sync_id: SyncId,
+        /// The newest schema version the database holds.
+        schema: u64,
+        /// How many transactions it has quarantined, for any reason.
+        quarantined: u64,
+        /// The device ids whose transactions the core refuses with `writeIdReused`.
+        refused: Vec<DeviceId>,
+    },
+}
+
+/// Why a database needs new device keys (`spec/sync.md` section 7.9). The caller makes them,
+/// keeps them, and gives them with
+/// [`Connection::replace_keys`](super::Connection::replace_keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NewKeysReason {
+    /// Another device's report refuses this device's id (`writeIdReused`): another copy of it
+    /// used those write numbers.
+    Refused,
+    /// The relay holds another holder's bytes under one of this device's batch numbers.
+    BatchConflict,
+    /// This device's keys signed two different batches under one number.
+    Equivocation,
+    /// The relay refused for good the entry adding the keys given with
+    /// [`Connection::replace_keys`](super::Connection::replace_keys): the database's keys are
+    /// the old ones again (give the old keys as `device` when resuming, and forget the refused
+    /// ones); make others.
+    KeysRefused,
 }
 
 /// Something the caller does, in the order given: a store or a record comes before the
@@ -153,6 +186,93 @@ pub enum Action {
         device_id: DeviceId,
         /// The batch number.
         number: u64,
+    },
+    /// Keep this as the sequence of the device's last report, in the record outside the
+    /// database file (8.1), before the report is sent; give it back in
+    /// [`Stored::report_sequence`](super::Stored::report_sequence).
+    ReportSequence {
+        /// The database.
+        sync_id: SyncId,
+        /// The sequence.
+        sequence: u64,
+    },
+    /// Keep this report of another device, in place of the one kept before from the same
+    /// device (the fingerprint in its header); give them back in
+    /// [`Stored::reports`](super::Stored::reports).
+    StoreReport {
+        /// The database.
+        sync_id: SyncId,
+        /// The sealed report.
+        report: Vec<u8>,
+    },
+    /// Keep this batch as possible proof (`spec/storage.md` `cairn_batch_proofs`): it
+    /// disagrees with a batch held, or sent, under the same device id at or next to its number.
+    /// After `equivocation` or a broken chain it is validly signed, so the keys of that device
+    /// id signed two histories; after `batchConflict` it opened under the epoch's key but its
+    /// signature is not that id's, so another holder of the epoch's key wrote under it (6.6,
+    /// 7.5).
+    StoreProof {
+        /// The database.
+        sync_id: SyncId,
+        /// The device id.
+        device_id: DeviceId,
+        /// The batch number.
+        number: u64,
+        /// The sealed batch.
+        object: Vec<u8>,
+    },
+    /// The database needs new device keys (7.9): make them, keep them, and give them with
+    /// [`Connection::replace_keys`](super::Connection::replace_keys). Until then this device
+    /// sends no more batches under the id at fault.
+    NewKeysNeeded {
+        /// The database.
+        sync_id: SyncId,
+        /// Why.
+        reason: NewKeysReason,
+    },
+    /// The relay stored the entry that adds this device's new keys (7.9): the old keys, kept
+    /// for logging in until now, are no longer needed and may be forgotten.
+    ForgetPreviousKeys {
+        /// The database.
+        sync_id: SyncId,
+        /// The old keys' fingerprint: keep it with the report `sequence` in
+        /// [`Stored::earlier_keys`](super::Stored::earlier_keys), so the status can name the
+        /// old keys as this device's (7.9).
+        fingerprint: Fingerprint,
+        /// The report sequence when they were replaced: a later report under them is another
+        /// copy's.
+        sequence: u64,
+    },
+    /// Entries of this device the relay refused for good, and those built on them: they are
+    /// out of the device list (the others never hold them); forget them in the stored entries.
+    ForgetEntries {
+        /// The database.
+        sync_id: SyncId,
+        /// Their hashes.
+        hashes: Vec<Hash>,
+    },
+    /// Own batches the relay will never take (7.5): it holds another batch under `device_id`
+    /// at `from` (`batchConflict`, `equivocation`). Forget the unacknowledged batches of
+    /// `device_id` from `from` on, and keep `chain` as its chain: the last batch the relay
+    /// holds. Their transactions do not reach the other devices; nothing is sealed under
+    /// `device_id` again.
+    OwnBatchesDropped {
+        /// The database.
+        sync_id: SyncId,
+        /// The device id.
+        device_id: DeviceId,
+        /// The first batch dropped.
+        from: u64,
+        /// The id's chain after the drop.
+        chain: OwnChain,
+    },
+    /// A reset waits in the outbox but the identity's keys are gone, because the caller
+    /// restarted the machine before it was sent (7.8): give them again with
+    /// [`Connection::send_reset`](super::Connection::send_reset), from the recovery words. The
+    /// database does not log in until then.
+    IdentityNeeded {
+        /// The database.
+        sync_id: SyncId,
     },
 }
 
