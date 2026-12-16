@@ -1,8 +1,8 @@
 //! The vectors that need only this part of the crate: `derive-001`, `seal-001` and `padding-001`,
 //! and the parts of others made with it: the fingerprints of `grant-001`, the slot keys and
 //! challenge of `keyfile-001`, the report key and label of the sync vector `report-001`, and the
-//! pairing derivations and labelled hashes of `pairing-001` and `pairing-002`. They run natively
-//! and in WebAssembly.
+//! pairing derivations, slot MACs and labelled hashes of `pairing-001` and `pairing-002`. They
+//! run natively and in WebAssembly.
 
 mod support;
 
@@ -13,7 +13,8 @@ use std::cell::RefCell;
 
 use cairndb_crypto::{
     DEFAULT_PADDING_MINIMUM, DeriveLabel, Error, HashLabel, Key, SignatureLabel, derive,
-    fingerprint, labelled_hash, open, open_key, padded_length, padme, seal, slot_challenge,
+    fingerprint, labelled_hash, open, open_key, padded_length, padme, pairing_mac, seal,
+    slot_challenge,
 };
 use serde_json::Value;
 use support::Fixed;
@@ -201,6 +202,11 @@ fn pairing_in_pairing_001_and_002() {
     assert_eq!(mailbox.as_bytes()[..16], hex(&scanned["mailbox"]));
     let mac_key = derive(&secret, DeriveLabel::PairingMac, &[]);
     assert_eq!(mac_key.as_bytes().as_slice(), hex(&scanned["macKey"]));
+    for slot in scanned["slots"].as_array().unwrap() {
+        let number = u8::try_from(slot["slot"].as_u64().unwrap()).unwrap();
+        let mac = pairing_mac(&mac_key, number, &hex(&slot["payload"]));
+        assert_eq!(mac.as_slice(), hex(&slot["mac"]));
+    }
 
     let typed = vector(include_str!("../../../spec/vectors/sync/pairing-002.json"));
     let mailbox = derive(&hex(&typed["secret"]), DeriveLabel::PairingMailbox, &[]);

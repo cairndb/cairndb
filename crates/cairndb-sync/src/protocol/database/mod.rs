@@ -59,6 +59,9 @@ const MAX_NOTICES: usize = 64;
 /// The wait before a database tries again a request the relay refused with an error to fix or
 /// to report for one item, or with a retry error that gave no time (section 13).
 pub(crate) const RETRY_LATER: u64 = 60_000;
+/// The first wait before a joining database that is not added yet asks again; it doubles up to
+/// [`RETRY_LATER`].
+const NOT_ADDED_FIRST_WAIT: u64 = 5_000;
 
 /// What a database needs to be created and synced for the first time (7.2).
 #[derive(Debug)]
@@ -92,6 +95,14 @@ pub struct Joining {
     /// The partner's batch vector: the device is joining until it has processed every batch
     /// up to it.
     pub target: BTreeMap<DeviceId, u64>,
+    /// The hash of the partner's `addDevice` of this device, when the partner named it (a
+    /// scanned code, section 9.1). The device is joining until its list holds that entry, adding
+    /// these keys; with none, until the list holds any entry adding them.
+    pub added_by: Option<Hash>,
+    /// With a pairing: the time (ms) by which the list must add this device, 10 minutes after
+    /// the pairing's end (section 9.3). If the relay shows after it that the list does not
+    /// add this device, the join fails ([`Action::JoinFailed`](super::Action::JoinFailed)).
+    pub added_before: Option<u64>,
 }
 
 /// What the device stored of a database that synced before, from the actions it carried out,
@@ -132,6 +143,13 @@ pub struct Stored {
     pub admission: Option<Vec<u8>>,
     /// The partner's batch vector, while the device is still joining.
     pub target: Option<BTreeMap<DeviceId, u64>>,
+    /// [`Joining::added_by`], while the device is still joining.
+    pub added_by: Option<Hash>,
+    /// [`Joining::added_before`], while the device is still joining.
+    pub added_before: Option<u64>,
+    /// The hashes of the paired devices' `addDevice` entries in the outbox, as the last
+    /// [`Action::Outbox`] gave them.
+    pub paired_adds: Vec<Hash>,
     /// The entries of the last [`Action::Outbox`], parents first.
     pub outbox_entries: Vec<Vec<u8>>,
     /// The grants of the last [`Action::Outbox`].
@@ -165,6 +183,17 @@ pub struct Stored {
     pub started_from: Option<(SnapshotId, BTreeMap<DeviceId, u64>)>,
     /// The frontier of the last [`Action::CompactTo`] given; empty if none.
     pub compacted: BTreeMap<DeviceId, FrontierBatch>,
+}
+
+/// A paired device's `addDevice`, waiting for the relay's answer or for the app to hear it.
+#[derive(Debug)]
+struct PairedAdd {
+    /// The paired device's fingerprint.
+    fingerprint: Fingerprint,
+    /// The relay's answer, once it came: stored or not.
+    answer: Option<bool>,
+    /// Made before a restart: no pairing waits for it.
+    restored: bool,
 }
 
 /// What a request was, to read its reply.
@@ -275,6 +304,17 @@ pub struct DatabaseSync {
     /// Actions made outside an event (at creation), given with the next event's.
     queued: Vec<Action>,
     target: Option<BTreeMap<DeviceId, u64>>,
+    /// The entry the partner named as adding this device, while joining.
+    added_by: Option<Hash>,
+    /// While joining after a pairing: the time by which the list must add this device.
+    added_before: Option<u64>,
+    /// `addDevice` entries of paired devices, by hash.
+    paired_adds: BTreeMap<Hash, PairedAdd>,
+    /// While joining after a pairing: the relay showed, after [`Joining::added_before`], that
+    /// the list does not add this device.
+    join_failed: bool,
+    /// While joining and not added yet: how many times it asked again.
+    not_added: Option<u32>,
     relay: Option<DatabaseHeads>,
     session: Session,
     in_flight: bool,
@@ -389,12 +429,16 @@ impl DatabaseSync {
             identity,
             device,
             target,
+            added_by,
+            added_before,
         } = joining;
         let id = device_id(&sync_id, &device.public_keys().fingerprint());
         let list = DeviceList::new(sync_id, identity);
         let keys = EpochKeys::new(sync_id);
         let mut sync = Self::new(sync_id, device, vec![id], list, keys, options)?;
         sync.target = Some(target);
+        sync.added_by = added_by;
+        sync.added_before = added_before;
         Ok(sync)
     }
 
@@ -422,6 +466,9 @@ impl DatabaseSync {
             created,
             admission,
             target,
+            added_by,
+            added_before,
+            paired_adds,
             outbox_entries,
             outbox_grants,
             report_sequence,
@@ -487,8 +534,11 @@ impl DatabaseSync {
             });
         }
         sync.target = target;
+        sync.added_by = added_by;
+        sync.added_before = added_before;
         sync.outbox_entries = outbox_entries.into();
         sync.outbox_grants = outbox_grants.into();
+        sync.restore_paired_adds(&paired_adds);
         sync.reports.sequence = report_sequence;
         sync.restore_reports(&reports);
         if let Some(previous) = previous_device {
@@ -502,6 +552,8 @@ impl DatabaseSync {
         sync.give_cutoffs(true, &mut out);
         sync.give_late(true, &mut out);
         sync.queued.extend(out);
+        // Caught up before the restart: nothing fetched or processed would end joining.
+        sync.end_joining_when_caught_up();
         Ok(sync)
     }
 
@@ -597,6 +649,11 @@ impl DatabaseSync {
             outbox_grants: VecDeque::new(),
             queued: Vec::new(),
             target: None,
+            added_by: None,
+            added_before: None,
+            paired_adds: BTreeMap::new(),
+            join_failed: false,
+            not_added: None,
             relay: None,
             session: Session::Closed,
             in_flight: false,
@@ -710,6 +767,27 @@ impl DatabaseSync {
             self.notice(Notice::DeviceRemoved);
             self.stopped_removed();
         }
+    }
+
+    /// While joining, the relay (`code`, at login) or the list it serves shows this device is
+    /// not added yet (9.1 step 3, 9.2 step 6): the database asks again after 5 s, doubling up
+    /// to 60 s, and its status shows `code` meanwhile. It waits as long as it takes: the app
+    /// may remove the database when its partner never adds it.
+    pub(crate) fn not_added_yet(&mut self, code: ErrorCode, now: u64) {
+        // After the time to be added, the relay's word that it is not ends the join (9.3).
+        if code == ErrorCode::NotDevice
+            && self.added_before.is_some_and(|at| now >= at)
+            && !self.holds_own_add()
+        {
+            self.join_failed = true;
+            return;
+        }
+        let tries = self.not_added.get_or_insert(0);
+        let wait = (NOT_ADDED_FIRST_WAIT << (*tries).min(4)).min(RETRY_LATER);
+        *tries += 1;
+        let until = now.saturating_add(wait);
+        self.hold_until(until);
+        self.set_error(code.name(), Some(code), Some(until));
     }
 
     /// Holds every request back until `until` (an error to fix, or to retry later).
@@ -852,6 +930,12 @@ impl DatabaseSync {
                 .cloned()
                 .collect(),
             grants: self.outbox_grants.iter().cloned().collect(),
+            paired_adds: self
+                .paired_adds
+                .iter()
+                .filter(|(_, add)| add.answer.is_none())
+                .map(|(&hash, _)| hash)
+                .collect(),
         });
     }
 

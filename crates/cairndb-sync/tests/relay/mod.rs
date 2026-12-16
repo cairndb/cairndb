@@ -3,6 +3,8 @@
 //! not the relay server, which is its own program; it checks logins (of devices and of the
 //! identity), entries, batch numbers and report sequences, not quotas, rate limits, cut-offs or
 //! the race window: so a removed device's late batches reach the others, which set them aside.
+//! It holds pairing mailboxes (9.3), write-once slots, without their 10-minute life: the tests
+//! keep time themselves.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,6 +45,9 @@ struct Stored {
 pub struct Relay {
     sessions: Vec<Option<Session>>,
     database: Option<Stored>,
+    /// Pairing mailboxes, by id: each slot's body. A test may change them, as a hostile relay
+    /// would.
+    pub mailboxes: BTreeMap<[u8; 16], BTreeMap<u64, Vec<u8>>>,
 }
 
 type Out = Vec<(usize, Vec<u8>)>;
@@ -52,6 +57,7 @@ impl Relay {
         Self {
             sessions: (0..devices).map(|_| None).collect(),
             database: None,
+            mailboxes: BTreeMap::new(),
         }
     }
 
@@ -165,6 +171,30 @@ impl Relay {
                 (Body::Ok, true)
             }
             Body::Login { .. } => login(session, self.database.as_ref(), &body, random),
+            // Mailbox requests need no login (9.3).
+            Body::MailboxPut {
+                mailbox,
+                slot,
+                body,
+            } => {
+                let slots = self.mailboxes.entry(mailbox).or_default();
+                match slots.get(&slot) {
+                    Some(held) if *held != body => (refusal(ErrorCode::SlotTaken), false),
+                    Some(_) => (Body::Ok, false),
+                    None => {
+                        slots.insert(slot, body);
+                        (Body::Ok, false)
+                    }
+                }
+            }
+            Body::MailboxGet { mailbox, slot } => {
+                let body = self
+                    .mailboxes
+                    .get(&mailbox)
+                    .and_then(|slots| slots.get(&slot))
+                    .cloned();
+                (Body::MailboxBody { body }, false)
+            }
             other => {
                 let Some(signer) = session.signer else {
                     return (refusal(ErrorCode::Unauthenticated), false);

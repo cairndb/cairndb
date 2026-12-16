@@ -11,11 +11,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use cairndb_crypto::{PrivateKeys, RandomSource};
 
 use super::codes::{ErrorCode, Handling};
-use super::database::{DatabaseSync, RETRY_LATER, Requested};
+use super::database::{DatabaseSync, Joining, RETRY_LATER, Requested};
 use super::events::{Action, Event, Failed};
 use super::login::login;
 use super::message::{Body, Message, Value};
 use super::options::{SyncOptions, When};
+use super::pairing::{
+    CodeInput, CodeKind, Confirmed, PairingCode, PairingError, PairingId, PairingUpdate, Pairings,
+    Replied,
+};
 use super::status::{State as StatusState, Status};
 use crate::SendError;
 use crate::device_list::{Fingerprint, SyncId};
@@ -40,10 +44,8 @@ const STEADY: u64 = 60_000;
 const NONCE_LIFETIME: u64 = 55_000;
 /// The most requests waiting for replies on the connection (section 14).
 const MAX_WAITING_REQUESTS: usize = 32;
-/// The wait before a joining database logs in again after `notDevice` or `unknownDatabase`.
-const JOIN_RETRY: u64 = 5_000;
 /// The longest wait a relay's retry time may set: 24 hours (section 14).
-const MAX_RETRY_WAIT: u64 = 24 * 60 * 60 * 1000;
+pub(super) const MAX_RETRY_WAIT: u64 = 24 * 60 * 60 * 1000;
 
 /// Where the connection is (`spec/sync.md` section 12.1). Each database may also be stopped,
 /// which its [`Status`] says.
@@ -76,6 +78,8 @@ enum Phase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Request {
     Database(SyncId, Requested),
+    /// A pairing's mailbox request (section 9).
+    Pairing(PairingId),
     Challenge,
     Ping,
 }
@@ -88,6 +92,7 @@ pub struct Connection {
     options: SyncOptions,
     phase: Phase,
     databases: BTreeMap<SyncId, DatabaseSync>,
+    pairings: Pairings,
     /// Requests waiting for their replies, by id, with the time each was sent.
     requests: BTreeMap<u32, (Request, u64)>,
     next_id: u32,
@@ -125,6 +130,7 @@ impl Connection {
             options,
             phase: Phase::Off,
             databases: BTreeMap::new(),
+            pairings: Pairings::default(),
             requests: BTreeMap::new(),
             next_id: 1,
             nonce: None,
@@ -213,7 +219,14 @@ impl Connection {
             Phase::Off | Phase::Connecting => Vec::new(),
         };
         let databases = self.databases.values().filter_map(DatabaseSync::wakes_at);
-        connection.into_iter().chain(databases).min()
+        // With no room for a request, the reply that frees one wakes the pairings.
+        let room = self.requests.len() < MAX_WAITING_REQUESTS;
+        let pairings = self.pairings.wakes_at(self.phase == Phase::Open && room);
+        connection
+            .into_iter()
+            .chain(databases)
+            .chain(pairings)
+            .min()
     }
 
     /// Takes in one event at `now` (milliseconds) and returns what the caller does, in order.
@@ -362,6 +375,220 @@ impl Connection {
         self.lifecycle_step(sync_id, now, random, |db, _| {
             db.give_identity(identity).map_err(SendError::Refused)
         })
+    }
+
+    /// A current device makes a pairing code for a database (`spec/sync.md` section 9), for
+    /// the app to show: as bytes for a QR code, or as text to type, with what the caller does
+    /// first, as [`Connection::handle`] returns it. The pairing then reads and writes the
+    /// relay's mailbox over this connection, once it is started. [`Action::Pairing`] tells the
+    /// app when a device asks to join ([`PairingUpdate::AsksToJoin`]), and how the pairing
+    /// ends. It lasts 10 minutes, in memory only. A failure of the random source after the code
+    /// is made is tried again at the next event, as in [`Connection::handle`].
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::Refused`] with [`crate::Error::DeviceRemoved`] when this device is removed,
+    /// or [`crate::Error::InvalidValue`] for an unknown database, one still joining, or while a
+    /// reset, a change of keys or a leave is under way; [`SendError::Random`] when the random
+    /// source fails (nothing is started).
+    pub fn start_pairing<R: RandomSource + ?Sized>(
+        &mut self,
+        sync_id: &SyncId,
+        kind: CodeKind,
+        now: u64,
+        random: &R,
+    ) -> Result<(PairingId, PairingCode, Vec<Action>), SendError<R::Error>> {
+        let db = self
+            .databases
+            .get(sync_id)
+            .ok_or(SendError::Refused(crate::Error::InvalidValue))?;
+        db.check_can_pair().map_err(SendError::Refused)?;
+        let identity = db.device_list().identity();
+        let held = db.batch_vector().clone();
+        let (id, code) = self
+            .pairings
+            .start_existing(kind, *sync_id, identity, held, now, random)
+            .map_err(SendError::Random)?;
+        Ok((id, code, self.first_actions(now, random)))
+    }
+
+    /// What the caller does after a pairing starts: its first request, with whatever else is
+    /// due. A failure of the random source is tried again at the next event.
+    fn first_actions<R: RandomSource + ?Sized>(&mut self, now: u64, random: &R) -> Vec<Action> {
+        let mut out = Vec::new();
+        self.take_queued(&mut out);
+        if self.tick(now, random, &mut out).is_ok() {
+            let _ = self.pump(now, random, &mut out);
+        }
+        self.take_queued(&mut out);
+        out
+    }
+
+    /// A new device reads a pairing code (`spec/sync.md` section 9), with `device`, the keys it
+    /// made for the database: the caller keeps their seeds, to store the keys with the database
+    /// once it joins. The core must hold no data for the database: once confirmed, it joins on
+    /// this connection (the app checks the database is empty before it reads the code).
+    /// Returns the pairing and the keys' fingerprint, for the app to show part of it beside the
+    /// part the current device shows, with what the caller does first, as
+    /// [`Connection::start_pairing`] does. The pairing then runs over this connection, once it
+    /// is started; [`Action::Pairing`] tells the app the comparison code
+    /// of a typed code ([`PairingUpdate::Compare`]), and when the database joins
+    /// ([`PairingUpdate::Joining`]): the connection then syncs it.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::Refused`] with [`crate::Error::InvalidValue`] for a code that cannot be
+    /// read (a typed code of another length or with other characters, section 9.2), or one
+    /// naming a database this connection already syncs; [`crate::Error::UnsupportedVersion`]
+    /// for a scanned code of a later version; [`SendError::Random`] when the random source
+    /// fails.
+    pub fn pair_with_code<R: RandomSource + ?Sized>(
+        &mut self,
+        code: CodeInput<'_>,
+        device: PrivateKeys,
+        now: u64,
+        random: &R,
+    ) -> Result<(PairingId, Fingerprint, Vec<Action>), SendError<R::Error>> {
+        if let CodeInput::Scanned(bytes) = code
+            && let Ok(read) = crate::pairing::ScannedCode::read(bytes)
+            && self.databases.contains_key(&read.sync_id)
+        {
+            return Err(SendError::Refused(crate::Error::InvalidValue));
+        }
+        let fingerprint = device.public_keys().fingerprint();
+        let id = self.pairings.start_new(code, device, now, random)?;
+        Ok((id, fingerprint, self.first_actions(now, random)))
+    }
+
+    /// The app confirms a pairing after [`PairingUpdate::AsksToJoin`] (on the current device:
+    /// the person saw the same part of the fingerprint, and with a typed code the same
+    /// comparison code, on both screens), or after [`PairingUpdate::Compare`] (on the new
+    /// device). The current device adds the new one with an `addDevice` and grants of every
+    /// epoch key it holds; the new device joins. Returns what the caller does, as
+    /// [`Connection::handle`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`Failed`], holding the actions up to the failure, and as its error:
+    /// [`SendError::Refused`] with [`crate::Error::InvalidValue`] for a pairing that is not
+    /// waiting for a confirmation or whose 10 minutes passed, or, ending the pairing, for a
+    /// device already in the list or as [`Connection::start_pairing`] when the database can no
+    /// longer add a device; [`SendError::Random`] when the random source fails (the pairing
+    /// still waits, and may be confirmed again).
+    pub fn confirm_pairing<R: RandomSource + ?Sized>(
+        &mut self,
+        pairing: PairingId,
+        now: u64,
+        random: &R,
+    ) -> Result<Vec<Action>, Failed<SendError<R::Error>>> {
+        let mut out = Vec::new();
+        self.take_queued(&mut out);
+        let result = match self.pairings.confirm(pairing, now) {
+            Err(error) => Err(SendError::Refused(error)),
+            Ok(Confirmed::Add { sync_id, keys }) => {
+                let added = match self.databases.get_mut(&sync_id) {
+                    None => Err(SendError::Refused(crate::Error::InvalidValue)),
+                    Some(db) => db
+                        .add_paired_device(&keys, random, &mut out)
+                        .map(|hash| (hash, db.batch_vector().clone())),
+                };
+                match added {
+                    Ok((hash, held)) => {
+                        self.pairings.added(pairing, hash, held);
+                        Ok(())
+                    }
+                    Err(SendError::Refused(error)) => {
+                        // The database cannot add this device: the pairing ends.
+                        let _ = self.pairings.cancel(pairing);
+                        Err(SendError::Refused(error))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(Confirmed::Join(joining, update)) => {
+                self.join_paired(pairing, *joining, update, &mut out);
+                Ok(())
+            }
+        }
+        .and_then(|()| {
+            self.tick(now, random, &mut out)
+                .and_then(|()| self.pump(now, random, &mut out))
+                .map_err(SendError::Random)
+        });
+        self.take_queued(&mut out);
+        match result {
+            Ok(()) => Ok(out),
+            Err(error) => Err(Failed {
+                actions: out,
+                error,
+            }),
+        }
+    }
+
+    /// Ends a pairing that is still going, on either side: nothing more is read or written,
+    /// and nothing more is added. The other side's pairing runs out of time. Returns the
+    /// device the current device already added, if it confirmed before: it stays added (once
+    /// the relay stores it), and the new device cannot learn it, so the app may offer to remove
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::InvalidValue`] for a pairing that is not going.
+    pub fn cancel_pairing(
+        &mut self,
+        pairing: PairingId,
+    ) -> Result<Option<Fingerprint>, crate::Error> {
+        let added = self.pairings.cancel(pairing)?;
+        self.forget_ended_adds();
+        Ok(added)
+    }
+
+    /// The databases forget the paired `addDevice` entries no pairing waits for any more.
+    fn forget_ended_adds(&mut self) {
+        let waited = self
+            .pairings
+            .waiting_adds()
+            .into_iter()
+            .map(|(_, _, hash)| hash)
+            .collect();
+        for db in self.databases.values_mut() {
+            db.keep_paired_adds(&waited);
+        }
+    }
+
+    /// Stops syncing a database on this connection: it is forgotten, with what waits for it.
+    fn drop_database(&mut self, sync_id: &SyncId) {
+        self.databases.remove(sync_id);
+        self.login_queue.retain(|queued| queued != sync_id);
+        self.creating.remove(sync_id);
+    }
+
+    /// The new device has what it needs to join: the database joins on this connection (7.3).
+    fn join_paired(
+        &mut self,
+        pairing: PairingId,
+        joining: Joining,
+        update: PairingUpdate,
+        out: &mut Vec<Action>,
+    ) {
+        let update = if self.databases.contains_key(&joining.sync_id) {
+            PairingUpdate::Failed {
+                error: PairingError::InvalidValue,
+                added: None,
+            }
+        } else {
+            match DatabaseSync::join(joining, self.options) {
+                Ok(db) => {
+                    self.add(db);
+                    update
+                }
+                Err(_) => PairingUpdate::Failed {
+                    error: PairingError::InvalidValue,
+                    added: None,
+                },
+            }
+        };
+        out.push(Action::Pairing { pairing, update });
     }
 
     /// Runs one step of a database's lifetime, then sends what is due. On an error the
@@ -538,6 +765,7 @@ impl Connection {
         self.login_queue.clear();
         self.logging_in = None;
         self.creating.clear();
+        self.pairings.connection_closed();
         for db in self.databases.values_mut() {
             db.connection_closed();
         }
@@ -568,6 +796,42 @@ impl Connection {
             db.poll_window(now, false, random, out)?;
             db.lifecycle_tick(now);
             db.drop_old_waiting(now);
+        }
+        for (pairing, sync_id, hash) in self.pairings.waiting_adds() {
+            let answer = match self.databases.get_mut(&sync_id) {
+                Some(db) => db.take_paired_add(&hash),
+                None => Some(false),
+            };
+            if let Some(stored) = answer {
+                self.pairings.add_answered(pairing, stored, now, out);
+            }
+        }
+        self.pairings.tick(now, out);
+        self.forget_ended_adds();
+        for db in self.databases.values_mut() {
+            for (fingerprint, stored) in db.take_restored_adds() {
+                let (error, added) = if stored {
+                    (PairingError::Interrupted, Some(fingerprint))
+                } else {
+                    (PairingError::AddRefused, None)
+                };
+                let pairing = self.pairings.new_id();
+                let update = PairingUpdate::Failed { error, added };
+                out.push(Action::Pairing { pairing, update });
+            }
+        }
+        let not_added: Vec<SyncId> = self
+            .databases
+            .iter()
+            .filter(|(_, db)| db.join_failed())
+            .map(|(&sync_id, _)| sync_id)
+            .collect();
+        for sync_id in not_added {
+            self.drop_database(&sync_id);
+            out.push(Action::JoinFailed {
+                sync_id,
+                error: PairingError::NotAdded,
+            });
         }
         let timed_out = self
             .requests
@@ -634,6 +898,11 @@ impl Connection {
             );
         }
         self.try_login(now, random, out)?;
+        // Mailbox requests need no login (9.4).
+        let room = MAX_WAITING_REQUESTS.saturating_sub(self.requests.len());
+        for (id, body) in self.pairings.requests(now, room) {
+            self.send(body, Request::Pairing(id), now, out);
+        }
         let ids: Vec<SyncId> = self.databases.keys().copied().collect();
         for sync_id in ids {
             if self.requests.len() >= MAX_WAITING_REQUESTS {
@@ -757,6 +1026,11 @@ impl Connection {
             (Some(Request::Database(sync_id, requested)), body) => {
                 self.reply(sync_id, requested, body, now, random, out);
             }
+            (Some(Request::Pairing(id)), body) => match self.pairings.reply(id, body, now, out) {
+                Replied::Nothing => {}
+                Replied::Join(joining, update) => self.join_paired(id, *joining, update, out),
+                Replied::Unexpected => self.fail(now, random, out),
+            },
             // A pong, a reply to a request no longer waiting (sent before a login again), or
             // a push this version does not expect: nothing to do.
             (Some(Request::Ping), Body::Pong) | (None, _) => {}
@@ -776,6 +1050,10 @@ impl Connection {
         out: &mut Vec<Action>,
     ) {
         let Some(db) = self.databases.get_mut(&sync_id) else {
+            // The database was dropped while its request was in flight.
+            if matches!(requested, Requested::Login) {
+                self.logging_in = None;
+            }
             return;
         };
         if !matches!(requested, Requested::Create | Requested::Login) {
@@ -993,9 +1271,7 @@ impl Connection {
         }
         if matches!(code, ErrorCode::NotDevice | ErrorCode::UnknownDatabase) && db.is_joining() {
             // Only this database waits: the connection, shared with others, stays open.
-            let retry_at = now.saturating_add(JOIN_RETRY);
-            db.hold_until(retry_at);
-            db.set_error(code.name(), Some(code), Some(retry_at));
+            db.not_added_yet(code, now);
             return;
         }
         match code.handling() {

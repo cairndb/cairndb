@@ -475,7 +475,7 @@ A device's public keys are about 3.2 KB, too large for a QR code, so the code ho
 Steps:
 
 1. `N` reads the code, makes its device keys for this database, and puts in slot 1 the payload `[deviceKeys]`. Its device id follows from its keys (6.1).
-2. `E` reads slot 1 and checks it. CairnDB returns to `E`'s app that a device asks to join, with its fingerprint, and goes on once the app confirms. Anyone who saw the code within its 10 minutes could have written slot 1 first, with keys of their own. CairnDB also returns `N`'s fingerprint to `N`'s app, so an app SHOULD show the same part of it (for example its first 8 hexadecimal digits) on both screens and ask the person to compare them before confirming; an app that confirms at once accepts that race ([threat-model.md section 5.14](threat-model.md#514-pairing)). `E` then adds `N` with `addDevice`, with grants of every epoch it holds (6.5), and puts in slot 2 the payload `[addEntry bytes32, held map<bytes16, uint>]`: the hash of the `addDevice` and its batch vector.
+2. `E` reads slot 1 and checks it. CairnDB returns to `E`'s app that a device asks to join, with its fingerprint, and goes on once the app confirms. Anyone who saw the code within its 10 minutes could have written slot 1 first, with keys of their own. CairnDB also returns `N`'s fingerprint to `N`'s app, so an app SHOULD show the same part of it (for example its first 8 hexadecimal digits) on both screens and ask the person to compare them before confirming; an app that confirms at once accepts that race ([threat-model.md section 5.14](threat-model.md#514-pairing)). `E` then adds `N` with `addDevice`, with grants of every epoch it holds (6.5), and once the relay has stored the `addDevice` puts in slot 2 the payload `[addEntry bytes32, held map<bytes16, uint>]`: the hash of the `addDevice` and its batch vector. If the relay refuses the `addDevice`, the pairing fails and `E` writes nothing in slot 2.
 3. `N` reads slot 2, logs in (retrying with backoff while the relay answers `notDevice`), fetches the entries, checks that the list's `create` names the code's identity and sync id and that the entry `addEntry` adds its own keys, and joins (7.3).
 
 The relay sees the mailbox id and the bodies but cannot compute the MAC key, so it cannot change `N`'s keys or `E`'s answer.
@@ -493,11 +493,18 @@ Steps, with `H` the labelled hash of section 2:
 3. `N`, after reading slot 2, puts in slot 3 the CBOR `[payloadN, rN]`.
 4. `E` reads slot 3 and checks it against `commitN`, then puts in slot 4 `[payloadE, rE]`.
 5. `N` reads slot 4 and checks it against `commitE`.
-6. Both compute the **comparison code**: the first four bytes of `H("pairing-code", commitN || commitE || rN || rE)`, read as a big-endian number, modulo 1,000,000, written as six digits with leading zeros. CairnDB returns it to each app. Only after the app on `E` confirms that the person saw the same code on both devices does `E` add `N` with `addDevice` and grants of every epoch it holds; it writes no further slot. `N`, once its own app confirms, logs in (retrying with backoff while the relay answers `notDevice`), fetches the entries, finds the `addDevice` of its own keys, checks that the list's `create` names `payloadE`'s identity and sync id, and joins (7.3), catching up at least to `payloadE`'s batch vector.
+6. Both compute the **comparison code**: the first four bytes of `H("pairing-code", commitN || commitE || rN || rE)`, read as a big-endian number, modulo 1,000,000, written as six digits with leading zeros. CairnDB returns it to each app. Only after the app on `E` confirms that the person saw the same code on both devices does `E` add `N` with `addDevice` and grants of every epoch it holds; it writes no further slot. `E` tells its app that `N` is added only once the relay has stored the `addDevice`; if the relay refuses it, the pairing fails. `N`, once its own app confirms, logs in (retrying with backoff while the relay answers `notDevice`), fetches the entries, finds the `addDevice` of its own keys, checks that the list's `create` names `payloadE`'s identity and sync id, and joins (7.3), catching up at least to `payloadE`'s batch vector.
 
 Each side commits before it sees the other's random value, so a relay in the middle gets one guess at a six-digit code per pairing: one chance in a million.
 
-### 9.3 The mailbox on the relay
+### 9.3 Ending a pairing
+
+- A pairing lasts the mailbox's 10 minutes from the side's start. Either app may cancel its side at any time; the other side then runs out of time. A cancel after `E` added `N` leaves `N` added, and CairnDB returns `N`'s fingerprint so the app can offer to remove it.
+- **Not added in time:** someone who saw a scanned code may have answered in slot 2 first, or `E`'s person cancelled after `N`'s confirmed, so a new device that joined may never be added. Once 10 minutes after its pairing's end have passed, the join fails on the relay's word, seen after that time, that the device is not added: a full entries fetch whose list does not add it (for a scanned code, does not hold `addEntry` adding it), or a login refused with `notDevice`. The clock alone never ends it: a device offline or paused past that time, or a relay that does not answer, only delays the join, and a device the list adds joins whenever it learns so. CairnDB then stops syncing the database and returns the error; the app drops the keys `N` made and the joining database, and may pair again.
+- **A restart of `E`:** a pairing lives in memory, so a restart ends it. If `E` restarts after its app confirmed and before the relay stored the `addDevice`, the entry is still sent from the outbox; once the relay stores it, CairnDB returns the error with reason `interrupted` and `N`'s fingerprint, so the app can offer to remove `N`.
+- Every way a pairing fails is the error `pairingFailed` ([data-model.md section 10](data-model.md#10-errors)), with a reason: `expired` (its 10 minutes passed), `tampered` (its 10 minutes passed after a slot held a body that failed its check), `slotTaken`, `addRefused` (the relay refused `E`'s `addDevice`), `notAdded`, `interrupted`, `invalidValue` (`N` already syncs the code's database, or cannot join it), or the name of the relay's error for a mailbox request.
+
+### 9.4 The mailbox on the relay
 
 - `mailboxPut` and `mailboxGet` need no login. A slot can be written once; a second put with other bytes gets `slotTaken`, one with the same bytes `ok`. `mailboxGet` of an empty slot returns null.
 - A mailbox exists from its first put for 10 minutes, then the relay deletes it. Bodies are at most 16 KiB.
@@ -724,7 +731,7 @@ On a removed device, making a pairing code and removing a device fail with `devi
 | `invalidEntry` | the entry's hash | A device list entry failed its checks |
 | `unsupportedVersion` | — | Another device uses a newer protocol or entry kind; this app needs updating |
 
-**Helpers** the app calls: start, pause and stop sync; `flushSync` (end the batching window now); `syncNow` (exchange now); make a pairing code and read one (section 9); the comparison code and confirming it; remove a device; leave (7.7); reset with the recovery words; give new device keys (7.9). Each returns data or an error; none decides what the person sees.
+**Helpers** the app calls: start, pause and stop sync; `flushSync` (end the batching window now); `syncNow` (exchange now); make a pairing code and read one (section 9); the comparison code and confirming it; cancelling a pairing (9.3); remove a device; leave (7.7); reset with the recovery words; give new device keys (7.9). Each returns data or an error; none decides what the person sees.
 
 ## 16. Options
 

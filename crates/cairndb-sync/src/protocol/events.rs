@@ -9,6 +9,7 @@ use cairndb_crypto::{Key, check_values_match};
 use crate::batch::{Link, OwnChain};
 use crate::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 use crate::protocol::codes::ErrorCode;
+use crate::protocol::pairing::{PairingError, PairingId, PairingUpdate};
 use crate::snapshot::SnapshotId;
 
 /// Something that happened, for [`Connection::handle`](super::Connection::handle).
@@ -231,6 +232,10 @@ pub enum Action {
         entries: Vec<Vec<u8>>,
         /// The grants.
         grants: Vec<Vec<u8>>,
+        /// The hashes of the paired devices' `addDevice` entries among `entries` (kept as
+        /// [`Stored::paired_adds`](super::Stored::paired_adds)): after a restart the app hears
+        /// which device was added.
+        paired_adds: Vec<Hash>,
     },
     /// The relay stored the new database (`createDatabase`): a restart logs in rather than
     /// creating it again.
@@ -435,6 +440,24 @@ pub enum Action {
     IdentityNeeded {
         /// The database.
         sync_id: SyncId,
+    },
+    /// A database that joined after a pairing was not added in time (`spec/sync.md` section
+    /// 9): the error `pairingFailed`, reason `notAdded`. The connection no longer syncs it;
+    /// the app drops its keys and the joining database (what it stored for it), and may pair
+    /// again.
+    JoinFailed {
+        /// The database.
+        sync_id: SyncId,
+        /// Why: [`PairingError::NotAdded`].
+        error: PairingError,
+    },
+    /// Something about a pairing for the app to show or decide (`spec/sync.md` section 9).
+    Pairing {
+        /// The pairing, as [`Connection::start_pairing`](super::Connection::start_pairing) or
+        /// [`Connection::pair_with_code`](super::Connection::pair_with_code) named it.
+        pairing: PairingId,
+        /// What happened.
+        update: PairingUpdate,
     },
 }
 

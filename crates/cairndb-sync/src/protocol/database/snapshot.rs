@@ -714,13 +714,7 @@ impl DatabaseSync {
         self.batches_due = true;
         self.reports.wanted = true;
         self.give_late(false, out);
-        if let Some(target) = &self.target
-            && target
-                .iter()
-                .all(|(id, &n)| self.processed.get(id).copied().unwrap_or(0) >= n)
-        {
-            self.target = None;
-        }
+        self.end_joining_when_caught_up();
     }
 
     /// Starts the batch vector at the frontier of the header `key`, the content the core holds.

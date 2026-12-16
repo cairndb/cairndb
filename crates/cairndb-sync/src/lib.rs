@@ -15,12 +15,15 @@
 //!   relay (12.1): logging in, creating and joining a database, learning what is new, sending
 //!   and taking in batches, sending and reading reports (8.1), removing devices, leaving, a
 //!   reset with the recovery words and new keys for a copied database (7.7 to 7.9), with the
-//!   status (15), options (16) and error codes (13), and snapshots: fetching, checking, making
-//!   and putting them, joining from one, the late rule and the compaction gate (8.3, 8.4).
+//!   status (15), options (16) and error codes (13), snapshots: fetching, checking, making
+//!   and putting them, joining from one, the late rule and the compaction gate (8.3, 8.4), and
+//!   pairing a new device over the relay's mailbox, on both sides (section 9).
+//! - [`pairing`]: pairing codes, scanned and typed, and what goes in the mailbox's slots (9.1,
+//!   9.2).
 //! - [`snapshot`]: snapshot headers (8.4), which snapshots count, the late rule, and the
 //!   frontier of a snapshot to make.
 //!
-//! Compaction itself and a snapshot's content are the core's; pairing and the relay come later.
+//! Compaction itself and a snapshot's content are the core's; the relay comes later.
 
 pub mod batch;
 mod cbor;
@@ -28,6 +31,7 @@ pub mod device_list;
 mod error;
 pub mod keys;
 mod padded;
+pub mod pairing;
 pub mod protocol;
 pub mod report;
 pub mod snapshot;

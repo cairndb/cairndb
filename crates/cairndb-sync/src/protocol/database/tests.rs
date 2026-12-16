@@ -64,6 +64,9 @@ pub(super) fn syncs(mut world: World, entries: &[&Entry]) -> (World, DatabaseSyn
             created: true,
             admission: None,
             target: None,
+            added_by: None,
+            added_before: None,
+            paired_adds: Vec::new(),
             outbox_entries: Vec::new(),
             outbox_grants: Vec::new(),
             report_sequence: 0,
@@ -498,6 +501,9 @@ fn a_restart_after_new_keys_for_a_conflict_resumes_and_reports() {
         created: true,
         admission: None,
         target: None,
+        added_by: None,
+        added_before: None,
+        paired_adds: Vec::new(),
         outbox_entries: Vec::new(),
         outbox_grants: Vec::new(),
         report_sequence: b.reports.sequence,
@@ -1331,4 +1337,118 @@ fn a_refused_reset_does_not_reinstate() {
             .map(|e| e.name),
         Some("invalidEntry")
     );
+}
+
+/// B joins after pairing, and the relay serves every entry but the one adding B: B stays
+/// joining, says `notDevice`, and asks again later. Once the entry the partner named comes, B
+/// joins; another entry adding B's keys would not do when the partner named one (9.1 step 3).
+#[test]
+fn a_joining_device_waits_for_the_entry_that_adds_it() {
+    let mut world = World::new();
+    let create = world.create();
+    let add_c = world.add('A', 'C', 2, &create);
+    let add_b = world.add('A', 'B', 3, &add_c);
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let device = std::mem::replace(&mut world.devices[1], spare);
+    let joining = |added_by| super::Joining {
+        sync_id: SYNC_ID,
+        identity: world.identity.public_keys().fingerprint(),
+        device: PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap()),
+        target: BTreeMap::new(),
+        added_by,
+        added_before: None,
+    };
+    let joining_state = crate::protocol::State::Joining;
+    let mut b = DatabaseSync::join(
+        super::Joining {
+            device,
+            ..joining(Some(add_b.hash()))
+        },
+        SyncOptions::default(),
+    )
+    .unwrap();
+    b.session = Session::Open;
+    b.on_entries(
+        &[create.encode(), add_c.encode()],
+        false,
+        1_000,
+        &mut Vec::new(),
+    );
+    let status = b.status(crate::protocol::State::Syncing);
+    assert_eq!(status.state, joining_state);
+    let error = status.error.unwrap();
+    assert_eq!((error.name, error.retry_at), ("notDevice", Some(6_000)));
+    // Each time again: 10 s, 20 s, 40 s, then 60 s.
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        b.not_added_yet(crate::protocol::ErrorCode::NotDevice, 0);
+        waits.push(
+            b.status(crate::protocol::State::Syncing)
+                .error
+                .unwrap()
+                .retry_at,
+        );
+    }
+    let expected = [10_000, 20_000, 40_000, 60_000, 60_000].map(Some);
+    assert_eq!(waits, expected);
+    b.on_entries(&[add_b.encode()], false, 61_000, &mut Vec::new());
+    let status = b.status(crate::protocol::State::Syncing);
+    assert_ne!(status.state, joining_state);
+    assert_eq!(status.error, None);
+
+    // The partner named an entry that is not the one the relay serves.
+    let mut other = DatabaseSync::join(joining(Some([3; 32])), SyncOptions::default()).unwrap();
+    other.session = Session::Open;
+    let entries = [create.encode(), add_c.encode(), add_b.encode()];
+    other.on_entries(&entries, false, 1_000, &mut Vec::new());
+    let status = other.status(crate::protocol::State::Syncing);
+    assert_eq!(status.state, joining_state);
+}
+
+/// B stored that it was joining, but it had caught up and held the entry adding it before the
+/// restart: it resumes as joined.
+#[test]
+fn a_joining_device_that_caught_up_before_a_restart_resumes_joined() {
+    let mut world = World::new();
+    let create = world.create();
+    let add_b = world.add('A', 'B', 2, &create);
+    let entries = vec![create.encode(), add_b.encode()];
+    let b_id = world.id('B');
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let device = std::mem::replace(&mut world.devices[1], spare);
+    let stored = {
+        Stored {
+            sync_id: SYNC_ID,
+            identity: world.identity.public_keys().fingerprint(),
+            device,
+            device_ids: vec![b_id],
+            entries: entries.clone(),
+            grants: Vec::new(),
+            batches: Vec::new(),
+            version_vector: BTreeMap::new(),
+            chains: Vec::new(),
+            unacknowledged: Vec::new(),
+            created: true,
+            admission: None,
+            target: Some(BTreeMap::new()),
+            added_by: Some(add_b.hash()),
+            added_before: None,
+            paired_adds: Vec::new(),
+            outbox_entries: Vec::new(),
+            outbox_grants: Vec::new(),
+            report_sequence: 0,
+            reports: Vec::new(),
+            previous_device: None,
+            leaving: false,
+            new_keys_needed: None,
+            earlier_keys: Vec::new(),
+            sealing_held: None,
+            snapshots: Vec::new(),
+            started_from: None,
+            compacted: BTreeMap::new(),
+        }
+    };
+    let sync = DatabaseSync::resume(stored, SyncOptions::default()).unwrap();
+    let state = sync.status(crate::protocol::State::Syncing).state;
+    assert_ne!(state, crate::protocol::State::Joining);
 }

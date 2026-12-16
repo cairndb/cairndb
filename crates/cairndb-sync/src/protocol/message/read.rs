@@ -248,7 +248,9 @@ fn check_limits(body: &Body) -> Result<(), Error> {
         Body::FetchBatches { max_bytes, .. } => *max_bytes > MAX_FETCH_BYTES,
         Body::PutReport { report, .. } => report.len() > MAX_REPORT_BYTES,
         Body::Reports { reports, .. } => too_large(reports, MAX_REPORT_BYTES),
-        Body::MailboxPut { body, .. } => body.len() > MAX_MAILBOX_BYTES,
+        Body::MailboxPut { body, .. } | Body::MailboxBody { body: Some(body) } => {
+            body.len() > MAX_MAILBOX_BYTES
+        }
         _ => false,
     };
     if over { Err(Error::TooLarge) } else { Ok(()) }

@@ -12,6 +12,7 @@
 //! - `message`: the protocol's messages, written and read in sync's deterministic CBOR, with
 //!   the limits of section 14.
 //! - `login`: the signed login message (7.1).
+//! - `pairing`: pairing a new device through the relay's mailbox (section 9), on both sides.
 //! - `codes`: the error codes of section 13, with what a device does about each.
 //! - `options` and `status`: the options of section 16 and the status of section 15.
 
@@ -22,6 +23,7 @@ mod events;
 mod login;
 mod message;
 mod options;
+mod pairing;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -40,4 +42,5 @@ pub use message::{
     Value,
 };
 pub use options::{MIN_CATCH_UP_MEMORY, MIN_INTERVAL, MIN_REPORT_INTERVAL, SyncOptions, When};
+pub use pairing::{CodeInput, CodeKind, PairingCode, PairingError, PairingId, PairingUpdate};
 pub use status::{DeviceStatus, Notice, State, Status, StatusError, WaitingFor};

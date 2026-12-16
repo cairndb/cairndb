@@ -5,8 +5,9 @@
 //! labels of signatures and hashes, the committed seal, fingerprints, padding and the kind
 //! bytes), the key file, its slots and the passphrase slot's Argon2id (5.1, 5.2), sealed pages
 //! and WAL frames (5.3, 5.4), the recovery root and its words (6), a device's or the identity's
-//! keys (6.2), hybrid signatures (7) and grants (8). Random bytes come from a [`RandomSource`] the caller gives (the platform's secure
-//! generator); the crate has no generator of its own.
+//! keys (6.2), hybrid signatures (7), grants (8) and the MAC of a scanned pairing code's slots
+//! (`spec/sync.md` section 9.1). Random bytes come from a [`RandomSource`] the caller gives (the
+//! platform's secure generator); the crate has no generator of its own.
 //!
 //! ```
 //! use cairndb_crypto::{DeriveLabel, Key, RandomSource, derive, open, seal};
@@ -41,6 +42,7 @@ mod kind;
 mod known_answers;
 mod labels;
 mod padding;
+mod pairing;
 mod passphrase;
 mod random;
 mod recovery;
@@ -67,6 +69,7 @@ pub use keys::{PrivateKeys, PublicKeys, Seeds};
 pub use kind::{AtRestKind, ObjectKind};
 pub use labels::{HashLabel, SignatureLabel, labelled_hash, slot_challenge};
 pub use padding::{DEFAULT_PADDING_MINIMUM, padded_length, padme};
+pub use pairing::pairing_mac;
 pub use passphrase::{PassphraseCost, passphrase_secret};
 pub use random::RandomSource;
 pub use recovery::{RecoveryRoot, RecoveryWords, WordCount};

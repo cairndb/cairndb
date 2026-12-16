@@ -14,8 +14,9 @@ use sha2::{Digest, Sha256};
 
 use super::DatabaseSync;
 use crate::batch::{Header, Received, Waiting, open, span, take_in};
-use crate::device_list::{DeviceId, Entry, Hash};
+use crate::device_list::{DeviceId, Entry, Hash, Kind};
 use crate::error::Error;
+use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, QuarantineReason};
 use crate::protocol::status::Notice;
 
@@ -122,6 +123,29 @@ impl DatabaseSync {
             self.snapshot_after_list_change(now, out);
         }
         self.new_keys_checked(entries, more, out);
+        if !more && self.target.is_some() {
+            self.joining_entries_fetched(now);
+        }
+    }
+
+    /// While joining, the relay served every entry it holds: the relay let this device log in,
+    /// so the list holds the entry adding it, unless the relay shows a list without it. Then
+    /// the device stays joining, and asks again a little later (9.1 step 3, 9.2 step 6; see
+    /// [`DatabaseSync::not_added_yet`]).
+    fn joining_entries_fetched(&mut self, now: u64) {
+        if self.holds_own_add() {
+            if self
+                .error
+                .is_some_and(|error| error.code == Some(ErrorCode::NotDevice))
+            {
+                self.error = None;
+            }
+            self.not_added = None;
+            self.end_joining_when_caught_up();
+        } else {
+            self.entries_due = true;
+            self.not_added_yet(ErrorCode::NotDevice, now);
+        }
     }
 
     fn refused_entry(&mut self, hash: Option<Hash>, error: Error) {
@@ -620,12 +644,43 @@ impl DatabaseSync {
             self.pending.remove(&(device_id, number));
             self.mark_done(device_id, number);
         }
+        self.end_joining_when_caught_up();
+    }
+
+    /// Ends joining once every batch up to the partner's batch vector is processed and the list
+    /// holds the entry that adds this device (7.3, 9.1 step 3).
+    pub(super) fn end_joining_when_caught_up(&mut self) {
         if let Some(target) = &self.target
             && target
                 .iter()
                 .all(|(id, &n)| self.processed.get(id).copied().unwrap_or(0) >= n)
+            && self.holds_own_add()
         {
             self.target = None;
+            self.added_by = None;
+            self.added_before = None;
+            self.not_added = None;
+        }
+    }
+
+    /// Whether the join after a pairing failed: after the time to be added, the relay showed
+    /// that the list does not add this device (section 9.3).
+    pub(crate) fn join_failed(&self) -> bool {
+        self.join_failed && self.target.is_some()
+    }
+
+    /// Whether the list holds the entry that adds this device's keys: the one the partner
+    /// named, if it named one, else any.
+    pub(super) fn holds_own_add(&self) -> bool {
+        let adds_these_keys = |entry: &Entry| match &entry.body().kind {
+            Kind::AddDevice { device_keys } | Kind::Create { device_keys, .. } => {
+                device_keys.fingerprint() == self.fingerprint
+            }
+            _ => false,
+        };
+        match &self.added_by {
+            Some(hash) => self.list.entry(hash).is_some_and(adds_these_keys),
+            None => self.list.entries().any(adds_these_keys),
         }
     }
 
@@ -737,6 +792,8 @@ mod tests {
             identity: [1; 32],
             device: PrivateKeys::from_seeds(&seeds),
             target: BTreeMap::new(),
+            added_by: None,
+            added_before: None,
         };
         let mut sync = DatabaseSync::join(joining, options).unwrap();
         for number in 1..=4 {

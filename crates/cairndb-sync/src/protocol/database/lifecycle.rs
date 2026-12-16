@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cairndb_crypto::{Key, PrivateKeys, RandomSource, database_key_check, make_grant};
 
-use super::{DatabaseSync, Session};
+use super::{DatabaseSync, PairedAdd, Session};
 use crate::SendError;
 use crate::device_list::{
     Body, Cutoff, DeviceId, Entry, EpochStart, Fingerprint, Hash, KeyBytes, Kind, LastBatch,
@@ -546,6 +546,135 @@ impl DatabaseSync {
         Ok(())
     }
 
+    /// Whether this device may add a device through pairing now (section 9): it is current, it
+    /// joined, and no reset, change of keys or leave is under way.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DeviceRemoved`] when this device is not current; [`Error::InvalidValue`]
+    /// otherwise.
+    pub(crate) fn check_can_pair(&self) -> Result<(), Error> {
+        if !self.is_current_device() {
+            return Err(Error::DeviceRemoved);
+        }
+        if self.target.is_some() || !self.lifecycle.is_settled() || self.lifecycle.is_leaving() {
+            return Err(Error::InvalidValue);
+        }
+        Ok(())
+    }
+
+    /// Adds the device whose keys came through pairing, once the app confirmed it (9.1 step 2,
+    /// 9.2 step 6): an `addDevice` signed by this device, with grants of every epoch key held,
+    /// to take into the list, store and send. Returns the entry's hash.
+    ///
+    /// # Errors
+    ///
+    /// As [`DatabaseSync::check_can_pair`]; [`Error::InvalidValue`] also when the keys are not
+    /// valid public keys or an entry already adds them, or the list has more than 256 heads;
+    /// the random source's error.
+    pub(crate) fn add_paired_device<R: RandomSource + ?Sized>(
+        &mut self,
+        keys: &KeyBytes,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) -> Result<Hash, SendError<R::Error>> {
+        let refused = SendError::Refused;
+        self.check_can_pair().map_err(refused)?;
+        let public = keys.check().map_err(|_| refused(Error::InvalidValue))?;
+        if self
+            .list
+            .state()
+            .known_device_ids()
+            .contains_key(&keys.fingerprint())
+        {
+            return Err(refused(Error::InvalidValue));
+        }
+        let kind = Kind::AddDevice {
+            device_keys: keys.clone(),
+        };
+        let entry = self.sign_entry(kind, &self.device, random)?;
+        let mut grants = Vec::new();
+        for (epoch, key) in self.keys.all() {
+            let grant = make_grant(&self.sync_id, epoch, key, &public, &self.device, random)
+                .map_err(SendError::Random)?;
+            grants.push(grant);
+        }
+        let hash = Entry::decode(&entry).map_err(refused)?.hash();
+        // Recorded first, so the outbox the app keeps names it with the entry.
+        let paired = PairedAdd {
+            fingerprint: keys.fingerprint(),
+            answer: None,
+            restored: false,
+        };
+        self.paired_adds.insert(hash, paired);
+        if let Err(error) = self.append(vec![entry], grants, out) {
+            self.paired_adds.remove(&hash);
+            return Err(refused(error));
+        }
+        Ok(hash)
+    }
+
+    /// The relay's answer to a paired device's `addDevice`, once: stored or not. `None` while
+    /// it has not answered.
+    pub(crate) fn take_paired_add(&mut self, hash: &Hash) -> Option<bool> {
+        let answer = self.paired_adds.get(hash)?.answer?;
+        self.paired_adds.remove(hash);
+        Some(answer)
+    }
+
+    /// The paired devices' `addDevice` entries made before a restart that the relay answered:
+    /// each device's fingerprint, and whether the relay stored it.
+    pub(crate) fn take_restored_adds(&mut self) -> Vec<(Fingerprint, bool)> {
+        let answered: Vec<Hash> = self
+            .paired_adds
+            .iter()
+            .filter(|(_, add)| add.restored && add.answer.is_some())
+            .map(|(&hash, _)| hash)
+            .collect();
+        answered
+            .iter()
+            .filter_map(|hash| self.paired_adds.remove(hash))
+            .filter_map(|add| Some((add.fingerprint, add.answer?)))
+            .collect()
+    }
+
+    /// Forgets the paired `addDevice` entries made in this run that no pairing waits for any
+    /// more (it was cancelled or ran out of time).
+    pub(crate) fn keep_paired_adds(&mut self, waited: &BTreeSet<Hash>) {
+        self.paired_adds
+            .retain(|hash, add| add.restored || waited.contains(hash));
+    }
+
+    /// After a restart: the paired `addDevice` entries still in the outbox wait for the
+    /// relay's answer; one that left it was answered, stored if the list holds it.
+    pub(super) fn restore_paired_adds(&mut self, hashes: &[Hash]) {
+        let in_outbox: BTreeMap<Hash, Fingerprint> = self
+            .outbox_entries
+            .iter()
+            .filter_map(|bytes| Entry::decode(bytes).ok())
+            .filter_map(|entry| match &entry.body().kind {
+                Kind::AddDevice { device_keys } => Some((entry.hash(), device_keys.fingerprint())),
+                _ => None,
+            })
+            .collect();
+        for hash in hashes {
+            let (fingerprint, answer) = match (in_outbox.get(hash), self.list.entry(hash)) {
+                (Some(&fingerprint), _) => (fingerprint, None),
+                (None, Some(entry)) => match &entry.body().kind {
+                    Kind::AddDevice { device_keys } => (device_keys.fingerprint(), Some(true)),
+                    _ => continue,
+                },
+                (None, None) => continue,
+            };
+            let add = PairedAdd {
+                fingerprint,
+                answer,
+                restored: true,
+            };
+            self.paired_adds.insert(*hash, add);
+        }
+    }
+
     /// Goes on after a restart in the middle of a change of keys: `previous` are the old keys.
     /// If the outbox still holds the `addDevice` of the new ones, the database logs in with
     /// the old keys until the relay stores it. If it has left the outbox, the relay answered
@@ -585,6 +714,9 @@ impl DatabaseSync {
     /// it, 7.9), and asks for other keys ([`NewKeysReason::KeysRefused`]); a reset is possible
     /// meanwhile.
     pub(super) fn own_entry_answered(&mut self, hash: &Hash, code: u64, out: &mut Vec<Action>) {
+        if let Some(add) = self.paired_adds.get_mut(hash) {
+            add.answer = Some(code == 0);
+        }
         // Another device's entry, passed on because the relay lacked it: its refusal is the
         // relay's business, not a reason to change this device's list.
         let made_here = self.list.entry(hash).is_some_and(|entry| {

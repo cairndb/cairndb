@@ -486,7 +486,7 @@ impl KeyBytes {
             .map_err(|_| Error::InvalidEntry)
     }
 
-    fn to_item(&self) -> Item {
+    pub(crate) fn to_item(&self) -> Item {
         Item::Array(vec![
             Item::Bytes(self.ed25519.to_vec()),
             Item::Bytes(self.mldsa65.to_vec()),
@@ -494,7 +494,7 @@ impl KeyBytes {
         ])
     }
 
-    fn from_item(item: &Item) -> Result<Self, Error> {
+    pub(crate) fn from_item(item: &Item) -> Result<Self, Error> {
         let Item::Array(keys) = item else {
             return Err(Error::Malformed);
         };

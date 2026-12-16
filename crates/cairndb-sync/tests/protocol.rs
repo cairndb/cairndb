@@ -14,7 +14,8 @@
 //! Further tests start from such a world and go on with a device's lifetime: a device removed
 //! while its late work is on the relay (others set it aside), a reset with the recovery words
 //! that brings a removed device back, and a database copied to another machine that makes new
-//! keys. Reports go between the devices throughout (8.1).
+//! keys, and new devices that join by pairing (section 9). Reports go between the devices
+//! throughout (8.1).
 //!
 //! `CAIRNDB_PROTOCOL_CASES` (default 3) and `CAIRNDB_PROTOCOL_SEED` (default a fixed seed) set
 //! the number of cases and the seed; a failing case prints its seed.
@@ -33,8 +34,9 @@ use cairndb_crypto::{Key, PrivateKeys, RandomSource, Seeds, make_grant};
 use cairndb_sync::batch::{Link, OwnChain};
 use cairndb_sync::device_list::{Body, DeviceId, Entry, Fingerprint, KeyBytes, Kind, device_id};
 use cairndb_sync::protocol::{
-    Action, Body as MessageBody, Connection, DatabaseSync, Event, Joining, Message, NewDatabase,
-    NewKeysReason, Notice, SealingHeld, State, Stored, SyncOptions, Unacknowledged,
+    Action, Body as MessageBody, CodeInput, CodeKind, Connection, DatabaseSync, Event, Joining,
+    Message, NewDatabase, NewKeysReason, Notice, PairingCode, PairingId, PairingUpdate,
+    SealingHeld, State, Stored, SyncOptions, Unacknowledged,
 };
 use cairndb_sync::report::ReportHeader;
 
@@ -276,6 +278,8 @@ struct Device {
     quarantined: usize,
     /// Kept off the network by the test.
     offline: bool,
+    /// The pairing updates the machine gave, in order.
+    pairings: Vec<(PairingId, PairingUpdate)>,
 }
 
 struct World<'a> {
@@ -352,6 +356,7 @@ impl World<'_> {
                 Action::Quarantine { transactions, .. } => {
                     device.quarantined += transactions.len();
                 }
+                Action::Pairing { pairing, update } => device.pairings.push((pairing, update)),
                 _ => {}
             }
         }
@@ -546,7 +551,9 @@ impl World<'_> {
                 panic!("does not settle");
             }
             self.step();
-            if rounds % 50 == 0 {
+            // Each device has a turn about once in as many steps as there are devices: with
+            // more devices, the push to exchange again comes less often.
+            if rounds % (50 * self.devices.len() / 3).max(50) == 0 {
                 self.now += 1_000;
                 self.timers();
                 for at in 0..self.devices.len() {
@@ -595,6 +602,166 @@ impl World<'_> {
     fn fingerprint(&self, at: usize) -> Fingerprint {
         keys(&self.devices[at].seeds).public_keys().fingerprint()
     }
+
+    /// A new device named `name`, with keys of its own and an empty database, that syncs no
+    /// database yet: it joins by pairing. Returns its place.
+    fn new_device(&mut self, name: char, seed: u64) -> usize {
+        let seeds = Seeds::generate(self.random).unwrap();
+        let fingerprint = keys(&seeds).public_keys().fingerprint();
+        let options = self.devices[0].options;
+        let at = self.relay.add_device();
+        assert_eq!(at, self.devices.len());
+        self.devices.push(Device {
+            name,
+            seeds,
+            identity: self.devices[0].identity,
+            options,
+            record: Record::default(),
+            db: open(seed, Some(device_id(&SYNC_ID, &fingerprint))),
+            machine: Connection::new(ORIGIN, options).unwrap(),
+            handed_to: 0,
+            link: None,
+            up: VecDeque::new(),
+            down: VecDeque::new(),
+            writes: false,
+            quarantined: 0,
+            offline: false,
+            pairings: Vec::new(),
+        });
+        at
+    }
+
+    /// Turns of the network in order until `done`: connections asked for open, every message
+    /// is delivered, then a second passes.
+    fn run_until(&mut self, done: impl Fn(&Self) -> bool) {
+        for _ in 0..2_000 {
+            if done(self) {
+                return;
+            }
+            for at in 0..self.devices.len() {
+                if self.devices[at].link == Some(false) && !self.devices[at].offline {
+                    self.devices[at].link = Some(true);
+                    for (to, message) in self.relay.connect(at, self.random) {
+                        self.devices[to].down.push_back(message);
+                    }
+                    self.handle(at, Event::Connected);
+                }
+            }
+            let mut moved = true;
+            while moved {
+                moved = false;
+                for at in 0..self.devices.len() {
+                    if let Some(bytes) = self.devices[at].up.pop_front() {
+                        moved = true;
+                        for (to, reply) in self.relay.receive(at, &bytes, self.random) {
+                            self.devices[to].down.push_back(reply);
+                        }
+                    }
+                    if let Some(bytes) = self.devices[at].down.pop_front() {
+                        moved = true;
+                        self.handle(at, Event::Received(&bytes));
+                    }
+                }
+            }
+            self.now += 1_000;
+            self.timers();
+        }
+        panic!("the network never reached what the test waits for");
+    }
+
+    /// Device `existing` makes a code of `kind`, and device `new` reads it; both apps show what
+    /// the person compares, and confirm. The new device joins.
+    fn pair(&mut self, existing: usize, new: usize, kind: CodeKind) {
+        let random = self.random;
+        let (on_existing, code, actions) = self.devices[existing]
+            .machine
+            .start_pairing(&SYNC_ID, kind, self.now, random)
+            .unwrap();
+        self.carry(existing, actions);
+        let input = match &code {
+            PairingCode::Scanned(bytes) => CodeInput::Scanned(bytes),
+            PairingCode::Typed(text) => CodeInput::Typed(text),
+        };
+        let device = keys(&self.devices[new].seeds);
+        let (on_new, fingerprint, actions) = self.devices[new]
+            .machine
+            .pair_with_code(input, device, self.now, random)
+            .unwrap();
+        self.carry(new, actions);
+        assert_eq!(fingerprint, self.fingerprint(new));
+        self.handle(new, Event::Start);
+
+        let asked = |world: &Self| update(world, existing, on_existing).cloned();
+        self.run_until(|world| asked(world).is_some());
+        let Some(PairingUpdate::AsksToJoin {
+            fingerprint: shown,
+            comparison,
+        }) = asked(self)
+        else {
+            panic!("a device asks to join");
+        };
+        // The person sees the same fingerprint on both screens.
+        assert_eq!(shown, fingerprint);
+        if kind == CodeKind::Typed {
+            let compare = |world: &Self| update(world, new, on_new).cloned();
+            self.run_until(|world| compare(world).is_some());
+            let Some(PairingUpdate::Compare { comparison: on_n }) = compare(self) else {
+                panic!("the new device shows the comparison code");
+            };
+            assert_eq!(comparison, Some(on_n));
+        } else {
+            assert_eq!(comparison, None);
+        }
+        let actions = self.devices[existing]
+            .machine
+            .confirm_pairing(on_existing, self.now, random)
+            .unwrap();
+        self.carry(existing, actions);
+        if kind == CodeKind::Typed {
+            let actions = self.devices[new]
+                .machine
+                .confirm_pairing(on_new, self.now, random)
+                .unwrap();
+            self.carry(new, actions);
+        }
+        self.run_until(|world| {
+            matches!(
+                update(world, existing, on_existing),
+                Some(PairingUpdate::Added { .. })
+            ) && matches!(
+                update(world, new, on_new),
+                Some(PairingUpdate::Joining { .. })
+            )
+        });
+        let Some(PairingUpdate::Joining {
+            sync_id, identity, ..
+        }) = update(self, new, on_new)
+        else {
+            unreachable!("waited for above");
+        };
+        assert_eq!(
+            (*sync_id, *identity),
+            (SYNC_ID, self.devices[existing].identity)
+        );
+        let held = Event::CoreState {
+            sync_id: SYNC_ID,
+            schema: 1,
+            quarantined: 0,
+            schema_mismatch: 0,
+            refused: Vec::new(),
+        };
+        self.handle(new, held);
+    }
+}
+
+/// The last update of pairing `pairing` on device `at`.
+fn update<'w>(world: &'w World<'_>, at: usize, pairing: PairingId) -> Option<&'w PairingUpdate> {
+    world.devices[at]
+        .pairings
+        .iter()
+        .rev()
+        .find(|(id, _)| *id == pairing)
+        .map(|(_, update)| update)
 }
 
 fn random_write(random: &Random, db: &mut Database) {
@@ -652,6 +819,9 @@ fn stored(device: &Device) -> Stored {
         created: record.created || device.name != 'A',
         admission: None,
         target: (!device.writes).then(BTreeMap::new),
+        added_by: None,
+        added_before: None,
+        paired_adds: Vec::new(),
         outbox_entries: record.outbox.0.clone(),
         outbox_grants: record.outbox.1.clone(),
         report_sequence: record.report_sequence,
@@ -786,6 +956,8 @@ fn setup(seed: u64, random: &Random) -> Setup {
                 identity: identity.public_keys().fingerprint(),
                 device: keys(&device_seeds),
                 target: BTreeMap::new(),
+                added_by: None,
+                added_before: None,
             };
             machine.add(DatabaseSync::join(joining, options).unwrap());
             open(
@@ -808,6 +980,7 @@ fn setup(seed: u64, random: &Random) -> Setup {
             writes: at == 0,
             quarantined: 0,
             offline: false,
+            pairings: Vec::new(),
         });
     }
     Setup {
@@ -1090,6 +1263,7 @@ fn a_copied_database_makes_new_keys() {
             quarantined: 0,
             offline: false,
             seeds,
+            pairings: Vec::new(),
         });
         let new_keys = keys(&world.devices[d].seeds);
         let actions = world.devices[d]
@@ -1299,5 +1473,36 @@ fn a_removed_device_learns_of_a_reset_at_its_daily_login() {
         world.settle();
         world.report();
         assert_same_records(&world, A, &[C]);
+    });
+}
+
+/// D joins by pairing with A through a scanned code, and E with B through a typed one (section
+/// 9). Both catch up with empty databases; then all five write and end with the same records,
+/// each holding the others as current devices.
+#[test]
+fn new_devices_join_by_pairing() {
+    cases(|seed| {
+        let random = Random(Cell::new(seed));
+        let (mut world, _) = world(seed, &random);
+        let d = world.new_device('D', seed.wrapping_mul(7).wrapping_add(3));
+        let e = world.new_device('E', seed.wrapping_mul(7).wrapping_add(4));
+        world.pair(A, d, CodeKind::Scanned);
+        world.pair(B, e, CodeKind::Typed);
+        world.settle();
+        assert_same_records(&world, A, &[]);
+        for at in 0..world.devices.len() {
+            world.write(at, 1);
+        }
+        world.settle();
+        world.report();
+        assert_same_records(&world, A, &[]);
+        for device in &world.devices {
+            let status = device.machine.status(&SYNC_ID).unwrap();
+            assert_eq!(status.state, State::UpToDate, "device {}", device.name);
+            assert_eq!(status.error, None, "device {}", device.name);
+            assert_eq!(status.notices, [], "device {}", device.name);
+            assert_eq!(status.devices.len(), 5, "device {}", device.name);
+            assert!(status.devices.iter().all(|other| other.current));
+        }
     });
 }
