@@ -162,6 +162,8 @@ struct Record {
     grants: Vec<Vec<u8>>,
     batches: BTreeMap<(DeviceId, u64), Link>,
     chains: BTreeMap<DeviceId, OwnChain>,
+    /// Every own batch's chain, kept as `cairn_batches` keeps them, for a snapshot's frontier.
+    own_batches: Vec<OwnChain>,
     unacknowledged: BTreeMap<(DeviceId, u64), Unacknowledged>,
     created: bool,
     outbox: (Vec<Vec<u8>>, Vec<Vec<u8>>),
@@ -196,6 +198,7 @@ impl Record {
                 ..
             } => {
                 self.chains.insert(chain.device_id, *chain);
+                self.own_batches.push(*chain);
                 let batch = Unacknowledged {
                     object: object.clone(),
                     transactions: *transactions,
@@ -226,6 +229,8 @@ impl Record {
                 self.unacknowledged
                     .retain(|(id, number), _| !(id == device_id && number >= from));
                 self.chains.insert(*device_id, *chain);
+                self.own_batches
+                    .retain(|kept| !(kept.device_id == *device_id && kept.number >= *from));
             }
             Action::ForgetEntries { hashes, .. } => self.entries.retain(|bytes| {
                 !hashes.contains(
@@ -291,6 +296,7 @@ impl World<'_> {
                 sync_id: SYNC_ID,
                 schema: 1,
                 quarantined: u64::try_from(self.devices[at].quarantined).unwrap(),
+                schema_mismatch: 0,
                 refused: Vec::new(),
             };
             let actions = self.devices[at]
@@ -636,7 +642,12 @@ fn stored(device: &Device) -> Stored {
             .map(|(&(id, number), &link)| (id, number, link))
             .collect(),
         version_vector: device.db.version_vector().unwrap(),
-        chains: record.chains.values().copied().collect(),
+        chains: record
+            .own_batches
+            .iter()
+            .chain(record.chains.values())
+            .copied()
+            .collect(),
         unacknowledged: record.unacknowledged.values().cloned().collect(),
         created: record.created || device.name != 'A',
         admission: None,
@@ -650,6 +661,9 @@ fn stored(device: &Device) -> Stored {
         new_keys_needed: record.new_keys_needed,
         earlier_keys: record.earlier_keys.clone(),
         sealing_held: record.sealing_held.clone(),
+        snapshots: Vec::new(),
+        started_from: None,
+        compacted: BTreeMap::new(),
     }
 }
 

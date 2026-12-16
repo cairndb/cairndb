@@ -1,7 +1,8 @@
 //! Reports in the protocol (`spec/sync.md` section 8.1): making and sending this device's,
 //! taking in the other devices', and what they lead to: heads to ask for (6.8), batch hashes
-//! that disagree, this device's id refused by another (7.9), and grants owed to devices that
-//! lack a key (6.5, "Grants").
+//! that disagree, this device's id refused by another (7.9), grants owed to devices that lack
+//! a key (6.5, "Grants"), and stability from the latest and the latest settled report of each
+//! device (8.2).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +16,7 @@ use crate::error::Error;
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, NewKeysReason};
 use crate::protocol::status::Notice;
-use crate::report::{Content, Report, ReportHeader};
+use crate::report::{Content, Report, ReportHeader, Stability, devices_of, is_usable, stability};
 
 /// The most reports kept waiting for a key or for their device's entry: one per device, the
 /// latest. 64 reports of at most 64 KiB each.
@@ -53,7 +54,12 @@ pub(super) struct Reports {
     /// no report goes before, since it would say this device refuses no ids.
     pub(super) core_known: bool,
     /// The latest report read from each device.
-    latest: BTreeMap<Fingerprint, Content>,
+    pub(super) latest: BTreeMap<Fingerprint, Content>,
+    /// The latest settled report of each device, this device's own included (8.2). Kept in
+    /// memory: after a restart, a device's latest report is judged again.
+    settled: BTreeMap<Fingerprint, Content>,
+    /// This device's own latest report, as made.
+    pub(super) own: Option<Content>,
     /// Reports that wait for a key of their epoch, or for their device's entry: the latest of
     /// each device.
     waiting: BTreeMap<Fingerprint, Vec<u8>>,
@@ -192,6 +198,7 @@ impl DatabaseSync {
             refused: self.reports.refused.clone(),
             missing: self.missing_keys(),
         };
+        self.reports.own = Some(content.clone());
         let report = Report::sign(self.sync_id, epoch, content, &self.device, random)?;
         let report_key = self.keys.report_key(&key, epoch);
         match report.seal(&report_key, self.options.padding_minimum, random) {
@@ -227,7 +234,7 @@ impl DatabaseSync {
     }
 
     /// The hash of batch `number` of `device_id`, if this device holds it or sealed it and
-    /// still knows its hash.
+    /// still knows its hash, or the snapshot it started from names it.
     fn batch_hash(&self, device_id: DeviceId, number: u64) -> Option<Hash> {
         if let Some(chain) = self.chains.get(&device_id) {
             if chain.number == number {
@@ -237,7 +244,118 @@ impl DatabaseSync {
                 return Some(hash);
             }
         }
-        self.held.get(&(device_id, number)).map(|link| link.hash)
+        self.held_hash(device_id, number)
+    }
+
+    /// The reports stability is computed from (8.2): for each current device, its latest
+    /// settled report and its latest, those whose heads this device holds.
+    fn reports_for_stability(&self) -> BTreeMap<Fingerprint, Vec<&Content>> {
+        let state = self.list.state();
+        state
+            .current_device_ids()
+            .keys()
+            .map(|device| {
+                let latest = if *device == self.fingerprint {
+                    self.reports.own.as_ref()
+                } else {
+                    self.reports.latest.get(device)
+                };
+                let mut reports: Vec<&Content> = [self.reports.settled.get(device), latest]
+                    .into_iter()
+                    .flatten()
+                    .filter(|content| is_usable(content, &self.list))
+                    .collect();
+                reports.dedup_by_key(|content| content.sequence);
+                (*device, reports)
+            })
+            .collect()
+    }
+
+    /// Stability from the reports kept (8.2), without keeping which are settled.
+    fn stability_of(
+        &self,
+        reports: &BTreeMap<Fingerprint, Vec<&Content>>,
+    ) -> Stability<Fingerprint, DeviceId> {
+        let (own_ids, cutoffs) = devices_of(self.list.state());
+        let held: BTreeMap<Fingerprint, Vec<BTreeMap<DeviceId, u64>>> = reports
+            .iter()
+            .map(|(device, reports)| {
+                let numbers = reports
+                    .iter()
+                    .map(|content| content.held.iter().map(|(id, (n, _))| (*id, *n)).collect())
+                    .collect();
+                (*device, numbers)
+            })
+            .collect();
+        stability(&own_ids, &cutoffs, &held)
+    }
+
+    /// Stability now (8.2), keeping each device's latest settled report.
+    pub(super) fn stability_now(&mut self) -> Stability<Fingerprint, DeviceId> {
+        let reports = self.reports_for_stability();
+        let result = self.stability_of(&reports);
+        let mut newly_settled = Vec::new();
+        for (device, flags) in &result.settled {
+            let latest_settled = reports
+                .get(device)
+                .into_iter()
+                .flatten()
+                .zip(flags)
+                .filter(|(_, settled)| **settled)
+                .map(|(content, _)| *content)
+                .max_by_key(|content| content.sequence);
+            if let Some(content) = latest_settled {
+                newly_settled.push((*device, content.clone()));
+            }
+        }
+        for (device, content) in newly_settled {
+            self.reports.settled.insert(device, content);
+        }
+        result
+    }
+
+    /// `held` of each current device's latest settled report, numbers only.
+    pub(super) fn latest_settled_held(&self) -> BTreeMap<Fingerprint, BTreeMap<DeviceId, u64>> {
+        let state = self.list.state();
+        self.reports
+            .settled
+            .iter()
+            .filter(|(device, _)| state.is_current(device))
+            .map(|(device, content)| {
+                let held = content.held.iter().map(|(id, (n, _))| (*id, *n)).collect();
+                (*device, held)
+            })
+            .collect()
+    }
+
+    /// The current devices with no settled report, which hold stability back (8.2,
+    /// `blocksCompaction`).
+    pub(super) fn blocking_compaction(&self) -> BTreeSet<Fingerprint> {
+        let reports = self.reports_for_stability();
+        let result = self.stability_of(&reports);
+        self.list
+            .state()
+            .current_device_ids()
+            .keys()
+            .filter(|device| {
+                !self.reports.settled.contains_key(*device)
+                    && !result
+                        .settled
+                        .get(*device)
+                        .is_some_and(|flags| flags.iter().any(|settled| *settled))
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Asks for an entry named as a head by `device`'s report or snapshot (6.8, 8.4).
+    pub(super) fn want_head(&mut self, head: Hash, device: Fingerprint) {
+        if self.reports.wanted_heads.len() < MAX_WANTED_HEADS
+            || self.reports.wanted_heads.contains_key(&head)
+        {
+            self.reports.wanted_heads.entry(head).or_insert((device, 0));
+            self.entries_due = true;
+        }
     }
 
     /// `missing` (8.1): the epoch entries whose key this device lacks, by epoch and key check.
@@ -388,6 +506,8 @@ impl DatabaseSync {
         self.check_report(content);
         self.note_removals(device, &content.heads, content.time);
         self.reports.latest.insert(device, content.clone());
+        // Stability may have moved: snapshots and compaction are looked at again.
+        self.snapshot_exchange_ended();
     }
 
     /// What a new report from a current device leads to (8.1, "What a device does").
@@ -395,15 +515,8 @@ impl DatabaseSync {
         let device = content.fingerprint;
         // Heads it holds that this device lacks are asked for (6.8).
         for head in &content.heads {
-            if self.list.entry(head).is_none()
-                && (self.reports.wanted_heads.len() < MAX_WANTED_HEADS
-                    || self.reports.wanted_heads.contains_key(head))
-            {
-                self.reports
-                    .wanted_heads
-                    .entry(*head)
-                    .or_insert((device, 0));
-                self.entries_due = true;
+            if self.list.entry(head).is_none() {
+                self.want_head(*head, device);
             }
         }
         // A batch it holds under a number whose hash is not the one this device holds.

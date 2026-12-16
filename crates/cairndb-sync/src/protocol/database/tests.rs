@@ -24,7 +24,7 @@ use crate::testing::{A_ID, SYNC_ID, World};
 /// A's and B's syncs of a list where A created the database and added B and C, each holding
 /// the grants of epoch 1, and the world that made them. A's and B's keys move into the syncs:
 /// the world's keys for A and B are spare ones after this, so the tests read the syncs'.
-fn two() -> (World, DatabaseSync, DatabaseSync) {
+pub(super) fn two() -> (World, DatabaseSync, DatabaseSync) {
     let world = World::new();
     let create = world.create();
     let add_b = world.add('A', 'B', 2, &create);
@@ -33,7 +33,7 @@ fn two() -> (World, DatabaseSync, DatabaseSync) {
 }
 
 /// A's and B's syncs of a list that holds `entries`, as [`two`] makes them.
-fn syncs(mut world: World, entries: &[&Entry]) -> (World, DatabaseSync, DatabaseSync) {
+pub(super) fn syncs(mut world: World, entries: &[&Entry]) -> (World, DatabaseSync, DatabaseSync) {
     let entries: Vec<Vec<u8>> = entries.iter().map(|entry| entry.encode()).collect();
     let grant = |to: char| {
         make_grant(
@@ -73,10 +73,13 @@ fn syncs(mut world: World, entries: &[&Entry]) -> (World, DatabaseSync, Database
             new_keys_needed: None,
             earlier_keys: Vec::new(),
             sealing_held: None,
+            snapshots: Vec::new(),
+            started_from: None,
+            compacted: BTreeMap::new(),
         };
         let mut sync = DatabaseSync::resume(stored, SyncOptions::default()).unwrap();
         sync.session = Session::Open;
-        sync.core_state(1, 0, Vec::new());
+        sync.core_state(1, 0, 0, Vec::new());
         sync
     };
     let b_id = world.id('B');
@@ -102,7 +105,7 @@ fn refused() -> Outcome {
 }
 
 /// `sync`'s next request, its reply taken as come.
-fn next(sync: &mut DatabaseSync) -> Body {
+pub(super) fn next(sync: &mut DatabaseSync) -> Body {
     let (body, _) = sync.next_request(0).expect("a request");
     sync.reply_came();
     body
@@ -136,7 +139,7 @@ fn sealed(
 }
 
 /// A report of `sync` at `now`, as it would send it.
-fn report(world: &World, sync: &mut DatabaseSync, now: u64) -> Vec<u8> {
+pub(super) fn report(world: &World, sync: &mut DatabaseSync, now: u64) -> Vec<u8> {
     sync.reports.wanted = true;
     sync.reports.last_made = None;
     let mut out = Vec::new();
@@ -153,7 +156,7 @@ fn report(world: &World, sync: &mut DatabaseSync, now: u64) -> Vec<u8> {
 fn refused_ids_force_new_keys_at_most_once_a_day_across_restarts() {
     const DAY: u64 = 24 * 60 * 60 * 1000;
     let (world, mut a, mut b) = two();
-    b.core_state(1, 0, vec![A_ID]);
+    b.core_state(1, 0, 0, vec![A_ID]);
     let earlier = world.fingerprint('C');
     // Keys changed at time 10_000 (the report sequence then), as kept by the caller.
     a.resume_lifecycle(false, None, vec![(earlier, 10_000)], None);
@@ -181,7 +184,7 @@ fn refused_ids_force_new_keys_at_most_once_a_day_across_restarts() {
 fn a_change_of_keys_ahead_of_the_clock_holds_off_a_day() {
     const DAY: u64 = 24 * 60 * 60 * 1000;
     let (world, mut a, mut b) = two();
-    b.core_state(1, 0, vec![A_ID]);
+    b.core_state(1, 0, 0, vec![A_ID]);
     a.resume_lifecycle(false, None, vec![(world.fingerprint('C'), 10 * DAY)], None);
     let refusing = report(&world, &mut b, 1_000);
     a.on_reports(&[refusing], 1_000, &mut Vec::new());
@@ -250,7 +253,7 @@ fn an_older_report_than_one_read_is_a_fork_suspected() {
 #[test]
 fn a_report_that_refuses_this_devices_id_asks_for_new_keys() {
     let (world, mut a, mut b) = two();
-    b.core_state(1, 0, vec![A_ID]);
+    b.core_state(1, 0, 0, vec![A_ID]);
     let refusing = report(&world, &mut b, 1_000);
     a.on_reports(&[refusing], 0, &mut Vec::new());
     assert_eq!(
@@ -274,7 +277,7 @@ fn a_key_a_report_lacks_is_granted() {
     a.remove_devices(&[world.fingerprint('C')], &world.random, &mut out)
         .unwrap();
     let removal = a.outbox_entries[0].clone();
-    b.on_entries(&[removal], false, &mut Vec::new());
+    b.on_entries(&[removal], false, 0, &mut Vec::new());
     assert_eq!(b.missing_keys().len(), 1);
     let lacking = report(&world, &mut b, 1_000);
     a.outbox_grants.clear();
@@ -385,7 +388,7 @@ fn new_keys_the_relay_refuses_bring_the_old_keys_back_and_a_reset_works() {
     assert!(matches!(next(&mut b), Body::GetHeads { .. }));
     assert!(matches!(next(&mut b), Body::FetchEntries { want, .. } if want.first() == Some(&add)));
     let mut out = Vec::new();
-    b.on_entries(&[], false, &mut out);
+    b.on_entries(&[], false, 0, &mut out);
     // The refused entry leaves the list, as the others never hold it; the old keys log in
     // again, but nothing is sealed under their id (another holder uses it) until other keys.
     assert!(out.contains(&Action::ForgetEntries {
@@ -504,10 +507,13 @@ fn a_restart_after_new_keys_for_a_conflict_resumes_and_reports() {
         new_keys_needed: None,
         earlier_keys: vec![(old, sequence)],
         sealing_held: None,
+        snapshots: Vec::new(),
+        started_from: None,
+        compacted: BTreeMap::new(),
     };
     let mut resumed = DatabaseSync::resume(stored, SyncOptions::default()).unwrap();
     resumed.session = Session::Open;
-    resumed.core_state(1, 0, Vec::new());
+    resumed.core_state(1, 0, 0, Vec::new());
     assert_eq!(resumed.own_ids, [new_id]);
     assert_eq!(resumed.take_queued(), []);
     let status = resumed.status(crate::protocol::State::Syncing);
@@ -753,7 +759,7 @@ fn a_refusal_of_new_keys_the_relay_contradicts_keeps_them() {
     assert!(matches!(next(&mut b), Body::GetHeads { .. }));
     assert!(matches!(next(&mut b), Body::FetchEntries { want, .. } if want.first() == Some(&add)));
     let mut out = Vec::new();
-    b.on_entries(&[add_bytes], false, &mut out);
+    b.on_entries(&[add_bytes], false, 0, &mut out);
     assert!(out.contains(&Action::ForgetPreviousKeys {
         sync_id: SYNC_ID,
         fingerprint: old,
@@ -785,10 +791,10 @@ fn a_new_keys_login_the_relay_refuses_is_checked_before_keys_are_dropped() {
     assert!(matches!(next(&mut b), Body::FetchEntries { .. }));
     // The relay's first answer is not the last page: nothing is decided yet.
     let mut out = Vec::new();
-    b.on_entries(&[], true, &mut out);
+    b.on_entries(&[], true, 0, &mut out);
     assert_eq!(out, []);
     assert!(matches!(next(&mut b), Body::FetchEntries { .. }));
-    b.on_entries(&[add_bytes], false, &mut out);
+    b.on_entries(&[add_bytes], false, 0, &mut out);
     assert!(
         out.iter()
             .any(|a| matches!(a, Action::ForgetPreviousKeys { .. }))
@@ -1167,7 +1173,7 @@ fn conflict_bytes_wait_for_their_epochs_grant() {
     .unwrap();
     assert_eq!(b.unacked.len(), 1);
     let removal = a.outbox_entries[0].clone();
-    b.on_entries(&[removal], false, &mut Vec::new());
+    b.on_entries(&[removal], false, 0, &mut Vec::new());
     // A's keys wrote batch 1 under B's id, under epoch 2's key.
     let a_key = a.keys.current(&a.list).unwrap().1.clone();
     let (batch, _) = OwnChain::new(b_id)
@@ -1298,7 +1304,7 @@ fn a_refused_reset_does_not_reinstate() {
     a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
         .unwrap();
     let removal = a.outbox_entries[0].clone();
-    b.on_entries(&[removal], false, &mut Vec::new());
+    b.on_entries(&[removal], false, 0, &mut Vec::new());
     assert_eq!(b.session, Session::Stopped);
     let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
     let identity = std::mem::replace(&mut world.identity, spare);

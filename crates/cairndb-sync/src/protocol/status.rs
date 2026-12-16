@@ -2,6 +2,7 @@
 //! person sees: the app reads this and chooses what, if anything, to show.
 
 use crate::device_list::{DeviceId, Fingerprint, Hash};
+use crate::snapshot::SnapshotId;
 
 use super::codes::ErrorCode;
 use super::events::QuarantineReason;
@@ -37,6 +38,8 @@ pub struct Status {
     /// The app asked this device to leave, and the entry is not made yet: it waits for
     /// `pending_up` to reach 0 (7.7).
     pub leaving: bool,
+    /// The relay's current snapshot, as its heads last named it (8.4).
+    pub snapshot: Option<SnapshotId>,
 }
 
 /// Where sync of a database is.
@@ -149,6 +152,7 @@ pub enum Notice {
 /// A device of the list, as the app sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DeviceStatus {
     /// Its fingerprint.
     pub fingerprint: Fingerprint,
@@ -174,4 +178,7 @@ pub struct DeviceStatus {
     /// hold compaction back, so the app may offer removing them. Another copy that is away
     /// may still use them, so CairnDB does not remove them by itself.
     pub earlier_keys_of_this_device: bool,
+    /// It is current and has no settled report (8.2): nothing more becomes stable, so no
+    /// snapshot is made and nothing is compacted, until it reports or is removed.
+    pub blocks_compaction: bool,
 }

@@ -4,9 +4,12 @@
 
 use std::collections::BTreeMap;
 
+use cairndb_crypto::{Key, check_values_match};
+
 use crate::batch::{Link, OwnChain};
 use crate::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 use crate::protocol::codes::ErrorCode;
+use crate::snapshot::SnapshotId;
 
 /// Something that happened, for [`Connection::handle`](super::Connection::handle).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,8 +75,59 @@ pub enum Event<'a> {
         schema: u64,
         /// How many transactions it has quarantined, for any reason.
         quarantined: u64,
+        /// How many of them for `schemaMismatch`: while any is, the machine asks for no
+        /// compaction (`spec/sync.md` section 8.3).
+        schema_mismatch: u64,
         /// The device ids whose transactions the core refuses with `writeIdReused`.
         refused: Vec<DeviceId>,
+    },
+    /// The caller made the content of the snapshot [`Action::MakeSnapshot`] asked for, encrypted
+    /// it and uploaded it as a blob (`spec/sync.md` section 8.4): the machine signs the header
+    /// and puts it.
+    SnapshotMade {
+        /// The database.
+        sync_id: SyncId,
+        /// The snapshot's id, as the action gave it.
+        snapshot_id: SnapshotId,
+        /// The blob's address: the SHA-256 of the encrypted content.
+        address: [u8; 32],
+        /// The blob's size in bytes.
+        size: u64,
+    },
+    /// The caller could not make or upload the content [`Action::MakeSnapshot`] asked for. The
+    /// machine tries again later: at the next exchange when it must make one, otherwise once
+    /// as much more is stable as made it try.
+    SnapshotNotMade {
+        /// The database.
+        sync_id: SyncId,
+        /// The snapshot's id, as the action gave it.
+        snapshot_id: SnapshotId,
+    },
+    /// The caller downloaded, opened and took in the content of the snapshot
+    /// [`Action::LoadSnapshot`] named, as the database's starting log (8.4, "Using one"). Keep
+    /// the id and the vector in [`Stored::started_from`](super::Stored::started_from).
+    SnapshotLoaded {
+        /// The database.
+        sync_id: SyncId,
+        /// The snapshot's id.
+        snapshot_id: SnapshotId,
+        /// The core's version vector after taking the content in.
+        version_vector: BTreeMap<DeviceId, u64>,
+    },
+    /// The caller could not download, open or take in the snapshot [`Action::LoadSnapshot`]
+    /// named: the machine asks the relay again later.
+    SnapshotNotLoaded {
+        /// The database.
+        sync_id: SyncId,
+        /// The snapshot's id.
+        snapshot_id: SnapshotId,
+    },
+    /// Carrying out an [`Action::Late`], the core found one of this device's own transactions
+    /// late: another copy, or a reset, left this device behind a snapshot that counts. The
+    /// machine asks for new keys (7.9).
+    OwnTransactionLate {
+        /// The database.
+        sync_id: SyncId,
     },
 }
 
@@ -95,6 +149,9 @@ pub enum NewKeysReason {
     /// the old ones again (give the old keys as `device` when resuming, and forget the refused
     /// ones); make others.
     KeysRefused,
+    /// One of this device's own transactions is late under a snapshot that counts
+    /// (`spec/sync.md` section 8.4): the others set it aside.
+    Late,
 }
 
 /// Something the caller does, in the order given: a store or a record comes before the
@@ -300,6 +357,77 @@ pub enum Action {
         /// has no cut-off any more, and everything is taken back in.
         last_write: Option<u64>,
     },
+    /// Make the content of a snapshot (`spec/sync.md` section 8.4, "Content"): the database's
+    /// compacted log at `frontier`, in the export form `spec/storage.md` section 15 gives it,
+    /// encrypted as an attachment's stream (`spec/encryption.md` section 10) under `key`, and
+    /// uploaded as a blob (`PUT /v1/blobs/{syncId}/{address}`). Then give
+    /// [`Event::SnapshotMade`] with the blob's address and size, or [`Event::SnapshotNotMade`].
+    /// One is asked for at a time.
+    MakeSnapshot {
+        /// The database.
+        sync_id: SyncId,
+        /// The snapshot's id, random.
+        snapshot_id: SnapshotId,
+        /// For each device id, the last write number the content covers; an id not named
+        /// counts as 0. Every write up to these is held by the core.
+        frontier: BTreeMap<DeviceId, u64>,
+        /// The key of the content.
+        key: ContentKey,
+    },
+    /// Download the blob at `address` (`GET /v1/blobs/{syncId}/{address}`), check that it has
+    /// `size` bytes and that its SHA-256 is `address`, open it with `key`, and take its content
+    /// in as the database's starting log (8.4, "Using one"). Then give
+    /// [`Event::SnapshotLoaded`] or [`Event::SnapshotNotLoaded`]. Batches are not fetched
+    /// meanwhile. `size` comes from a header the relay served: read the blob as a stream, and
+    /// do not set aside memory for `size` before the bytes come.
+    LoadSnapshot {
+        /// The database.
+        sync_id: SyncId,
+        /// The snapshot's id.
+        snapshot_id: SnapshotId,
+        /// The blob's address.
+        address: [u8; 32],
+        /// The blob's size in bytes.
+        size: u64,
+        /// The key of the content.
+        key: ContentKey,
+    },
+    /// Keep these snapshot headers, in place of the ones kept before; give them back in
+    /// [`Stored::snapshots`](super::Stored::snapshots).
+    Snapshots {
+        /// The database.
+        sync_id: SyncId,
+        /// The headers, each with whether it has counted on this device.
+        headers: Vec<KeptHeader>,
+    },
+    /// The snapshots that count changed (`spec/sync.md` sections 6.6 and 8.4): `frontiers` are
+    /// their frontiers, each as the last write number of every device id it names. The core
+    /// quarantines, with reason `late`, every transaction that is late under one of them, with
+    /// those that depend on it: a transaction of device id `d` whose first write is above the
+    /// frontier's number for `d` (0 if not named), and whose `saw` is below the frontier's
+    /// number for another id the frontier names. It takes back in, as received transactions,
+    /// those it quarantined for reason `late` (and those quarantined as dependent on them) that
+    /// none of `frontiers` makes late. If one of this device's own transactions is late, it
+    /// gives [`Event::OwnTransactionLate`]. The same action may come again, after a restart
+    /// too; carrying it out twice changes nothing. The core does not offer this yet.
+    Late {
+        /// The database.
+        sync_id: SyncId,
+        /// The frontiers of the snapshots that count, and of those a compacted device keeps
+        /// its late transactions quarantined for (8.3).
+        frontiers: Vec<BTreeMap<DeviceId, u64>>,
+    },
+    /// With compaction on: the core may remove from its log the entries that writes up to
+    /// `frontier` replaced, as `spec/storage.md` section 15 defines it (8.3). Keep the frontier
+    /// in [`Stored::compacted`](super::Stored::compacted) when given: from then on the machine
+    /// acts as if the core had compacted, which is safe whether or when it does. A snapshot that counts
+    /// covers it, and every batch in it is stable by this device's own reports.
+    CompactTo {
+        /// The database.
+        sync_id: SyncId,
+        /// For each device id, the last batch that may be compacted: an id not named, none.
+        frontier: BTreeMap<DeviceId, FrontierBatch>,
+    },
     /// A reset waits in the outbox but the identity's keys are gone, because the caller
     /// restarted the machine before it was sent (7.8): give them again with
     /// [`Connection::send_reset`](super::Connection::send_reset), from the recovery words. The
@@ -339,6 +467,47 @@ pub struct Failed<E> {
 pub enum QuarantineReason {
     /// Their device was removed, and they come after its cut-off.
     Removed,
+    /// A snapshot that counts makes them late (`spec/sync.md` section 8.4).
+    Late,
+}
+
+/// A snapshot header the device keeps, and whether it has counted on this device: only one
+/// that has keeps late transactions quarantined for a compacted frontier after its signer is
+/// removed (`spec/sync.md` section 8.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptHeader {
+    /// The header's encoding.
+    pub header: Vec<u8>,
+    /// It has counted on this device.
+    pub counted: bool,
+}
+
+/// A batch of a frontier, by its number and the last write number it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrontierBatch {
+    /// The batch's number.
+    pub number: u64,
+    /// The last write number it holds.
+    pub last_write: u64,
+}
+
+/// The key of a snapshot's content (`spec/sync.md` section 8.4, "Content"). Its `Debug` shows
+/// no key bytes.
+#[derive(Clone)]
+pub struct ContentKey(pub Key);
+
+impl PartialEq for ContentKey {
+    fn eq(&self, other: &Self) -> bool {
+        check_values_match(self.0.as_bytes(), other.0.as_bytes())
+    }
+}
+
+impl Eq for ContentKey {}
+
+impl std::fmt::Debug for ContentKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ContentKey(..)")
+    }
 }
 
 /// Entries of this device that start an epoch, refused for good by the relay (7.9): nothing

@@ -9,11 +9,14 @@
 //! - `report`: this device's reports and the other devices' (8.1).
 //! - `lifecycle`: removing devices, leaving, a reset, new keys and rotations (6.5, 7.7 to
 //!   7.9).
+//! - `snapshot`: snapshots, the late rule, joining from a snapshot and the compaction gate
+//!   (8.2 to 8.4).
 
 mod lifecycle;
 mod receive;
 mod report;
 mod send;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 
@@ -22,7 +25,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use cairndb_crypto::{Key, PrivateKeys, RandomSource, database_key_check, make_grant};
 
 use super::codes::{ErrorCode, Handling};
-use super::events::{Action, NewKeysReason, SealingHeld, Unacknowledged};
+use super::events::{
+    Action, FrontierBatch, KeptHeader, NewKeysReason, SealingHeld, Unacknowledged,
+};
 use super::message::{
     Body, DatabaseHeads, MAX_APPEND_ENTRIES, MAX_APPEND_GRANTS, MAX_FETCH_BYTES, MAX_FETCH_HASHES,
     Outcome, Value,
@@ -36,11 +41,13 @@ use crate::device_list::{
 };
 use crate::error::Error;
 use crate::keys::EpochKeys;
+use crate::snapshot::SnapshotId;
 
 use lifecycle::Lifecycle;
 use receive::{Pending, WaitingBatch};
 use report::Reports;
 use send::OwnBatch;
+use snapshot::Snapshots;
 
 pub(crate) use send::MAX_RETRY_WAIT;
 
@@ -109,7 +116,12 @@ pub struct Stored {
     pub batches: Vec<(DeviceId, u64, Link)>,
     /// The core's version vector now.
     pub version_vector: BTreeMap<DeviceId, u64>,
-    /// The chains of [`Action::RecordOwnBatch`], the last of each device id.
+    /// The chains of [`Action::RecordOwnBatch`]: every one kept, as `spec/storage.md`
+    /// `cairn_batches` keeps them (at the least, the last of each device id and every earlier
+    /// one at or above the lowest number a kept snapshot header names for that id; all of them
+    /// for an id no kept header names). The last of each device id is its chain. They let the
+    /// device know the hash and last write of its own batches a frontier names (8.4). After
+    /// [`Action::OwnBatchesDropped`], forget those from its `from` on.
     pub chains: Vec<OwnChain>,
     /// The own batches recorded and not acknowledged, in any order.
     pub unacknowledged: Vec<Unacknowledged>,
@@ -146,6 +158,13 @@ pub struct Stored {
     pub earlier_keys: Vec<(Fingerprint, u64)>,
     /// The hold on sealing after a refused own epoch entry, from [`Action::SealingHeld`].
     pub sealing_held: Option<SealingHeld>,
+    /// The snapshot headers of the last [`Action::Snapshots`].
+    pub snapshots: Vec<KeptHeader>,
+    /// The snapshot this device started from and the core's version vector after taking it in,
+    /// from [`Event::SnapshotLoaded`](super::Event::SnapshotLoaded).
+    pub started_from: Option<(SnapshotId, BTreeMap<DeviceId, u64>)>,
+    /// The frontier of the last [`Action::CompactTo`] given; empty if none.
+    pub compacted: BTreeMap<DeviceId, FrontierBatch>,
 }
 
 /// What a request was, to read its reply.
@@ -168,6 +187,10 @@ pub(crate) enum Requested {
     Reports,
     /// `putReport`.
     Report,
+    /// `fetchSnapshot`.
+    Snapshot,
+    /// `putSnapshot`.
+    PutSnapshot,
 }
 
 /// Where the database's session with the relay is.
@@ -266,6 +289,7 @@ pub struct DatabaseSync {
     options: SyncOptions,
     reports: Reports,
     lifecycle: Lifecycle,
+    snapshots: Snapshots,
 }
 
 impl DatabaseSync {
@@ -407,6 +431,9 @@ impl DatabaseSync {
             new_keys_needed,
             earlier_keys,
             sealing_held,
+            snapshots,
+            started_from,
+            compacted,
         } = stored;
         check_device_ids(&device_ids)?;
         let written = device_ids.clone();
@@ -418,11 +445,8 @@ impl DatabaseSync {
         let mut sync = Self::new(sync_id, device, device_ids, list, keys, options)?;
         sync.take_grants(&grants, true, &mut Vec::new());
         sync.core_vector = version_vector;
-        for chain in chains {
-            sync.fetched.insert(chain.device_id, chain.number);
-            sync.processed.insert(chain.device_id, chain.number);
-            sync.chains.insert(chain.device_id, chain);
-        }
+        sync.restore_chains(chains);
+        sync.resume_snapshots(&snapshots, started_from, compacted);
         sync.restore_held(batches);
         for batch in unacknowledged {
             let header = Header::read(&batch.object)?;
@@ -476,6 +500,7 @@ impl DatabaseSync {
         // carrying out the action it led to.
         let mut out = Vec::new();
         sync.give_cutoffs(true, &mut out);
+        sync.give_late(true, &mut out);
         sync.queued.extend(out);
         Ok(sync)
     }
@@ -488,9 +513,17 @@ impl DatabaseSync {
             .map(|(id, number, link)| ((id, number), link))
             .collect();
         let ids: BTreeSet<DeviceId> = links.keys().map(|&(id, _)| id).collect();
+        // A device that started from a snapshot holds its frontier's batches as content.
+        let started = self.started_numbers();
+        for (id, &number) in &started {
+            for vector in [&mut self.processed, &mut self.fetched] {
+                let at = vector.entry(*id).or_insert(0);
+                *at = (*at).max(number);
+            }
+        }
         for id in ids {
             let held = self.core_vector.get(&id).copied().unwrap_or(0);
-            let mut number = 0;
+            let mut number = started.get(&id).copied().unwrap_or(0);
             while let Some(link) = links.get(&(id, number + 1)) {
                 if !link.quarantined && link.last_write > held {
                     break;
@@ -578,6 +611,7 @@ impl DatabaseSync {
             options,
             reports: Reports::default(),
             lifecycle: Lifecycle::default(),
+            snapshots: Snapshots::default(),
         })
     }
 
@@ -663,6 +697,7 @@ impl DatabaseSync {
         self.in_flight = false;
         self.exchanging = false;
         self.hold = 0;
+        self.snapshot_connection_closed();
     }
 
     /// Stops the database until the app asks again, with the relay's `code`. A removed device
@@ -762,6 +797,7 @@ impl DatabaseSync {
                 self.batches_due = true;
             }
             self.on_report_counter(heads.reports);
+            self.snapshot_named(heads.snapshot);
         }
         self.relay = Some(heads);
     }
@@ -934,6 +970,7 @@ impl DatabaseSync {
                 self.list.end_exchange();
                 self.end_report_exchange();
                 self.end_conflict_waits();
+                self.snapshot_exchange_ended();
                 if self.blocked.is_empty()
                     && self.put_after == 0
                     && self.append_after == 0
@@ -998,7 +1035,11 @@ impl DatabaseSync {
             return Some((Body::FetchGrants { sync_id, have }, Requested::Grants));
         }
         self.grants_due = false;
+        if let Some(request) = self.snapshot_request() {
+            return Some(request);
+        }
         if self.batches_due
+            && self.batches_allowed(now)
             && let Some(request) = self.fetch_batches()
         {
             return Some(request);
@@ -1018,6 +1059,9 @@ impl DatabaseSync {
                 return Some(request);
             }
         }
+        if let Some(request) = self.put_snapshot_request() {
+            return Some(request);
+        }
         // Last: the report says what this exchange left this device holding (8.1).
         let report = self.take_report()?;
         Some((Body::PutReport { sync_id, report }, Requested::Report))
@@ -1035,6 +1079,7 @@ impl DatabaseSync {
             && self.outbox_entries.is_empty()
             && self.outbox_grants.is_empty()
             && self.conflicts.is_empty()
+            && !self.snapshot_busy()
     }
 
     /// Work done between requests, which may need random bytes: sealing own transactions, a
@@ -1057,6 +1102,7 @@ impl DatabaseSync {
         self.leave_if_ready(random, out)?;
         if self.session == Session::Open {
             self.make_reports_and_grants(now, random, out)?;
+            self.snapshot_prepare(random, out)?;
         }
         Ok(())
     }
@@ -1158,6 +1204,7 @@ impl DatabaseSync {
             .filter(|&until| open && until < u64::MAX)
             .min();
         let report = self.report_wakes_at().filter(|_| open);
+        let snapshot = self.snapshot_wakes_at().filter(|_| open);
         [
             self.gatherer.wakes_at(),
             hold,
@@ -1167,6 +1214,7 @@ impl DatabaseSync {
             report,
             self.lifecycle_wakes_at(),
             self.waiting_wakes_at(),
+            snapshot,
         ]
         .into_iter()
         .flatten()
@@ -1184,6 +1232,7 @@ impl DatabaseSync {
         };
         let state_of = self.list.state();
         let earlier = self.own_earlier_keys();
+        let blocking = self.blocking_compaction();
         let devices = state_of
             .known_device_ids()
             .iter()
@@ -1203,6 +1252,7 @@ impl DatabaseSync {
                     report_time: report.map(|r| r.time),
                     report_schema: report.map(|r| r.schema),
                     earlier_keys_of_this_device: earlier.contains(fingerprint),
+                    blocks_compaction: blocking.contains(fingerprint),
                 }
             })
             .collect();
@@ -1225,6 +1275,7 @@ impl DatabaseSync {
             pending_entries: self.outbox_entries.len(),
             identity_needed: self.lifecycle.is_identity_needed(),
             leaving: self.lifecycle.is_leaving(),
+            snapshot: self.current_snapshot(),
         }
     }
 
@@ -1262,6 +1313,7 @@ impl DatabaseSync {
         self.grants_due = true;
         let mut out = Vec::new();
         self.give_cutoffs(false, &mut out);
+        self.give_late(false, &mut out);
         self.retry_waiting_reports(&mut out);
         self.queued.extend(out);
     }
@@ -1373,14 +1425,30 @@ impl DatabaseSync {
         self.heads_due = self.session == Session::Open;
     }
 
-    /// What the core holds that reports tell (8.1).
-    pub(crate) fn core_state(&mut self, schema: u64, quarantined: u64, mut refused: Vec<DeviceId>) {
+    /// What the core holds that reports tell (8.1), and its `schemaMismatch` quarantines, which
+    /// hold compaction back (8.3).
+    pub(crate) fn core_state(
+        &mut self,
+        schema: u64,
+        quarantined: u64,
+        schema_mismatch: u64,
+        mut refused: Vec<DeviceId>,
+    ) {
         refused.sort_unstable();
         refused.dedup();
         self.reports.schema = schema;
         self.reports.quarantined = quarantined;
         self.reports.refused = refused;
         self.reports.core_known = true;
+        self.snapshots.schema_mismatch = schema_mismatch;
+    }
+
+    /// The relay shows this device another history than the snapshot it started from: the
+    /// database stops until the app changes something (8.4, "Counts").
+    fn stop_on_fork(&mut self) {
+        self.session = Session::Stopped;
+        self.in_flight = false;
+        self.set_error("forkSuspected", None, None);
     }
 }
 

@@ -379,9 +379,14 @@ impl Names {
             "heads": heads,
         });
         if !snapshots.is_empty() {
+            // Through the snapshot rules, for a device that holds every batch the frontiers
+            // name: an empty frontier and no batch held stand for that.
+            let held: BTreeMap<(crate::device_list::DeviceId, u64), crate::batch::Link> =
+                BTreeMap::new();
+            let frontier = crate::snapshot::Frontier::new();
             let mut counting: Vec<String> = snapshots
                 .iter()
-                .filter(|(_, signer)| state.snapshot_signer_counts(signer))
+                .filter(|(_, signer)| crate::snapshot::counts(signer, &frontier, state, &held))
                 .map(|(name, _)| name.clone())
                 .collect();
             counting.sort();

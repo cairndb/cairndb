@@ -210,6 +210,10 @@ impl DatabaseSync {
                 }
             };
             self.chains.insert(device_id, next);
+            self.snapshots
+                .own
+                .insert((device_id, next.number), (next.hash, next.last_write));
+            self.snapshot_sizes(device_id, next.number, count, object.len());
             self.fetched.insert(device_id, next.number);
             self.processed.insert(device_id, next.number);
             out.push(Action::RecordOwnBatch {
@@ -529,6 +533,10 @@ impl DatabaseSync {
         self.unacked
             .retain(|b| !(b.device_id == device_id && b.number >= number));
         self.blocked.remove(&device_id);
+        // The relay's batches at those numbers are the ones; this device's hashes are not.
+        self.snapshots
+            .own
+            .retain(|(id, at), _| *id != device_id || *at < number);
         let mut chain = self
             .chains
             .get(&device_id)

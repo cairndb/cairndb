@@ -477,12 +477,18 @@ impl Connection {
                 sync_id,
                 schema,
                 quarantined,
+                schema_mismatch,
                 refused,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.core_state(schema, quarantined, refused);
+                    db.core_state(schema, quarantined, schema_mismatch, refused);
                 }
             }
+            event @ (Event::SnapshotMade { .. }
+            | Event::SnapshotNotMade { .. }
+            | Event::SnapshotLoaded { .. }
+            | Event::SnapshotNotLoaded { .. }
+            | Event::OwnTransactionLate { .. }) => self.snapshot_event(event, now, out),
         }
         self.tick(now, random, out)?;
         self.pump(now, random, out)
@@ -776,14 +782,10 @@ impl Connection {
             db.reply_came();
         }
         match (requested, body) {
-            (Requested::Create, Body::Ok) => {
-                db.created(out);
-                self.creating.remove(&sync_id);
+            (requested, body) if is_about_snapshots(&requested, &body) => {
+                self.snapshot_reply(sync_id, &requested, body, now, random, out);
             }
-            (Requested::Create, Body::Error { code, .. })
-                if code == ErrorCode::DatabaseExists.code() =>
-            {
-                // Stored by an earlier request whose reply was lost; the login tells.
+            (Requested::Create, body) if is_created(&body) => {
                 db.created(out);
                 self.creating.remove(&sync_id);
             }
@@ -818,7 +820,7 @@ impl Connection {
                     entries,
                     more,
                 },
-            ) if id == sync_id => db.on_entries(&entries, more, out),
+            ) if id == sync_id => db.on_entries(&entries, more, now, out),
             (
                 Requested::Grants,
                 Body::Grants {
@@ -868,6 +870,97 @@ impl Connection {
                     Requested::Heads => db.ask_for_heads(),
                     _ => {}
                 }
+                self.request_failed(sync_id, code, &value, now, random, out);
+            }
+            _ => self.fail(now, random, out),
+        }
+    }
+
+    /// An event about snapshots (`spec/sync.md` section 8.4).
+    fn snapshot_event(&mut self, event: Event<'_>, now: u64, out: &mut Vec<Action>) {
+        match event {
+            Event::SnapshotMade {
+                sync_id,
+                snapshot_id,
+                address,
+                size,
+            } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.snapshot_made(snapshot_id, address, size);
+                }
+            }
+            Event::SnapshotNotMade {
+                sync_id,
+                snapshot_id,
+            } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.snapshot_not_made(snapshot_id);
+                }
+            }
+            Event::SnapshotLoaded {
+                sync_id,
+                snapshot_id,
+                version_vector,
+            } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.snapshot_loaded(snapshot_id, &version_vector, out);
+                }
+            }
+            Event::SnapshotNotLoaded {
+                sync_id,
+                snapshot_id,
+            } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.snapshot_not_loaded(snapshot_id, now);
+                }
+            }
+            Event::OwnTransactionLate { sync_id } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.own_transaction_late();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A reply about snapshots (8.4): `snapshotRequired` for batches asked for, the relay's
+    /// current snapshot, or the answer to `putSnapshot`. Refusals the device answers itself hold
+    /// nothing back; others go on as for any request.
+    fn snapshot_reply<R: RandomSource + ?Sized>(
+        &mut self,
+        sync_id: SyncId,
+        requested: &Requested,
+        body: Body,
+        now: u64,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(db) = self.databases.get_mut(&sync_id) else {
+            return;
+        };
+        match (requested, body) {
+            (Requested::Batches, Body::Error { value, .. }) => db.snapshot_required(&value, now),
+            (
+                Requested::Snapshot,
+                Body::Snapshot {
+                    sync_id: id,
+                    header,
+                },
+            ) if id == sync_id => {
+                db.on_snapshot(header, now, out);
+            }
+            (Requested::PutSnapshot, Body::Ok) => db.snapshot_stored(out),
+            (Requested::PutSnapshot, Body::Error { code, value }) => {
+                let known = ErrorCode::from_code(code).unwrap_or(ErrorCode::Internal);
+                db.snapshot_refused(known);
+                if !matches!(
+                    known,
+                    ErrorCode::SnapshotConflict | ErrorCode::Gap | ErrorCode::BlobNotFound
+                ) {
+                    self.request_failed(sync_id, code, &value, now, random, out);
+                }
+            }
+            (_, Body::Error { code, value }) => {
                 self.request_failed(sync_id, code, &value, now, random, out);
             }
             _ => self.fail(now, random, out),
@@ -1013,6 +1106,28 @@ fn origins_must_be_serialised() {
         "https://relay.example.org:080",
     ] {
         assert!(!is_serialized_origin(bad), "{bad}");
+    }
+}
+
+/// Whether the reply to `createDatabase` says the database exists: `ok`, or
+/// `databaseExists` when an earlier request whose reply was lost stored it (the login tells).
+fn is_created(body: &Body) -> bool {
+    match body {
+        Body::Ok => true,
+        Body::Error { code, .. } => *code == ErrorCode::DatabaseExists.code(),
+        _ => false,
+    }
+}
+
+/// Whether a reply is about snapshots (8.4): `snapshotRequired` for batches asked for, or the
+/// answer to `fetchSnapshot` or `putSnapshot`.
+fn is_about_snapshots(requested: &Requested, body: &Body) -> bool {
+    match (requested, body) {
+        (Requested::Batches, Body::Error { code, .. }) => {
+            *code == ErrorCode::SnapshotRequired.code()
+        }
+        (Requested::Snapshot | Requested::PutSnapshot, _) => true,
+        _ => false,
     }
 }
 

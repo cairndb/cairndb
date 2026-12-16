@@ -387,6 +387,7 @@ fn a_report_follows_the_first_acknowledged_batch() {
         sync_id: SYNC_ID,
         schema: 1,
         quarantined: 0,
+        schema_mismatch: 0,
         refused: Vec::new(),
     });
     let put = sent(&f.handle(Event::Transactions {

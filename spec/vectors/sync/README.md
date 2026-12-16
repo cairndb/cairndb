@@ -18,6 +18,9 @@ Test cases for [sync.md](../../sync.md). Each file is one JSON object with `id` 
 | `relayBatches` | `relay-001` | Starting from an empty store with the device list described by `list` and the relay limits in `limits`, give each batch in `steps` to `putBatches` in order and return `expect`. |
 | `relayEntries` | `relay-002` | Give each entry in `steps` to a relay in order; it MUST store it (`stored`) or refuse it with the error named. Entries named in `missing` are never sent. A step with `withinRaceWindow` arrives less than the race window after the relay stored its signer's removal (6.7). |
 | `stability` | `stability-001` to `stability-003` | From the current devices, their own device ids, the removed devices' cut-offs and every report's `held` (numbers only), compute the highest stable batch of each device id (sync.md 8.2). |
+| `snapshot` | `snapshot-001` | For each case, build `bodyCbor` from `body`, the `signedMessage` from it, and the `header` with the placeholder signature; derive `snapshotKey` from `databaseKey`, `syncId`, the epoch and the snapshot id (sync.md 8.4). |
+| `lateTransactions` | `snapshot-002` | For each case, say whether a transaction of `device` with first write number `first` and `saw` is late under `frontier`, given as each device id's last write number (sync.md 8.4). |
+| `invalidSnapshots` | `snapshot-003` | Refuse every `header` with `error`, whatever its signature (sync.md 8.4). `why` says what is wrong. |
 | `report` | `report-001` | Build `contentCbor`, `header`, `signedMessage`, `plaintext` (with the placeholder signature) and `reportKey`; pad to `paddedLength`. |
 | `pairingScan` | `pairing-001` | Build the code, the mailbox id, the MAC key and each slot's MAC and body. |
 | `pairingTyped` | `pairing-002` | Read each text in `readings` (to the 8-byte secret, or the error), and compute the mailbox id, the slots and the comparison code. |

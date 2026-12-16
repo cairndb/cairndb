@@ -51,6 +51,18 @@ pub struct SyncOptions {
     /// device's entry before it is dropped and fetched again (7.6); at least 1,000. Default
     /// 600,000 (10 minutes).
     pub waiting_batch_age: u64,
+    /// `compaction`: whether the machine tells the caller how far the core may compact its log
+    /// ([`Action::CompactTo`](super::Action::CompactTo), `spec/sync.md` section 8.3). Default
+    /// off until the core can compact; the spec's default, on, comes with that.
+    pub compaction: bool,
+    /// `snapshotTransactions`: a device makes a snapshot once the transactions of the batches
+    /// that became stable since the current snapshot's frontier are more than this many (8.4,
+    /// "When"); at least 1. Default 10,000. A batch whose size this run did not see counts as
+    /// the number of writes it holds, and 0 bytes.
+    pub snapshot_transactions: u64,
+    /// `snapshotBytes`: or once those batches' sealed bytes are more than this many; at least 1.
+    /// Default 64 MiB.
+    pub snapshot_bytes: u64,
 }
 
 /// The smallest `catchUpMemory`: 8 MiB.
@@ -65,6 +77,12 @@ pub const MIN_INTERVAL: u64 = 1_000;
 /// The smallest `waitingBatchAge`: 1 second.
 pub const MIN_WAITING_BATCH_AGE: u64 = 1_000;
 
+/// The default `snapshotTransactions`: 10,000.
+const DEFAULT_SNAPSHOT_TRANSACTIONS: u64 = 10_000;
+
+/// The default `snapshotBytes`: 64 MiB.
+const DEFAULT_SNAPSHOT_BYTES: u64 = 64 << 20;
+
 impl Default for SyncOptions {
     fn default() -> Self {
         Self {
@@ -76,6 +94,9 @@ impl Default for SyncOptions {
             report_interval: 60_000,
             padding_minimum: DEFAULT_PADDING_MINIMUM,
             waiting_batch_age: 600_000,
+            compaction: false,
+            snapshot_transactions: DEFAULT_SNAPSHOT_TRANSACTIONS,
+            snapshot_bytes: DEFAULT_SNAPSHOT_BYTES,
         }
     }
 }
@@ -93,7 +114,9 @@ impl SyncOptions {
             && self.report_interval >= MIN_REPORT_INTERVAL
             && self.padding_minimum.is_power_of_two()
             && (4_096..=1_048_576).contains(&self.padding_minimum)
-            && self.waiting_batch_age >= MIN_WAITING_BATCH_AGE;
+            && self.waiting_batch_age >= MIN_WAITING_BATCH_AGE
+            && self.snapshot_transactions >= 1
+            && self.snapshot_bytes >= 1;
         if valid {
             Ok(())
         } else {
@@ -127,6 +150,8 @@ mod tests {
         };
         assert_eq!(with(|o| o.batch_window = 0), Ok(()));
         assert_eq!(with(|o| o.max_batch_bytes = 4 << 20), Ok(()));
+        assert_eq!(with(|o| o.snapshot_transactions = 1), Ok(()));
+        assert_eq!(with(|o| o.compaction = true), Ok(()));
         for change in [
             (|o: &mut SyncOptions| o.max_batch_bytes = (64 << 10) - 1) as fn(&mut SyncOptions),
             |o| o.max_batch_bytes = (4 << 20) + 1,
@@ -137,6 +162,8 @@ mod tests {
             |o| o.padding_minimum = 2_048,
             |o| o.padding_minimum = 2 << 20,
             |o| o.waiting_batch_age = 999,
+            |o| o.snapshot_transactions = 0,
+            |o| o.snapshot_bytes = 0,
         ] {
             assert_eq!(with(change), Err(Error::InvalidValue));
         }

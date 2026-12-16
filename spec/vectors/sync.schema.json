@@ -20,6 +20,9 @@
         "relayEntries",
         "stability",
         "report",
+        "snapshot",
+        "lateTransactions",
+        "invalidSnapshots",
         "pairingScan",
         "pairingTyped",
         "storageKeys"
@@ -214,6 +217,78 @@
       "if": { "properties": { "kind": { "const": "report" } } },
       "then": {
         "required": ["syncId", "epoch", "databaseKey", "reportKey", "content", "contentCbor", "header", "plaintext", "paddedLength"]
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "snapshot" } } },
+      "then": {
+        "required": ["syncId", "databaseKey", "cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["name", "body", "bodyCbor", "signedMessage", "header", "snapshotKey"],
+              "properties": {
+                "name": { "type": "string" },
+                "body": { "type": "array", "minItems": 9, "maxItems": 9 },
+                "bodyCbor": { "$ref": "#/$defs/hex" },
+                "signedMessage": { "$ref": "#/$defs/hex" },
+                "header": { "$ref": "#/$defs/hex" },
+                "snapshotKey": { "$ref": "#/$defs/hex" }
+              },
+              "additionalProperties": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "invalidSnapshots" } } },
+      "then": {
+        "required": ["cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["why", "header", "error"],
+              "properties": {
+                "why": { "type": "string" },
+                "header": { "$ref": "#/$defs/hex" },
+                "error": { "enum": ["malformed", "unsupportedSuite"] }
+              },
+              "additionalProperties": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "lateTransactions" } } },
+      "then": {
+        "required": ["frontier", "cases"],
+        "properties": {
+          "frontier": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["name", "device", "first", "saw", "late"],
+              "properties": {
+                "name": { "type": "string" },
+                "device": { "$ref": "#/$defs/hex" },
+                "first": { "type": "integer", "minimum": 1 },
+                "saw": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } },
+                "late": { "type": "boolean" }
+              },
+              "additionalProperties": false
+            }
+          }
+        }
       }
     },
     {

@@ -1,7 +1,10 @@
 //! What a batch reads of each transaction it carries: the device id it was made under and its
 //! write numbers, from the start of its canonical encoding (`spec/storage.md` section 5.6),
-//! `[device, first, saw, schema, hash, writes]`. The rest is the core's to read and check when
-//! the transaction is taken in; this reads only as far as the head of `writes`.
+//! `[device, first, saw, schema, hash, writes]`, and what it saw, for the late rule of
+//! snapshots (`spec/sync.md` section 8.4). The rest is the core's to read and check when the
+//! transaction is taken in; this reads only as far as the head of `writes`.
+
+use std::collections::BTreeMap;
 
 use crate::device_list::DeviceId;
 
@@ -46,6 +49,33 @@ pub(crate) fn span(transaction: &[u8]) -> Option<Span> {
         first,
         last,
     })
+}
+
+/// Reads a transaction's span and `saw`, the version vector it was made with (`spec/storage.md`
+/// section 5.4): a map from device id to write number. `None` if the encoding does not start as
+/// [`span`] reads it, or `saw` is not a map of 16-byte device ids to numbers.
+pub(crate) fn span_and_saw(transaction: &[u8]) -> Option<(Span, BTreeMap<DeviceId, u64>)> {
+    let span = span(transaction)?;
+    let mut reader = Reader {
+        bytes: transaction,
+        at: 0,
+    };
+    // The array, the device id and `first`, read already by `span`.
+    reader.head()?;
+    reader.byte_string::<16>()?;
+    reader.head()?;
+    let (MAP, entries) = reader.head()? else {
+        return None;
+    };
+    let mut saw = BTreeMap::new();
+    for _ in 0..entries {
+        let device = reader.byte_string::<16>()?;
+        let (UNSIGNED, number) = reader.head()? else {
+            return None;
+        };
+        saw.insert(device, number);
+    }
+    Some((span, saw))
 }
 
 const UNSIGNED: u8 = 0;
@@ -180,6 +210,18 @@ pub(crate) mod tests {
                 last: 12
             })
         );
+    }
+
+    #[test]
+    fn saw_is_read_after_first() {
+        let (read, saw) = span_and_saw(&transaction([4; 16], 10, 3)).unwrap();
+        assert_eq!(read.first, 10);
+        assert_eq!(saw, BTreeMap::from([([7; 16], 5)]));
+        let mut negative = transaction([4; 16], 10, 1);
+        assert_eq!(negative[37], 0x05, "saw's number");
+        negative[37] = 0x24;
+        assert!(span(&negative).is_some(), "the span does not read saw");
+        assert_eq!(span_and_saw(&negative), None, "a negative number in saw");
     }
 
     #[test]

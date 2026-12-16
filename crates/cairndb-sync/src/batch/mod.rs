@@ -32,6 +32,6 @@ pub use take_in::{
     Devices, HeldBatches, Link, Opened, Received, Taken, Waiting, check_chain, check_writes,
     is_quarantined, open, take_in,
 };
-pub(crate) use transaction::span;
 #[cfg(test)]
 pub(crate) use transaction::tests::transaction as test_transaction;
+pub(crate) use transaction::{span, span_and_saw};

@@ -1,12 +1,9 @@
-//! Reports, stability, compaction and snapshots (`spec/sync.md` section 8), as far as this
-//! version goes: reports and stability.
+//! Reports and stability (`spec/sync.md` sections 8.1 and 8.2). Snapshots, which build on them,
+//! are in [`snapshot`](crate::snapshot).
 //!
 //! - `format`: a report's header, content, signed message, padding and seal, and reading one
 //!   back with the checks of 8.1.
 //! - `stability`: settled reports and stable batches from the reports a device keeps (8.2).
-//!
-//! Which snapshots count as far as the device list decides is the device list's
-//! ([`State::snapshot_signer_counts`](crate::device_list::State::snapshot_signer_counts)).
 
 mod format;
 mod stability;

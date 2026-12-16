@@ -5,7 +5,8 @@
 //!   logging in each database, routing replies, keepalive and backoff.
 //! - `database`: [`DatabaseSync`], one database's sync on a connection: creating (7.2),
 //!   joining (7.3), learning what is new (7.4), sending (7.5), taking in (7.6), removing a
-//!   device (7.7), a reset (7.8), new keys (7.9) and reports (8.1).
+//!   device (7.7), a reset (7.8), new keys (7.9), reports (8.1), and snapshots and the
+//!   compaction gate (8.2 to 8.4).
 //! - `events`: what the caller gives the machine ([`Event`]) and what it gets back
 //!   ([`Action`]).
 //! - `message`: the protocol's messages, written and read in sync's deterministic CBOR, with
@@ -29,7 +30,8 @@ pub use codes::{ErrorCode, Handling};
 pub use connection::{Connection, ConnectionState};
 pub use database::{DatabaseSync, Joining, NewDatabase, Stored};
 pub use events::{
-    Action, Event, Failed, NewKeysReason, QuarantineReason, SealingHeld, Unacknowledged,
+    Action, ContentKey, Event, Failed, FrontierBatch, KeptHeader, NewKeysReason, QuarantineReason,
+    SealingHeld, Unacknowledged,
 };
 pub use login::{check_login, login, login_fields};
 pub use message::{

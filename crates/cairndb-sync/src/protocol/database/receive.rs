@@ -52,6 +52,26 @@ pub(super) struct PendingTransaction {
     refused: bool,
 }
 
+#[cfg(test)]
+impl Pending {
+    /// A pending batch of `transactions`, none held by the core yet.
+    pub(super) fn for_test(transactions: Vec<Vec<u8>>) -> Self {
+        let transactions = transactions
+            .into_iter()
+            .filter_map(|bytes| {
+                let span = span(&bytes)?;
+                Some(PendingTransaction {
+                    device_id: span.device_id,
+                    last: span.last,
+                    refused: false,
+                    bytes,
+                })
+            })
+            .collect();
+        Self { transactions }
+    }
+}
+
 /// What became of a batch given to [`DatabaseSync::take`].
 enum Taking {
     /// Stored, or held already: the fetched vector may move past it.
@@ -65,7 +85,13 @@ enum Taking {
 impl DatabaseSync {
     /// The relay's `entries`: each taken into the list with the checks of 6.2, stored if kept,
     /// and a notice for each refused.
-    pub(crate) fn on_entries(&mut self, entries: &[Vec<u8>], more: bool, out: &mut Vec<Action>) {
+    pub(crate) fn on_entries(
+        &mut self,
+        entries: &[Vec<u8>],
+        more: bool,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
         let mut changed = false;
         for bytes in entries {
             match self.list.receive(bytes) {
@@ -93,6 +119,7 @@ impl DatabaseSync {
         if changed {
             self.after_list_change();
             self.retry_waiting(out);
+            self.snapshot_after_list_change(now, out);
         }
         self.new_keys_checked(entries, more, out);
     }
@@ -228,8 +255,10 @@ impl DatabaseSync {
         }
         self.batches_due = more;
         self.hand_to_core(out);
-        // A batch taken in under a cut-off can raise the last write it accepts.
+        // A batch taken in under a cut-off can raise the last write it accepts, and one a
+        // snapshot's frontier names can make the snapshot count.
         self.give_cutoffs(false, out);
+        self.give_late(false, out);
         self.drop_held_back(self.options.catch_up_memory);
     }
 
@@ -239,7 +268,12 @@ impl DatabaseSync {
         let (device_id, number) = (header.device_id, header.number);
         match take_in(&object, &self.keys, &self.list, &self.held) {
             Ok(Received::Ready(taken)) => {
+                if !self.follows_start(device_id, number, &taken.link) {
+                    return Taking::Refused;
+                }
                 self.reports.wanted = true;
+                let size = (taken.batch.transactions().len(), object.len());
+                self.snapshot_sizes(device_id, number, size.0, size.1);
                 self.held.insert((device_id, number), taken.link);
                 out.push(Action::StoreBatch {
                     sync_id: self.sync_id,
@@ -372,6 +406,7 @@ impl DatabaseSync {
         if any {
             self.hand_to_core(out);
             self.give_cutoffs(false, out);
+            self.give_late(false, out);
         }
     }
 
@@ -465,11 +500,12 @@ impl DatabaseSync {
 
     /// Hands the core every transaction of the pending batches that it does not hold yet, as
     /// one `Apply`, unless one waits for its `Applied`.
-    fn hand_to_core(&mut self, out: &mut Vec<Action>) {
+    pub(super) fn hand_to_core(&mut self, out: &mut Vec<Action>) {
         if self.applying {
             self.apply_again = true;
             return;
         }
+        self.quarantine_late(out);
         let mut handed = Vec::new();
         let mut transactions = Vec::new();
         for (&(device_id, number), pending) in &self.pending {
@@ -489,6 +525,42 @@ impl DatabaseSync {
         out.push(Action::Apply {
             sync_id: self.sync_id,
             transactions,
+        });
+    }
+
+    /// Quarantines, with reason `late`, the transactions waiting for the core that a snapshot
+    /// that counts makes late (8.4): they count as done for their batches.
+    fn quarantine_late(&mut self, out: &mut Vec<Action>) {
+        let mut late = Vec::new();
+        for (key, pending) in &self.pending {
+            for (index, transaction) in pending.transactions.iter().enumerate() {
+                if !self.is_done(transaction) && self.is_late_now(&transaction.bytes) {
+                    late.push((*key, index));
+                }
+            }
+        }
+        if late.is_empty() {
+            return;
+        }
+        let mut transactions = Vec::new();
+        for (key, index) in late {
+            if let Some(transaction) = self
+                .pending
+                .get_mut(&key)
+                .and_then(|pending| pending.transactions.get_mut(index))
+            {
+                transaction.refused = true;
+                transactions.push(transaction.bytes.clone());
+            }
+        }
+        self.notice(Notice::Quarantined {
+            transactions: transactions.len(),
+            reason: QuarantineReason::Late,
+        });
+        out.push(Action::Quarantine {
+            sync_id: self.sync_id,
+            transactions,
+            reason: QuarantineReason::Late,
         });
     }
 
