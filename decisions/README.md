@@ -16,3 +16,4 @@ Architecture decision records: one decision per file, numbered. A proposed decis
 | [0010](0010-migrations-translate-writes.md) | Migrations translate old writes on read; they never write | accepted |
 | [0011](0011-encryption.md) | Encryption: on the wire, at rest, keys and algorithms | accepted; amended 2026-12-10: no paid outside review planned for now; the crates for signatures, grants, passphrases and words |
 | [0012](0012-sync-protocol.md) | Sync protocol: sealed batches through a relay or the developer's own storage | accepted |
+| [0013](0013-locks-the-system-releases.md) | A database file's lock: one the system releases, shared by native and Node programs | proposed |

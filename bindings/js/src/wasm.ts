@@ -4,6 +4,7 @@
  */
 
 import type { Asked, EncryptionWire } from "./encryption-data.ts";
+import type { KeyFileAtOpen } from "./encryption-unlock.ts";
 import type { WasmDb, WasmOpenConfig } from "./engine.ts";
 import type { ChangeData, RecordData } from "./protocol.ts";
 
@@ -42,9 +43,24 @@ export interface WasmModule {
   version(): string;
   /** Whether this is the encryption build. */
   hasEncryption(): boolean;
-  /** The encryption build: the challenges to answer before the database at `path` opens. */
-  encryptionChallenges?(path: string, identifier: Uint8Array): Asked;
-  /** The encryption build: the challenge of a new key file, for the target of a copy. */
+  /** The key file beside the database file at `path`, as it is; `undefined` if none. */
+  readKeyFile(path: string): Uint8Array | undefined;
+  /** Removes the temporary files a stop can leave beside the database file at `path`. */
+  removeTemporaryFiles(path: string): void;
+  /**
+   * The encryption build: what is at the location `path`, read as the open reads it: whether a
+   * database is there, and its key file's bytes if there is one.
+   */
+  keyFileForOpen?(path: string): KeyFileAtOpen;
+  /** The encryption build: the challenges of a key file's challenge slots with `identifier`. */
+  keyFileChallenges?(keyFile: Uint8Array, identifier: Uint8Array): Uint8Array[];
+  keyFileHasKeySlot?(keyFile: Uint8Array, identifier: Uint8Array): boolean;
+  createKeyFile?(path: string, encryption: EncryptionWire, pageSize: number): number;
+  /** The encryption build: unlocks a key file ahead of the open; gives a number to open with. */
+  unlockKeyFile?(keyFile: Uint8Array, encryption: EncryptionWire): number;
+  /** The encryption build: forgets what `unlockKeyFile` gave. */
+  forgetUnlocked?(unlocked: number): void;
+  /** The encryption build: the challenge of a new key file, and the file it is for. */
   newFileChallenge?(): Asked;
   /** The encryption build: the copies of `spec/encryption.md` section 5.8. */
   encryptDatabaseFile?(path: string, encryption: EncryptionWire): void;

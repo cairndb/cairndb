@@ -21,6 +21,23 @@ pub enum FileChange {
 }
 
 impl FileChange {
+    /// The length of a key file (`spec/encryption.md` section 5.1): two copies of 4,096 bytes.
+    /// The facade's encryption checks that its key files have it.
+    pub const KEY_FILE_LENGTH: usize = 8192;
+
+    /// The bytes each copy of a key file starts with (`spec/encryption.md` section 5.1).
+    pub const KEY_FILE_MAGIC: &[u8; 8] = b"CAIRNKEY";
+
+    /// Whether `bytes` have a key file's form: a key file's length, and copy A or copy B
+    /// starting with a key file's magic, `CAIRNKEY` (`spec/encryption.md` section 5.1). A key
+    /// file of a newer version has it too; what is in its copies is not checked here.
+    #[must_use]
+    pub fn is_key_file(bytes: &[u8]) -> bool {
+        let magic = Self::KEY_FILE_MAGIC;
+        bytes.len() == Self::KEY_FILE_LENGTH
+            && (bytes.starts_with(magic) || bytes[Self::KEY_FILE_LENGTH / 2..].starts_with(magic))
+    }
+
     /// The key file of the database file at `path`: `<name>-key`.
     #[must_use]
     pub fn key_file(path: &Path) -> PathBuf {

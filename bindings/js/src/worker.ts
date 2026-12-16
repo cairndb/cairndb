@@ -31,13 +31,22 @@
  * (`kind: "delete"`), which takes the database's lock only if it is free.
  *
  * **Encryption.** With `encryption`, the Worker loads the encryption build instead of the default
- * one. A challenge slot is answered by the page, which holds the app's answer function: the
- * leader asks the page (`challenges`) before it opens the database, and opens with the answers
- * the page sends back (`answers`). The copies that turn encryption on or off and change the key
- * run in a Worker of their own (`kind: "changeFiles"`), for a database no tab has open.
+ * one, and unlocks the key file before the database opens (`encryption-unlock.ts`): the ways in
+ * the app's order, the challenges and the key store asked of the page, which holds the app's
+ * functions (`ask`, answered with `answer`). The leader reads the key file itself. A tab that
+ * does not lead asks the leader for the key file's bytes (`keyFile`) and checks its own ways
+ * against them before its open succeeds, so a wrong secret fails that tab's open at once, and a
+ * tab given no `encryption` for an encrypted database (or `encryption` for a plain one) fails
+ * too. This keeps every tab's options consistent; it is not access control, since any code on
+ * the site's origin can use the database. What unlocked the key file stays in this Worker (in
+ * the wasm build's memory, as a number): if this tab takes over later, it opens with it and asks
+ * nothing again.
+ * The copies that turn encryption on or off and change the key run in a Worker of their own
+ * (`kind: "changeFiles"`), for a database no tab has open.
  */
 
-import type { Asked, EncryptionData, EncryptionWire } from "./encryption-data.ts";
+import type { EncryptionData, EncryptionWire, WayRequest } from "./encryption-data.ts";
+import { type Ask, unlockExisting, waysForNew, waysForOpen } from "./encryption-unlock.ts";
 import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { type ErrorData, toErrorData } from "./errors.ts";
 import { Handover } from "./handover.ts";
@@ -70,9 +79,9 @@ export type ToWorker =
         to?: EncryptionData | undefined;
       };
     }
-  /** The page's answers to `challenges` number `id`: the options to open or copy with. */
-  | { kind: "answers"; id: number; wire: EncryptionWire }
-  | { kind: "answers"; id: number; error: ErrorData };
+  /** The page's answer to question `id` (`ask`): a challenge's answer, or a key. */
+  | { kind: "answer"; id: number; value: Uint8Array | undefined }
+  | { kind: "answer"; id: number; error: ErrorData };
 
 /** What this Worker sends the page. */
 export type FromWorker =
@@ -81,10 +90,11 @@ export type FromWorker =
   | { kind: "changed" }
   | { kind: "failed"; error: ErrorData }
   /**
-   * Challenges for the page to answer: before the database opens (`open`), or for the database
-   * a copy reads (`from`) or makes (`to`).
+   * A question for the app's functions of a way to unlock (a challenge, a key store), for the
+   * database this Worker opens (`open`), or for the database a copy reads (`from`) or makes
+   * (`to`).
    */
-  | { kind: "challenges"; id: number; side: "open" | "from" | "to"; asked: Asked }
+  | { kind: "ask"; id: number; side: "open" | "from" | "to"; request: WayRequest }
   | { kind: "response"; id: number; ok: true; value: unknown }
   | { kind: "response"; id: number; ok: false; error: ErrorData }
   | { kind: "event"; event: EngineEvent };
@@ -158,26 +168,88 @@ function post(message: FromWorker): void {
 /** The page's answers this Worker waits for, by number. */
 const answersWaited = new Map<
   number,
-  { resolve: (wire: EncryptionWire) => void; reject: (error: ErrorData) => void }
+  { resolve: (value: Uint8Array | undefined) => void; reject: (error: ErrorData) => void }
 >();
-let nextChallenges = 1;
+let nextQuestion = 1;
+
+/** Asks the page, which holds the app's functions, about a way to unlock `side`. */
+function askPage(side: "open" | "from" | "to"): Ask {
+  return (request) => {
+    const id = nextQuestion++;
+    return new Promise((resolve, reject) => {
+      answersWaited.set(id, { resolve, reject });
+      post({ kind: "ask", id, side, request });
+    });
+  };
+}
 
 /**
- * The options to unlock with: `data`'s, or, with a challenge key, the page's answers to the
- * challenges `ask` gives.
+ * The encryption to open with, once the key file is unlocked: by this tab's own ways, or a
+ * number given by `unlockKeyFile` (kept in the wasm build).
  */
-function unlockWith(
+let unlocked: EncryptionWire | undefined;
+
+/**
+ * The encryption to open or copy the database at `DATABASE_FILE` with: its key file read and
+ * unlocked by `data`'s ways, or, for a database not made yet, the ways its key file is made with.
+ */
+async function unlockFile(
   data: EncryptionData,
   side: "open" | "from" | "to",
-  ask: () => Asked,
 ): Promise<EncryptionWire> {
-  if (data.challengeId === undefined) return Promise.resolve(data.wire);
-  const id = nextChallenges++;
-  const asked = ask();
-  return new Promise((resolve, reject) => {
-    answersWaited.set(id, { resolve, reject });
-    post({ kind: "challenges", id, side, asked });
-  });
+  // biome-ignore lint/style/noNonNullAssertion: the encryption build has it
+  const at = wasm.keyFileForOpen!(DATABASE_FILE);
+  // The source of a change must exist: refused before the page is asked anything.
+  return waysForOpen(data, at, askPage(side), wasm, side === "from");
+}
+
+/** Settles once this tab can serve its page: it leads, or the leader let it in. */
+let openedNow: () => void = () => {};
+let openFailed: (error: ErrorData) => void = () => {};
+const opened = new Promise<void>((resolve, reject) => {
+  openedNow = resolve;
+  openFailed = reject;
+});
+/** Whether this tab has checked its `encryption` against the leader's key file. */
+let checked = false;
+/** The check of this tab's `encryption` while it runs. */
+let checking: Promise<void> | undefined;
+/** The error with which a key file request ends when this tab takes over meanwhile. */
+const TOOK_OVER = "cairndb:tookOver";
+
+/**
+ * As a tab that does not lead: asks the leader for the key file and checks this tab's own
+ * `encryption` against it, before the page can use the database.
+ */
+async function checkWithLeader(): Promise<void> {
+  let keyFile: Uint8Array | undefined;
+  try {
+    keyFile = ((await forward({ op: "keyFile" })) as Uint8Array | null) ?? undefined;
+  } catch (error) {
+    // This tab leads now, and unlocked the key file itself.
+    if ((error as ErrorData)?.code === TOOK_OVER) return;
+    throw error;
+  }
+  const data = options.encryption;
+  if (!data) {
+    if (keyFile !== undefined) {
+      throw {
+        code: "invalidValue",
+        message:
+          "the database is encrypted: open it with `encryption`, as the tab that holds it did",
+      };
+    }
+  } else if (keyFile === undefined) {
+    throw {
+      code: "invalidValue",
+      message:
+        "the database is not encrypted: open it without `encryption`, or turn encryption on with `encryptDatabase` once no tab has it open",
+    };
+  } else {
+    unlocked = { unlocked: await unlockExisting(data, keyFile, askPage("open"), wasm) };
+  }
+  checked = true;
+  openedNow();
 }
 
 /** Loads the wasm build: the encryption build if `encryption` is given, the default otherwise. */
@@ -249,6 +321,12 @@ function forgetSession(session: string): void {
 /** Runs a request as leader. */
 function serve(session: string, request: Request): unknown {
   if (!engine) throw fatal ?? { code: "databaseClosed", message: "the database is closed" };
+  if (request.op === "keyFile") {
+    // Answered from this tab's own options: a key file beside a database this tab opened
+    // without encryption is not its (a creation that did not finish, section 5.7).
+    if (options.storage === "memory" || !options.encryption) return null;
+    return wasm.readKeyFile(DATABASE_FILE) ?? null;
+  }
   return engine.handle(session, request);
 }
 
@@ -406,7 +484,9 @@ async function handleLocal(id: number, request: Request): Promise<void> {
 
 /** A new leader took over: send it again what it must know. */
 function followNewLeader(from: string): void {
-  if (from === leader) return;
+  // A late message from the tab that held the database before this one took it over.
+  if (from === leader || leading) return;
+  const first = leader === undefined;
   leader = from;
   leaderKnown();
   // Taken before the schemas and live queries are forwarded below: `forward` sends them at once
@@ -434,6 +514,12 @@ function followNewLeader(from: string): void {
     } else {
       send({ type: "request", from: tab, id, request: entry.request });
     }
+  }
+  if (first && !checked && !engine) {
+    checking = checkWithLeader().catch((error: unknown) => {
+      fatal = toErrorData(error);
+      openFailed(fatal);
+    });
   }
 }
 
@@ -519,16 +605,37 @@ function onPeer(message: Peer): void {
 }
 
 /** Opens the database as leader and serves what this tab had in flight. */
+/** Whether this tab holds the database's lock, and leads or is about to. */
+let leading = false;
+
 async function lead(): Promise<void> {
+  leading = true;
   const memory = options.storage === "memory";
-  if (!memory) await wasm.installOpfs(`cairndb/${options.name}`);
-  const unlock = options.encryption;
-  const encryption = unlock
-    ? await unlockWith(unlock, "open", () =>
-        // biome-ignore lint/style/noNonNullAssertion: the encryption build has it
-        wasm.encryptionChallenges!(DATABASE_FILE, unlock.challengeId ?? new Uint8Array()),
-      )
-    : undefined;
+  if (!memory) {
+    await wasm.installOpfs(`cairndb/${options.name}`);
+    wasm.removeTemporaryFiles(DATABASE_FILE);
+  }
+  // A key file request sent while this tab followed ends: this tab unlocks the key file itself,
+  // unless it did already.
+  for (const [id, entry] of inFlight) {
+    if (entry.request.op !== "keyFile") continue;
+    inFlight.delete(id);
+    entry.reject({ code: TOOK_OVER, message: "this tab leads now" });
+  }
+  // A check that already has the key file finishes first, so the page is not asked twice.
+  await checking;
+  if (fatal) throw fatal;
+  if (options.encryption && !unlocked) {
+    unlocked = await unlockFile(options.encryption, "open");
+    if (unlocked.unlocked === undefined) {
+      // A database not made yet: its key file is made now, so that the other tabs can check
+      // their `encryption` against it from the start.
+      // biome-ignore lint/style/noNonNullAssertion: the encryption build has it
+      const made = wasm.createKeyFile!(DATABASE_FILE, unlocked, options.pageSize ?? 4096);
+      unlocked = { unlocked: made };
+    }
+  }
+  const encryption = options.encryption ? unlocked : undefined;
   engine = new Engine(
     (config) => new wasm.Db(config),
     {
@@ -591,6 +698,7 @@ async function lead(): Promise<void> {
     }
   }
   send({ type: "leader", from: tab });
+  openedNow();
 }
 
 async function init(message: ToWorker & { kind: "init" }): Promise<void> {
@@ -615,6 +723,9 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
     await lead();
     return;
   }
+  // Held off until the page can use the database: as leader, once it is unlocked; otherwise
+  // once this tab's `encryption` matches the leader's key file.
+  opened.catch(() => {});
   if (!navigator.locks || typeof BroadcastChannel === "undefined") {
     throw { code: "storage", message: "this browser lacks Web Locks or BroadcastChannel" };
   }
@@ -641,6 +752,7 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
       } catch (error) {
         fatal = toErrorData(error);
         leaderKnown();
+        openFailed(fatal);
         for (const entry of inFlight.values()) entry.reject(fatal);
         inFlight.clear();
         return;
@@ -650,6 +762,7 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
       });
     })
     .catch(() => {});
+  await opened;
 }
 
 /** Deletes a database no tab has open: with its lock, if the lock is free. */
@@ -691,19 +804,19 @@ async function changeClosed(
       await wasm.installOpfs(`cairndb/${location.name}`);
       try {
         // biome-ignore-start lint/style/noNonNullAssertion: the encryption build has these
-        const current = from
-          ? await unlockWith(from, "from", () =>
-              wasm.encryptionChallenges!(DATABASE_FILE, from.challengeId ?? new Uint8Array()),
-            )
-          : undefined;
-        const next = to ? await unlockWith(to, "to", () => wasm.newFileChallenge!()) : undefined;
-        if (change === "encrypt" && next) wasm.encryptDatabaseFile!(DATABASE_FILE, next);
-        else if (change === "decrypt" && current) {
-          wasm.decryptDatabaseFile!(DATABASE_FILE, current);
-        } else if (change === "changeKey" && current && next) {
-          wasm.changeFileKey!(DATABASE_FILE, current, next);
-        } else {
-          throw { code: "invalidValue", message: `${change} needs other encryption options` };
+        const current = from ? await unlockFile(from, "from") : undefined;
+        try {
+          const next = to ? await waysForNew(to, askPage("to"), wasm) : undefined;
+          if (change === "encrypt" && next) wasm.encryptDatabaseFile!(DATABASE_FILE, next);
+          else if (change === "decrypt" && current) {
+            wasm.decryptDatabaseFile!(DATABASE_FILE, current);
+          } else if (change === "changeKey" && current && next) {
+            wasm.changeFileKey!(DATABASE_FILE, current, next);
+          } else {
+            throw { code: "invalidValue", message: `${change} needs other encryption options` };
+          }
+        } finally {
+          if (current?.unlocked !== undefined) wasm.forgetUnlocked!(current.unlocked);
         }
         // biome-ignore-end lint/style/noNonNullAssertion: the encryption build has these
       } finally {
@@ -731,6 +844,9 @@ function close(id: number): void {
     return;
   } finally {
     engine = undefined;
+    // The file key unlocked for this tab is wiped now, not when the Worker ends.
+    if (unlocked?.unlocked !== undefined) wasm.forgetUnlocked?.(unlocked.unlocked);
+    unlocked = undefined;
     releaseLock?.();
     releaseTabLock?.();
     channel?.close();
@@ -765,11 +881,11 @@ scope.onmessage = (event: MessageEvent<ToWorker>) => {
         (error: unknown) => post({ kind: "failed", error: toErrorData(error) }),
       );
       return;
-    case "answers": {
+    case "answer": {
       const waiting = answersWaited.get(message.id);
       answersWaited.delete(message.id);
       if ("error" in message) waiting?.reject(message.error);
-      else waiting?.resolve(message.wire);
+      else waiting?.resolve(message.value);
       return;
     }
   }

@@ -25,7 +25,7 @@ assert.ok(existsSync("shop.cairndb-key")); // hide
 assert.equal(readFileSync("shop.cairndb").includes("Green tea"), false); // hide
 
 // #region key
-// a key of 32 random bytes, kept by your app, for example in the system's key store
+// a key of 32 random bytes, kept by your app, for example on your server
 const key = crypto.getRandomValues(new Uint8Array(32));
 const keyed = await createDatabase({
   name: "shop-keyed",
@@ -35,6 +35,34 @@ const keyed = await createDatabase({
 });
 // #endregion key
 await keyed.close(); // hide
+
+// #region keystore
+// where your app keeps keys; here a Map, in a real app a store apart from the database
+const kept = new Map<string, Uint8Array>();
+const keyStore = {
+  id: "shop",
+  get: (id: string | Uint8Array) => kept.get(id.toString()),
+  put: (id: string | Uint8Array, newKey: Uint8Array) => {
+    kept.set(String(id), newKey);
+  },
+};
+// a new database makes a random key and puts it in the store; later opens get it from there
+const stored = await createDatabase({
+  name: "shop-stored",
+  path: "shop-stored.cairndb",
+  collections,
+  encryption: encryption({ keyStore }),
+});
+// #endregion keystore
+await stored.close(); // hide
+assert.equal(kept.get("shop")?.length, 32); // hide
+const reopened = await createDatabase({
+  name: "shop-stored",
+  path: "shop-stored.cairndb",
+  collections,
+  encryption: encryption({ keyStore }),
+}); // hide
+await reopened.close(); // hide
 
 // #region wrong
 try {

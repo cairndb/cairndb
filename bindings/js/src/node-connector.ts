@@ -17,12 +17,12 @@ import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Asked,
-  answerChallenges,
+  answerWay,
   type EncryptionBuild,
   type EncryptionParts,
   type EncryptionWire,
 } from "./encryption-data.ts";
+import { waysForNew, waysForOpen } from "./encryption-unlock.ts";
 import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { InvalidValueError, StorageError } from "./errors.ts";
 import { type HeldLock, takeLock } from "./lock-file.ts";
@@ -57,10 +57,28 @@ async function loadWasm(build?: EncryptionBuild): Promise<WasmModule> {
   return module;
 }
 
-/** The challenges `parts` answers before the database at `path` opens; none without a key. */
-function asked(module: WasmModule, parts: EncryptionParts, path: string): Asked {
-  if (!parts.answer || !module.encryptionChallenges) return { challenges: [] };
-  return module.encryptionChallenges(path, parts.data.challengeId ?? new Uint8Array());
+/**
+ * The encryption to open the database at `path` with: its key file unlocked by `parts`' ways
+ * (`encryption-unlock.ts`), or, for a database not made yet, the ways its key file is made with.
+ * The app's functions run here, in the app's process.
+ */
+async function unlockFile(
+  module: WasmModule,
+  parts: EncryptionParts,
+  path: string,
+  existing = false,
+): Promise<EncryptionWire> {
+  if (!module.keyFileForOpen) {
+    throw new InvalidValueError("invalidValue", "this wasm build has no encryption at rest");
+  }
+  const ask = (request: Parameters<typeof answerWay>[1]) => answerWay(parts, request);
+  // The source of a change that is not there is refused before the app is asked anything.
+  return waysForOpen(parts.data, module.keyFileForOpen(path), ask, module, existing);
+}
+
+/** Forgets the key file unlocked ahead of the open, if `wire` holds one. */
+function forget(module: WasmModule, wire: EncryptionWire | undefined): void {
+  if (wire?.unlocked !== undefined) module.forgetUnlocked?.(wire.unlocked);
 }
 
 /** The default folder for write-number records: a per-user state folder. */
@@ -189,7 +207,7 @@ export const nodeConnector: Connector = {
     try {
       encryption =
         options.encryption && path !== undefined
-          ? await answerChallenges(options.encryption, asked(module, options.encryption, path))
+          ? await unlockFile(module, options.encryption, path)
           : undefined;
     } catch (error) {
       lock?.release();
@@ -198,7 +216,18 @@ export const nodeConnector: Connector = {
     let listener: (event: EngineEvent) => void = () => {};
     const pending: EngineEvent[] = [];
     const engine = new Engine(
-      (config) => new module.Db(config),
+      (config) => {
+        const db = new module.Db(config);
+        // Only once the open found a CairnDB database at the path, or made one, and while this
+        // process holds it: a file that is not CairnDB's is left with whatever is beside it.
+        try {
+          if (path !== undefined) module.removeTemporaryFiles(path);
+        } catch (error) {
+          db.close();
+          throw error;
+        }
+        return db;
+      },
       {
         name: options.name,
         path,
@@ -228,7 +257,10 @@ export const nodeConnector: Connector = {
       },
     );
     let closed = false;
-    const release = () => lock?.release();
+    const release = () => {
+      forget(module, encryption);
+      lock?.release();
+    };
     return {
       request(request) {
         // A later microtask: a listener that writes never re-enters the engine.
@@ -276,20 +308,25 @@ export const nodeConnector: Connector = {
       throw new InvalidValueError("invalidValue", "a database in memory has no files to change");
     }
     const lock = await takeLock(path);
+    let current: EncryptionWire | undefined;
     try {
-      const { newFileChallenge, encryptDatabaseFile, decryptDatabaseFile, changeFileKey } = module;
-      if (!newFileChallenge || !encryptDatabaseFile || !decryptDatabaseFile || !changeFileKey) {
+      const { encryptDatabaseFile, decryptDatabaseFile, changeFileKey } = module;
+      if (!encryptDatabaseFile || !decryptDatabaseFile || !changeFileKey) {
         throw new InvalidValueError("invalidValue", "this wasm build has no encryption at rest");
       }
-      const current = from ? await answerChallenges(from, asked(module, from, path)) : undefined;
+      if (from) {
+        // A database not made yet has nothing to decrypt or change.
+        current = await unlockFile(module, from, path, true);
+      }
       const next = to
-        ? await answerChallenges(to, to.answer ? newFileChallenge() : { challenges: [] })
+        ? await waysForNew(to.data, (request) => answerWay(to, request), module)
         : undefined;
       if (change === "encrypt" && next) encryptDatabaseFile(path, next);
       else if (change === "decrypt" && current) decryptDatabaseFile(path, current);
       else if (change === "changeKey" && current && next) changeFileKey(path, current, next);
       else throw new InvalidValueError("invalidValue", `${change} needs other encryption options`);
     } finally {
+      forget(module, current);
       lock.release();
     }
   },
@@ -303,6 +340,7 @@ export const nodeConnector: Connector = {
     const lock = await takeLock(path);
     try {
       module.deleteDatabaseFile(path, existsSync(recordPath) ? recordPath : undefined);
+      module.removeTemporaryFiles(path);
       removeRecordFile(recordPath);
     } finally {
       lock.release();

@@ -19,7 +19,8 @@ pub const MAX_SLOTS: usize = 16;
 /// The longest identifier a key or challenge slot has, in bytes.
 pub const MAX_SLOT_IDENTIFIER_LENGTH: usize = 1024;
 
-const MAGIC: &[u8; 8] = b"CAIRNKEY";
+/// The bytes each copy of a key file starts with.
+pub const KEY_FILE_MAGIC: &[u8; 8] = b"CAIRNKEY";
 const VERSION: u16 = 1;
 /// Magic, version, suite and body length.
 const HEADER_LENGTH: usize = 8 + 2 + 2 + 2;
@@ -177,7 +178,7 @@ impl Slot {
     /// slot id || p || parameters`.
     pub(crate) fn associated_data(&self, suite: u16, file_id: &[u8; 16]) -> Vec<u8> {
         let mut aad = Vec::with_capacity(8 + 2 + 16 + SLOT_FIXED_LENGTH + self.parameters.len());
-        aad.extend_from_slice(MAGIC);
+        aad.extend_from_slice(KEY_FILE_MAGIC);
         aad.extend_from_slice(&suite.to_be_bytes());
         aad.extend_from_slice(file_id);
         self.write_head(&mut aad);
@@ -248,7 +249,7 @@ pub(crate) fn read_copy(bytes: &[u8]) -> CopyRead {
         return CopyRead::NotReadable;
     };
     let mut reader = Reader(bytes);
-    if reader.take::<8>() != Some(MAGIC) {
+    if reader.take::<8>() != Some(KEY_FILE_MAGIC) {
         return CopyRead::NotReadable;
     }
     match reader.u16() {
@@ -348,7 +349,7 @@ impl Contents {
         );
 
         let mut bytes = Vec::with_capacity(COPY_LENGTH);
-        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(KEY_FILE_MAGIC);
         bytes.extend_from_slice(&VERSION.to_be_bytes());
         bytes.extend_from_slice(&SUITE_1.to_be_bytes());
         bytes.extend_from_slice(&body_length.to_be_bytes());

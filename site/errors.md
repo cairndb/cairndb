@@ -42,7 +42,7 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 ### Key unavailable
 
-`keyUnavailable` (`KeyUnavailableError`). The platform's key store has no key for this database, or the person cancelled the prompt that asks for it. In JavaScript, also when the `answer` function of an `encryption` challenge throws, rejects, or gives back anything but 32 bytes.
+`keyUnavailable` (`KeyUnavailableError`). The platform's key store has no key for this database, or the person cancelled the prompt that asks for it. In JavaScript, also when the `answer` function of an `encryption` challenge throws or rejects, when a key store's `get` gives no key, or when either gives back anything but 32 bytes.
 
 **Fix:** The key store has no key for this database, or the person cancelled: ask again, or unlock it another way.
 
@@ -120,7 +120,7 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 ### Storage
 
-`storage` (`StorageError`). The database file or the platform's storage failed: SQLite reported an error, a file could not be read or written, or the file does not hold what CairnDB wrote. The message says what failed.
+`storage` (`StorageError`). The database file or the platform's storage failed: SQLite reported an error, a file could not be read or written, or the file does not hold what CairnDB wrote. In JavaScript, also when the `get` or `put` of an `encryption` key store throws. The message says what failed.
 
 **Fix:** Check that the database file can be read and written and is not damaged; the message says what failed.
 

@@ -22,8 +22,42 @@ use std::path::{Path, PathBuf};
 
 use cairndb::{Error, ErrorKind, Result};
 use rusqlite::ffi;
+use wasm_bindgen::prelude::*;
 
+use crate::errors::{JsResult, js};
 use crate::platform::{file_exists, remove_file};
+
+/// The most bytes of a key file read: more than any key file has. Whether the bytes are a key
+/// file is checked where they are unlocked.
+const KEY_FILE_READ_LIMIT: usize = 64 * 1024;
+
+/// The bytes of the key file beside the database file at `path`, as they are; `undefined` if
+/// there is none. A tab that holds an open database sends them to the other tabs, which check
+/// their own ways against them (`spec/encryption.md` section 5.2).
+///
+/// # Errors
+///
+/// `storage` when the file cannot be read.
+#[wasm_bindgen(js_name = readKeyFile)]
+pub fn read_key_file(path: &str) -> JsResult<Option<Vec<u8>>> {
+    read(&with_suffix(Path::new(path), "-key"), KEY_FILE_READ_LIMIT).map_err(|e| js(&e))
+}
+
+/// Removes the temporary files that a stop can leave beside the database file at `path`, while
+/// [`create`] wrote a file of the database under its temporary name: the key file's, the copy's
+/// key file's and the swap marker's (`spec/encryption.md` section 5.6). The caller holds the
+/// database: none of them is being written.
+///
+/// # Errors
+///
+/// `storage` when a file cannot be removed.
+#[wasm_bindgen(js_name = removeTemporaryFiles)]
+pub fn remove_temporary_files(path: &str) -> JsResult<()> {
+    for suffix in ["-key.tmp", ".next-key.tmp", ".swap.tmp"] {
+        remove_file(&with_suffix(Path::new(path), suffix)).map_err(|e| js(&e))?;
+    }
+    Ok(())
+}
 
 /// How many bytes a rename in the OPFS pool copies at a time.
 const COPY_CHUNK: usize = 1 << 16;

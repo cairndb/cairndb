@@ -12,7 +12,7 @@ mod open;
 
 pub use change::{KeyFileChange, NewKeyFile, NewSlot, SlotRandomness, UnlockedKeyFile};
 pub use format::{
-    COPY_LENGTH, CopyPosition, KEY_FILE_LENGTH, MAX_SLOT_IDENTIFIER_LENGTH, MAX_SLOTS, Slot,
-    SlotKind,
+    COPY_LENGTH, CopyPosition, KEY_FILE_LENGTH, KEY_FILE_MAGIC, MAX_SLOT_IDENTIFIER_LENGTH,
+    MAX_SLOTS, Slot, SlotKind,
 };
 pub use open::{KeyFile, Unlock};

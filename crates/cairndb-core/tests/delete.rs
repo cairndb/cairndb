@@ -81,10 +81,25 @@ fn deleting_where_there_is_no_database_removes_the_files_a_crash_left() {
     for suffix in ["-wal", "-shm", "-journal"] {
         std::fs::write(format!("{}{suffix}", path.display()), b"old").unwrap();
     }
+    std::fs::write(format!("{}.next", path.display()), b"a copy left").unwrap();
     let (platform, removed) = recording_platform();
     Database::delete_database_file(&path, &platform).unwrap();
-    assert_eq!(removed.lock().unwrap().len(), 3);
-    assert!(!removed.lock().unwrap().contains(&path));
+    // The side files, and the files an interrupted change of encryption may leave.
+    let removed = removed.lock().unwrap();
+    for suffix in [
+        "-wal",
+        "-shm",
+        "-journal",
+        ".next",
+        ".next-key",
+        "-key",
+        ".swap",
+    ] {
+        let file = PathBuf::from(format!("{}{suffix}", path.display()));
+        assert!(removed.contains(&file), "{suffix} not removed");
+    }
+    assert!(!removed.contains(&path));
+    assert!(!exists(Path::new(&format!("{}.next", path.display()))));
     for suffix in ["-wal", "-shm", "-journal"] {
         assert!(!exists(Path::new(&format!("{}{suffix}", path.display()))));
     }
@@ -114,10 +129,12 @@ fn deleting_where_a_database_is_made_meanwhile_says_so() {
     // Nothing is there when asked first; a database is there by the second time.
     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = Arc::clone(&asked);
+    let main = path.clone();
     let platform = TestPlatform::new(1_000, 5)
         .with_file_remover(remove_file)
-        .with_file_checker(move |_: &Path| {
-            Ok(counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0)
+        .with_file_checker(move |file: &Path| {
+            // Only the main file is made meanwhile.
+            Ok(file == main && counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0)
         });
     let error = Database::delete_database_file(&path, &platform).expect_err("refused");
     assert_eq!(error.kind(), ErrorKind::Storage);

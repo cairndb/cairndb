@@ -59,8 +59,9 @@ pub use grant::{
 };
 pub use key::{KEY_LENGTH, Key};
 pub use key_file::{
-    COPY_LENGTH, CopyPosition, KEY_FILE_LENGTH, KeyFile, KeyFileChange, MAX_SLOT_IDENTIFIER_LENGTH,
-    MAX_SLOTS, NewKeyFile, NewSlot, Slot, SlotKind, SlotRandomness, Unlock, UnlockedKeyFile,
+    COPY_LENGTH, CopyPosition, KEY_FILE_LENGTH, KEY_FILE_MAGIC, KeyFile, KeyFileChange,
+    MAX_SLOT_IDENTIFIER_LENGTH, MAX_SLOTS, NewKeyFile, NewSlot, Slot, SlotKind, SlotRandomness,
+    Unlock, UnlockedKeyFile,
 };
 pub use keys::{PrivateKeys, PublicKeys, Seeds};
 pub use kind::{AtRestKind, ObjectKind};

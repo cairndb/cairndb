@@ -289,6 +289,34 @@ pub(super) fn creation_did_not_finish(
     Ok(wal.is_none_or(|wal| wal.len() < one_frame))
 }
 
+/// Whether there is no database at `path` yet: no main file, or an empty one with no WAL that
+/// holds anything. The open then makes one (section 5.7).
+///
+/// # Errors
+///
+/// `invalidValue`, changing nothing, for an empty main file beside a WAL that is not empty: that
+/// is no CairnDB database (`spec/data-model.md` section 2), and making one there would take the
+/// WAL into it. `storage` when a file cannot be read.
+pub(super) fn no_database(platform: &dyn Platform, path: &Path) -> Result<bool> {
+    if platform
+        .read_file(path, 1)?
+        .is_some_and(|bytes| !bytes.is_empty())
+    {
+        return Ok(false);
+    }
+    if platform
+        .read_file(&wal_path(path), 1)?
+        .is_some_and(|bytes| !bytes.is_empty())
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidValue,
+            "the file is not a CairnDB database: it is empty, beside a write-ahead log that \
+             holds writes; it was left as it is",
+        ));
+    }
+    Ok(true)
+}
+
 /// The WAL file beside the database file at `path`.
 pub(super) fn wal_path(path: &Path) -> std::path::PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -304,6 +332,16 @@ pub(super) fn key_path(path: &Path) -> std::path::PathBuf {
 /// The reserved bytes per page of an encrypted database, for SQLite.
 pub(super) fn reserved_bytes() -> u8 {
     u8::try_from(PAGE_RESERVED_BYTES).expect("40 fits")
+}
+
+/// The error of an existing database file with no key file beside it (section 5.7).
+pub(super) fn no_key_file() -> Error {
+    Error::new(
+        ErrorKind::InvalidValue,
+        "the database file has no key file beside it, and was left as it is: it is not \
+         encrypted, or it is an encrypted database whose key file is lost, which cannot be \
+         opened",
+    )
 }
 
 /// The error of a new challenge slot whose challenge was not answered.

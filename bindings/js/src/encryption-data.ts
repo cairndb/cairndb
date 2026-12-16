@@ -7,15 +7,41 @@
  * app that never imports it never downloads that build.
  */
 
-import { CairnDBError, InvalidValueError, KeyUnavailableError } from "./errors.ts";
+import { CairnDBError, InvalidValueError, KeyUnavailableError, StorageError } from "./errors.ts";
 
-/** The options of encryption, as the wasm build reads them (`crates/cairndb-wasm`). */
+/**
+ * One way to unlock, as the package passes it (sendable to a Worker). A challenge way and a key
+ * store way are answered by the app's functions, which stay in the app's thread.
+ */
+export type WayData =
+  | { kind: "key"; identifier: Uint8Array; key: Uint8Array }
+  | { kind: "fileKey"; key: Uint8Array }
+  | { kind: "passphrase"; passphrase: string }
+  | { kind: "challenge"; identifier: Uint8Array }
+  | { kind: "keyStore"; identifier: Uint8Array };
+
+/** One way as the wasm build reads it (`crates/cairndb-wasm/src/encryption.rs`). */
+export type WireWay =
+  | { kind: "key"; identifier: Uint8Array; key: Uint8Array }
+  | { kind: "fileKey"; key: Uint8Array }
+  | { kind: "passphrase"; passphrase: string }
+  | { kind: "challenge"; identifier: Uint8Array; answers: Answered[] };
+
+/** The options of encryption, as the wasm build reads them. */
 export interface EncryptionWire {
-  key?: { identifier: Uint8Array; key: Uint8Array } | undefined;
-  passphrase?: string | undefined;
-  challenge?: { identifier: Uint8Array; answers: Answered[] } | undefined;
+  /** The ways to try, in the app's order. */
+  ways?: WireWay[] | undefined;
+  /** What `unlockKeyFile` gave: the key file unlocked ahead of the open. */
+  unlocked?: number | undefined;
   newFile?: NewFile | undefined;
-  passphraseCost?: { memory: number; passes: number; lanes: number } | undefined;
+  passphraseCost?: PassphraseCost | undefined;
+}
+
+/** The Argon2id cost of a new passphrase slot (memory in KiB). */
+export interface PassphraseCost {
+  memory: number;
+  passes: number;
+  lanes: number;
 }
 
 /** One challenge and the key's answer to it. */
@@ -30,7 +56,7 @@ export interface NewFile {
   slotId: Uint8Array;
 }
 
-/** The challenges to answer before a database opens or a copy is made. */
+/** A new key file's challenge, and the file it is for. */
 export interface Asked {
   challenges: Uint8Array[];
   newFile?: NewFile | undefined;
@@ -39,6 +65,18 @@ export interface Asked {
 /** The function that answers a challenge slot's challenges: the app's, in the app's thread. */
 export type AnswerFunction = (challenge: Uint8Array) => Uint8Array | Promise<Uint8Array>;
 
+/**
+ * Where the app keeps a database's wrapping key, such as the app's server: as Rust's
+ * `KeyStore`. `get` gives the key kept under `id`, or `undefined` if there is none; `put` keeps
+ * a new one, for a new database.
+ */
+export interface KeyStore {
+  /** The name the key is kept under; stored in the clear in the key file. Default empty. */
+  id?: string | Uint8Array;
+  get(id: string | Uint8Array): Uint8Array | undefined | Promise<Uint8Array | undefined>;
+  put(id: string | Uint8Array, key: Uint8Array): void | Promise<void>;
+}
+
 /** The address of the encryption build: its glue and its wasm file. */
 export interface EncryptionBuild {
   glue: string;
@@ -46,21 +84,33 @@ export interface EncryptionBuild {
 }
 
 /**
- * Encryption as the package passes it: the options in plain data (sendable to a Worker), the
- * challenge's identifier, and the encryption build. The answer function stays apart, in the
- * app's thread.
+ * Encryption as the package passes it: the ways in plain data, in the app's order (sendable to a
+ * Worker), and the encryption build. The app's functions stay apart, in the app's thread.
  */
 export interface EncryptionData {
-  wire: EncryptionWire;
-  /** The challenge slot's identifier, when the app gives a challenge key. */
-  challengeId?: Uint8Array | undefined;
+  ways: WayData[];
+  passphraseCost?: PassphraseCost | undefined;
   build: EncryptionBuild;
 }
 
-/** What the `encryption` function makes: plain data, and the answer function. */
+/**
+ * What the code that unlocks asks the app's functions, for the way at index `way`: the answer
+ * to a challenge, or the key store's key (`get`), made and kept when there is none (`create`,
+ * for a new database).
+ */
+export type WayRequest =
+  | { way: number; challenge: Uint8Array }
+  | { way: number; keyStore: "get" | "create" };
+
+/** The app's function of a way that needs one. */
+export type WayFunction =
+  | { answer: AnswerFunction; answerWhenHidden: boolean }
+  | { store: KeyStore; id: string | Uint8Array };
+
+/** What the `encryption` function makes: plain data, and the app's functions by way index. */
 export interface EncryptionParts {
   data: EncryptionData;
-  answer?: AnswerFunction | undefined;
+  functions: Map<number, WayFunction>;
 }
 
 /** The property under which an {@link Encryption} holds its parts. */
@@ -95,59 +145,64 @@ export function encryptionParts(value: unknown, what = "encryption"): Encryption
 }
 
 /**
- * The options to open with: `parts`' plain options with the answers to `asked`, which the
- * answer function gives in turn.
+ * Answers `request` with the app's functions in `parts`: a challenge's 32-byte answer, or the
+ * key store's key (`undefined` when it has none and `request` only gets one).
  *
- * For a database that exists, an answer function that fails leaves the challenge out when a
- * key or passphrase is given too, so that those are tried, as the key file's other ways are
- * (`spec/encryption.md` section 5.2).
- *
- * @throws {KeyUnavailableError} if the answer function fails or gives no answer (the person
- *   cancelled, or the key is not there) and there is no other way to try; a
- *   {@link CairnDBError} it throws is passed on likewise.
+ * @throws {KeyUnavailableError} if a challenge's `answer` fails (the person cancelled) or a
+ *   function gives no proper answer; {@link StorageError} if the key store's `get` or `put`
+ *   fails, as the Rust crate's key store does. A {@link CairnDBError} the app's function throws
+ *   (for example a `KeyUnavailableError` for a cancelled prompt) is passed on.
  */
-export async function answerChallenges(
+export async function answerWay(
   parts: EncryptionParts,
-  asked: Asked,
-): Promise<EncryptionWire> {
-  const { data, answer } = parts;
-  if (!answer || data.challengeId === undefined) return data.wire;
-  const answers: Answered[] = [];
-  const otherWays =
-    asked.newFile === undefined &&
-    (data.wire.key !== undefined || data.wire.passphrase !== undefined);
-  try {
-    for (const challenge of asked.challenges) {
-      answers.push({ challenge, answer: await answerOne(answer, challenge) });
-    }
-  } catch (error) {
-    if (otherWays) return data.wire;
-    throw error;
+  request: WayRequest,
+): Promise<Uint8Array | undefined> {
+  const given = parts.functions.get(request.way);
+  if (given === undefined) {
+    throw new InvalidValueError("invalidValue", "no function answers this way");
   }
-  return {
-    ...data.wire,
-    challenge: { identifier: data.challengeId, answers },
-    newFile: asked.newFile,
-  };
+  if ("challenge" in request) {
+    if (!("answer" in given)) throw new InvalidValueError("invalidValue", "not a challenge way");
+    return checked(
+      await called(() => given.answer(request.challenge), unavailable),
+      "the challenge's answer",
+    );
+  }
+  if (!("store" in given)) throw new InvalidValueError("invalidValue", "not a key store way");
+  const { store, id } = given;
+  const kept = await called(() => store.get(id), storeFailed);
+  if (kept !== undefined && kept !== null) return checked(kept, "the key store's key");
+  if (request.keyStore === "get") return undefined;
+  const key = crypto.getRandomValues(new Uint8Array(32));
+  await called(() => store.put(id, key.slice()), storeFailed);
+  return key;
 }
 
-/** One challenge's answer, checked. */
-async function answerOne(answer: AnswerFunction, challenge: Uint8Array): Promise<Uint8Array> {
-  let given: unknown;
+/** Calls one of the app's functions; a failure that is not a CairnDB error becomes `failed`. */
+async function called<T>(
+  call: () => T | Promise<T>,
+  failed: (message: string) => CairnDBError,
+): Promise<T> {
   try {
-    given = await answer(challenge);
+    return await call();
   } catch (error) {
     if (error instanceof CairnDBError) throw error;
-    throw new KeyUnavailableError(
-      "keyUnavailable",
-      `the challenge was not answered: ${(error as Error)?.message ?? String(error)}`,
-    );
+    throw failed((error as Error)?.message ?? String(error));
   }
+}
+
+function unavailable(message: string): CairnDBError {
+  return new KeyUnavailableError("keyUnavailable", `the key was not given: ${message}`);
+}
+
+function storeFailed(message: string): CairnDBError {
+  return new StorageError("storage", `the key store failed: ${message}`);
+}
+
+/** `given`, which must be 32 bytes. */
+function checked(given: unknown, what: string): Uint8Array {
   if (!(given instanceof Uint8Array) || given.length !== 32) {
-    throw new KeyUnavailableError(
-      "keyUnavailable",
-      "the challenge's answer must be a Uint8Array of 32 bytes",
-    );
+    throw new KeyUnavailableError("keyUnavailable", `${what} must be a Uint8Array of 32 bytes`);
   }
   return given;
 }

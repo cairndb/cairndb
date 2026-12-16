@@ -19,7 +19,7 @@ Then open the database as in the [quickstart](../getting-started/quickstart.md).
 
 When several tabs of your site open the same database, one tab's Worker holds it and the others send their reads and writes to it. A write in one tab reaches the live queries of every tab. When the holding tab closes, another takes over, without losing or repeating a write, and live queries carry on.
 
-Each tab keeps its own `requireIndex` and `development` options for the queries it makes, whichever tab holds the database, and only that tab gets the `slowQuery` warnings of its queries. Change them with `db.setQueryOptions`. The tab that holds the database decides the rest: its custom rules and migration functions, whether a failing migration function stops the database from opening, and which log entries are made. So give every tab the same `createDatabase` options.
+Each tab keeps its own `requireIndex` and `development` options for the queries it makes, whichever tab holds the database, and only that tab gets the `slowQuery` warnings of its queries. Change them with `db.setQueryOptions`. The tab that holds the database decides the rest: its custom rules and migration functions, whether a failing migration function stops the database from opening, and which log entries are made. So give every tab the same `createDatabase` options. With [encryption at rest](../encryption-at-rest.md), each tab also checks its own `encryption` when it opens: a wrong secret fails that tab's open.
 
 ## Custom rules and migrations
 

@@ -131,6 +131,20 @@ js_browser_tests() {
   fi
   step "js: browser test build" "${PNPM[@]}" -r run build:browser-test
   step "js: browser tests" "${PNPM[@]}" -r run test:browser
+  js_vectors_in_browser
+}
+
+# The encryption vectors (pages, WAL frames, key files) in headless Chromium: the crypto crate's
+# wasm tests, served by wasm-bindgen-test-runner and opened by Playwright. The runner path is
+# relative to the crate's folder, where cargo runs it.
+js_vectors_in_browser() {
+  if ! wasm_toolchain || ! command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
+    wasm_unavailable "js: encryption vectors in Chromium" "no wasm toolchain or wasm-bindgen-test-runner"
+    return
+  fi
+  step "js: encryption vectors in Chromium" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
+    CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="node ../../bindings/js/scripts/wasm-test-in-browser.ts" \
+    cargo test -p cairndb-crypto --target wasm32-unknown-unknown --test at_rest --test key_file --test vectors
 }
 
 js_checks() {

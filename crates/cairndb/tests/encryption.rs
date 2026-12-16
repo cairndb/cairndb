@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use cairndb::encryption::{
     Answer, Encryption, FileChange, Key, KeyStore, NewFile, PassphraseCost, Unlock, challenges,
-    change_file_key, decrypt_database_file, encrypt_database_file,
+    change_file_key, create_key_file, decrypt_database_file, encrypt_database_file,
+    key_file_challenges, key_file_for_open, key_file_has_key_slot, unlock_key_file,
 };
 use cairndb::{
     Database, ErrorKind, Location, LogLevel, Logger, OpenOptions, Query, Schema, SystemPlatform,
@@ -706,6 +707,141 @@ fn deleting_an_encrypted_database_removes_its_key_file_and_keeps_its_lock_file()
     db.delete_database().unwrap();
     // The lock file stays: a new one at its name would let two connections each hold a lock.
     assert_eq!(dir.names(), ["a.db-lock", "device"]);
+}
+
+#[test]
+fn a_closed_encrypted_database_is_deleted_by_its_location_without_its_key() {
+    let dir = TempDir::new("delete-closed");
+    let log = new_log();
+    let mut db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    db.insert("notes", &note("x", "y", 1)).unwrap();
+    // While it is open, deleting it by location is refused and changes nothing.
+    let e = Database::delete_database_file(&dir.file("a.db"), &platform(&dir, &log)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::DatabaseLocked, "{e}");
+    db.close().unwrap();
+    // What an interrupted change of the files can leave beside it goes too.
+    for leftover in [
+        "a.db.next",
+        "a.db.next-key",
+        "a.db.old",
+        "a.db.old-key",
+        "a.db.swap",
+    ] {
+        std::fs::write(dir.file(leftover), b"left").unwrap();
+    }
+    Database::delete_database_file(&dir.file("a.db"), &platform(&dir, &log)).unwrap();
+    // The device folder keeps the record: its device id is inside the sealed file.
+    assert_eq!(dir.names(), ["a.db-lock", "device"]);
+    // Without a swap marker, `.old` files are not the database's: an app's own backup stays.
+    std::fs::write(dir.file("a.db.old"), b"backup").unwrap();
+    std::fs::write(dir.file("a.db.old-key"), b"backup").unwrap();
+    Database::delete_database_file(&dir.file("a.db"), &platform(&dir, &log)).unwrap();
+    assert_eq!(
+        dir.names(),
+        ["a.db-lock", "a.db.old", "a.db.old-key", "device"]
+    );
+    std::fs::remove_file(dir.file("a.db.old")).unwrap();
+    std::fs::remove_file(dir.file("a.db.old-key")).unwrap();
+    // A file that is not SQLite, with no key file, is still another app's.
+    std::fs::write(dir.file("b.db"), [7u8; 4096]).unwrap();
+    let e = Database::delete_database_file(&dir.file("b.db"), &platform(&dir, &log)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
+    assert!(dir.file("b.db").exists());
+}
+
+#[test]
+fn a_key_file_is_unlocked_ahead_of_the_open_one_way_at_a_time() {
+    let dir = TempDir::new("ahead");
+    let log = new_log();
+    let path = dir.file("a.db");
+    // No database yet: nothing to read, and the open makes one.
+    let at = key_file_for_open(&path, &platform(&dir, &log)).unwrap();
+    assert_eq!((at.database, at.key_file), (false, None));
+    let made = open_with_challenge(&dir, "a.db", 7, &log).unwrap();
+    made.close().unwrap();
+    let at = key_file_for_open(&path, &platform(&dir, &log)).unwrap();
+    assert!(at.database);
+    let key_file = at.key_file.unwrap();
+    let asked = key_file_challenges(&key_file, b"passkey").unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(key_file_challenges(&key_file, b"other").unwrap().len(), 0);
+    // A wrong answer is wrong, the right one gives a way to open with, and that way opens it.
+    let wrong = Encryption::new(Unlock::challenge("passkey", vec![answer(8, asked[0])]));
+    let e = unlock_key_file(&key_file, &wrong).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::WrongKey, "{e}");
+    let right = Encryption::new(Unlock::challenge("passkey", vec![answer(7, asked[0])]));
+    let unlocked = unlock_key_file(&key_file, &right).unwrap();
+    let db = open(&dir, "a.db", Some(Encryption::new(unlocked.unlock())), &log).unwrap();
+    db.close().unwrap();
+    // A database with no key file is refused as the open refuses it.
+    let e = unlock_key_file(&[], &right).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
+}
+
+#[test]
+fn a_key_file_made_ahead_of_the_database_opens_it_and_is_not_made_twice() {
+    let dir = TempDir::new("made-ahead");
+    let log = new_log();
+    let path = dir.file("a.db");
+    let made = create_key_file(&path, &platform(&dir, &log), &app_key(1), 4096).unwrap();
+    // The key file is there before the database, and has a place for the key it was made with.
+    let key_file = std::fs::read(dir.file("a.db-key")).unwrap();
+    assert!(key_file_has_key_slot(&key_file, b"main").unwrap());
+    assert!(!key_file_has_key_slot(&key_file, b"other").unwrap());
+    let mut db = open(&dir, "a.db", Some(Encryption::new(made.unlock())), &log).unwrap();
+    db.insert("notes", &note("x", "y", 1)).unwrap();
+    db.close().unwrap();
+    // The way it was made with opens the database; a second key file is refused.
+    open(&dir, "a.db", Some(app_key(1)), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    let e = create_key_file(&path, &platform(&dir, &log), &app_key(2), 4096).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
+    // A file key unlocked ahead never makes a key file in place of one gone meanwhile.
+    let other = dir.file("b.db");
+    let made = create_key_file(&other, &platform(&dir, &log), &app_key(1), 4096).unwrap();
+    std::fs::remove_file(dir.file("b.db-key")).unwrap();
+    let only = Encryption::new(made.unlock()).only_existing_key_file();
+    let e = open(&dir, "b.db", Some(only), &log).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Storage, "{e}");
+    assert!(!dir.file("b.db-key").exists());
+}
+
+#[test]
+fn a_key_file_made_ahead_is_kept_when_the_ways_open_it_and_a_lone_wal_is_refused() {
+    let dir = TempDir::new("made-ahead-kept");
+    let log = new_log();
+    let path = dir.file("a.db");
+    let first = create_key_file(&path, &platform(&dir, &log), &app_key(1), 4096).unwrap();
+    let bytes = std::fs::read(dir.file("a.db-key")).unwrap();
+    // Another tab that takes the files with ways that open it keeps it: the first tab's file key
+    // still opens the database.
+    create_key_file(&path, &platform(&dir, &log), &app_key(1), 4096).unwrap();
+    assert_eq!(std::fs::read(dir.file("a.db-key")).unwrap(), bytes);
+    let only = Encryption::new(first.unlock()).only_existing_key_file();
+    open(&dir, "a.db", Some(only), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    // An empty main file beside a WAL that holds writes is no CairnDB database: it is refused
+    // and left as it is, ahead of the open and by the open, with the right key or a wrong one.
+    let other = dir.file("b.db");
+    create_key_file(&other, &platform(&dir, &log), &app_key(1), 4096).unwrap();
+    let key_file = std::fs::read(dir.file("b.db-key")).unwrap();
+    std::fs::write(dir.file("b.db"), b"").unwrap();
+    std::fs::write(dir.file("b.db-wal"), [1u8; 64]).unwrap();
+    let e = key_file_for_open(&other, &platform(&dir, &log)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
+    let e = create_key_file(&other, &platform(&dir, &log), &app_key(2), 4096).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
+    for byte in [1, 2] {
+        let e = open(&dir, "b.db", Some(app_key(byte)), &log).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
+    }
+    assert_eq!(std::fs::read(dir.file("b.db")).unwrap(), b"");
+    assert_eq!(std::fs::read(dir.file("b.db-wal")).unwrap(), [1u8; 64]);
+    assert_eq!(std::fs::read(dir.file("b.db-key")).unwrap(), key_file);
 }
 
 /// The workload of the core's tests, in brief, on an encrypted database: inserts, updates,

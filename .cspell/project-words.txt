@@ -16,6 +16,7 @@ dalek
 devicelist
 DPAPI
 eseed
+fcntl
 FIPS
 HKDF
 HMAC

@@ -18,15 +18,21 @@ import {
   type AnswerFunction,
   ENCRYPTION,
   type Encryption,
-  type EncryptionParts,
   encryptionParts,
+  type KeyStore,
+  type WayData,
+  type WayFunction,
 } from "./encryption-data.ts";
 import { InvalidValueError, typed } from "./errors.ts";
 import type { Connector, DeleteOptions } from "./protocol.ts";
 
-export type { AnswerFunction, Encryption } from "./encryption-data.ts";
+export type { AnswerFunction, Encryption, KeyStore } from "./encryption-data.ts";
 
-/** The ways to unlock an encrypted database, and the cost of a new passphrase slot. */
+/**
+ * The ways to unlock an encrypted database, and the cost of a new passphrase slot. Opening tries
+ * the ways in the order the object lists them (`key`, `fileKey`, `passphrase`, `challenge` and
+ * `keyStore`, as written); a challenge or a key store is asked only when its turn comes.
+ */
 export interface EncryptionOptions {
   /**
    * A 32-byte key the app keeps, for example one from its server after a login (the `appKey`
@@ -35,6 +41,11 @@ export interface EncryptionOptions {
   key?: Uint8Array;
   /** A name for `key`, stored in the clear so the app can tell its keys apart. Default `""`. */
   keyId?: string;
+  /**
+   * The 32-byte key the database is encrypted with, which the app keeps itself: it takes no
+   * slot of the key file. A new database is made with it.
+   */
+  fileKey?: Uint8Array;
   /**
    * A passphrase the person types. It is stretched with Argon2id at `passphraseCost`, which
    * takes about a second and 64 MiB of memory at the default cost.
@@ -46,6 +57,12 @@ export interface EncryptionOptions {
    * app's own thread, where a passkey prompt can show.
    */
   challenge?: ChallengeKey;
+  /**
+   * Where the app keeps a wrapping key for the database, such as your server: a
+   * new database makes a random key and `put`s it there; opening `get`s it. Its functions run
+   * in the app's own thread.
+   */
+  keyStore?: KeyStore;
   /**
    * The Argon2id cost of a new passphrase slot. Memory in KiB from 65,536 (64 MiB) to 1,048,576
    * (1 GiB), passes from 3 to 64, lanes from 1 to 16. Default `{ memory: 65536, passes: 3,
@@ -63,6 +80,13 @@ export interface ChallengeKey {
   id?: string | Uint8Array;
   /** The key's 32-byte answer to `challenge`. Throw, or reject, if the person cancels. */
   answer: AnswerFunction;
+  /**
+   * In a browser: whether `answer` is called while the tab is in the background. By default it
+   * is not: a tab in the background waits until it is shown, so that no prompt comes from a tab
+   * the person does not see. Give `true` for an `answer` that shows no prompt, such as one made
+   * with a browser key your app cannot read. Default `false`.
+   */
+  answerWhenHidden?: boolean;
 }
 
 /** The encryption build, next to this module. */
@@ -71,11 +95,14 @@ const BUILD = {
   wasm: new URL("./wasm/encryption/cairndb_wasm_bg.wasm", import.meta.url).href,
 };
 
+/** The options that are ways to unlock, as `EncryptionOptions` names them. */
+const WAYS = ["key", "fileKey", "passphrase", "challenge", "keyStore"] as const;
+
 /**
  * Encryption at rest for a database: give the result to `createDatabase` as `encryption`. Each
- * way given becomes a slot of the database's key file when the database is made; opening tries
- * them in the order `key`, `challenge`, `passphrase`. Every tab, and every later open, gives the
- * same ways.
+ * way given, but `fileKey`, becomes a slot of the database's key file when the database is made;
+ * opening tries them in the order the options list them. Every tab, and every later open, gives
+ * the same ways.
  *
  * @throws {InvalidValueError} if no way is given, or one is malformed.
  */
@@ -84,46 +111,87 @@ export function encryption(options: EncryptionOptions): Encryption {
     throw new InvalidValueError("invalidValue", "`encryption` takes an object of options");
   }
   const text = new TextEncoder();
-  const { key, keyId, passphrase, challenge, passphraseCost } = options;
-  if (key === undefined && passphrase === undefined && challenge === undefined) {
+  const bytesOf = (id: string | Uint8Array | undefined, what: string): Uint8Array => {
+    if (id === undefined) return new Uint8Array();
+    if (typeof id === "string") return text.encode(id);
+    if (id instanceof Uint8Array) return id.slice();
+    throw new InvalidValueError("invalidValue", `\`${what}\` must be a string or a Uint8Array`);
+  };
+  const ways: WayData[] = [];
+  const functions = new Map<number, WayFunction>();
+  for (const name of Object.keys(options)) {
+    if (!(WAYS as readonly string[]).includes(name)) continue;
+    const way = name as (typeof WAYS)[number];
+    if (options[way] === undefined) continue;
+    switch (way) {
+      case "key":
+      case "fileKey": {
+        const key = options[way];
+        if (!(key instanceof Uint8Array && key.length === 32)) {
+          throw new InvalidValueError(
+            "invalidValue",
+            `\`${way}\` must be a Uint8Array of 32 bytes`,
+          );
+        }
+        if (way === "fileKey") {
+          ways.push({ kind: "fileKey", key: key.slice() });
+          break;
+        }
+        const { keyId } = options;
+        if (keyId !== undefined && typeof keyId !== "string") {
+          throw new InvalidValueError("invalidValue", "`keyId` must be a string");
+        }
+        ways.push({ kind: "key", identifier: text.encode(keyId ?? ""), key: key.slice() });
+        break;
+      }
+      case "passphrase": {
+        const { passphrase } = options;
+        if (typeof passphrase !== "string" || passphrase === "") {
+          throw new InvalidValueError("invalidValue", "`passphrase` must be a string, not empty");
+        }
+        ways.push({ kind: "passphrase", passphrase });
+        break;
+      }
+      case "challenge": {
+        const { challenge } = options;
+        if (typeof challenge?.answer !== "function") {
+          throw new InvalidValueError("invalidValue", "`challenge.answer` must be a function");
+        }
+        functions.set(ways.length, {
+          answer: challenge.answer,
+          answerWhenHidden: challenge.answerWhenHidden === true,
+        });
+        ways.push({ kind: "challenge", identifier: bytesOf(challenge.id, "challenge.id") });
+        break;
+      }
+      case "keyStore": {
+        const { keyStore } = options;
+        if (typeof keyStore?.get !== "function" || typeof keyStore?.put !== "function") {
+          throw new InvalidValueError(
+            "invalidValue",
+            "`keyStore` must have the functions `get` and `put`",
+          );
+        }
+        const id = keyStore.id ?? "";
+        functions.set(ways.length, { store: keyStore, id });
+        ways.push({ kind: "keyStore", identifier: bytesOf(id, "keyStore.id") });
+        break;
+      }
+    }
+  }
+  if (ways.length === 0) {
     throw new InvalidValueError(
       "invalidValue",
-      "`encryption` needs a way to unlock the database: `key`, `passphrase` or `challenge`",
+      "`encryption` needs a way to unlock the database: `key`, `passphrase`, `challenge`, `keyStore` or `fileKey`",
     );
   }
-  if (key !== undefined && !(key instanceof Uint8Array && key.length === 32)) {
-    throw new InvalidValueError("invalidValue", "`key` must be a Uint8Array of 32 bytes");
-  }
-  if (keyId !== undefined && typeof keyId !== "string") {
-    throw new InvalidValueError("invalidValue", "`keyId` must be a string");
-  }
-  if (passphrase !== undefined && (typeof passphrase !== "string" || passphrase === "")) {
-    throw new InvalidValueError("invalidValue", "`passphrase` must be a string, not empty");
-  }
-  if (challenge !== undefined && typeof challenge?.answer !== "function") {
-    throw new InvalidValueError("invalidValue", "`challenge.answer` must be a function");
-  }
-  const id = challenge?.id;
-  if (id !== undefined && typeof id !== "string" && !(id instanceof Uint8Array)) {
-    throw new InvalidValueError("invalidValue", "`challenge.id` must be a string or a Uint8Array");
-  }
-  const parts: EncryptionParts = {
-    data: {
-      wire: {
-        key: key ? { identifier: text.encode(keyId ?? ""), key: key.slice() } : undefined,
-        passphrase,
-        passphraseCost: passphraseCost ? { ...passphraseCost } : undefined,
-      },
-      challengeId: challenge
-        ? typeof id === "string"
-          ? text.encode(id)
-          : (id?.slice() ?? new Uint8Array())
-        : undefined,
-      build: BUILD,
+  const cost = options.passphraseCost;
+  return {
+    [ENCRYPTION]: {
+      data: { ways, passphraseCost: cost ? { ...cost } : undefined, build: BUILD },
+      functions,
     },
-    answer: challenge?.answer,
   };
-  return { [ENCRYPTION]: parts };
 }
 
 /** Where a database is, as `deleteDatabase` takes it: its name, and in Node its `path`. */

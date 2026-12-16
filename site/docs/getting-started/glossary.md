@@ -32,13 +32,15 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Device folder.** In Node, the folder outside the database file where CairnDB keeps a device's write numbers: one per user, unless `deviceFolder` names another.
 
-**Encryption at rest.** Keeping a database's file encrypted on the disk, so that it cannot be read without its secret: a key, a passphrase or a key that stays on the device.
+**Encryption at rest.** Keeping a database's file encrypted on the disk, so that it cannot be read without its secret: a key, a passphrase, a key that stays on the device or one a key store keeps.
 
 **Event.** A message a database sends your app without being asked, such as `slowQuery` or `migrationFailed`; your app listens with `db.on`.
 
 **Field.** One named value in a record, such as `name` or `price`, with a type.
 
 **Field path.** The name of a field inside a nested object, with dots: `supplier.country`.
+
+**File key.** The key an encrypted database's file is encrypted with. Its key file keeps it, locked under each secret; an app that keeps it safely itself can give it as `fileKey`.
 
 **Functions build.** A name you give the current version of your custom rules and migration functions; changing it makes failed migrations run again.
 
@@ -50,7 +52,9 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Key.** The value of a record's primary key field, unique in its collection: `"tea"`. On the encryption page, a key also means 32 secret bytes that unlock an encrypted database.
 
-**Key file.** A small file beside an encrypted database (`<path>-key` in Node) that holds the database's key, locked under each secret that may open it.
+**Key file.** A small file beside an encrypted database (`<path>-key` in Node) that holds the database's file key, locked under each secret that may open it.
+
+**Key store.** Where an app keeps secret keys apart from the database, for example on its server. An encrypted database can be unlocked by a key kept there; the app gives CairnDB a `get` and a `put` function for it.
 
 **Lock file.** In Node, a file beside a database file (`<path>.lock`) that marks it as open in one process.
 
@@ -92,7 +96,7 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Schema version.** A numbered version of all the schemas of a database. Your app adds a new one each time it changes a schema.
 
-**Secret.** What unlocks an encrypted database: a key, a passphrase or a challenge's answer.
+**Secret.** What unlocks an encrypted database: a key, a passphrase, a challenge's answer, a key store's key or the file key.
 
 **Set.** A list field whose items each appear at most once, changed by adding and removing single items, so that changes from several devices combine.
 

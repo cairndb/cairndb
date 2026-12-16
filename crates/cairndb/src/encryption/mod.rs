@@ -31,12 +31,33 @@
 //!
 //! A challenge slot (a passkey, or a key the platform keeps and never hands out) is answered
 //! before the open, since the answer may take a prompt or a wait: [`challenges`] lists the
-//! challenges to answer, and [`Unlock::challenge`] gives the answers.
+//! challenges to answer, and [`Unlock::challenge`] gives the answers. That asks every challenge
+//! before any way is tried; to prompt only when the ways before a challenge do not open the
+//! database (section 5.2), unlock the key file ahead of the open instead, one way at a time:
+//! [`key_file_for_open`] reads it, [`key_file_challenges`] gives one challenge way's challenges,
+//! [`unlock_key_file`] tries a way, and the database opens with the [`UnlockedFile`] it gives.
+//! The bindings do this.
 //!
 //! - [`key_file`]: the key file through the platform.
 //! - [`vfs`]: the encrypting layer, a SQLite file system.
 //! - [`copy`]: turning encryption on or off, and changing the file key.
+//! - [`ahead`]: unlocking a key file ahead of the open.
 
+mod ahead;
+
+// The core recognises a key file by its form, to delete an encrypted database without its key.
+const _: () = {
+    assert!(cairndb_crypto::KEY_FILE_LENGTH == cairndb_core::FileChange::KEY_FILE_LENGTH);
+    let (crypto, core) = (
+        cairndb_crypto::KEY_FILE_MAGIC,
+        cairndb_core::FileChange::KEY_FILE_MAGIC,
+    );
+    let mut i = 0;
+    while i < crypto.len() {
+        assert!(crypto[i] == core[i]);
+        i += 1;
+    }
+};
 mod copy;
 mod key_file;
 mod vfs;
@@ -49,6 +70,13 @@ use cairndb_crypto::PageKey;
 pub use cairndb_crypto::{Key, PassphraseCost};
 use zeroize::Zeroizing;
 
+pub use ahead::{
+    KeyFileAtOpen, UnlockedFile, key_file_challenges, key_file_for_open, unlock_key_file,
+};
+/// For the bindings: a key file made before the database (browser tabs), and a key store asked
+/// only for a key the key file has a place for (the JavaScript key store). Not part of the API.
+#[doc(hidden)]
+pub use ahead::{create_key_file, key_file_has_key_slot};
 /// The swap step of a copy, for tests of a swap a stop interrupted; not part of the API.
 #[doc(hidden)]
 pub use cairndb_core::FileChange;
@@ -196,30 +224,18 @@ pub fn challenges(path: &Path, platform: &dyn Platform, identifier: &[u8]) -> Re
         let _lock = platform.lock_file(&cairndb_core::FileChange::lock_file(path))?;
         cairndb_core::FileChange::finish_interrupted(path, platform)?;
     }
-    let no_database = platform
-        .read_file(path, 1)?
-        .is_none_or(|bytes| bytes.is_empty());
-    if no_database {
+    if key_file::no_database(platform, path)? {
         let new_file = NewFile::generate(platform)?;
         return Ok(Challenges {
             challenges: vec![new_file.challenge()],
             new_file: Some(new_file),
         });
     }
-    let mut challenges = Vec::new();
-    if let Some(read) = key_file::read(platform, &key_file::key_path(path))? {
-        for slot in read.slots() {
-            if slot.kind() == cairndb_crypto::SlotKind::Challenge
-                && slot.identifier() == Some(identifier)
-            {
-                for challenge in read.challenges(slot.id()) {
-                    if !challenges.contains(&challenge) {
-                        challenges.push(challenge);
-                    }
-                }
-            }
-        }
-    }
+    let challenges =
+        match platform.read_file(&key_file::key_path(path), cairndb_crypto::KEY_FILE_LENGTH)? {
+            Some(bytes) => key_file_challenges(&bytes, identifier)?,
+            None => Vec::new(),
+        };
     Ok(Challenges {
         challenges,
         new_file: None,
@@ -296,6 +312,8 @@ pub struct Encryption {
     new_file: Option<NewFile>,
     open: Option<OpenFile>,
     log: Vec<(&'static str, String)>,
+    /// Whether the open may make a key file where none opens (section 5.7).
+    may_create: bool,
 }
 
 /// What an [`Encryption`] holds while its database is open.
@@ -316,7 +334,18 @@ impl Encryption {
             new_file: None,
             open: None,
             log: Vec::new(),
+            may_create: true,
         }
+    }
+
+    /// Opens only with the key file that is there: no new key file is made, even where there is
+    /// no database. For a file key unlocked ahead of the open ([`UnlockedFile`]), whose key file
+    /// must still be the one it came from: a new one would have no slot for the app's ways, and
+    /// nothing would open the database once the file key is forgotten.
+    #[must_use]
+    pub fn only_existing_key_file(mut self) -> Self {
+        self.may_create = false;
+        self
     }
 
     /// Adds another way to unlock the database: each is a key slot of a new database's key file,
@@ -355,9 +384,7 @@ impl Encryption {
         key_path: &Path,
         page_size: u32,
     ) -> Result<cairndb_crypto::UnlockedKeyFile> {
-        let no_database = platform
-            .read_file(path, 1)?
-            .is_none_or(|bytes| bytes.is_empty());
+        let no_database = key_file::no_database(platform, path)?;
         let create = || {
             key_file::create(
                 platform,
@@ -370,18 +397,18 @@ impl Encryption {
         };
         let unlocked = match key_file::read(platform, key_path) {
             Ok(Some(read)) => key_file::unlock(&read, &self.ways),
-            Ok(None) => Err(Error::new(
-                ErrorKind::InvalidValue,
-                "the database file has no key file beside it, and was left as it is: it is \
-                 not encrypted, or it is an encrypted database whose key file is lost, which \
-                 cannot be opened",
-            )),
+            Ok(None) => Err(key_file::no_key_file()),
             Err(e) => Err(e),
         };
         match unlocked {
             // With no database, there is nothing the key file could open: a creation did not
             // finish, or this is the first open. A new key file replaces any there.
-            Err(_) if no_database => create(),
+            Err(_) if no_database && self.may_create => create(),
+            Err(_) if no_database => Err(Error::new(
+                ErrorKind::Storage,
+                "the key file is gone or changed since it was unlocked ahead of the open; open \
+                 the database again",
+            )),
             result => result,
         }
     }

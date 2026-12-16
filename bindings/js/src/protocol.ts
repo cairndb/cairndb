@@ -69,6 +69,11 @@ export type Request =
   | { op: "import"; chunks: Uint8Array[] }
   /** Closes the database and deletes it. */
   | { op: "deleteDatabase" }
+  /**
+   * Between a browser's tabs: the bytes of the database's key file (`undefined` if it has none),
+   * which a tab that does not hold the database checks its own `encryption` against.
+   */
+  | { op: "keyFile" }
   | { op: "close" };
 
 /** The result of one item of a bulk write: its key, or the error that left it out. */

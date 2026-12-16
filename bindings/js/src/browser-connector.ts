@@ -4,7 +4,7 @@
  * forward to it.
  */
 
-import { answerChallenges, type EncryptionParts } from "./encryption-data.ts";
+import { answerWay, type EncryptionParts, type WayRequest } from "./encryption-data.ts";
 import { type ErrorData, InvalidValueError, toErrorData } from "./errors.ts";
 import type {
   ChangeFilesOptions,
@@ -53,8 +53,8 @@ export const browserConnector: Connector = {
         case "deleted":
         case "changed":
           return;
-        case "challenges":
-          if (encryption) answer(worker, message, () => encryption);
+        case "ask":
+          answer(worker, message, encryption);
           return;
         case "failed":
           ready?.reject(message.error);
@@ -149,8 +149,8 @@ export const browserConnector: Connector = {
           const message = event.data;
           if (message.kind === "changed") resolve();
           else if (message.kind === "failed") reject(message.error);
-          else if (message.kind === "challenges") {
-            answer(worker, message, () => (message.side === "from" ? from : to));
+          else if (message.kind === "ask") {
+            answer(worker, message, message.side === "from" ? from : to);
           }
         };
         worker.onerror = (event) =>
@@ -189,27 +189,50 @@ export const browserConnector: Connector = {
 };
 
 /**
- * Answers the Worker's challenges with the app's function, in this thread, where a passkey
- * prompt can show; a failure goes back to the Worker, which fails the open or copy with it.
+ * Answers the Worker's question with the app's functions, in this thread, where a passkey prompt
+ * can show; a failure goes back to the Worker, which goes on to the next way or fails with it.
+ * A challenge is answered only while the page is shown, unless the app's `answerWhenHidden`
+ * says otherwise: a tab in the background waits until it is, so that no prompt comes from a tab
+ * the person does not see.
  */
 function answer(
   worker: Worker,
-  message: FromWorker & { kind: "challenges" },
-  parts: () => EncryptionParts | undefined,
+  message: FromWorker & { kind: "ask" },
+  parts: EncryptionParts | undefined,
 ): void {
-  const given = parts();
-  const answered = given
-    ? answerChallenges(given, message.asked)
+  const answered = parts
+    ? whenShown(waitsForShown(parts, message.request)).then(() => answerWay(parts, message.request))
     : Promise.reject({ code: "invalidValue", message: "no encryption to answer with" });
   answered.then(
-    (wire) => worker.postMessage({ kind: "answers", id: message.id, wire } satisfies ToWorker),
+    (value) => worker.postMessage({ kind: "answer", id: message.id, value } satisfies ToWorker),
     (error: unknown) =>
       worker.postMessage({
-        kind: "answers",
+        kind: "answer",
         id: message.id,
         error: toErrorData(error),
       } satisfies ToWorker),
   );
+}
+
+/** Whether `request` is a challenge that is answered only while the page is shown. */
+function waitsForShown(parts: EncryptionParts, request: WayRequest): boolean {
+  const given = parts.functions.get(request.way);
+  return "challenge" in request && !(given && "answer" in given && given.answerWhenHidden);
+}
+
+/** Settles at once, or, if `wait` and the page is in the background, once it is shown. */
+function whenShown(wait: boolean): Promise<void> {
+  if (!wait || typeof document === "undefined" || document.visibilityState !== "hidden") {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const shown = () => {
+      if (document.visibilityState === "hidden") return;
+      document.removeEventListener("visibilitychange", shown);
+      resolve();
+    };
+    document.addEventListener("visibilitychange", shown);
+  });
 }
 
 /** @throws {InvalidValueError} for `storage: "file"`, which only Node has. */

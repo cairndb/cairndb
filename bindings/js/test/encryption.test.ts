@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
@@ -20,8 +20,10 @@ import {
 import {
   createDatabase,
   DatabaseLockedError,
+  deleteDatabase,
   InvalidValueError,
   KeyUnavailableError,
+  StorageError,
   WrongKeyError,
 } from "../src/node.ts";
 import { tempDir } from "./temp-dir.ts";
@@ -72,6 +74,35 @@ async function read(path: string, unlock: Encryption | undefined): Promise<unkno
   } finally {
     await db.close();
   }
+}
+
+/** A challenge key that counts how many times it is asked. */
+function countedKey(secret: string): ChallengeKey & { asked: number } {
+  const key = challengeKey(secret);
+  const counted = {
+    id: "device",
+    asked: 0,
+    answer: (challenge: Uint8Array) => {
+      counted.asked++;
+      return key.answer(challenge);
+    },
+  };
+  return counted;
+}
+
+/** A key store in memory. */
+function memoryStore() {
+  const keys = new Map<string, Uint8Array>();
+  return {
+    keys,
+    store: {
+      id: "notes",
+      get: (id: string | Uint8Array) => keys.get(String(id)),
+      put: (id: string | Uint8Array, key: Uint8Array) => {
+        keys.set(String(id), key);
+      },
+    },
+  };
 }
 
 /** Whether any file in `dir` holds `text`. */
@@ -197,6 +228,156 @@ describe("encryption at rest in Node", { skip }, () => {
     await decryptDatabase({ name: "notes", path }, second());
     assert.equal(existsSync(`${path}-key`), false);
     assert.equal(await read(path, undefined), SECRET);
+  });
+
+  test("the ways are tried in the order given, and a challenge is asked only in its turn", async () => {
+    const path = join(tempDir(), "notes.cairndb");
+    await write(path, encryption({ key, challenge: challengeKey("one") }));
+    const after = countedKey("one");
+    assert.equal(await read(path, encryption({ key, challenge: after })), SECRET);
+    assert.equal(after.asked, 0);
+    const before = countedKey("one");
+    assert.equal(await read(path, encryption({ challenge: before, key })), SECRET);
+    assert.equal(before.asked, 1);
+    // A wrong key first: the challenge is asked next, once.
+    const next = countedKey("one");
+    const wrongKey = new Uint8Array(32).fill(9);
+    assert.equal(await read(path, encryption({ key: wrongKey, challenge: next })), SECRET);
+    assert.equal(next.asked, 1);
+  });
+
+  test("a key store keeps a new database's key and gives it back", async () => {
+    const path = join(tempDir(), "notes.cairndb");
+    const { keys, store } = memoryStore();
+    await write(path, encryption({ keyStore: store }));
+    assert.equal(keys.get("notes")?.length, 32);
+    assert.equal(await read(path, encryption({ keyStore: store })), SECRET);
+    const empty = memoryStore().store;
+    await assert.rejects(read(path, encryption({ keyStore: empty })), KeyUnavailableError);
+    assert.throws(
+      () => encryption({ keyStore: { get: () => undefined } } as unknown as EncryptionOptions),
+      InvalidValueError,
+    );
+    // A key store is asked only when the key file has a place for its key, as in Rust.
+    let asked = 0;
+    const counting = {
+      ...store,
+      id: "other",
+      get: () => {
+        asked++;
+        return undefined;
+      },
+    };
+    await assert.rejects(
+      read(path, encryption({ keyStore: counting, passphrase: "wrong" })),
+      WrongKeyError,
+    );
+    assert.equal(asked, 0);
+    // A store that fails ends the open with `storage`.
+    const failing = {
+      ...store,
+      get: () => {
+        throw new Error("the store is offline");
+      },
+    };
+    await assert.rejects(read(path, encryption({ keyStore: failing, key })), StorageError);
+  });
+
+  test("a plain or missing database is refused before the app is asked anything", async () => {
+    const path = join(tempDir(), "plain.cairndb");
+    await write(path, undefined);
+    let asked = 0;
+    const challenge = {
+      answer: () => {
+        asked++;
+        return new Uint8Array(32);
+      },
+    };
+    const { keys, store } = memoryStore();
+    for (const options of [{ challenge }, { keyStore: store }, { challenge, key }]) {
+      await assert.rejects(read(path, encryption(options)), InvalidValueError);
+    }
+    // The source of a change must exist: no prompt, and no key put in the store.
+    const missing = join(tempDir(), "missing.cairndb");
+    await assert.rejects(
+      decryptDatabase({ name: "missing", path: missing }, encryption({ keyStore: store })),
+      InvalidValueError,
+    );
+    assert.equal(asked, 0);
+    assert.equal(keys.size, 0);
+  });
+
+  test("the file key itself opens the database it made", async () => {
+    const path = join(tempDir(), "notes.cairndb");
+    const fileKey = new Uint8Array(32).fill(3);
+    await write(path, encryption({ fileKey, passphrase: "correct horse" }));
+    assert.equal(await read(path, encryption({ fileKey })), SECRET);
+    assert.equal(await read(path, encryption({ passphrase: "correct horse" })), SECRET);
+    await assert.rejects(
+      read(path, encryption({ fileKey: new Uint8Array(32).fill(4) })),
+      WrongKeyError,
+    );
+  });
+
+  test("a closed encrypted database is deleted by its location", async () => {
+    const dir = tempDir();
+    const path = join(dir, "notes.cairndb");
+    await write(path, encryption({ key }));
+    writeFileSync(`${path}.next`, "left by a change that was not made");
+    await deleteDatabase({ name: "notes", path });
+    assert.deepEqual(
+      readdirSync(dir).filter((name) => name.startsWith("notes")),
+      [],
+    );
+    // Opened without collections, it is deleted by its location too.
+    await write(path, encryption({ key }));
+    const db = await createDatabase({ name: "notes", path, encryption: encryption({ key }) });
+    await db.deleteDatabase();
+    assert.deepEqual(
+      readdirSync(dir).filter((name) => name.startsWith("notes")),
+      [],
+    );
+  });
+
+  test("a temporary file a stop left is removed at the next open", async () => {
+    const dir = tempDir();
+    const path = join(dir, "notes.cairndb");
+    await write(path, encryption({ key }));
+    writeFileSync(`${path}-key.tmp`, "a key file a stop left half written");
+    assert.equal(await read(path, encryption({ key })), SECRET);
+    assert.equal(existsSync(`${path}-key.tmp`), false);
+    // Beside a file that is not CairnDB's, nothing is removed.
+    const other = join(dir, "other.bin");
+    writeFileSync(other, Buffer.alloc(4096, 7));
+    writeFileSync(`${other}-key.tmp`, "not CairnDB's");
+    await assert.rejects(read(other, encryption({ key })), InvalidValueError);
+    await assert.rejects(read(other, undefined), InvalidValueError);
+    assert.equal(existsSync(`${other}-key.tmp`), true);
+  });
+
+  test("a key file a creation left is kept when a way opens it", async () => {
+    const dir = tempDir();
+    const path = join(dir, "notes.cairndb");
+    await write(path, encryption({ key, challenge: countedKey("one") }));
+    // Only the key file is left, as a creation that stopped leaves it.
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith("notes.cairndb") && !name.endsWith("-key") && !name.endsWith(".lock")) {
+        rmSync(join(dir, name));
+      }
+    }
+    const bytes = readFileSync(`${path}-key`);
+    // A cancelled prompt ends the open and leaves that key file as it is.
+    const cancelled = {
+      id: "device",
+      answer: () => {
+        throw new Error("cancelled");
+      },
+    };
+    await assert.rejects(read(path, encryption({ challenge: cancelled })), KeyUnavailableError);
+    assert.deepEqual(readFileSync(`${path}-key`), bytes);
+    await write(path, encryption({ key }));
+    assert.deepEqual(readFileSync(`${path}-key`), bytes);
+    assert.equal(await read(path, encryption({ key })), SECRET);
   });
 
   test("a copy of an open database is refused", async () => {
