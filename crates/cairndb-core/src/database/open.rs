@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
 use super::layer::{self, FileLayer};
@@ -298,6 +299,8 @@ impl Database {
             options.statement_cache,
         )?;
         let exists = check_is_cairndb(&conn)?;
+        // The file is CairnDB's, or becomes it: closing may copy its log into it again.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         if let Some(layer) = &mut layer {
             layer.opened(platform.as_ref())?;
         }
@@ -414,7 +417,7 @@ fn connect_with(
         let layer_settings = layer.prepare(path, platform, settings.page_size)?;
         layer::connect(path, &layer_settings, statements)?
     } else {
-        check_file_is_cairndb(path)?;
+        check_file_is_cairndb(path, platform)?;
         connect(location, statements, settings.page_size)?
     };
     Ok((conn, files_lock))
@@ -429,12 +432,19 @@ pub(super) fn connect(
 ) -> Result<Connection> {
     let conn = match location {
         Location::Memory => Connection::open_in_memory()?,
-        Location::File(path) => open_file(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?,
+        Location::File(path) => {
+            let conn = open_file(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            // Before the first read, until the file is known to be CairnDB's (`open_with`):
+            // closing a connection that refuses another app's file must not copy that app's
+            // log into it.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+            conn
+        }
     };
     set_exclusive(&conn)?;
     // SQLite's temporary tables (for `IN (SELECT ...)`, sorting and the like) are small

@@ -5,13 +5,17 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use super::Database;
 use super::open::set_exclusive;
 use super::path::{check_path, open_file};
-use super::probe::{Probe, cannot_be_opened, check_file_is_cairndb, not_cairndb, read_immutable};
-use super::swap::FileChange;
+use super::probe::{
+    Checked, FileKind, Probe, cannot_be_opened, check_file_is_cairndb, file_kind, kind_error,
+    not_cairndb, read_immutable,
+};
+use super::swap::{FileChange, suffixed};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::log::{LogLevel, log_to};
 use crate::platform::{DeviceId, Platform};
@@ -43,13 +47,6 @@ fn remove_side_files(platform: &dyn Platform, path: &Path) -> Result<()> {
         platform.remove_file(file)?;
     }
     Ok(())
-}
-
-/// `path` with `suffix` added to its name.
-fn suffixed(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = OsString::from(path.as_os_str());
-    name.push(suffix);
-    PathBuf::from(name)
 }
 
 /// Removes the database file at `path` and every file beside it that is the database's, in an
@@ -197,6 +194,8 @@ impl Database {
     /// it fails to open. The platform removes the files and the write-number record. A path
     /// with nothing at it is not an error: SQLite's journal files left beside it are removed.
     /// The files an interrupted change of encryption left go too, whatever is at the path.
+    /// A database whose create a stop cut off while it committed, which SQLite rolls back to an
+    /// empty file, is deleted too.
     ///
     /// An encrypted database (a main file that is not SQLite, with a key file beside it) is
     /// deleted without its key: its file, its WAL, its key file and those leftovers. Its
@@ -221,7 +220,12 @@ impl Database {
         }
         // Checked first on a connection that cannot write, so that another app's database is
         // left exactly as it is.
-        check_file_is_cairndb(path)?;
+        let checked = check_file_is_cairndb(path, platform)?;
+        // An empty file with a journal beside it holds nothing of a CairnDB database: refused
+        // before a connection would play the journal back or remove it.
+        if checked == Checked::EmptyWithJournal {
+            return Err(not_cairndb());
+        }
         let conn = match open_file(path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
             Ok(conn) => conn,
             // SQLite says the same for no file as for one it may not open, which may be
@@ -247,6 +251,9 @@ impl Database {
             }
             Err(e) => return Err(e.into()),
         };
+        // Until the file is known to be CairnDB's: closing a connection that refuses another
+        // app's file must not copy that app's log into it.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         set_exclusive(&conn)?;
         // A write lock fails at once if another connection holds the database.
         conn.execute_batch("BEGIN EXCLUSIVE").map_err(|e| {
@@ -260,7 +267,7 @@ impl Database {
                 e
             }
         })?;
-        let device = own_device(&conn).map_err(|e| {
+        let device = own_device(&conn, checked == Checked::CutCreate).map_err(|e| {
             if e.message().contains("file is not a database") {
                 not_cairndb()
             } else {
@@ -268,21 +275,28 @@ impl Database {
             }
         })?;
         conn.execute_batch("COMMIT")?;
+        if device.is_some() {
+            // CairnDB's: closing copies its log into the file, so that the file is whole if
+            // removing it fails after its log is gone.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+        }
         conn.close().map_err(|(_, e)| Error::from(e))?;
         remove_all(platform, path, true)?;
-        platform.remove_write_number(&device)
+        match device {
+            Some(device) => platform.remove_write_number(&device),
+            None => Ok(()),
+        }
     }
 }
 
-/// The device id of the database open on `conn`, which must be a CairnDB database.
-fn own_device(conn: &Connection) -> Result<DeviceId> {
-    let has_meta: bool = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'cairn_meta'",
-        [],
-        |r| r.get::<_, i64>(0).map(|n| n > 0),
-    )?;
-    if !has_meta {
-        return Err(not_cairndb());
+/// The device id of the database open on `conn`, which must be a CairnDB database; `None` for
+/// the empty file a create that a stop cut off leaves once SQLite has rolled it back
+/// (`cut_create`), which has none.
+fn own_device(conn: &Connection, cut_create: bool) -> Result<Option<DeviceId>> {
+    match file_kind(conn).map_err(kind_error)? {
+        FileKind::CairnDb => {}
+        FileKind::Empty if cut_create => return Ok(None),
+        FileKind::Empty | FileKind::Foreign => return Err(not_cairndb()),
     }
     let id: Option<Vec<u8>> = conn
         .query_row(
@@ -292,7 +306,7 @@ fn own_device(conn: &Connection) -> Result<DeviceId> {
         )
         .optional()?;
     match id.map(DeviceId::try_from) {
-        Some(Ok(id)) => Ok(id),
+        Some(Ok(id)) => Ok(Some(id)),
         _ => err(ErrorKind::Storage, "the database has no device id"),
     }
 }

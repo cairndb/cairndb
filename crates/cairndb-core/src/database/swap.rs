@@ -244,7 +244,7 @@ fn check_no_old_files(path: &Path, platform: &dyn Platform) -> Result<()> {
 }
 
 /// `path` with `suffix` added to its file name.
-fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut name = OsString::from(path.as_os_str());
     name.push(suffix);
     PathBuf::from(name)
