@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs every check in the repository. Usage: scripts/check.sh [rust|js|repo|quick]...
 # With no argument, runs rust, js and repo. `quick` is a fast subset for use while working: format,
-# lint, Rust tests, the wasm build and the JS tests in Node, and spelling; no browsers, no site. Exits non-zero if any check fails.
+# lint, Rust tests (in parallel with cargo-nextest when installed, with fewer random cases), the wasm
+# build and the JS tests in Node, and spelling; no browsers, no site. Exits non-zero if any check fails.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -35,7 +36,7 @@ skip() {
 rust_checks() {
   step "rust: format" cargo fmt --all --check
   step "rust: clippy" cargo clippy --workspace --all-targets --all-features -- -D warnings
-  step "rust: tests" cargo test --workspace --all-features
+  step "rust: tests" rust_tests
   step "rust: crate layers" node scripts/check-crate-layers.ts
   wasm_build
   if cargo deny --version >/dev/null 2>&1; then
@@ -198,13 +199,37 @@ js_readme_node() {
 }
 
 # The fast subset (see the top of this file). The full groups still run before a merge.
+# The Rust tests: in parallel with cargo-nextest when it is installed, then the doc tests,
+# which nextest does not run; otherwise cargo test.
+rust_tests() {
+  if cargo nextest --version >/dev/null 2>&1; then
+    cargo nextest run --workspace --all-features --no-fail-fast --status-level fail &&
+      cargo test --workspace --all-features --doc
+  else
+    cargo test --workspace --all-features
+  fi
+}
+
+# The Rust tests with smaller random-case counts, for the quick checks. A value already set in
+# the environment wins.
+rust_tests_quick() {
+  CAIRNDB_MERGE_CASES="${CAIRNDB_MERGE_CASES:-500}" \
+    CAIRNDB_LOCAL_EDIT_CASES="${CAIRNDB_LOCAL_EDIT_CASES:-200}" \
+    CAIRNDB_MIGRATE_CASES="${CAIRNDB_MIGRATE_CASES:-200}" \
+    CAIRNDB_LIVE_CASES="${CAIRNDB_LIVE_CASES:-50}" \
+    CAIRNDB_TAKEBACK_CASES="${CAIRNDB_TAKEBACK_CASES:-100}" \
+    CAIRNDB_CRASH_KILLS="${CAIRNDB_CRASH_KILLS:-5}" \
+    rust_tests
+}
+
 quick_checks() {
   if [ ! -d node_modules ]; then
     step "js: install" "${PNPM[@]}" install --frozen-lockfile
   fi
   step "rust: format" cargo fmt --all --check
   step "rust: clippy" cargo clippy --workspace --all-targets --all-features -- -D warnings
-  step "rust: tests" cargo test --workspace --all-features
+  # Fewer random cases than the full run, which keeps every default.
+  step "rust: tests (fewer random cases)" rust_tests_quick
   step "js: lint and format" "${PNPM[@]}" exec biome ci .
   step "js: typecheck packages" "${PNPM[@]}" -r run typecheck
   js_wasm_build
