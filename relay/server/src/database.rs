@@ -23,6 +23,10 @@ pub(crate) struct Database {
     entries: Vec<Stored>,
     /// When the relay stored the entry that removed each removed device (6.7).
     removed_at: BTreeMap<Fingerprint, u64>,
+    /// The bytes of its entries: what it counts for in the relay's cache.
+    pub(crate) bytes: usize,
+    /// The relay's count of reads when it was last read.
+    pub(crate) read_at: u64,
 }
 
 struct Stored {
@@ -41,6 +45,8 @@ impl Database {
             record,
             entries: Vec::new(),
             removed_at: BTreeMap::new(),
+            bytes: 0,
+            read_at: 0,
         };
         for entry in entries {
             // Entries were checked when stored; one that no longer passes is left out.
@@ -59,6 +65,7 @@ impl Database {
     /// Records an entry the list just kept, and when each device it removed was removed. Returns
     /// the devices it removed.
     fn keep(&mut self, entry: &Entry, bytes: Vec<u8>, time: u64) -> Vec<Fingerprint> {
+        self.bytes += bytes.len();
         self.entries.push(Stored {
             hash: entry.hash(),
             bytes,
@@ -179,17 +186,43 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     /// The database `sync_id`, read from the store if the relay has not yet; `unknownDatabase`
     /// if there is none.
     pub(crate) fn database(&mut self, sync_id: &SyncId) -> Result<&mut Database, Refusal> {
-        if !self.databases.contains_key(sync_id) {
+        if self.databases.contains_key(sync_id) {
+            self.database_reads += 1;
+        } else {
             let record = self
                 .store
                 .database(sync_id)
                 .map_err(internal)?
                 .ok_or(Refusal::new(ErrorCode::UnknownDatabase))?;
             let entries = self.store.entries(sync_id).map_err(internal)?;
-            self.databases
-                .insert(*sync_id, Database::load(record, entries));
+            self.cache(Database::load(record, entries));
         }
-        Ok(self.databases.get_mut(sync_id).expect("just read"))
+        let db = self.databases.get_mut(sync_id).expect("just read");
+        db.read_at = self.database_reads;
+        Ok(db)
+    }
+
+    /// Keeps `db` in the cache of device lists, and drops the lists used least recently while
+    /// the cache holds more than its bytes; never `db`, which the caller is about to use.
+    fn cache(&mut self, mut db: Database) {
+        let sync_id = db.record.sync_id;
+        self.database_reads += 1;
+        db.read_at = self.database_reads;
+        self.databases.insert(sync_id, db);
+        let mut held: usize = self.databases.values().map(|db| db.bytes).sum();
+        while held > self.settings.device_list_cache_bytes {
+            let Some((oldest, bytes)) = self
+                .databases
+                .iter()
+                .filter(|(id, _)| **id != sync_id)
+                .min_by_key(|(_, db)| db.read_at)
+                .map(|(id, db)| (*id, db.bytes))
+            else {
+                break;
+            };
+            self.databases.remove(&oldest);
+            held -= bytes;
+        }
     }
 
     /// `createDatabase` (7.2): the `create` checked as 6.2 says, no database with this sync id,
@@ -226,12 +259,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             created: now,
             admission: admission.map(sha256),
         };
-        let mut db = Database {
-            list: DeviceList::new(sync_id, record.identity),
-            record: record.clone(),
-            entries: Vec::new(),
-            removed_at: BTreeMap::new(),
-        };
+        let mut db = Database::load(record.clone(), Vec::new());
         // The cheap checks first: the signature's is not.
         if self.store.database(&sync_id).map_err(internal)?.is_some() {
             return Err(ErrorCode::DatabaseExists.into());
@@ -280,7 +308,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 .map_err(internal)?;
         }
         db.keep(&create, entry.to_vec(), now);
-        self.databases.insert(sync_id, db);
+        self.cache(db);
         Ok(Body::Ok)
     }
 

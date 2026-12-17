@@ -1,9 +1,11 @@
 //! The rate limits of `spec/sync.md` section 14 that the relay keeps in memory: logins and
 //! mailbox requests a minute per address, and batches a second per device. Addresses are kept
-//! in memory only, never stored (10.1).
+//! in memory only, never stored (10.1). An IPv6 address counts by its /64, the block one
+//! network is usually given, so that a client cannot pass the limit by changing the address's
+//! last 64 bits. [`Limits::prune`], run from the relay's tick, forgets what no longer counts.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use cairndb_sync::device_list::Fingerprint;
 
@@ -28,7 +30,7 @@ impl Limits {
     /// Counts a login from `address`; `Err` with the milliseconds to wait when it is over
     /// `per_minute`.
     pub(crate) fn login(&mut self, address: IpAddr, per_minute: u32, now: u64) -> Result<(), u64> {
-        count(&mut self.logins, address, per_minute, now)
+        count(&mut self.logins, key(address), per_minute, now)
     }
 
     /// Counts a mailbox request from `address`, as [`Limits::login`] does.
@@ -38,7 +40,7 @@ impl Limits {
         per_minute: u32,
         now: u64,
     ) -> Result<(), u64> {
-        count(&mut self.mailbox, address, per_minute, now)
+        count(&mut self.mailbox, key(address), per_minute, now)
     }
 
     /// Takes one batch from `device`'s bucket of `burst`, refilled at `per_second`; `Err` with
@@ -50,7 +52,6 @@ impl Limits {
         burst: u32,
         now: u64,
     ) -> Result<(), u64> {
-        const ONE: u64 = 1_000;
         let full = u64::from(burst) * ONE;
         let bucket = self.batches.entry(device).or_insert(Bucket {
             tokens: full,
@@ -68,6 +69,37 @@ impl Limits {
             Err((ONE - bucket.tokens).div_ceil(rate))
         }
     }
+
+    /// Forgets addresses with nothing in the last minute, and buckets full again (a fresh
+    /// bucket starts full), so that the maps hold only what still counts.
+    pub(crate) fn prune(&mut self, per_second: u32, burst: u32, now: u64) {
+        let recent =
+            |times: &mut VecDeque<u64>| times.back().is_some_and(|last| last + MINUTE > now);
+        self.logins.retain(|_, times| recent(times));
+        self.mailbox.retain(|_, times| recent(times));
+        let full = u64::from(burst) * ONE;
+        self.batches.retain(|_, bucket| {
+            let refill = now
+                .saturating_sub(bucket.at)
+                .saturating_mul(u64::from(per_second));
+            bucket.tokens.saturating_add(refill) < full
+        });
+    }
+}
+
+/// A thousandth of a batch is a bucket's unit.
+const ONE: u64 = 1_000;
+
+/// The key an address counts under: an IPv6 address by its /64, an IPv4 address (also one
+/// written as IPv6) whole.
+fn key(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V4(_) => address,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
+            || IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
+            IpAddr::V4,
+        ),
+    }
 }
 
 /// Counts one request of `address` in the minute up to `now`.
@@ -77,8 +109,6 @@ fn count(
     per_minute: u32,
     now: u64,
 ) -> Result<(), u64> {
-    // Forget addresses with nothing in the last minute, so the map does not grow for good.
-    windows.retain(|_, times| times.back().is_some_and(|last| last + MINUTE > now));
     let times = windows.entry(address).or_default();
     while times.front().is_some_and(|first| first + MINUTE <= now) {
         times.pop_front();
@@ -118,5 +148,48 @@ mod tests {
         }
         assert_eq!(limits.batch(device, 50, 500, 0), Err(20));
         limits.batch(device, 50, 500, 20).unwrap();
+    }
+
+    #[test]
+    fn an_ipv6_address_counts_by_its_64_block() {
+        let mut limits = Limits::default();
+        let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let same_block: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let other_block: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        limits.login(first, 1, 0).unwrap();
+        assert!(limits.login(same_block, 1, 0).is_err());
+        limits.login(other_block, 1, 0).unwrap();
+        let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        let v4: IpAddr = "10.0.0.1".parse().unwrap();
+        limits.login(mapped, 1, 0).unwrap();
+        assert!(limits.login(v4, 1, 0).is_err());
+    }
+
+    #[test]
+    fn prune_forgets_what_no_longer_counts() {
+        let mut limits = Limits::default();
+        limits.login(HOME, 10, 0).unwrap();
+        limits.mailbox(HOME, 10, 0).unwrap();
+        limits.batch([1; 32], 50, 500, 0).unwrap();
+        limits.prune(50, 500, 59_999);
+        assert_eq!(
+            (
+                limits.logins.len(),
+                limits.mailbox.len(),
+                limits.batches.len()
+            ),
+            (1, 1, 0),
+            "the bucket refilled in 20 ms"
+        );
+        limits.batch([1; 32], 50, 500, 59_999).unwrap();
+        limits.prune(50, 500, 60_000);
+        assert_eq!(
+            (
+                limits.logins.len(),
+                limits.mailbox.len(),
+                limits.batches.len()
+            ),
+            (0, 0, 1)
+        );
     }
 }

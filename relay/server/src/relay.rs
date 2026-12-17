@@ -48,8 +48,15 @@ pub struct Relay<S, A = Open> {
     pub(crate) access: A,
     pub(crate) connections: BTreeMap<ConnectionId, Connection>,
     /// Each database's device list and what the rules read of it, built from the store when
-    /// first needed, and dropped after a store error so that it is built again.
+    /// first needed, and dropped after a store error so that it is built again. It holds at
+    /// most [`Settings::device_list_cache_bytes`] of entries: the least recently used lists go
+    /// first. The rule the code that reads it keeps: once `database(sync_id)` has returned, the
+    /// list of `sync_id` stays here until the request ends, because loading another list never
+    /// drops the one just read and a request reads no other list after the one it changes;
+    /// that is why `self.databases[..]` after `database(sync_id)` cannot fail.
     pub(crate) databases: HashMap<SyncId, Database>,
+    /// Counts reads of `databases`, to tell which list was used least recently.
+    pub(crate) database_reads: u64,
     pub(crate) limits: Limits,
 }
 
@@ -64,8 +71,9 @@ pub(crate) struct Connection {
     pub(crate) sessions: BTreeMap<SyncId, Session>,
     /// An identity logged in with no sync ids, to find its databases (7.1).
     pub(crate) identity: Option<Fingerprint>,
-    /// The SHA-256 of each token its logins made, to end them 10 minutes after it closes.
-    pub(crate) tokens: Vec<Hash>,
+    /// The SHA-256 of each token its logins made, with when it expires: the connection is
+    /// closed then, and its tokens end 10 minutes after it closes.
+    pub(crate) tokens: Vec<(Hash, u64)>,
     pub(crate) heard: u64,
     pub(crate) last_push: Option<u64>,
     pub(crate) pending_push: BTreeSet<SyncId>,
@@ -147,6 +155,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             access,
             connections: BTreeMap::new(),
             databases: HashMap::new(),
+            database_reads: 0,
             limits: Limits::default(),
         }
     }
@@ -274,7 +283,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
 
     /// Moves time on: sends the `heads` pushes held back by the once-a-second limit, closes
     /// connections silent for 90 seconds and those whose sessions expired (with `goodbye`
-    /// `sessionExpired`), and deletes mailboxes older than 10 minutes.
+    /// `sessionExpired`), deletes expired sessions and mailboxes older than 10 minutes, and
+    /// forgets rate counts that no longer count. The server calls it at [`Relay::wakes_at`],
+    /// and at least once a minute.
     pub fn tick(&mut self, now: u64) -> Vec<Output> {
         let mut out = Vec::new();
         let due: Vec<ConnectionId> = self
@@ -305,14 +316,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         let expired: Vec<ConnectionId> = self
             .connections
             .iter()
-            .filter(|(_, c)| {
-                c.tokens.iter().any(|token| {
-                    // A store error is not an expiry: the next tick reads it again.
-                    self.store
-                        .session(token)
-                        .is_ok_and(|s| s.is_none_or(|s| s.expires <= now))
-                })
-            })
+            .filter(|(_, c)| c.tokens.iter().any(|(_, expires)| *expires <= now))
             .map(|(id, _)| *id)
             .collect();
         for connection in expired {
@@ -324,11 +328,16 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             });
         }
         self.sweep_mailboxes(now);
+        // A failure leaves them for the next tick: an expired session is refused when read.
+        let _ = self.store.delete_sessions_until(now);
+        let settings = &self.settings;
+        self.limits
+            .prune(settings.batches_per_second, settings.batch_burst, now);
         out
     }
 
-    /// When [`Relay::tick`] next has something to do: a push held back, or a connection's 90
-    /// seconds of silence.
+    /// When [`Relay::tick`] next has something to do for a connection: a push held back, its 90
+    /// seconds of silence, or the expiry of one of its sessions.
     #[must_use]
     pub fn wakes_at(&self) -> Option<u64> {
         self.connections
@@ -336,7 +345,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .flat_map(|c| {
                 let push = (!c.pending_push.is_empty())
                     .then(|| c.last_push.map_or(0, |last| last + PUSH_INTERVAL));
-                push.into_iter().chain([c.heard + SILENCE])
+                let expiry = c.tokens.iter().map(|(_, expires)| *expires).min();
+                push.into_iter().chain(expiry).chain([c.heard + SILENCE])
             })
             .min()
     }
@@ -353,11 +363,16 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if let Err(error) = self.store.begin() {
             return Answer::reply(Err(internal(error)));
         }
+        let named = named_databases(&body);
         let mut answer = self.dispatch(connection, body, now, random);
         let failed = matches!(&answer.reply, Err(r) if r.code == ErrorCode::Internal);
         if failed || self.store.commit().is_err() {
             self.store.rollback();
-            self.databases.clear();
+            // What the request may have kept in memory of the lists it read is dropped with
+            // its writes: those lists are read again from the store when next needed.
+            for sync_id in named {
+                self.databases.remove(&sync_id);
+            }
             answer = Answer::reply(Err(Refusal::new(ErrorCode::Internal)));
         }
         answer
@@ -593,8 +608,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     }
 
     /// Makes the sessions of `tokens` end by `until` at the latest.
-    fn end_tokens(&mut self, tokens: &[Hash], until: u64) {
-        for token in tokens {
+    fn end_tokens(&mut self, tokens: &[(Hash, u64)], until: u64) {
+        for (token, _) in tokens {
             if let Ok(Some(mut session)) = self.store.session(token)
                 && session.expires > until
             {
@@ -603,6 +618,24 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 let _ = self.store.put_session(token, session);
             }
         }
+    }
+}
+
+/// The databases a request names: the device lists it may read and change.
+fn named_databases(body: &Body) -> Vec<SyncId> {
+    match body {
+        Body::Login { sync_ids, .. } | Body::GetHeads { sync_ids } => sync_ids.clone(),
+        Body::CreateDatabase { sync_id, .. }
+        | Body::AppendEntries { sync_id, .. }
+        | Body::FetchEntries { sync_id, .. }
+        | Body::FetchGrants { sync_id, .. }
+        | Body::PutBatches { sync_id, .. }
+        | Body::FetchBatches { sync_id, .. }
+        | Body::PutReport { sync_id, .. }
+        | Body::FetchReports { sync_id }
+        | Body::PutSnapshot { sync_id, .. }
+        | Body::FetchSnapshot { sync_id } => vec![*sync_id],
+        _ => Vec::new(),
     }
 }
 

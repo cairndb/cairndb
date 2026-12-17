@@ -2,9 +2,8 @@
 //! their address; how much of one is stored; downloads by range; and `DELETE`, which removes
 //! only snapshot content that its first uploader, while current, asks to drop and that no stored
 //! snapshot header names. The server maps each call to its HTTP request; requests carry the
-//! session's token.
-
-use std::ops::Range;
+//! session's token, and the app's token if the request has one: the app's access hook
+//! ([`Access::blob`]) runs on every call, so that a signed-out user's transfers stop too.
 
 use cairndb_sync::device_list::{Fingerprint, Hash, SyncId};
 use cairndb_sync::protocol::ErrorCode;
@@ -47,12 +46,13 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     pub fn put_blob(
         &mut self,
         token: &[u8; 32],
+        app_token: Option<&[u8]>,
         sync_id: &SyncId,
         address: &Hash,
         upload: BlobUpload<'_>,
         now: u64,
     ) -> Result<u64, ErrorCode> {
-        let uploader = self.blob_device(token, sync_id, now)?;
+        let uploader = self.blob_device(token, app_token, sync_id, now)?;
         // A blob that does not match its address is dropped, and the drop kept: the outer
         // result is the transaction's, the inner one the upload's.
         self.atomically(|relay| {
@@ -134,50 +134,54 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     pub fn blob_length(
         &mut self,
         token: &[u8; 32],
+        app_token: Option<&[u8]>,
         sync_id: &SyncId,
         address: &Hash,
         now: u64,
     ) -> Result<Option<(u64, u64)>, ErrorCode> {
-        self.blob_device(token, sync_id, now)?;
+        self.blob_device(token, app_token, sync_id, now)?;
         let blob = self.store.blob(sync_id, address).map_err(store)?;
         Ok(blob.map(|b| (b.stored, b.size)))
     }
 
-    /// `GET /v1/blobs/{syncId}/{address}` with `Range`: the bytes of `range` of a whole blob,
-    /// at most 4 MiB of it at a time (a shorter answer than the range asks for; the client
-    /// asks again for the rest).
+    /// `GET /v1/blobs/{syncId}/{address}`: the bytes of a whole blob from `start` to `end`
+    /// (exclusive; the blob's end when `None` or past it), at least one, at most 4 MiB of them at a time (a shorter
+    /// answer than asked for; the client asks again for the rest), with the blob's size.
     ///
     /// # Errors
     ///
     /// As [`Relay::put_blob`] for the token; `blobNotFound` when the blob is not all there;
-    /// `malformed` for a range outside it; `internal`.
+    /// `malformed` for a range with no byte of it; `internal`.
     pub fn get_blob(
         &mut self,
         token: &[u8; 32],
+        app_token: Option<&[u8]>,
         sync_id: &SyncId,
         address: &Hash,
-        range: Range<u64>,
+        (start, end): (u64, Option<u64>),
         now: u64,
-    ) -> Result<Vec<u8>, ErrorCode> {
-        self.blob_device(token, sync_id, now)?;
+    ) -> Result<(Vec<u8>, u64), ErrorCode> {
+        self.blob_device(token, app_token, sync_id, now)?;
         let info = self
             .store
             .blob(sync_id, address)
             .map_err(store)?
             .filter(BlobInfo::is_complete)
             .ok_or(ErrorCode::BlobNotFound)?;
-        let length = range
-            .end
-            .checked_sub(range.start)
-            .ok_or(ErrorCode::Malformed)?;
-        if range.end > info.size {
+        // A range past the end is cut at it (RFC 9110 section 14.1.2); one that starts at or
+        // after the end has no byte to give, unless the blob is empty.
+        let end = end.map_or(info.size, |end| end.min(info.size));
+        let length = end.checked_sub(start).ok_or(ErrorCode::Malformed)?;
+        if length == 0 && info.size > 0 {
             return Err(ErrorCode::Malformed);
         }
         let length = length.min(MAX_BLOB_READ as u64);
         let length = usize::try_from(length).map_err(|_| ErrorCode::Malformed)?;
-        self.store
-            .read_blob(sync_id, address, range.start, length)
-            .map_err(store)
+        let bytes = self
+            .store
+            .read_blob(sync_id, address, start, length)
+            .map_err(store)?;
+        Ok((bytes, info.size))
     }
 
     /// `DELETE /v1/blobs/{syncId}/{address}`: deletes snapshot content that the session's
@@ -192,11 +196,12 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     pub fn delete_blob(
         &mut self,
         token: &[u8; 32],
+        app_token: Option<&[u8]>,
         sync_id: &SyncId,
         address: &Hash,
         now: u64,
     ) -> Result<(), ErrorCode> {
-        let device = self.blob_device(token, sync_id, now)?;
+        let device = self.blob_device(token, app_token, sync_id, now)?;
         self.atomically(|relay| {
             let blob = relay
                 .store
@@ -217,10 +222,12 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         })
     }
 
-    /// The current device whose session `token` opened `sync_id`.
+    /// The current device whose session `token` opened `sync_id`, if the app's access hook lets
+    /// it through.
     fn blob_device(
         &mut self,
         token: &[u8; 32],
+        app_token: Option<&[u8]>,
         sync_id: &SyncId,
         now: u64,
     ) -> Result<Fingerprint, ErrorCode> {
@@ -234,6 +241,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .signers
             .get(sync_id)
             .ok_or(ErrorCode::Unauthenticated)?;
+        if !self.access.blob(app_token, &device, sync_id) {
+            return Err(ErrorCode::Unauthenticated);
+        }
         let current = self
             .database(sync_id)
             .map_err(|r| r.code)?

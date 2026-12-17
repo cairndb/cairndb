@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "relay/server"]
+members = ["crates/*", "relay/server", "relay/server/program"]
 
 [workspace.package]
 version = "0.1.0-alpha.1"
@@ -65,6 +65,17 @@ js-sys = "=0.3.106"
 sqlite-wasm-rs = { version = "=0.6.3", default-features = false }
 sqlite-wasm-vfs = { version = "=0.3.0", default-features = false }
 rsqlite-vfs = "=0.2.0"
+# The relay's program (relay/server/program): an async runtime, HTTP and WebSocket (axum on
+# hyper and tungstenite; hyper directly for its header read timeout), reading request bodies a
+# part at a time, and the bearer token's base64url.
+tokio = { version = "=1.54.1", default-features = false }
+axum = { version = "=0.8.9", default-features = false }
+hyper = { version = "=1.13.0", default-features = false }
+hyper-util = { version = "=0.1.21", default-features = false }
+tower-service = "=0.3.3"
+http-body-util = "=0.1.5"
+base64 = { version = "=0.22.1", default-features = false, features = ["alloc"] }
+tungstenite = { version = "=0.29.0", default-features = false }
 # Benchmarks (crates/cairndb/benches), without plots: the reports are text.
 criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
 

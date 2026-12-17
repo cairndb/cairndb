@@ -62,6 +62,13 @@ A relay serves one origin (scheme, host and port), for example `https://relay.ex
 
 `{syncId}` and `{address}` are lower-case hexadecimal. Blob requests carry the session token as `Authorization: Bearer` followed by the token in unpadded base64url ([RFC 4648 section 5](https://www.rfc-editor.org/rfc/rfc4648#section-5)). The relay MUST check that the SHA-256 of an uploaded blob equals its address, else `addressMismatch`, and that the session holds the database.
 
+Blob answers:
+
+- `PUT` sends the bytes from the offset that `Content-Range: bytes {first}-{last}/{size}` gives, or the whole blob from 0 with `Content-Length` and no `Content-Range`; one of the two is required. It answers 200 once the blob is whole, and 202 while bytes are missing.
+- `HEAD` answers 404 when the relay holds none of the blob. Otherwise it answers 200 with the blob's size as `Content-Length`, and the bytes stored as `Content-Range: bytes 0-{last}/{size}` (`bytes */{size}` when none is stored yet).
+- `GET` takes an optional `Range` of one span (`bytes={first}-{last}` or `bytes={first}-`; a span past the end is cut at it) and may answer fewer bytes than asked, at least one: 206 with `Content-Range` saying which, and the device asks again for the rest. Without `Range`, a blob that fits in one answer comes with 200.
+- A refused request answers with the `error` message of section 13 as its body (`application/cbor`) and an HTTP status: 400 `malformed` (also for a path or a `Range` that cannot be read), 401 `unauthenticated`, 403 `deviceRemoved` or `notDevice`, 404 `blobNotFound` or `unknownDatabase`, 409 `conflict`, 413 `tooLarge`, 416 `malformed` for a range that starts at or after the end of a blob that is not empty (an empty blob answers 200 with no bytes), 422 `addressMismatch`, 429 `rateLimited`, 507 `quotaExceeded`, and 500 for anything else. A bare 404 with no body is a version the relay does not serve.
+
 The relay records the device that uploaded a blob first; a later upload of the same address does not change it. It makes the checks of a `DELETE` and the deletion in one transaction with `putSnapshot`'s check that the blob is stored (8.4), so no header becomes current for a blob being deleted. A device sends `DELETE` only for the content of a snapshot it drops (8.4, "Upload"). The relay MUST delete only a blob that was uploaded as snapshot content: an upload says whether it is snapshot content (`?snapshot=1`), the relay records that with the first uploader, and it answers 409 to a `DELETE` of any other blob, so attachments and any other blob are never deleted this way. A device that took new keys (7.9) can no longer delete what it uploaded before; that content stays until the operator removes it.
 
 The protocol version is the `/v1/` in the path. A relay that does not serve a version answers HTTP 404; a device then reports `unsupportedVersion` (section 13). A new version may change any message; sealed batches, grants and entries keep their own formats and suite ids.
@@ -270,7 +277,7 @@ Two epoch entries can start the same epoch number on two branches of a fork. Bat
 
 The relay runs the checks of 6.2 and computes the state of the set it holds. In addition it refuses, with `deviceRemoved`, an entry signed by a device that is not current in the state of everything it already holds, even if the entry was authorised in its own state: a device that was removed meanwhile gets no more entries in. Entries signed by the identity are never refused for this.
 
-**The race window.** Two devices can remove each other at nearly the same time, each before it learns of the other's removal. So that whichever reaches the relay first does not simply win (removals add up, 6.4), the relay accepts a `removeDevice` from a device it removed less than the **race window** ago (10 minutes by default, an operator setting), if the entry is authorised in its own state. For that window, a removed device may still log in to that database and may send only `appendEntries` with such entries. Outside the window, the rules of 6.4 matter only when entries reach devices by other paths (a relay that does not refuse, the developer's own storage, or direct sync in phase 3).
+**The race window.** Two devices can remove each other at nearly the same time, each before it learns of the other's removal. So that whichever reaches the relay first does not simply win (removals add up, 6.4), the relay accepts a `removeDevice` from a device it removed less than the **race window** ago (10 minutes by default; an operator setting of at most 1 hour), if the entry is authorised in its own state. For that window, a removed device may still log in to that database and may send only `appendEntries` with such entries. Outside the window, the rules of 6.4 matter only when entries reach devices by other paths (a relay that does not refuse, the developer's own storage, or direct sync in phase 3).
 
 After it stores a removal, the relay refuses logins of the removed devices (except as above), and refuses their batches above the cut-off with `beyondCutoff`. It keeps those it already holds, because a reset may restate the cut-off; they count against the quota, and the operator MAY delete them after 90 days. After it stores a `reset`, it does the same for the devices the reset removes, and lets devices the reset keeps log in again.
 
@@ -514,7 +521,7 @@ Each side commits before it sees the other's random value, so a relay in the mid
 
 - `mailboxPut` and `mailboxGet` need no login. A slot can be written once; a second put with other bytes gets `slotTaken`, one with the same bytes `ok`. `mailboxGet` of an empty slot returns null.
 - A mailbox exists from its first put for 10 minutes, then the relay deletes it. Bodies are at most 16 KiB.
-- The relay limits mailbox requests per IP address (section 14), and keeps no other record of them.
+- The relay limits mailbox requests per IP address, an IPv6 address by its /64 (section 14), and keeps no other record of them.
 
 Vectors: `pairing-001` (scanned) and `pairing-002` (typed).
 
@@ -690,9 +697,9 @@ These limits stop memory exhaustion and abuse. A relay MAY set lower ones for up
 | A report | 64 KiB |
 | A snapshot header | 64 KiB; a device refuses a larger one with `tooLarge` |
 | A mailbox slot | 16 KiB; 10 minutes |
-| Requests waiting for replies on one connection | 32; more get `rateLimited` |
-| Logins | 10 a minute per IP address |
-| Mailbox requests | 60 a minute per IP address |
+| Requests waiting for replies on one connection | 32; past that the relay either answers each further one `rateLimited` or reads no more from the connection until it has answered one |
+| Logins | 10 a minute per IP address; an IPv6 address counts by its /64 |
+| Mailbox requests | 60 a minute per IP address; an IPv6 address counts by its /64 |
 | Batches stored | 50 a second per device, bursts of 500 |
 | Blobs | as the attachments spec sets; snapshots up to the operator's quota |
 | A retry time in `goodbye` or an error | at most 24 hours; a device treats a larger value as 24 hours |

@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::rc::Rc;
 
 use cairndb_crypto::{Key, PrivateKeys, RandomSource, Seeds, make_grant};
-use cairndb_relay::{BlobUpload, MemoryStore, Output, Relay, Settings};
+use cairndb_relay::{BlobUpload, MemoryStore, Output, Relay, RelayStore, Settings};
 use cairndb_sync::batch::Header;
 use cairndb_sync::device_list::{Body as EntryBody, Entry, Fingerprint, KeyBytes, Kind, device_id};
 use cairndb_sync::protocol::{
@@ -462,16 +462,18 @@ fn only_the_first_uploader_deletes_its_snapshot_content() {
     assert_eq!(
         world
             .relay
-            .put_blob(&a_token, &SYNC_ID, &address, upload(true), now),
+            .put_blob(&a_token, None, &SYNC_ID, &address, upload(true), now),
         Ok(content.len() as u64)
     );
     // B uploads the same bytes again: A stays the first uploader.
     world
         .relay
-        .put_blob(&b_token, &SYNC_ID, &address, upload(false), now)
+        .put_blob(&b_token, None, &SYNC_ID, &address, upload(false), now)
         .unwrap();
     assert_eq!(
-        world.relay.delete_blob(&b_token, &SYNC_ID, &address, now),
+        world
+            .relay
+            .delete_blob(&b_token, None, &SYNC_ID, &address, now),
         Err(ErrorCode::Conflict)
     );
     // An attachment, not snapshot content, is never deleted this way, even by its uploader.
@@ -485,12 +487,12 @@ fn only_the_first_uploader_deletes_its_snapshot_content() {
     };
     world
         .relay
-        .put_blob(&a_token, &SYNC_ID, &other_address, attachment, now)
+        .put_blob(&a_token, None, &SYNC_ID, &other_address, attachment, now)
         .unwrap();
     assert_eq!(
         world
             .relay
-            .delete_blob(&a_token, &SYNC_ID, &other_address, now),
+            .delete_blob(&a_token, None, &SYNC_ID, &other_address, now),
         Err(ErrorCode::Conflict)
     );
     // Bytes that are not their address are refused and dropped.
@@ -503,20 +505,26 @@ fn only_the_first_uploader_deletes_its_snapshot_content() {
     assert_eq!(
         world
             .relay
-            .put_blob(&a_token, &SYNC_ID, &[0; 32], wrong, now),
+            .put_blob(&a_token, None, &SYNC_ID, &[0; 32], wrong, now),
         Err(ErrorCode::AddressMismatch)
     );
     assert_eq!(
-        world.relay.blob_length(&a_token, &SYNC_ID, &[0; 32], now),
+        world
+            .relay
+            .blob_length(&a_token, None, &SYNC_ID, &[0; 32], now),
         Ok(None)
     );
     // A forged token gets nothing; A's own delete works.
     assert_eq!(
-        world.relay.delete_blob(&[3; 32], &SYNC_ID, &address, now),
+        world
+            .relay
+            .delete_blob(&[3; 32], None, &SYNC_ID, &address, now),
         Err(ErrorCode::Unauthenticated)
     );
     assert_eq!(
-        world.relay.delete_blob(&a_token, &SYNC_ID, &address, now),
+        world
+            .relay
+            .delete_blob(&a_token, None, &SYNC_ID, &address, now),
         Ok(())
     );
 }
@@ -691,30 +699,32 @@ fn a_refused_upload_stores_nothing_and_parts_cannot_pass_the_quota() {
     assert_eq!(
         world
             .relay
-            .put_blob(&token, &SYNC_ID, &[1; 32], part(1, 9_000, b"x"), now),
+            .put_blob(&token, None, &SYNC_ID, &[1; 32], part(1, 9_000, b"x"), now),
         Err(ErrorCode::Malformed)
     );
     assert_eq!(
-        world.relay.blob_length(&token, &SYNC_ID, &[1; 32], now),
+        world
+            .relay
+            .blob_length(&token, None, &SYNC_ID, &[1; 32], now),
         Ok(None)
     );
     assert_eq!(
         world
             .relay
-            .put_blob(&token, &SYNC_ID, &[1; 32], part(0, 15_001, b"x"), now),
+            .put_blob(&token, None, &SYNC_ID, &[1; 32], part(0, 15_001, b"x"), now),
         Err(ErrorCode::TooLarge)
     );
     // A blob counts at its full size from its first part.
     assert_eq!(
         world
             .relay
-            .put_blob(&token, &SYNC_ID, &[1; 32], part(0, 9_000, b"x"), now),
+            .put_blob(&token, None, &SYNC_ID, &[1; 32], part(0, 9_000, b"x"), now),
         Ok(1)
     );
     assert_eq!(
         world
             .relay
-            .put_blob(&token, &SYNC_ID, &[2; 32], part(0, 9_000, b"x"), now),
+            .put_blob(&token, None, &SYNC_ID, &[2; 32], part(0, 9_000, b"x"), now),
         Err(ErrorCode::QuotaExceeded)
     );
 }
@@ -753,7 +763,49 @@ fn a_sign_out_ends_sessions_and_heads_need_one() {
     assert_eq!(
         world
             .relay
-            .blob_length(&token, &SYNC_ID, &[1; 32], world.now + 1),
+            .blob_length(&token, None, &SYNC_ID, &[1; 32], world.now + 1),
         Err(ErrorCode::Unauthenticated)
     );
+}
+
+#[test]
+fn a_session_ends_at_its_expiry_and_is_swept() {
+    const DAY: u64 = 24 * 60 * 60 * 1_000;
+    let mut world = World::new();
+    let token = world.token(A);
+    let hash: [u8; 32] = Sha256::digest(token).into();
+    let expires = world.now + DAY;
+    // Pings keep A and B open until their sessions expire; X, silent, is closed.
+    while world.now + 60_000 < expires {
+        world.now += 60_000;
+        world.request(A, Body::Ping);
+        world.request(B, Body::Ping);
+        world.relay.tick(world.now);
+    }
+    assert_eq!(world.relay.wakes_at(), Some(expires));
+    let out = world.relay.tick(expires);
+    for connection in [A, B] {
+        assert!(out.contains(&Output::Close {
+            connection,
+            code: 1000
+        }));
+    }
+    assert_eq!(world.relay.store().session(&hash).unwrap(), None, "swept");
+}
+
+#[test]
+fn a_device_list_cache_of_no_bytes_still_answers() {
+    let mut world = World::with(Settings {
+        device_list_cache_bytes: 0,
+        ..Settings::new(ORIGIN)
+    });
+    let Body::Heads { databases } = world.request(
+        B,
+        Body::GetHeads {
+            sync_ids: vec![SYNC_ID],
+        },
+    ) else {
+        panic!("heads")
+    };
+    assert_eq!(databases.len(), 1);
 }

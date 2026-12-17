@@ -1,0 +1,38 @@
+[package]
+name = "cairndb-relay-server"
+description = "CairnDB's relay as a program: the relay's logic served over HTTP and WebSocket, with its store in SQLite."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cairndb-relay"
+path = "src/main.rs"
+
+[dependencies]
+cairndb-crypto = { workspace = true, features = ["os-random"] }
+cairndb-relay.workspace = true
+cairndb-sync.workspace = true
+rusqlite = { workspace = true, features = ["bundled", "fallible_uint"] }
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "time", "sync"] }
+axum = { workspace = true, features = ["http1", "tokio", "ws"] }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tower-service.workspace = true
+tungstenite.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+cairndb-core = { workspace = true, features = ["test-platform"] }
+serde_json.workspace = true
+tungstenite = { workspace = true, features = ["handshake"] }
+base64.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,832 @@
+//! [`SqliteStore`]: the relay's store (`spec/sync.md` section 10.1) in one SQLite file.
+//!
+//! - **One owner.** The file is opened in SQLite's exclusive locking mode: one relay process
+//!   holds it, and a second one fails to open it, since the relay keeps each database's device
+//!   list in memory and assumes no one else writes the store.
+//! - **Transactions.** [`RelayStore::begin`] starts an immediate transaction, so each request's
+//!   reads and writes are serialisable. The few writes the relay makes outside a request
+//!   (ending tokens, sweeping sessions and mailboxes) are each their own transaction.
+//! - **Durability.** Write-ahead log with `synchronous = FULL`: once a request's transaction
+//!   is committed, its writes survive a crash or a power loss, so a device never learns that a
+//!   batch was stored that the relay then loses.
+//! - **Format.** The file says it is a relay store (`application_id`) and gives its format
+//!   (`user_version`): another file, or a format this program does not know, is refused.
+//! - **Blobs** are in the same file, in parts as they arrive, so that a blob's checks and its
+//!   deletion are in the same transactions as the rest.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use cairndb_relay::{BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry};
+use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+
+/// The relay's store in a SQLite file.
+pub(crate) struct SqliteStore {
+    db: Connection,
+}
+
+/// What SQLite's `application_id` holds in a relay store: "CDBR".
+const APPLICATION_ID: i64 = 0x4344_4252;
+/// The store's format, in `user_version`. A later format comes with its upgrade from this one.
+const FORMAT: i64 = 1;
+
+/// The tables. Ids, fingerprints and hashes are blobs of their bytes; times are milliseconds
+/// since the Unix epoch.
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS databases (
+    sync_id BLOB PRIMARY KEY,
+    identity BLOB NOT NULL,
+    created INTEGER NOT NULL,
+    admission BLOB,
+    report_count INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS databases_by_identity ON databases (identity);
+CREATE INDEX IF NOT EXISTS databases_by_admission ON databases (admission);
+CREATE TABLE IF NOT EXISTS entries (
+    sync_id BLOB NOT NULL,
+    seq INTEGER NOT NULL,
+    bytes BLOB NOT NULL,
+    stored INTEGER NOT NULL,
+    PRIMARY KEY (sync_id, seq)
+);
+CREATE TABLE IF NOT EXISTS grants (
+    sync_id BLOB NOT NULL,
+    seq INTEGER NOT NULL,
+    recipient BLOB NOT NULL,
+    hash BLOB NOT NULL,
+    bytes BLOB NOT NULL,
+    PRIMARY KEY (sync_id, seq),
+    UNIQUE (sync_id, hash)
+);
+CREATE TABLE IF NOT EXISTS batches (
+    sync_id BLOB NOT NULL,
+    device_id BLOB NOT NULL,
+    number INTEGER NOT NULL,
+    bytes BLOB NOT NULL,
+    PRIMARY KEY (sync_id, device_id, number)
+);
+CREATE TABLE IF NOT EXISTS deleted (
+    sync_id BLOB NOT NULL,
+    device_id BLOB NOT NULL,
+    number INTEGER NOT NULL,
+    PRIMARY KEY (sync_id, device_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS reports (
+    sync_id BLOB NOT NULL,
+    device BLOB NOT NULL,
+    sequence INTEGER NOT NULL,
+    bytes BLOB NOT NULL,
+    PRIMARY KEY (sync_id, device)
+);
+CREATE TABLE IF NOT EXISTS snapshots (
+    sync_id BLOB NOT NULL,
+    seq INTEGER NOT NULL,
+    header BLOB NOT NULL,
+    replaced INTEGER,
+    PRIMARY KEY (sync_id, seq)
+);
+CREATE TABLE IF NOT EXISTS blobs (
+    sync_id BLOB NOT NULL,
+    address BLOB NOT NULL,
+    size INTEGER NOT NULL,
+    stored INTEGER NOT NULL,
+    uploader BLOB NOT NULL,
+    snapshot INTEGER NOT NULL,
+    PRIMARY KEY (sync_id, address)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS blob_parts (
+    sync_id BLOB NOT NULL,
+    address BLOB NOT NULL,
+    start INTEGER NOT NULL,
+    bytes BLOB NOT NULL,
+    PRIMARY KEY (sync_id, address, start)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash BLOB PRIMARY KEY,
+    signers BLOB NOT NULL,
+    identity INTEGER NOT NULL,
+    expires INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sessions_by_expiry ON sessions (expires);
+CREATE TABLE IF NOT EXISTS mailboxes (
+    mailbox BLOB PRIMARY KEY,
+    created INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mailboxes_by_creation ON mailboxes (created);
+CREATE TABLE IF NOT EXISTS mailbox_slots (
+    mailbox BLOB NOT NULL,
+    slot INTEGER NOT NULL,
+    body BLOB NOT NULL,
+    PRIMARY KEY (mailbox, slot)
+) WITHOUT ROWID;
+";
+
+impl SqliteStore {
+    /// Opens the store at `path`, creating it if there is none, and takes it for this process.
+    ///
+    /// # Errors
+    ///
+    /// SQLite's error: the file cannot be opened or created, or another process holds it.
+    pub(crate) fn open(path: &Path) -> rusqlite::Result<Self> {
+        let db = Connection::open(path)?;
+        // Another process holding the store is an error at once, not after a wait.
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        Self::prepare(db)
+    }
+
+    /// A store in memory, gone with the process.
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> rusqlite::Result<Self> {
+        Self::prepare(Connection::open_in_memory()?)
+    }
+
+    fn prepare(db: Connection) -> rusqlite::Result<Self> {
+        db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+        db.pragma_update(None, "foreign_keys", "OFF")?;
+        // Taking the write lock now makes a second process fail here, not at its first write.
+        db.execute_batch("BEGIN IMMEDIATE;")?;
+        let result = Self::create_or_check(&db);
+        db.execute_batch(if result.is_ok() {
+            "COMMIT;"
+        } else {
+            "ROLLBACK;"
+        })?;
+        result?;
+        // Only once the file is known to be a relay store: the journal mode stays in the file.
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        // The write-ahead log is cut back to 64 MiB after each checkpoint.
+        db.pragma_update(None, "journal_size_limit", 64_i64 << 20)?;
+        Ok(Self { db })
+    }
+
+    /// Creates the tables in an empty file, or checks that the file is a relay store of a
+    /// format this program reads: another file, or a newer format, is refused untouched.
+    fn create_or_check(db: &Connection) -> rusqlite::Result<()> {
+        let application: i64 = db.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let tables: i64 =
+            db.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))?;
+        if application == 0 && version == 0 && tables == 0 {
+            db.execute_batch(SCHEMA)?;
+            db.pragma_update(None, "application_id", APPLICATION_ID)?;
+            db.pragma_update(None, "user_version", FORMAT)?;
+            return Ok(());
+        }
+        if application != APPLICATION_ID || version != FORMAT {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "not a relay store of format {FORMAT} (application id {application}, version {version})"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl RelayStore for SqliteStore {
+    type Error = rusqlite::Error;
+
+    fn begin(&mut self) -> rusqlite::Result<()> {
+        self.db.execute_batch("BEGIN IMMEDIATE")
+    }
+
+    fn commit(&mut self) -> rusqlite::Result<()> {
+        self.db.execute_batch("COMMIT")
+    }
+
+    fn rollback(&mut self) {
+        // A failed rollback leaves no transaction open: SQLite rolls back by itself then.
+        let _ = self.db.execute_batch("ROLLBACK");
+    }
+
+    fn database(&self, sync_id: &SyncId) -> rusqlite::Result<Option<DatabaseRecord>> {
+        self.db
+            .prepare_cached(
+                "SELECT identity, created, admission FROM databases WHERE sync_id = ?1",
+            )?
+            .query_row([sync_id], |row| {
+                Ok(DatabaseRecord {
+                    sync_id: *sync_id,
+                    identity: row.get(0)?,
+                    created: row.get(1)?,
+                    admission: row.get(2)?,
+                })
+            })
+            .optional()
+    }
+
+    fn databases_of(&self, identity: &Fingerprint) -> rusqlite::Result<Vec<SyncId>> {
+        let mut query = self
+            .db
+            .prepare_cached("SELECT sync_id FROM databases WHERE identity = ?1 ORDER BY sync_id")?;
+        let rows = query.query_map([identity], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    fn admitted(&self, admission: &Hash) -> rusqlite::Result<u64> {
+        self.db
+            .prepare_cached("SELECT COUNT(*) FROM databases WHERE admission = ?1")?
+            .query_row([admission], |row| row.get(0))
+    }
+
+    fn put_database(&mut self, record: DatabaseRecord) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO databases (sync_id, identity, created, admission)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![
+                record.sync_id,
+                record.identity,
+                record.created,
+                record.admission
+            ])?;
+        Ok(())
+    }
+
+    fn entries(&self, sync_id: &SyncId) -> rusqlite::Result<Vec<StoredEntry>> {
+        let mut query = self
+            .db
+            .prepare_cached("SELECT bytes, stored FROM entries WHERE sync_id = ?1 ORDER BY seq")?;
+        let rows = query.query_map([sync_id], |row| {
+            Ok(StoredEntry {
+                bytes: row.get(0)?,
+                stored: row.get(1)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    fn put_entry(&mut self, sync_id: &SyncId, entry: StoredEntry) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO entries (sync_id, seq, bytes, stored)
+                 SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3 FROM entries WHERE sync_id = ?1",
+            )?
+            .execute(params![sync_id, entry.bytes, entry.stored])?;
+        Ok(())
+    }
+
+    fn grants(&self, sync_id: &SyncId, recipient: &Fingerprint) -> rusqlite::Result<Vec<Vec<u8>>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT bytes FROM grants WHERE sync_id = ?1 AND recipient = ?2 ORDER BY seq",
+        )?;
+        let rows = query.query_map(params![sync_id, recipient], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    fn put_grant(
+        &mut self,
+        sync_id: &SyncId,
+        recipient: &Fingerprint,
+        grant: &[u8],
+    ) -> rusqlite::Result<bool> {
+        let hash: Hash = Sha256::digest(grant).into();
+        let added = self
+            .db
+            .prepare_cached(
+                "INSERT OR IGNORE INTO grants (sync_id, seq, recipient, hash, bytes)
+                 SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4 FROM grants WHERE sync_id = ?1",
+            )?
+            .execute(params![sync_id, recipient, hash, grant])?;
+        Ok(added == 1)
+    }
+
+    fn batch(
+        &self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+    ) -> rusqlite::Result<Option<Vec<u8>>> {
+        // No batch is stored above `i64::MAX`: the relay takes numbers one after another.
+        let Ok(number) = i64::try_from(number) else {
+            return Ok(None);
+        };
+        self.db
+            .prepare_cached(
+                "SELECT bytes FROM batches WHERE sync_id = ?1 AND device_id = ?2 AND number = ?3",
+            )?
+            .query_row(params![sync_id, device_id, number], |row| row.get(0))
+            .optional()
+    }
+
+    fn batches_from(
+        &self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        from: u64,
+        count: usize,
+    ) -> rusqlite::Result<Vec<Vec<u8>>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT bytes FROM batches WHERE sync_id = ?1 AND device_id = ?2 AND number >= ?3
+             ORDER BY number LIMIT ?4",
+        )?;
+        let Ok(from) = i64::try_from(from) else {
+            return Ok(Vec::new());
+        };
+        let limit = i64::try_from(count).unwrap_or(i64::MAX);
+        let rows = query.query_map(params![sync_id, device_id, from, limit], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    fn batch_heads(&self, sync_id: &SyncId) -> rusqlite::Result<BTreeMap<DeviceId, u64>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT device_id, MAX(number) FROM batches WHERE sync_id = ?1 GROUP BY device_id",
+        )?;
+        let rows = query.query_map([sync_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
+    fn deleted(&self, sync_id: &SyncId) -> rusqlite::Result<BTreeMap<DeviceId, u64>> {
+        let mut query = self
+            .db
+            .prepare_cached("SELECT device_id, number FROM deleted WHERE sync_id = ?1")?;
+        let rows = query.query_map([sync_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
+    fn put_batch(
+        &mut self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+        batch: &[u8],
+    ) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO batches (sync_id, device_id, number, bytes)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![sync_id, device_id, number, batch])?;
+        Ok(())
+    }
+
+    fn used(&self, sync_id: &SyncId) -> rusqlite::Result<u64> {
+        // `length` of a blob column reads its size, not its bytes.
+        self.db
+            .prepare_cached(
+                "SELECT
+                   (SELECT COALESCE(SUM(length(bytes)), 0) FROM batches WHERE sync_id = ?1)
+                 + (SELECT COALESCE(SUM(length(bytes)), 0) FROM reports WHERE sync_id = ?1)
+                 + (SELECT COALESCE(SUM(length(header)), 0) FROM snapshots WHERE sync_id = ?1)
+                 + (SELECT COALESCE(SUM(length(bytes)), 0) FROM grants WHERE sync_id = ?1)
+                 + (SELECT COALESCE(SUM(size), 0) FROM blobs WHERE sync_id = ?1)",
+            )?
+            .query_row([sync_id], |row| row.get(0))
+    }
+
+    fn reports(&self, sync_id: &SyncId) -> rusqlite::Result<Reports> {
+        let mut query = self
+            .db
+            .prepare_cached("SELECT device, sequence, bytes FROM reports WHERE sync_id = ?1")?;
+        let rows = query.query_map([sync_id], |row| {
+            Ok((row.get(0)?, (number(row.get(1)?), row.get(2)?)))
+        })?;
+        rows.collect()
+    }
+
+    fn report_count(&self, sync_id: &SyncId) -> rusqlite::Result<u64> {
+        self.db
+            .prepare_cached("SELECT report_count FROM databases WHERE sync_id = ?1")?
+            .query_row([sync_id], |row| row.get(0))
+            .optional()
+            .map(Option::unwrap_or_default)
+    }
+
+    fn put_report(
+        &mut self,
+        sync_id: &SyncId,
+        device: &Fingerprint,
+        sequence: u64,
+        report: &[u8],
+    ) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO reports (sync_id, device, sequence, bytes)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![sync_id, device, bits(sequence), report])?;
+        self.db
+            .prepare_cached(
+                "UPDATE databases SET report_count = report_count + 1 WHERE sync_id = ?1",
+            )?
+            .execute([sync_id])?;
+        Ok(())
+    }
+
+    fn snapshot(&self, sync_id: &SyncId) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.db
+            .prepare_cached("SELECT header FROM snapshots WHERE sync_id = ?1 AND replaced IS NULL")?
+            .query_row([sync_id], |row| row.get(0))
+            .optional()
+    }
+
+    fn snapshot_headers(&self, sync_id: &SyncId) -> rusqlite::Result<Vec<Vec<u8>>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT header FROM snapshots WHERE sync_id = ?1
+             ORDER BY replaced IS NOT NULL, seq",
+        )?;
+        let rows = query.query_map([sync_id], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    fn set_snapshot(
+        &mut self,
+        sync_id: &SyncId,
+        header: Option<&[u8]>,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "UPDATE snapshots SET replaced = ?2 WHERE sync_id = ?1 AND replaced IS NULL",
+            )?
+            .execute(params![sync_id, now])?;
+        if let Some(header) = header {
+            self.db
+                .prepare_cached(
+                    "INSERT INTO snapshots (sync_id, seq, header, replaced)
+                     SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, NULL
+                     FROM snapshots WHERE sync_id = ?1",
+                )?
+                .execute(params![sync_id, header])?;
+        }
+        Ok(())
+    }
+
+    fn blob(&self, sync_id: &SyncId, address: &Hash) -> rusqlite::Result<Option<BlobInfo>> {
+        self.db
+            .prepare_cached(
+                "SELECT stored, size, uploader, snapshot FROM blobs
+                 WHERE sync_id = ?1 AND address = ?2",
+            )?
+            .query_row(params![sync_id, address], |row| {
+                Ok(BlobInfo {
+                    stored: row.get(0)?,
+                    size: row.get(1)?,
+                    uploader: row.get(2)?,
+                    snapshot: row.get(3)?,
+                })
+            })
+            .optional()
+    }
+
+    fn create_blob(
+        &mut self,
+        sync_id: &SyncId,
+        address: &Hash,
+        info: BlobInfo,
+    ) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO blobs (sync_id, address, size, stored, uploader, snapshot)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+            )?
+            .execute(params![
+                sync_id,
+                address,
+                info.size,
+                info.uploader,
+                info.snapshot
+            ])?;
+        Ok(())
+    }
+
+    fn append_blob(
+        &mut self,
+        sync_id: &SyncId,
+        address: &Hash,
+        bytes: &[u8],
+    ) -> rusqlite::Result<()> {
+        let Some(info) = self.blob(sync_id, address)? else {
+            return Ok(());
+        };
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.db
+            .prepare_cached(
+                "INSERT INTO blob_parts (sync_id, address, start, bytes) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![sync_id, address, info.stored, bytes])?;
+        self.db
+            .prepare_cached("UPDATE blobs SET stored = ?3 WHERE sync_id = ?1 AND address = ?2")?
+            .execute(params![sync_id, address, info.stored + bytes.len() as u64])?;
+        Ok(())
+    }
+
+    fn read_blob(
+        &self,
+        sync_id: &SyncId,
+        address: &Hash,
+        start: u64,
+        length: usize,
+    ) -> rusqlite::Result<Vec<u8>> {
+        let end = start.saturating_add(length as u64);
+        // The parts that overlap [start, end): the one that holds `start`, and those after it.
+        let mut query = self.db.prepare_cached(
+            "SELECT start, bytes FROM blob_parts
+             WHERE sync_id = ?1 AND address = ?2 AND start < ?4
+               AND start + length(bytes) > ?3
+             ORDER BY start",
+        )?;
+        let mut rows = query.query(params![sync_id, address, start, end])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let at: u64 = row.get(0)?;
+            let bytes: Vec<u8> = row.get(1)?;
+            let from = usize::try_from(start.saturating_sub(at)).unwrap_or(usize::MAX);
+            let to = usize::try_from(end - at)
+                .unwrap_or(usize::MAX)
+                .min(bytes.len());
+            if from < to {
+                out.extend_from_slice(&bytes[from..to]);
+            }
+        }
+        Ok(out)
+    }
+
+    fn delete_blob(&mut self, sync_id: &SyncId, address: &Hash) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached("DELETE FROM blob_parts WHERE sync_id = ?1 AND address = ?2")?
+            .execute(params![sync_id, address])?;
+        self.db
+            .prepare_cached("DELETE FROM blobs WHERE sync_id = ?1 AND address = ?2")?
+            .execute(params![sync_id, address])?;
+        Ok(())
+    }
+
+    fn session(&self, token_hash: &Hash) -> rusqlite::Result<Option<SessionRecord>> {
+        self.db
+            .prepare_cached(
+                "SELECT signers, identity, expires FROM sessions WHERE token_hash = ?1",
+            )?
+            .query_row([token_hash], |row| {
+                let signers: Vec<u8> = row.get(0)?;
+                Ok(SessionRecord {
+                    signers: decode_signers(&signers),
+                    identity: row.get(1)?,
+                    expires: row.get(2)?,
+                })
+            })
+            .optional()
+    }
+
+    fn put_session(&mut self, token_hash: &Hash, session: SessionRecord) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO sessions (token_hash, signers, identity, expires)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![
+                token_hash,
+                encode_signers(&session.signers),
+                session.identity,
+                session.expires
+            ])?;
+        Ok(())
+    }
+
+    fn delete_sessions_until(&mut self, time: u64) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached("DELETE FROM sessions WHERE expires <= ?1")?
+            .execute([time])?;
+        Ok(())
+    }
+
+    fn mailbox_created(&self, mailbox: &[u8; 16]) -> rusqlite::Result<Option<u64>> {
+        self.db
+            .prepare_cached("SELECT created FROM mailboxes WHERE mailbox = ?1")?
+            .query_row([mailbox], |row| row.get(0))
+            .optional()
+    }
+
+    fn mailbox_slot(&self, mailbox: &[u8; 16], slot: u64) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.db
+            .prepare_cached("SELECT body FROM mailbox_slots WHERE mailbox = ?1 AND slot = ?2")?
+            .query_row(params![mailbox, slot], |row| row.get(0))
+            .optional()
+    }
+
+    fn put_mailbox_slot(
+        &mut self,
+        mailbox: &[u8; 16],
+        slot: u64,
+        body: &[u8],
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached("INSERT OR IGNORE INTO mailboxes (mailbox, created) VALUES (?1, ?2)")?
+            .execute(params![mailbox, now])?;
+        self.db
+            .prepare_cached(
+                "INSERT OR IGNORE INTO mailbox_slots (mailbox, slot, body) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![mailbox, slot, body])?;
+        Ok(())
+    }
+
+    fn delete_mailboxes_until(&mut self, time: u64) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "DELETE FROM mailbox_slots WHERE mailbox IN
+                 (SELECT mailbox FROM mailboxes WHERE created <= ?1)",
+            )?
+            .execute([time])?;
+        self.db
+            .prepare_cached("DELETE FROM mailboxes WHERE created <= ?1")?
+            .execute([time])?;
+        Ok(())
+    }
+}
+
+/// A report's sequence, which the device chooses, as SQLite's signed integer of the same bits:
+/// any `u64` is kept, and only Rust compares them.
+fn bits(value: u64) -> i64 {
+    i64::from_ne_bytes(value.to_ne_bytes())
+}
+
+fn number(stored: i64) -> u64 {
+    u64::from_ne_bytes(stored.to_ne_bytes())
+}
+
+/// A session's signers as stored: each sync id (16 bytes) then its signer (32 bytes).
+fn encode_signers(signers: &BTreeMap<SyncId, Fingerprint>) -> Vec<u8> {
+    signers
+        .iter()
+        .flat_map(|(sync_id, signer)| sync_id.iter().chain(signer).copied())
+        .collect()
+}
+
+fn decode_signers(bytes: &[u8]) -> BTreeMap<SyncId, Fingerprint> {
+    bytes
+        .as_chunks::<48>()
+        .0
+        .iter()
+        .map(|pair| {
+            let (sync_id, signer) = pair.split_at(16);
+            (
+                sync_id.try_into().expect("16 bytes"),
+                signer.try_into().expect("32 bytes"),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SYNC_ID: SyncId = [1; 16];
+
+    fn store() -> SqliteStore {
+        let mut store = SqliteStore::in_memory().unwrap();
+        store
+            .put_database(DatabaseRecord {
+                sync_id: SYNC_ID,
+                identity: [2; 32],
+                created: 5,
+                admission: Some([3; 32]),
+            })
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn a_rollback_drops_the_transactions_writes() {
+        let mut store = store();
+        store.begin().unwrap();
+        store.put_batch(&SYNC_ID, &[4; 16], 1, b"one").unwrap();
+        store.rollback();
+        assert_eq!(store.batch(&SYNC_ID, &[4; 16], 1).unwrap(), None);
+        store.begin().unwrap();
+        store.put_batch(&SYNC_ID, &[4; 16], 1, b"one").unwrap();
+        store.commit().unwrap();
+        assert_eq!(
+            store.batch(&SYNC_ID, &[4; 16], 1).unwrap(),
+            Some(b"one".to_vec())
+        );
+    }
+
+    #[test]
+    fn databases_entries_grants_and_batches_come_back_as_stored() {
+        let mut store = store();
+        assert_eq!(store.databases_of(&[2; 32]).unwrap(), [SYNC_ID]);
+        assert_eq!(store.admitted(&[3; 32]).unwrap(), 1);
+        for (bytes, stored) in [(b"e1", 10), (b"e2", 11)] {
+            let entry = StoredEntry {
+                bytes: bytes.to_vec(),
+                stored,
+            };
+            store.put_entry(&SYNC_ID, entry).unwrap();
+        }
+        let entries = store.entries(&SYNC_ID).unwrap();
+        assert_eq!(entries[1].bytes, b"e2");
+        assert!(store.put_grant(&SYNC_ID, &[7; 32], b"g").unwrap());
+        assert!(!store.put_grant(&SYNC_ID, &[8; 32], b"g").unwrap());
+        assert_eq!(store.grants(&SYNC_ID, &[7; 32]).unwrap(), [b"g".to_vec()]);
+        for number in 1..=3 {
+            store.put_batch(&SYNC_ID, &[4; 16], number, b"bb").unwrap();
+        }
+        assert_eq!(
+            store.batches_from(&SYNC_ID, &[4; 16], 2, 5).unwrap().len(),
+            2
+        );
+        assert_eq!(store.batch_heads(&SYNC_ID).unwrap()[&[4; 16]], 3);
+        assert_eq!(store.batch(&SYNC_ID, &[4; 16], u64::MAX).unwrap(), None);
+        let above = store.batches_from(&SYNC_ID, &[4; 16], u64::MAX, 5).unwrap();
+        assert_eq!(above, Vec::<Vec<u8>>::new());
+        assert_eq!(store.used(&SYNC_ID).unwrap(), 6 + 1);
+    }
+
+    #[test]
+    fn a_blob_reads_back_across_its_parts() {
+        let mut store = store();
+        let info = BlobInfo {
+            stored: 0,
+            size: 10,
+            uploader: [9; 32],
+            snapshot: true,
+        };
+        store.create_blob(&SYNC_ID, &[5; 32], info).unwrap();
+        store.append_blob(&SYNC_ID, &[5; 32], b"0123").unwrap();
+        store.append_blob(&SYNC_ID, &[5; 32], b"456789").unwrap();
+        let blob = store.blob(&SYNC_ID, &[5; 32]).unwrap().unwrap();
+        assert!(blob.is_complete());
+        assert_eq!(store.read_blob(&SYNC_ID, &[5; 32], 2, 5).unwrap(), b"23456");
+        assert_eq!(store.read_blob(&SYNC_ID, &[5; 32], 8, 100).unwrap(), b"89");
+        assert_eq!(store.used(&SYNC_ID).unwrap(), 10);
+        store.delete_blob(&SYNC_ID, &[5; 32]).unwrap();
+        assert_eq!(store.blob(&SYNC_ID, &[5; 32]).unwrap(), None);
+    }
+
+    #[test]
+    fn snapshots_sessions_reports_and_mailboxes() {
+        let mut store = store();
+        store.set_snapshot(&SYNC_ID, Some(b"h1"), 1).unwrap();
+        store.set_snapshot(&SYNC_ID, Some(b"h2"), 2).unwrap();
+        assert_eq!(store.snapshot(&SYNC_ID).unwrap(), Some(b"h2".to_vec()));
+        assert_eq!(
+            store.snapshot_headers(&SYNC_ID).unwrap(),
+            [b"h2".to_vec(), b"h1".to_vec()]
+        );
+        let session = SessionRecord {
+            signers: BTreeMap::from([(SYNC_ID, [6; 32])]),
+            identity: false,
+            expires: 100,
+        };
+        store.put_session(&[1; 32], session.clone()).unwrap();
+        assert_eq!(store.session(&[1; 32]).unwrap(), Some(session));
+        store.delete_sessions_until(100).unwrap();
+        assert_eq!(store.session(&[1; 32]).unwrap(), None);
+        store.put_report(&SYNC_ID, &[6; 32], 1, b"r").unwrap();
+        store
+            .put_report(&SYNC_ID, &[6; 32], u64::MAX, b"rr")
+            .unwrap();
+        assert_eq!(store.report_count(&SYNC_ID).unwrap(), 2);
+        assert_eq!(
+            store.reports(&SYNC_ID).unwrap()[&[6; 32]],
+            (u64::MAX, b"rr".to_vec())
+        );
+        store.put_mailbox_slot(&[1; 16], 1, b"m", 50).unwrap();
+        assert_eq!(store.mailbox_created(&[1; 16]).unwrap(), Some(50));
+        store.delete_mailboxes_until(50).unwrap();
+        assert_eq!(store.mailbox_slot(&[1; 16], 1).unwrap(), None);
+    }
+
+    #[test]
+    fn a_second_process_or_another_file_cannot_be_opened() {
+        let dir = std::env::temp_dir().join(format!("cairndb-relay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock.sqlite3");
+        let held = SqliteStore::open(&path).unwrap();
+        assert!(SqliteStore::open(&path).is_err());
+        drop(held);
+        assert!(SqliteStore::open(&path).is_ok(), "the store opens again");
+        let other = dir.join("other.sqlite3");
+        Connection::open(&other)
+            .unwrap()
+            .execute_batch("CREATE TABLE notes (text TEXT)")
+            .unwrap();
+        assert!(
+            SqliteStore::open(&other).is_err(),
+            "another file is refused"
+        );
+        let journal: String = Connection::open(&other)
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal, "delete", "and left as it was");
+        let newer = dir.join("newer.sqlite3");
+        drop(SqliteStore::open(&newer).unwrap());
+        Connection::open(&newer)
+            .unwrap()
+            .pragma_update(None, "user_version", FORMAT + 1)
+            .unwrap();
+        assert!(
+            SqliteStore::open(&newer).is_err(),
+            "a newer format is refused"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

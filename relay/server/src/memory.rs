@@ -8,19 +8,22 @@ use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 
 use crate::store::{BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry};
 
-/// A relay store in memory. Its writes cannot fail, so a transaction needs no undo:
-/// [`RelayStore::rollback`] is never called on it with writes to drop.
-#[derive(Debug, Default)]
+/// A relay store in memory. [`RelayStore::begin`] copies everything it holds, and
+/// [`RelayStore::rollback`] puts the copy back: simple and exact, and fine for the sizes of
+/// tests. It is for tests and trials only, never for a relay that serves devices.
+#[derive(Clone, Debug, Default)]
 pub struct MemoryStore {
     databases: BTreeMap<SyncId, Database>,
     sessions: BTreeMap<Hash, SessionRecord>,
     mailboxes: BTreeMap<[u8; 16], Mailbox>,
+    /// What it held at `begin`, while a transaction is open.
+    saved: Option<Box<MemoryStore>>,
 }
 
 /// A mailbox's first put and its slots' bodies.
 type Mailbox = (u64, BTreeMap<u64, Vec<u8>>);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Database {
     record: DatabaseRecord,
     entries: Vec<StoredEntry>,
@@ -57,14 +60,22 @@ impl RelayStore for MemoryStore {
     type Error = Infallible;
 
     fn begin(&mut self) -> Result<(), Infallible> {
+        let mut copy = self.clone();
+        copy.saved = None;
+        self.saved = Some(Box::new(copy));
         Ok(())
     }
 
     fn commit(&mut self) -> Result<(), Infallible> {
+        self.saved = None;
         Ok(())
     }
 
-    fn rollback(&mut self) {}
+    fn rollback(&mut self) {
+        if let Some(saved) = self.saved.take() {
+            *self = *saved;
+        }
+    }
 
     fn database(&self, sync_id: &SyncId) -> Result<Option<DatabaseRecord>, Infallible> {
         Ok(self.db(sync_id).map(|db| db.record.clone()))
@@ -342,8 +353,8 @@ impl RelayStore for MemoryStore {
         Ok(())
     }
 
-    fn delete_session(&mut self, token_hash: &Hash) -> Result<(), Infallible> {
-        self.sessions.remove(token_hash);
+    fn delete_sessions_until(&mut self, time: u64) -> Result<(), Infallible> {
+        self.sessions.retain(|_, session| session.expires > time);
         Ok(())
     }
 
@@ -376,5 +387,37 @@ impl RelayStore for MemoryStore {
     fn delete_mailboxes_until(&mut self, time: u64) -> Result<(), Infallible> {
         self.mailboxes.retain(|_, (created, _)| *created > time);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_drops_every_write_since_begin() {
+        let mut store = MemoryStore::new();
+        let record = |sync_id| DatabaseRecord {
+            sync_id,
+            identity: [1; 32],
+            created: 0,
+            admission: None,
+        };
+        store.put_database(record([1; 16])).unwrap();
+        store.begin().unwrap();
+        store.put_database(record([2; 16])).unwrap();
+        store.put_batch(&[1; 16], &[3; 16], 1, b"batch").unwrap();
+        store.rollback();
+        assert_eq!(store.database(&[2; 16]).unwrap(), None);
+        assert_eq!(store.batch(&[1; 16], &[3; 16], 1).unwrap(), None);
+        assert!(store.database(&[1; 16]).unwrap().is_some());
+        store.begin().unwrap();
+        store.put_database(record([2; 16])).unwrap();
+        store.commit().unwrap();
+        store.rollback();
+        assert!(
+            store.database(&[2; 16]).unwrap().is_some(),
+            "kept by commit"
+        );
     }
 }

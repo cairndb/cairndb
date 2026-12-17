@@ -55,6 +55,10 @@ pub struct Settings {
     pub batches_per_second: u32,
     /// The burst of batches allowed above `batches_per_second`.
     pub batch_burst: u32,
+    /// The bytes of device list entries the relay keeps in memory, over every database: past
+    /// it, the lists used least recently are dropped, and read from the store again when
+    /// needed. The list in use is kept whatever its size. 64 MiB by default.
+    pub device_list_cache_bytes: usize,
 }
 
 impl Settings {
@@ -74,6 +78,123 @@ impl Settings {
             mailbox_requests_per_minute: 60,
             batches_per_second: 50,
             batch_burst: 500,
+            device_list_cache_bytes: 64 << 20,
+        }
+    }
+
+    /// Checks the limits of section 14: each may be lowered, never raised, and none that
+    /// would stop the relay from working may be 0; the race window is at most an hour (6.7),
+    /// the largest blob fits a signed 64-bit size, and the device-list cache is at least 1 MiB. The program that serves the relay calls it
+    /// before [`Relay::new`](crate::Relay::new).
+    ///
+    /// # Errors
+    ///
+    /// The first setting out of its range, by its field's name.
+    pub fn check(&self) -> Result<(), InvalidSetting> {
+        let spec = Self::new(&self.origin);
+        let one = |field, value: u64, most: u64| (field, value, 1, most);
+        let ranges: [(&'static str, u64, u64, u64); 10] = [
+            one(
+                "max_batch_bytes",
+                self.max_batch_bytes as u64,
+                spec.max_batch_bytes as u64,
+            ),
+            one(
+                "entries_per_device_per_day",
+                self.entries_per_device_per_day,
+                spec.entries_per_device_per_day,
+            ),
+            one(
+                "entries_per_database",
+                self.entries_per_database,
+                spec.entries_per_database,
+            ),
+            one(
+                "logins_per_minute",
+                self.logins_per_minute.into(),
+                spec.logins_per_minute.into(),
+            ),
+            one(
+                "mailbox_requests_per_minute",
+                self.mailbox_requests_per_minute.into(),
+                spec.mailbox_requests_per_minute.into(),
+            ),
+            one(
+                "batches_per_second",
+                self.batches_per_second.into(),
+                spec.batches_per_second.into(),
+            ),
+            one(
+                "batch_burst",
+                self.batch_burst.into(),
+                spec.batch_burst.into(),
+            ),
+            // Section 6.7: at most an hour, so a removed device's window stays short.
+            ("race_window", self.race_window, 0, MAX_RACE_WINDOW),
+            // Stores keep sizes as signed 64-bit integers.
+            one("max_blob_bytes", self.max_blob_bytes, i64::MAX as u64),
+            (
+                "device_list_cache_bytes",
+                self.device_list_cache_bytes as u64,
+                MIN_DEVICE_LIST_CACHE,
+                u64::MAX,
+            ),
+        ];
+        for (field, value, least, most) in ranges {
+            if value < least || value > most {
+                return Err(InvalidSetting { field, least, most });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A setting outside its range: from `least` to `most`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidSetting {
+    /// The field of [`Settings`].
+    pub field: &'static str,
+    /// The least it may be.
+    pub least: u64,
+    /// The most it may be: for the limits of section 14, the spec's.
+    pub most: u64,
+}
+
+/// The longest race window (section 6.7).
+const MAX_RACE_WINDOW: u64 = 60 * MINUTE;
+/// The smallest cache of device lists: 1 MiB.
+const MIN_DEVICE_LIST_CACHE: u64 = 1 << 20;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_may_be_lowered_not_raised_nor_zero() {
+        let origin = "https://relay.example.org";
+        assert_eq!(Settings::new(origin).check(), Ok(()));
+        let lowered = Settings {
+            logins_per_minute: 5,
+            ..Settings::new(origin)
+        };
+        assert_eq!(lowered.check(), Ok(()));
+        for (settings, field) in [
+            (
+                Settings {
+                    logins_per_minute: 11,
+                    ..Settings::new(origin)
+                },
+                "logins_per_minute",
+            ),
+            (
+                Settings {
+                    batch_burst: 0,
+                    ..Settings::new(origin)
+                },
+                "batch_burst",
+            ),
+        ] {
+            assert_eq!(settings.check().map_err(|e| e.field), Err(field));
         }
     }
 }

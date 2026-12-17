@@ -356,12 +356,12 @@ pub trait RelayStore {
     fn put_session(&mut self, token_hash: &Hash, session: SessionRecord)
     -> Result<(), Self::Error>;
 
-    /// Deletes a session.
+    /// Deletes every session that expires at or before `time`.
     ///
     /// # Errors
     ///
     /// The store's error.
-    fn delete_session(&mut self, token_hash: &Hash) -> Result<(), Self::Error>;
+    fn delete_sessions_until(&mut self, time: u64) -> Result<(), Self::Error>;
 
     /// When the mailbox's first put was, if it exists.
     ///

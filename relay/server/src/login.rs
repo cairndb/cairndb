@@ -237,7 +237,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .get_mut(&connection)
             .expect("open")
             .tokens
-            .push(hash);
+            .push((hash, expires));
         Ok((token, expires))
     }
 

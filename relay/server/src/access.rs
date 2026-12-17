@@ -28,6 +28,14 @@ pub trait Access {
         true
     }
 
+    /// A blob request of the device `signer` to `sync_id`, with the request's app token,
+    /// after its session was checked: on every call, so an upload asks once before its body and
+    /// once for each part it stores (4 MiB each in the program). A refusal is answered
+    /// `unauthenticated` (HTTP 401). By default, what [`Access::login`] says.
+    fn blob(&self, app_token: Option<&[u8]>, signer: &Fingerprint, sync_id: &SyncId) -> bool {
+        self.login(app_token, signer, std::slice::from_ref(sync_id))
+    }
+
     /// Whether a database may be created with this `admission` value (7.2 step 3). A refusal is
     /// answered `admissionRefused`.
     fn admit(&self, app_token: Option<&[u8]>, admission: Option<&[u8]>) -> bool {

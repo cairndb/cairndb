@@ -37,5 +37,5 @@ pub use access::{Access, Closed, Open};
 pub use blobs::BlobUpload;
 pub use memory::MemoryStore;
 pub use relay::{ConnectionId, Output, Relay};
-pub use settings::Settings;
+pub use settings::{InvalidSetting, Settings};
 pub use store::{BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry};

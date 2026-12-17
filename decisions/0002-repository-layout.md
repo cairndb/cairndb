@@ -57,3 +57,9 @@ Building phase 1 settled five things this decision left open or got wrong. The r
 - **The relay's server joins the cargo workspace and the crate layer check when it is created** (`relay/server`). The workspace takes only `crates/*` until then.
 - **Framework helpers belong in `integrations/`.** The React hooks were built in `bindings/react`; they move to `integrations/react` in a later change, keeping the npm name `@cairndb/react`.
 - **The `File` entity is now `Attachment`** ([ADR 0008](0008-attachments.md)).
+
+### 2026-12-17: the relay's program
+
+- **The relay's program is its own crate inside `relay/server/`**: `relay/server/program`, crate `cairndb-relay-server`, program `cairndb-relay`. It serves the relay's logic (crate `cairndb-relay`, `relay/server`) over HTTP and WebSocket, with its store in SQLite.
+- **The logic stays a crate with no input or output**, which the sync crate's tests use without the network stack.
+- **The program is a layer of its own above the relay's logic** in `scripts/crate-layers.json`; nothing depends on it.
