@@ -18,6 +18,7 @@ DPAPI
 eseed
 fcntl
 FIPS
+getrandom
 HKDF
 HMAC
 Hoang

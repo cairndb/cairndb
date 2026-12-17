@@ -18,6 +18,12 @@ pub trait Platform: Send {
 
     /// Fills `bytes` from a cryptographically secure random source.
     ///
+    /// The core draws from it only ids that are not secret: device ids, local ids and random
+    /// record keys. Ids drawn from a weak source can collide between devices and records, so it
+    /// must still be secure outside tests. Key material never comes from it: encryption at rest
+    /// draws every key, salt, nonce and id from the operating system's generator itself
+    /// (`spec/encryption.md` section 2), so an app's own platform cannot weaken them.
+    ///
     /// # Errors
     ///
     /// When the platform has no secure random source.

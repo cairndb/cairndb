@@ -42,6 +42,8 @@
 //! - [`vfs`]: the encrypting layer, a SQLite file system.
 //! - [`copy`]: turning encryption on or off, and changing the file key.
 //! - [`ahead`]: unlocking a key file ahead of the open.
+//! - [`random`]: the operating system's random source, from which every key, salt, nonce and id
+//!   of encryption at rest is drawn; never the app's platform.
 
 mod ahead;
 
@@ -60,6 +62,7 @@ const _: () = {
 };
 mod copy;
 mod key_file;
+mod random;
 mod vfs;
 
 use std::path::{Path, PathBuf};
@@ -162,18 +165,19 @@ impl NewFile {
         Self { file_id, slot_id }
     }
 
-    /// Draws a new file's file id and challenge slot id from the platform's random source.
+    /// Draws a new file's file id and challenge slot id from the operating system's random
+    /// source, never an app's platform.
     ///
     /// # Errors
     ///
-    /// `storage` when the platform has no random bytes to give.
-    pub fn generate(platform: &dyn Platform) -> Result<Self> {
+    /// `storage` when the operating system has no random bytes to give.
+    pub fn generate() -> Result<Self> {
         let mut new = Self {
             file_id: [0; 16],
             slot_id: [0; 8],
         };
-        platform.fill_random(&mut new.file_id)?;
-        platform.fill_random(&mut new.slot_id)?;
+        random::fill(&mut new.file_id)?;
+        random::fill(&mut new.slot_id)?;
         Ok(new)
     }
 
@@ -225,7 +229,7 @@ pub fn challenges(path: &Path, platform: &dyn Platform, identifier: &[u8]) -> Re
         cairndb_core::FileChange::finish_interrupted(path, platform)?;
     }
     if key_file::no_database(platform, path)? {
-        let new_file = NewFile::generate(platform)?;
+        let new_file = NewFile::generate()?;
         return Ok(Challenges {
             challenges: vec![new_file.challenge()],
             new_file: Some(new_file),

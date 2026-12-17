@@ -12,7 +12,12 @@ publish.workspace = true
 # Re-exports `TestPlatform`, a platform for tests whose random bytes are not secure.
 test-platform = ["cairndb-core/test-platform"]
 # Encryption at rest (`encryption` module, `spec/encryption.md` section 5), native and wasm.
-encryption = ["dep:cairndb-crypto", "dep:rusqlite", "dep:zeroize", "dep:getrandom"]
+encryption = [
+    "dep:cairndb-crypto",
+    "cairndb-crypto/os-random",
+    "dep:rusqlite",
+    "dep:zeroize",
+]
 
 [dependencies]
 cairndb-core.workspace = true
@@ -20,10 +25,10 @@ cairndb-crypto = { workspace = true, optional = true }
 # The core's SQLite, for the encrypting layer's file system (its `ffi`).
 rusqlite = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
-# Secure random bytes: device ids and generated keys of `SystemPlatform`, and the nonces of the
-# encrypting layer. On wasm only with `encryption`; the wasm build turns on its JavaScript source.
-getrandom = { workspace = true, optional = true }
 
+# Secure random bytes for the device ids and record keys of `SystemPlatform`. Encryption at rest
+# draws its own from the operating system through the cryptography crate's `os-random`, never
+# from the app's platform.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 getrandom.workspace = true
 

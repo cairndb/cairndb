@@ -305,7 +305,7 @@ pub fn forget_unlocked(number: u32) {
 /// `storage` when there are no random bytes.
 #[wasm_bindgen(js_name = newFileChallenge)]
 pub fn new_file_challenge() -> JsResult<JsValue> {
-    let new_file = NewFile::generate(&WebPlatform::in_memory(None)).map_err(|e| js(&e))?;
+    let new_file = NewFile::generate().map_err(|e| js(&e))?;
     Ok(new_file_to_js(new_file))
 }
 

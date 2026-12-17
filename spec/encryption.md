@@ -45,7 +45,7 @@ A **suite** is a fixed set of algorithms, named by a `u16` **suite id** that eve
 The two drafts are pinned at the versions named. A later draft or RFC that changes any byte of their output comes into CairnDB only as a new suite.
 
 - A device MUST refuse an object whose suite id it does not know, with `unsupportedSuite`. It never falls back to another suite and never negotiates one.
-- Randomness comes from the operating system's generator, `crypto.getRandomValues` on the web. Every nonce in this document is 24 random bytes, picked anew for each seal, and MUST NOT be derived from a counter, a time or a page number. The one exception is an attachment's chunks (section 10): their nonces are a random 19-byte prefix, picked anew for each attachment under its own random key, followed by the chunk's number and a last-chunk flag.
+- Randomness comes from the operating system's generator, `crypto.getRandomValues` on the web. The platform an app gives the engine is never the source of key material: every key, salt, nonce and id that this document calls random is drawn from the operating system's generator directly. Every nonce in this document is 24 random bytes, picked anew for each seal, and MUST NOT be derived from a counter, a time or a page number. The one exception is an attachment's chunks (section 10): their nonces are a random 19-byte prefix, picked anew for each attachment under its own random key, followed by the chunk's number and a last-chunk flag.
 
 ## 3. Key derivation
 

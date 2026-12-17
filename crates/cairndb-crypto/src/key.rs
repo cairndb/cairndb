@@ -24,6 +24,18 @@ impl Key {
         &self.0
     }
 
+    /// A new key of 32 bytes from `random`, filled in place, with no separate array of its bytes
+    /// left behind (moving the key may still copy it, as the crate's README says).
+    ///
+    /// # Errors
+    ///
+    /// When `random` has no random bytes to give; its error is returned unchanged.
+    pub fn random<R: crate::RandomSource + ?Sized>(random: &R) -> Result<Self, R::Error> {
+        let mut key = Self([0; KEY_LENGTH]);
+        random.fill_random(key.as_mut_bytes())?;
+        Ok(key)
+    }
+
     pub(crate) fn as_mut_bytes(&mut self) -> &mut [u8; KEY_LENGTH] {
         &mut self.0
     }

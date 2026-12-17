@@ -1,10 +1,10 @@
 //! Encryption at rest on native targets (`spec/encryption.md` section 5): creating, opening and
 //! refusing encrypted databases, the key file's repair, a torn page 1 and a dropped WAL frame,
-//! the copies that turn encryption on and off and change the file key, and a workload on an
-//! encrypted database.
+//! the copies that turn encryption on and off and change the file key, a workload on an
+//! encrypted database, and key material that never comes from the app's platform.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -14,8 +14,8 @@ use cairndb::encryption::{
     key_file_challenges, key_file_for_open, key_file_has_key_slot, unlock_key_file,
 };
 use cairndb::{
-    Database, ErrorKind, Location, LogLevel, Logger, OpenOptions, Query, Schema, SystemPlatform,
-    Value,
+    Database, DeviceId, ErrorKind, Location, LogLevel, Logger, OpenOptions, Platform, Query,
+    Schema, SystemPlatform, Value,
 };
 use serde_json::json;
 
@@ -1077,4 +1077,163 @@ fn a_new_encrypted_file_takes_the_page_size_and_512_is_refused() {
     let db = open(&dir, "plain.db", None, &log).unwrap();
     assert_eq!(title(&db, "b").as_deref(), Some("plain"));
     db.close().unwrap();
+}
+
+/// The system platform but for its random source, which gives only zeros: an app's platform
+/// that is weak without knowing it. Encryption at rest never takes its random bytes from it.
+struct ZeroRandom(SystemPlatform);
+
+impl Platform for ZeroRandom {
+    fn now(&self) -> i64 {
+        self.0.now()
+    }
+    fn fill_random(&self, bytes: &mut [u8]) -> cairndb::Result<()> {
+        bytes.fill(0);
+        Ok(())
+    }
+    fn load_write_number(&self, device: &DeviceId) -> cairndb::Result<Option<u64>> {
+        self.0.load_write_number(device)
+    }
+    fn store_write_number(&self, device: &DeviceId, number: u64) -> cairndb::Result<()> {
+        self.0.store_write_number(device, number)
+    }
+    fn compare_and_set_write_number(
+        &self,
+        device: &DeviceId,
+        expected: u64,
+        number: u64,
+    ) -> cairndb::Result<bool> {
+        self.0
+            .compare_and_set_write_number(device, expected, number)
+    }
+    fn remove_write_number(&self, device: &DeviceId) -> cairndb::Result<()> {
+        self.0.remove_write_number(device)
+    }
+    fn remove_file(&self, path: &Path) -> cairndb::Result<()> {
+        self.0.remove_file(path)
+    }
+    fn file_exists(&self, path: &Path) -> cairndb::Result<bool> {
+        self.0.file_exists(path)
+    }
+    fn logger(&self) -> Option<&Logger> {
+        self.0.logger()
+    }
+    fn read_file(&self, path: &Path, limit: usize) -> cairndb::Result<Option<Vec<u8>>> {
+        self.0.read_file(path, limit)
+    }
+    fn create_file(&self, path: &Path, bytes: &[u8]) -> cairndb::Result<()> {
+        self.0.create_file(path, bytes)
+    }
+    fn write_file_at(&self, path: &Path, offset: u64, bytes: &[u8]) -> cairndb::Result<()> {
+        self.0.write_file_at(path, offset, bytes)
+    }
+    fn rename_file(&self, from: &Path, to: &Path) -> cairndb::Result<()> {
+        self.0.rename_file(from, to)
+    }
+    fn sync_file(&self, path: &Path) -> cairndb::Result<()> {
+        self.0.sync_file(path)
+    }
+    fn lock_file(&self, path: &Path) -> cairndb::Result<Box<dyn std::any::Any + Send>> {
+        self.0.lock_file(path)
+    }
+}
+
+/// What a passphrase key file holds that must be random: its file id, its slot's id, salt and
+/// seal nonce, and the file key the passphrase unlocks.
+struct Drawn {
+    file_id: [u8; 16],
+    slot_id: [u8; 8],
+    salt: [u8; 16],
+    nonce: [u8; 24],
+    file_key: [u8; 32],
+}
+
+/// The random parts of the key file at `path`, whose one slot is the passphrase `passphrase`.
+fn drawn(path: &Path, passphrase: &str) -> Drawn {
+    let bytes = std::fs::read(path).unwrap();
+    let key_file = cairndb_crypto::KeyFile::read(&bytes).unwrap();
+    let slots = key_file.slots();
+    assert_eq!(slots.len(), 1);
+    let slot_id = slots[0].id();
+    let unlocked = key_file
+        .unlock(cairndb_crypto::Unlock::Passphrase {
+            slot_id,
+            passphrase,
+        })
+        .unwrap();
+    // Copy A, `spec/encryption.md` section 5.1: a 14-byte header, a 62-byte body before the
+    // slots, then the slot's kind, id and length of its parameters; a passphrase slot's
+    // parameters are its memory, passes and lanes, then its salt; the sealed file key after them
+    // starts with the seal's nonce (section 4.2).
+    let slot = 14 + 62;
+    assert_eq!(bytes[slot], 2, "a passphrase slot");
+    assert_eq!(bytes[slot + 1..slot + 9], slot_id);
+    let salt = slot + 1 + 8 + 2 + 4 + 4 + 1;
+    let nonce = salt + 16;
+    Drawn {
+        file_id: key_file.file_id(),
+        slot_id,
+        salt: bytes[salt..salt + 16].try_into().unwrap(),
+        nonce: bytes[nonce..nonce + 24].try_into().unwrap(),
+        file_key: *unlocked.file_key().as_bytes(),
+    }
+}
+
+#[test]
+fn key_material_never_comes_from_the_platform_random_source() {
+    let dir = TempDir::new("zero-random");
+    let log = new_log();
+    let passphrase = "the same passphrase for both";
+    let zeros = || Box::new(ZeroRandom(platform(&dir, &log)));
+    let mut made = Vec::new();
+    for name in ["a.db", "b.db"] {
+        // The key file is made as an open makes it. A database cannot open on zeros itself: its
+        // device id would be its local id.
+        let encryption = || Encryption::new(Unlock::passphrase(passphrase));
+        create_key_file(&dir.file(name), &*zeros(), &encryption(), 4096).unwrap();
+        let key_path = dir.file(&format!("{name}-key"));
+        let key_file = std::fs::read(&key_path).unwrap();
+        let mut db = open(&dir, name, Some(encryption()), &log).unwrap();
+        db.insert("notes", &note("x", MARKER, 1)).unwrap();
+        db.close().unwrap();
+        assert_eq!(
+            std::fs::read(&key_path).unwrap(),
+            key_file,
+            "the key file is kept"
+        );
+        made.push(drawn(&key_path, passphrase));
+    }
+    // Neither key file has a part the platform's zeros made, and no two parts are the same:
+    // with the platform's random bytes, the two would be the same file.
+    for drawn in &made {
+        assert_ne!(drawn.file_id, [0; 16]);
+        assert_ne!(drawn.slot_id, [0; 8]);
+        assert_ne!(drawn.salt, [0; 16]);
+        assert_ne!(drawn.nonce, [0; 24]);
+        assert_ne!(drawn.file_key, [0; 32]);
+    }
+    let [a, b] = &made[..] else { unreachable!() };
+    assert_ne!(a.file_id, b.file_id);
+    assert_ne!(a.slot_id, b.slot_id);
+    assert_ne!(a.salt, b.salt);
+    assert_ne!(a.nonce, b.nonce);
+    assert_ne!(a.file_key, b.file_key);
+    // Nor does a wrapping key the engine makes for a key store.
+    let store = Arc::new(MemoryStore::default());
+    for name in ["d.db", "e.db"] {
+        let way = Unlock::key_store(name, Arc::clone(&store) as Arc<dyn KeyStore>);
+        create_key_file(&dir.file(name), &*zeros(), &Encryption::new(way), 4096).unwrap();
+    }
+    let made: Vec<[u8; 32]> = store.0.lock().unwrap().values().copied().collect();
+    assert_eq!(made.len(), 2);
+    assert!(made.iter().all(|key| *key != [0; 32]));
+    assert_ne!(made[0], made[1]);
+    // Nor does a new file's id and challenge slot id, drawn before a challenge is answered.
+    let first = challenges(&dir.file("c.db"), &*zeros(), b"passkey").unwrap();
+    let second = challenges(&dir.file("c.db"), &*zeros(), b"passkey").unwrap();
+    let (first, second) = (first.new_file.unwrap(), second.new_file.unwrap());
+    assert_ne!(first.file_id(), [0; 16]);
+    assert_ne!(first.slot_id(), [0; 8]);
+    assert_ne!(first.file_id(), second.file_id());
+    assert_ne!(first.slot_id(), second.slot_id());
 }

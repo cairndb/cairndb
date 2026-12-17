@@ -3,33 +3,23 @@
 //! repairing a copy, and telling a creation that did not finish.
 //!
 //! The bytes of the key file are the cryptography crate's; this module moves them through the
-//! [`Platform`] and maps its errors to the core's.
+//! [`Platform`] and maps its errors to the core's. Its random bytes are the operating system's,
+//! never the platform's ([`random`](super::random)).
 
 use std::path::Path;
 
 use cairndb_core::{Error, ErrorKind, FileChange, Platform, Result};
 use cairndb_crypto::{
     self as crypto, KEY_FILE_LENGTH, Key, KeyFile, NewKeyFile, NewSlot, PAGE_RESERVED_BYTES,
-    PageKey, PassphraseCost, RandomSource, SlotKind, SlotRandomness, UnlockedKeyFile,
-    WAL_FRAME_HEADER_LENGTH,
+    PageKey, PassphraseCost, SlotKind, SlotRandomness, UnlockedKeyFile, WAL_FRAME_HEADER_LENGTH,
 };
 
+use super::random::{self, OsRandom};
 use super::{NewFile, Way};
 
 /// The smallest page size of a new encrypted database: SQLite needs 480 bytes of each page
 /// besides the 40 reserved for sealing, and page sizes are powers of two.
 pub(super) const MIN_PAGE_SIZE: u32 = 1024;
-
-/// The platform's secure random source, for the cryptography crate.
-pub(super) struct PlatformRandom<'a>(pub &'a dyn Platform);
-
-impl RandomSource for PlatformRandom<'_> {
-    type Error = Error;
-
-    fn fill_random(&self, bytes: &mut [u8]) -> Result<()> {
-        self.0.fill_random(bytes)
-    }
-}
 
 /// The key file at `key_path`, read but not unlocked, or `None` if there is none.
 pub(super) fn read(platform: &dyn Platform, key_path: &Path) -> Result<Option<KeyFile>> {
@@ -61,13 +51,12 @@ pub(super) fn create(
             ),
         ));
     }
-    let random = PlatformRandom(platform);
     let file_key = match ways.iter().find_map(|way| match way {
         Way::FileKey(key) => Some(key.clone()),
         _ => None,
     }) {
         Some(key) => key,
-        None => random_key(&random)?,
+        None => random::new_key()?,
     };
     let challenge_ways = ways
         .iter()
@@ -78,7 +67,7 @@ pub(super) fn create(
     let mut file_id = [0u8; 16];
     match new_file {
         Some(new_file) if challenge_ways > 0 => file_id = new_file.file_id(),
-        _ => random.fill_random(&mut file_id)?,
+        _ => random::fill(&mut file_id)?,
     }
     if challenge_ways > 1 {
         return Err(Error::new(
@@ -103,12 +92,12 @@ pub(super) fn create(
                     identifier,
                     answer: &answer.answer,
                 },
-                SlotRandomness::with_slot_id(new_file.slot_id(), &random)?,
+                SlotRandomness::with_slot_id(new_file.slot_id(), &OsRandom)?,
             )
             .map_err(key_file_error)?;
             continue;
         }
-        let slot_random = SlotRandomness::generate(&random)?;
+        let slot_random = SlotRandomness::generate(&OsRandom)?;
         let added = match way {
             Way::FileKey(_) | Way::Challenge { .. } => continue,
             Way::AppKey { identifier, key } => new.add_slot(
@@ -125,7 +114,7 @@ pub(super) fn create(
                 let key = if let Some(key) = store.get(identifier)? {
                     key
                 } else {
-                    let key = random_key(&random)?;
+                    let key = random::new_key()?;
                     store.put(identifier, &key)?;
                     key
                 };
@@ -351,14 +340,6 @@ fn unanswered() -> Error {
         "a new database's challenge slot needs its challenge answered first: answer the \
          challenge that `challenges` gives, and give its new file",
     )
-}
-
-fn random_key(random: &PlatformRandom<'_>) -> Result<Key> {
-    let mut bytes = [0u8; 32];
-    random.fill_random(&mut bytes)?;
-    let key = Key::from_bytes(bytes);
-    zeroize::Zeroize::zeroize(&mut bytes);
-    Ok(key)
 }
 
 /// The core's error for a key file error of the cryptography crate, by its name.

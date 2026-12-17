@@ -24,9 +24,10 @@ use std::ptr;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use cairndb_core::{Error, ErrorKind, Result};
-use cairndb_crypto::{PageKey, RandomSource};
+use cairndb_crypto::PageKey;
 use rusqlite::ffi;
 
+use super::random::OsRandom;
 use wal_file::WalState;
 
 /// The name the layer is registered under.
@@ -231,17 +232,6 @@ fn full_path(base: Base, path: &Path) -> Result<Vec<u8>> {
         let end = out.iter().position(|&b| b == 0).unwrap_or(out.len());
         out.truncate(end);
         Ok(out)
-    }
-}
-
-/// The secure random source of nonces: the operating system's, as the platform's is.
-pub(super) struct OsRandom;
-
-impl RandomSource for OsRandom {
-    type Error = getrandom::Error;
-
-    fn fill_random(&self, bytes: &mut [u8]) -> std::result::Result<(), Self::Error> {
-        getrandom::fill(bytes)
     }
 }
 

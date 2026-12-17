@@ -6,8 +6,9 @@
 //! bytes), the key file, its slots and the passphrase slot's Argon2id (5.1, 5.2), sealed pages
 //! and WAL frames (5.3, 5.4), the recovery root and its words (6), a device's or the identity's
 //! keys (6.2), hybrid signatures (7), grants (8) and the MAC of a scanned pairing code's slots
-//! (`spec/sync.md` section 9.1). Random bytes come from a [`RandomSource`] the caller gives (the
-//! platform's secure generator); the crate has no generator of its own.
+//! (`spec/sync.md` section 9.1). Random bytes come from a [`RandomSource`] the caller gives: the
+//! operating system's generator (`OsRandom`, feature `os-random`), never an app's platform; the
+//! crate draws from no generator the caller did not give.
 //!
 //! ```
 //! use cairndb_crypto::{DeriveLabel, Key, RandomSource, derive, open, seal};
@@ -20,7 +21,7 @@
 //! #         Ok(())
 //! #     }
 //! # }
-//! # let random = Counter; // an app gives its platform's secure random source
+//! # let random = Counter; // in production, `OsRandom`: the operating system's generator
 //! let database_key = Key::from_bytes([7; 32]);
 //! let object_key = derive(database_key.as_bytes(), DeriveLabel::BatchKey, &[0; 20]);
 //!
@@ -71,6 +72,8 @@ pub use labels::{HashLabel, SignatureLabel, labelled_hash, slot_challenge};
 pub use padding::{DEFAULT_PADDING_MINIMUM, padded_length, padme};
 pub use pairing::pairing_mac;
 pub use passphrase::{PassphraseCost, passphrase_secret};
+#[cfg(feature = "os-random")]
+pub use random::OsRandom;
 pub use random::RandomSource;
 pub use recovery::{RecoveryRoot, RecoveryWords, WordCount};
 pub use seal::{NONCE_LENGTH, SEAL_OVERHEAD, open, open_key, seal};

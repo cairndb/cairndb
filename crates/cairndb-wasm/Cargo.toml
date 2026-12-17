@@ -29,7 +29,9 @@ js-sys.workspace = true
 sqlite-wasm-rs = { workspace = true, features = ["wasm-bindgen"] }
 sqlite-wasm-vfs = { workspace = true, features = ["sahpool"] }
 rsqlite-vfs.workspace = true
-# The encrypting layer's nonces through `crypto.getRandomValues`, in the encryption build only.
+# Turns on `crypto.getRandomValues` as `getrandom`'s source, which every key, salt, nonce and id
+# of encryption at rest comes from (the cryptography crate's `OsRandom`), in the encryption build
+# only.
 getrandom = { workspace = true, optional = true, features = ["wasm_js"] }
 zeroize = { workspace = true, optional = true }
 
