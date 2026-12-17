@@ -53,3 +53,5 @@ Decision 3 left to the sync protocol when and how entries become removable. [ADR
 3. a device removes only entries that stable writes replaced, and only behind the frontier of a snapshot that counts.
 
 So every device, compacting or not, refuses the same late writes. Which entries exactly, and the form of a snapshot's content, are defined in [storage.md](../spec/storage.md#15-left-to-later-phases) with the code that builds compaction. Storage formats 1 and 2 still remove nothing. The rest of this decision stands.
+
+**Amendment (2026-12-17).** With sync, compaction may now remove writes from a format 2 log, under the rules of [storage.md section 5.8](../spec/storage.md#58-compaction): only expired updates that a later stable write replaced, whole transactions at a time, keeping each transaction's row. Whole lives with their tombstones and folded counter totals are still left for later. Format 1 still removes nothing.

@@ -14,15 +14,18 @@
 //! - [`apply`]: applying entries, each in a savepoint of one SQLite transaction.
 //! - [`queue`]: the order entries are tried in, each once it holds what it needs.
 //! - [`set_aside`]: quarantine and take-back for sync's cut-offs and late transactions.
+//! - [`compact`]: removing the writes that stable writes replaced, for sync's compaction.
 //! - [`checks`]: the checks a received entry's writes must pass (`spec/storage.md` section 5.5).
 
 mod apply;
 mod checks;
+mod compact;
 mod entry;
 mod queue;
 mod set_aside;
 
 pub(crate) use checks::check_change;
+pub use compact::CompactReport;
 pub(crate) use entry::{
     MAX_ENTRY_BYTES, count_log_move, encode_transaction, transaction_bound, write_bound,
 };

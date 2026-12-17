@@ -158,12 +158,16 @@ impl FileSettings {
     }
 }
 
-/// Sets the page size of a new, empty database file, before anything is written to it. On a
-/// file that holds pages SQLite keeps the size it has, so this does nothing.
+/// Sets the page size of a new, empty database file, before anything is written to it, and
+/// incremental vacuum, so that pages compaction frees can be given back to the file system
+/// (`spec/storage.md` section 3). On a file that holds pages SQLite keeps what it has, so this
+/// does nothing.
 pub(super) fn set_new_page_size(conn: &Connection, page_size: u32) -> Result<()> {
     let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
     if pages == 0 {
-        conn.execute_batch(&format!("PRAGMA page_size = {page_size}"))?;
+        conn.execute_batch(&format!(
+            "PRAGMA page_size = {page_size}; PRAGMA auto_vacuum = INCREMENTAL"
+        ))?;
     }
     Ok(())
 }

@@ -12,6 +12,9 @@
 //! - every few kills, its change log, sent to a new device, is taken in whole, and each
 //!   transaction it held after an earlier kill is unchanged: no write id is used twice.
 //!
+//! A second run has the child compact its log now and then (`spec/storage.md` section 5.8), so
+//! kills land in compactions too.
+//!
 //! A kill ends the process but keeps what the operating system has not yet written to disk, so
 //! this test does not cover a power loss.
 //!
@@ -47,7 +50,10 @@ fn schema(version: u32) -> Schema {
     for v in 2..=version {
         items[format!("n{v}")] = json!({ "type": "string" });
     }
-    let mut collection = json!({ "primaryKey": "id", "fields": items, "indexes": [["name"]] });
+    // History keeps the latest write only, so that compaction can remove the others.
+    let mut collection = json!({
+        "primaryKey": "id", "fields": items, "indexes": [["name"]], "history": { "changes": 1 }
+    });
     if version >= 2 {
         collection["migrate"] = json!([
             { "from": ["name"], "set": { format!("n{version}"): { "upper": "name" } } }
@@ -134,6 +140,7 @@ fn crash_child() {
     let dir = PathBuf::from(dir);
     let newest = u32::try_from(setting("CAIRNDB_CRASH_NEWEST", 1)).expect("small");
     let mut random = Random(setting("CAIRNDB_CRASH_CHILD_SEED", 1));
+    let compact = std::env::var_os("CAIRNDB_CRASH_COMPACT").is_some();
     let mut out = std::io::stdout().lock();
     writeln!(out, "opening")
         .and_then(|()| out.flush())
@@ -147,9 +154,17 @@ fn crash_child() {
         db.insert("totals", &record(&json!({ "id": "all" })))
             .expect("inserts");
     }
+    if compact {
+        compact_first(&mut db, &mut out);
+    }
     loop {
         let key = format!("k{}", random.below(40));
         let name = format!("item {}", random.below(1000));
+        if compact && random.below(8) == 0 {
+            // A device alone holds every write it made: its whole log is a stable frontier.
+            let vector = db.version_vector().expect("reads");
+            db.compact_to(&vector).expect("compacts");
+        }
         // Writes to `items` may fail (a record that exists, or none): that is fine here.
         let _ = match random.below(10) {
             0..=2 => {
@@ -269,9 +284,43 @@ struct Run {
     last: Option<String>,
 }
 
-/// Starts the child and kills it after `delay`.
-fn run_child(dir: &Path, newest: u32, seed: u64, delay: Duration) -> Run {
-    let mut child = Command::new(std::env::current_exe().expect("the test binary"))
+/// A few runs of updates to one record each, then a compaction: every child has something to
+/// remove, so each kill may land while it does.
+fn compact_first(db: &mut Database, out: &mut impl Write) {
+    for n in 0..3 {
+        let key = format!("c{n}");
+        let _ = db.insert("items", &record(&json!({ "id": key, "name": "new" })));
+        for i in 0..4 {
+            db.update(
+                "items",
+                &key,
+                &record(&json!({ "name": format!("name {i}") })),
+            )
+            .expect("updates");
+        }
+    }
+    let vector = db.version_vector().expect("reads");
+    db.compact_to(&vector).expect("compacts");
+    writeln!(out, "compacted")
+        .and_then(|()| out.flush())
+        .expect("prints");
+}
+
+/// When to kill the child.
+enum Kill {
+    /// After this long.
+    After(Duration),
+    /// Once it printed that it compacted (at most a minute).
+    Compacted,
+}
+
+/// Starts the child and kills it as `kill` says.
+fn run_child(dir: &Path, newest: u32, seed: u64, kill: &Kill, compact: bool) -> Run {
+    let mut command = Command::new(std::env::current_exe().expect("the test binary"));
+    if compact {
+        command.env("CAIRNDB_CRASH_COMPACT", "1");
+    }
+    let mut child = command
         .args(["--exact", "crash_child", "--nocapture", "--test-threads=1"])
         .env("CAIRNDB_CRASH_CHILD", dir)
         .env("CAIRNDB_CRASH_NEWEST", newest.to_string())
@@ -296,12 +345,30 @@ fn run_child(dir: &Path, newest: u32, seed: u64, delay: Duration) -> Run {
         let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
         text
     });
-    std::thread::sleep(delay);
+    let mut lines: Vec<String> = Vec::new();
+    match kill {
+        Kill::After(delay) => std::thread::sleep(*delay),
+        Kill::Compacted => {
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+                match received.recv_timeout(left) {
+                    Ok(line) => {
+                        let done = line.ends_with("compacted");
+                        lines.push(line);
+                        if done {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
     let _ = child.kill();
     child.wait().expect("the child ends");
     reader.join().expect("the reader ends");
     let errors = errors.join().expect("the reader ends");
-    let lines: Vec<String> = received.try_iter().collect();
+    lines.extend(received.try_iter());
     // A child that failed before the kill shows why.
     assert!(!errors.contains("panicked"), "the child failed: {errors}");
     let committed: Vec<&str> = lines
@@ -438,13 +505,38 @@ fn a_database_killed_at_any_moment_opens_whole() {
     if std::env::var_os("CAIRNDB_CRASH_CHILD").is_some() {
         return;
     }
-    let kills = setting("CAIRNDB_CRASH_KILLS", 20);
+    kill_runs(setting("CAIRNDB_CRASH_KILLS", 20), false);
+}
+
+/// The same, with the child compacting its log now and then: a kill part way through a
+/// compaction leaves the database whole. The log is then not sent to a new device, since its
+/// start is gone; the schema stays at version 1, where nothing is translated.
+#[test]
+fn a_database_killed_while_compacting_opens_whole() {
+    if std::env::var_os("CAIRNDB_CRASH_CHILD").is_some() {
+        return;
+    }
+    kill_runs(setting("CAIRNDB_CRASH_KILLS", 20) / 2, true);
+}
+
+fn kill_runs(kills: u64, compact: bool) {
     let mut random = Random(setting("CAIRNDB_CRASH_SEED", 0x5eed));
-    let dir = std::env::temp_dir().join(format!("cairndb-crash-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "cairndb-crash-{}-{}",
+        std::process::id(),
+        if compact { "compact" } else { "plain" }
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a folder");
     let (mut before_open, mut while_opening, mut writing, mut commits) = (0, 0, 0, 0);
     let mut held_before = BTreeMap::new();
+    if compact {
+        // One child runs until it compacted, so the database has something compacted whatever
+        // the kills below land on; each later child compacts again as it starts.
+        let run = run_child(&dir, 1, 1, &Kill::Compacted, true);
+        assert!(run.opened, "the first child never opened");
+        check(&dir, 1, run.last.as_deref(), None);
+    }
     // Kills before the child even started to open count for nothing: run until `kills` kills
     // landed while it opened, moved or wrote.
     let mut run_number = 0_u64;
@@ -455,18 +547,21 @@ fn a_database_killed_at_any_moment_opens_whole() {
         );
         // The newest version grows through the run, so that kills land in moves too.
         let done = (while_opening + writing).min(kills - 1);
-        let newest =
-            (1 + u32::try_from(done * u64::from(NEWEST) / kills).expect("small")).min(NEWEST);
+        let newest = if compact {
+            1
+        } else {
+            (1 + u32::try_from(done * u64::from(NEWEST) / kills).expect("small")).min(NEWEST)
+        };
         let seed = random.next();
         let delay = Duration::from_millis(20 + random.below(200));
-        let run = run_child(&dir, newest, seed, delay);
+        let run = run_child(&dir, newest, seed, &Kill::After(delay), compact);
         match (run.started, run.opened) {
             (false, _) => before_open += 1,
             (true, false) => while_opening += 1,
             (true, true) => writing += 1,
         }
         commits += run.commits;
-        let full = run_number % 10 == 9;
+        let full = !compact && run_number % 10 == 9;
         check(
             &dir,
             newest,
@@ -481,5 +576,13 @@ fn a_database_killed_at_any_moment_opens_whole() {
     // The kills land while the database writes, and in a long run also while it opens (and
     // moves): few kills land there, so a short run may have none.
     assert!(writing > 0 && (kills < 100 || while_opening > 0));
+    if compact {
+        let db = open(&dir.join("db.sqlite"), &dir.join("devices"), 1).expect("opens");
+        assert!(
+            !db.compacted().expect("reads").is_empty(),
+            "the child never compacted anything"
+        );
+        db.close().expect("closes");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

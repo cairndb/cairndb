@@ -187,7 +187,7 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// `storage` if SQLite fails or the log does not match its stored digests.
+    /// As [`Database::entries_page`].
     pub fn entries_since(&self, vector: &BTreeMap<DeviceId, u64>) -> Result<Vec<Entry>> {
         Ok(self.entries_page(vector, None, usize::MAX)?.entries)
     }
@@ -204,13 +204,29 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// `storage` if SQLite fails or the log does not match its stored digests.
+    /// `invalidValue`, with a message starting `snapshotRequired`, if `vector` is below what
+    /// [`Database::compact_to`] removed ([`Database::compacted`]). `storage` if SQLite fails or
+    /// the log does not match its stored digests.
     pub fn entries_page(
         &self,
         vector: &BTreeMap<DeviceId, u64>,
         after: Option<EntryCursor>,
         max_bytes: usize,
     ) -> Result<EntryPage> {
+        // Compaction removed writes this vector lacks: they can no longer be given
+        // (`spec/storage.md` section 5.8), and giving the rest would leave a gap.
+        for (id, removed) in self.compacted()? {
+            if vector.get(&id).copied().unwrap_or(0) < removed {
+                return err(
+                    ErrorKind::InvalidValue,
+                    format!(
+                        "snapshotRequired: writes up to {removed} of a device were compacted, \
+                         and the vector gives {}",
+                        vector.get(&id).copied().unwrap_or(0)
+                    ),
+                );
+            }
+        }
         let mut given = BTreeMap::new();
         let mut start = 0;
         let moves = log_moves(&self.conn)?;

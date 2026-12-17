@@ -7,6 +7,10 @@
 //! after random cut-offs and late frontiers, a device's records equal what a fresh device that
 //! receives its log computes, and once every one is lifted they equal the other devices'.
 //!
+//! A third covers compaction (`spec/storage.md` section 5.8): a device compacted at a frontier
+//! every device held shows what a device holding the same log uncompacted shows, before and
+//! after the writes made since are exchanged.
+//!
 //! The number of cases and the seed come from `CAIRNDB_MERGE_CASES` (default 10 000) and
 //! `CAIRNDB_MERGE_SEED` (default a fixed seed, so CI runs the same cases every time). A
 //! failing case prints its own seed; `CAIRNDB_MERGE_CASE=<seed>` runs that case alone.
@@ -30,12 +34,16 @@ const NAMES: [&str; 3] = ["Tea", "Coffee", "Cocoa"];
 const TAGS: [&str; 3] = ["a", "b", "c"];
 
 fn schema(on_delete: &str) -> Schema {
+    schema_with(on_delete, &json!("forever"))
+}
+
+fn schema_with(on_delete: &str, history: &serde_json::Value) -> Schema {
     Schema::from_json(&json!({
         "version": 1,
         "collections": { "items": {
             "primaryKey": "id",
             "onDelete": on_delete,
-            "history": "forever",
+            "history": history,
             "fields": {
                 "id": { "type": "string" },
                 "name": { "type": "string" },
@@ -412,5 +420,176 @@ fn taking_transactions_back_gives_what_receiving_them_gives() {
             reached.0 > 0 && reached.1 > 0,
             "the cases no longer quarantine and take back"
         );
+    }
+}
+
+/// What every device holds now: every write made from here on saw it.
+fn held_by_all(devices: &[Device]) -> BTreeMap<DeviceId, u64> {
+    let vectors: Vec<_> = devices
+        .iter()
+        .map(|d| d.db.version_vector().expect("a vector"))
+        .collect();
+    let mut frontier = BTreeMap::new();
+    for id in vectors.iter().flat_map(BTreeMap::keys) {
+        let low = vectors
+            .iter()
+            .map(|v| v.get(id).copied().unwrap_or(0))
+            .min()
+            .unwrap_or(0);
+        if low > 0 {
+            frontier.insert(*id, low);
+        }
+    }
+    frontier
+}
+
+/// The entries a device with `vector` lacks, in byte order: devices that took the same
+/// entries in another order list them in another order.
+fn sorted_entries(db: &Database, vector: &BTreeMap<DeviceId, u64>) -> Vec<Vec<u8>> {
+    let mut entries: Vec<Vec<u8>> = db
+        .entries_since(vector)
+        .expect("entries")
+        .into_iter()
+        .map(cairndb_core::Entry::into_bytes)
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// Device 0, its twin and device 1 show the same once the twin took in the later writes.
+fn the_same_after_later_writes(seed: u64, devices: &[Device], twin: &mut Device) {
+    for from in [1, 0] {
+        let vector = twin.db.version_vector().expect("a vector");
+        let entries = devices[from].db.entries_since(&vector).expect("entries");
+        twin.db.apply(&entries).expect("applies");
+    }
+    devices[0]
+        .db
+        .check_derived_tables()
+        .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    assert_eq!(
+        state(&devices[0].db),
+        state(&twin.db),
+        "seed {seed}: differs after later writes"
+    );
+    assert_eq!(
+        state(&devices[0].db),
+        state(&devices[1].db),
+        "seed {seed}: differs from the other devices"
+    );
+}
+
+/// A random history; device 0 compacts at a frontier every device held part way, and must
+/// show what a twin holding its log uncompacted shows, before and after more writes.
+fn run_compaction_case(seed: u64, removed: &mut u64) {
+    let mut random = Random(seed);
+    let history = random
+        .pick(&[
+            json!("off"),
+            json!({ "changes": 1 }),
+            json!({ "changes": 3 }),
+        ])
+        .clone();
+    let schema = schema_with(
+        random.pick(&["keepBoth", "editWins", "deleteWins"]),
+        &history,
+    );
+    let count = 2 + random.below(3);
+    let mut devices: Vec<Device> = (0..count).map(|i| open(i, &schema)).collect();
+    let steps = 12 + random.below(24);
+    let at = steps / 2 + random.below(steps / 2);
+    let mut frontier: BTreeMap<DeviceId, u64> = BTreeMap::new();
+    // Sometimes one device makes most writes before the frontier, so that runs of updates
+    // replace each other; device 0 sends nothing once compacted (its log no longer starts at
+    // the beginning), and later writes reach it by `sync_all`.
+    let writer = random.chance(50).then(|| random.below(count));
+    let step = |random: &mut Random, devices: &mut Vec<Device>, sends: bool| {
+        if sends && random.chance(35) {
+            let from = random.below(count);
+            let to = (from + 1 + random.below(count - 1)) % count;
+            random_send(random, devices, from, to);
+        } else {
+            let index = match writer {
+                Some(w) if sends && random.chance(80) => w,
+                _ => random.below(count),
+            };
+            let time = 1000 + i64::try_from(random.below(40)).expect("small") * 100;
+            devices[index].platform.set_time(time);
+            random_write(random, &mut devices[index]);
+        }
+    };
+    for s in 0..steps {
+        if s == at {
+            // Sometimes every device first takes in every write.
+            if random.chance(70) {
+                sync_all(&mut devices);
+            }
+            frontier = held_by_all(&devices);
+        }
+        step(&mut random, &mut devices, true);
+    }
+    let mut twin = open(4, &schema);
+    let log = devices[0]
+        .db
+        .entries_since(&BTreeMap::new())
+        .expect("entries");
+    twin.db.apply(&log).expect("applies");
+    let report = devices[0].db.compact_to(&frontier).expect("compacts");
+    *removed += report.writes;
+    let db = &devices[0].db;
+    db.check_derived_tables()
+        .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    assert_eq!(
+        state(db),
+        state(&twin.db),
+        "seed {seed}: compaction changed what the device shows"
+    );
+    for (id, last) in db.compacted().expect("reads") {
+        assert!(
+            frontier.get(&id).is_some_and(|&f| last <= f),
+            "seed {seed}: removed above the frontier"
+        );
+    }
+    // The start of the log is refused once anything went.
+    let whole = db.entries_since(&BTreeMap::new()).map_err(|e| e.kind());
+    assert_eq!(
+        whole.err(),
+        (report.transactions > 0).then_some(ErrorKind::InvalidValue)
+    );
+    // A vector at the frontier still gets what it lacks, as from the twin.
+    assert!(
+        sorted_entries(&devices[0].db, &frontier) == sorted_entries(&twin.db, &frontier),
+        "seed {seed}: gives other entries above the frontier"
+    );
+    // Entries sent again are known by their kept transaction rows.
+    let again = devices[1]
+        .db
+        .entries_since(&BTreeMap::new())
+        .expect("entries");
+    let report = devices[0].db.apply(&again).expect("applies");
+    assert!(report.refused.is_empty(), "seed {seed}: {report:?}");
+    for _ in 0..random.below(10) {
+        step(&mut random, &mut devices, false);
+    }
+    sync_all(&mut devices);
+    the_same_after_later_writes(seed, &devices, &mut twin);
+}
+
+#[test]
+fn a_compacted_log_shows_what_the_whole_log_shows() {
+    if let Some(case) = random::optional_setting("COMPACT", "CASE") {
+        run_compaction_case(case, &mut 0);
+        return;
+    }
+    let cases: u64 = random::setting("COMPACT", "CASES", 500);
+    let seed: u64 = random::setting("COMPACT", "SEED", 0x00ca_1d0e);
+    let mut seeds = Random(seed);
+    let mut removed = 0;
+    for _ in 0..cases {
+        run_compaction_case(seeds.next(), &mut removed);
+    }
+    println!("compaction: {cases} random cases passed (seed {seed}); {removed} writes removed");
+    if cases >= 100 {
+        assert!(removed > 0, "the cases no longer remove anything");
     }
 }

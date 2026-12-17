@@ -44,6 +44,11 @@ pub struct SetAsideReport {
     /// machine has no event for this yet; making the new id the one derived from the new keys
     /// is left to the stage that builds the sync host.
     pub own: bool,
+    /// Transactions the rules exclude that stay in the log because they are at or below what
+    /// compaction removed (`spec/storage.md` section 5.8): moving them out would need writes
+    /// that are gone. The device now differs from those that did not compact; the host must
+    /// keep the rule, not send these on, and advise a reset (`spec/sync.md` section 8.3).
+    pub pinned: usize,
 }
 
 /// The cut-offs and frontiers sync gave last.
@@ -54,6 +59,16 @@ pub(super) struct Rules {
     /// The frontiers that make transactions late, each the last write number of every device
     /// id it names; in order, none twice.
     frontiers: Vec<BTreeMap<DeviceId, u64>>,
+    /// What compaction removed (`compacted`, `spec/storage.md` section 5.8): a standing late
+    /// frontier, so a transaction above it that did not see it is never taken in. Not stored
+    /// with the rules.
+    compacted: BTreeMap<DeviceId, u64>,
+    /// For each device id, the lowest `first` of its transactions pinned in the log by the
+    /// last change of the rules (`pinned`, `spec/storage.md` section 5.8): a transaction not
+    /// yet in the log that is a later one of that device, or saw that write, is excluded as
+    /// `dependent`, as it would be on a device that moved the pinned ones out. Stored apart from
+    /// the rules, and worked out again at every change of them.
+    pinned: BTreeMap<DeviceId, u64>,
 }
 
 /// One transaction, in the log or quarantined.
@@ -117,8 +132,10 @@ impl Database {
     /// # Errors
     ///
     /// `invalidValue` if the database was opened with [`Durability::Normal`], as for
-    /// [`Database::apply`]. `storage` or `storageFull` if SQLite or the platform fails: then
-    /// nothing in the database changes.
+    /// [`Database::apply`]. `storage` or `storageFull` if SQLite or the platform fails.
+    ///
+    /// A transaction at or below [`Database::compacted`] that the change excludes is not an
+    /// error: it stays in the log and [`SetAsideReport::pinned`] counts it.
     pub fn cutoff(&mut self, device: DeviceId, last_write: Option<u64>) -> Result<SetAsideReport> {
         self.change_rules(Replaces::Nothing, |rules| match last_write {
             Some(last) => {
@@ -223,6 +240,69 @@ impl Database {
         }
     }
 
+    /// Keeps in `moved` only what may leave the log: the transactions at or below `compacted`
+    /// stay, with the moved ones they saw, and `pinned` is stored for them. They are the lowest
+    /// of their device's excluded ones, so the device still holds a contiguous run.
+    fn pin(
+        &self,
+        txns: &[Txn],
+        moved: &mut Vec<Moved>,
+        compacted: &BTreeMap<DeviceId, u64>,
+    ) -> Result<()> {
+        let by_txn: BTreeMap<i64, &Txn> = txns
+            .iter()
+            .filter_map(|t| match t.place {
+                Place::Log { txn, .. } => Some((txn, t)),
+                Place::Quarantined { .. } => None,
+            })
+            .collect();
+        let pinned_at = |t: &Txn| {
+            compacted
+                .get(&t.device)
+                .is_some_and(|&limit| t.first <= number(limit))
+        };
+        let mut kept: BTreeSet<i64> = moved
+            .iter()
+            .filter(|m| by_txn.get(&m.txn).is_some_and(|t| pinned_at(t)))
+            .map(|m| m.txn)
+            .collect();
+        // What a pinned transaction depends on stays too, so the log still holds everything
+        // each write in it saw.
+        loop {
+            let needed: Vec<i64> = moved
+                .iter()
+                .filter(|m| !kept.contains(&m.txn))
+                .filter(|m| {
+                    by_txn.get(&m.txn).is_some_and(|t| {
+                        kept.iter()
+                            .any(|k| by_txn.get(k).is_some_and(|k| depends_on(k, t)))
+                    })
+                })
+                .map(|m| m.txn)
+                .collect();
+            if needed.is_empty() {
+                break;
+            }
+            kept.extend(needed);
+        }
+        moved.retain(|m| !kept.contains(&m.txn));
+        let mut lowest_pinned: BTreeMap<DeviceId, u64> = BTreeMap::new();
+        for t in kept.iter().filter_map(|k| by_txn.get(k)) {
+            let first = u64::try_from(t.first).unwrap_or(0);
+            let entry = lowest_pinned.entry(t.device).or_insert(first);
+            *entry = (*entry).min(first);
+        }
+        if lowest_pinned.is_empty() {
+            self.conn
+                .execute("DELETE FROM cairn_meta WHERE name = 'pinned'", [])?;
+        } else {
+            let mut e = Encoder::new();
+            write_map(&mut e, &lowest_pinned);
+            set_meta(&self.conn, "pinned", e.into_bytes())?;
+        }
+        Ok(())
+    }
+
     /// Brings the log and the quarantine to what `rules` give.
     fn settle(
         &mut self,
@@ -230,6 +310,11 @@ impl Database {
         touched: &mut Vec<TouchedRecords>,
         new_device: &mut Option<(DeviceId, i64)>,
     ) -> Result<SetAsideReport> {
+        // What is pinned is worked out again here: the pinned transactions are themselves
+        // excluded below, and so are those that depend on them.
+        let mut rules = rules.clone();
+        rules.pinned.clear();
+        let rules = &rules;
         let txns = self.all_transactions()?;
         let reasons = excluded(&txns, rules);
         let mut moved = Vec::new();
@@ -257,7 +342,14 @@ impl Database {
                 _ => {}
             }
         }
-        let mut report = SetAsideReport::default();
+        // Compaction removed writes that transactions up to its limit replaced or needed: those
+        // stay in the log, pinned (`spec/storage.md` section 5.8).
+        let before = moved.len();
+        self.pin(&txns, &mut moved, &rules.compacted)?;
+        let mut report = SetAsideReport {
+            pinned: before - moved.len(),
+            ..SetAsideReport::default()
+        };
         if !moved.is_empty() {
             let outcome = quarantine::move_out(self, self.version, &moved)?;
             // The rows of the moved writes' translations go with them (section 5.7, step 4).
@@ -512,7 +604,10 @@ fn excluded(txns: &[Txn], rules: &Rules) -> Vec<Option<&'static str>> {
             {
                 return Some(kept);
             }
-            rules.excludes(txn.device, txn.first, txn.last, &txn.saw)
+            // What compaction removed stands as a frontier only for transactions not yet in
+            // the log: those in it were taken in, and compaction kept what they need.
+            let standing = !matches!(txn.place, Place::Log { .. });
+            rules.excludes(txn.device, txn.first, txn.last, &txn.saw, standing)
         })
         .collect();
     // For each device id, the lowest first write number set aside: a transaction depends on a
@@ -546,6 +641,15 @@ fn excluded(txns: &[Txn], rules: &Rules) -> Vec<Option<&'static str>> {
             return reasons;
         }
     }
+}
+
+/// Whether transaction `a` saw a write of transaction `b`: a later one of the same device, or
+/// its `saw` reaches `b`'s first write.
+fn depends_on(a: &Txn, b: &Txn) -> bool {
+    if a.device == b.device {
+        return a.first > b.first;
+    }
+    a.saw.get(&b.device).is_some_and(|&n| n >= b.first)
 }
 
 fn lower(lowest: &mut BTreeMap<DeviceId, i64>, txn: &Txn) {
@@ -588,7 +692,7 @@ fn read_saw(bytes: &[u8]) -> Result<BTreeMap<DeviceId, i64>> {
 }
 
 /// A CBOR map from 16-byte device ids to whole numbers.
-fn read_map(bytes: &[u8], what: &str) -> Result<BTreeMap<DeviceId, u64>> {
+pub(super) fn read_map(bytes: &[u8], what: &str) -> Result<BTreeMap<DeviceId, u64>> {
     let bad = || {
         Error::new(
             ErrorKind::Storage,
@@ -612,7 +716,7 @@ fn map_of(pairs: &[(Item, Item)]) -> Option<BTreeMap<DeviceId, u64>> {
     Some(out)
 }
 
-fn write_map(e: &mut Encoder, map: &BTreeMap<DeviceId, u64>) {
+pub(super) fn write_map(e: &mut Encoder, map: &BTreeMap<DeviceId, u64>) {
     e.map(map.len());
     for (id, n) in map {
         e.bytes(id);
@@ -622,13 +726,15 @@ fn write_map(e: &mut Encoder, map: &BTreeMap<DeviceId, u64>) {
 
 impl Rules {
     /// Why the rules exclude a transaction of `device` from write `first` to `last`, with
-    /// `saw`, by itself: `removed` above a cut-off, `late` under a frontier.
+    /// `saw`, by itself: `removed` above a cut-off, `late` under a frontier, or, if `standing`,
+    /// under what compaction removed.
     pub(super) fn excludes(
         &self,
         device: DeviceId,
         first: i64,
         last: i64,
         saw: &BTreeMap<DeviceId, i64>,
+        standing: bool,
     ) -> Option<&'static str> {
         if self
             .cutoffs
@@ -640,9 +746,21 @@ impl Rules {
         if self
             .frontiers
             .iter()
+            .chain(standing.then_some(&self.compacted))
             .any(|frontier| is_late(device, first, saw, frontier))
         {
             return Some("late");
+        }
+        let reaches = |id: &DeviceId, f: u64| {
+            let f = number(f);
+            if *id == device {
+                first > f
+            } else {
+                saw.get(id).is_some_and(|&n| n >= f)
+            }
+        };
+        if standing && self.pinned.iter().any(|(id, &f)| reaches(id, f)) {
+            return Some("dependent");
         }
         None
     }
@@ -664,6 +782,12 @@ impl Rules {
                 .optional()?)
         };
         let mut rules = Self::default();
+        if let Some(bytes) = blob("compacted")? {
+            rules.compacted = read_map(&bytes, "`compacted` in cairn_meta")?;
+        }
+        if let Some(bytes) = blob("pinned")? {
+            rules.pinned = read_map(&bytes, "`pinned` in cairn_meta")?;
+        }
         if let Some(bytes) = blob("cutoffs")? {
             rules.cutoffs = read_map(&bytes, "`cutoffs` in cairn_meta")?;
         }

@@ -1,10 +1,10 @@
 //! A record's history, read from the change log, and restoring a value from it
 //! (`spec/data-model.md` section 8, `spec/storage.md` section 12).
 //!
-//! In storage formats 1 and 2 nothing is removed from the log: the collection's history setting
-//! only decides which writes history reads return. Writes it leaves out are **expired**; they stay
-//! in the log, are sent to other devices, and merging uses them like any other write
-//! (`spec/storage.md` section 12.2).
+//! The collection's history setting only decides which writes history reads return. Writes it
+//! leaves out are **expired**; they stay in the log, are sent to other devices, and merging uses
+//! them like any other write (`spec/storage.md` section 12.2), until compaction, with sync,
+//! removes those no write still to come can need (section 5.8).
 
 use std::collections::BTreeMap;
 
@@ -161,7 +161,7 @@ fn read_change(change_op: i64, bytes: &[u8], def: &FieldDef) -> Result<HistoryCh
 }
 
 /// The writes the history setting keeps, out of `count` in write order with these times.
-fn kept(setting: History, times: &[i64], now: i64) -> Vec<bool> {
+pub(crate) fn kept(setting: History, times: &[i64], now: i64) -> Vec<bool> {
     let count = times.len();
     match setting {
         History::Forever => vec![true; count],

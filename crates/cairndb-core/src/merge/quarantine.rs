@@ -218,6 +218,20 @@ pub(crate) fn move_out(db: &Database, version: u32, moved: &[Moved]) -> Result<O
     let mut touched = BTreeSet::new();
     let mut lowest: BTreeMap<i64, i64> = BTreeMap::new();
     for row in moved {
+        // A transaction compaction took the writes of cannot be rebuilt: never quarantine a
+        // body that is not the transaction's (`spec/storage.md` section 5.8).
+        let whole: bool = conn.query_row(
+            "SELECT t.last - t.first + 1 = (SELECT COUNT(*) FROM cairn_writes w WHERE w.txn = t.txn)
+             FROM cairn_transactions t WHERE t.txn = ?1",
+            [row.txn],
+            |r| r.get(0),
+        )?;
+        if !whole {
+            return Err(Error::new(
+                ErrorKind::Storage,
+                "a transaction to quarantine was compacted: its writes are gone",
+            ));
+        }
         let body = encode_transaction(conn, row.txn)?;
         let held: Option<Vec<u8>> = conn
             .query_row(

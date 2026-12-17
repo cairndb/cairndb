@@ -431,12 +431,15 @@ impl Database {
         }
         // A transaction sync's cut-offs or late frontiers exclude is not taken in until they
         // no longer do (`spec/storage.md` section 5.7); those that depend on it wait for it.
+        // Nor is one that did not see what compaction removed (section 5.8): its merge could
+        // need a removed write.
         if rules
             .excludes(
                 received.device,
                 received.first,
                 received.last,
                 &received.saw.iter().copied().collect(),
+                true,
             )
             .is_some()
         {
