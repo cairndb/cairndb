@@ -52,6 +52,12 @@ test("hooks are typed by the database", () => {
     }
     const suspended = hooks.useQuery("notes", undefined, { suspense: true });
     expectType<Equal<typeof suspended.status, "ready">>(true);
+    // A hook that is not enabled cannot suspend.
+    // @ts-expect-error: `enabled: false` with `suspense: true`.
+    hooks.useQuery("notes", undefined, { suspense: true, enabled: false });
+    const enabled = Math.random() > 0.5;
+    const maybe = hooks.useQuery("notes", undefined, { enabled, retry: { times: 2 } });
+    expectType<Equal<typeof maybe, LiveResult<CollectionRecord<NotesDatabase, "notes">[]>>>(true);
     const note = hooks.useRecord("notes", "a", { suspense: true });
     expectType<Equal<typeof note.data extends { title: string } | undefined ? true : false, true>>(
       true,

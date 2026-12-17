@@ -55,12 +55,22 @@ export function failed(error: unknown): ErrorResult {
 export type Start<T> = (next: (value: T) => void, fail: (error: unknown) => void) => LiveQuery;
 
 /**
- * How long a live query no component subscribes to is kept: one made while rendering for a
- * render React then abandoned, or one started for Suspense. A query still waiting for its first
- * result is kept until that result comes, then this long, so a suspended component never waits
- * for a query that was stopped.
+ * How long, by default, a live query no component subscribes to is kept: one made while
+ * rendering for a render React then abandoned, or one started for Suspense. A query still
+ * waiting for its first result is kept until that result comes, then this long, so a suspended
+ * component never waits for a query that was stopped. `createHooks({ keepUnused })` sets it.
  */
-export const UNCLAIMED_MS = 10_000;
+export const KEEP_UNUSED_MS = 10_000;
+
+/**
+ * The shortest `keepUnused`. A suspended component renders again some tasks after its first
+ * result comes; a query stopped before then would be started again for that render, and the
+ * component would suspend again, over and over.
+ */
+export const MIN_KEEP_UNUSED_MS = 1_000;
+
+/** The longest wait `setTimeout` keeps: a longer one fires at once. */
+export const MAX_WAIT_MS = 2_147_483_647;
 
 /**
  * How long a failed live query is kept, when no component subscribes to it, after a render with
@@ -74,17 +84,36 @@ export const UNCLAIMED_MS = 10_000;
  */
 export const ERROR_KEPT_MS = 1_000;
 
+/** Starting a failed live query again: up to `times` times, `delay` milliseconds after it fails. */
+export interface Retry {
+  times: number;
+  delay: number;
+}
+
+/** How a live query of the cache compares results and starts again after it fails. */
+export interface EntryOptions<T> {
+  /** Whether a new result equals the one before; the result then stays as it was. */
+  equal?: ((a: T, b: T) => boolean) | undefined;
+  retry?: Retry | undefined;
+}
+
 /** One live query and the components that use it. */
 export class LiveEntry<T> {
   #snapshot: LiveResult<T> = LOADING;
   readonly #listeners = new Set<() => void>();
   readonly #start: Start<T>;
   readonly #equal: ((a: T, b: T) => boolean) | undefined;
+  readonly #retry: Retry | undefined;
+  readonly #keepUnused: number;
   readonly #removeFromCache: () => void;
   #liveQuery: LiveQuery | undefined;
   #firstResult: Promise<void> | undefined;
   #settleFirst: (() => void) | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
+  /** Set while the query waits to start again after it failed. */
+  #retryTimer: ReturnType<typeof setTimeout> | undefined;
+  /** How many more times the query starts again after it fails, before it shows the error. */
+  #retriesLeft: number;
   /** Release once the first result or an error is there. */
   #releaseWhenSettled = false;
   /** Stopped and taken out of the cache: never started again. */
@@ -94,11 +123,15 @@ export class LiveEntry<T> {
 
   constructor(
     start: Start<T>,
-    equal: ((a: T, b: T) => boolean) | undefined,
+    options: EntryOptions<T>,
+    keepUnused: number,
     removeFromCache: () => void,
   ) {
     this.#start = start;
-    this.#equal = equal;
+    this.#equal = options.equal;
+    this.#retry = options.retry;
+    this.#retriesLeft = options.retry?.times ?? 0;
+    this.#keepUnused = keepUnused;
     this.#removeFromCache = removeFromCache;
   }
 
@@ -122,6 +155,7 @@ export class LiveEntry<T> {
       this.#snapshot = LOADING;
       this.#firstResult = undefined;
       this.#settleFirst = undefined;
+      this.#retriesLeft = this.#retry?.times ?? 0;
     }
     this.#listeners.add(listener);
     this.#cancelRelease();
@@ -140,7 +174,7 @@ export class LiveEntry<T> {
   firstResult(): Promise<void> {
     this.#run();
     if (this.#listeners.size === 0 && this.#timer === undefined && !this.#releaseWhenSettled) {
-      this.#scheduleRelease(UNCLAIMED_MS);
+      this.#scheduleRelease(this.#keepUnused);
     }
     return this.#firstResult ?? Promise.resolve();
   }
@@ -156,13 +190,20 @@ export class LiveEntry<T> {
     this.#errorReleaseSet = true;
   }
 
-  /** Stops the query unless a component subscribes within {@link UNCLAIMED_MS}. */
+  /** Stops the query unless a component subscribes within the cache's `keepUnused`. */
   releaseIfUnclaimed(): void {
-    if (this.#listeners.size === 0) this.#scheduleRelease(UNCLAIMED_MS);
+    if (this.#listeners.size === 0) this.#scheduleRelease(this.#keepUnused);
   }
 
   #run(): void {
-    if (this.#released || this.#liveQuery || this.#snapshot.status === "error") return;
+    if (
+      this.#released ||
+      this.#liveQuery ||
+      this.#retryTimer !== undefined ||
+      this.#snapshot.status === "error"
+    ) {
+      return;
+    }
     if (!this.#firstResult) {
       let resolve: () => void = () => {};
       const promise = new Promise<void>((r) => {
@@ -175,7 +216,10 @@ export class LiveEntry<T> {
       };
       this.#firstResult = promise;
     }
+    // Whether this start has ended with an error, perhaps before it returned.
+    let ended = false;
     const next = (value: T): void => {
+      this.#retriesLeft = this.#retry?.times ?? 0;
       this.#settled();
       const before = this.#snapshot;
       if (
@@ -188,7 +232,24 @@ export class LiveEntry<T> {
       this.#emit();
     };
     const fail = (error: unknown): void => {
+      ended = true;
       this.#liveQuery = undefined;
+      if (this.#retry && this.#retriesLeft > 0) {
+        // Started again after the delay; until then the hook shows what it showed. The error
+        // shows only once no retry is left, so a Suspense boundary never holds an error that a
+        // retry then replaces.
+        this.#retriesLeft--;
+        this.#retryTimer = setTimeout(() => {
+          this.#retryTimer = undefined;
+          this.#run();
+        }, this.#retry.delay);
+        if (this.#releaseWhenSettled) {
+          // Nobody subscribes: retries go on for `keepUnused` at most.
+          this.#releaseWhenSettled = false;
+          this.#scheduleRelease(this.#keepUnused);
+        }
+        return;
+      }
       this.#snapshot = failed(error);
       this.#settled();
       this.#emit();
@@ -196,8 +257,8 @@ export class LiveEntry<T> {
     try {
       const liveQuery = this.#start(next, fail);
       // A start may fail before it returns (a derived query whose source has failed): then
-      // nothing runs, and the next component starts it again.
-      if ((this.#snapshot as LiveResult<T>).status === "error") liveQuery.unsubscribe();
+      // nothing runs, and a retry or the next component starts it again.
+      if (ended) liveQuery.unsubscribe();
       else this.#liveQuery = liveQuery;
     } catch (error) {
       fail(error);
@@ -222,6 +283,13 @@ export class LiveEntry<T> {
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
       if (this.#listeners.size > 0) return;
+      if (this.#retryTimer !== undefined && this.#snapshot.status === "loading") {
+        // A suspended component may be waiting for a retry's result: wait `keepUnused` for it,
+        // then stop. That settles its promise, so it renders again and starts the query anew.
+        if (ms < this.#keepUnused) this.#scheduleRelease(this.#keepUnused);
+        else this.#releaseNow();
+        return;
+      }
       if (this.#liveQuery && this.#snapshot.status === "loading") {
         // A suspended component may be waiting for the first result: wait for it too.
         this.#releaseWhenSettled = true;
@@ -233,6 +301,8 @@ export class LiveEntry<T> {
 
   #releaseNow(): void {
     this.#released = true;
+    clearTimeout(this.#retryTimer);
+    this.#retryTimer = undefined;
     this.#liveQuery?.unsubscribe();
     this.#liveQuery = undefined;
     this.#settleFirst?.();
@@ -282,29 +352,37 @@ export function derivedStart<S, T>(source: () => LiveEntry<S>, map: (value: S) =
   };
 }
 
-const entries = new WeakMap<object, Map<string, LiveEntry<unknown>>>();
-
-/** The live query `key` of `database`, made with `start` if it is not running yet. */
-export function liveEntry<T>(
+/** Gives the live query `key` of `database`, made with `start` if it is not running yet. */
+export type LiveCache = <T>(
   database: object,
   key: string,
   start: Start<T>,
-  equal?: (a: T, b: T) => boolean,
-): LiveEntry<T> {
-  let map = entries.get(database);
-  if (!map) {
-    map = new Map();
-    entries.set(database, map);
-  }
-  const found = map.get(key);
-  if (found) return found as LiveEntry<T>;
-  const created: LiveEntry<T> = new LiveEntry(start, equal, () => {
-    if (map.get(key) === created) map.delete(key);
-  });
-  map.set(key, created as LiveEntry<unknown>);
-  // Made while rendering: if React abandons the render, no component ever subscribes.
-  created.releaseIfUnclaimed();
-  return created;
+  options?: EntryOptions<T>,
+) => LiveEntry<T>;
+
+/**
+ * A cache of live queries, by database and key, that keeps a query no component subscribes to
+ * `keepUnused` milliseconds. A query's options are those it was made with: the first component
+ * to ask for it sets them.
+ */
+export function liveCache(keepUnused = KEEP_UNUSED_MS): LiveCache {
+  const entries = new WeakMap<object, Map<string, LiveEntry<unknown>>>();
+  return <T>(database: object, key: string, start: Start<T>, options: EntryOptions<T> = {}) => {
+    let map = entries.get(database);
+    if (!map) {
+      map = new Map();
+      entries.set(database, map);
+    }
+    const found = map.get(key);
+    if (found) return found as LiveEntry<T>;
+    const created: LiveEntry<T> = new LiveEntry(start, options, keepUnused, () => {
+      if (map.get(key) === created) map.delete(key);
+    });
+    map.set(key, created as LiveEntry<unknown>);
+    // Made while rendering: if React abandons the render, no component ever subscribes.
+    created.releaseIfUnclaimed();
+    return created;
+  };
 }
 
 /**

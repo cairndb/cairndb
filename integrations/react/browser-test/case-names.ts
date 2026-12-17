@@ -15,6 +15,9 @@ export const caseNames = [
   "Strict Mode, unmounting and mounting again",
   "markup rendered without a database hydrates, then shows the data",
   "a stored database opened by the provider, with writes through useDatabase",
+  "keepUnused sets how long a query no component uses is kept",
+  "retry starts a failed query again, then gives the error",
+  "enabled: false starts nothing until it is true",
 ] as const;
 
 export type CaseName = (typeof caseNames)[number];

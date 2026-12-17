@@ -28,9 +28,11 @@ export {
   type CollectionRecord,
   createHooks,
   type Hooks,
+  type HooksOptions,
   type LiveOptions,
   type ProviderProps,
   type RecordConflicts,
+  type RetryOption,
   type ShapesOf,
   type SuspenseOptions,
 } from "./hooks.ts";

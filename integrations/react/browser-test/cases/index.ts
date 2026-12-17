@@ -4,6 +4,7 @@ import type { CaseName } from "../case-names.ts";
 import { opened } from "../fixtures.ts";
 import { eachHookCases } from "./each-hook.tsx";
 import { errorCases } from "./errors.tsx";
+import { optionCases } from "./options.tsx";
 import { rerenderCases } from "./rerender.tsx";
 import { serverCases } from "./server.tsx";
 import { storageCases } from "./storage.tsx";
@@ -29,4 +30,5 @@ const cases: Record<CaseName, () => Promise<void>> = {
   ...rerenderCases,
   ...serverCases,
   ...storageCases,
+  ...optionCases,
 };

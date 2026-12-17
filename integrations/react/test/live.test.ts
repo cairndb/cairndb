@@ -10,11 +10,14 @@ import { keepUnchanged } from "../src/hooks.ts";
 import {
   derivedStart,
   ERROR_KEPT_MS,
-  liveEntry,
+  KEEP_UNUSED_MS,
+  liveCache,
   queryKey,
   type Start,
-  UNCLAIMED_MS,
 } from "../src/live.ts";
+
+/** The cache with the default `keepUnused`; each test uses databases of its own. */
+const liveEntry = liveCache();
 
 /** A fake live query that counts its starts and stops, and lets the test send results. */
 function fakeQuery() {
@@ -72,7 +75,7 @@ test("a query made in an abandoned render is dropped", () => {
     const db = {};
     const query = fakeQuery();
     const entry = liveEntry(db, "q", query.start);
-    mock.timers.tick(UNCLAIMED_MS);
+    mock.timers.tick(KEEP_UNUSED_MS);
     assert.equal(query.starts, 0);
     assert.notEqual(liveEntry(db, "q", query.start), entry);
   } finally {
@@ -91,11 +94,11 @@ test("Suspense's first result settles, and a waiting query is not stopped before
     assert.equal(status(first), undefined);
     // Another component with the same query mounts and leaves while the first result is slow.
     entry.subscribe(() => {})();
-    mock.timers.tick(UNCLAIMED_MS * 3);
+    mock.timers.tick(KEEP_UNUSED_MS * 3);
     assert.equal(query.stops, 0, "kept while the first result is awaited");
     query.next(7);
     assert.equal(status(first), "fulfilled");
-    mock.timers.tick(UNCLAIMED_MS);
+    mock.timers.tick(KEEP_UNUSED_MS);
     assert.equal(query.stops, 1, "stopped once nobody claimed the result");
   } finally {
     mock.timers.reset();
@@ -135,7 +138,7 @@ test("a start that throws gives the error state", () => {
 
 test("an equal value keeps the result as it was", () => {
   const query = fakeQuery();
-  const entry = liveEntry({}, "q", query.start, (a, b) => a % 10 === b % 10);
+  const entry = liveEntry({}, "q", query.start, { equal: (a, b) => a % 10 === b % 10 });
   let renders = 0;
   const leave = entry.subscribe(() => renders++);
   query.next(1);
@@ -221,6 +224,168 @@ test("a component that subscribes to a query already released renders again, wit
     assert.notEqual(current, entry);
     current.subscribe(() => {});
     assert.equal(query.starts - query.stops, 1, "one copy running");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("keepUnused sets how long a query nobody subscribes to is kept", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const db = {};
+    const query = fakeQuery();
+    const cache = liveCache(2_000);
+    const entry = cache(db, "q", query.start);
+    entry.firstResult();
+    query.next(1);
+    mock.timers.tick(1_999);
+    assert.equal(query.stops, 0);
+    mock.timers.tick(1);
+    assert.equal(query.stops, 1, "stopped after keepUnused");
+    assert.notEqual(cache(db, "q", query.start), entry);
+    // Another cache keeps its own queries, with its own time.
+    const other = liveCache(5_000)(db, "q", query.start);
+    other.firstResult();
+    query.next(1);
+    mock.timers.tick(2_000);
+    assert.equal(query.stops, 1, "the other cache's query is kept longer");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("retry starts a failed query again after the delay, then gives the error", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const query = fakeQuery();
+    const entry = liveEntry({}, "q", query.start, { retry: { times: 2, delay: 100 } });
+    let renders = 0;
+    const leave = entry.subscribe(() => renders++);
+    const first = entry.firstResult();
+    query.fail(new Error("busy"));
+    assert.equal(entry.getSnapshot().status, "loading", "no error while a retry is left");
+    assert.equal(status(first), undefined, "Suspense keeps waiting");
+    mock.timers.tick(99);
+    assert.equal(query.starts, 1);
+    mock.timers.tick(1);
+    assert.equal(query.starts, 2, "started again after the delay");
+    query.fail(new Error("busy"));
+    mock.timers.tick(100);
+    assert.equal(query.starts, 3);
+    query.fail(new Error("still busy"));
+    assert.equal(entry.getSnapshot().status, "error", "no retry left");
+    assert.match(String(entry.getSnapshot().error), /still busy/);
+    assert.equal(status(first), "fulfilled");
+    assert.equal(renders, 1, "one render, for the error");
+    mock.timers.tick(1_000);
+    assert.equal(query.starts, 3, "no more starts");
+    leave();
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("retry keeps the result shown, and a result counts the retries from zero", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const query = fakeQuery();
+    const entry = liveEntry({}, "q", query.start, { retry: { times: 1, delay: 0 } });
+    const leave = entry.subscribe(() => {});
+    query.next(1);
+    query.fail(new Error("lost"));
+    assert.deepEqual(entry.getSnapshot(), { status: "ready", data: 1, error: undefined });
+    mock.timers.tick(0);
+    query.next(2);
+    assert.equal(entry.getSnapshot().data, 2);
+    // A result came: the one retry is there again.
+    query.fail(new Error("lost"));
+    assert.equal(entry.getSnapshot().status, "ready");
+    mock.timers.tick(0);
+    assert.equal(query.starts, 3);
+    query.fail(new Error("lost"));
+    assert.equal(entry.getSnapshot().status, "error");
+    leave();
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a start that throws is retried too, and a query nobody uses stops once its retries end", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const db = {};
+    let starts = 0;
+    const start: Start<number> = () => {
+      starts++;
+      throw new Error("no such collection");
+    };
+    const entry = liveEntry(db, "q", start, { retry: { times: 2, delay: 50 } });
+    const leave = entry.subscribe(() => {});
+    assert.equal(starts, 1);
+    mock.timers.tick(50);
+    assert.equal(starts, 2);
+    // The component leaves while a retry waits. A loading query is kept until it settles (a
+    // suspended component may wait for it), so the last retry runs; then it is kept
+    // `keepUnused`, as any query started for Suspense, and released.
+    leave();
+    mock.timers.tick(50);
+    assert.equal(starts, 3);
+    mock.timers.tick(KEEP_UNUSED_MS);
+    assert.equal(starts, 3);
+    assert.notEqual(liveEntry(db, "q", start), entry, "released");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("with retry, Suspense's error window starts nothing, and the next mount starts afresh", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const db = {};
+    const query = fakeQuery();
+    const retry = { times: 1, delay: 10 };
+    const entry = liveEntry(db, "q", query.start, { retry });
+    entry.firstResult();
+    query.fail(new Error("busy"));
+    mock.timers.tick(10);
+    query.fail(new Error("busy"));
+    assert.equal(query.starts, 2);
+    // A render throws the error to the boundary; React's renders in the window get it again.
+    entry.errorThrown();
+    for (let i = 0; i < 4; i++) {
+      mock.timers.tick(ERROR_KEPT_MS / 5);
+      assert.equal(liveEntry(db, "q", query.start, { retry }), entry);
+      entry.firstResult();
+      entry.errorThrown();
+    }
+    assert.equal(query.starts, 2, "no retry while the boundary holds the error");
+    mock.timers.tick(ERROR_KEPT_MS / 5);
+    const again = liveEntry(db, "q", query.start, { retry });
+    assert.notEqual(again, entry);
+    again.firstResult();
+    query.fail(new Error("busy"));
+    assert.equal(again.getSnapshot().status, "loading", "its retries are there again");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a query nobody subscribes to stops retrying keepUnused after", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const db = {};
+    const query = fakeQuery();
+    const entry = liveEntry(db, "q", query.start, { retry: { times: 1_000, delay: 1_000 } });
+    entry.subscribe(() => {})();
+    query.fail(new Error("busy"));
+    // Each retry fails too.
+    for (let ms = 0; ms < 3 * KEEP_UNUSED_MS; ms += 1_000) {
+      const before = query.starts;
+      mock.timers.tick(1_000);
+      if (query.starts > before) query.fail(new Error("busy"));
+    }
+    assert.ok(query.starts <= KEEP_UNUSED_MS / 1_000 + 2, `starts: ${query.starts}`);
+    assert.notEqual(liveEntry(db, "q", query.start), entry, "released");
   } finally {
     mock.timers.reset();
   }

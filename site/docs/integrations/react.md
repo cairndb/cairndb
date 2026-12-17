@@ -17,7 +17,7 @@ It needs React 19. The packages are not on npm yet: see the [quickstart](../gett
 ```tsx file=samples/types/react.tsx region=setup
 ```
 
-`createHooks` makes a provider and hooks typed by your database: collection names are checked, and records have their fields. Open the database **once, outside any component**: a component that renders again must not open it again. Each `createHooks()` call makes its own provider and hooks, with their own React context: an app with several databases makes one set per database.
+`createHooks` makes a provider and hooks typed by your database: collection names are checked, and records have their fields. Open the database **once, outside any component**: a component that renders again must not open it again. Each `createHooks()` call makes its own provider and hooks, with their own React context and their own live queries: an app with several databases makes one set per database. `createHooks` takes options too (see [Options](#options)).
 
 ```tsx file=samples/types/react.tsx region=provider
 ```
@@ -29,10 +29,10 @@ It needs React 19. The packages are not on npm yet: see the [quickstart](../gett
 ```tsx file=samples/types/react.tsx region=query
 ```
 
-Each live hook returns `{ status, data, error }`: `status` is `"loading"`, `"ready"` (with `data`) or `"error"` (with `error`). A failed live query has ended; once no component uses it, the next component to mount starts it again. When its database closes, a live hook shows `status: "error"` with a `DatabaseClosedError`. Write with the database from `useDatabase()`, which is `undefined` while it opens.
+Each live hook returns `{ status, data, error }`: `status` is `"loading"`, `"ready"` (with `data`) or `"error"` (with `error`). A failed live query has ended; once no component uses it, the next component to mount starts it again (or a `retry` option starts it sooner, see [Options](#options)). When its database closes, a live hook shows `status: "error"` with a `DatabaseClosedError`. Write with the database from `useDatabase()`, which is `undefined` while it opens.
 
 - **Renders.** A component renders again only when its result changes. A record that did not change keeps its object from the result before, so rows wrapped in `memo` skip it.
-- **Sharing.** Components that ask for the same query of the same database share one live query. A query is told apart by its contents, so writing it as an object literal in the component is fine.
+- **Sharing.** Components that ask for the same query of the same database, through hooks from the same `createHooks` call, share one live query. It stops as soon as the last of them unmounts. A query is told apart by its contents, so writing it as an object literal in the component is fine.
 
 To type one record, for example the prop of a row component, use `CollectionRecord<Database, "collection">`, where `Database` is the type you gave `createHooks`:
 
@@ -69,7 +69,10 @@ On the server there is no database: give the provider `database={undefined}`. Th
 | Name | Type | Default | What it does |
 |---|---|---|---|
 | `database` (provider prop) | database, promise of one, or `undefined` | (required) | The database the hooks below read. `undefined` on the server. |
+| `keepUnused` (`createHooks` option) | number (milliseconds) | `10000` | How long a live query that no component has subscribed to yet is kept: one started for a render that React then dropped, or for a component that suspended (kept until its first result, then this long). Raise it if a suspended component can take longer than that to show after its result came, for example while another part of its Suspense boundary still loads. It does not keep a query after the last component using it unmounts: that query stops at once. `1000` to `2147483647`; outside that, `createHooks` throws `RangeError`. |
 | `suspense` (hook option) | boolean | `false` | Suspend until the first result, and throw errors to the nearest error boundary. |
+| `enabled` (hook option) | boolean | `true` | `false` starts no live query: the hook gives `loading`. Use it while the component lacks what the query needs. Not with `suspense: true`: TypeScript refuses the pair, and the hook throws if it gets it. |
+| `retry` (hook option) | `{ times, delay? }` | none | Start a failed live query again, up to `times` more times (`0` to `1000`), `delay` milliseconds (default `1000`) after each failure. Until a retry gives a result, or none is left, the hook keeps showing what it showed (its last result, `loading`, or the Suspense fallback), then gives the error. A result counts the retries from zero again. Components that share a query share its retries: the first one's `retry` applies, and changing it later has no effect. Use it for failures that can pass, such as a storage error; an invalid query or a closed database fails every time, so a retry only shows the error later. Out of range, the hook throws `RangeError`. |
 
 The hooks:
 

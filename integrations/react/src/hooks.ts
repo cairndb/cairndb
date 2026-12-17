@@ -28,11 +28,16 @@ import {
   derivedStart,
   type ErrorResult,
   failed,
+  KEEP_UNUSED_MS,
+  type LiveCache,
   type LiveResult,
   LOADING,
-  liveEntry,
+  liveCache,
+  MAX_WAIT_MS,
+  MIN_KEEP_UNUSED_MS,
   queryKey,
   type ReadyResult,
+  type Retry,
   ready,
   type Start,
   sameValue,
@@ -49,20 +54,56 @@ export type CollectionRecord<DB, N extends CollectionName<DB>> = ShapesOf<DB>[N]
   ? RecordOf<ShapesOf<DB>[N]>
   : RecordOf;
 
-/** Options every live hook takes. */
-export interface LiveOptions {
+/**
+ * Options every live hook takes. `enabled: false` cannot go with `suspense: true`: the types
+ * refuse it, and at run time the hook throws.
+ */
+export type LiveOptions = RetryOption &
+  (
+    | {
+        /**
+         * Suspend while the first result is loading, and throw an error to the nearest error
+         * boundary, instead of returning `loading` or `error`. On the server, where there is no
+         * database, the hook throws, so React shows the Suspense fallback there and renders
+         * the component in the browser.
+         */
+        suspense?: boolean;
+        /** `false` starts no live query, and the hook gives `loading`. Default `true`. */
+        enabled?: true;
+      }
+    | {
+        suspense?: false;
+        /**
+         * `false` starts no live query: the hook gives `loading`. For a query that needs
+         * something the component does not have yet.
+         */
+        enabled: boolean;
+      }
+  );
+
+/** The `retry` option of the live hooks. */
+export interface RetryOption {
   /**
-   * Suspend while the first result is loading, and throw an error to the nearest error
-   * boundary, instead of returning `loading` or `error`. On the server, where there is no
-   * database, the hook throws, so React shows the Suspense fallback there and renders the
-   * component in the browser.
+   * Start a failed live query again, up to `times` more times (0 to 1000), `delay`
+   * milliseconds (default 1000) after each failure. The hook shows what it showed until a
+   * retry gives a result, or until no retry is left: then it gives the error. A result counts
+   * the retries from zero again. Components that ask for the same query share it, and the
+   * first one's `retry` applies. Out of range, the hook throws `RangeError`.
    */
-  suspense?: boolean;
+  retry?: { times: number; delay?: number };
 }
 
 /** {@link LiveOptions} with Suspense on. */
-export interface SuspenseOptions extends LiveOptions {
-  suspense: true;
+export type SuspenseOptions = RetryOption & { suspense: true; enabled?: true };
+
+/** Options of {@link createHooks}. */
+export interface HooksOptions {
+  /**
+   * How long, in milliseconds, a live query no component subscribes to is kept: one started
+   * while rendering for a render React then dropped, or for Suspense (kept until its first
+   * result, then this long). Default 10 000; at least 1000.
+   */
+  keepUnused?: number;
 }
 
 /** A record's open conflicts, with the means to resolve them. */
@@ -252,13 +293,39 @@ interface LiveSpec<T> {
   equal?: (a: T, b: T) => boolean;
 }
 
+/** The most retries a hook may ask for. */
+const MAX_RETRIES = 1_000;
+
+/** The retry a hook asked for, checked; `undefined` for none. */
+function retryOf(options: LiveOptions | undefined): Retry | undefined {
+  const retry = options?.retry;
+  if (retry === undefined) return undefined;
+  const delay = retry.delay ?? 1_000;
+  if (!Number.isInteger(retry.times) || retry.times < 0 || retry.times > MAX_RETRIES) {
+    throw new RangeError(
+      `retry.times must be a whole number from 0 to ${MAX_RETRIES}: got ${retry.times}`,
+    );
+  }
+  if (!(delay >= 0 && delay <= MAX_WAIT_MS)) {
+    throw new RangeError(`retry.delay must be 0 to ${MAX_WAIT_MS} milliseconds: got ${delay}`);
+  }
+  return retry.times === 0 ? undefined : { times: retry.times, delay };
+}
+
 function useLive<T>(
   context: Context<DatabaseState>,
-  spec: LiveSpec<T> | undefined,
+  cache: LiveCache,
+  live: LiveSpec<T> | undefined,
   options: LiveOptions | undefined,
 ): LiveResult<T> | LiveResult<undefined> {
   const state = useContext(context);
   const suspense = options?.suspense === true;
+  const enabled = options?.enabled !== false;
+  if (suspense && !enabled) {
+    throw new Error("enabled: false cannot be used with suspense: true");
+  }
+  const retry = retryOf(options);
+  const spec = enabled ? live : undefined;
   let database = state.status === "open" ? state.database : undefined;
   if (suspense) {
     if (state.status === "none") {
@@ -274,13 +341,20 @@ function useLive<T>(
     database = use(state.promise);
   }
   const entry =
-    database && spec ? liveEntry(database, spec.key, spec.start(database), spec.equal) : undefined;
-  const idle: LiveResult<undefined> =
-    state.status === "failed" ? state.result : spec === undefined ? READY_NONE : LOADING;
+    database && spec
+      ? cache(database, spec.key, spec.start(database), { equal: spec.equal, retry })
+      : undefined;
+  // No key gives `undefined` at once; a hook that is not enabled gives `loading`.
+  const none: LiveResult<undefined> = !enabled
+    ? LOADING
+    : live === undefined
+      ? READY_NONE
+      : LOADING;
+  const idle: LiveResult<undefined> = state.status === "failed" && enabled ? state.result : none;
   const result = useSyncExternalStore<LiveResult<T> | LiveResult<undefined>>(
     entry ? entry.subscribe : noSubscribe,
     entry ? entry.getSnapshot : () => idle,
-    () => (spec === undefined ? READY_NONE : LOADING),
+    () => none,
   );
   if (!suspense) return result;
   use(entry ? entry.firstResult() : DONE);
@@ -395,8 +469,19 @@ function sameConflicts(a: RecordConflicts | undefined, b: RecordConflicts | unde
  * export const { CairnDBProvider, useQuery, useRecord } =
  *   createHooks<Awaited<ReturnType<typeof open>>>();
  * ```
+ *
+ * Each set keeps its own live queries, so `keepUnused` applies to the queries of its hooks.
  */
-export function createHooks<DB = Database<Record<string, AnyShape>>>(): Hooks<DB> {
+export function createHooks<DB = Database<Record<string, AnyShape>>>(
+  options: HooksOptions = {},
+): Hooks<DB> {
+  const keepUnused = options.keepUnused ?? KEEP_UNUSED_MS;
+  if (!(keepUnused >= MIN_KEEP_UNUSED_MS && keepUnused <= MAX_WAIT_MS)) {
+    throw new RangeError(
+      `keepUnused must be ${MIN_KEEP_UNUSED_MS} to ${MAX_WAIT_MS} milliseconds: got ${keepUnused}`,
+    );
+  }
+  const cache = liveCache(keepUnused);
   const context = createContext<DatabaseState>(NONE);
   context.displayName = "CairnDB";
 
@@ -413,6 +498,7 @@ export function createHooks<DB = Database<Record<string, AnyShape>>>(): Hooks<DB
   function useQuery(collection: string, query?: QueryInput, options?: LiveOptions) {
     return useLive<AnyRecord[]>(
       context,
+      cache,
       {
         key: `find\u0000${collection}\u0000${queryKey(query)}`,
         start: findStart(collection, query),
@@ -426,12 +512,13 @@ export function createHooks<DB = Database<Record<string, AnyShape>>>(): Hooks<DB
       key === undefined
         ? undefined
         : { key: recordKey(collection, key), start: recordStart(collection, key) };
-    return useLive(context, spec, options);
+    return useLive(context, cache, spec, options);
   }
 
   function useCount(collection: string, query?: QueryInput, options?: LiveOptions) {
     return useLive<number>(
       context,
+      cache,
       {
         key: `count\u0000${collection}\u0000${queryKey(query)}`,
         start: (database) => (next, fail) =>
@@ -442,6 +529,7 @@ export function createHooks<DB = Database<Record<string, AnyShape>>>(): Hooks<DB
   }
 
   function useConflicts(collection: string, key: string | undefined, options?: LiveOptions) {
+    const retry = retryOf(options);
     const spec: LiveSpec<RecordConflicts | undefined> | undefined =
       key === undefined
         ? undefined
@@ -450,17 +538,21 @@ export function createHooks<DB = Database<Record<string, AnyShape>>>(): Hooks<DB
             // Made from the record's live query, which `useRecord` on the same key shares.
             start: (database) => (next, fail) => {
               const target = database.collection(collection);
+              // The record's query gets the same retry, as if `useRecord` had asked for it.
               const record = () =>
-                liveEntry(
+                cache(
                   database,
                   recordKey(collection, key),
                   recordStart(collection, key)(database),
+                  {
+                    retry,
+                  },
                 );
               return derivedStart(record, (found) => conflictsOf(target, key, found))(next, fail);
             },
             equal: sameConflicts,
           };
-    return useLive(context, spec, options);
+    return useLive(context, cache, spec, options);
   }
 
   return {
