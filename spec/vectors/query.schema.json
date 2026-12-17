@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://cairndb.dev/spec/vectors/query.schema.json",
+  "$id": "https://cairndb.github.io/cairndb/spec/vectors/query.schema.json",
   "title": "CairnDB query test vector or dataset",
   "oneOf": [{ "$ref": "#/$defs/vector" }, { "$ref": "#/$defs/dataset" }],
   "$defs": {

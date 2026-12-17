@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://cairndb.dev/spec/vectors/merge.schema.json",
+  "$id": "https://cairndb.github.io/cairndb/spec/vectors/merge.schema.json",
   "title": "CairnDB merge test vector",
   "type": "object",
   "required": ["id", "description", "spec", "schema", "devices", "steps", "expect"],

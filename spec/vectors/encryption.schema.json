@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://cairndb.dev/spec/vectors/encryption.schema.json",
+  "$id": "https://cairndb.github.io/cairndb/spec/vectors/encryption.schema.json",
   "title": "CairnDB encryption vector",
   "description": "One test vector of spec/encryption.md. Byte strings are lower-case hex.",
   "type": "object",

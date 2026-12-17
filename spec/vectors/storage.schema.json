@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://cairndb.dev/spec/vectors/storage.schema.json",
+  "$id": "https://cairndb.github.io/cairndb/spec/vectors/storage.schema.json",
   "title": "Storage test vector",
   "description": "One test vector of the byte-exact rules of spec/storage.md and the export of spec/data-model.md. See spec/vectors/README.md.",
   "type": "object",

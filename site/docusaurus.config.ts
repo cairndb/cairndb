@@ -11,9 +11,9 @@ const repoUrl = "https://github.com/cairndb/cairndb";
 const config: Config = {
   title: "CairnDB",
   tagline: "A local-first database: records stay on the device and merge by field rules.",
-  // Placeholders until the site has a domain.
-  url: "https://cairndb.dev",
-  baseUrl: "/",
+  // Served by GitHub Pages from the cairndb/cairndb repository.
+  url: "https://cairndb.github.io",
+  baseUrl: "/cairndb/",
   trailingSlash: false,
   onBrokenLinks: "throw",
   onBrokenAnchors: "throw",
