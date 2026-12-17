@@ -104,6 +104,24 @@ pub(super) fn next(sync: &mut DatabaseSync) -> Body {
     body
 }
 
+/// `sync` resets with `identity`, keeping `keep` (7.8): it logs in as the identity, the relay
+/// serves nothing new, and the reset is made.
+fn reset_now(
+    sync: &mut DatabaseSync,
+    identity: PrivateKeys,
+    keep: &[crate::device_list::Fingerprint],
+    random: &crate::testing::Counter,
+) {
+    sync.reset(identity, keep, random, &mut Vec::new()).unwrap();
+    sync.session = Session::Open;
+    let Body::FetchEntries { .. } = next(sync) else {
+        panic!("logged in as the identity, the database fetches first");
+    };
+    sync.on_entries(&[], false, 0, &mut Vec::new());
+    sync.prepare(0, random, &mut Vec::new()).unwrap();
+    assert!(!sync.is_reset_pending(), "the reset is made");
+}
+
 /// Batch 1 under `id`, signed by `keys` and sealed under epoch 1, as `sync` would read it.
 fn sealed_under(world: &World, sync: &DatabaseSync, id: DeviceId, keys: &PrivateKeys) -> Vec<u8> {
     sealed(world, sync, id, keys, 2, 1)
@@ -407,8 +425,7 @@ fn new_keys_the_relay_refuses_bring_the_old_keys_back_and_a_reset_works() {
     // The app recovers with a reset (7.8), built on what the relay holds.
     let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
     let identity = std::mem::replace(&mut world.identity, spare);
-    let mut out = Vec::new();
-    b.reset(identity, &[], &world.random, &mut out).unwrap();
+    reset_now(&mut b, identity, &[], &world.random);
     let reset = Entry::decode(b.outbox_entries.back().unwrap()).unwrap();
     assert!(!reset.body().parents.contains(&add));
 }
@@ -860,8 +877,7 @@ fn a_reset_names_what_it_holds_where_no_trusted_removal_set_a_cut_off() {
     };
     a.held.insert((b_id, 2), off_chain);
     a.processed.insert(b_id, 2);
-    a.reset(identity, &[], &world.random, &mut Vec::new())
-        .unwrap();
+    reset_now(&mut a, identity, &[], &world.random);
     let reset = Entry::decode(a.outbox_entries.back().unwrap()).unwrap();
     let Kind::Reset { cutoffs, .. } = &reset.body().kind else {
         panic!("a reset");
@@ -909,8 +925,7 @@ fn a_reset_keeps_the_cutoff_of_a_device_removed_by_the_cascade() {
     };
     a.held.insert((c_id, 1), held);
     a.processed.insert(c_id, 1);
-    a.reset(identity, &[], &world.random, &mut Vec::new())
-        .unwrap();
+    reset_now(&mut a, identity, &[], &world.random);
     let reset = Entry::decode(a.outbox_entries.back().unwrap()).unwrap();
     let Kind::Reset { cutoffs, .. } = &reset.body().kind else {
         panic!("a reset");
@@ -950,8 +965,7 @@ fn a_reset_names_a_device_its_removed_adder_removed() {
     };
     a.held.insert((c_id, 1), held);
     a.processed.insert(c_id, 1);
-    a.reset(identity, &[], &world.random, &mut Vec::new())
-        .unwrap();
+    reset_now(&mut a, identity, &[], &world.random);
     let reset = Entry::decode(a.outbox_entries.back().unwrap()).unwrap();
     let Kind::Reset { cutoffs, .. } = &reset.body().kind else {
         panic!("a reset");
@@ -1013,8 +1027,7 @@ fn a_reset_works_out_a_deep_diamond_of_adds_at_once() {
             .is_current(&a.list.state().removed().iter().next().copied().unwrap())
     );
     let started = std::time::Instant::now();
-    a.reset(identity, &[], &world.random, &mut Vec::new())
-        .unwrap();
+    reset_now(&mut a, identity, &[], &world.random);
     assert!(
         started.elapsed() < std::time::Duration::from_secs(20),
         "took {:?}",
@@ -1073,8 +1086,7 @@ fn a_reset_is_a_removal_point_only_of_devices_it_knows() {
     };
     a.held.insert((y_id, 1), held);
     a.processed.insert(y_id, 1);
-    a.reset(identity, &[], &world.random, &mut Vec::new())
-        .unwrap();
+    reset_now(&mut a, identity, &[], &world.random);
     let reset = Entry::decode(a.outbox_entries.back().unwrap()).unwrap();
     let Kind::Reset { cutoffs, .. } = &reset.body().kind else {
         panic!("a reset");
@@ -1295,8 +1307,7 @@ fn a_refused_reset_does_not_reinstate() {
     assert_eq!(b.session, Session::Stopped);
     let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
     let identity = std::mem::replace(&mut world.identity, spare);
-    b.reset(identity, &[], &world.random, &mut Vec::new())
-        .unwrap();
+    reset_now(&mut b, identity, &[], &world.random);
     assert!(b.lifecycle.is_identity_session());
     assert!(b.status(crate::protocol::State::Syncing).pending_entries > 0);
     let reset = Entry::decode(b.outbox_entries.back().unwrap())
@@ -1318,6 +1329,393 @@ fn a_refused_reset_does_not_reinstate() {
             .map(|e| e.name),
         Some("invalidEntry")
     );
+}
+
+/// B learns of its removal from the relay alone (`deviceRemoved`), before it holds A's
+/// `removeDevice`: `syncNow` does not log it in again (7.8). B then resets keeping itself and A.
+/// Logged in as the identity, it fetches what the relay holds first, so its one reset sees the
+/// removal and B is current after it; `reinstated` comes once the relay stores it.
+#[test]
+fn a_reset_on_the_relays_word_is_made_after_the_removal_is_fetched() {
+    let (mut world, mut a, mut b) = two();
+    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
+        .unwrap();
+    let removal = Entry::decode(&a.outbox_entries[0]).unwrap();
+    b.stop(ErrorCode::DeviceRemoved);
+    b.sync_now();
+    assert_eq!(b.session, Session::Stopped, "removed: one login a day");
+
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let identity = std::mem::replace(&mut world.identity, spare);
+    b.reset(identity, &[a.fingerprint], &world.random, &mut Vec::new())
+        .unwrap();
+    assert!(
+        b.outbox_entries.is_empty(),
+        "nothing is signed before the fetch"
+    );
+    b.session = Session::Open;
+    let Body::FetchEntries { .. } = next(&mut b) else {
+        panic!("the identity fetches first");
+    };
+    b.on_entries(&[removal.encode()], false, 0, &mut Vec::new());
+    b.prepare(0, &world.random, &mut Vec::new()).unwrap();
+    assert_eq!(b.outbox_entries.len(), 1, "one reset");
+    let reset = Entry::decode(&b.outbox_entries[0]).unwrap();
+    assert!(reset.body().parents.contains(&removal.hash()));
+    assert!(b.list.state().is_current(&b.fingerprint));
+    assert!(!b.notices.contains(&Notice::Reinstated));
+
+    let Body::AppendEntries {
+        entries, grants, ..
+    } = next(&mut b)
+    else {
+        panic!("then the reset goes");
+    };
+    let results = vec![stored(); entries.len() + grants.len()];
+    b.appended(entries.len(), grants.len(), &results, 0, &mut Vec::new());
+    assert!(b.next_request(0).is_none());
+    assert!(b.notices.contains(&Notice::Reinstated));
+    assert!(!b.lifecycle.is_identity_session());
+}
+
+/// B resets keeping A and C; meanwhile A removed C. The list changed under the person's
+/// choice: nothing is signed, the identity's session ends, and the app is told why.
+#[test]
+fn a_reset_whose_chosen_device_was_removed_meanwhile_is_not_made() {
+    let (mut world, mut a, mut b) = two();
+    let c = world.fingerprint('C');
+    a.remove_devices(&[c], &world.random, &mut Vec::new())
+        .unwrap();
+    let removal = a.outbox_entries[0].clone();
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let identity = std::mem::replace(&mut world.identity, spare);
+    b.reset(
+        identity,
+        &[a.fingerprint, c],
+        &world.random,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    b.session = Session::Open;
+    next(&mut b);
+    b.on_entries(std::slice::from_ref(&removal), false, 0, &mut Vec::new());
+    b.prepare(0, &world.random, &mut Vec::new()).unwrap();
+    assert!(b.outbox_entries.is_empty(), "nothing signed");
+    assert!(b.notices.contains(&Notice::ResetNotMade {
+        reason: "listChanged"
+    }));
+    assert!(!b.lifecycle.is_identity_session());
+    assert!(!b.list.state().is_current(&c));
+}
+
+/// B's list is stale: it holds only the create and B's add. Meanwhile A added tablet C; C was
+/// stolen, added the thief's D, and removed B and A. The person resets from B keeping A: the
+/// fetched list shows A removed, so no reset is signed, and the thief's devices are never kept.
+/// Pushes from the relay afterwards never make the identity sign anything.
+#[test]
+#[allow(clippy::too_many_lines)] // the thief's history is built in place
+fn a_reset_never_keeps_a_thiefs_devices() {
+    use crate::device_list::{Body as EntryBody, EpochStart};
+    use cairndb_crypto::database_key_check;
+    let world = World::with_devices(4);
+    let create = world.create();
+    let add_b = world.add('A', 'B', 2, &create);
+    let add_c = world.add('A', 'C', 3, &add_b);
+    let add_d = world.add('C', 'D', 4, &add_c);
+    let rm_b = world.remove(
+        'C',
+        'B',
+        LastBatch {
+            number: 0,
+            hash: None,
+        },
+        2,
+        5,
+        &add_d,
+    );
+    let rm_a = {
+        let kind = Kind::RemoveDevice {
+            device: world.fingerprint('A'),
+            cutoffs: [(
+                A_ID,
+                LastBatch {
+                    number: 0,
+                    hash: None,
+                },
+            )]
+            .into(),
+            epoch: Some(EpochStart {
+                epoch: 3,
+                key_check: database_key_check(&World::epoch_key(3), &SYNC_ID, 3),
+                identity_grant: make_grant(
+                    &SYNC_ID,
+                    3,
+                    &World::epoch_key(3),
+                    world.identity.public_keys(),
+                    world.device('C'),
+                    &world.random,
+                )
+                .unwrap(),
+            }),
+        };
+        let body = EntryBody {
+            sync_id: SYNC_ID,
+            number: 6,
+            parents: vec![rm_b.hash()],
+            signer: world.fingerprint('C'),
+            kind,
+        };
+        Entry::sign(body, world.device('C'), &world.random).unwrap()
+    };
+    let (fa, fc, fd) = (
+        world.fingerprint('A'),
+        world.fingerprint('C'),
+        world.fingerprint('D'),
+    );
+    let rm_b2 = world.remove(
+        'C',
+        'B',
+        LastBatch {
+            number: 0,
+            hash: None,
+        },
+        2,
+        4,
+        &add_c,
+    );
+    let (mut world, a, mut b) = syncs(world, &[&create, &add_b]);
+    assert_eq!(a.fingerprint, fa);
+    b.stop(ErrorCode::DeviceRemoved);
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let identity = std::mem::replace(&mut world.identity, spare);
+    let identity_fingerprint = identity.public_keys().fingerprint();
+    b.reset(identity, &[fa], &world.random, &mut Vec::new())
+        .unwrap();
+    b.session = Session::Open;
+    let Body::FetchEntries { .. } = next(&mut b) else {
+        panic!("fetch first");
+    };
+    let served: Vec<Vec<u8>> = [&add_c, &add_d, &rm_b, &rm_a]
+        .iter()
+        .map(|e| e.encode())
+        .collect();
+    b.on_entries(&served, false, 0, &mut Vec::new());
+    b.prepare(0, &world.random, &mut Vec::new()).unwrap();
+    let signed_by_identity = |b: &DatabaseSync| {
+        b.outbox_entries
+            .iter()
+            .filter(|bytes| Entry::decode(bytes).unwrap().body().signer == identity_fingerprint)
+            .count()
+    };
+    assert_eq!(
+        signed_by_identity(&b),
+        0,
+        "A was removed: nothing is signed"
+    );
+    assert!(b.notices.contains(&Notice::ResetNotMade {
+        reason: "listChanged"
+    }));
+    assert!(
+        !b.lifecycle.is_identity_session(),
+        "the identity's keys are gone"
+    );
+    for entry in b.list.entries() {
+        if let Kind::Reset { keep, .. } = &entry.body().kind {
+            assert!(!keep.contains(&fc) && !keep.contains(&fd));
+        }
+    }
+
+    // A pushed `heads` and a forked removal of B by the thief: still nothing signed.
+    b.entries_due = true;
+    if let Some((Body::FetchEntries { .. }, _)) = b.next_request(0) {
+        b.reply_came();
+        b.on_entries(&[rm_b2.encode()], false, 0, &mut Vec::new());
+    }
+    b.prepare(0, &world.random, &mut Vec::new()).unwrap();
+    assert_eq!(signed_by_identity(&b), 0);
+}
+
+/// B's list is stale: it holds only the create and B's add. Meanwhile A added C, which was
+/// stolen and removed B. The person resets from B keeping A, who is still current; but C is
+/// current and the person was never shown it: nothing is signed, and the app is told.
+#[test]
+fn a_reset_does_not_cut_off_a_device_the_person_was_never_shown() {
+    let world = World::with_devices(4);
+    let create = world.create();
+    let add_b = world.add('A', 'B', 2, &create);
+    let add_c = world.add('A', 'C', 3, &add_b);
+    let rm_b = world.remove(
+        'C',
+        'B',
+        LastBatch {
+            number: 0,
+            hash: None,
+        },
+        2,
+        4,
+        &add_c,
+    );
+    let (mut world, a, mut b) = syncs(world, &[&create, &add_b]);
+    b.stop(ErrorCode::DeviceRemoved);
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let identity = std::mem::replace(&mut world.identity, spare);
+    b.reset(identity, &[a.fingerprint], &world.random, &mut Vec::new())
+        .unwrap();
+    b.session = Session::Open;
+    next(&mut b);
+    b.on_entries(&[add_c.encode(), rm_b.encode()], false, 0, &mut Vec::new());
+    assert!(b.list.state().is_current(&a.fingerprint));
+    b.prepare(0, &world.random, &mut Vec::new()).unwrap();
+    assert_eq!(b.outbox_entries.len(), 0, "nothing signed");
+    assert!(b.notices.contains(&Notice::ResetNotMade {
+        reason: "listChanged"
+    }));
+    assert!(!b.lifecycle.is_identity_session());
+}
+
+/// B makes its reset and restarts before it is sent; given the identity again, it sends it, and
+/// the relay refuses it for good, with its grants: they are not sent again after the restart.
+#[test]
+fn a_refused_resets_grants_are_not_sent_again_after_a_restart() {
+    let (mut world, mut a, mut b) = two();
+    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
+        .unwrap();
+    let removal = a.outbox_entries[0].clone();
+    b.on_entries(&[removal], false, 0, &mut Vec::new());
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let identity = std::mem::replace(&mut world.identity, spare);
+    reset_now(&mut b, identity, &[a.fingerprint], &world.random);
+    assert_ne!(b.outbox_grants.len(), 0);
+    // The restart loses the identity's keys; the app gives them again.
+    let identity = b.lifecycle.take_identity().unwrap();
+
+    let entries: Vec<Vec<u8>> = b.list.entries().map(Entry::encode).collect();
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let device = std::mem::replace(&mut b.device, spare);
+    let stored = Stored {
+        sync_id: SYNC_ID,
+        identity: b.list.identity(),
+        device,
+        device_ids: b.own_ids.clone(),
+        entries,
+        grants: Vec::new(),
+        batches: Vec::new(),
+        version_vector: BTreeMap::new(),
+        chains: Vec::new(),
+        unacknowledged: Vec::new(),
+        state: SyncState {
+            created: true,
+            outbox_entries: b.outbox_entries.iter().cloned().collect(),
+            outbox_grants: b.outbox_grants.iter().cloned().collect(),
+            ..SyncState::default()
+        },
+        report_sequence: b.reports.sequence,
+        reports: Vec::new(),
+        previous_device: None,
+        snapshots: Vec::new(),
+    };
+    let mut b = DatabaseSync::resume(stored).unwrap();
+    b.core_state(1, 0, 0, Vec::new());
+    assert!(b.lifecycle.is_identity_needed());
+    b.give_identity(identity).unwrap();
+    b.session = Session::Open;
+    let Body::FetchEntries { .. } = next(&mut b) else {
+        panic!("the identity fetches first");
+    };
+    b.on_entries(&[], false, 0, &mut Vec::new());
+    b.prepare(0, &world.random, &mut Vec::new()).unwrap();
+    let Body::AppendEntries {
+        entries, grants, ..
+    } = next(&mut b)
+    else {
+        panic!("the reset goes");
+    };
+    let fix = Outcome {
+        code: ErrorCode::UnknownEpoch.code(),
+        value: Value::Null,
+    };
+    let mut results = vec![fix; entries.len() + grants.len()];
+    results[0] = refused();
+    b.appended(entries.len(), grants.len(), &results, 0, &mut Vec::new());
+    assert_eq!(b.outbox_entries.len(), 0);
+    assert_eq!(b.outbox_grants.len(), 0, "the reset's grants are dropped");
+    assert!(!b.lifecycle.is_identity_session());
+}
+
+/// Once its one reset is made, a relay's pushes and new entries never make the identity sign a
+/// second one.
+#[test]
+fn pushes_never_make_a_second_identity_entry() {
+    let (mut world, mut a, mut b) = two();
+    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
+        .unwrap();
+    let removal = a.outbox_entries[0].clone();
+    b.stop(ErrorCode::DeviceRemoved);
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let identity = std::mem::replace(&mut world.identity, spare);
+    reset_now(&mut b, identity, &[a.fingerprint], &world.random);
+    assert_eq!(b.outbox_entries.len(), 1);
+    // The relay pushes heads and serves A's removal, which the reset did not see.
+    for _ in 0..3 {
+        b.entries_due = true;
+        let Body::FetchEntries { .. } = next(&mut b) else {
+            panic!("a fetch");
+        };
+        b.on_entries(std::slice::from_ref(&removal), false, 0, &mut Vec::new());
+        b.prepare(0, &world.random, &mut Vec::new()).unwrap();
+        assert_eq!(b.outbox_entries.len(), 1, "still the one reset");
+    }
+}
+
+/// The relay refuses the reset for good, and its grants with a code to fix: the grants are not
+/// sent again, and the identity's session ends.
+#[test]
+fn a_refused_resets_grants_are_not_sent_again() {
+    let (mut world, mut a, mut b) = two();
+    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
+        .unwrap();
+    let removal = a.outbox_entries[0].clone();
+    b.on_entries(&[removal], false, 0, &mut Vec::new());
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let identity = std::mem::replace(&mut world.identity, spare);
+    reset_now(&mut b, identity, &[a.fingerprint], &world.random);
+    let Body::AppendEntries {
+        entries, grants, ..
+    } = next(&mut b)
+    else {
+        panic!("the reset goes");
+    };
+    assert_ne!(grants.len(), 0);
+    let fix = Outcome {
+        code: ErrorCode::UnknownParent.code(),
+        value: Value::Null,
+    };
+    let mut results = vec![fix; entries.len() + grants.len()];
+    results[0] = refused();
+    b.appended(entries.len(), grants.len(), &results, 0, &mut Vec::new());
+    assert!(b.outbox_entries.is_empty());
+    assert!(b.outbox_grants.is_empty(), "the reset's grants are dropped");
+    assert!(b.next_request(0).is_none());
+    assert!(!b.lifecycle.is_identity_session());
+}
+
+/// B, stopped on the relay's word alone, learns at a later login of A's removal and of a reset
+/// that keeps it, in one reply: it is `reinstated`, though its list never showed it removed.
+#[test]
+fn a_reset_learned_after_the_relays_word_reinstates() {
+    let (mut world, mut a, mut b) = two();
+    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
+        .unwrap();
+    let removal = a.outbox_entries[0].clone();
+    b.stop(ErrorCode::DeviceRemoved);
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let identity = std::mem::replace(&mut world.identity, spare);
+    reset_now(&mut a, identity, &[b.fingerprint], &world.random);
+    let reset = a.outbox_entries.back().unwrap().clone();
+    b.session = Session::Open;
+    b.on_entries(&[removal, reset], false, 0, &mut Vec::new());
+    assert!(b.list.state().is_current(&b.fingerprint));
+    assert!(b.notices.contains(&Notice::Reinstated));
 }
 
 /// B joins after pairing, and the relay serves every entry but the one adding B: B stays

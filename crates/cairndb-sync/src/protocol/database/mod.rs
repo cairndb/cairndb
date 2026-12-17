@@ -839,11 +839,10 @@ impl DatabaseSync {
     }
 
     /// The app asks for an exchange now (`syncNow`): a stopped database logs in again, unless
-    /// this device was removed (it logs in once a day, 7.8), and one held back after an error
-    /// tries at once.
+    /// this device was removed, in its list or on the relay's word (it logs in once a day,
+    /// 7.8), and one held back after an error tries at once.
     pub(crate) fn sync_now(&mut self) {
-        let removed = self.list.state().removed().contains(&self.fingerprint);
-        if self.session == Session::Stopped && !removed {
+        if self.session == Session::Stopped && !self.is_removed() {
             self.session = Session::Closed;
         }
         self.hold = 0;
@@ -1004,6 +1003,12 @@ impl DatabaseSync {
                 }
             }
         }
+        // The grants of a reset refused for good are not sent again: no entry names their key.
+        let refused = self.take_refused_reset_grants();
+        if !refused.is_empty() {
+            again_grants.retain(|grant| !refused.contains(grant));
+            self.outbox_grants.retain(|grant| !refused.contains(grant));
+        }
         for entry in again_entries.into_iter().rev() {
             self.outbox_entries.push_front(entry);
         }
@@ -1060,8 +1065,25 @@ impl DatabaseSync {
 
     fn choose_request(&mut self, now: u64) -> Option<(Body, Requested)> {
         let sync_id = self.sync_id;
-        // Logged in as the identity, the database only sends the reset (7.1).
+        // Logged in as the identity, the database fetches what the relay holds, then only sends
+        // the reset (7.1, 7.8).
         if self.lifecycle.is_identity_session() {
+            if self.entries_due {
+                let body = Body::FetchEntries {
+                    sync_id,
+                    heads: self
+                        .heads_without_outbox()
+                        .into_iter()
+                        .take(MAX_FETCH_HASHES)
+                        .collect(),
+                    want: Vec::new(),
+                };
+                return Some((body, Requested::Entries));
+            }
+            if self.is_reset_pending() {
+                // Made in `prepare` once the fetch is over.
+                return None;
+            }
             if self.outbox_entries.is_empty() && self.outbox_grants.is_empty() {
                 self.outbox_answered();
                 return None;
@@ -1170,6 +1192,9 @@ impl DatabaseSync {
     ) -> Result<(), R::Error> {
         if self.session == Session::Stopped {
             return Ok(());
+        }
+        if self.lifecycle.is_identity_session() {
+            self.make_pending_reset(random, out)?;
         }
         self.rotate_if_needed(random, out)?;
         self.seal(random, out)?;

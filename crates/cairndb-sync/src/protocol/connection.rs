@@ -304,10 +304,15 @@ impl Connection {
 
     /// A reset of a database with the recovery words (7.8): `identity` is the identity's keys,
     /// derived from them, and `keep` the devices the reset keeps besides this one. The database
-    /// logs in as the identity to send the reset, then forgets `identity` and logs in again as
-    /// this device.
+    /// logs in as the identity, fetches the list the relay holds, makes the reset from it and
+    /// sends it, then forgets `identity` and logs in again as this device. If a device in `keep`
+    /// that was current is not current in the fetched list, or a device is current there that the
+    /// list held here did not know, nothing is signed and
+    /// [`Notice::ResetNotMade`](super::Notice::ResetNotMade) says so: the app shows the list
+    /// again and asks.
     ///
-    /// After a restart before the reset was sent, [`Action::IdentityNeeded`] asks for the
+    /// After a restart before the reset was made, nothing was signed: the app asks again. After
+    /// a restart once it was made but not sent, [`Action::IdentityNeeded`] asks for the
     /// identity's keys again: give them with [`Connection::send_reset`].
     ///
     /// # Errors

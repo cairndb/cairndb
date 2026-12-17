@@ -1,8 +1,8 @@
 //! Pairing (`spec/sync.md` section 9, `spec/threat-model.md` section 5.14) when it does not go as
-//! planned, against the in-memory relay of `tests/relay`: a relay that changes the slots'
-//! bodies or sends a device's own commitment back, a relay in the middle of a typed code, a
-//! stranger who writes slot 1 first with a scanned code, a wrong typed code, the 10 minutes
-//! running out, and either side cancelling. New devices that pair and join, with real
+//! planned, against the relay's own logic (`cairndb-relay`) over a store in memory: a relay that
+//! changes the slots' bodies or sends a device's own commitment back, a relay in the middle of a
+//! typed code, a stranger who writes slot 1 first with a scanned code, a wrong typed code, the
+//! 10 minutes running out, and either side cancelling. New devices that pair and join, with real
 //! databases, are in `tests/protocol.rs`.
 //!
 //! Device E holds the database (it created it); N is the new device; X is a stranger who saw the
@@ -10,13 +10,12 @@
 
 #![cfg(not(target_family = "wasm"))]
 
-#[allow(dead_code)] // the relay's helpers that only `tests/protocol.rs` needs
-mod relay;
-
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
 
 use cairndb_crypto::{Key, PrivateKeys, RandomSource, Seeds};
+use cairndb_relay::{MemoryStore, Output, Relay as Logic, RelayStore, Settings};
 use cairndb_sync::device_list::{DeviceId, Entry, KeyBytes, Kind};
 use cairndb_sync::pairing::{
     Answer, Facts, ScannedCode, TypedCode, commitment, device_payload, opening, slot_body,
@@ -28,7 +27,8 @@ use cairndb_sync::protocol::{
 };
 use cairndb_sync::{Error, SendError};
 
-use relay::{ORIGIN, Relay};
+/// The relay's public origin.
+const ORIGIN: &str = "https://relay.example.org";
 
 const SYNC_ID: [u8; 16] = [9; 16];
 const E: usize = 0;
@@ -62,8 +62,103 @@ fn new_keys(random: &Random) -> PrivateKeys {
 /// A hostile relay's change to a reply on its way to a device: the device and the body.
 type Rewrite = Box<dyn FnMut(usize, &Body) -> Option<Body>>;
 
-/// A hostile relay's change to its own mailboxes.
-type Tamper = Box<dyn FnMut(&mut Relay)>;
+/// A hostile relay's change to a request on its way in, knowing what its store holds: it may
+/// change the request, and returns the slots it then puts itself (mailbox, slot, body).
+type Tamper = Box<dyn FnMut(&MemoryStore, &mut Body) -> Vec<([u8; 16], u64, Vec<u8>)>>;
+
+/// Messages to devices by place; an empty one says the relay closed the device's connection.
+type Out = Vec<(usize, Vec<u8>)>;
+
+/// The relay's own logic (`cairndb-relay`) over a store in memory: each device on its own
+/// connection and address, and one more connection of its own, for the slots a hostile relay
+/// puts itself.
+struct Relay {
+    logic: Logic<MemoryStore>,
+}
+
+/// The relay's own connection, after the devices'.
+const RELAY_ITSELF: u64 = 3;
+
+fn address(at: u64) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, u8::try_from(at).unwrap()))
+}
+
+impl Relay {
+    fn new(now: u64, random: &impl RandomSource) -> Self {
+        // Mailbox requests are not limited here: one test holds 40 pairings at once, each
+        // reading its slot every second. The relay's limits have tests of their own.
+        let settings = Settings {
+            mailbox_requests_per_minute: u32::MAX,
+            ..Settings::new(ORIGIN)
+        };
+        let mut logic = Logic::new(settings, MemoryStore::new());
+        logic
+            .connect(RELAY_ITSELF, address(RELAY_ITSELF), None, now, random)
+            .expect("the relay is open");
+        Self { logic }
+    }
+
+    /// Device `at` connects: the relay sends a `challenge` at once.
+    fn connect(&mut self, at: usize, now: u64, random: &impl RandomSource) -> Out {
+        let at = at as u64;
+        let outputs = self
+            .logic
+            .connect(at, address(at), None, now, random)
+            .expect("the relay is open");
+        to_devices(outputs)
+    }
+
+    fn disconnect(&mut self, at: usize, now: u64) {
+        self.logic.close(at as u64, now);
+    }
+
+    fn receive(&mut self, at: usize, bytes: &[u8], now: u64, random: &impl RandomSource) -> Out {
+        to_devices(self.logic.receive(at as u64, bytes, now, random))
+    }
+
+    /// The relay puts `body` in a slot itself, as a device would.
+    fn put_slot(
+        &mut self,
+        mailbox: [u8; 16],
+        slot: u64,
+        body: Vec<u8>,
+        now: u64,
+        random: &impl RandomSource,
+    ) {
+        let put = Message::new(
+            1,
+            Body::MailboxPut {
+                mailbox,
+                slot,
+                body,
+            },
+        );
+        let replies = self.logic.receive(RELAY_ITSELF, &put.encode(), now, random);
+        assert!(
+            replies.iter().all(|output| matches!(
+                output,
+                Output::Send { message, .. }
+                    if Message::decode(message).is_ok_and(|m| m.body == Body::Ok)
+            )),
+            "the relay's own put is stored"
+        );
+    }
+
+    fn store(&self) -> &MemoryStore {
+        self.logic.store()
+    }
+}
+
+fn to_devices(outputs: Vec<Output>) -> Out {
+    outputs
+        .into_iter()
+        .map(|output| match output {
+            Output::Send { to, message } => (usize::try_from(to).unwrap(), message),
+            Output::Close { connection, .. } => (usize::try_from(connection).unwrap(), Vec::new()),
+        })
+        .filter(|(to, _)| *to as u64 != RELAY_ITSELF)
+        .collect()
+}
 
 /// What E keeps of its database, from its actions, to go on after a restart.
 #[derive(Default)]
@@ -93,7 +188,7 @@ struct Net {
     /// Databases whose join failed, on each device, with why.
     joins_failed: Vec<Vec<PairingError>>,
     now: u64,
-    /// Run on the relay after each message it takes: a hostile relay changing its mailboxes.
+    /// Run on each request before the relay takes it: a hostile relay changing its mailboxes.
     tamper: Option<Tamper>,
     rewrite: Option<Rewrite>,
 }
@@ -124,12 +219,13 @@ impl Net {
             .map(|_| Connection::new(ORIGIN, options).unwrap())
             .collect();
         machines[E].add(sync);
+        let relay = Relay::new(0, &random);
         let mut net = Self {
             identity: identity.public_keys().fingerprint(),
             e_seeds,
             kept: Kept::default(),
             random,
-            relay: Relay::new(3),
+            relay,
             machines,
             links: vec![false; 3],
             up: vec![VecDeque::new(); 3],
@@ -162,7 +258,7 @@ impl Net {
             match action {
                 Action::Connect => {
                     self.links[at] = true;
-                    for (to, message) in self.relay.connect(at, &self.random) {
+                    for (to, message) in self.relay.connect(at, self.now, &self.random) {
                         self.down[to].push_back(message);
                     }
                     self.handle(at, Event::Connected);
@@ -188,11 +284,24 @@ impl Net {
                 for at in [E, N, X] {
                     if let Some(bytes) = self.up[at].pop_front() {
                         moved = true;
-                        let replies = self.relay.receive(at, &bytes, &self.random);
-                        if let Some(tamper) = &mut self.tamper {
-                            tamper(&mut self.relay);
+                        let mut bytes = bytes;
+                        let mut puts = Vec::new();
+                        if let Some(tamper) = &mut self.tamper
+                            && let Ok(mut message) = Message::decode(&bytes)
+                        {
+                            puts = tamper(self.relay.store(), &mut message.body);
+                            bytes = message.encode();
+                        }
+                        let replies = self.relay.receive(at, &bytes, self.now, &self.random);
+                        for (mailbox, slot, body) in puts {
+                            self.relay
+                                .put_slot(mailbox, slot, body, self.now, &self.random);
                         }
                         for (to, reply) in replies {
+                            if reply.is_empty() {
+                                self.close(to);
+                                continue;
+                            }
                             let reply = self.rewritten(to, reply);
                             self.down[to].push_back(reply);
                         }
@@ -250,7 +359,7 @@ impl Net {
     /// E restarts: what was on its way is lost, and its database goes on from what it kept.
     fn restart_e(&mut self) {
         self.links[E] = false;
-        self.relay.disconnect(E);
+        self.relay.disconnect(E, self.now);
         self.up[E].clear();
         self.down[E].clear();
         let kept = std::mem::take(&mut self.kept);
@@ -299,7 +408,7 @@ impl Net {
     /// Device `at` stops syncing (offline, or the app paused): what was on its way is lost.
     fn stop(&mut self, at: usize) {
         self.links[at] = false;
-        self.relay.disconnect(at);
+        self.relay.disconnect(at, self.now);
         self.up[at].clear();
         self.down[at].clear();
         self.handle(at, Event::Stop);
@@ -308,7 +417,7 @@ impl Net {
     /// Device `at`'s connection closes: what was on its way is lost.
     fn close(&mut self, at: usize) {
         self.links[at] = false;
-        self.relay.disconnect(at);
+        self.relay.disconnect(at, self.now);
         self.up[at].clear();
         self.down[at].clear();
         self.handle(at, Event::Closed);
@@ -395,10 +504,17 @@ fn a_relay_that_changes_slot_1_of_a_scanned_code_is_ignored() {
     let (on_e, code) = net.start(CodeKind::Scanned);
     let id = mailbox(&code);
     let forged = forged_keys_body(&net.random, 1);
-    net.tamper = Some(Box::new(move |relay: &mut Relay| {
-        if let Some(slot) = relay.mailboxes.get_mut(&id).and_then(|s| s.get_mut(&1)) {
-            slot.clone_from(&forged);
+    net.tamper = Some(Box::new(move |_: &MemoryStore, request: &mut Body| {
+        if let Body::MailboxPut {
+            mailbox,
+            slot,
+            body,
+        } = request
+            && (*mailbox, *slot) == (id, 1)
+        {
+            body.clone_from(&forged);
         }
+        Vec::new()
     }));
     let on_n = net.read(N, &code);
     net.run(PAIRING_LIFETIME);
@@ -421,13 +537,18 @@ fn a_relay_that_changes_slot_2_of_a_scanned_code_is_ignored() {
     };
     let fingerprint = *fingerprint;
     // With the code's MAC key the relay cannot make a body: it puts N's own slot 1 there.
-    net.tamper = Some(Box::new(move |relay: &mut Relay| {
-        if let Some(slots) = relay.mailboxes.get_mut(&id)
-            && slots.contains_key(&2)
+    net.tamper = Some(Box::new(move |store: &MemoryStore, request: &mut Body| {
+        if let Body::MailboxPut {
+            mailbox,
+            slot,
+            body,
+        } = request
+            && (*mailbox, *slot) == (id, 2)
+            && let Ok(Some(first)) = store.mailbox_slot(&id, 1)
         {
-            let first = slots[&1].clone();
-            slots.insert(2, first);
+            *body = first;
         }
+        Vec::new()
     }));
     net.confirm(E, on_e);
     net.run(PAIRING_LIFETIME);
@@ -448,10 +569,17 @@ fn a_relay_that_changes_slot_3_of_a_typed_code_is_ignored() {
     let id = mailbox(&code);
     let keys = new_keys(&net.random);
     let forged = opening(&device_payload(&KeyBytes::of(keys.public_keys())), &[7; 32]);
-    net.tamper = Some(Box::new(move |relay: &mut Relay| {
-        if let Some(slot) = relay.mailboxes.get_mut(&id).and_then(|s| s.get_mut(&3)) {
-            slot.clone_from(&forged);
+    net.tamper = Some(Box::new(move |_: &MemoryStore, request: &mut Body| {
+        if let Body::MailboxPut {
+            mailbox,
+            slot,
+            body,
+        } = request
+            && (*mailbox, *slot) == (id, 3)
+        {
+            body.clone_from(&forged);
         }
+        Vec::new()
     }));
     let on_n = net.read(N, &code);
     net.run(PAIRING_LIFETIME);
@@ -467,13 +595,16 @@ fn a_relay_that_sends_back_a_typed_codes_own_commitment_is_ignored() {
     let mut net = Net::new(4);
     let (on_e, code) = net.start(CodeKind::Typed);
     let id = mailbox(&code);
-    net.tamper = Some(Box::new(move |relay: &mut Relay| {
-        if let Some(slots) = relay.mailboxes.get_mut(&id)
-            && let Some(first) = slots.get(&1).cloned()
-        {
-            slots.entry(2).or_insert(first);
-        }
-    }));
+    net.tamper = Some(Box::new(
+        move |_: &MemoryStore, request: &mut Body| match request {
+            Body::MailboxPut {
+                mailbox,
+                slot: 1,
+                body,
+            } if *mailbox == id => vec![(id, 2, body.clone())],
+            _ => Vec::new(),
+        },
+    ));
     let on_n = net.read(N, &code);
     net.run(PAIRING_LIFETIME);
     assert_eq!(net.updates(E, on_e), [&failed(PairingError::SlotTaken)]);
@@ -678,10 +809,7 @@ fn a_stranger_who_answers_first_makes_the_join_fail() {
     };
     let forged = slot_body(&read.mac_key(), 2, &answer.encode());
     net.relay
-        .mailboxes
-        .entry(read.mailbox())
-        .or_default()
-        .insert(2, forged);
+        .put_slot(read.mailbox(), 2, forged, net.now, &net.random);
     net.confirm(E, on_e);
     net.run(10_000);
     assert_eq!(

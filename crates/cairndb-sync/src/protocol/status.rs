@@ -94,6 +94,14 @@ pub enum Notice {
     ResetAdvised,
     /// A reset kept this device after it had been removed; sync goes on (7.8).
     Reinstated,
+    /// The reset the app asked for was not made, and nothing was signed (7.8 step 4): the
+    /// list the relay holds changed under the person's choice (`listChanged`: a device chosen
+    /// to keep is no longer current), or the error's name. The status shows the list as it is
+    /// now, for the person to choose again.
+    ResetNotMade {
+        /// `listChanged`, or the error's name.
+        reason: &'static str,
+    },
     /// The relay holds other bytes under this device's batch number (7.5).
     BatchConflict {
         /// The device id.

@@ -18,9 +18,6 @@ pub const ORIGIN: &str = "https://relay.example.org";
 pub struct Relay {
     logic: Logic<MemoryStore>,
     devices: usize,
-    /// The small relay of `tests/relay` instead, for the two tests that do not yet pass
-    /// through the relay's logic (see [`Relay::test_relay`]).
-    small: Option<super::relay::Relay>,
 }
 
 /// Messages to devices by place; an empty one closes the device's connection.
@@ -28,50 +25,23 @@ type Out = Vec<(usize, Vec<u8>)>;
 
 impl Relay {
     pub fn new(devices: usize) -> Self {
-        // No race window: a removed device's login is refused at once. Within the window the
-        // relay lets it log in to send a racing removal, and refuses its other requests; how a
-        // device that has none to send takes that is not settled yet (`relay/server/README.md`).
-        let settings = Settings {
-            race_window: 0,
-            ..Settings::new(ORIGIN)
-        };
+        // The default race window: within it a removed device may still log in, and every
+        // request but a racing removal is refused (6.7).
+        let settings = Settings::new(ORIGIN);
         Self {
             logic: Logic::new(settings, MemoryStore::new()),
             devices,
-            small: None,
-        }
-    }
-
-    /// The small relay of `tests/relay` (no race window, no closes, no `goodbye`), as the
-    /// protocol test used before the relay's logic existed.
-    ///
-    /// TODO(device-side fix): only `a_reset_brings_a_removed_device_back` and
-    /// `a_removed_device_learns_of_a_reset_at_its_daily_login` use it. Through the relay's
-    /// logic a removed device that learns of its removal from the relay alone (`goodbye`, a
-    /// refused login) logs in again on `syncNow` and never reports `reinstated`, and one reset
-    /// case does not converge (`relay/server/README.md`, "Known gaps"). Once the device's
-    /// machine is fixed, move both tests to [`Relay::new`] and drop this.
-    pub fn test_relay(devices: usize) -> Self {
-        Self {
-            small: Some(super::relay::Relay::new(devices)),
-            ..Self::new(devices)
         }
     }
 
     /// Room for one more device's connection; returns its place.
     pub fn add_device(&mut self) -> usize {
-        if let Some(relay) = &mut self.small {
-            relay.add_device();
-        }
         self.devices += 1;
         self.devices - 1
     }
 
     /// Device `at` connects: the relay sends a `challenge` at once.
     pub fn connect(&mut self, at: usize, now: u64, random: &impl RandomSource) -> Out {
-        if let Some(relay) = &mut self.small {
-            return relay.connect(at, random);
-        }
         let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, u8::try_from(at).unwrap()));
         let outputs = self
             .logic
@@ -81,9 +51,6 @@ impl Relay {
     }
 
     pub fn disconnect(&mut self, at: usize, now: u64) {
-        if let Some(relay) = &mut self.small {
-            return relay.disconnect(at);
-        }
         self.logic.close(at as u64, now);
     }
 
@@ -95,9 +62,6 @@ impl Relay {
         now: u64,
         random: &impl RandomSource,
     ) -> Out {
-        if let Some(relay) = &mut self.small {
-            return relay.receive(at, bytes, random);
-        }
         if let Ok(Message { request_id, body }) = Message::decode(bytes) {
             let mut roll = [0];
             random.fill_random(&mut roll).ok();
@@ -121,9 +85,6 @@ impl Relay {
 
     /// Time moves on: pushes held back, and connections the relay closes.
     pub fn tick(&mut self, now: u64) -> Out {
-        if self.small.is_some() {
-            return Vec::new();
-        }
         to_devices(self.logic.tick(now))
     }
 }

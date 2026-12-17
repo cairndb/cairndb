@@ -23,8 +23,6 @@
 
 #![cfg(not(target_family = "wasm"))]
 
-#[allow(dead_code)] // the mailbox helpers only `tests/pairing.rs` needs
-mod relay;
 mod relay_server;
 
 use std::cell::Cell;
@@ -1204,13 +1202,11 @@ fn a_removed_devices_late_work_is_set_aside() {
 
 /// A removes B; B, stopped, resets with the recovery words and keeps A (7.8). C, not kept, is
 /// removed by the reset. B is reinstated, and A and B go on writing to the same records.
-// TODO(device-side fix): runs on the small test relay until the device handles the
-// relay's `goodbye` and refused logins as 7.8 says; see `Relay::test_relay`.
 #[test]
 fn a_reset_brings_a_removed_device_back() {
     cases(|seed| {
         let random = Random(Cell::new(seed));
-        let (mut world, identity) = world_on(seed, &random, Relay::test_relay(3));
+        let (mut world, identity) = world_on(seed, &random, Relay::new(3));
         let (a, b) = (world.fingerprint(A), world.fingerprint(B));
         let actions = world.devices[A]
             .machine
@@ -1222,8 +1218,8 @@ fn a_reset_brings_a_removed_device_back() {
         assert_eq!(status.state, State::Stopped);
         assert!(status.notices.contains(&Notice::DeviceRemoved));
 
-        // In one case of two B restarts before the reset is sent: the identity's keys are gone,
-        // so B asks for them again and does not log in as itself meanwhile.
+        // In one case of two B restarts before its reset is made: nothing was signed and the
+        // identity's keys are gone, so the app asks again.
         let restarts = seed % 2 == 1;
         world.go_offline(B);
         let actions = world.devices[B]
@@ -1231,18 +1227,21 @@ fn a_reset_brings_a_removed_device_back() {
             .reset(&SYNC_ID, keys(&identity), &[a], world.now, &random)
             .unwrap();
         world.carry(B, actions);
-        let waiting = world.devices[B].record.outbox.0.len();
-        assert!(waiting > 0, "the reset waits in the outbox");
+        assert_eq!(
+            world.devices[B].record.outbox.0.len(),
+            0,
+            "the reset is made only once the relay's list is fetched"
+        );
         if restarts {
             world.restart(B);
             world.go_online(B);
             for _ in 0..300 {
                 world.step();
             }
-            assert_eq!(world.devices[B].record.outbox.0.len(), waiting);
+            assert_eq!(world.devices[B].record.outbox.0.len(), 0);
             let actions = world.devices[B]
                 .machine
-                .send_reset(&SYNC_ID, keys(&identity), world.now, &random)
+                .reset(&SYNC_ID, keys(&identity), &[a], world.now, &random)
                 .unwrap();
             world.carry(B, actions);
         } else {
@@ -1257,7 +1256,6 @@ fn a_reset_brings_a_removed_device_back() {
         assert_same_records(&world, A, &[C]);
         let status = world.devices[B].machine.status(&SYNC_ID).unwrap();
         assert_ne!(status.state, State::Stopped);
-        // Read from the list, `reinstated` comes after a restart too.
         assert!(status.notices.contains(&Notice::Reinstated));
         for at in [A, B] {
             let status = world.devices[at].machine.status(&SYNC_ID).unwrap();
@@ -1479,13 +1477,11 @@ fn several_devices_removed_at_once() {
 
 /// A removes B; B, stopped, logs in once a day (7.8). A resets keeping B: at B's next daily
 /// login it learns the reset, is reinstated, and goes on writing to the same records as A.
-// TODO(device-side fix): runs on the small test relay until the device handles the
-// relay's `goodbye` and refused logins as 7.8 says; see `Relay::test_relay`.
 #[test]
 fn a_removed_device_learns_of_a_reset_at_its_daily_login() {
     cases(|seed| {
         let random = Random(Cell::new(seed));
-        let (mut world, identity) = world_on(seed, &random, Relay::test_relay(3));
+        let (mut world, identity) = world_on(seed, &random, Relay::new(3));
         let b = world.fingerprint(B);
         let actions = world.devices[A]
             .machine
