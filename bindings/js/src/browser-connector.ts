@@ -1,217 +1,217 @@
 /**
  * How databases open in browsers: each database runs in a dedicated Worker (`worker.ts`),
  * stored in OPFS. The tabs of a site share a database: one tab's Worker holds it and the others
- * forward to it.
+ * forward to it. With `thread: "main"`, a database in memory runs in the page itself instead.
  */
 
+import { functionsAsUrls, loadFunctions } from "./app-functions.ts";
+import { openTimedOut, withDeadline } from "./deadline.ts";
 import { answerWay, type EncryptionParts, type WayRequest } from "./encryption-data.ts";
-import { type ErrorData, InvalidValueError, toErrorData } from "./errors.ts";
+import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
+import { InvalidValueError, StorageError } from "./errors.ts";
+import { localConnection } from "./local-connection.ts";
+import { logSettings } from "./log.ts";
 import type {
   ChangeFilesOptions,
   Connection,
   ConnectOptions,
   Connector,
   DeleteOptions,
-  EngineEvent,
 } from "./protocol.ts";
-import type { FromWorker, ToWorker } from "./worker.ts";
+import { importGlue, type WasmModule, wasmFileUrl } from "./wasm.ts";
+import { type Answerer, connectWorker, runInWorker, type WorkerPort } from "./worker-client.ts";
+import type { FromWorker, WorkerLocation } from "./worker-messages.ts";
 
-/** Opens databases in a dedicated Worker per database. */
+/** Opens databases in a dedicated Worker per database, or in the page (`thread: "main"`). */
 export const browserConnector: Connector = {
   async connect(options: ConnectOptions): Promise<Connection> {
     const { rules, migrations, encryption, ...rest } = options;
-    for (const [name, given] of [
-      ["rules", rules],
-      ["migrations", migrations],
-    ] as const) {
-      if (given !== undefined && !(given instanceof URL) && typeof given !== "string") {
-        throw new InvalidValueError(
-          "invalidValue",
-          `in browsers, \`${name}\` is the URL of a module that exports them: functions cannot reach the database's Worker`,
-        );
-      }
-    }
     refuseFileStorage(rest.storage);
-    const worker = new Worker(new URL("./worker.js", import.meta.url), {
-      type: "module",
-      name: `cairndb:${String(options.name)}`,
-    });
-    const send = (message: ToWorker) => worker.postMessage(message);
-    const waiting = new Map<
-      number,
-      { resolve: (value: unknown) => void; reject: (error: ErrorData) => void }
-    >();
-    let nextId = 1;
-    let listener: (event: EngineEvent) => void = () => {};
-    let ready: { resolve: () => void; reject: (error: ErrorData) => void } | undefined;
-    worker.onmessage = (event: MessageEvent<FromWorker>) => {
-      const message = event.data;
-      switch (message.kind) {
-        case "ready":
-          ready?.resolve();
-          return;
-        case "deleted":
-        case "changed":
-          return;
-        case "ask":
-          answer(worker, message, encryption);
-          return;
-        case "failed":
-          ready?.reject(message.error);
-          return;
-        case "response": {
-          const entry = waiting.get(message.id);
-          if (!entry) return;
-          waiting.delete(message.id);
-          if (message.ok) entry.resolve(message.value);
-          else entry.reject(message.error);
-          return;
-        }
-        case "event":
-          listener(message.event);
-          return;
-      }
-    };
-    worker.onerror = (event) => {
-      const error = { code: "storage", message: `the database's Worker failed: ${event.message}` };
-      ready?.reject(error);
-      for (const entry of waiting.values()) entry.reject(error);
-      waiting.clear();
-    };
-    const call = (message: ToWorker & { id: number }): Promise<unknown> =>
-      new Promise((resolve, reject) => {
-        waiting.set(message.id, { resolve, reject });
-        try {
-          send(message);
-        } catch (error) {
-          // Not a value the Worker can be sent, such as a Proxy or a function.
-          waiting.delete(message.id);
-          reject({
-            code: "invalidValue",
-            message: `a value that cannot be sent to the database's Worker (${(error as Error).message}): give plain values`,
-          });
-        }
-      });
-    try {
-      await new Promise<void>((resolve, reject) => {
-        ready = { resolve, reject };
-        send({
-          kind: "init",
-          options: {
-            ...rest,
-            encryption: encryption?.data,
-            // A relative URL is the page's, not the Worker's.
-            rules: rules === undefined ? undefined : new URL(rules as string, location.href).href,
-            migrations:
-              migrations === undefined
-                ? undefined
-                : new URL(migrations as string, location.href).href,
-          },
-        });
-      });
-    } catch (error) {
-      worker.terminate();
-      throw error;
-    }
-    let closed = false;
-    return {
-      request(request) {
-        return call({ kind: "request", id: nextId++, request });
+    if (options.thread === "main") return openInPage(options);
+    // A relative URL is the page's, not the Worker's.
+    const addresses = functionsAsUrls({ rules, migrations }, "In a Worker", location.href);
+    return connectWorker(
+      workerPort(options.workerUrl, `cairndb:${String(options.name)}`),
+      {
+        kind: "init",
+        options: {
+          ...rest,
+          encryption: encryption?.data,
+          ...addresses,
+        },
       },
-      listen(next) {
-        listener = next;
-      },
-      async close() {
-        if (closed) return;
-        closed = true;
-        try {
-          await call({ kind: "close", id: nextId++ });
-        } finally {
-          worker.terminate();
-          // Requests the Worker never answered.
-          const error = { code: "databaseClosed", message: "the database is closed" };
-          for (const entry of waiting.values()) entry.reject(error);
-          waiting.clear();
-        }
-      },
-    };
+      answerer(encryption),
+    );
   },
 
   async changeFiles({ location, change, from, to }: ChangeFilesOptions): Promise<void> {
     refuseFileStorage(location.storage);
-    const worker = new Worker(new URL("./worker.js", import.meta.url), {
-      type: "module",
-      name: `cairndb:${String(location.name)}:change`,
-    });
-    try {
-      await new Promise<void>((resolve, reject) => {
-        worker.onmessage = (event: MessageEvent<FromWorker>) => {
-          const message = event.data;
-          if (message.kind === "changed") resolve();
-          else if (message.kind === "failed") reject(message.error);
-          else if (message.kind === "ask") {
-            answer(worker, message, message.side === "from" ? from : to);
-          }
-        };
-        worker.onerror = (event) =>
-          reject({ code: "storage", message: `the database's Worker failed: ${event.message}` });
-        worker.postMessage({
-          kind: "changeFiles",
-          options: { location, change, from: from?.data, to: to?.data },
-        } satisfies ToWorker);
-      });
-    } finally {
-      worker.terminate();
-    }
+    await runInWorker(
+      workerPort(location.workerUrl, `cairndb:${String(location.name)}:change`),
+      {
+        kind: "changeFiles",
+        options: { location: sendable(location), change, from: from?.data, to: to?.data },
+      },
+      "changed",
+      (message, givenUp) => answerer(message.side === "from" ? from : to)(message, givenUp),
+      location.log,
+    );
   },
 
   async deleteDatabase(options: DeleteOptions): Promise<void> {
     refuseFileStorage(options.storage);
     // The Worker checks the name, even for a database in memory, which is gone once closed.
-    const worker = new Worker(new URL("./worker.js", import.meta.url), {
-      type: "module",
-      name: `cairndb:${String(options.name)}:delete`,
-    });
-    try {
-      await new Promise<void>((resolve, reject) => {
-        worker.onmessage = (event: MessageEvent<FromWorker>) => {
-          if (event.data.kind === "deleted") resolve();
-          else if (event.data.kind === "failed") reject(event.data.error);
-        };
-        worker.onerror = (event) =>
-          reject({ code: "storage", message: `the database's Worker failed: ${event.message}` });
-        worker.postMessage({ kind: "delete", options } satisfies ToWorker);
-      });
-    } finally {
-      worker.terminate();
-    }
+    await runInWorker(
+      workerPort(options.workerUrl, `cairndb:${String(options.name)}:delete`),
+      { kind: "delete", options: sendable(options) },
+      "deleted",
+      answerer(undefined),
+      options.log,
+    );
   },
 };
 
 /**
+ * A new Worker of the package (or of the app's `workerUrl`). The package's own is made with
+ * `new URL("./worker.js", import.meta.url)` written out, the form bundlers look for.
+ */
+function workerPort(workerUrl: string | undefined, name: string): WorkerPort {
+  const module = workerUrl ?? "the package's worker.js";
+  let worker: Worker;
+  try {
+    worker =
+      workerUrl !== undefined
+        ? new Worker(workerUrl, { type: "module", name })
+        : new Worker(new URL("./worker.js", import.meta.url), { type: "module", name });
+  } catch (error) {
+    // Such as a module on another site, which a browser does not start as a Worker.
+    throw new StorageError(
+      "storage",
+      `cannot start the database's Worker from ${module} (${(error as Error).message}): check \`workerUrl\`; it must be on the page's origin`,
+    );
+  }
+  return {
+    post: (message) => worker.postMessage(message),
+    listen(message, failure) {
+      worker.onmessage = (event: MessageEvent<FromWorker>) => message(event.data);
+      // A module that cannot be loaded gives an event with no message.
+      worker.onerror = (event) =>
+        failure(
+          event.message ||
+            `cannot load the Worker module ${module}: check \`workerUrl\`, and that the whole dist folder is served there`,
+        );
+    },
+    end: () => worker.terminate(),
+    // Ending a Worker frees its locks and files.
+    closeBeforeEnd: false,
+  };
+}
+
+/** A location as the Worker takes it: the log callback stays in the page. */
+function sendable(location: DeleteOptions): WorkerLocation {
+  const { log, ...rest } = location;
+  return {
+    ...rest,
+    log: logSettings(log),
+  };
+}
+
+/** Answers the Worker's questions with the functions of `parts`. */
+function answerer(parts: EncryptionParts | undefined): Answerer {
+  return (message, givenUp) => answer(message, parts, givenUp);
+}
+
+/** The wasm build of the page, once loaded: the default build, which keeps nothing in OPFS. */
+let pageWasm: Promise<WasmModule> | undefined;
+
+/**
+ * Opens a database in memory in the page itself (`thread: "main"`): no Worker, no other tab.
+ * Rules and migration functions may be given as functions, as in Node.
+ */
+async function openInPage(options: ConnectOptions): Promise<Connection> {
+  if (options.storage !== "memory") {
+    throw new InvalidValueError(
+      "invalidValue",
+      'with `thread: "main"`, a database is kept in memory only: OPFS needs a Worker. Give `storage: "memory"`, or leave out `thread`',
+    );
+  }
+  const open = async (): Promise<Connection> => {
+    pageWasm ??= (async () => {
+      const module = await importGlue();
+      await module.default({ module_or_path: options.wasmUrl ?? wasmFileUrl });
+      return module;
+    })();
+    const module = await pageWasm.catch((error: unknown) => {
+      // Tried again at the next open.
+      pageWasm = undefined;
+      throw error;
+    });
+    module.checkDatabaseName(options.name);
+    // A module's relative address is the page's, as with a Worker.
+    const relative = (given: unknown) =>
+      typeof given === "string" ? new URL(given, location.href).href : given;
+    const rules = await loadFunctions<RuleFunction>(relative(options.rules), "rules");
+    const migrations = await loadFunctions<MigrationFunction>(
+      relative(options.migrations),
+      "migrations",
+    );
+    return localConnection(
+      (emit) =>
+        new Engine(
+          (config) => new module.Db(config),
+          {
+            name: options.name,
+            test: options.test,
+            development: options.development,
+            rules,
+            migrations,
+            functionsBuild: options.functionsBuild,
+            batchWrites: options.batchWrites,
+            statementCache: options.statementCache,
+            durability: options.durability,
+            checkpoint: options.checkpoint,
+            cacheSize: options.cacheSize,
+            pageSize: options.pageSize,
+            log: options.log,
+          },
+          emit,
+          () => {},
+        ),
+      { release() {} },
+    );
+  };
+  const timeout = options.timeout;
+  return withDeadline(
+    open(),
+    timeout,
+    () => openTimedOut(timeout ?? 0),
+    (late) => {
+      late.close().catch(() => {});
+    },
+  );
+}
+
+/**
  * Answers the Worker's question with the app's functions, in this thread, where a passkey prompt
- * can show; a failure goes back to the Worker, which goes on to the next way or fails with it.
+ * can show.
  * A challenge is answered only while the page is shown, unless the app's `answerWhenHidden`
  * says otherwise: a tab in the background waits until it is, so that no prompt comes from a tab
  * the person does not see.
  */
 function answer(
-  worker: Worker,
   message: FromWorker & { kind: "ask" },
   parts: EncryptionParts | undefined,
-): void {
-  const answered = parts
-    ? whenShown(waitsForShown(parts, message.request)).then(() => answerWay(parts, message.request))
-    : Promise.reject({ code: "invalidValue", message: "no encryption to answer with" });
-  answered.then(
-    (value) => worker.postMessage({ kind: "answer", id: message.id, value } satisfies ToWorker),
-    (error: unknown) =>
-      worker.postMessage({
-        kind: "answer",
-        id: message.id,
-        error: toErrorData(error),
-      } satisfies ToWorker),
-  );
+  givenUp: () => boolean = () => false,
+): Promise<Uint8Array | undefined> {
+  if (!parts)
+    return Promise.reject({ code: "invalidValue", message: "no encryption to answer with" });
+  return whenShown(waitsForShown(parts, message.request)).then(() => {
+    // The open timed out while the page was hidden: no prompt once it is shown.
+    if (givenUp()) {
+      return Promise.reject({ code: "databaseLocked", message: "the open timed out" });
+    }
+    return answerWay(parts, message.request);
+  });
 }
 
 /** Whether `request` is a challenge that is answered only while the page is shown. */

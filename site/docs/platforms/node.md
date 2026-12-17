@@ -25,6 +25,20 @@ Each database file has a small companion record of this device's **write numbers
 
 Give `deviceFolder` to choose another, for example inside your app's own data folder. Do not copy or back it up with the database file.
 
+## Run in a worker thread
+
+```ts file=samples/run/node.ts region=worker
+```
+
+By default, a database runs in your app's own thread: while it opens, or runs a large write, the rest of your app waits. With `thread: "worker"`, it runs in a **worker thread** of its own instead, and your app's thread goes on meanwhile. The API is the same.
+
+- Give `rules` and `migrations` as the URL of a module that exports them: functions cannot be sent to another thread. An object of functions fails with [`invalidValue`](../generated/errors.md#invalid-value).
+- Your `encryption` challenge and key store, and your `log` callback, still run in your app's thread.
+- The worker thread keeps your process running only while a call to the database waits for its answer, as a database in your app's thread does. Close the database when you are done with it.
+- The [lock file](#the-lock-file) is removed when the database closes. If the process exits with the database still open, your app's thread removes it.
+- `workerUrl` is the address of the module the thread runs, and `wasmUrl` that of the default build's WebAssembly file, as `file:` URLs (`new URL("./node-worker.js", ...)`), not paths; anything else fails with [`invalidValue`](../generated/errors.md#invalid-value). Give them only if your build moves the package's files. The encryption build's address goes to `encryption({ wasmUrl })`.
+- An open that takes longer than `timeout` fails at once. The worker thread is told, and stops at its next step: it lets go of the lock file and ends once the step it is on ends (one step can be long, such as making a key from a costly passphrase), and once an answer of your `encryption` challenge or key store still running settles. Meanwhile, opening the database again fails with `databaseLocked`, saying to try again shortly: do not delete the lock file.
+
 ## Custom rules and migrations
 
 In Node, give `rules` and `migrations` as objects of functions, as on the [Conflicts](../core/conflicts.md#write-your-own-merge-rule) and [Schema changes](../core/schema-changes.md#write-a-migration-function) pages. A URL of a module that exports them works too.
@@ -52,7 +66,8 @@ The error message names the files. Once you are sure that no process uses the da
 ## Limits
 
 - A database file is open in one connection at a time. A second opening, in this process or another, fails at once with [`databaseLocked`](../generated/errors.md#database-locked). See [The lock file](#the-lock-file).
-- Opening a database blocks the thread while it opens; a move to a new schema version with migrations can take a while on large collections.
+- Opening a database blocks the thread while it opens; a move to a new schema version with migrations can take a while on large collections. With `thread: "worker"`, it blocks the database's own thread instead: see [Run in a worker thread](#run-in-a-worker-thread).
+- In your app's thread, `timeout` can end only an open that waits, such as one for an `encryption` challenge: a read or write runs to its end at once. An open that timed out stops at its next step, as in a worker thread: it keeps the lock file until a challenge or key store still answering settles; its answer is not used, and nothing more is asked.
 
 ## Learn more
 

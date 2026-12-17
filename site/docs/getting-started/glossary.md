@@ -112,6 +112,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Worker.** A browser thread apart from the page, where CairnDB runs the database so the page stays responsive.
 
+**Worker thread.** In Node, a thread apart from the app's own, where CairnDB can run a database (`thread: "worker"`) so that the app's thread is not held up.
+
 **Write.** A method call that changes data (`insert`, `update`, `delete`, `add` and so on), and the change it stores.
 
 **Write-ahead log.** A file beside the database file (`<path>-wal` in Node) where recent changes go first; the database copies them into its file from time to time.

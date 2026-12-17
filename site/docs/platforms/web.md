@@ -15,6 +15,20 @@ The `cairndb` package starts its Worker as a module Worker. With Vite, set `work
 
 Then open the database as in the [quickstart](../getting-started/quickstart.md). In browsers, `storage` defaults to `"opfs"`.
 
+## Tell CairnDB where its files are
+
+```ts file=samples/types/web.ts region=place
+```
+
+The package finds its Worker module and its WebAssembly file next to its own JavaScript. If your bundler puts them elsewhere, give their addresses:
+
+- `workerUrl` for the Worker module, `worker.js` in the package's `dist` folder. It loads the files beside it, so serve the whole `dist` folder at that place. It must be on your page's own origin: a browser does not start a Worker module from another site.
+- `wasmUrl` for the WebAssembly file, `dist/wasm/cairndb_wasm_bg.wasm`. It may come from a CDN that allows your origin to fetch it. With [encryption at rest](../encryption-at-rest.md#tell-cairndb-where-the-encryption-build-is), the encryption build's address goes to `encryption({ wasmUrl })` instead.
+
+A relative address is read against the page's address. A Worker module that cannot be started or loaded, or a WebAssembly file that is missing, makes opening fail with [`storage`](../generated/errors.md#storage). Load these files only from your own site or a source you trust: they run with your page's access to its data.
+
+`folder` is the OPFS folder that holds your databases, each in a folder named after it: one or more names separated by `/`, `"cairndb"` by default. Give one if your app keeps its own files in OPFS, and keep that folder for CairnDB alone: deleting a database removes the database's own folder inside it only when nothing else is left there. Databases with the same name in two folders are two databases. Give the same `folder` to `deleteDatabase`, and to the [encryption copies](../encryption-at-rest.md#change-the-secret-or-turn-encryption-on-or-off).
+
 ## Tabs share one database
 
 When several tabs of your site open the same database, one tab's Worker holds it and the others send their reads and writes to it. A write in one tab reaches the live queries of every tab. When the holding tab closes, another takes over, without losing or repeating a write, and live queries carry on.
@@ -40,12 +54,21 @@ With Vite, put the file in the `public` folder, so it is served as it is. Every 
 
 A database with `storage: "memory"` lives in the tab's memory and is gone when the tab closes. Use it for previews and tests.
 
+## Run without a Worker
+
+```ts file=samples/types/web.ts region=main-thread
+```
+
+With `thread: "main"`, the database runs in the page itself, with no Worker, for tests and for pages that cannot start one. It must be kept in memory: OPFS can be written only from a Worker, so `storage: "opfs"` fails with [`invalidValue`](../generated/errors.md#invalid-value). Such a database is the tab's alone. Its reads and writes run on the page's thread, so a large one can make the page pause. Custom rules and migration functions can be given as functions, as in Node.
+
 ## Limits
 
 - OPFS needs a **secure context**: a page served over `https`, or from `localhost`.
 - The browser needs OPFS, Web Locks and `BroadcastChannel`. CairnDB is tested in Chromium, Firefox and WebKit through Playwright. **Safari itself is not tested yet**, nor are Safari's web views.
 - The browser may clear a site's storage when the device runs short of space, unless the site asked for persistent storage with `navigator.storage.persist()`.
-- A tab can delete a database only while no other tab has it open: otherwise [`databaseLocked`](../generated/errors.md#database-locked). A tab that has just opened the database waits up to 5 seconds to learn whether another tab holds it; if no tab answers in that time, deleting fails with `databaseLocked` too.
+- A tab can delete a database only while no other tab has it open: otherwise [`databaseLocked`](../generated/errors.md#database-locked). A tab that has just opened the database waits up to 5 seconds to learn whether another tab holds it (`db.deleteDatabase({ wait })` sets another time, in milliseconds); if no tab answers in that time, deleting fails with `databaseLocked` too.
+- A tab whose database is held by a tab that stopped answering (for example one the browser froze) waits for it without end, unless you give `timeout`: then opening fails with `databaseLocked`, and a read or write with [`storage`](../generated/errors.md#storage). `db.deleteDatabase()` gets its `wait` on top of `timeout`.
+- When a tab closes, its Worker can hold the database's files for a few seconds. Another tab's open tries 8 times in all, one second apart, then fails with [`storage`](../generated/errors.md#storage). `opfsRetry: { tries, delay }` changes either.
 - The package's JavaScript and WebAssembly come to about 0.8 MB compressed (gzip), almost all of it the database compiled to WebAssembly.
 
 ## Learn more

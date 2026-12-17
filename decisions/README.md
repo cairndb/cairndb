@@ -9,7 +9,7 @@ Architecture decision records: one decision per file, numbered. A proposed decis
 | [0003](0003-license.md) | Dual license, MIT or Apache-2.0 | accepted |
 | [0004](0004-one-version.md) | One version number for every crate and package | accepted; amended 2026-12-10: the table of format versions |
 | [0005](0005-field-merge-rules.md) | Merge rules per field; keep both values by default | accepted |
-| [0006](0006-records-and-queries-foundation.md) | Our own engine on SQLite: a change log plus tables | accepted; amended 2026-12-10: history removal replaced by [0009](0009-format-1-keeps-the-whole-log.md) |
+| [0006](0006-records-and-queries-foundation.md) | Our own engine on SQLite: a change log plus tables | accepted; amended 2026-12-10: history removal replaced by [0009](0009-format-1-keeps-the-whole-log.md); amended 2026-12-16: a database in memory may run in the page; amendment proposed 2026-12-16: the engine's host and platform in JavaScript |
 | [0007](0007-keys-counters-history-rule-changes.md) | Keys, counters, history and changing a merge rule | accepted; amended 2026-12-10: history removal replaced by [0009](0009-format-1-keeps-the-whole-log.md), `set` bound to storage |
 | [0008](0008-attachments.md) | Attachments: files belong to records, in an optional add-on | accepted |
 | [0009](0009-format-1-keeps-the-whole-log.md) | Format 1 keeps the whole change log; history settings only hide entries | accepted; amended 2026-12-10: when entries become removable, by [0012](0012-sync-protocol.md) |

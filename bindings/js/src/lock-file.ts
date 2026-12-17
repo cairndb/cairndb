@@ -48,8 +48,21 @@ import { DatabaseLockedError, StorageError } from "./errors.ts";
 export interface HeldLock {
   /** The lock file's path. */
   readonly path: string;
+  /** The random token written in the lock file, which tells this lock apart from a later one. */
+  readonly token: string;
   /** Removes the lock file, if it is still this one. Calling it again does nothing. */
   release(): void;
+}
+
+/**
+ * Makes this thread answer for a lock a worker thread of this process took (`token` is the
+ * lock's): it is removed when this thread releases it, or when the process exits normally, if
+ * it is still that lock. A worker thread runs no exit code when the process exits, and leaves
+ * its lock if it is ended by `terminate()`.
+ */
+export function adoptLock(path: string, token: string): HeldLock {
+  held.set(path, token);
+  return { path, token, release: () => release(path, token) };
 }
 
 /**
@@ -71,7 +84,7 @@ export async function takeLock(path: string): Promise<HeldLock> {
     }
     if (create(lock, text, token)) {
       held.set(lock, token);
-      return { path: lock, release: () => release(lock, token) };
+      return { path: lock, token, release: () => release(lock, token) };
     }
     const found = read(lock, RACING);
     // Removed meanwhile: try again.
@@ -90,6 +103,7 @@ export async function takeLock(path: string): Promise<HeldLock> {
       );
     }
     if (owner.pid === process.pid) {
+      if (lettingGo.has(lock)) throw lettingGoError(path);
       throw new DatabaseLockedError(
         "databaseLocked",
         held.get(lock) === owner.token
@@ -154,6 +168,32 @@ function oneLine(text: string): string {
 
 /** Lock files this process holds, with their tokens; removed when it exits normally. */
 const held = new Map<string, string>();
+
+/** Lock files of opens that timed out and are still letting go of them. */
+const lettingGo = new Set<string>();
+
+/**
+ * Marks `lock` as held by an open that timed out: until it is released, opening the database
+ * again in this process says to try again shortly, not to delete the lock file.
+ */
+export function markLettingGo(lock: HeldLock): void {
+  if (held.get(lock.path) === lock.token) lettingGo.add(lock.path);
+}
+
+/**
+ * @throws {DatabaseLockedError} if an open of the database at `path` in this process timed out
+ * and still lets go of it.
+ */
+export function checkNotLettingGo(path: string): void {
+  if (lettingGo.has(`${path}.lock`)) throw lettingGoError(path);
+}
+
+function lettingGoError(path: string): DatabaseLockedError {
+  return new DatabaseLockedError(
+    "databaseLocked",
+    `an open of the database ${path} in this process timed out and is still letting go of it: try again shortly. Do not delete its lock file`,
+  );
+}
 process.on("exit", () => {
   for (const [lock, token] of held) release(lock, token);
 });
@@ -262,6 +302,7 @@ function isStale(path: string): boolean {
 function release(lock: string, token: string): void {
   if (held.get(lock) !== token) return;
   held.delete(lock);
+  lettingGo.delete(lock);
   const found = read(lock);
   if (found !== undefined && parse(found)?.token === token) remove(lock);
 }

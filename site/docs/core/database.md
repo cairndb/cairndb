@@ -38,9 +38,9 @@ A database file is open in one place at a time. Opening it while another process
 
 Deleting removes **this device's copy**: its storage and its record of **write numbers** (the numbers the device gives its own changes, kept apart from the database file). Copies on other devices are not touched. Opening the same name again creates a new, empty database with a new device id.
 
-If a file cannot be removed, `db.deleteDatabase()` fails with [`storage`](../generated/errors.md#storage) and the database is closed: finish the delete with `deleteDatabase` by its location, as below. In browsers, it fails with [`databaseLocked`](../generated/errors.md#database-locked) while another tab has the database open, or when no tab answers within 5 seconds just after it opened, and the database stays open.
+If a file cannot be removed, `db.deleteDatabase()` fails with [`storage`](../generated/errors.md#storage) and the database is closed: finish the delete with `deleteDatabase` by its location, as below. In browsers, it fails with [`databaseLocked`](../generated/errors.md#database-locked) while another tab has the database open, or when no tab answers within 5 seconds just after it opened (`db.deleteDatabase({ wait })` gives another time, in milliseconds, 0 to 2,147,483,647), and the database stays open.
 
-To delete a database that is not open, for example one that fails to open, give its location to `deleteDatabase`. In browsers, that is its name:
+To delete a database that is not open, for example one that fails to open, give its location to `deleteDatabase`. In browsers, that is its name, and the `folder` and `workerUrl` you gave `createDatabase`, if any:
 
 ```ts file=samples/types/web.ts region=delete
 ```
@@ -83,6 +83,13 @@ The options of `createDatabase`:
 | `pageSize` | power of two, 512 to 65536 | `4096` | The size in bytes of the [pages](../getting-started/glossary.md) a new database file is made of. Larger pages can suit large records; smaller ones, small records changed one at a time. Used only when the database file is made: a file that already exists keeps its page size, whatever this says. With `encryption`, it must be at least 1024, even for a file that already exists. |
 | `log` | object | none | A log callback. See [Events and logs](events-and-logs.md). |
 | `on` | object | none | Event listeners, connected before the database opens. See [Events and logs](events-and-logs.md). |
+| `onListenerError` | function | `reportError`, or `console.error` where there is none | Gets each error thrown by your own functions that the database calls: event listeners, live query listeners and the log callback; and the error of a live query that has no error listener. The database carries on either way. Give one to send these errors to your own error reporting. |
+| `thread` | `"worker"` or `"main"` | browsers: `"worker"`; Node: `"main"` | Where the database runs: in a thread of its own, or in your app's thread. See [Web](../platforms/web.md#run-without-a-worker) and [Node](../platforms/node.md#run-in-a-worker-thread). |
+| `timeout` | whole number, 1 to 2,147,483,647 | none | How long, in milliseconds, opening and each call to the database may take. An open that takes longer fails with [`databaseLocked`](../generated/errors.md#database-locked): another tab may hold the database, or your app did not answer an `encryption` challenge in time. A call that takes longer fails with [`storage`](../generated/errors.md#storage), although a write may still have been saved, so read before you write it again; `db.deleteDatabase()` gets its `wait` on top. Every call counts, a large import or export and a move to a new schema version included, so give more time than the longest of them takes. Opening includes creating the collections you give it. An open that timed out, in any thread, asks your `encryption` challenge or key store nothing more and stops at its next step: it lets go of the database once the step it is on ends (one step can be long, such as making a key from a costly passphrase) and once an answer your app is still giving settles. Until then, opening the database again in the same process fails with `databaseLocked`, saying to try again shortly. Give one if your app would rather report an error than wait. With no `timeout`, they wait as long as it takes. In your app's thread, a call runs to its end at once, so only opening can take too long. |
+| `folder` | string | `"cairndb"` | Browsers: the OPFS folder that holds your databases, each in a folder named after it. One or more names separated by `/`, at most 1,024 characters; not `.`, `..`, `.opaque` or `.lock`, and no `\` or `:`. See [Web](../platforms/web.md#tell-cairndb-where-its-files-are). |
+| `opfsRetry` | `{ tries, delay }`, whole numbers | `{ tries: 8, delay: 1000 }` | Browsers: when a tab closes, its Worker can hold the database's files for a few seconds. Opening tries `tries` times in all (1 to 1000), `delay` milliseconds apart (0 or more), then fails with [`storage`](../generated/errors.md#storage). Give either or both. Raise them for slow devices; lower them to fail sooner. |
+| `workerUrl` | URL or string; in Node a `file:` URL | next to the package | The address of the package's Worker module: `worker.js`, or in Node, with `thread: "worker"`, `node-worker.js`. Give it if your bundler moves the package's files. In browsers it must be on your page's own site (origin). |
+| `wasmUrl` | URL or string; in Node a `file:` URL | next to the package | The address of the WebAssembly file of the default build (the one without add-ons). Give it if your bundler or CDN moves the file. An encrypted database uses the encryption build: give its address to [`encryption`](../encryption-at-rest.md#tell-cairndb-where-the-encryption-build-is) instead. In your app's thread in Node, and in a page with `thread: "main"`, the first database opened loads the file and later ones use it, whatever address they give; each Worker or worker thread loads its own. |
 
 The options of `deleteDatabase`, for a database that is not open:
 
@@ -92,6 +99,7 @@ The options of `deleteDatabase`, for a database that is not open:
 | `storage` | `"opfs"`, `"file"` or `"memory"` | as in `createDatabase` | Where the database is kept. A database in memory is gone once closed, so there is nothing to delete. |
 | `path` | string | none | Node: the database file. |
 | `deviceFolder` | string | the per-user folder | Node: the device folder, if `createDatabase` was given one. |
+| `folder`, `workerUrl`, `wasmUrl`, `opfsRetry` | as in `createDatabase` | as in `createDatabase` | As in `createDatabase`. In browsers, give the same `folder` the database was opened with. Deleting always uses the default build, so `wasmUrl` is its address, for an encrypted database too. |
 
 Methods of the database:
 
@@ -106,7 +114,7 @@ Methods of the database:
 | `on(event, listener)` | See [Events and logs](events-and-logs.md). |
 | `setQueryOptions({ requireIndex, development })` | Changes those two options for the queries made from now on. It does not change what a failing migration function does: that is set when the database opens. An option left out keeps its value. A live query is checked once, when it starts. In browsers, each tab has its own. |
 | `retryMigrations()` | Tries failed migrations again. See [Schema changes](schema-changes.md#when-a-migration-function-fails). |
-| `deleteDatabase()` | Closes the database and deletes this device's copy. If a file cannot be removed, it fails with `storage` and the database is closed: finish with `deleteDatabase` by its location. In browsers, while another tab has the database open, or no tab answers within 5 seconds, it fails with `databaseLocked` and the database stays open. |
+| `deleteDatabase({ wait }?)` | Closes the database and deletes this device's copy. If a file cannot be removed, it fails with `storage` and the database is closed: finish with `deleteDatabase` by its location. In browsers, while another tab has the database open, or no tab answers within `wait` milliseconds (default 5000), it fails with `databaseLocked` and the database stays open. |
 | `close()` | Closes the database and ends its live queries. |
 
 ## Limits
@@ -116,7 +124,7 @@ Methods of the database:
 - In Node, opening a file that is not a CairnDB database fails with [`invalidValue`](../generated/errors.md#invalid-value), and the file is left as it is.
 - A database written by a newer version of CairnDB fails to open with [`formatTooNew`](../generated/errors.md#format-too-new), and is left untouched.
 - A database that a newer build of your app moved to a newer schema version fails to open with [`schemaTooOld`](../generated/errors.md#schema-too-old).
-- A wrong value for `durability`, `checkpoint`, `cacheSize` or `pageSize` fails with [`invalidValue`](../generated/errors.md#invalid-value), naming the option, before anything is made.
+- A wrong value for `durability`, `checkpoint`, `cacheSize`, `pageSize`, `thread`, `timeout`, `folder`, `opfsRetry`, `workerUrl`, `wasmUrl` or `onListenerError` fails with [`invalidValue`](../generated/errors.md#invalid-value), naming the option, before anything is made.
 - When the disk or the browser's storage quota is full, writes fail with [`storageFull`](../generated/errors.md#storage-full); nothing is written and the database stays usable.
 
 ## Learn more

@@ -6,7 +6,8 @@
 import type { Asked, EncryptionWire } from "./encryption-data.ts";
 import type { KeyFileAtOpen } from "./encryption-unlock.ts";
 import type { WasmDb, WasmOpenConfig } from "./engine.ts";
-import type { ChangeData, RecordData } from "./protocol.ts";
+import { InvalidValueError } from "./errors.ts";
+import type { ChangeData, EngineEvent, LogLevel, RecordData } from "./protocol.ts";
 
 /** The exports of the wasm module's JavaScript glue. */
 export interface WasmModule {
@@ -16,7 +17,8 @@ export interface WasmModule {
   /** Instantiates the module from a URL (browsers). */
   default(options: { module_or_path: URL | string }): Promise<unknown>;
   installNodefs(): void;
-  installOpfs(directory: string): Promise<number>;
+  /** Installs OPFS on `directory`, tried `tries` times `delay` ms apart while another holds it. */
+  installOpfs(directory: string, tries?: number, delay?: number): Promise<number>;
   opfsCapacity(): number;
   releaseOpfs(): void;
   /**
@@ -32,7 +34,7 @@ export interface WasmModule {
    */
   checkWindowsPath(path: string): void;
   /** Deletes a database file that is not open, and its write-number record. */
-  deleteDatabaseFile(path: string, recordPath?: string): void;
+  deleteDatabaseFile(path: string, recordPath?: string, log?: CallLog): void;
   /**
    * The changes from one live result to the next, as the core computes them: none if they are
    * the same. Added and changed records are those of `after`.
@@ -63,15 +65,35 @@ export interface WasmModule {
   /** The encryption build: the challenge of a new key file, and the file it is for. */
   newFileChallenge?(): Asked;
   /** The encryption build: the copies of `spec/encryption.md` section 5.8. */
-  encryptDatabaseFile?(path: string, encryption: EncryptionWire): void;
-  decryptDatabaseFile?(path: string, encryption: EncryptionWire): void;
-  changeFileKey?(path: string, current: EncryptionWire, next: EncryptionWire): void;
+  encryptDatabaseFile?(path: string, encryption: EncryptionWire, log?: CallLog): void;
+  decryptDatabaseFile?(path: string, encryption: EncryptionWire, log?: CallLog): void;
+  changeFileKey?(path: string, current: EncryptionWire, next: EncryptionWire, log?: CallLog): void;
+}
+
+/** The log of a call with no database open: its entries go to `notify` as they happen. */
+export interface CallLog {
+  level: LogLevel;
+  recordData: boolean;
+  notify: (event: EngineEvent) => void;
 }
 
 /** The URL of the glue next to this file. */
 export const wasmGlueUrl = new URL("./wasm/cairndb_wasm.js", import.meta.url);
 
 /** The URL of the wasm file next to this file. */
+/**
+ * @throws {InvalidValueError} if the WebAssembly file loaded from `file` for the encryption build
+ * (its instance's `exports`) is not that build, such as the default build's file.
+ */
+export function checkEncryptionBuild(exports: unknown, file: string): void {
+  if (typeof (exports as { keyFileForOpen?: unknown } | null)?.keyFileForOpen !== "function") {
+    throw new InvalidValueError(
+      "invalidValue",
+      `${file} is not the encryption build's WebAssembly file: give \`encryption({ wasmUrl })\` the address of the encryption build's file, not the default build's`,
+    );
+  }
+}
+
 export const wasmFileUrl = new URL("./wasm/cairndb_wasm_bg.wasm", import.meta.url);
 
 /** Imports the glue: the default build's, or the one at `glue` (the encryption build). */

@@ -18,7 +18,7 @@ Every CairnDB error has a **name** that is the same in every language, a **messa
 
 ### Database locked
 
-`databaseLocked` (`DatabaseLockedError`). The database is open in another connection, in this process or another, and a database file is open once at a time. In browsers, deleting a database fails so while another tab has it open, or when no tab answers within 5 seconds whether it has the database open.
+`databaseLocked` (`DatabaseLockedError`). The database is open in another connection, in this process or another, and a database file is open once at a time. In browsers, deleting a database fails so while another tab has it open, or when no tab answers within 5 seconds (or the `wait` given to `deleteDatabase`) whether it has the database open. In JavaScript, opening fails so too when it takes longer than the `timeout` option.
 
 **Fix:** Close the other connection to this database first: a database file is open once at a time.
 
@@ -120,7 +120,7 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 ### Storage
 
-`storage` (`StorageError`). The database file or the platform's storage failed: SQLite reported an error, a file could not be read or written, or the file does not hold what CairnDB wrote. In JavaScript, also when the `get` or `put` of an `encryption` key store throws. The message says what failed.
+`storage` (`StorageError`). The database file or the platform's storage failed: SQLite reported an error, a file could not be read or written, or the file does not hold what CairnDB wrote. In JavaScript, also when the `get` or `put` of an `encryption` key store throws, and when a call to the database takes longer than the `timeout` option (a write may still have been saved). The message says what failed.
 
 **Fix:** Check that the database file can be read and written and is not damaged; the message says what failed.
 

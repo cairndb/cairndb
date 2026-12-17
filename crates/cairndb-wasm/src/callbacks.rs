@@ -65,6 +65,36 @@ pub(crate) fn logger(id: u32, log: &JsValue) -> Result<Option<Logger>, Error> {
     Ok(Some(logger.with_record_data(record_data)))
 }
 
+/// The log of a call that runs with no database open (deleting a closed database, the copies of
+/// encryption at rest), from `log: { level, recordData, notify }`: the entries go to `notify` as
+/// they happen. Its `notify` stays registered until it is dropped.
+pub(crate) struct CallLog {
+    id: u32,
+}
+
+impl CallLog {
+    /// Registers `log`'s `notify`, and gives the logger to run the call's platform with (none if
+    /// `log` is not an object).
+    pub(crate) fn start(log: &JsValue) -> Result<(Self, Option<Logger>), Error> {
+        let id = crate::database::next_id();
+        let call = Self { id };
+        if !log.is_object() {
+            return Ok((call, None));
+        }
+        if let Ok(function) = get(log, "notify").dyn_into::<Function>() {
+            NOTIFY.with(|n| n.borrow_mut().insert(id, function));
+        }
+        let logger = logger(id, log)?;
+        Ok((call, logger))
+    }
+}
+
+impl Drop for CallLog {
+    fn drop(&mut self) {
+        NOTIFY.with(|n| n.borrow_mut().remove(&self.id));
+    }
+}
+
 /// A log entry as JavaScript receives it.
 pub(crate) fn log_event(entry: &LogEntry<'_>) -> JsValue {
     let object = Object::new();

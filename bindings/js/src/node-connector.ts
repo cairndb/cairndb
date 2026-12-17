@@ -10,22 +10,39 @@
  * An encrypted database is opened through the encryption build, loaded only when the app gives
  * `encryption` (from `cairndb/encryption`); a challenge is answered here, in the app's process,
  * before the database opens.
+ *
+ * With `thread: "worker"`, the database runs in a worker thread (`node-worker.ts`), which opens
+ * it as below; the app's functions (challenges, key stores, the log callback) stay in the app's
+ * thread. The worker thread takes the lock file, and the app's thread removes it if the process
+ * exits with the database still open, which the worker thread cannot do (`adoptLock`).
  */
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { Worker } from "node:worker_threads";
+import { functionsAsUrls, loadFunctions } from "./app-functions.ts";
+import { openTimedOut, withDeadline } from "./deadline.ts";
 import {
   answerWay,
   type EncryptionBuild,
   type EncryptionParts,
   type EncryptionWire,
+  type WayRequest,
 } from "./encryption-data.ts";
 import { waysForNew, waysForOpen } from "./encryption-unlock.ts";
 import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { InvalidValueError, StorageError } from "./errors.ts";
-import { type HeldLock, takeLock } from "./lock-file.ts";
+import { localConnection } from "./local-connection.ts";
+import {
+  adoptLock,
+  checkNotLettingGo,
+  type HeldLock,
+  markLettingGo,
+  takeLock,
+} from "./lock-file.ts";
+import { type LogOptions, logSettings, passLogEntry } from "./log.ts";
 import { FS_OK, nodeFs } from "./node-fs.ts";
 import type {
   ChangeFilesOptions,
@@ -33,23 +50,44 @@ import type {
   ConnectOptions,
   Connector,
   DeleteOptions,
-  EngineEvent,
 } from "./protocol.ts";
-import { importGlue, type WasmModule, wasmFileUrl, wasmGlueUrl } from "./wasm.ts";
+import {
+  type CallLog,
+  checkEncryptionBuild,
+  importGlue,
+  type WasmModule,
+  wasmFileUrl,
+  wasmGlueUrl,
+} from "./wasm.ts";
+import { connectWorker, type WorkerPort } from "./worker-client.ts";
+import type { ToWorker } from "./worker-messages.ts";
 
 /** The wasm builds loaded in this process, by the address of their glue. */
 const loaded = new Map<string, WasmModule>();
 
 /**
- * Loads a wasm build once per process and installs the file system: the default build, or the
- * encryption build at `build`.
+ * Loads a wasm build once per thread and installs the file system: the default build, or the
+ * encryption build at `build`; the default build's wasm file from `wasmUrl` if the app gives one.
+ * A build already
+ * loaded is used as it is.
  */
-async function loadWasm(build?: EncryptionBuild): Promise<WasmModule> {
+async function loadWasm(build?: EncryptionBuild, wasmUrl?: string): Promise<WasmModule> {
   const glue = build?.glue ?? wasmGlueUrl.href;
   let module = loaded.get(glue);
   if (!module) {
     module = await importGlue(glue);
-    module.initSync({ module: readFileSync(build ? new URL(build.wasm) : wasmFileUrl) });
+    const file = new URL(build ? build.wasm : (wasmUrl ?? wasmFileUrl));
+    let bytes: Buffer<ArrayBuffer>;
+    try {
+      bytes = readFileSync(file) as Buffer<ArrayBuffer>;
+    } catch (error) {
+      throw new StorageError(
+        "storage",
+        `cannot read the WebAssembly file ${file.href} (${(error as Error).message}): check \`wasmUrl\``,
+      );
+    }
+    const exports = module.initSync({ module: bytes });
+    if (build) checkEncryptionBuild(exports, file.href);
     (globalThis as Record<string, unknown>).__cairndbNodeFs = nodeFs;
     module.installNodefs();
     loaded.set(glue, module);
@@ -67,11 +105,12 @@ async function unlockFile(
   parts: EncryptionParts,
   path: string,
   existing = false,
+  answer?: (request: WayRequest) => Promise<Uint8Array | undefined>,
 ): Promise<EncryptionWire> {
   if (!module.keyFileForOpen) {
     throw new InvalidValueError("invalidValue", "this wasm build has no encryption at rest");
   }
-  const ask = (request: Parameters<typeof answerWay>[1]) => answerWay(parts, request);
+  const ask = answer ?? ((request: WayRequest) => answerWay(parts, request));
   // The source of a change that is not there is refused before the app is asked anything.
   return waysForOpen(parts.data, module.keyFileForOpen(path), ask, module, existing);
 }
@@ -91,36 +130,6 @@ function defaultDeviceFolder(): string {
         ? join(home, "Library", "Application Support")
         : (process.env.XDG_STATE_HOME ?? join(home, ".local", "state"));
   return join(base, "cairndb", "devices");
-}
-
-/**
- * Functions given as an object, or as the URL of a module that exports them under `name` (or as
- * its default export, for rules).
- */
-async function loadFunctions<F>(
-  given: unknown,
-  name: "rules" | "migrations",
-): Promise<Record<string, F> | undefined> {
-  if (given === undefined) return undefined;
-  if (given instanceof URL || typeof given === "string") {
-    const module = (await import(given instanceof URL ? given.href : given)) as Record<
-      string,
-      Record<string, F> | undefined
-    >;
-    return module[name] ?? (name === "rules" ? module.default : undefined);
-  }
-  if (typeof given === "object" && given !== null) {
-    for (const [key, value] of Object.entries(given)) {
-      if (typeof value !== "function") {
-        throw new InvalidValueError("invalidValue", `\`${name}.${key}\` is not a function`);
-      }
-    }
-    return given as Record<string, F>;
-  }
-  throw new InvalidValueError(
-    "invalidValue",
-    `\`${name}\` is an object of functions or a module URL`,
-  );
 }
 
 /** The write-number record of the database file at `path` (absolute), in `folder`. */
@@ -186,122 +195,241 @@ function realPath(absolute: string): string {
   }
 }
 
-/** Opens databases in this process. */
-export const nodeConnector: Connector = {
-  async connect(options: ConnectOptions): Promise<Connection> {
-    const module = await loadWasm(options.encryption?.data.build);
-    // Before anything is made for the database: its lock file and write-number record.
-    module.checkDatabaseName(options.name);
-    const rules = await loadFunctions<RuleFunction>(options.rules, "rules");
-    const migrations = await loadFunctions<MigrationFunction>(options.migrations, "migrations");
-    const path = filePath(module, options.storage, options.path);
-    let recordPath: string | undefined;
-    let lock: HeldLock | undefined;
-    if (path !== undefined) {
-      const folder = resolve(options.deviceFolder ?? defaultDeviceFolder());
-      mkdirSync(folder, { recursive: true });
-      recordPath = recordFile(path, folder);
-      lock = await takeLock(path);
-    }
-    let encryption: EncryptionWire | undefined;
-    try {
-      encryption =
-        options.encryption && path !== undefined
-          ? await unlockFile(module, options.encryption, path)
-          : undefined;
-    } catch (error) {
-      lock?.release();
-      throw error;
-    }
-    let listener: (event: EngineEvent) => void = () => {};
-    const pending: EngineEvent[] = [];
-    const engine = new Engine(
-      (config) => {
-        const db = new module.Db(config);
-        // Only once the open found a CairnDB database at the path, or made one, and while this
-        // process holds it: a file that is not CairnDB's is left with whatever is beside it.
-        try {
-          if (path !== undefined) module.removeTemporaryFiles(path);
-        } catch (error) {
-          db.close();
-          throw error;
-        }
-        return db;
-      },
-      {
-        name: options.name,
-        path,
-        recordPath,
-        test: options.test,
-        development: options.development,
-        rules,
-        migrations,
-        functionsBuild: options.functionsBuild,
-        batchWrites: options.batchWrites,
-        statementCache: options.statementCache,
-        durability: options.durability,
-        checkpoint: options.checkpoint,
-        cacheSize: options.cacheSize,
-        pageSize: options.pageSize,
-        log: options.log,
-        encryption,
-      },
-      (_session, event) => pending.push(event),
-      () => {
-        if (path !== undefined) {
-          module.deleteDatabaseFile(
+/** A database opened in this thread, and the lock file it holds (none in memory). */
+export interface OpenedHere {
+  connection: Connection;
+  lock: HeldLock | undefined;
+}
+
+/**
+ * What the worker thread of `thread: "worker"` adds to {@link openHere}: `locked` is told the
+ * lock file as soon as it is taken, and `answer` answers the questions of `encryption` in place
+ * of its functions, which stay in the app's thread.
+ */
+export interface HereHooks {
+  locked?(lock: HeldLock): void;
+  answer?(request: WayRequest): Promise<Uint8Array | undefined>;
+  /**
+   * Whether the app was told this open failed (its `timeout` passed): then the open lets go of
+   * the lock file and stops before it opens anything.
+   */
+  givenUp?(): boolean;
+}
+
+/**
+ * Opens a database in this thread: what `thread: "main"` does, and what the worker thread of
+ * `thread: "worker"` does.
+ */
+export async function openHere(
+  options: ConnectOptions,
+  hooks: HereHooks = {},
+): Promise<OpenedHere> {
+  const module = await loadWasm(options.encryption?.data.build, options.wasmUrl);
+  // Before anything is made for the database: its lock file and write-number record.
+  module.checkDatabaseName(options.name);
+  const rules = await loadFunctions<RuleFunction>(options.rules, "rules");
+  const migrations = await loadFunctions<MigrationFunction>(options.migrations, "migrations");
+  const path = filePath(module, options.storage, options.path);
+  let recordPath: string | undefined;
+  let lock: HeldLock | undefined;
+  if (path !== undefined) {
+    const folder = resolve(options.deviceFolder ?? defaultDeviceFolder());
+    mkdirSync(folder, { recursive: true });
+    recordPath = recordFile(path, folder);
+    lock = await takeLock(path);
+    hooks.locked?.(lock);
+  }
+  let encryption: EncryptionWire | undefined;
+  let connection: Connection;
+  const stopIfGivenUp = async () => {
+    // Lets a give-up message from the app's thread arrive first.
+    if (hooks.givenUp) await new Promise((resolve) => setImmediate(resolve));
+    if (hooks.givenUp?.()) throw openTimedOut(options.timeout ?? 0);
+  };
+  try {
+    await stopIfGivenUp();
+    encryption =
+      options.encryption && path !== undefined
+        ? await unlockFile(module, options.encryption, path, false, hooks.answer)
+        : undefined;
+    // Nothing is opened after the app was told the open failed: the lock is let go below.
+    await stopIfGivenUp();
+    connection = localConnection(
+      (emit) =>
+        new Engine(
+          (config) => {
+            const db = new module.Db(config);
+            // Only once the open found a CairnDB database at the path, or made one, and while
+            // this process holds it: a file that is not CairnDB's is left with whatever is
+            // beside it.
+            try {
+              if (path !== undefined) module.removeTemporaryFiles(path);
+            } catch (error) {
+              db.close();
+              throw error;
+            }
+            return db;
+          },
+          {
+            name: options.name,
             path,
-            recordPath !== undefined && existsSync(recordPath) ? recordPath : undefined,
-          );
-        }
+            recordPath,
+            test: options.test,
+            development: options.development,
+            rules,
+            migrations,
+            functionsBuild: options.functionsBuild,
+            batchWrites: options.batchWrites,
+            statementCache: options.statementCache,
+            durability: options.durability,
+            checkpoint: options.checkpoint,
+            cacheSize: options.cacheSize,
+            pageSize: options.pageSize,
+            log: options.log,
+            encryption,
+          },
+          emit,
+          () => {
+            if (path !== undefined) {
+              module.deleteDatabaseFile(
+                path,
+                recordPath !== undefined && existsSync(recordPath) ? recordPath : undefined,
+              );
+            }
+          },
+        ),
+      {
+        // A deleted database leaves no write-number record behind.
+        afterRequest(request) {
+          if (request.op === "deleteDatabase" && recordPath) removeRecordFile(recordPath);
+        },
+        release() {
+          forget(module, encryption);
+          lock?.release();
+        },
       },
     );
-    let closed = false;
-    const release = () => {
-      forget(module, encryption);
-      lock?.release();
-    };
-    return {
-      request(request) {
-        // A later microtask: a listener that writes never re-enters the engine.
-        return new Promise((resolvePromise, reject) => {
-          queueMicrotask(() => {
-            let result: unknown;
-            let failure: unknown;
-            let failed = false;
-            try {
-              if (closed) throw { code: "databaseClosed", message: "the database is closed" };
-              result = engine.handle("local", request);
-              // A deleted database leaves no write-number record behind.
-              if (request.op === "deleteDatabase" && recordPath) removeRecordFile(recordPath);
-            } catch (error) {
-              failed = true;
-              failure = error;
-            }
-            for (const event of pending.splice(0)) listener(event);
-            if (failed) reject(failure);
-            else resolvePromise(result);
-          });
-        });
+  } catch (error) {
+    forget(module, encryption);
+    lock?.release();
+    throw error;
+  }
+  return { connection, lock };
+}
+
+/** Opens a database in a worker thread of its own (`thread: "worker"`). */
+async function openInWorker(options: ConnectOptions): Promise<Connection> {
+  const { rules, migrations, encryption, ...rest } = options;
+  const addresses = functionsAsUrls({ rules, migrations }, 'With `thread: "worker"`');
+  const url =
+    options.workerUrl !== undefined
+      ? new URL(options.workerUrl)
+      : new URL(
+          import.meta.url.endsWith(".ts") ? "./node-worker.ts" : "./node-worker.js",
+          import.meta.url,
+        );
+  // An earlier open of this file that timed out may still be letting go of it.
+  if (options.storage === "file" && typeof options.path === "string") {
+    checkNotLettingGo(realPath(resolve(options.path)));
+  }
+  const worker = new Worker(url, { name: `cairndb:${String(options.name)}` });
+  let lock: HeldLock | undefined;
+  let gaveUp = false;
+  const port: WorkerPort = {
+    post: (message) => worker.postMessage(message),
+    listen(message, failure) {
+      worker.on("message", message);
+      worker.on("error", (error: Error) => failure(error.message));
+      worker.on("exit", (code) => failure(`it ended, exit code ${code}`));
+    },
+    end() {
+      // A worker thread ended while it still held the database leaves its lock file.
+      worker.terminate().finally(() => lock?.release());
+    },
+    closeBeforeEnd: true,
+    ref: () => worker.ref(),
+    unref: () => worker.unref(),
+    giveUp() {
+      gaveUp = true;
+      worker.postMessage({ kind: "giveUp" } satisfies ToWorker);
+      if (lock) markLettingGo(lock);
+    },
+  };
+  return connectWorker(
+    port,
+    {
+      kind: "init",
+      options: {
+        ...rest,
+        ...addresses,
+        encryption: encryption?.data,
       },
-      listen(next) {
-        listener = next;
+    },
+    (message) =>
+      encryption
+        ? answerWay(encryption, message.request)
+        : Promise.reject({ code: "invalidValue", message: "no encryption to answer with" }),
+    (message) => {
+      lock = adoptLock(message.path, message.token);
+      if (gaveUp) markLettingGo(lock);
+    },
+  );
+}
+
+/** The log of a call with no database open, for the wasm build: entries go to `log`. */
+function callLog(log: LogOptions | undefined): CallLog | undefined {
+  const settings = logSettings(log);
+  return (
+    settings && {
+      ...settings,
+      notify: (event) => {
+        if (event.type === "log") passLogEntry(log, event);
       },
-      async close() {
-        if (closed) return;
-        closed = true;
-        try {
-          engine.close();
-        } finally {
-          release();
-        }
+    }
+  );
+}
+
+/** Opens databases in this process: in the app's thread, or in a worker thread. */
+export const nodeConnector: Connector = {
+  async connect(options: ConnectOptions): Promise<Connection> {
+    if (options.thread === "worker") return openInWorker(options);
+    const timeout = options.timeout;
+    let givenUp = false;
+    let lock: HeldLock | undefined;
+    const encryption = options.encryption;
+    const opened = await withDeadline(
+      openHere(options, {
+        // Once the app was told the open failed, it is asked nothing more: no prompt, no key put.
+        ...(encryption && {
+          answer: (request: WayRequest) =>
+            givenUp ? Promise.reject(openTimedOut(timeout ?? 0)) : answerWay(encryption, request),
+        }),
+        givenUp: () => givenUp,
+        locked: (taken) => {
+          lock = taken;
+          if (givenUp) markLettingGo(taken);
+        },
+      }),
+      timeout,
+      () => {
+        // The open stops after its current step, and lets go of the lock file then: not
+        // before, so that a key store's `put` still running cannot overwrite the key of an
+        // open tried again meanwhile.
+        givenUp = true;
+        if (lock) markLettingGo(lock);
+        return openTimedOut(timeout ?? 0);
       },
-    };
+      // Opened after the app was told it failed (it got past its last step in time): closed.
+      (late) => {
+        late.connection.close().catch(() => {});
+      },
+    );
+    return opened.connection;
   },
 
   async changeFiles({ location, change, from, to }: ChangeFilesOptions): Promise<void> {
     const build = (from ?? to)?.data.build;
-    const module = await loadWasm(build);
+    const module = await loadWasm(build, location.wasmUrl);
     module.checkDatabaseName(location.name);
     const path = filePath(module, location.storage, location.path);
     if (path === undefined) {
@@ -321,9 +449,10 @@ export const nodeConnector: Connector = {
       const next = to
         ? await waysForNew(to.data, (request) => answerWay(to, request), module)
         : undefined;
-      if (change === "encrypt" && next) encryptDatabaseFile(path, next);
-      else if (change === "decrypt" && current) decryptDatabaseFile(path, current);
-      else if (change === "changeKey" && current && next) changeFileKey(path, current, next);
+      const log = callLog(location.log);
+      if (change === "encrypt" && next) encryptDatabaseFile(path, next, log);
+      else if (change === "decrypt" && current) decryptDatabaseFile(path, current, log);
+      else if (change === "changeKey" && current && next) changeFileKey(path, current, next, log);
       else throw new InvalidValueError("invalidValue", `${change} needs other encryption options`);
     } finally {
       forget(module, current);
@@ -332,14 +461,18 @@ export const nodeConnector: Connector = {
   },
 
   async deleteDatabase(options: DeleteOptions): Promise<void> {
-    const module = await loadWasm();
+    const module = await loadWasm(undefined, options.wasmUrl);
     module.checkDatabaseName(options.name);
     const path = filePath(module, options.storage, options.path);
     if (path === undefined) return;
     const recordPath = recordFile(path, resolve(options.deviceFolder ?? defaultDeviceFolder()));
     const lock = await takeLock(path);
     try {
-      module.deleteDatabaseFile(path, existsSync(recordPath) ? recordPath : undefined);
+      module.deleteDatabaseFile(
+        path,
+        existsSync(recordPath) ? recordPath : undefined,
+        callLog(options.log),
+      );
       module.removeTemporaryFiles(path);
       removeRecordFile(recordPath);
     } finally {

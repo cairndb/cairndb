@@ -12,9 +12,10 @@ use crate::convert::error_object;
 
 /// A Worker that closed a moment ago still holds the pool's access handles for a few seconds,
 /// and installing fails with `NoModificationAllowedError` meanwhile. Eight attempts one second
-/// apart leave a margin over the two to four seen in tests.
+/// apart leave a margin over the two to four seen in tests. The app may give others
+/// (`opfsRetry`).
 const INSTALL_ATTEMPTS: u32 = 8;
-const RETRY_DELAY_MS: i32 = 1_000;
+const RETRY_DELAY_MS: u32 = 1_000;
 
 /// Files the pool starts with: the database and its write-ahead log, the write-number record
 /// and its log, and spare slots for SQLite's journals and temporary files.
@@ -47,16 +48,30 @@ async fn sleep(milliseconds: i32) -> Result<(), JsValue> {
 }
 
 /// Installs the OPFS file system for the databases in OPFS directory `directory`, as SQLite's
-/// default. Only one Worker at a time can hold a directory: while another holds it, this waits
-/// and tries again, up to eight seconds, then fails with `storage`.
+/// default. Only one Worker at a time can hold a directory: while another holds it, this tries
+/// again `delay_ms` later, `attempts` times in all (default 8 attempts, 1,000 ms apart), then
+/// fails with `storage`. Gives the number of attempts it took.
 ///
 /// # Errors
 ///
 /// `{ code: "storage", message }` if OPFS sync access handles are not available here (not a
 /// dedicated Worker, not a secure context, or a browser without them), or the directory stays
-/// held.
+/// held; `{ code: "invalidValue", message }` for 0 attempts.
 #[wasm_bindgen(js_name = installOpfs)]
-pub async fn install_opfs(directory: String) -> Result<u32, JsValue> {
+pub async fn install_opfs(
+    directory: String,
+    attempts: Option<u32>,
+    delay_ms: Option<u32>,
+) -> Result<u32, JsValue> {
+    let attempts = attempts.unwrap_or(INSTALL_ATTEMPTS);
+    if attempts == 0 {
+        return Err(error_object(
+            "invalidValue",
+            "`opfsRetry.tries` must be at least 1",
+        ));
+    }
+    // `setTimeout` takes at most 2^31 - 1 milliseconds.
+    let delay = i32::try_from(delay_ms.unwrap_or(RETRY_DELAY_MS)).unwrap_or(i32::MAX);
     let config = OpfsSAHPoolCfgBuilder::new()
         .vfs_name("cairndb-opfs")
         .directory(&directory)
@@ -67,11 +82,11 @@ pub async fn install_opfs(directory: String) -> Result<u32, JsValue> {
         match install::<WasmOsCallback>(&config, true).await {
             Ok(util) => break util,
             Err(error)
-                if attempt < INSTALL_ATTEMPTS
+                if attempt < attempts
                     && error.to_string().contains("NoModificationAllowedError") =>
             {
                 attempt += 1;
-                sleep(RETRY_DELAY_MS).await?;
+                sleep(delay).await?;
             }
             Err(error) => {
                 return Err(storage_error(&format!(

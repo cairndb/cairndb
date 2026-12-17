@@ -53,7 +53,7 @@ A **challenge** is 32 bytes that CairnDB gives a key that never leaves the devic
 ```ts file=samples/run/encryption.ts region=copies
 ```
 
-`encryptDatabase`, `decryptDatabase` and `changeEncryptionKey` make an encrypted or plain copy of the database and then put it in its place, so a crash or a closed tab in the middle leaves the database whole, under the old secret or the new one. Use `encryptDatabase` to turn encryption on for a database that already has records. `changeEncryptionKey` encrypts the database under a new key, and only the ways given in its third argument open it afterwards: give your backup way there too. With a key store, a new `id` is needed for a new secret: the same `id` gets the same key from the store, so after a leak of that key give a new `id`. In a browser, give only the `name`.
+`encryptDatabase`, `decryptDatabase` and `changeEncryptionKey` make an encrypted or plain copy of the database and then put it in its place, so a crash or a closed tab in the middle leaves the database whole, under the old secret or the new one. Use `encryptDatabase` to turn encryption on for a database that already has records. `changeEncryptionKey` encrypts the database under a new key, and only the ways given in its third argument open it afterwards: give your backup way there too. With a key store, a new `id` is needed for a new secret: the same `id` gets the same key from the store, so after a leak of that key give a new `id`. In a browser, give the `name`, and the `folder` and `workerUrl` you gave `createDatabase`, if any. Give a `log` callback to get their log entries.
 
 They need the database closed in every tab or process, or they fail with [`databaseLocked`](generated/errors.md#database-locked). A wrong current secret fails with [`wrongKey`](generated/errors.md#wrong-key) and changes nothing:
 
@@ -62,7 +62,7 @@ They need the database closed in every tab or process, or they fail with [`datab
 
 ## Delete an encrypted database
 
-`deleteDatabase` deletes a closed encrypted database without its secret, and its key file with it. Give it the same location options as `createDatabase`: `name`, and in Node `path`, and `deviceFolder` if you gave one. See [deleting a database](core/database.md#delete-a-database).
+`deleteDatabase` deletes a closed encrypted database without its secret, and its key file with it. Give it the same location options as `createDatabase`: `name`, and in Node `path`, and `deviceFolder` if you gave one; in a browser, `folder` and `workerUrl` if you gave them. Deleting uses the default build, so its `wasmUrl` is the default build's address. See [deleting a database](core/database.md#delete-a-database).
 
 ## Options
 
@@ -78,7 +78,12 @@ Opening tries the ways **in the order you write them** in the object. A `challen
 | `passphraseCost` | `{ memory, passes, lanes }` | `{ memory: 65536, passes: 3, lanes: 1 }` (64 MiB) | How costly that is, used when a key file is made (by the first open, or by `encryptDatabase` and `changeEncryptionKey`): memory in KiB, from 64 MiB to 1 GiB; passes from 3 to 64; lanes from 1 to 16. A higher cost makes guessing slower, and opening too. Outside these limits is refused with [`invalidValue`](generated/errors.md#invalid-value). |
 | `challenge` | `{ id?, answer, answerWhenHidden? }` | none | Unlocks with a key that stays on the device: `answer(challenge)` gives back 32 bytes. `id` (a string or bytes, default empty) is stored in the clear. In a browser, `answer` is called only while the tab is shown, unless `answerWhenHidden` is `true` (default `false`). |
 | `keyStore` | `{ id?, get, put }` | none | Unlocks with a key your key store keeps: `put(id, key)` keeps a new database's key, `get(id)` gives it back. If either throws, the open fails with `storage`. `id` (a string or bytes, default empty) is stored in the clear. |
+| `wasmUrl` | URL or string | next to the package | The address of the encryption build's WebAssembly file, `dist/wasm/encryption/cairndb_wasm_bg.wasm` in the package. Give it if your bundler or CDN moves the file; see [below](#tell-cairndb-where-the-encryption-build-is). |
 | `fileKey` | `Uint8Array` of 32 bytes | none | The key the database itself is encrypted with, which your app keeps: a new database is made with it, and it needs no place in the key file. Use it only if your app already keeps keys safely. A key file is still made beside the database and needed to open it; each other way given beside `fileKey` gets a place in it and opens the database too. |
+
+## Tell CairnDB where the encryption build is
+
+An encrypted database runs on the package's encryption build, a WebAssembly file of its own. The package finds it next to its own JavaScript. If your bundler or CDN moves it, give its address to `encryption`, not to `createDatabase`: `encryption({ passphrase, wasmUrl })`. The `wasmUrl` of `createDatabase` is the default build's, which plain databases, and deleting, use. In Node, give a `file:` URL. Load it only from your own site or a source you trust: a build changed by someone else can read your secrets and records.
 
 ## Limits
 

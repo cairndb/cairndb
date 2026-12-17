@@ -19,6 +19,10 @@
  *
  * A database in memory is this tab's alone: no lock, no channel.
  *
+ * **Names.** The database's Web Lock and channel are `cairndb:<name>`, its files are in the OPFS
+ * folder `cairndb/<name>`. With another `folder`, they are `cairndb:<folder>/<name>` and
+ * `<folder>/<name>`, so the databases of two folders never share a lock.
+ *
  * **Sessions.** Each tab's Worker holds the Web Lock `cairndb:<name>:tab:<id>` while it lives,
  * and takes it before it says hello: the leader watches that lock to learn when the tab closes,
  * so it must be held before the leader can see the tab.
@@ -45,59 +49,16 @@
  * (`kind: "changeFiles"`), for a database no tab has open.
  */
 
-import type { EncryptionData, EncryptionWire, WayRequest } from "./encryption-data.ts";
+import { loadFunctions } from "./app-functions.ts";
+import { DEFAULT_LEADER_WAIT, requestTimedOut } from "./deadline.ts";
+import type { EncryptionData, EncryptionWire } from "./encryption-data.ts";
 import { type Ask, unlockExisting, waysForNew, waysForOpen } from "./encryption-unlock.ts";
 import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { type ErrorData, toErrorData } from "./errors.ts";
 import { Handover } from "./handover.ts";
-import type {
-  ChangeFilesOptions,
-  ConnectOptions,
-  DeleteOptions,
-  EngineEvent,
-  Request,
-} from "./protocol.ts";
-import { importGlue, type WasmModule, wasmFileUrl } from "./wasm.ts";
-
-/** What the page sends this Worker. */
-export type ToWorker =
-  | {
-      kind: "init";
-      options: Omit<ConnectOptions, "rules" | "migrations" | "encryption"> & {
-        rules?: string | undefined;
-        migrations?: string | undefined;
-        encryption?: EncryptionData | undefined;
-      };
-    }
-  | { kind: "request"; id: number; request: Request }
-  | { kind: "close"; id: number }
-  | { kind: "delete"; options: DeleteOptions }
-  | {
-      kind: "changeFiles";
-      options: Omit<ChangeFilesOptions, "from" | "to"> & {
-        from?: EncryptionData | undefined;
-        to?: EncryptionData | undefined;
-      };
-    }
-  /** The page's answer to question `id` (`ask`): a challenge's answer, or a key. */
-  | { kind: "answer"; id: number; value: Uint8Array | undefined }
-  | { kind: "answer"; id: number; error: ErrorData };
-
-/** What this Worker sends the page. */
-export type FromWorker =
-  | { kind: "ready" }
-  | { kind: "deleted" }
-  | { kind: "changed" }
-  | { kind: "failed"; error: ErrorData }
-  /**
-   * A question for the app's functions of a way to unlock (a challenge, a key store), for the
-   * database this Worker opens (`open`), or for the database a copy reads (`from`) or makes
-   * (`to`).
-   */
-  | { kind: "ask"; id: number; side: "open" | "from" | "to"; request: WayRequest }
-  | { kind: "response"; id: number; ok: true; value: unknown }
-  | { kind: "response"; id: number; ok: false; error: ErrorData }
-  | { kind: "event"; event: EngineEvent };
+import type { EngineEvent, PlaceOptions, Request } from "./protocol.ts";
+import { checkEncryptionBuild, importGlue, type WasmModule, wasmFileUrl } from "./wasm.ts";
+import type { FromWorker, LogSettings, ToWorker, WorkerLocation } from "./worker-messages.ts";
 
 /** What the tabs' Workers send each other on the channel. */
 type Peer =
@@ -121,6 +82,25 @@ const tab = crypto.randomUUID();
 /** The database file and the write-number record in the database's OPFS directory. */
 const DATABASE_FILE = "/database.sqlite";
 const RECORD_FILE = "/device.sqlite";
+/** The OPFS folder of the databases when the app gives no `folder`. */
+const DEFAULT_FOLDER = "cairndb";
+
+/** The OPFS directory of database `name`. */
+function directoryOf(place: { folder?: string | undefined }, name: string): string {
+  return `${place.folder ?? DEFAULT_FOLDER}/${name}`;
+}
+
+/** The name of database `name`'s Web Lock and channel, and the start of its tabs' locks. */
+function lockName(place: { folder?: string | undefined }, name: string): string {
+  const folder = place.folder ?? DEFAULT_FOLDER;
+  return folder === DEFAULT_FOLDER ? `cairndb:${name}` : `cairndb:${folder}/${name}`;
+}
+
+/** Installs the OPFS file system on database `name`'s directory, tried as `opfsRetry` says. */
+function installOpfs(place: PlaceOptions, name: string): Promise<number> {
+  const { opfsRetry } = place;
+  return wasm.installOpfs(directoryOf(place, name), opfsRetry?.tries, opfsRetry?.delay);
+}
 
 let options: (ToWorker & { kind: "init" })["options"];
 let wasm: WasmModule;
@@ -137,8 +117,6 @@ let leaderKnown: () => void = () => {};
 const leaderFound = new Promise<void>((resolve) => {
   leaderKnown = resolve;
 });
-/** How long a delete just after opening waits to learn which tab leads. */
-const LEADER_WAIT_MS = 5_000;
 let releaseLock: (() => void) | undefined;
 /** Releases this tab's own lock, which tells the leader this tab has gone. */
 let releaseTabLock: (() => void) | undefined;
@@ -252,11 +230,24 @@ async function checkWithLeader(): Promise<void> {
   openedNow();
 }
 
-/** Loads the wasm build: the encryption build if `encryption` is given, the default otherwise. */
-async function loadWasm(encryption: EncryptionData | undefined): Promise<WasmModule> {
+/**
+ * Loads the wasm build: the encryption build if `encryption` is given (its wasm file where
+ * `encryption` says), the default otherwise (its wasm file from `wasmUrl` if the app gives one).
+ */
+async function loadWasm(
+  encryption: EncryptionData | undefined,
+  wasmUrl: string | undefined,
+): Promise<WasmModule> {
   const module = await importGlue(encryption?.build.glue);
-  await module.default({ module_or_path: encryption?.build.wasm ?? wasmFileUrl });
+  const file = encryption ? encryption.build.wasm : (wasmUrl ?? wasmFileUrl);
+  const exports = await module.default({ module_or_path: file });
+  if (encryption) checkEncryptionBuild(exports, String(file));
   return module;
+}
+
+/** The log settings of a call with no database open, its entries posted to the page. */
+function logTo(log: LogSettings | undefined) {
+  return log && { ...log, notify: (event: EngineEvent) => post({ kind: "event", event }) };
 }
 
 /**
@@ -299,7 +290,7 @@ function watch(session: string): void {
   if (session === tab || watched.has(session) || !navigator.locks) return;
   watched.add(session);
   navigator.locks
-    .request(`cairndb:${options.name}:tab:${session}`, () => {
+    .request(`${lockName(options, options.name)}:tab:${session}`, () => {
       watched.delete(session);
       forgetSession(session);
     })
@@ -330,13 +321,32 @@ function serve(session: string, request: Request): unknown {
   return engine.handle(session, request);
 }
 
-/** Sends a request to the leader; resolves with its reply. */
+/**
+ * Sends a request to the leader; resolves with its reply. With `timeout`, a request with no reply
+ * in time fails and is forgotten, so that it is not sent again to a later leader; the page's
+ * call has failed with the same time limit already. The key file asked while opening is not
+ * timed here: the page's time limit for opening ends this Worker.
+ */
 function forward(request: Request): Promise<unknown> {
   const id = `${tab}:${nextRequest++}`;
   // A write carries its request id, so that it is stored once even if it is sent twice.
   const sent: Request = request.op === "write" ? { ...request, request: id } : request;
   return new Promise((resolve, reject) => {
-    inFlight.set(id, { request: sent, resolve, reject });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const settled =
+      <T>(settle: (value: T) => void) =>
+      (value: T) => {
+        clearTimeout(timer);
+        settle(value);
+      };
+    inFlight.set(id, { request: sent, resolve: settled(resolve), reject: settled(reject) });
+    const { timeout } = options;
+    if (timeout !== undefined && request.op !== "keyFile") {
+      timer = setTimeout(() => {
+        if (!inFlight.delete(id)) return;
+        reject(requestTimedOut(timeout));
+      }, timeout);
+    }
     if (leader !== undefined) send({ type: "request", from: tab, id, request: sent });
   });
 }
@@ -357,20 +367,51 @@ function databaseLocked(): ErrorData {
   return { code: "databaseLocked", message: "the database is open in another tab" };
 }
 
-/** Removes the OPFS directory of database `name`, with the pool's files. */
-async function removeDirectory(name: string): Promise<void> {
+/** Whether the OPFS directory of database `name` exists; it is not made if not. */
+async function directoryExists(
+  place: { folder?: string | undefined },
+  name: string,
+): Promise<boolean> {
   try {
-    const root = await navigator.storage.getDirectory();
-    const parent = await root.getDirectoryHandle("cairndb");
-    await parent.removeEntry(name, { recursive: true });
+    let parent = await navigator.storage.getDirectory();
+    for (const folder of [...(place.folder ?? DEFAULT_FOLDER).split("/"), name]) {
+      parent = await parent.getDirectoryHandle(folder);
+    }
+    return true;
   } catch {
-    // The core has removed the database's files already; an empty pool left behind holds no
-    // data, and opening the name again reuses it.
+    return false;
+  }
+}
+
+/** What the OPFS pool keeps in a database's folder. */
+const POOL_ENTRIES = [".opaque", ".lock"];
+
+/** Removes the OPFS directory of database `name`, with the pool's files. */
+async function removeDirectory(
+  place: { folder?: string | undefined },
+  name: string,
+): Promise<void> {
+  try {
+    let parent = await navigator.storage.getDirectory();
+    for (const folder of (place.folder ?? DEFAULT_FOLDER).split("/")) {
+      parent = await parent.getDirectoryHandle(folder);
+    }
+    // Only what the pool made (its `.opaque` folder of files and its `.lock` file), then the
+    // database's folder if that is empty now. Anything else in it (another folder's databases,
+    // the app's files) is kept.
+    const own = await parent.getDirectoryHandle(name);
+    for (const entry of POOL_ENTRIES) {
+      await own.removeEntry(entry, { recursive: true }).catch(() => {});
+    }
+    await parent.removeEntry(name);
+  } catch {
+    // The core has removed the database's files already; an empty pool or folder left behind
+    // holds no data, and opening the name again reuses it.
   }
 }
 
 /** Deletes the database this tab holds, if no other tab has it open. */
-async function deleteHeld(request: Request): Promise<void> {
+async function deleteHeld(request: Request & { op: "deleteDatabase" }): Promise<void> {
   if (options.storage === "memory") {
     serve(tab, request);
     return;
@@ -380,7 +421,9 @@ async function deleteHeld(request: Request): Promise<void> {
   if (!engine && !fatal && leader === undefined) {
     const answered = await Promise.race([
       leaderFound.then(() => true),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), LEADER_WAIT_MS)),
+      new Promise<boolean>((resolve) =>
+        setTimeout(() => resolve(false), request.wait ?? DEFAULT_LEADER_WAIT),
+      ),
     ]);
     if (!answered) {
       throw {
@@ -393,8 +436,8 @@ async function deleteHeld(request: Request): Promise<void> {
   if (fatal) throw fatal;
   // A second delete while one checks the locks waits for nothing: it is refused.
   if (!engine || deleting) throw databaseLocked();
-  const own = `cairndb:${options.name}:tab:${tab}`;
-  const prefix = `cairndb:${options.name}:tab:`;
+  const prefix = `${lockName(options, options.name)}:tab:`;
+  const own = `${prefix}${tab}`;
   // No tab may join while the locks are checked: a hello now refuses the delete (`onPeer`).
   const check = { helloHeard: false };
   deleting = check;
@@ -425,7 +468,7 @@ async function deleteHeld(request: Request): Promise<void> {
       }
     : { code: "databaseClosed", message: "the database was deleted" };
   releaseFiles();
-  if (!failure) await removeDirectory(options.name);
+  if (!failure) await removeDirectory(options, options.name);
   releaseLock?.();
   channel?.close();
   channel = undefined;
@@ -612,7 +655,7 @@ async function lead(): Promise<void> {
   leading = true;
   const memory = options.storage === "memory";
   if (!memory) {
-    await wasm.installOpfs(`cairndb/${options.name}`);
+    await installOpfs(options, options.name);
     wasm.removeTemporaryFiles(DATABASE_FILE);
   }
   // A key file request sent while this tab followed ends: this tab unlocks the key file itself,
@@ -703,22 +746,11 @@ async function lead(): Promise<void> {
 
 async function init(message: ToWorker & { kind: "init" }): Promise<void> {
   options = message.options;
-  wasm = await loadWasm(options.encryption);
+  wasm = await loadWasm(options.encryption, options.wasmUrl);
   // Before anything is named after it: the database's OPFS directory, its locks and channel.
   wasm.checkDatabaseName(options.name);
-  if (options.rules) {
-    const module = (await import(options.rules)) as {
-      rules?: Record<string, RuleFunction>;
-      default?: Record<string, RuleFunction>;
-    };
-    rules = module.rules ?? module.default;
-  }
-  if (options.migrations) {
-    const module = (await import(options.migrations)) as {
-      migrations?: Record<string, MigrationFunction>;
-    };
-    migrations = module.migrations;
-  }
+  rules = await loadFunctions<RuleFunction>(options.rules, "rules");
+  migrations = await loadFunctions<MigrationFunction>(options.migrations, "migrations");
   if (options.storage === "memory") {
     await lead();
     return;
@@ -729,13 +761,14 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
   if (!navigator.locks || typeof BroadcastChannel === "undefined") {
     throw { code: "storage", message: "this browser lacks Web Locks or BroadcastChannel" };
   }
-  channel = new BroadcastChannel(`cairndb:${options.name}`);
+  const key = lockName(options, options.name);
+  channel = new BroadcastChannel(key);
   channel.onmessage = (event: MessageEvent<Peer>) => onPeer(event.data);
   // Held while this Worker lives, so the leader learns when this tab closes. It is held before
   // the hello: a leader that watched it earlier would take it at once, and drop this tab.
   await new Promise<void>((held, failed) => {
     navigator.locks
-      .request(`cairndb:${options.name}:tab:${tab}`, () => {
+      .request(`${key}:tab:${tab}`, () => {
         held();
         return new Promise<void>((resolve) => {
           releaseTabLock = resolve;
@@ -745,7 +778,7 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
   });
   send({ type: "hello", from: tab });
   navigator.locks
-    .request(`cairndb:${options.name}`, async () => {
+    .request(key, async () => {
       if (closing) return;
       try {
         await lead();
@@ -766,22 +799,24 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
 }
 
 /** Deletes a database no tab has open: with its lock, if the lock is free. */
-async function deleteClosed(target: DeleteOptions): Promise<void> {
-  wasm = await loadWasm(undefined);
+async function deleteClosed(target: WorkerLocation): Promise<void> {
+  wasm = await loadWasm(undefined, target.wasmUrl);
   wasm.checkDatabaseName(target.name);
   if (target.storage === "memory") return;
   await navigator.locks.request(
-    `cairndb:${target.name}`,
+    lockName(target, target.name),
     { ifAvailable: true },
     async (lock: Lock | null) => {
       if (!lock) throw { code: "databaseLocked", message: "the database is open in a tab" };
-      await wasm.installOpfs(`cairndb/${target.name}`);
+      // Nothing there: nothing to delete, and no folder is made for it.
+      if (!(await directoryExists(target, target.name))) return;
+      await installOpfs(target, target.name);
       try {
-        wasm.deleteDatabaseFile(DATABASE_FILE, RECORD_FILE);
+        wasm.deleteDatabaseFile(DATABASE_FILE, RECORD_FILE, logTo(target.log));
       } finally {
         releaseFiles();
       }
-      await removeDirectory(target.name);
+      await removeDirectory(target, target.name);
     },
   );
 }
@@ -791,27 +826,28 @@ async function changeClosed(
   target: (ToWorker & { kind: "changeFiles" })["options"],
 ): Promise<void> {
   const { location, change, from, to } = target;
-  wasm = await loadWasm(from ?? to);
+  wasm = await loadWasm(from ?? to, location.wasmUrl);
   wasm.checkDatabaseName(location.name);
   if (location.storage === "memory") {
     throw { code: "invalidValue", message: "a database in memory has no files to change" };
   }
+  const log = logTo(location.log);
   await navigator.locks.request(
-    `cairndb:${location.name}`,
+    lockName(location, location.name),
     { ifAvailable: true },
     async (lock: Lock | null) => {
       if (!lock) throw { code: "databaseLocked", message: "the database is open in a tab" };
-      await wasm.installOpfs(`cairndb/${location.name}`);
+      await installOpfs(location, location.name);
       try {
         // biome-ignore-start lint/style/noNonNullAssertion: the encryption build has these
         const current = from ? await unlockFile(from, "from") : undefined;
         try {
           const next = to ? await waysForNew(to, askPage("to"), wasm) : undefined;
-          if (change === "encrypt" && next) wasm.encryptDatabaseFile!(DATABASE_FILE, next);
+          if (change === "encrypt" && next) wasm.encryptDatabaseFile!(DATABASE_FILE, next, log);
           else if (change === "decrypt" && current) {
-            wasm.decryptDatabaseFile!(DATABASE_FILE, current);
+            wasm.decryptDatabaseFile!(DATABASE_FILE, current, log);
           } else if (change === "changeKey" && current && next) {
-            wasm.changeFileKey!(DATABASE_FILE, current, next);
+            wasm.changeFileKey!(DATABASE_FILE, current, next, log);
           } else {
             throw { code: "invalidValue", message: `${change} needs other encryption options` };
           }
@@ -868,6 +904,9 @@ scope.onmessage = (event: MessageEvent<ToWorker>) => {
       return;
     case "close":
       close(message.id);
+      return;
+    case "giveUp":
+      // Node's worker thread only: a browser's Worker is ended instead.
       return;
     case "delete":
       deleteClosed(message.options).then(

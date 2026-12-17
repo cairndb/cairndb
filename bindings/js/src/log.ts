@@ -1,6 +1,6 @@
 /** A database's log (`spec/data-model.md` section 13): its settings, and passing entries on. */
 
-import { InvalidValueError, reportListenerError } from "./errors.ts";
+import { InvalidValueError, type ListenerErrorHandler, reportListenerError } from "./errors.ts";
 import type { EngineEvent, LogLevel } from "./protocol.ts";
 
 /** One log entry. It holds no record data unless `recordData` is on. */
@@ -31,6 +31,13 @@ export interface LogOptions {
   recordData?: boolean;
 }
 
+/** Log settings as the engine takes them, with the defaults filled in. */
+export function logSettings(
+  log: LogOptions | undefined,
+): { level: LogLevel; recordData: boolean } | undefined {
+  return log && { level: log.level ?? "info", recordData: log.recordData ?? false };
+}
+
 /** The levels of log entries, most important first. */
 const LOG_LEVELS: readonly LogLevel[] = ["error", "warn", "info", "debug"];
 
@@ -47,10 +54,14 @@ export function checkLogOptions(log: LogOptions | undefined): void {
   }
 }
 
-/** Gives the engine's log entry to the app's callback, if its level is wanted. */
+/**
+ * Gives the engine's log entry to the app's callback, if its level is wanted. An error the
+ * callback throws goes to `onError` (see `reportListenerError`).
+ */
 export function passLogEntry(
   log: LogOptions | undefined,
   event: Extract<EngineEvent, { type: "log" }>,
+  onError?: ListenerErrorHandler,
 ): void {
   if (!log || LOG_LEVELS.indexOf(event.level) > LOG_LEVELS.indexOf(log.level ?? "info")) {
     return;
@@ -63,6 +74,6 @@ export function passLogEntry(
       message: event.message,
     });
   } catch (e) {
-    reportListenerError(e);
+    reportListenerError(e, onError);
   }
 }

@@ -151,8 +151,33 @@ export function typed(error: unknown): never {
   throw error;
 }
 
-/** Reports an error thrown by an app's listener without breaking the database. */
-export function reportListenerError(error: unknown): void {
+/**
+ * Gets each error thrown by the app's own functions that the database calls back: event and
+ * live query listeners, and the log callback. See `onListenerError` of `createDatabase`.
+ */
+export type ListenerErrorHandler = (error: unknown) => void;
+
+/**
+ * Reports an error thrown by an app's listener without breaking the database: to `handler` if
+ * the app gave one, else to `reportError` where there is one, else to `console.error`. An error
+ * `handler` throws itself is reported in the default way.
+ */
+export function reportListenerError(error: unknown, handler?: ListenerErrorHandler): void {
+  if (handler) {
+    try {
+      handler(error);
+      return;
+    } catch (thrown) {
+      // Both are kept: the listener's error, and the handler's own.
+      reportByDefault(error);
+      reportByDefault(thrown);
+      return;
+    }
+  }
+  reportByDefault(error);
+}
+
+function reportByDefault(error: unknown): void {
   const report = (globalThis as { reportError?: (e: unknown) => void }).reportError;
   if (report) report(error);
   else console.error(error);

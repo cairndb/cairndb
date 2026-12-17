@@ -6,10 +6,12 @@
  */
 
 import { Collection } from "./collection.ts";
+import { MAX_DELAY } from "./deadline.ts";
 import {
   CairnDBError,
   InvalidSchemaError,
   InvalidValueError,
+  type ListenerErrorHandler,
   reportListenerError,
   toError,
   typed,
@@ -135,10 +137,12 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     (request) => this.#request(request),
     () => this.#queryOptions,
     () => this.#closed,
+    (error) => reportListenerError(error, this.#onListenerError),
   );
   readonly #listeners = new Map<keyof DatabaseEvents, Set<(event: never) => void>>();
   readonly #exports = new ExportStreams();
   readonly #log: LogOptions | undefined;
+  readonly #onListenerError: ListenerErrorHandler | undefined;
   #queryOptions: QueryOptions;
   #closed = false;
   readonly #internals: DatabaseInternals = {
@@ -156,9 +160,9 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     connection: Connection,
     rules: string | undefined,
     queryOptions: QueryOptions,
-    log?: LogOptions,
+    callbacks: { log?: LogOptions | undefined; onListenerError?: ListenerErrorHandler | undefined },
   ): Database {
-    return new Database(name, connection, rules, queryOptions, log);
+    return new Database(name, connection, rules, queryOptions, callbacks);
   }
 
   // Private, so that the published types refuse `new Database()`: use `createDatabase`.
@@ -167,13 +171,14 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     connection: Connection,
     rules: string | undefined,
     queryOptions: QueryOptions,
-    log?: LogOptions,
+    callbacks: { log?: LogOptions | undefined; onListenerError?: ListenerErrorHandler | undefined },
   ) {
     this.name = name;
     this.#connection = connection;
     this.#rules = rules;
     this.#queryOptions = queryOptions;
-    this.#log = log;
+    this.#log = callbacks.log;
+    this.#onListenerError = callbacks.onListenerError;
     connection.listen((event) => this.#onEvent(event));
   }
 
@@ -377,14 +382,30 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
    * (`spec/data-model.md` section 2). Other devices keep their copies. Opening it again creates
    * a new, empty database.
    *
-   * @throws {DatabaseLockedError} in browsers, if another tab has the database open; the
-   * database stays open then.
+   * In browsers, a tab that has just opened the database may not know yet whether another tab
+   * holds it: it waits up to `wait` milliseconds (default 5000) to learn it.
+   *
+   * @throws {DatabaseLockedError} in browsers, if another tab has the database open, or no tab
+   * answers within `wait`; the database stays open then.
    * @throws {StorageError} if a file cannot be removed. The database is closed then; deleting
    * it by its location (the platform's `deleteDatabase`) finishes the work.
+   * @throws {InvalidValueError} if `wait` is not a whole number, 0 or more; nothing is deleted.
    */
-  async deleteDatabase(): Promise<void> {
+  async deleteDatabase(options: { wait?: number } = {}): Promise<void> {
+    const { wait } = options ?? {};
+    if (
+      wait !== undefined &&
+      (typeof wait !== "number" || !Number.isSafeInteger(wait) || wait < 0 || wait > MAX_DELAY)
+    ) {
+      throw new InvalidValueError(
+        "invalidValue",
+        `\`wait\` must be a whole number of milliseconds from 0 to ${MAX_DELAY}; got ${String(wait)}`,
+      );
+    }
     try {
-      await this.#request({ op: "deleteDatabase" });
+      await this.#request(
+        wait === undefined ? { op: "deleteDatabase" } : { op: "deleteDatabase", wait },
+      );
     } catch (error) {
       // Refused before anything was deleted: the database is still open and usable.
       if (error instanceof CairnDBError && error.code === "databaseLocked") throw error;
@@ -461,7 +482,7 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
         this.#exports.chunk(event.stream, event.chunk);
         return;
       case "log":
-        passLogEntry(this.#log, event);
+        passLogEntry(this.#log, event, this.#onListenerError);
         return;
     }
     const { type, ...data } = event;
@@ -473,7 +494,7 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
       try {
         (listener as (e: unknown) => void)(data);
       } catch (e) {
-        reportListenerError(e);
+        reportListenerError(e, this.#onListenerError);
       }
     }
   }

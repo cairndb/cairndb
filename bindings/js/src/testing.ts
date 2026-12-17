@@ -28,6 +28,8 @@ export interface TestDatabaseOptions<C extends CollectionsInput> {
   storage?: StorageKind;
   /** Node: the database file, for `storage: "file"`. */
   path?: string;
+  /** Where the database runs, as `createDatabase` takes it. */
+  thread?: DatabaseOptions["thread"];
   collections?: C;
   schemas?: readonly SchemaVersion[];
   /** Custom merge rules, as `createDatabase` takes them. */
@@ -65,6 +67,7 @@ export function openTestDatabase<const C extends CollectionsInput>(
       name: options.name ?? "test",
       storage: options.storage ?? "memory",
       ...(options.path ? { path: options.path } : {}),
+      ...(options.thread ? { thread: options.thread } : {}),
       ...(options.collections ? { collections: options.collections } : {}),
       ...(options.schemas ? { schemas: options.schemas } : {}),
       ...(options.rules ? { rules: options.rules } : {}),

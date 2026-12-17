@@ -4,18 +4,58 @@
  */
 
 import { Database, type DatabaseEvents } from "./database.ts";
+import { isRequestTimeout, MAX_DELAY, openTimedOut } from "./deadline.ts";
 import { type Encryption, encryptionParts } from "./encryption-data.ts";
-import { InvalidValueError, typed } from "./errors.ts";
+import { InvalidValueError, type ListenerErrorHandler, typed } from "./errors.ts";
 import { internal } from "./internals.ts";
-import { checkLogOptions, type LogOptions } from "./log.ts";
-import type { Connector } from "./protocol.ts";
+import { checkLogOptions, type LogOptions, logSettings } from "./log.ts";
+import type { Connector, PlaceOptions } from "./protocol.ts";
 import type { CollectionsInput, SchemaVersion, Shapes } from "./schema.ts";
 
 /** How a database is stored. */
 export type StorageKind = "opfs" | "file" | "memory";
 
+/**
+ * Where the package finds its own files, and where a browser keeps its databases: options of
+ * `createDatabase`, `deleteDatabase` and the copies of `cairndb/encryption`. Give the same
+ * `folder` for one database every time.
+ */
+export interface LocationOptions {
+  /**
+   * Browsers: the folder of OPFS that holds the databases, each in a folder of its own named
+   * after it. One or more names separated by `/`, such as `"myapp/data"`; default `"cairndb"`.
+   * Give a folder of its own, not one the app keeps other files in: deleting a database removes
+   * its folder when nothing else is in it.
+   */
+  folder?: string;
+  /**
+   * Browsers: while another tab's Worker still holds a database's files in OPFS (for a few
+   * seconds after it closed), opening tries `tries` times in all (1 to 1000), `delay`
+   * milliseconds apart (0 or more), then fails with `storage`. Each is optional; default
+   * `{ tries: 8, delay: 1000 }`.
+   */
+  opfsRetry?: { tries?: number; delay?: number };
+  /**
+   * The address of the module the database's Worker runs (`worker.js` in the package's `dist`
+   * folder, or in Node `node-worker.js`), for a bundler that moves the package's files. It loads
+   * the files beside it, so serve the whole `dist` folder there. In browsers it must be on the
+   * page's own origin; in Node it is a `file:` URL. Default: next to the package's own module.
+   */
+  workerUrl?: URL | string;
+  /**
+   * The address of the default build's WebAssembly file (`wasm/cairndb_wasm_bg.wasm` in
+   * the package's `dist` folder), for a bundler or a CDN that moves it. An encrypted database
+   * uses the encryption build instead, whose address `encryption({ wasmUrl })` gives. In Node it
+   * is a `file:` URL. Default: next to the package's own module. In the app's thread in Node and
+   * with `thread: "main"`, the first database opened loads it and later ones use the same; each
+   * Worker or worker thread loads its own.
+   */
+  wasmUrl?: URL | string;
+}
+
 /** Options of {@link createDatabase}. */
-export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput> {
+export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput>
+  extends LocationOptions {
   /** The database name: 1 to 64 characters from `a-z`, `0-9`, `-` and `_`, starting with a letter. */
   name: string;
   /**
@@ -137,6 +177,37 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput> 
    * {@link Database.on} adds more later.
    */
   on?: { [K in keyof DatabaseEvents]?: (event: DatabaseEvents[K]) => void };
+  /**
+   * Gets each error thrown by your own functions that the database calls: event listeners, live
+   * query listeners, and the log callback; and the error of a live query that has no error
+   * listener. The database carries on either way. Default: the global `reportError`, or
+   * `console.error` where there is none.
+   */
+  onListenerError?: ListenerErrorHandler;
+  /**
+   * Where the database runs. In browsers, `"worker"` (the default): in a Worker of its own; or
+   * `"main"`: in the page's own thread, for tests and pages that cannot start a Worker, with
+   * `storage: "memory"` only (OPFS needs a Worker). In Node, `"main"` (the default): in the app's
+   * own thread; or `"worker"`: in a worker thread, so that opening and large reads and writes do
+   * not hold up the app's thread.
+   */
+  thread?: "worker" | "main";
+  /**
+   * How long, in milliseconds, opening and each call to the database may take. Opening that
+   * takes longer fails with `databaseLocked` (another tab or process may hold the database);
+   * a call that takes longer fails with `storage`, although a write may still have been saved.
+   * In browsers it covers starting the Worker, waiting for the tab that holds the database, and
+   * each request sent to it; `db.deleteDatabase()` gets its `wait` on top. Every call counts,
+   * a large import or export and a move to a new schema version included: give more time than
+   * the longest of them takes. Opening includes creating the given collections. An open that
+   * timed out, in any thread, asks `encryption` nothing more and stops at its next step: it lets
+   * go of the database once the step it is on and the app's answers still running end; until
+   * then, opening it again in this process fails with `databaseLocked`, saying to try again
+   * shortly. With `thread: "main"`, the calls
+   * run at once and only opening can time out. 1 to 2,147,483,647; default none: wait as long
+   * as it takes.
+   */
+  timeout?: number;
 }
 
 /** How durable a saved change is: see {@link DatabaseOptions.durability}. */
@@ -151,7 +222,7 @@ export interface CheckpointOptions {
 }
 
 /** Options of `deleteDatabase`: the database's location, as `createDatabase` takes it. */
-export interface DeleteDatabaseOptions {
+export interface DeleteDatabaseOptions extends LocationOptions {
   /** The database name. In browsers it names the database's storage. */
   name: string;
   /** As in `createDatabase`. */
@@ -198,6 +269,17 @@ export async function openDatabase<const C extends CollectionsInput>(
   }
   const log = options.log;
   checkLogOptions(log);
+  const place = placeOptions(options);
+  if (options.thread !== undefined && options.thread !== "worker" && options.thread !== "main") {
+    throw new InvalidValueError(
+      "invalidValue",
+      `\`thread\` must be "worker" or "main"; got ${String(options.thread)}`,
+    );
+  }
+  checkWholeNumber("timeout", options.timeout, 1, MAX_DELAY);
+  if (options.onListenerError !== undefined && typeof options.onListenerError !== "function") {
+    throw new InvalidValueError("invalidValue", "`onListenerError` must be a function");
+  }
   // The connector checks the name before it makes anything named after it.
   const connection = await connector
     .connect({
@@ -208,7 +290,7 @@ export async function openDatabase<const C extends CollectionsInput>(
       rules: options.rules,
       migrations: options.migrations,
       functionsBuild: options.functionsBuild,
-      log: log ? { level: log.level ?? "info", recordData: log.recordData ?? false } : undefined,
+      log: logSettings(log),
       development: options.development ?? false,
       batchWrites: options.batchWrites,
       statementCache: options.statementCache,
@@ -218,6 +300,9 @@ export async function openDatabase<const C extends CollectionsInput>(
       pageSize: options.pageSize,
       test,
       encryption,
+      thread: options.thread,
+      timeout: options.timeout,
+      ...place,
     })
     .catch(typed);
   const db = Database[internal](
@@ -225,7 +310,7 @@ export async function openDatabase<const C extends CollectionsInput>(
     connection,
     rules,
     { requireIndex: options.requireIndex ?? false, development: options.development ?? false },
-    log,
+    { log, onListenerError: options.onListenerError },
   );
   for (const [type, listener] of Object.entries(options.on ?? {})) {
     if (listener) db.on(type as "quarantine", listener as (event: unknown) => void);
@@ -234,10 +319,96 @@ export async function openDatabase<const C extends CollectionsInput>(
     if (options.schemas) await db[internal].setSchemas(options.schemas);
     else if (options.collections) await db.addCollections(options.collections);
   } catch (error) {
+    // Opening includes its schema step: one that took longer than `timeout` is an open that
+    // timed out, which stops at its next step and says it is letting go until it has.
+    if (isRequestTimeout(error)) {
+      connection.giveUp?.();
+      db.close().catch(() => {});
+      typed(openTimedOut(options.timeout ?? 0));
+    }
     await db.close().catch(() => {});
     throw error;
   }
   return db as unknown as Database<Shapes<C>>;
+}
+
+/**
+ * The checked {@link LocationOptions} of `options`, as a connector takes them (addresses as text).
+ *
+ * @throws {InvalidValueError} for a value of the wrong form.
+ */
+export function placeOptions(options: LocationOptions): PlaceOptions {
+  const { folder, opfsRetry } = options;
+  if (folder !== undefined) {
+    const names = typeof folder === "string" ? folder.split("/") : [];
+    if (
+      names.length === 0 ||
+      folder.length > 1024 ||
+      names.some((n) => ["", ".", "..", ".opaque", ".lock"].includes(n) || /[\\:\0]/.test(n))
+    ) {
+      throw new InvalidValueError(
+        "invalidValue",
+        `\`folder\` must be one or more folder names separated by "/", each not empty, not ".", "..", ".opaque" or ".lock", with no "\\" or ":"; got ${JSON.stringify(folder)}`,
+      );
+    }
+  }
+  if (opfsRetry !== undefined) {
+    if (typeof opfsRetry !== "object" || opfsRetry === null) {
+      throw new InvalidValueError("invalidValue", "`opfsRetry` must be an object");
+    }
+    checkWholeNumber("opfsRetry.tries", opfsRetry.tries, 1, 1000);
+    checkWholeNumber("opfsRetry.delay", opfsRetry.delay, 0, MAX_DELAY);
+  }
+  return {
+    folder,
+    opfsRetry: opfsRetry && { tries: opfsRetry.tries, delay: opfsRetry.delay },
+    workerUrl: address("workerUrl", options.workerUrl),
+    wasmUrl: address("wasmUrl", options.wasmUrl),
+  };
+}
+
+/**
+ * `given` as an absolute address: a URL, or text read against the page's address. In Node, only
+ * a `file:` URL.
+ *
+ * @throws {InvalidValueError} naming option `name` otherwise.
+ */
+export function address(name: string, given: URL | string | undefined): string | undefined {
+  if (given === undefined) return undefined;
+  const node = (globalThis as { location?: unknown }).location === undefined;
+  if (given instanceof URL && (!node || given.protocol === "file:")) return given.href;
+  if (typeof given === "string" && given !== "") {
+    try {
+      // A relative address is the page's, not the module's that uses it.
+      const base = (globalThis as { location?: { href: string } }).location?.href;
+      const url = new URL(given, base);
+      if (base !== undefined || url.protocol === "file:") return url.href;
+    } catch {
+      // Refused below.
+    }
+  }
+  const shown = withoutCredentials(given);
+  throw new InvalidValueError(
+    "invalidValue",
+    node
+      ? `\`${name}\` must be a \`file:\` URL in Node, such as \`new URL("./file", import.meta.url)\`; got ${shown}`
+      : `\`${name}\` must be a URL, or an address the page can read as one; got ${shown}`,
+  );
+}
+
+/** `given` as text for an error message, without a user name or password it may hold. */
+function withoutCredentials(given: unknown): string {
+  try {
+    const url = new URL(given instanceof URL ? given.href : String(given));
+    if (url.username || url.password) {
+      url.username = "";
+      url.password = "";
+      return url.href;
+    }
+  } catch {
+    // Not an absolute URL: shown as given, less a user name and password before an "@".
+  }
+  return String(given).replace(/\/\/[^/@]*@/, "//");
 }
 
 /** Refuses an option that is given but is not a whole number from `least` to `most`. */
@@ -300,12 +471,14 @@ export async function removeDatabase(
   defaultStorage: StorageKind,
 ): Promise<void> {
   const storage = options.storage ?? (options.path !== undefined ? "file" : defaultStorage);
+  const place = placeOptions(options);
   try {
     await connector.deleteDatabase({
       name: options.name,
       storage,
       path: options.path,
       deviceFolder: options.deviceFolder,
+      ...place,
     });
   } catch (error) {
     typed(error);

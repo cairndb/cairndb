@@ -43,6 +43,7 @@ The options of `createTestDatabase`, besides those of `createDatabase` (`collect
 | `name` | string | `"test"` | The database name. |
 | `path` | string | none | Node: the database file, with `storage: "file"`. |
 | `storage` | `"memory"`, `"opfs"` or `"file"` | `"memory"` | Where the database lives. Use `"opfs"` in browsers, or `"file"` with `path` in Node, to test the storage too. |
+| `thread` | `"worker"` or `"main"` | as in `createDatabase` | Where the database runs. In browsers, `"main"` runs a database in memory in the page, with no Worker. |
 
 ## Limits
 

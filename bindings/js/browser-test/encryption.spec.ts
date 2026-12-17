@@ -472,3 +472,34 @@ test("a closed encrypted database is deleted by its name", async ({ page, browse
   // Made again, empty, with the new key.
   expect(result).toEqual({ inOpfs: false, reopened: {} });
 });
+
+test("an open that timed out while the tab was hidden shows no prompt once it is shown", async ({
+  page,
+  browserName,
+}) => {
+  await opfsOrSkip(page, browserName);
+  await setUp(page);
+  await setUpCounted(page);
+  const result = await page.evaluate(async () => {
+    const g = globalThis as Any;
+    let state = "hidden";
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+    const challenge = await g.counted(1);
+    let error = "";
+    try {
+      await g.cairndb.createDatabase({
+        name: "late-prompt",
+        timeout: 1_000,
+        encryption: g.enc.encryption({ challenge }),
+      });
+    } catch (thrown) {
+      error = (thrown as { code: string }).code;
+    }
+    // Shown after the open timed out: the challenge is not asked.
+    state = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    return { error, asked: challenge.asked };
+  });
+  expect(result).toEqual({ error: "databaseLocked", asked: 0 });
+});

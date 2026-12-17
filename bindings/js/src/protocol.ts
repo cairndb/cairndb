@@ -6,6 +6,7 @@
 
 import type { EncryptionParts } from "./encryption-data.ts";
 import type { ErrorData } from "./errors.ts";
+import type { LogOptions } from "./log.ts";
 
 /** One write of a transaction. */
 export type WriteOp =
@@ -67,8 +68,11 @@ export type Request =
   | { op: "export"; collections?: string[] | undefined; stream: number }
   /** Reads an export's UTF-8 text, given in order; answers the number of records. */
   | { op: "import"; chunks: Uint8Array[] }
-  /** Closes the database and deletes it. */
-  | { op: "deleteDatabase" }
+  /**
+   * Closes the database and deletes it. In browsers, a tab that does not know yet which tab
+   * leads waits up to `wait` milliseconds (default 5000) to learn it.
+   */
+  | { op: "deleteDatabase"; wait?: number | undefined }
   /**
    * Between a browser's tabs: the bytes of the database's key file (`undefined` if it has none),
    * which a tab that does not hold the database checks its own `encryption` against.
@@ -195,6 +199,12 @@ export interface Connection {
   listen(listener: (event: EngineEvent) => void): void;
   /** Closes the database and frees its resources. */
   close(): Promise<void>;
+  /**
+   * Says that the app was told the open failed (a request of opening took longer than
+   * `timeout`), so that the host stops at its next step and says, until it let go, that it is
+   * letting go.
+   */
+  giveUp?(): void;
 }
 
 /** How a platform opens a connection, and deletes a database that is not open. */
@@ -220,15 +230,29 @@ export interface ChangeFilesOptions {
 }
 
 /** What a connector needs to delete a database. */
-export interface DeleteOptions {
+export interface DeleteOptions extends PlaceOptions {
   name: string;
   storage: "opfs" | "file" | "memory";
   path?: string | undefined;
   deviceFolder?: string | undefined;
+  /** The app's log settings, told what deleting or changing the files logs. */
+  log?: LogOptions | undefined;
+}
+
+/** Where the package's files and a browser's databases are, and how OPFS is waited for. */
+export interface PlaceOptions {
+  /** Browsers: the OPFS folder of the databases. Default `cairndb`. */
+  folder?: string | undefined;
+  /** Browsers: how often, and how far apart in milliseconds, OPFS is tried while held. */
+  opfsRetry?: { tries?: number | undefined; delay?: number | undefined } | undefined;
+  /** The address of the module the database's Worker runs. */
+  workerUrl?: string | undefined;
+  /** The address of the wasm file: the default build's, or with encryption, its build's. */
+  wasmUrl?: string | undefined;
 }
 
 /** What a connector needs to open a database. */
-export interface ConnectOptions {
+export interface ConnectOptions extends PlaceOptions {
   name: string;
   storage: "opfs" | "file" | "memory";
   path?: string | undefined;
@@ -257,4 +281,14 @@ export interface ConnectOptions {
   test?: { time: number; seed: number; deviceByte: number } | undefined;
   /** Encryption at rest, from `cairndb/encryption`. */
   encryption?: EncryptionParts | undefined;
+  /**
+   * Where the engine runs: `"worker"`, in a Worker of its own (in Node, a worker thread), or
+   * `"main"`, in the app's own thread. Each platform has its default.
+   */
+  thread?: "worker" | "main" | undefined;
+  /**
+   * How long, in milliseconds, opening and each request may take before they fail: opening with
+   * `databaseLocked`, a request with `storage`. None by default.
+   */
+  timeout?: number | undefined;
 }

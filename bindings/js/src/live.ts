@@ -5,7 +5,7 @@
  */
 
 import type { Collection } from "./collection.ts";
-import { CairnDBError, isErrorData, reportListenerError, toError } from "./errors.ts";
+import { CairnDBError, isErrorData, toError } from "./errors.ts";
 import type { EngineEvent, QueryOptions, ReadKind, Request } from "./protocol.ts";
 import type { Shape } from "./schema.ts";
 
@@ -34,19 +34,23 @@ export class LiveQueries {
   readonly #request: (request: Request) => Promise<unknown>;
   readonly #queryOptions: () => QueryOptions;
   readonly #closed: () => boolean;
+  readonly #report: (error: unknown) => void;
 
   /**
    * `request` sends a request to the engine; `queryOptions` gives the options reads carry now;
-   * `closed` tells whether the database is closed.
+   * `closed` tells whether the database is closed; `report` takes what listeners throw, and the
+   * errors of live queries with no error listener.
    */
   constructor(
     request: (request: Request) => Promise<unknown>,
     queryOptions: () => QueryOptions,
     closed: () => boolean,
+    report: (error: unknown) => void,
   ) {
     this.#request = request;
     this.#queryOptions = queryOptions;
     this.#closed = closed;
+    this.#report = report;
   }
 
   /** Starts a live query. */
@@ -86,7 +90,7 @@ export class LiveQueries {
     try {
       state.next(event);
     } catch (e) {
-      reportListenerError(e);
+      this.#report(e);
     }
   }
 
@@ -118,10 +122,10 @@ export class LiveQueries {
       try {
         state.error(typedError);
       } catch (e) {
-        reportListenerError(e);
+        this.#report(e);
       }
     } else {
-      reportListenerError(typedError);
+      this.#report(typedError);
     }
   }
 }

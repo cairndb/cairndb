@@ -34,6 +34,7 @@ use js_sys::{Array, Object, Uint8Array};
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
+use crate::callbacks::CallLog;
 use crate::convert::{get, set, whole};
 use crate::errors::{JsResult, invalid, js};
 use crate::platform::WebPlatform;
@@ -308,16 +309,22 @@ pub fn new_file_challenge() -> JsResult<JsValue> {
     Ok(new_file_to_js(new_file))
 }
 
-/// Turns encryption on for the closed plain database at `path` (section 5.8).
+/// Turns encryption on for the closed plain database at `path` (section 5.8). Log entries go to
+/// `log` (`{ level, recordData, notify }`), if given, as for every copy below.
 ///
 /// # Errors
 ///
 /// As the facade's `encrypt_database_file`.
 #[wasm_bindgen(js_name = encryptDatabaseFile)]
-pub fn encrypt(path: &str, encryption: &JsValue) -> JsResult<()> {
+pub fn encrypt(path: &str, encryption: &JsValue, log: &JsValue) -> JsResult<()> {
     let encryption = from_js(encryption).map_err(|e| js(&e))?;
-    encrypt_database_file(Path::new(path), &WebPlatform::in_memory(None), &encryption)
-        .map_err(|e| js(&e))
+    let (_log, logger) = CallLog::start(log).map_err(|e| js(&e))?;
+    encrypt_database_file(
+        Path::new(path),
+        &WebPlatform::in_memory(logger),
+        &encryption,
+    )
+    .map_err(|e| js(&e))
 }
 
 /// Turns encryption off for the closed encrypted database at `path`.
@@ -326,10 +333,15 @@ pub fn encrypt(path: &str, encryption: &JsValue) -> JsResult<()> {
 ///
 /// As the facade's `decrypt_database_file`.
 #[wasm_bindgen(js_name = decryptDatabaseFile)]
-pub fn decrypt(path: &str, encryption: &JsValue) -> JsResult<()> {
+pub fn decrypt(path: &str, encryption: &JsValue, log: &JsValue) -> JsResult<()> {
     let encryption = from_js(encryption).map_err(|e| js(&e))?;
-    decrypt_database_file(Path::new(path), &WebPlatform::in_memory(None), &encryption)
-        .map_err(|e| js(&e))
+    let (_log, logger) = CallLog::start(log).map_err(|e| js(&e))?;
+    decrypt_database_file(
+        Path::new(path),
+        &WebPlatform::in_memory(logger),
+        &encryption,
+    )
+    .map_err(|e| js(&e))
 }
 
 /// Changes the file key of the closed encrypted database at `path`.
@@ -338,12 +350,13 @@ pub fn decrypt(path: &str, encryption: &JsValue) -> JsResult<()> {
 ///
 /// As the facade's `change_file_key`.
 #[wasm_bindgen(js_name = changeFileKey)]
-pub fn change_key(path: &str, current: &JsValue, next: &JsValue) -> JsResult<()> {
+pub fn change_key(path: &str, current: &JsValue, next: &JsValue, log: &JsValue) -> JsResult<()> {
     let current = from_js(current).map_err(|e| js(&e))?;
     let next = from_js(next).map_err(|e| js(&e))?;
+    let (_log, logger) = CallLog::start(log).map_err(|e| js(&e))?;
     change_file_key(
         Path::new(path),
-        &WebPlatform::in_memory(None),
+        &WebPlatform::in_memory(logger),
         &current,
         &next,
     )

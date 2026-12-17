@@ -28,6 +28,7 @@ export {
   InvalidSchemaError,
   InvalidValueError,
   KeyUnavailableError,
+  type ListenerErrorHandler,
   MigrationFailedError,
   NoConflictError,
   NoIndexError,
@@ -50,6 +51,7 @@ export type {
   DatabaseOptions,
   DeleteDatabaseOptions,
   Durability,
+  LocationOptions,
   StorageKind,
 } from "./open.ts";
 export type { DeletionData, LogLevel, VersionData, WriteId } from "./protocol.ts";

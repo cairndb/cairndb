@@ -23,7 +23,7 @@ use serde_json::Value as JsonValue;
 use wasm_bindgen::prelude::*;
 
 use crate::callbacks::{
-    MIGRATIONS, NOTIFY, RULES, call_migration, call_rule, logger, notify, progress_event,
+    CallLog, MIGRATIONS, NOTIFY, RULES, call_migration, call_rule, logger, notify, progress_event,
 };
 use crate::convert::string;
 use crate::convert::whole;
@@ -35,6 +35,15 @@ use crate::platform::{TestHost, WebPlatform};
 thread_local! {
     /// The next database number in this wasm instance.
     pub(crate) static NEXT_ID: RefCell<u32> = const { RefCell::new(1) };
+}
+
+/// A new number from [`NEXT_ID`], for a database or a call that logs.
+pub(crate) fn next_id() -> u32 {
+    NEXT_ID.with(|n| {
+        let id = *n.borrow();
+        *n.borrow_mut() = id + 1;
+        id
+    })
 }
 
 /// The platform a database was opened with.
@@ -268,11 +277,7 @@ impl WasmDatabase {
     /// `databaseLocked`, `migrationFailed`, `storage`).
     #[wasm_bindgen(constructor)]
     pub fn open(config: &JsValue) -> JsResult<WasmDatabase> {
-        let id = NEXT_ID.with(|n| {
-            let id = *n.borrow();
-            *n.borrow_mut() = id + 1;
-            id
-        });
+        let id = next_id();
         Self::open_inner(id, config).map_err(|e| {
             forget(id);
             js(&e)
@@ -489,7 +494,8 @@ pub fn check_windows_path(path: &str) -> JsResult<()> {
 
 /// Deletes the database file at `path` without opening it, with its write-number record in the
 /// file `recordPath` (or none). A path with nothing at it is nothing to delete; files SQLite
-/// left beside it are removed.
+/// left beside it are removed. Log entries go to `log` (`{ level, recordData, notify }`), if
+/// given.
 ///
 /// # Errors
 ///
@@ -501,10 +507,15 @@ pub fn check_windows_path(path: &str) -> JsResult<()> {
     clippy::needless_pass_by_value,
     reason = "wasm-bindgen passes optional strings from JavaScript by value"
 )]
-pub fn delete_database_file(path: &str, record_path: Option<String>) -> JsResult<()> {
+pub fn delete_database_file(
+    path: &str,
+    record_path: Option<String>,
+    log: &JsValue,
+) -> JsResult<()> {
+    let (_log, logger) = CallLog::start(log).map_err(|e| js(&e))?;
     let platform = match &record_path {
-        Some(record) => WebPlatform::in_file(Path::new(record), None).map_err(|e| js(&e))?,
-        None => WebPlatform::in_memory(None),
+        Some(record) => WebPlatform::in_file(Path::new(record), logger).map_err(|e| js(&e))?,
+        None => WebPlatform::in_memory(logger),
     };
     Database::delete_database_file(Path::new(path), &platform).map_err(|e| js(&e))
 }

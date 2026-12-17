@@ -24,6 +24,8 @@ import {
   type WayFunction,
 } from "./encryption-data.ts";
 import { InvalidValueError, typed } from "./errors.ts";
+import { checkLogOptions, type LogOptions } from "./log.ts";
+import { address, type LocationOptions, placeOptions } from "./open.ts";
 import type { Connector, DeleteOptions } from "./protocol.ts";
 
 export type { AnswerFunction, Encryption, KeyStore } from "./encryption-data.ts";
@@ -69,6 +71,12 @@ export interface EncryptionOptions {
    * lanes: 1 }`. A higher cost makes guessing slower, and opening too.
    */
   passphraseCost?: { memory: number; passes: number; lanes: number };
+  /**
+   * The address of the encryption build's WebAssembly file (`wasm/encryption/cairndb_wasm_bg.wasm`
+   * in the package's `dist` folder), for a bundler that moves it. Default: next to this module.
+   * A relative address is read against the page's address; in Node, give a `file:` URL.
+   */
+  wasmUrl?: URL | string;
 }
 
 /** A key that answers challenges (see {@link EncryptionOptions.challenge}). */
@@ -186,22 +194,32 @@ export function encryption(options: EncryptionOptions): Encryption {
     );
   }
   const cost = options.passphraseCost;
+  const wasm = address("wasmUrl", options.wasmUrl) ?? BUILD.wasm;
   return {
     [ENCRYPTION]: {
-      data: { ways, passphraseCost: cost ? { ...cost } : undefined, build: BUILD },
+      data: {
+        ways,
+        passphraseCost: cost ? { ...cost } : undefined,
+        build: { glue: BUILD.glue, wasm },
+      },
       functions,
     },
   };
 }
 
-/** Where a database is, as `deleteDatabase` takes it: its name, and in Node its `path`. */
-export interface DatabaseLocation {
+/**
+ * Where a database is, as `deleteDatabase` takes it: its name, and in Node its `path`; in
+ * browsers, with the `folder` and addresses `createDatabase` was given.
+ */
+export interface DatabaseLocation extends Omit<LocationOptions, "wasmUrl"> {
   /** The database name. In browsers it names the database's storage. */
   name: string;
   /** As in `createDatabase`. */
   storage?: "opfs" | "file";
   /** Node: the database file. */
   path?: string;
+  /** A log callback, as `createDatabase` takes it: told what the copy logs. */
+  log?: LogOptions;
 }
 
 /** The copies of `cairndb/encryption` for the platform `connector`. */
@@ -212,10 +230,19 @@ export function copies(connector: Connector, defaultStorage: "opfs" | "file") {
     from: unknown,
     to: unknown,
   ): Promise<void> => {
+    checkLogOptions(location.log);
+    if ((location as LocationOptions).wasmUrl !== undefined) {
+      throw new InvalidValueError(
+        "invalidValue",
+        "the copies run on the encryption build: give its address as `encryption({ wasmUrl })`, not in the location",
+      );
+    }
     const options: DeleteOptions = {
       name: location.name,
       storage: location.storage ?? defaultStorage,
       path: location.path,
+      log: location.log,
+      ...placeOptions(location),
     };
     if (!connector.changeFiles) {
       throw new InvalidValueError("invalidValue", "this platform cannot change database files");

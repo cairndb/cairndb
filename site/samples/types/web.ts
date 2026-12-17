@@ -23,6 +23,28 @@ const scratch = await createDatabase({ name: "scratch", storage: "memory", colle
 
 // #endregion memory
 
+// #region place
+// your bundler moved the package's files: say where they are
+const placed = await createDatabase({
+  name: "shop",
+  collections, // your collections, as in any other open
+  workerUrl: "/assets/cairndb/worker.js", // the whole dist folder is served at /assets/cairndb/
+  wasmUrl: "https://cdn.example.com/cairndb/cairndb_wasm_bg.wasm",
+  folder: "myapp/databases", // an OPFS folder kept for CairnDB's databases
+});
+// #endregion place
+
+// #region main-thread
+// no Worker: the database runs in the page itself, in memory only
+const preview = await createDatabase({
+  name: "preview",
+  storage: "memory",
+  thread: "main",
+  collections,
+});
+
+// #endregion main-thread
+
 // #region delete
 import { deleteDatabase } from "cairndb";
 
@@ -31,4 +53,4 @@ await deleteDatabase({ name: "old-shop" });
 
 // #endregion delete
 
-export { db, scratch };
+export { db, placed, preview, scratch };
