@@ -156,6 +156,27 @@ pub(crate) fn encode_transaction(conn: &Connection, txn: i64) -> Result<Vec<u8>>
     Ok(e.into_bytes())
 }
 
+/// How many times quarantine or take-back moved transactions out of the log or back in
+/// (`spec/storage.md` section 4.1, `logMoves`): a cursor of [`Database::entries_page`] given
+/// before a move reads the log again from the start.
+pub(crate) fn log_moves(conn: &Connection) -> Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM cairn_meta WHERE name = 'logMoves'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+/// Counts one move of transactions out of the log or back in, in the SQLite transaction that
+/// makes it.
+pub(crate) fn count_log_move(conn: &Connection) -> Result<()> {
+    let moves = log_moves(conn)?;
+    crate::database::set_meta(conn, "logMoves", moves.saturating_add(1))
+}
+
 impl Database {
     /// The change log entries this device holds that a device with `vector` lacks, in an order in
     /// which they can be applied (each after every entry it saw). All at once: for a large log,
@@ -175,13 +196,9 @@ impl Database {
     /// the first when `None`), in the same order, up to `max_bytes` of encodings in all. A part
     /// holds at least one entry when any is left, even one larger than `max_bytes`. Give its
     /// [`EntryPage::next`] for the next part, with the same `vector`. Entries written in between
-    /// come in a later part, and none comes twice: if the log lost the last entry given since
-    /// (a quarantine), the next part looks through the whole log again, past what was given.
-    /// A cursor is valid only while no quarantined transaction is taken back into the log (the
-    /// `removed` and `late` reasons of `spec/storage.md` section 5.7): transaction numbers are
-    /// used again, so one taken back at the cursor's number, with the same digest, would hide a
-    /// newer transaction below it. The code that takes them back must first make cursors fail
-    /// this check (for example with a counter in `cairn_meta` kept in the cursor).
+    /// come in a later part, and none comes twice: if the log lost or took back transactions
+    /// since the cursor was given (a quarantine, or a take-back, of `spec/storage.md` section
+    /// 5.7), the next part looks through the whole log again, past what was given.
     ///
     /// **Unstable**, as [`Database::entries_since`] is.
     ///
@@ -196,10 +213,11 @@ impl Database {
     ) -> Result<EntryPage> {
         let mut given = BTreeMap::new();
         let mut start = 0;
+        let moves = log_moves(&self.conn)?;
         if let Some(cursor) = after {
-            // A transaction number is used again once the rows above it are gone: start after
-            // the cursor only while its row is the one given. Valid until quarantined
-            // transactions are taken back: see the doc above.
+            // A transaction number is used again once the rows above it are gone, and a
+            // transaction taken back gets a new one: start after the cursor only while the log
+            // has not moved since and its row is the one given.
             let digest: Option<Vec<u8>> = self
                 .conn
                 .query_row(
@@ -208,7 +226,7 @@ impl Database {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if digest.as_deref() == Some(cursor.digest.as_slice()) {
+            if cursor.moves == moves && digest.as_deref() == Some(cursor.digest.as_slice()) {
                 start = cursor.txn;
             }
             given = cursor.given;
@@ -254,7 +272,12 @@ impl Database {
             {
                 return Ok(EntryPage {
                     entries,
-                    next: Some(EntryCursor { txn, digest, given }),
+                    next: Some(EntryCursor {
+                        txn,
+                        digest,
+                        moves,
+                        given,
+                    }),
                 });
             }
             total = total.saturating_add(bytes.len());

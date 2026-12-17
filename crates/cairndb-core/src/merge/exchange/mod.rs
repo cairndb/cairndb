@@ -13,15 +13,20 @@
 //!   entries a device lacks.
 //! - [`apply`]: applying entries, each in a savepoint of one SQLite transaction.
 //! - [`queue`]: the order entries are tried in, each once it holds what it needs.
+//! - [`set_aside`]: quarantine and take-back for sync's cut-offs and late transactions.
 //! - [`checks`]: the checks a received entry's writes must pass (`spec/storage.md` section 5.5).
 
 mod apply;
 mod checks;
 mod entry;
 mod queue;
+mod set_aside;
 
 pub(crate) use checks::check_change;
-pub(crate) use entry::{MAX_ENTRY_BYTES, encode_transaction, transaction_bound, write_bound};
+pub(crate) use entry::{
+    MAX_ENTRY_BYTES, count_log_move, encode_transaction, transaction_bound, write_bound,
+};
+pub use set_aside::SetAsideReport;
 
 use std::collections::BTreeMap;
 
@@ -77,6 +82,8 @@ pub struct EntryPage {
 pub struct EntryCursor {
     txn: i64,
     digest: Vec<u8>,
+    /// The log's `logMoves` count when it was given.
+    moves: i64,
     given: BTreeMap<crate::DeviceId, u64>,
 }
 
@@ -93,6 +100,10 @@ pub struct ApplyReport {
     /// Entries not taken in yet, because this device lacks a transaction before them or one
     /// they saw. They are not stored; send them again later.
     pub held_back: usize,
+    /// Entries not taken in because the cut-offs or late frontiers sync gave exclude them
+    /// (`spec/storage.md` section 5.7). They are not stored; there is no use sending them
+    /// again until those change.
+    pub excluded: usize,
     /// Entries refused, by their place in the list, with the reason: `invalidEncoding`,
     /// `schemaMismatch`, `invalidValue` or `writeIdReused`. Nothing of them is stored.
     pub refused: Vec<(usize, Error)>,

@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::entry::{Received, decode};
 use super::queue::Queue;
+use super::set_aside::{Replaces, Rules};
 use super::{ApplyReport, Entry, encoding};
 use crate::database::{Database, Durability, set_meta};
 use crate::error::{Error, ErrorKind, Result, err};
@@ -15,13 +16,23 @@ use crate::schema::chain::CollectionId;
 use crate::storage::derived;
 
 /// The records a taken-in entry touched.
-type TouchedRecords = BTreeSet<(CollectionId, String)>;
+pub(super) type TouchedRecords = BTreeSet<(CollectionId, String)>;
+
+/// What [`Database::in_received_transaction`] does with the work done before an error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Partly {
+    /// Committed: each entry had its own savepoint.
+    Kept,
+    /// Rolled back.
+    Undone,
+}
 
 /// What became of one entry.
 enum Outcome {
     Applied(TouchedRecords),
     AlreadyHeld,
     HeldBack,
+    Excluded,
     Refused(Error),
 }
 
@@ -73,10 +84,11 @@ impl Database {
         use crate::log::{LogLevel, describe_error};
         self.log(LogLevel::Debug, "applied", |_| {
             format!(
-                "applied {} entries; {} held already, {} held back, {} refused",
+                "applied {} entries; {} held already, {} held back, {} excluded, {} refused",
                 report.applied,
                 report.already_held,
                 report.held_back,
+                report.excluded,
                 report.refused.len()
             )
         });
@@ -98,11 +110,27 @@ impl Database {
         if entries.is_empty() {
             return Ok(ApplyReport::default());
         }
+        self.in_received_transaction(Partly::Kept, |db, touched| {
+            db.apply_in_transaction(entries, touched)
+        })
+    }
+
+    /// Runs `work` in one SQLite transaction that takes in received transactions. If `work`
+    /// fails, what it did before is kept or undone as `partly` says. The records `work` lists
+    /// as touched are given to the live queries once it commits.
+    pub(super) fn in_received_transaction<T>(
+        &mut self,
+        partly: Partly,
+        work: impl FnOnce(&mut Self, &mut Vec<TouchedRecords>) -> Result<T>,
+    ) -> Result<T> {
         let clock = self.clock;
         let reports = self.report_counts();
         let mut touched = Vec::new();
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = self.apply_in_transaction(entries, &mut touched);
+        let result = work(self, &mut touched);
+        if result.is_err() && partly == Partly::Undone && !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
         // SQLite may have rolled the whole transaction back after an error (a full storage, an
         // I/O error): nothing of the call is stored then.
         let ended = if self.conn.is_autocommit() {
@@ -151,7 +179,7 @@ impl Database {
         self.rule_failures.borrow_mut().truncate(rule);
     }
 
-    fn apply_in_transaction(
+    pub(super) fn apply_in_transaction(
         &mut self,
         entries: &[Entry],
         touched: &mut Vec<TouchedRecords>,
@@ -205,6 +233,7 @@ impl Database {
         queue
             .ready
             .extend(first_ready.into_iter().map(|(_, _, index)| index));
+        let rules = Rules::read(&self.conn, Replaces::Nothing, &std::cell::Cell::new(false))?;
         let mut walls = WallCache::default();
         let mut tried = 0;
         while let Some(index) = queue.ready.pop_front() {
@@ -215,10 +244,12 @@ impl Database {
             let reports = self.report_counts();
             // It decoded in the first pass, so this cannot fail.
             let received = decode(&entries[index].bytes)?;
-            let outcome = self.apply_one(&received, &mut walls).inspect_err(|_| {
-                // The entry's savepoint was rolled back, and with it what it reported.
-                self.drop_reports_since(reports);
-            })?;
+            let outcome = self
+                .apply_one(&received, &rules, &mut walls)
+                .inspect_err(|_| {
+                    // The entry's savepoint was rolled back, and with it what it reported.
+                    self.drop_reports_since(reports);
+                })?;
             match outcome {
                 Outcome::Applied(records) => {
                     touched.push(records);
@@ -248,6 +279,7 @@ impl Database {
                 // Its needs met, it is still held back if an entry of the list overlapped its
                 // writes without being taken in; it waits for a later call.
                 Outcome::HeldBack => report.held_back += 1,
+                Outcome::Excluded => report.excluded += 1,
                 Outcome::Refused(error) => {
                     // A sender that reused write ids is refused for good, and so are its
                     // entries that still wait: they are tried now, to be refused too.
@@ -272,7 +304,12 @@ impl Database {
         Ok(report)
     }
 
-    fn apply_one(&mut self, received: &Received, walls: &mut WallCache) -> Result<Outcome> {
+    fn apply_one(
+        &mut self,
+        received: &Received,
+        rules: &Rules,
+        walls: &mut WallCache,
+    ) -> Result<Outcome> {
         let sender: Option<(i64, i64, bool)> = self
             .conn
             .prepare_cached("SELECT dev, held, refused FROM cairn_devices WHERE id = ?1")?
@@ -341,6 +378,9 @@ impl Database {
         if received.first != held + 1 {
             return Ok(Outcome::HeldBack);
         }
+        if let Some(outcome) = self.set_aside_outcome(sender_dev, received, rules)? {
+            return Ok(outcome);
+        }
         for (device, number) in &received.saw {
             let held: i64 = self
                 .conn
@@ -366,6 +406,56 @@ impl Database {
         }
         let touched = self.take_in(received)?;
         Ok(Outcome::Applied(touched))
+    }
+
+    /// What becomes of a transaction at `held + 1` that sync's quarantine concerns: refused if
+    /// it reuses the write ids of a different quarantined one, excluded if the kept rules
+    /// exclude it (`spec/storage.md` sections 5.5 and 5.7). `None` if neither.
+    fn set_aside_outcome(
+        &self,
+        sender_dev: Option<i64>,
+        received: &Received,
+        rules: &Rules,
+    ) -> Result<Option<Outcome>> {
+        // `held` stops below a device's lowest quarantined transaction: another transaction
+        // under those write ids reuses them, as with a transaction held already.
+        if let Some(dev) = sender_dev
+            && self.quarantined_differs(dev, received)?
+        {
+            self.conn
+                .execute("UPDATE cairn_devices SET refused = 1 WHERE dev = ?1", [dev])?;
+            return Ok(Some(Outcome::Refused(Error::new(
+                ErrorKind::WriteIdReused,
+                "a transaction uses write ids of a different, quarantined transaction",
+            ))));
+        }
+        // A transaction sync's cut-offs or late frontiers exclude is not taken in until they
+        // no longer do (`spec/storage.md` section 5.7); those that depend on it wait for it.
+        if rules
+            .excludes(
+                received.device,
+                received.first,
+                received.last,
+                &received.saw.iter().copied().collect(),
+            )
+            .is_some()
+        {
+            return Ok(Some(Outcome::Excluded));
+        }
+        Ok(None)
+    }
+
+    /// Whether `cairn_quarantine` holds, for device row `dev`, a transaction from the same
+    /// first write number as `received` with another digest.
+    fn quarantined_differs(&self, dev: i64, received: &Received) -> Result<bool> {
+        let body: Option<Vec<u8>> = self
+            .conn
+            .prepare_cached("SELECT body FROM cairn_quarantine WHERE dev = ?1 AND first = ?2")?
+            .query_row(params![dev, received.first], |r| r.get(0))
+            .optional()?;
+        Ok(body.is_some_and(|body| {
+            <sha2::Sha256 as sha2::Digest>::digest(&body).as_slice() != received.digest.as_slice()
+        }))
     }
 
     /// Stores a received transaction and computes the records it touched

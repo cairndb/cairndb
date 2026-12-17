@@ -33,8 +33,8 @@ pub use cairndb_core::{
     Explanation, FieldConflict, FieldType, Found, HistoryChange, HistoryEntry, HistoryKind,
     ImportReport, ItemType, LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate, Location,
     LogCallback, LogEntry, LogLevel, Logger, Platform, QuarantineReport, Query, QueryOptions, Read,
-    Record, Result, RuleFailure, RuleFunction, Rules, Schema, SlowQuery, SlowQueryHandler,
-    Transaction, Value, Version, WriteId,
+    Record, Result, RuleFailure, RuleFunction, Rules, Schema, SetAsideReport, SlowQuery,
+    SlowQueryHandler, Transaction, Value, Version, WriteId,
 };
 pub use cairndb_core::{
     MigrationFailure, MigrationFunction, MigrationProgress, Migrations, OpenOptions,

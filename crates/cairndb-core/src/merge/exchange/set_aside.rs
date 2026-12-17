@@ -1,0 +1,1007 @@
+//! Quarantine and take-back for sync (`spec/storage.md` section 5.7): the transactions a
+//! removed device's cut-off excludes (reason `removed`), or a snapshot's frontier makes late
+//! (reason `late`), are set aside with those that depend on them, and taken back in, as
+//! received transactions, once nothing excludes them.
+//!
+//! The core keeps the cut-offs and frontiers sync last gave (`cutoffs` and `lateFrontiers` in
+//! `cairn_meta`, section 4.1). After each change it works out again, from the log and the
+//! quarantine together, which transactions they exclude. So the result does not depend on the
+//! order the changes came in, and a change given again changes nothing.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use super::Entry;
+use super::apply::{Partly, TouchedRecords};
+use super::entry::{count_log_move, decode};
+use crate::database::{Database, Durability, set_meta};
+use crate::encoding::cbor::{self, Encoder, Item};
+use crate::error::{Error, ErrorKind, Result, err};
+use crate::merge::quarantine::{self, Moved};
+use crate::platform::DeviceId;
+use crate::storage::derived;
+
+/// What a cut-off, or a change of the late frontiers, did.
+///
+/// **Unstable**, as [`Database::apply`] is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SetAsideReport {
+    /// Transactions moved out of the log into quarantine.
+    pub quarantined: usize,
+    /// Quarantined transactions taken back into the log.
+    pub taken_back: usize,
+    /// Quarantined transactions that nothing excludes any more but that failed a check of
+    /// `spec/storage.md` section 5.5 when taken back: they stay quarantined, under the check's
+    /// reason when it is `schemaMismatch` or `invalidValue`.
+    pub refused: usize,
+    /// Whether this device took a new device id: one of the quarantined transactions was its
+    /// own, or a cut-off names its id (it was removed, and its writes from now on would be
+    /// above the cut-off). The new id is random, as after a copy (`spec/storage.md` section
+    /// 4.5), and
+    /// the host must make new keys (`spec/sync.md` section 7.9). For a cut-off, the sync state
+    /// machine has no event for this yet; making the new id the one derived from the new keys
+    /// is left to the stage that builds the sync host.
+    pub own: bool,
+}
+
+/// The cut-offs and frontiers sync gave last.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Rules {
+    /// For each device id with a cut-off, the last write number it accepts.
+    cutoffs: BTreeMap<DeviceId, u64>,
+    /// The frontiers that make transactions late, each the last write number of every device
+    /// id it names; in order, none twice.
+    frontiers: Vec<BTreeMap<DeviceId, u64>>,
+}
+
+/// One transaction, in the log or quarantined.
+struct Txn {
+    device: DeviceId,
+    first: i64,
+    last: i64,
+    saw: BTreeMap<DeviceId, i64>,
+    place: Place,
+}
+
+/// Where a transaction is.
+enum Place {
+    /// In the log, under this local number.
+    Log { txn: i64, dev: i64 },
+    /// Quarantined, for this reason. Its body is read again only to take it back.
+    Quarantined { dev: i64, reason: String },
+}
+
+/// What a change of the rules sets in full.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Replaces {
+    /// Nothing: it changes one cut-off, or only reads the rules.
+    Nothing,
+    /// The late frontiers.
+    Frontiers,
+}
+
+/// The stored late frontiers, or `None` if they do not read.
+fn read_frontiers(bytes: &[u8]) -> Option<Vec<BTreeMap<DeviceId, u64>>> {
+    let Ok(Item::Array(items)) = cbor::decode(bytes) else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Item::Map(pairs) => map_of(pairs),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The most bytes of quarantined bodies taken back in one part: the bodies are read and
+/// decoded a part at a time, so memory stays bounded however much is quarantined.
+const TAKE_BACK_BYTES: usize = 16 << 20;
+
+/// The reasons for which a schema move quarantined a transaction itself. Sync's changes never
+/// take those back (`spec/storage.md` section 5.7).
+const SCHEMA_REASONS: [&str; 2] = ["schemaMismatch", "invalidValue"];
+
+impl Database {
+    /// Carries out a cut-off of another device's id (`spec/sync.md` section 6.6): quarantines,
+    /// with reason `removed`, every transaction of `device` with a write above `last_write`, and
+    /// those that depend on them; and takes back in, as received transactions, those quarantined
+    /// for a cut-off or as dependent that nothing excludes any more. `None`: the id has no
+    /// cut-off any more. Giving the same value again changes nothing.
+    ///
+    /// **Unstable**: for the sync host, until sync is built in. It may change or go in any
+    /// version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// `invalidValue` if the database was opened with [`Durability::Normal`], as for
+    /// [`Database::apply`]. `storage` or `storageFull` if SQLite or the platform fails: then
+    /// nothing in the database changes.
+    pub fn cutoff(&mut self, device: DeviceId, last_write: Option<u64>) -> Result<SetAsideReport> {
+        self.change_rules(Replaces::Nothing, |rules| match last_write {
+            Some(last) => {
+                rules.cutoffs.insert(device, last);
+            }
+            None => {
+                rules.cutoffs.remove(&device);
+            }
+        })
+    }
+
+    /// Carries out a change of the snapshots that count (`spec/sync.md` section 8.4, "Late
+    /// transactions"): `frontiers` are their frontiers, each the last write number of every
+    /// device id it names. Quarantines, with reason `late`, every transaction late under one of
+    /// them, and those that depend on it; and takes back in, as received transactions, those
+    /// quarantined as late or as dependent that nothing excludes any more. A transaction is late
+    /// under a frontier when its first write is above the frontier's number for its own device
+    /// id (0 if not named), and its `saw` is below the frontier's number for another id the
+    /// frontier names. Giving the same frontiers again changes nothing.
+    ///
+    /// Only transactions the core holds are taken back: those sync set aside before handing
+    /// them to the core (`Quarantine` actions) are not in its quarantine.
+    ///
+    /// **Unstable**, as [`Database::cutoff`] is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::cutoff`].
+    pub fn late(&mut self, frontiers: &[BTreeMap<DeviceId, u64>]) -> Result<SetAsideReport> {
+        let set: BTreeSet<&BTreeMap<DeviceId, u64>> = frontiers.iter().collect();
+        self.change_rules(Replaces::Frontiers, |rules| {
+            rules.frontiers = set.into_iter().cloned().collect();
+        })
+    }
+
+    /// Changes the kept rules, quarantines what they now exclude and takes back what they no
+    /// longer exclude, all in one SQLite transaction.
+    ///
+    /// `replaces`: the change sets the late frontiers in full, so a stored value that does not
+    /// read is replaced, with a warning, rather than failing.
+    fn change_rules(
+        &mut self,
+        replaces: Replaces,
+        change: impl FnOnce(&mut Rules),
+    ) -> Result<SetAsideReport> {
+        if self.durability == Durability::Normal {
+            return err(
+                ErrorKind::InvalidValue,
+                "a database opened with durability normal cannot take in other devices' \
+                 transactions: open it with durability full",
+            );
+        }
+        let mut new_device = None;
+        let replaced_bad = std::cell::Cell::new(false);
+        let report = self.in_received_transaction(Partly::Undone, |db, touched| {
+            let mut rules = Rules::read(&db.conn, replaces, &replaced_bad)?;
+            change(&mut rules);
+            rules.write(&db.conn)?;
+            db.settle(&rules, touched, &mut new_device)
+        });
+        if let (Ok(_), Some((device, dev))) = (&report, new_device) {
+            self.device = device;
+            self.device_row = dev;
+            self.held = 0;
+        }
+        if let Ok(report) = &report {
+            self.log_set_aside(report);
+        }
+        if replaced_bad.get() {
+            self.log(crate::log::LogLevel::Warn, "repaired", |_| {
+                "`lateFrontiers` in cairn_meta did not read; the frontiers given replaced it"
+                    .to_owned()
+            });
+        }
+        let touched = std::mem::take(&mut self.live.pending);
+        self.notify_live(&touched);
+        report
+    }
+
+    fn log_set_aside(&self, report: &SetAsideReport) {
+        use crate::log::LogLevel;
+        if report.quarantined > 0 {
+            self.log(LogLevel::Warn, "quarantined", |_| {
+                format!(
+                    "set aside {} transactions that a cut-off or a snapshot excludes",
+                    report.quarantined
+                )
+            });
+        }
+        if report.taken_back > 0 {
+            self.log(LogLevel::Info, "takenBack", |_| {
+                format!("took back {} quarantined transactions", report.taken_back)
+            });
+        }
+        if report.refused > 0 {
+            self.log(LogLevel::Warn, "refused", |_| {
+                format!(
+                    "{} quarantined transactions failed a check when taken back and stay quarantined",
+                    report.refused
+                )
+            });
+        }
+    }
+
+    /// Brings the log and the quarantine to what `rules` give.
+    fn settle(
+        &mut self,
+        rules: &Rules,
+        touched: &mut Vec<TouchedRecords>,
+        new_device: &mut Option<(DeviceId, i64)>,
+    ) -> Result<SetAsideReport> {
+        let txns = self.all_transactions()?;
+        let reasons = excluded(&txns, rules);
+        let mut moved = Vec::new();
+        let mut back = Vec::new();
+        for (txn, reason) in txns.iter().zip(&reasons) {
+            match (&txn.place, reason) {
+                (&Place::Log { txn: local, dev }, Some(reason)) => moved.push(Moved {
+                    txn: local,
+                    dev,
+                    first: txn.first,
+                    reason,
+                }),
+                (
+                    Place::Quarantined {
+                        dev, reason: was, ..
+                    },
+                    Some(reason),
+                ) if was.as_str() != *reason => {
+                    self.conn.execute(
+                        "UPDATE cairn_quarantine SET reason = ?1 WHERE dev = ?2 AND first = ?3",
+                        params![reason, dev, txn.first],
+                    )?;
+                }
+                (Place::Quarantined { dev, .. }, None) => back.push((*dev, txn)),
+                _ => {}
+            }
+        }
+        let mut report = SetAsideReport::default();
+        if !moved.is_empty() {
+            let outcome = quarantine::move_out(self, self.version, &moved)?;
+            // The rows of the moved writes' translations go with them (section 5.7, step 4).
+            for table in [
+                "cairn_migrated",
+                "cairn_migrated_changes",
+                "cairn_migration_failures",
+            ] {
+                self.conn.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE NOT EXISTS (SELECT 1 FROM cairn_writes w
+                         WHERE w.dev = {table}.dev AND w.number = {table}.number)"
+                    ),
+                    [],
+                )?;
+            }
+            derived::recompute(self, outcome.touched.iter().cloned())?;
+            report.quarantined = outcome.count;
+            report.own = outcome.own;
+            if outcome.own {
+                // Other devices may hold the write numbers this device gave back: it never uses
+                // them again (`spec/storage.md` section 5.7, step 3).
+                *new_device = Some(self.new_device_row()?);
+            }
+            touched.push(outcome.touched);
+        }
+        if new_device.is_none() && rules.cutoffs.contains_key(&self.device) {
+            // A cut-off names this device's own id: it was removed, so writes it makes under
+            // that id from now on would be above the cut-off. It goes on under a new id at once.
+            *new_device = Some(self.new_device_row()?);
+            report.own = true;
+        }
+        self.take_back(causal_order(&back), touched, &mut report)?;
+        if report.quarantined > 0 || report.taken_back > 0 {
+            count_log_move(&self.conn)?;
+        }
+        Ok(report)
+    }
+
+    /// Takes back the quarantined transactions `back`, by device and first write number,
+    /// in an order in which each comes after what it needs, reading their bodies a part of at
+    /// most [`TAKE_BACK_BYTES`] at a time. So one pass takes back all it can; the loop goes
+    /// through what is left again only while any goes in.
+    fn take_back(
+        &mut self,
+        mut back: Vec<(i64, i64)>,
+        touched: &mut Vec<TouchedRecords>,
+        report: &mut SetAsideReport,
+    ) -> Result<()> {
+        loop {
+            let mut left = Vec::new();
+            let mut refused = Vec::new();
+            let mut taken = 0;
+            let mut rest = back.as_slice();
+            while !rest.is_empty() {
+                let mut part = Vec::new();
+                let mut bytes = 0_usize;
+                while let Some((&(dev, first), tail)) = rest.split_first() {
+                    if !part.is_empty() && bytes >= TAKE_BACK_BYTES {
+                        break;
+                    }
+                    let body: Vec<u8> = self.conn.query_row(
+                        "SELECT body FROM cairn_quarantine WHERE dev = ?1 AND first = ?2",
+                        params![dev, first],
+                        |r| r.get(0),
+                    )?;
+                    bytes = bytes.saturating_add(body.len());
+                    part.push(((dev, first), Entry::from_bytes(body)));
+                    rest = tail;
+                }
+                let (ids, entries): (Vec<(i64, i64)>, Vec<Entry>) = part.into_iter().unzip();
+                let applied = self.apply_in_transaction(&entries, touched)?;
+                drop(entries);
+                let errors: BTreeMap<usize, &Error> =
+                    applied.refused.iter().map(|(i, e)| (*i, e)).collect();
+                for (index, (dev, first)) in ids.into_iter().enumerate() {
+                    if let Some(error) = errors.get(&index) {
+                        refused.push((dev, first, error.kind()));
+                    } else if self.holds(dev, first)? {
+                        self.conn.execute(
+                            "DELETE FROM cairn_quarantine WHERE dev = ?1 AND first = ?2",
+                            params![dev, first],
+                        )?;
+                        taken += 1;
+                    } else {
+                        left.push((dev, first));
+                    }
+                }
+            }
+            report.taken_back += taken;
+            for (dev, first, kind) in refused {
+                // A check the transaction now fails keeps it quarantined, under the check's
+                // reason when a schema move would have given it that reason.
+                let reason = match kind {
+                    ErrorKind::SchemaMismatch => Some("schemaMismatch"),
+                    ErrorKind::InvalidValue => Some("invalidValue"),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    self.conn.execute(
+                        "UPDATE cairn_quarantine SET reason = ?1, version = ?2
+                         WHERE dev = ?3 AND first = ?4",
+                        params![reason, self.version, dev, first],
+                    )?;
+                }
+                report.refused += 1;
+            }
+            if taken == 0 || left.is_empty() {
+                // What is left waits for a transaction no part holds; it stays quarantined.
+                return Ok(());
+            }
+            back = left;
+        }
+    }
+
+    /// Whether the log holds the transaction of `dev` from write `first`.
+    fn holds(&self, dev: i64, first: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM cairn_transactions WHERE dev = ?1 AND first = ?2",
+                params![dev, first],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Every transaction of the log and of the quarantine, the log's in the order of their
+    /// local numbers. Those of the local id are left out: they are never sent, and no cut-off
+    /// or frontier names it.
+    fn all_transactions(&self) -> Result<Vec<Txn>> {
+        let mut out = Vec::new();
+        let mut statement = self.conn.prepare(
+            "SELECT t.txn, t.dev, d.id, t.first, t.last, t.saw FROM cairn_transactions t
+             JOIN cairn_devices d ON d.dev = t.dev WHERE d.local = 0 ORDER BY t.txn",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            out.push(Txn {
+                device: device_id(&row.get::<_, Vec<u8>>(2)?)?,
+                first: row.get(3)?,
+                last: row.get(4)?,
+                saw: read_saw(&row.get::<_, Vec<u8>>(5)?)?,
+                place: Place::Log {
+                    txn: row.get(0)?,
+                    dev: row.get(1)?,
+                },
+            });
+        }
+        drop(rows);
+        drop(statement);
+        // One body at a time is read and decoded, for its `saw` and last write. A schema
+        // move's own reasons stay whatever the rules say, so their bodies are not read.
+        let mut statement = self.conn.prepare(
+            "SELECT q.dev, d.id, q.first, q.reason,
+               CASE WHEN q.reason IN ('schemaMismatch', 'invalidValue') THEN NULL ELSE q.body END
+             FROM cairn_quarantine q
+             JOIN cairn_devices d ON d.dev = q.dev WHERE d.local = 0 ORDER BY q.dev, q.first",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let first: i64 = row.get(2)?;
+            let (last, saw) = match row.get::<_, Option<Vec<u8>>>(4)? {
+                Some(body) => {
+                    let received = decode(&body).map_err(|e| {
+                        Error::new(
+                            ErrorKind::Storage,
+                            format!("a quarantined transaction does not decode: {e}"),
+                        )
+                    })?;
+                    (received.last, received.saw.into_iter().collect())
+                }
+                None => (first, BTreeMap::new()),
+            };
+            out.push(Txn {
+                device: device_id(&row.get::<_, Vec<u8>>(1)?)?,
+                first,
+                last,
+                saw,
+                place: Place::Quarantined {
+                    dev: row.get(0)?,
+                    reason: row.get(3)?,
+                },
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// The transactions to take back, as (device row, first write number), in an order in which
+/// each comes after those of them it needs: its device's earlier ones and those its `saw`
+/// names. Taken back in that order, a part never waits for a later part.
+fn causal_order(back: &[(i64, &Txn)]) -> Vec<(i64, i64)> {
+    // For each device id, its transactions to take back by first write number.
+    let mut by_device: BTreeMap<DeviceId, BTreeMap<i64, usize>> = BTreeMap::new();
+    for (index, (_, txn)) in back.iter().enumerate() {
+        by_device
+            .entry(txn.device)
+            .or_default()
+            .insert(txn.first, index);
+    }
+    let mut waiting = vec![0_usize; back.len()];
+    let mut needed_by: Vec<Vec<usize>> = vec![Vec::new(); back.len()];
+    for (index, (_, txn)) in back.iter().enumerate() {
+        let mut needs = BTreeSet::new();
+        if let Some((_, &before)) = by_device[&txn.device].range(..txn.first).next_back() {
+            needs.insert(before);
+        }
+        for (device, &n) in &txn.saw {
+            if let Some((_, &seen)) = by_device
+                .get(device)
+                .and_then(|m| m.range(..=n).next_back())
+            {
+                needs.insert(seen);
+            }
+        }
+        waiting[index] = needs.len();
+        for need in needs {
+            needed_by[need].push(index);
+        }
+    }
+    let mut ready: Vec<usize> = (0..back.len()).filter(|&i| waiting[i] == 0).collect();
+    let mut order = Vec::with_capacity(back.len());
+    while let Some(index) = ready.pop() {
+        order.push(index);
+        for &next in &needed_by[index] {
+            waiting[next] -= 1;
+            if waiting[next] == 0 {
+                ready.push(next);
+            }
+        }
+    }
+    // A cycle cannot happen (each need is an earlier write); any left go last.
+    let placed: BTreeSet<usize> = order.iter().copied().collect();
+    order.extend((0..back.len()).filter(|i| !placed.contains(i)));
+    order
+        .into_iter()
+        .map(|i| (back[i].0, back[i].1.first))
+        .collect()
+}
+
+/// For each transaction, the reason it is to be quarantined, or `None` if it is to be in the
+/// log: a schema move's own reason stays; then `removed` above a cut-off, `late` under a
+/// frontier, and `dependent` for a transaction that saw one of them (section 5.7, step 2).
+fn excluded(txns: &[Txn], rules: &Rules) -> Vec<Option<&'static str>> {
+    let mut reasons: Vec<Option<&'static str>> = txns
+        .iter()
+        .map(|txn| {
+            if let Place::Quarantined { reason, .. } = &txn.place
+                && let Some(&kept) = SCHEMA_REASONS.iter().find(|r| *r == reason)
+            {
+                return Some(kept);
+            }
+            rules.excludes(txn.device, txn.first, txn.last, &txn.saw)
+        })
+        .collect();
+    // For each device id, the lowest first write number set aside: a transaction depends on a
+    // set-aside one if it is a later one of the same device, or it saw that write.
+    let mut lowest: BTreeMap<DeviceId, i64> = BTreeMap::new();
+    for (txn, reason) in txns.iter().zip(&reasons) {
+        if reason.is_some() {
+            lower(&mut lowest, txn);
+        }
+    }
+    // The log is in causal order, so one pass mostly finds every dependent; more passes run
+    // until none is added.
+    loop {
+        let mut grew = false;
+        for (txn, reason) in txns.iter().zip(reasons.iter_mut()) {
+            if reason.is_some() {
+                continue;
+            }
+            let depends = lowest.get(&txn.device).is_some_and(|&f| txn.first > f)
+                || txn
+                    .saw
+                    .iter()
+                    .any(|(device, &n)| lowest.get(device).is_some_and(|&f| n >= f));
+            if depends {
+                *reason = Some("dependent");
+                lower(&mut lowest, txn);
+                grew = true;
+            }
+        }
+        if !grew {
+            return reasons;
+        }
+    }
+}
+
+fn lower(lowest: &mut BTreeMap<DeviceId, i64>, txn: &Txn) {
+    let entry = lowest.entry(txn.device).or_insert(txn.first);
+    *entry = (*entry).min(txn.first);
+}
+
+/// Whether a transaction of `device` from write `first`, with `saw`, is late under `frontier`
+/// (`spec/sync.md` section 8.4).
+fn is_late(
+    device: DeviceId,
+    first: i64,
+    saw: &BTreeMap<DeviceId, i64>,
+    frontier: &BTreeMap<DeviceId, u64>,
+) -> bool {
+    let own = frontier.get(&device).copied().map_or(0, number);
+    first > own
+        && frontier
+            .iter()
+            .any(|(id, &last)| *id != device && saw.get(id).copied().unwrap_or(0) < number(last))
+}
+
+/// A write number from sync, as the log stores it: one beyond 2^63 - 1 is above every write.
+fn number(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+fn device_id(bytes: &[u8]) -> Result<DeviceId> {
+    DeviceId::try_from(bytes)
+        .map_err(|_| Error::new(ErrorKind::Storage, "a device id that is not 16 bytes"))
+}
+
+/// A stored `saw`, by device id.
+fn read_saw(bytes: &[u8]) -> Result<BTreeMap<DeviceId, i64>> {
+    let mut out = BTreeMap::new();
+    for (id, n) in read_map(bytes, "a transaction's `saw`")? {
+        out.insert(id, number(n));
+    }
+    Ok(out)
+}
+
+/// A CBOR map from 16-byte device ids to whole numbers.
+fn read_map(bytes: &[u8], what: &str) -> Result<BTreeMap<DeviceId, u64>> {
+    let bad = || {
+        Error::new(
+            ErrorKind::Storage,
+            format!("{what} is not a map of device ids"),
+        )
+    };
+    let Ok(Item::Map(pairs)) = cbor::decode(bytes) else {
+        return Err(bad());
+    };
+    map_of(&pairs).ok_or_else(bad)
+}
+
+fn map_of(pairs: &[(Item, Item)]) -> Option<BTreeMap<DeviceId, u64>> {
+    let mut out = BTreeMap::new();
+    for (key, value) in pairs {
+        let (Item::Bytes(id), Item::Unsigned(n)) = (key, value) else {
+            return None;
+        };
+        out.insert(DeviceId::try_from(id.as_slice()).ok()?, *n);
+    }
+    Some(out)
+}
+
+fn write_map(e: &mut Encoder, map: &BTreeMap<DeviceId, u64>) {
+    e.map(map.len());
+    for (id, n) in map {
+        e.bytes(id);
+        e.unsigned(*n);
+    }
+}
+
+impl Rules {
+    /// Why the rules exclude a transaction of `device` from write `first` to `last`, with
+    /// `saw`, by itself: `removed` above a cut-off, `late` under a frontier.
+    pub(super) fn excludes(
+        &self,
+        device: DeviceId,
+        first: i64,
+        last: i64,
+        saw: &BTreeMap<DeviceId, i64>,
+    ) -> Option<&'static str> {
+        if self
+            .cutoffs
+            .get(&device)
+            .is_some_and(|&cut| last > number(cut))
+        {
+            return Some("removed");
+        }
+        if self
+            .frontiers
+            .iter()
+            .any(|frontier| is_late(device, first, saw, frontier))
+        {
+            return Some("late");
+        }
+        None
+    }
+
+    /// The rules kept. A stored value that does not read fails, unless the change replaces it
+    /// in full (`replaces`): then it reads as empty and `replaced_bad` is set.
+    pub(super) fn read(
+        conn: &Connection,
+        replaces: Replaces,
+        replaced_bad: &std::cell::Cell<bool>,
+    ) -> Result<Self> {
+        let blob = |name: &str| -> Result<Option<Vec<u8>>> {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM cairn_meta WHERE name = ?1",
+                    [name],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        };
+        let mut rules = Self::default();
+        if let Some(bytes) = blob("cutoffs")? {
+            rules.cutoffs = read_map(&bytes, "`cutoffs` in cairn_meta")?;
+        }
+        if let Some(bytes) = blob("lateFrontiers")? {
+            let bad = || {
+                Error::new(
+                    ErrorKind::Storage,
+                    "`lateFrontiers` in cairn_meta is not a list of maps of device ids",
+                )
+            };
+            match read_frontiers(&bytes) {
+                Some(frontiers) => rules.frontiers = frontiers,
+                None if replaces == Replaces::Frontiers => replaced_bad.set(true),
+                None => return Err(bad()),
+            }
+        }
+        Ok(rules)
+    }
+
+    /// Stores the rules; one that is empty is left out.
+    fn write(&self, conn: &Connection) -> Result<()> {
+        if self.cutoffs.is_empty() {
+            conn.execute("DELETE FROM cairn_meta WHERE name = 'cutoffs'", [])?;
+        } else {
+            let mut e = Encoder::new();
+            write_map(&mut e, &self.cutoffs);
+            set_meta(conn, "cutoffs", e.into_bytes())?;
+        }
+        if self.frontiers.is_empty() {
+            conn.execute("DELETE FROM cairn_meta WHERE name = 'lateFrontiers'", [])?;
+        } else {
+            let mut e = Encoder::new();
+            e.array(self.frontiers.len());
+            for frontier in &self.frontiers {
+                write_map(&mut e, frontier);
+            }
+            set_meta(conn, "lateFrontiers", e.into_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use crate::merge::exchange::Entry;
+    use crate::{Database, Location, Schema, TestPlatform, Value};
+
+    fn schema() -> Schema {
+        Schema::parse(
+            r#"{"version": 1, "collections": {"notes": {"primaryKey": "id",
+                "fields": {"id": {"type": "string"}, "text": {"type": "string"}}}}}"#,
+        )
+        .unwrap()
+    }
+
+    fn open_at(location: Location<'_>, platform: &Arc<TestPlatform>) -> Database {
+        Database::open(
+            location,
+            "test",
+            &[schema()],
+            Box::new(Arc::clone(platform)),
+        )
+        .unwrap()
+    }
+
+    fn open(device: u8) -> Database {
+        let platform =
+            Arc::new(TestPlatform::new(1_000, u64::from(device)).with_device_byte(device));
+        open_at(Location::Memory, &platform)
+    }
+
+    fn note(id: &str) -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("id".to_owned(), Value::from(id)),
+            ("text".to_owned(), Value::from(id)),
+        ])
+    }
+
+    /// The entries `db` holds of its own device.
+    fn own_entries(db: &Database) -> Vec<Entry> {
+        let mut vector = db.version_vector().unwrap();
+        vector.remove(&db.device_id());
+        db.entries_since(&vector).unwrap()
+    }
+
+    fn has(db: &Database, key: &str) -> bool {
+        db.get("notes", key).unwrap().is_some()
+    }
+
+    fn reasons(db: &Database) -> Vec<String> {
+        let mut statement = db
+            .conn
+            .prepare("SELECT reason FROM cairn_quarantine ORDER BY dev, first")
+            .unwrap();
+        statement
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_cursor_given_before_a_take_back_still_gives_the_writes_made_in_between() {
+        // The log of A: txn 1 is C's, txns 2 and 3 are B's.
+        let mut c = open(b'C');
+        c.insert("notes", &note("c1")).unwrap();
+        let mut b = open(b'B');
+        b.insert("notes", &note("b1")).unwrap();
+        b.insert("notes", &note("b2")).unwrap();
+        let (c_entries, b_entries) = (own_entries(&c), own_entries(&b));
+        let mut a = open(b'A');
+        a.apply(&c_entries).unwrap();
+        a.apply(&b_entries).unwrap();
+        // A part ends at txn 2.
+        let size = c_entries[0].as_bytes().len() + b_entries[0].as_bytes().len();
+        let page = a.entries_page(&BTreeMap::new(), None, size).unwrap();
+        assert_eq!(
+            page.entries,
+            vec![c_entries[0].clone(), b_entries[0].clone()]
+        );
+        let cursor = page.next.unwrap();
+        // Txns 2 and 3 go, then txn 1; a new write takes txn 1; B's come back as txns 2 and 3,
+        // txn 2 with the digest the cursor holds.
+        assert_eq!(a.cutoff(b.device_id(), Some(0)).unwrap().quarantined, 2);
+        assert_eq!(a.cutoff(c.device_id(), Some(0)).unwrap().quarantined, 1);
+        a.insert("notes", &note("a1")).unwrap();
+        assert_eq!(a.cutoff(b.device_id(), None).unwrap().taken_back, 2);
+        let txn: i64 = a
+            .conn
+            .query_row(
+                "SELECT t.txn FROM cairn_transactions t JOIN cairn_devices d ON d.dev = t.dev
+                 WHERE d.id = ?1 AND t.first = 1",
+                [b.device_id().to_vec()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(txn, 2);
+        let rest = a
+            .entries_page(&BTreeMap::new(), Some(cursor), usize::MAX)
+            .unwrap();
+        assert_eq!(
+            rest.entries,
+            vec![own_entries(&a)[0].clone(), b_entries[1].clone()]
+        );
+        assert!(rest.next.is_none());
+    }
+
+    #[test]
+    fn a_cutoff_sets_aside_the_writes_above_it_and_their_dependents_and_takes_them_back() {
+        let mut b = open(b'B');
+        b.insert("notes", &note("b1")).unwrap();
+        b.insert("notes", &note("b2")).unwrap();
+        let mut c = open(b'C');
+        c.apply(&own_entries(&b)[..1]).unwrap();
+        c.insert("notes", &note("c1")).unwrap();
+        let mut a = open(b'A');
+        a.apply(&own_entries(&b)).unwrap();
+        a.apply(&own_entries(&c)).unwrap();
+
+        // C's write saw B's first: both go with a cut-off that accepts nothing of B.
+        let report = a.cutoff(b.device_id(), Some(1)).unwrap();
+        assert_eq!(
+            (report.quarantined, report.taken_back, report.own),
+            (1, 0, false)
+        );
+        assert!(has(&a, "b1") && !has(&a, "b2") && has(&a, "c1"));
+        let report = a.cutoff(b.device_id(), Some(0)).unwrap();
+        assert_eq!((report.quarantined, report.taken_back), (2, 0));
+        assert!(!has(&a, "b1") && !has(&a, "c1"));
+        assert_eq!(reasons(&a), ["removed", "removed", "dependent"]);
+        a.check_derived_tables().unwrap();
+        // Sent again while the cut-off holds, they are held back, not taken in.
+        let report = a.apply(&own_entries(&b)).unwrap();
+        assert_eq!(
+            (report.applied, report.excluded, report.held_back),
+            (0, 1, 1)
+        );
+        assert_eq!(a.apply(&own_entries(&c)).unwrap().held_back, 1);
+        assert!(!has(&a, "b1") && !has(&a, "c1"));
+        // The same value again changes nothing.
+        assert_eq!(
+            a.cutoff(b.device_id(), Some(0)).unwrap(),
+            super::SetAsideReport::default()
+        );
+
+        let report = a.cutoff(b.device_id(), None).unwrap();
+        assert_eq!((report.quarantined, report.taken_back), (0, 3));
+        assert!(has(&a, "b1") && has(&a, "b2") && has(&a, "c1"));
+        assert_eq!(reasons(&a), Vec::<String>::new());
+        a.check_derived_tables().unwrap();
+        // The log is whole again: a fresh device takes it all in.
+        let mut fresh = open(b'D');
+        let report = fresh
+            .apply(&a.entries_since(&BTreeMap::new()).unwrap())
+            .unwrap();
+        assert_eq!((report.applied, report.held_back), (3, 0));
+    }
+
+    #[test]
+    fn a_cutoff_on_this_devices_own_id_moves_it_to_a_new_id_at_once() {
+        let mut a = open(b'A');
+        a.insert("notes", &note("a1")).unwrap();
+        let old_id = a.device_id();
+        let report = a.cutoff(old_id, Some(1)).unwrap();
+        assert_eq!((report.quarantined, report.own), (0, true));
+        assert_ne!(a.device_id(), old_id);
+        // Writes made now are under the new id: no later change sets them aside.
+        a.insert("notes", &note("a2")).unwrap();
+        assert_eq!(a.late(&[]).unwrap().quarantined, 0);
+        let report = a.cutoff(old_id, Some(1)).unwrap();
+        assert_eq!((report.quarantined, report.own), (0, false));
+        assert!(has(&a, "a1") && has(&a, "a2"));
+        a.check_derived_tables().unwrap();
+    }
+
+    #[test]
+    fn another_transaction_under_quarantined_write_ids_is_refused() {
+        let mut b = open(b'B');
+        b.insert("notes", &note("b1")).unwrap();
+        // A copy of B's database writes another transaction under the same write ids.
+        let mut copy = open(b'B');
+        copy.insert("notes", &note("other")).unwrap();
+        assert_eq!(copy.device_id(), b.device_id());
+        let mut a = open(b'A');
+        a.apply(&own_entries(&b)).unwrap();
+        a.cutoff(b.device_id(), Some(0)).unwrap();
+        let report = a.apply(&own_entries(&copy)).unwrap();
+        assert_eq!(report.refused.len(), 1);
+        assert_eq!(report.refused[0].1.kind(), crate::ErrorKind::WriteIdReused);
+        assert!(!has(&a, "other"));
+        // The quarantined transaction is kept as it was.
+        assert_eq!(reasons(&a), ["removed"]);
+    }
+
+    #[test]
+    fn late_frontiers_that_do_not_read_are_replaced_by_the_next_late() {
+        let mut a = open(b'A');
+        crate::database::set_meta(&a.conn, "lateFrontiers", vec![0xff_u8]).unwrap();
+        let error = a.cutoff([7; 16], Some(0)).unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Storage);
+        a.late(&[]).unwrap();
+        a.cutoff([7; 16], Some(0)).unwrap();
+    }
+
+    #[test]
+    fn a_failure_part_way_changes_nothing() {
+        let mut b = open(b'B');
+        b.insert("notes", &note("b1")).unwrap();
+        let mut a = open(b'A');
+        a.apply(&own_entries(&b)).unwrap();
+        a.cutoff(b.device_id(), Some(0)).unwrap();
+        // Taking B's write back fails after its row is in.
+        a.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail BEFORE INSERT ON cairn_changes
+                 BEGIN SELECT RAISE(ABORT, 'fails here'); END",
+            )
+            .unwrap();
+        let error = a.cutoff(b.device_id(), None).unwrap_err();
+        assert!(error.message().contains("fails here"), "{error}");
+        assert!(!has(&a, "b1"));
+        assert_eq!(reasons(&a), ["removed"]);
+        a.conn.execute_batch("DROP TRIGGER fail").unwrap();
+        // The cut-off was kept: lifting it again takes the write back.
+        assert_eq!(a.cutoff(b.device_id(), None).unwrap().taken_back, 1);
+        assert!(has(&a, "b1"));
+        a.check_derived_tables().unwrap();
+    }
+
+    #[test]
+    fn late_transactions_go_and_come_back_and_own_ones_move_to_a_new_id() {
+        let mut b = open(b'B');
+        b.insert("notes", &note("b1")).unwrap();
+        let mut c = open(b'C');
+        c.insert("notes", &note("c1")).unwrap();
+        let mut a = open(b'A');
+        a.insert("notes", &note("a1")).unwrap();
+        let old_id = a.device_id();
+        a.apply(&own_entries(&b)).unwrap();
+        a.apply(&own_entries(&c)).unwrap();
+
+        // Neither A's nor C's write saw B's, which a frontier names.
+        let frontier = BTreeMap::from([(b.device_id(), 1)]);
+        let report = a.late(std::slice::from_ref(&frontier)).unwrap();
+        assert_eq!((report.quarantined, report.own), (2, true));
+        assert_ne!(a.device_id(), old_id);
+        assert!(has(&a, "b1") && !has(&a, "a1") && !has(&a, "c1"));
+        assert_eq!(reasons(&a), ["late", "late"]);
+        // A frontier that names A's old id at its write leaves A's write in place.
+        let with_a = BTreeMap::from([(b.device_id(), 1), (old_id, 1)]);
+        let report = a.late(&[with_a]).unwrap();
+        assert_eq!((report.quarantined, report.taken_back), (0, 1));
+        assert!(has(&a, "a1") && !has(&a, "c1"));
+
+        let report = a.late(&[]).unwrap();
+        assert_eq!((report.quarantined, report.taken_back), (0, 1));
+        assert!(has(&a, "a1") && has(&a, "c1"));
+        a.check_derived_tables().unwrap();
+        // A writes on under its new id.
+        a.insert("notes", &note("a2")).unwrap();
+        a.check_derived_tables().unwrap();
+    }
+
+    #[test]
+    fn rules_kept_over_a_restart_still_hold_and_take_back_works_after_it() {
+        let dir = std::env::temp_dir().join(format!("cairndb-takeback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.sqlite");
+        let mut b = open(b'B');
+        b.insert("notes", &note("b1")).unwrap();
+        let mut c = open(b'C');
+        c.insert("notes", &note("c1")).unwrap();
+        let platform = Arc::new(TestPlatform::new(1_000, 1).with_device_byte(b'A'));
+        let mut a = open_at(Location::File(Path::new(&path)), &platform);
+        a.apply(&own_entries(&b)).unwrap();
+        a.apply(&own_entries(&c)).unwrap();
+        a.cutoff(b.device_id(), Some(0)).unwrap();
+        a.late(&[BTreeMap::from([(b.device_id(), 1)])]).unwrap();
+        assert!(!has(&a, "b1") && !has(&a, "c1"));
+        a.close().unwrap();
+
+        let mut a = open_at(Location::File(Path::new(&path)), &platform);
+        assert!(!has(&a, "b1") && !has(&a, "c1"));
+        // The cut-off still excludes B's write, and C's saw nothing of it: lifting the frontier
+        // brings C's back only.
+        let report = a.late(&[]).unwrap();
+        assert_eq!((report.quarantined, report.taken_back), (0, 1));
+        assert!(!has(&a, "b1") && has(&a, "c1"));
+        let report = a.cutoff(b.device_id(), None).unwrap();
+        assert_eq!(report.taken_back, 1);
+        assert!(has(&a, "b1"));
+        a.check_derived_tables().unwrap();
+        a.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

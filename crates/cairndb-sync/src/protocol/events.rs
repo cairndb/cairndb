@@ -353,9 +353,10 @@ pub enum Action {
     /// transactions, those of `device_id` it quarantined for reason `removed` at or below it,
     /// with those quarantined as dependent on them. `None`: the id has no cut-off any more (a
     /// reset kept its device), and every such transaction is taken back in. The same action may
-    /// come again, after a restart too; carrying it out twice changes nothing. The core does not
-    /// offer this yet: until it does, a caller leaves the transactions where they are, and
-    /// devices that took a removed device's late work in before the removal keep it.
+    /// come again, after a restart too; carrying it out twice changes nothing. The core's
+    /// `Database::cutoff` carries it out for the transactions the core holds. If its report
+    /// says one of this device's own transactions was quarantined, new keys are needed (6.6,
+    /// 7.9): this machine has no event for that yet.
     Cutoff {
         /// The database.
         sync_id: SyncId,
@@ -431,7 +432,10 @@ pub enum Action {
     /// those it quarantined for reason `late` (and those quarantined as dependent on them) that
     /// none of `frontiers` makes late. If one of this device's own transactions is late, it
     /// gives [`Event::OwnTransactionLate`]. The same action may come again, after a restart
-    /// too; carrying it out twice changes nothing. The core does not offer this yet.
+    /// too; carrying it out twice changes nothing. The core's `Database::late` carries it out
+    /// for the transactions the core holds; its report says whether one of this device's own
+    /// transactions was quarantined. Transactions set aside with [`Action::Quarantine`] before
+    /// reaching the core are not in its quarantine, and are not taken back yet.
     Late {
         /// The database.
         sync_id: SyncId,

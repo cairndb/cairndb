@@ -8,12 +8,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::database::Database;
 use crate::encoding::cbor;
-use crate::error::Result;
-use crate::merge::exchange::{check_change, encode_transaction};
+use crate::error::{Error, ErrorKind, Result};
+use crate::merge::exchange::{check_change, count_log_move, encode_transaction};
 use crate::merge::record_log::{device_numbers, read_vector};
 use crate::schema::chain::{CollectionId, FieldId};
 
@@ -60,7 +60,19 @@ pub(crate) fn run(db: &Database, version: u32, before: u32) -> Result<Outcome> {
         });
     }
     let all = add_dependents(&db.conn, &mut bad)?;
-    move_out(db, version, &bad, &all)
+    count_log_move(&db.conn)?;
+    let moved: Vec<Moved> = all
+        .iter()
+        .filter_map(|r| {
+            bad.get(&r.txn).map(|&reason| Moved {
+                txn: r.txn,
+                dev: r.dev,
+                first: r.first,
+                reason,
+            })
+        })
+        .collect();
+    move_out(db, version, &moved)
 }
 
 /// Step 1: the transactions made under `version` with another hash, those with a change to a
@@ -187,24 +199,46 @@ fn add_dependents(
     }
 }
 
-/// Step 3: moves the bad transactions to `cairn_quarantine` and lowers `held` for their
-/// devices.
-fn move_out(
-    db: &Database,
-    version: u32,
-    bad: &BTreeMap<i64, &'static str>,
-    all: &[Row],
-) -> Result<Outcome> {
+/// A transaction to move out of the log.
+pub(crate) struct Moved {
+    /// Its local number.
+    pub txn: i64,
+    /// Its device's local number.
+    pub dev: i64,
+    /// Its first write number.
+    pub first: i64,
+    /// Why.
+    pub reason: &'static str,
+}
+
+/// Step 3: moves the transactions to `cairn_quarantine`, found by the move to `version` (or,
+/// for sync's reasons, while the device runs it), and lowers `held` for their devices.
+pub(crate) fn move_out(db: &Database, version: u32, moved: &[Moved]) -> Result<Outcome> {
     let conn = &db.conn;
     let mut touched = BTreeSet::new();
     let mut lowest: BTreeMap<i64, i64> = BTreeMap::new();
-    for row in all.iter().filter(|r| bad.contains_key(&r.txn)) {
+    for row in moved {
         let body = encode_transaction(conn, row.txn)?;
+        let held: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT body FROM cairn_quarantine WHERE dev = ?1 AND first = ?2",
+                params![row.dev, row.first],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if held.is_some_and(|held| held != body) {
+            // Never lose a quarantined transaction: two under the same write ids are proof of
+            // reused ids, which `apply` refuses.
+            return Err(Error::new(
+                ErrorKind::Storage,
+                "a transaction to quarantine uses the write ids of a different quarantined one",
+            ));
+        }
         conn.execute(
             "INSERT INTO cairn_quarantine (dev, first, reason, version, body) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (dev, first) DO UPDATE SET reason = excluded.reason,
                version = excluded.version, body = excluded.body",
-            params![row.dev, row.first, bad[&row.txn], version, body],
+            params![row.dev, row.first, row.reason, version, body],
         )?;
         let mut statement =
             conn.prepare_cached("SELECT collection, key FROM cairn_writes WHERE txn = ?1")?;
@@ -228,7 +262,7 @@ fn move_out(
     }
     Ok(Outcome {
         touched,
-        count: bad.len(),
+        count: moved.len(),
         own: lowest.contains_key(&db.device_row),
     })
 }

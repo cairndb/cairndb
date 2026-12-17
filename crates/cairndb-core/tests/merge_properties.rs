@@ -3,6 +3,10 @@
 //! holds every write: values, conflicts, delete conflicts and history. Every device's record
 //! tables must also equal what its log gives.
 //!
+//! A second property covers quarantine and take-back for sync (`spec/storage.md` section 5.7):
+//! after random cut-offs and late frontiers, a device's records equal what a fresh device that
+//! receives its log computes, and once every one is lifted they equal the other devices'.
+//!
 //! The number of cases and the seed come from `CAIRNDB_MERGE_CASES` (default 10 000) and
 //! `CAIRNDB_MERGE_SEED` (default a fixed seed, so CI runs the same cases every time). A
 //! failing case prints its own seed; `CAIRNDB_MERGE_CASE=<seed>` runs that case alone.
@@ -16,7 +20,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use cairndb_core::{CustomInput, Database, ErrorKind, Location, Schema, TestPlatform, Value};
+use cairndb_core::{
+    CustomInput, Database, DeviceId, ErrorKind, Location, Schema, TestPlatform, Value,
+};
 use serde_json::json;
 
 const KEYS: [&str; 2] = ["k1", "k2"];
@@ -62,7 +68,7 @@ struct Device {
 }
 
 fn open(index: usize, schema: &Schema) -> Device {
-    let letter = b"ABCD"[index];
+    let letter = b"ABCDE"[index];
     let platform = Arc::new(TestPlatform::new(0, index as u64 + 1).with_device_byte(letter));
     let mut db = Database::open(
         Location::Memory,
@@ -304,6 +310,107 @@ fn devices_that_hold_the_same_writes_show_the_same_data() {
                 && reached.deleted > 0
                 && reached.held_back > 0,
             "the cases no longer reach every interesting state"
+        );
+    }
+}
+
+/// Random cut-offs and late frontiers on device 0, after every device holds every write.
+fn run_take_back_case(seed: u64, reached: &mut (usize, usize)) {
+    let mut random = Random(seed);
+    let schema = schema(random.pick(&["keepBoth", "editWins", "deleteWins"]));
+    let count = 2 + random.below(3);
+    let mut devices: Vec<Device> = (0..count).map(|i| open(i, &schema)).collect();
+    for _ in 0..4 + random.below(12) {
+        if random.chance(30) {
+            let from = random.below(count);
+            let to = (from + 1 + random.below(count - 1)) % count;
+            random_send(&mut random, &mut devices, from, to);
+        } else {
+            let index = random.below(count);
+            let time = 1000 + i64::try_from(random.below(40)).expect("small") * 100;
+            devices[index].platform.set_time(time);
+            random_write(&mut random, &mut devices[index]);
+        }
+    }
+    sync_all(&mut devices);
+    let ids: Vec<_> = devices.iter().map(|d| d.db.device_id()).collect();
+    let held = devices[0].db.version_vector().expect("a vector");
+    // A write number from 0 to one past the last held of `id`.
+    let number = |random: &mut Random, id: DeviceId| -> u64 {
+        let top = held.get(&id).copied().unwrap_or(0);
+        random.next() % (top + 2)
+    };
+    for _ in 0..=random.below(5) {
+        let report = if random.chance(50) {
+            let id = ids[1 + random.below(count - 1)];
+            let last = if random.chance(25) {
+                None
+            } else {
+                Some(number(&mut random, id))
+            };
+            devices[0].db.cutoff(id, last).expect("cut-off")
+        } else {
+            let mut frontiers = Vec::new();
+            for _ in 0..random.below(3) {
+                let mut frontier = BTreeMap::new();
+                for _ in 0..=random.below(2) {
+                    let id = *random.pick(&ids);
+                    frontier.insert(id, number(&mut random, id));
+                }
+                frontiers.push(frontier);
+            }
+            devices[0].db.late(&frontiers).expect("late")
+        };
+        reached.0 += report.quarantined;
+        reached.1 += report.taken_back;
+        let db = &devices[0].db;
+        db.check_derived_tables()
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let mut fresh = open(4, &schema);
+        let log = db.entries_since(&BTreeMap::new()).expect("entries");
+        let applied = fresh.db.apply(&log).expect("applies");
+        assert!(
+            applied.refused.is_empty() && applied.held_back == 0,
+            "seed {seed}: the log is not whole: {applied:?}"
+        );
+        assert_eq!(
+            state(&fresh.db),
+            state(db),
+            "seed {seed}: differs from its log"
+        );
+    }
+    for id in &ids[1..] {
+        devices[0].db.cutoff(*id, None).expect("cut-off");
+    }
+    devices[0].db.late(&[]).expect("late");
+    assert_eq!(
+        state(&devices[0].db),
+        state(&devices[1].db),
+        "seed {seed}: differs once every rule is lifted"
+    );
+}
+
+#[test]
+fn taking_transactions_back_gives_what_receiving_them_gives() {
+    if let Some(case) = random::optional_setting("TAKEBACK", "CASE") {
+        run_take_back_case(case, &mut (0, 0));
+        return;
+    }
+    let cases: u64 = random::setting("TAKEBACK", "CASES", 300);
+    let seed: u64 = random::setting("TAKEBACK", "SEED", 0x00ca_1d0c);
+    let mut seeds = Random(seed);
+    let mut reached = (0, 0);
+    for _ in 0..cases {
+        run_take_back_case(seeds.next(), &mut reached);
+    }
+    println!(
+        "take-back: {cases} random cases passed (seed {seed}); {} transactions quarantined, {} taken back",
+        reached.0, reached.1
+    );
+    if cases >= 100 {
+        assert!(
+            reached.0 > 0 && reached.1 > 0,
+            "the cases no longer quarantine and take back"
         );
     }
 }
