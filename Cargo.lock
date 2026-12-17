@@ -177,11 +177,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairndb-relay"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cairndb-crypto",
+ "cairndb-sync",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "cairndb-sync"
 version = "0.1.0-alpha.1"
 dependencies = [
  "cairndb-core",
  "cairndb-crypto",
+ "cairndb-relay",
  "serde_json",
  "sha2",
  "wasm-bindgen-test",

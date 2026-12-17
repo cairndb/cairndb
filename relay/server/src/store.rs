@@ -1,0 +1,399 @@
+//! What the relay keeps (`spec/sync.md` section 10.1), behind a trait: [`RelayStore`]. The relay's
+//! rules are in the other modules; a store only keeps and gives back.
+//!
+//! The relay calls [`RelayStore::begin`] before a request that writes and
+//! [`RelayStore::commit`] after it, so that each request's checks and writes are one transaction:
+//! `createDatabase` stores its entry and grants together (7.2), `appendEntries` an entry with its
+//! grants (10.3), and a blob's `DELETE` checks and deletes in one transaction with
+//! `putSnapshot`'s check that the blob is stored (4.1). After a store error it calls
+//! [`RelayStore::rollback`] and answers `internal`.
+//!
+//! Exactly one [`Relay`](crate::Relay) owns a store: the relay keeps each database's device list
+//! in memory, rebuilt from the store, and assumes no one else writes it. A store's transactions
+//! must be serialisable.
+
+use std::collections::BTreeMap;
+
+use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
+
+/// The latest report of each device, with its sequence.
+pub type Reports = BTreeMap<Fingerprint, (u64, Vec<u8>)>;
+
+/// A database the relay holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatabaseRecord {
+    /// Its sync id.
+    pub sync_id: SyncId,
+    /// The identity's fingerprint, from its `create`: recovery finds the database by it (7.1).
+    pub identity: Fingerprint,
+    /// When it was created.
+    pub created: u64,
+    /// The SHA-256 of the admission value it was created with, if any: the operator's quota of
+    /// databases per admission value counts by it (10.3).
+    pub admission: Option<Hash>,
+}
+
+/// A device list entry as stored, with when the relay stored it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredEntry {
+    /// The entry's bytes.
+    pub bytes: Vec<u8>,
+    /// When the relay stored it: the race window (6.7) and the entry limits count from it.
+    pub stored: u64,
+}
+
+/// What the relay knows of a blob, whole or partly uploaded (4.1); its bytes are read and
+/// written in parts, never whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobInfo {
+    /// The bytes received so far, from the start.
+    pub stored: u64,
+    /// Its full size, as the first upload gave it.
+    pub size: u64,
+    /// The device that uploaded it first.
+    pub uploader: Fingerprint,
+    /// Whether the first upload said it is snapshot content (`?snapshot=1`).
+    pub snapshot: bool,
+}
+
+impl BlobInfo {
+    /// Whether every byte has arrived.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.stored == self.size
+    }
+}
+
+/// A login's session: who opened which database, until when (7.1 step 4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRecord {
+    /// The signer that opened each database.
+    pub signers: BTreeMap<SyncId, Fingerprint>,
+    /// Whether the signer is the database's identity rather than a device.
+    pub identity: bool,
+    /// When the token stops working.
+    pub expires: u64,
+}
+
+/// The relay's storage. Reads take `&self` and writes `&mut self`; every method may fail with
+/// the store's own error, which the relay answers with `internal`.
+pub trait RelayStore {
+    /// The store's error.
+    type Error: std::fmt::Debug;
+
+    /// Starts a transaction: every write until [`RelayStore::commit`] is kept together or not at
+    /// all.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn begin(&mut self) -> Result<(), Self::Error>;
+
+    /// Keeps every write since [`RelayStore::begin`].
+    ///
+    /// # Errors
+    ///
+    /// The store's error; the writes are then not kept.
+    fn commit(&mut self) -> Result<(), Self::Error>;
+
+    /// Drops every write since [`RelayStore::begin`].
+    fn rollback(&mut self);
+
+    // Databases.
+
+    /// The database `sync_id`, if the relay holds it.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn database(&self, sync_id: &SyncId) -> Result<Option<DatabaseRecord>, Self::Error>;
+
+    /// The databases whose `create` names `identity`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn databases_of(&self, identity: &Fingerprint) -> Result<Vec<SyncId>, Self::Error>;
+
+    /// How many databases were created with the admission value whose SHA-256 is `admission`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn admitted(&self, admission: &Hash) -> Result<u64, Self::Error>;
+
+    /// Stores a new database.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn put_database(&mut self, record: DatabaseRecord) -> Result<(), Self::Error>;
+
+    // Entries and grants.
+
+    /// Every entry of the database, in the order stored, so that parents come first.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn entries(&self, sync_id: &SyncId) -> Result<Vec<StoredEntry>, Self::Error>;
+
+    /// Stores an entry after those stored.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn put_entry(&mut self, sync_id: &SyncId, entry: StoredEntry) -> Result<(), Self::Error>;
+
+    /// The grants of the database whose recipient is `recipient`, in the order stored.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn grants(
+        &self,
+        sync_id: &SyncId,
+        recipient: &Fingerprint,
+    ) -> Result<Vec<Vec<u8>>, Self::Error>;
+
+    /// Stores a grant to `recipient`, unless the same bytes are stored. Returns whether it was
+    /// new.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn put_grant(
+        &mut self,
+        sync_id: &SyncId,
+        recipient: &Fingerprint,
+        grant: &[u8],
+    ) -> Result<bool, Self::Error>;
+
+    // Batches.
+
+    /// The batch stored under `device_id` and `number`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn batch(
+        &self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+    ) -> Result<Option<Vec<u8>>, Self::Error>;
+
+    /// Up to `count` batches of `device_id` from number `from` on, the lowest first.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn batches_from(
+        &self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        from: u64,
+        count: usize,
+    ) -> Result<Vec<Vec<u8>>, Self::Error>;
+
+    /// The highest batch number stored per device id.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn batch_heads(&self, sync_id: &SyncId) -> Result<BTreeMap<DeviceId, u64>, Self::Error>;
+
+    /// The highest batch number deleted per device id (8.4).
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn deleted(&self, sync_id: &SyncId) -> Result<BTreeMap<DeviceId, u64>, Self::Error>;
+
+    /// Stores a batch.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn put_batch(
+        &mut self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+        batch: &[u8],
+    ) -> Result<(), Self::Error>;
+
+    /// The bytes the database uses: its batches, grants, reports, snapshot headers and blobs
+    /// (10.3), a blob at its full size from its first part.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn used(&self, sync_id: &SyncId) -> Result<u64, Self::Error>;
+
+    // Reports.
+
+    /// The latest report of each device, with its sequence.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn reports(&self, sync_id: &SyncId) -> Result<Reports, Self::Error>;
+
+    /// How many reports were stored: `heads` carries it (5.2).
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn report_count(&self, sync_id: &SyncId) -> Result<u64, Self::Error>;
+
+    /// Stores `device`'s report in place of its last, and counts it.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn put_report(
+        &mut self,
+        sync_id: &SyncId,
+        device: &Fingerprint,
+        sequence: u64,
+        report: &[u8],
+    ) -> Result<(), Self::Error>;
+
+    // Snapshots and blobs.
+
+    /// The current snapshot's header.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn snapshot(&self, sync_id: &SyncId) -> Result<Option<Vec<u8>>, Self::Error>;
+
+    /// Every snapshot header stored: the current one and those it replaced, until deleted.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn snapshot_headers(&self, sync_id: &SyncId) -> Result<Vec<Vec<u8>>, Self::Error>;
+
+    /// Makes `header` current, or none; the one it replaces stays stored until deleted (8.4).
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn set_snapshot(
+        &mut self,
+        sync_id: &SyncId,
+        header: Option<&[u8]>,
+        now: u64,
+    ) -> Result<(), Self::Error>;
+
+    /// What the relay knows of the blob at `address`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn blob(&self, sync_id: &SyncId, address: &Hash) -> Result<Option<BlobInfo>, Self::Error>;
+
+    /// Starts a blob at `address` with no bytes, as `info` says (`info.stored` is 0).
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn create_blob(
+        &mut self,
+        sync_id: &SyncId,
+        address: &Hash,
+        info: BlobInfo,
+    ) -> Result<(), Self::Error>;
+
+    /// Adds `bytes` after the bytes stored of the blob at `address`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn append_blob(
+        &mut self,
+        sync_id: &SyncId,
+        address: &Hash,
+        bytes: &[u8],
+    ) -> Result<(), Self::Error>;
+
+    /// Up to `length` bytes of the blob at `address`, from `start`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn read_blob(
+        &self,
+        sync_id: &SyncId,
+        address: &Hash,
+        start: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, Self::Error>;
+
+    /// Deletes the blob at `address`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn delete_blob(&mut self, sync_id: &SyncId, address: &Hash) -> Result<(), Self::Error>;
+
+    // Sessions and mailboxes, outside databases.
+
+    /// The session whose token's SHA-256 is `token_hash`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn session(&self, token_hash: &Hash) -> Result<Option<SessionRecord>, Self::Error>;
+
+    /// Stores a session, in place of one with the same token.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn put_session(&mut self, token_hash: &Hash, session: SessionRecord)
+    -> Result<(), Self::Error>;
+
+    /// Deletes a session.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn delete_session(&mut self, token_hash: &Hash) -> Result<(), Self::Error>;
+
+    /// When the mailbox's first put was, if it exists.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn mailbox_created(&self, mailbox: &[u8; 16]) -> Result<Option<u64>, Self::Error>;
+
+    /// The body in a mailbox slot.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn mailbox_slot(&self, mailbox: &[u8; 16], slot: u64) -> Result<Option<Vec<u8>>, Self::Error>;
+
+    /// Puts a body in an empty slot, creating the mailbox at `now` if it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn put_mailbox_slot(
+        &mut self,
+        mailbox: &[u8; 16],
+        slot: u64,
+        body: &[u8],
+        now: u64,
+    ) -> Result<(), Self::Error>;
+
+    /// Deletes every mailbox whose first put was at or before `time`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn delete_mailboxes_until(&mut self, time: u64) -> Result<(), Self::Error>;
+}

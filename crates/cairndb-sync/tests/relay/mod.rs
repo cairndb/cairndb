@@ -1,6 +1,8 @@
-//! A relay in memory, for the protocol test: one database, the relay's rules that the test
-//! needs (`spec/sync.md` sections 7.1, 7.2, 8.1, 10.2 and 5.2), and pushes of `heads`. It is
-//! not the relay server, which is its own program; it checks logins (of devices and of the
+//! A relay in memory, for the pairing tests, which change its mailboxes as a hostile relay
+//! would, and for the protocol test's two tests of a reset that keeps a removed device (its
+//! others run through the relay's own logic, `cairndb-relay`): one database,
+//! the relay's rules that the tests need (`spec/sync.md` sections 7.1, 7.2, 8.1, 10.2 and 5.2),
+//! and pushes of `heads`. It is not the relay server; it checks logins (of devices and of the
 //! identity), entries, batch numbers and report sequences, not quotas, rate limits, cut-offs or
 //! the race window: so a removed device's late batches reach the others, which set them aside.
 //! It holds pairing mailboxes (9.3), write-once slots, without their 10-minute life: the tests

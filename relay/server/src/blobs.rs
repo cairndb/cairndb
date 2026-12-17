@@ -1,0 +1,270 @@
+//! Blobs (`spec/sync.md` section 4.1): uploads, resumed from where they stopped, checked against
+//! their address; how much of one is stored; downloads by range; and `DELETE`, which removes
+//! only snapshot content that its first uploader, while current, asks to drop and that no stored
+//! snapshot header names. The server maps each call to its HTTP request; requests carry the
+//! session's token.
+
+use std::ops::Range;
+
+use cairndb_sync::device_list::{Fingerprint, Hash, SyncId};
+use cairndb_sync::protocol::ErrorCode;
+use cairndb_sync::snapshot::SnapshotHeader;
+use sha2::{Digest, Sha256};
+
+use crate::access::Access;
+use crate::relay::{Relay, sha256};
+use crate::store::{BlobInfo, RelayStore};
+
+/// The most bytes of a blob read at once: a download's part, and a step of the hash.
+const MAX_BLOB_READ: usize = 4 << 20;
+
+/// One part of an upload: `bytes` from `offset` of a blob of `size` bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct BlobUpload<'a> {
+    /// Where the part starts: the bytes already stored, when resuming.
+    pub offset: u64,
+    /// The blob's full size.
+    pub size: u64,
+    /// The part's bytes.
+    pub bytes: &'a [u8],
+    /// Whether the upload says it is snapshot content (`?snapshot=1`).
+    pub snapshot: bool,
+}
+
+impl<S: RelayStore, A: Access> Relay<S, A> {
+    /// `PUT /v1/blobs/{syncId}/{address}`: stores a part of a blob. Returns the bytes stored
+    /// so far; once they are all there, they are checked against the address. The device that
+    /// uploads first is recorded, with whether it said the blob is snapshot content; a later
+    /// upload of the same address changes neither.
+    ///
+    /// # Errors
+    ///
+    /// `unauthenticated` for a token that is not valid for the database, `deviceRemoved` when
+    /// its device is not current; `malformed` when the part does not start where the stored
+    /// bytes end or goes past `size`; `tooLarge` for a size over the relay's largest blob;
+    /// `quotaExceeded`; `addressMismatch` when the whole blob's
+    /// SHA-256 is not its address (what was stored of it is dropped); `internal`.
+    pub fn put_blob(
+        &mut self,
+        token: &[u8; 32],
+        sync_id: &SyncId,
+        address: &Hash,
+        upload: BlobUpload<'_>,
+        now: u64,
+    ) -> Result<u64, ErrorCode> {
+        let uploader = self.blob_device(token, sync_id, now)?;
+        // A blob that does not match its address is dropped, and the drop kept: the outer
+        // result is the transaction's, the inner one the upload's.
+        self.atomically(|relay| {
+            let info = match relay.store.blob(sync_id, address).map_err(store)? {
+                Some(info) if info.is_complete() => return Ok(Ok(info.size)),
+                Some(info) => info,
+                None => {
+                    // A refused upload stores nothing (10.3): checked before the blob starts.
+                    if upload.offset != 0 || upload.bytes.len() as u64 > upload.size {
+                        return Err(ErrorCode::Malformed);
+                    }
+                    if upload.size > relay.settings.max_blob_bytes {
+                        return Err(ErrorCode::TooLarge);
+                    }
+                    // The whole size counts against the quota from the first part.
+                    if let Some(quota) = relay.settings.quota_bytes {
+                        let used = relay.store.used(sync_id).map_err(store)?;
+                        if used.saturating_add(upload.size) > quota {
+                            return Err(ErrorCode::QuotaExceeded);
+                        }
+                    }
+                    let info = BlobInfo {
+                        stored: 0,
+                        size: upload.size,
+                        uploader,
+                        snapshot: upload.snapshot,
+                    };
+                    relay
+                        .store
+                        .create_blob(sync_id, address, info.clone())
+                        .map_err(store)?;
+                    info
+                }
+            };
+            let end = upload.offset.checked_add(upload.bytes.len() as u64);
+            if upload.offset != info.stored
+                || upload.size != info.size
+                || end.is_none_or(|end| end > info.size)
+            {
+                return Err(ErrorCode::Malformed);
+            }
+            relay
+                .store
+                .append_blob(sync_id, address, upload.bytes)
+                .map_err(store)?;
+            let stored = info.stored + upload.bytes.len() as u64;
+            if stored == info.size && relay.blob_hash(sync_id, address, info.size)? != *address {
+                relay.store.delete_blob(sync_id, address).map_err(store)?;
+                return Ok(Err(ErrorCode::AddressMismatch));
+            }
+            Ok(Ok(stored))
+        })?
+    }
+
+    /// The SHA-256 of a whole blob, read in parts.
+    fn blob_hash(&self, sync_id: &SyncId, address: &Hash, size: u64) -> Result<Hash, ErrorCode> {
+        let mut hasher = Sha256::new();
+        let mut at = 0;
+        while at < size {
+            let part = self
+                .store
+                .read_blob(sync_id, address, at, MAX_BLOB_READ)
+                .map_err(store)?;
+            if part.is_empty() {
+                return Err(ErrorCode::Internal);
+            }
+            hasher.update(&part);
+            at += part.len() as u64;
+        }
+        Ok(hasher.finalize().into())
+    }
+
+    /// `HEAD /v1/blobs/{syncId}/{address}`: the bytes stored of a blob and its full size, or
+    /// `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Relay::put_blob`] for the token; `internal`.
+    pub fn blob_length(
+        &mut self,
+        token: &[u8; 32],
+        sync_id: &SyncId,
+        address: &Hash,
+        now: u64,
+    ) -> Result<Option<(u64, u64)>, ErrorCode> {
+        self.blob_device(token, sync_id, now)?;
+        let blob = self.store.blob(sync_id, address).map_err(store)?;
+        Ok(blob.map(|b| (b.stored, b.size)))
+    }
+
+    /// `GET /v1/blobs/{syncId}/{address}` with `Range`: the bytes of `range` of a whole blob,
+    /// at most 4 MiB of it at a time (a shorter answer than the range asks for; the client
+    /// asks again for the rest).
+    ///
+    /// # Errors
+    ///
+    /// As [`Relay::put_blob`] for the token; `blobNotFound` when the blob is not all there;
+    /// `malformed` for a range outside it; `internal`.
+    pub fn get_blob(
+        &mut self,
+        token: &[u8; 32],
+        sync_id: &SyncId,
+        address: &Hash,
+        range: Range<u64>,
+        now: u64,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        self.blob_device(token, sync_id, now)?;
+        let info = self
+            .store
+            .blob(sync_id, address)
+            .map_err(store)?
+            .filter(BlobInfo::is_complete)
+            .ok_or(ErrorCode::BlobNotFound)?;
+        let length = range
+            .end
+            .checked_sub(range.start)
+            .ok_or(ErrorCode::Malformed)?;
+        if range.end > info.size {
+            return Err(ErrorCode::Malformed);
+        }
+        let length = length.min(MAX_BLOB_READ as u64);
+        let length = usize::try_from(length).map_err(|_| ErrorCode::Malformed)?;
+        self.store
+            .read_blob(sync_id, address, range.start, length)
+            .map_err(store)
+    }
+
+    /// `DELETE /v1/blobs/{syncId}/{address}`: deletes snapshot content that the session's
+    /// device uploaded first, while that device is current, and that no snapshot header the
+    /// relay stores names (4.1). The checks and the deletion are one transaction, as
+    /// `putSnapshot`'s check that the blob is stored is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Relay::put_blob`] for the token; `blobNotFound`; `conflict` (HTTP 409) for any
+    /// other blob, which is kept; `internal`.
+    pub fn delete_blob(
+        &mut self,
+        token: &[u8; 32],
+        sync_id: &SyncId,
+        address: &Hash,
+        now: u64,
+    ) -> Result<(), ErrorCode> {
+        let device = self.blob_device(token, sync_id, now)?;
+        self.atomically(|relay| {
+            let blob = relay
+                .store
+                .blob(sync_id, address)
+                .map_err(store)?
+                .ok_or(ErrorCode::BlobNotFound)?;
+            let named = relay
+                .store
+                .snapshot_headers(sync_id)
+                .map_err(store)?
+                .iter()
+                .filter_map(|h| SnapshotHeader::decode(h).ok())
+                .any(|h| h.body().address == *address);
+            if !blob.snapshot || blob.uploader != device || named {
+                return Err(ErrorCode::Conflict);
+            }
+            relay.store.delete_blob(sync_id, address).map_err(store)
+        })
+    }
+
+    /// The current device whose session `token` opened `sync_id`.
+    fn blob_device(
+        &mut self,
+        token: &[u8; 32],
+        sync_id: &SyncId,
+        now: u64,
+    ) -> Result<Fingerprint, ErrorCode> {
+        let session = self
+            .store
+            .session(&sha256(token))
+            .map_err(store)?
+            .filter(|s| now < s.expires && !s.identity)
+            .ok_or(ErrorCode::Unauthenticated)?;
+        let device = *session
+            .signers
+            .get(sync_id)
+            .ok_or(ErrorCode::Unauthenticated)?;
+        let current = self
+            .database(sync_id)
+            .map_err(|r| r.code)?
+            .list
+            .state()
+            .is_current(&device);
+        if current {
+            Ok(device)
+        } else {
+            Err(ErrorCode::DeviceRemoved)
+        }
+    }
+
+    /// Runs `f` in a transaction of the store.
+    fn atomically<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, ErrorCode>,
+    ) -> Result<T, ErrorCode> {
+        self.store.begin().map_err(store)?;
+        let result = f(self);
+        let result = match result {
+            Ok(value) => self.store.commit().map(|()| value).map_err(store),
+            Err(code) => Err(code),
+        };
+        if result.is_err() {
+            self.store.rollback();
+        }
+        result
+    }
+}
+
+fn store<E: std::fmt::Debug>(_: E) -> ErrorCode {
+    ErrorCode::Internal
+}

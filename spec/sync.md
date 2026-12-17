@@ -684,6 +684,7 @@ These limits stop memory exhaustion and abuse. A relay MAY set lower ones for up
 | Entries in one `appendEntries` | 64, each at most 64 KiB; grants at most 256 |
 | `heads` and `want` in `fetchEntries` | 64 each |
 | Sync ids in one `login` | 1 for a device; 256 for the identity |
+| Sync ids in one `getHeads` | 256 |
 | A report | 64 KiB |
 | A snapshot header | 64 KiB; a device refuses a larger one with `tooLarge` |
 | A mailbox slot | 16 KiB; 10 minutes |

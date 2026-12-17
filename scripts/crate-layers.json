@@ -4,6 +4,6 @@
     { "name": "core", "crates": ["cairndb-core"] },
     { "name": "add-ons", "ordered": true, "crates": ["cairndb-crypto", "cairndb-sync"] },
     { "name": "facade", "crates": ["cairndb"] },
-    { "name": "bindings and the relay's server", "crates": ["cairndb-wasm"] }
+    { "name": "bindings and the relay's server", "crates": ["cairndb-wasm", "cairndb-relay"] }
   ]
 }

@@ -1,0 +1,41 @@
+//! CairnDB's relay (`spec/sync.md` sections 4 to 14), as a state machine with no input or
+//! output of its own: the server that moves the bytes tells [`Relay`] of each connection,
+//! message and tick of time, and carries out the [`Output`]s it returns. The relay sees only
+//! the device list, the clear headers and sealed bytes, never a key.
+//!
+//! - `relay`: [`Relay`], connections (12.2), each request run in one transaction of the store,
+//!   `heads` pushes at most once a second, `goodbye` and closing.
+//! - `login`: challenges, logins of devices and of the identity (7.1), `findDatabases`.
+//! - `database`: creating a database (7.2), the device list's entries and grants with the
+//!   checks of 6.2 and 6.7 (devices removed since, the race window, the entry limits),
+//!   `fetchEntries` and `fetchGrants`.
+//! - `batches`: `putBatches` with the results of 10.2, `fetchBatches`, `heads`.
+//! - `reports`, `snapshots`: `putReport` and `fetchReports` (8.1), `putSnapshot` and
+//!   `fetchSnapshot` (8.4).
+//! - `blobs`: blob uploads, downloads and `DELETE` (4.1).
+//! - `mailbox`: the pairing mailbox (9.4).
+//! - `limits`: rate limits per address and per device (14).
+//! - `access`: the app's access hook and admission policy, open by default.
+//! - `settings`: the operator's settings.
+//! - `store` and `memory`: [`RelayStore`], what the relay keeps (10.1), and [`MemoryStore`].
+
+mod access;
+mod batches;
+mod blobs;
+mod database;
+mod limits;
+mod login;
+mod mailbox;
+mod memory;
+mod relay;
+mod reports;
+mod settings;
+mod snapshots;
+mod store;
+
+pub use access::{Access, Closed, Open};
+pub use blobs::BlobUpload;
+pub use memory::MemoryStore;
+pub use relay::{ConnectionId, Output, Relay};
+pub use settings::Settings;
+pub use store::{BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry};

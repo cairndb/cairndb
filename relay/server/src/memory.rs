@@ -1,0 +1,380 @@
+//! [`MemoryStore`]: a [`RelayStore`] in memory, for tests and trying the relay out. Nothing
+//! survives the process.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+
+use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
+
+use crate::store::{BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry};
+
+/// A relay store in memory. Its writes cannot fail, so a transaction needs no undo:
+/// [`RelayStore::rollback`] is never called on it with writes to drop.
+#[derive(Debug, Default)]
+pub struct MemoryStore {
+    databases: BTreeMap<SyncId, Database>,
+    sessions: BTreeMap<Hash, SessionRecord>,
+    mailboxes: BTreeMap<[u8; 16], Mailbox>,
+}
+
+/// A mailbox's first put and its slots' bodies.
+type Mailbox = (u64, BTreeMap<u64, Vec<u8>>);
+
+#[derive(Debug)]
+struct Database {
+    record: DatabaseRecord,
+    entries: Vec<StoredEntry>,
+    grants: Vec<(Fingerprint, Vec<u8>)>,
+    batches: BTreeMap<(DeviceId, u64), Vec<u8>>,
+    deleted: BTreeMap<DeviceId, u64>,
+    reports: BTreeMap<Fingerprint, (u64, Vec<u8>)>,
+    report_count: u64,
+    snapshot: Option<Vec<u8>>,
+    /// Headers replaced, with when.
+    replaced: Vec<(u64, Vec<u8>)>,
+    blobs: BTreeMap<Hash, (BlobInfo, Vec<u8>)>,
+}
+
+impl MemoryStore {
+    /// An empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn db(&self, sync_id: &SyncId) -> Option<&Database> {
+        self.databases.get(sync_id)
+    }
+
+    fn db_mut(&mut self, sync_id: &SyncId) -> &mut Database {
+        self.databases
+            .get_mut(sync_id)
+            .expect("the relay writes only to a database it holds")
+    }
+}
+
+impl RelayStore for MemoryStore {
+    type Error = Infallible;
+
+    fn begin(&mut self) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn rollback(&mut self) {}
+
+    fn database(&self, sync_id: &SyncId) -> Result<Option<DatabaseRecord>, Infallible> {
+        Ok(self.db(sync_id).map(|db| db.record.clone()))
+    }
+
+    fn databases_of(&self, identity: &Fingerprint) -> Result<Vec<SyncId>, Infallible> {
+        Ok(self
+            .databases
+            .values()
+            .filter(|db| db.record.identity == *identity)
+            .map(|db| db.record.sync_id)
+            .collect())
+    }
+
+    fn admitted(&self, admission: &Hash) -> Result<u64, Infallible> {
+        Ok(self
+            .databases
+            .values()
+            .filter(|db| db.record.admission.as_ref() == Some(admission))
+            .count() as u64)
+    }
+
+    fn put_database(&mut self, record: DatabaseRecord) -> Result<(), Infallible> {
+        self.databases.insert(
+            record.sync_id,
+            Database {
+                record,
+                entries: Vec::new(),
+                grants: Vec::new(),
+                batches: BTreeMap::new(),
+                deleted: BTreeMap::new(),
+                reports: BTreeMap::new(),
+                report_count: 0,
+                snapshot: None,
+                replaced: Vec::new(),
+                blobs: BTreeMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    fn entries(&self, sync_id: &SyncId) -> Result<Vec<StoredEntry>, Infallible> {
+        Ok(self
+            .db(sync_id)
+            .map(|db| db.entries.clone())
+            .unwrap_or_default())
+    }
+
+    fn put_entry(&mut self, sync_id: &SyncId, entry: StoredEntry) -> Result<(), Infallible> {
+        self.db_mut(sync_id).entries.push(entry);
+        Ok(())
+    }
+
+    fn grants(
+        &self,
+        sync_id: &SyncId,
+        recipient: &Fingerprint,
+    ) -> Result<Vec<Vec<u8>>, Infallible> {
+        Ok(self
+            .db(sync_id)
+            .map(|db| {
+                db.grants
+                    .iter()
+                    .filter(|(to, _)| to == recipient)
+                    .map(|(_, grant)| grant.clone())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn put_grant(
+        &mut self,
+        sync_id: &SyncId,
+        recipient: &Fingerprint,
+        grant: &[u8],
+    ) -> Result<bool, Infallible> {
+        let db = self.db_mut(sync_id);
+        if db.grants.iter().any(|(_, held)| held == grant) {
+            return Ok(false);
+        }
+        db.grants.push((*recipient, grant.to_vec()));
+        Ok(true)
+    }
+
+    fn batch(
+        &self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+    ) -> Result<Option<Vec<u8>>, Infallible> {
+        Ok(self
+            .db(sync_id)
+            .and_then(|db| db.batches.get(&(*device_id, number)).cloned()))
+    }
+
+    fn batches_from(
+        &self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        from: u64,
+        count: usize,
+    ) -> Result<Vec<Vec<u8>>, Infallible> {
+        Ok(self
+            .db(sync_id)
+            .map(|db| {
+                db.batches
+                    .range((*device_id, from)..=(*device_id, u64::MAX))
+                    .take(count)
+                    .map(|(_, batch)| batch.clone())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn batch_heads(&self, sync_id: &SyncId) -> Result<BTreeMap<DeviceId, u64>, Infallible> {
+        let mut heads = BTreeMap::new();
+        if let Some(db) = self.db(sync_id) {
+            for (id, number) in db.batches.keys() {
+                heads.insert(*id, *number);
+            }
+        }
+        Ok(heads)
+    }
+
+    fn deleted(&self, sync_id: &SyncId) -> Result<BTreeMap<DeviceId, u64>, Infallible> {
+        Ok(self
+            .db(sync_id)
+            .map(|db| db.deleted.clone())
+            .unwrap_or_default())
+    }
+
+    fn put_batch(
+        &mut self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+        batch: &[u8],
+    ) -> Result<(), Infallible> {
+        self.db_mut(sync_id)
+            .batches
+            .insert((*device_id, number), batch.to_vec());
+        Ok(())
+    }
+
+    fn used(&self, sync_id: &SyncId) -> Result<u64, Infallible> {
+        Ok(self.db(sync_id).map_or(0, |db| {
+            let batches: usize = db.batches.values().map(Vec::len).sum();
+            let reports: usize = db.reports.values().map(|(_, r)| r.len()).sum();
+            let headers: usize = db.snapshot.iter().map(Vec::len).sum::<usize>()
+                + db.replaced.iter().map(|(_, h)| h.len()).sum::<usize>();
+            // A blob counts at its full size from its first part, so parts cannot pass the quota.
+            let blobs: u64 = db.blobs.values().map(|(info, _)| info.size).sum();
+            let grants: usize = db.grants.iter().map(|(_, g)| g.len()).sum();
+            (batches + reports + headers + grants) as u64 + blobs
+        }))
+    }
+
+    fn reports(&self, sync_id: &SyncId) -> Result<Reports, Infallible> {
+        Ok(self
+            .db(sync_id)
+            .map(|db| db.reports.clone())
+            .unwrap_or_default())
+    }
+
+    fn report_count(&self, sync_id: &SyncId) -> Result<u64, Infallible> {
+        Ok(self.db(sync_id).map_or(0, |db| db.report_count))
+    }
+
+    fn put_report(
+        &mut self,
+        sync_id: &SyncId,
+        device: &Fingerprint,
+        sequence: u64,
+        report: &[u8],
+    ) -> Result<(), Infallible> {
+        let db = self.db_mut(sync_id);
+        db.reports.insert(*device, (sequence, report.to_vec()));
+        db.report_count += 1;
+        Ok(())
+    }
+
+    fn snapshot(&self, sync_id: &SyncId) -> Result<Option<Vec<u8>>, Infallible> {
+        Ok(self.db(sync_id).and_then(|db| db.snapshot.clone()))
+    }
+
+    fn snapshot_headers(&self, sync_id: &SyncId) -> Result<Vec<Vec<u8>>, Infallible> {
+        Ok(self
+            .db(sync_id)
+            .map(|db| {
+                db.snapshot
+                    .iter()
+                    .cloned()
+                    .chain(db.replaced.iter().map(|(_, h)| h.clone()))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn set_snapshot(
+        &mut self,
+        sync_id: &SyncId,
+        header: Option<&[u8]>,
+        now: u64,
+    ) -> Result<(), Infallible> {
+        let db = self.db_mut(sync_id);
+        if let Some(old) = db.snapshot.take() {
+            db.replaced.push((now, old));
+        }
+        db.snapshot = header.map(<[u8]>::to_vec);
+        Ok(())
+    }
+
+    fn blob(&self, sync_id: &SyncId, address: &Hash) -> Result<Option<BlobInfo>, Infallible> {
+        Ok(self
+            .db(sync_id)
+            .and_then(|db| db.blobs.get(address).map(|(info, _)| info.clone())))
+    }
+
+    fn create_blob(
+        &mut self,
+        sync_id: &SyncId,
+        address: &Hash,
+        info: BlobInfo,
+    ) -> Result<(), Infallible> {
+        self.db_mut(sync_id)
+            .blobs
+            .insert(*address, (info, Vec::new()));
+        Ok(())
+    }
+
+    fn append_blob(
+        &mut self,
+        sync_id: &SyncId,
+        address: &Hash,
+        bytes: &[u8],
+    ) -> Result<(), Infallible> {
+        if let Some((info, held)) = self.db_mut(sync_id).blobs.get_mut(address) {
+            held.extend_from_slice(bytes);
+            info.stored = held.len() as u64;
+        }
+        Ok(())
+    }
+
+    fn read_blob(
+        &self,
+        sync_id: &SyncId,
+        address: &Hash,
+        start: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, Infallible> {
+        Ok(self
+            .db(sync_id)
+            .and_then(|db| db.blobs.get(address))
+            .map(|(_, bytes)| {
+                let start = usize::try_from(start)
+                    .unwrap_or(usize::MAX)
+                    .min(bytes.len());
+                let end = start.saturating_add(length).min(bytes.len());
+                bytes[start..end].to_vec()
+            })
+            .unwrap_or_default())
+    }
+
+    fn delete_blob(&mut self, sync_id: &SyncId, address: &Hash) -> Result<(), Infallible> {
+        self.db_mut(sync_id).blobs.remove(address);
+        Ok(())
+    }
+
+    fn session(&self, token_hash: &Hash) -> Result<Option<SessionRecord>, Infallible> {
+        Ok(self.sessions.get(token_hash).cloned())
+    }
+
+    fn put_session(&mut self, token_hash: &Hash, session: SessionRecord) -> Result<(), Infallible> {
+        self.sessions.insert(*token_hash, session);
+        Ok(())
+    }
+
+    fn delete_session(&mut self, token_hash: &Hash) -> Result<(), Infallible> {
+        self.sessions.remove(token_hash);
+        Ok(())
+    }
+
+    fn mailbox_created(&self, mailbox: &[u8; 16]) -> Result<Option<u64>, Infallible> {
+        Ok(self.mailboxes.get(mailbox).map(|(created, _)| *created))
+    }
+
+    fn mailbox_slot(&self, mailbox: &[u8; 16], slot: u64) -> Result<Option<Vec<u8>>, Infallible> {
+        Ok(self
+            .mailboxes
+            .get(mailbox)
+            .and_then(|(_, slots)| slots.get(&slot).cloned()))
+    }
+
+    fn put_mailbox_slot(
+        &mut self,
+        mailbox: &[u8; 16],
+        slot: u64,
+        body: &[u8],
+        now: u64,
+    ) -> Result<(), Infallible> {
+        self.mailboxes
+            .entry(*mailbox)
+            .or_insert_with(|| (now, BTreeMap::new()))
+            .1
+            .insert(slot, body.to_vec());
+        Ok(())
+    }
+
+    fn delete_mailboxes_until(&mut self, time: u64) -> Result<(), Infallible> {
+        self.mailboxes.retain(|_, (created, _)| *created > time);
+        Ok(())
+    }
+}

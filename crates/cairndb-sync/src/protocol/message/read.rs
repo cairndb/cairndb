@@ -273,7 +273,9 @@ fn check_limits(body: &Body) -> Result<(), Error> {
     let too_many = |items: usize, most: usize| items > most;
     let too_large = |objects: &[Vec<u8>], most: usize| objects.iter().any(|o| o.len() > most);
     let over = match body {
-        Body::Login { sync_ids, .. } => too_many(sync_ids.len(), MAX_LOGIN_SYNC_IDS),
+        Body::Login { sync_ids, .. } | Body::GetHeads { sync_ids } => {
+            too_many(sync_ids.len(), MAX_LOGIN_SYNC_IDS)
+        }
         Body::CreateDatabase { entry, grants, .. } => {
             entry.len() > MAX_ENTRY_BYTES || too_many(grants.len(), MAX_APPEND_GRANTS)
         }

@@ -16,10 +16,12 @@ zeroize.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
 
-# The core, for the property test that batches carry real transactions between databases. Not
-# in WebAssembly: the test opens databases on the native platform.
+# The core, for the property test that batches carry real transactions between databases, and
+# the relay's logic, which the protocol test's devices sync through. Not in WebAssembly: the tests
+# open databases on the native platform.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 cairndb-core = { workspace = true, features = ["test-platform"] }
+cairndb-relay.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 wasm-bindgen-test.workspace = true
