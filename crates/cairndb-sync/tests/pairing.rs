@@ -24,7 +24,7 @@ use cairndb_sync::pairing::{
 use cairndb_sync::protocol::{
     Action, Body, CodeInput, CodeKind, Connection, DatabaseSync, ErrorCode, Event, Message,
     NewDatabase, Outcome, PairingCode, PairingError, PairingId, PairingUpdate, State, Stored,
-    SyncOptions, Value,
+    SyncOptions, SyncState, Value,
 };
 use cairndb_sync::{Error, SendError};
 
@@ -117,7 +117,6 @@ impl Net {
                 epoch_key: Key::from_bytes([1; 32]),
                 admission: None,
             },
-            options,
             &random,
         )
         .unwrap();
@@ -271,28 +270,21 @@ impl Net {
             version_vector: BTreeMap::new(),
             chains: Vec::new(),
             unacknowledged: Vec::new(),
-            created: kept.created,
-            admission: None,
-            target: None,
-            added_by: None,
-            added_before: None,
-            paired_adds,
-            outbox_entries,
-            outbox_grants,
+            state: SyncState {
+                created: kept.created,
+                paired_adds,
+                outbox_entries,
+                outbox_grants,
+                ..SyncState::default()
+            },
             report_sequence: kept.report_sequence,
             reports: kept.reports.clone(),
             previous_device: None,
-            leaving: false,
-            new_keys_needed: None,
-            earlier_keys: Vec::new(),
-            sealing_held: None,
             snapshots: Vec::new(),
-            started_from: None,
-            compacted: BTreeMap::new(),
         };
         self.kept = kept;
         self.machines[E] = Connection::new(ORIGIN, SyncOptions::default()).unwrap();
-        self.machines[E].add(DatabaseSync::resume(stored, SyncOptions::default()).unwrap());
+        self.machines[E].add(DatabaseSync::resume(stored).unwrap());
         self.handle(E, Event::Start);
         let held = Event::CoreState {
             sync_id: SYNC_ID,
@@ -963,4 +955,84 @@ fn a_mailbox_body_over_16_kib_is_refused() {
     };
     assert!(message(limit).is_ok());
     assert_eq!(message(limit + 1).unwrap_err(), Error::TooLarge);
+}
+
+/// The mailbox requests in `at`'s outgoing queue, not delivered yet.
+fn mailbox_requests(net: &Net, at: usize) -> usize {
+    net.up[at]
+        .iter()
+        .filter(|bytes| {
+            let body = Message::decode(bytes).unwrap().body;
+            matches!(body, Body::MailboxGet { .. } | Body::MailboxPut { .. })
+        })
+        .count()
+}
+
+/// A pairing cancelled while its request is in flight: the reply that comes after is ignored,
+/// and nothing more is asked. On E, a code cancelled before N reads it meets no one; on N, a
+/// put cancelled on its way still reaches the relay, but N never goes on.
+#[test]
+fn a_cancel_while_a_request_is_in_flight() {
+    let mut net = Net::new(21);
+    let (on_e, code) = net.start(CodeKind::Scanned);
+    assert_eq!(mailbox_requests(&net, E), 1, "E reads slot 1");
+    assert_eq!(net.machines[E].cancel_pairing(on_e), Ok(None));
+    let on_n = net.read(N, &code);
+    assert_eq!(mailbox_requests(&net, N), 1, "N puts slot 1");
+    assert_eq!(net.machines[N].cancel_pairing(on_n), Ok(None));
+    net.run(30_000);
+    assert_eq!(net.updates(E, on_e), Vec::<&PairingUpdate>::new());
+    assert_eq!(net.updates(N, on_n), Vec::<&PairingUpdate>::new());
+    for at in [E, N] {
+        assert_eq!(mailbox_requests(&net, at), 0, "{at} asks nothing more");
+    }
+    assert!(
+        net.machines[N].status(&SYNC_ID).is_none(),
+        "N does not join"
+    );
+    assert_eq!(net.devices(), 1);
+    // The connections still work: a new pairing goes through.
+    let (on_e, code) = net.start(CodeKind::Scanned);
+    let on_n = net.read(N, &code);
+    net.run(5_000);
+    assert_eq!(net.updates(E, on_e).len(), 1, "N asks to join");
+    net.confirm(E, on_e);
+    net.run(10_000);
+    assert!(matches!(
+        net.updates(N, on_n)[..],
+        [PairingUpdate::Joining { .. }]
+    ));
+}
+
+/// With more pairings than the 32 requests a connection may have waiting, the others wait for
+/// room, and the replies that free it send them: every pairing goes on.
+#[test]
+fn pairings_wait_for_room_among_the_32_requests() {
+    let mut net = Net::new(22);
+    let codes: Vec<(PairingId, PairingCode)> =
+        (0..40).map(|_| net.start(CodeKind::Scanned)).collect();
+    assert_eq!(
+        mailbox_requests(&net, E),
+        32,
+        "no more than 32 requests wait for replies"
+    );
+    assert!(
+        net.machines[E].wakes_at().is_some(),
+        "the connection's own timers still run"
+    );
+    net.run(5_000);
+    // The last pairing started read its slot too: N reads its code and asks to join.
+    let (on_e, code) = &codes[39];
+    let on_n = net.read(N, code);
+    net.run(10_000);
+    assert_eq!(net.updates(E, *on_e).len(), 1, "N asks to join");
+    net.confirm(E, *on_e);
+    net.run(10_000);
+    assert!(matches!(
+        net.updates(N, on_n)[..],
+        [PairingUpdate::Joining { .. }]
+    ));
+    for (other, _) in &codes[..39] {
+        assert_eq!(net.updates(E, *other), Vec::<&PairingUpdate>::new());
+    }
 }

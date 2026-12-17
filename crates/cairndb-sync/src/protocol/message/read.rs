@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::{Body, DatabaseHeads, MAX_MESSAGE_BYTES, Message, Outcome, Value};
 use crate::batch::MAX_SEALED_BATCH_BYTES;
-use crate::cbor::Item;
+use crate::cbor::Reader;
 use crate::device_list::MAX_ENTRY_BYTES;
 use crate::error::Error;
 use crate::protocol::codes::{ErrorCode, ValueKind};
@@ -23,32 +23,45 @@ pub const MAX_FETCH_HASHES: usize = 64;
 pub const MAX_PUT_BATCHES: usize = 256;
 /// The largest `maxBytes` of `fetchBatches`: 4 MiB (section 14).
 pub const MAX_FETCH_BYTES: u64 = 4 << 20;
-/// The largest mailbox body: 16 KiB (section 14).
-pub const MAX_MAILBOX_BYTES: usize = 16 << 10;
+/// The largest mailbox body: 16 KiB (section 14), as the pairing slots define it.
+pub use crate::pairing::MAX_MAILBOX_BYTES;
 
 impl Message {
     /// Reads a message, refusing any other form.
     ///
+    /// The message is read field by field into its [`Body`], with no tree of its items in
+    /// between, and what the body takes in memory is counted as it is read: a message never
+    /// takes more than 4 bytes for each of its own, plus 256 KiB, however its items are made
+    /// up. Each piece of memory set aside is counted with what the allocator adds to it: its
+    /// size rounded up to 16 bytes, and 16 more.
+    ///
     /// # Errors
     ///
-    /// [`Error::TooLarge`] when the message is over 6 MiB (checked before it is read) or
-    /// carries more, or larger, items than section 14 allows; [`Error::Malformed`] when it is
-    /// not one item of sync's deterministic CBOR, its type is unknown, it has another number of
-    /// fields than its type, a field is of the wrong kind or length, a list the spec calls
-    /// sorted is not, its request id is 0 where a request id is needed or above 2³² − 1, or an
-    /// error's value is not of the kind its code carries.
+    /// [`Error::TooLarge`] when the message is over 6 MiB (checked before it is read), carries
+    /// more, or larger, items than section 14 allows, or would take more memory than that;
+    /// [`Error::Malformed`] when it is not one item of sync's deterministic CBOR, its type is
+    /// unknown, it has another number of fields than its type, a field is of the wrong kind or
+    /// length, a list the spec calls sorted is not, its request id is 0 where a request id is
+    /// needed or above 2³² − 1, or an error's value is not of the kind its code carries.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() > MAX_MESSAGE_BYTES {
             return Err(Error::TooLarge);
         }
-        let Ok(Item::Array(items)) = Item::decode(bytes) else {
-            return Err(Error::Malformed);
+        let mut f = Fields {
+            reader: Reader::new(bytes),
+            memory: MEMORY_PER_BYTE
+                .saturating_mul(bytes.len())
+                .saturating_add(MEMORY_SLACK),
         };
-        let mut items = items.into_iter();
-        let type_number = uint(items.next())?;
-        let request_id = u32::try_from(uint(items.next())?).map_err(|_| Error::Malformed)?;
-        let fields: Vec<Item> = items.collect();
-        let body = body(type_number, fields)?;
+        let items = f.reader.array()?;
+        let type_number = f.uint()?;
+        let request_id = u32::try_from(f.uint()?).map_err(|_| Error::Malformed)?;
+        let body = body(
+            type_number,
+            items.checked_sub(2).ok_or(Error::Malformed)?,
+            &mut f,
+        )?;
+        f.reader.finish()?;
         // Requests and their replies carry an id from 1; only pushes, and an error the relay
         // sends about a message it could not read, carry 0.
         let may_be_zero = matches!(
@@ -63,10 +76,52 @@ impl Message {
     }
 }
 
-/// Reads the fields of a message of type `type_number`.
+/// The memory a message read may take for each of its bytes, beyond [`MEMORY_SLACK`]: the
+/// values of its body, counted as their sizes in memory and the bytes they hold. A message of
+/// many tiny items (empty byte strings in a list, say) is refused with `tooLarge` instead of
+/// taking many times its size. Real messages take less: at most about 3.4 bytes for each of
+/// theirs, for a vector of small numbers.
+const MEMORY_PER_BYTE: usize = 4;
+
+/// The memory a message read may take whatever its size: room for the small fixed parts of
+/// real replies (a `heads` for 256 databases, the results of 256 batches).
+const MEMORY_SLACK: usize = 256 << 10;
+
+/// What the allocator adds to each piece of memory set aside, beyond its size rounded up to
+/// [`HEAP_ROUNDING`]: about what common allocators keep beside a small block.
+const HEAP_OVERHEAD: usize = 16;
+
+/// What the allocator rounds each piece of memory up to.
+const HEAP_ROUNDING: usize = 16;
+
+/// What a piece of `size` bytes set aside takes, with what the allocator adds (none for an
+/// empty one, which sets nothing aside).
+fn heap_block(size: usize) -> usize {
+    if size == 0 {
+        0
+    } else {
+        size.next_multiple_of(HEAP_ROUNDING)
+            .saturating_add(HEAP_OVERHEAD)
+    }
+}
+
+/// What a pair of a vector takes in its tree: 24 bytes, and the nodes' room left empty (a tree
+/// built in order takes about 49 bytes a pair).
+const VECTOR_PAIR_MEMORY: usize = 64;
+
+/// What the first node of a vector's tree takes: room for 11 pairs, whatever it holds.
+const VECTOR_NODE_MEMORY: usize = 280;
+
+/// The fields of a message as they are read, and the memory still allowed for their values.
+struct Fields<'a> {
+    reader: Reader<'a>,
+    memory: usize,
+}
+
+/// Reads the `count` fields of a message of type `type_number`.
 #[allow(clippy::too_many_lines)] // one arm per message type of 5.2
-fn body(type_number: u64, fields: Vec<Item>) -> Result<Body, Error> {
-    let count = match type_number {
+fn body(type_number: u64, count: usize, f: &mut Fields<'_>) -> Result<Body, Error> {
+    let expected = match type_number {
         2 | 5 | 60 | 61 | 98 => 0,
         6 | 12 | 24 | 25 | 31 | 41 | 52 => 1,
         1 | 15 | 20 | 30 | 32 | 40 | 42 | 51 | 70 | 99 => 2,
@@ -75,21 +130,19 @@ fn body(type_number: u64, fields: Vec<Item>) -> Result<Body, Error> {
         3 => 5,
         _ => return Err(Error::Malformed),
     };
-    if fields.len() != count {
+    if count != expected {
         return Err(Error::Malformed);
     }
-    let mut f = fields.into_iter();
-    let mut next = move || f.next();
     Ok(match type_number {
         1 => Body::Challenge {
-            version: uint(next())?,
-            nonce: fixed(next())?,
+            version: f.uint()?,
+            nonce: f.fixed()?,
         },
         2 => Body::GetChallenge,
         3 => {
-            let client_nonce = fixed(next())?;
-            let signer = fixed(next())?;
-            let sync_ids: Vec<[u8; 16]> = fixed_list(next())?;
+            let client_nonce = f.fixed()?;
+            let signer = f.fixed()?;
+            let sync_ids: Vec<[u8; 16]> = f.list(Fields::fixed)?;
             if !sync_ids.is_sorted_by(|a, b| a < b) {
                 return Err(Error::Malformed);
             }
@@ -97,124 +150,118 @@ fn body(type_number: u64, fields: Vec<Item>) -> Result<Body, Error> {
                 client_nonce,
                 signer,
                 sync_ids,
-                suite: uint(next())?,
-                signature: bytes(next())?,
+                suite: f.uint()?,
+                signature: f.bytes()?,
             }
         }
         4 => Body::LoginResult {
-            token: fixed(next())?,
-            expires: uint(next())?,
-            results: vector(next())?,
+            token: f.fixed()?,
+            expires: f.uint()?,
+            results: f.vector()?,
         },
         5 => Body::FindDatabases,
         6 => Body::Databases {
-            sync_ids: fixed_list(next())?,
+            sync_ids: f.list(Fields::fixed)?,
         },
         10 => Body::CreateDatabase {
-            sync_id: fixed(next())?,
-            entry: bytes(next())?,
-            grants: bytes_list(next())?,
-            admission: nullable(next(), bytes)?,
+            sync_id: f.fixed()?,
+            entry: f.bytes()?,
+            grants: f.list(Fields::bytes)?,
+            admission: f.nullable(Fields::bytes)?,
         },
         11 => Body::AppendEntries {
-            sync_id: fixed(next())?,
-            entries: bytes_list(next())?,
-            grants: bytes_list(next())?,
+            sync_id: f.fixed()?,
+            entries: f.list(Fields::bytes)?,
+            grants: f.list(Fields::bytes)?,
         },
         12 => Body::Results {
-            results: array(next())?
-                .into_iter()
-                .map(outcome)
-                .collect::<Result<_, _>>()?,
+            results: f.list(Fields::outcome)?,
         },
         13 => Body::FetchEntries {
-            sync_id: fixed(next())?,
-            heads: fixed_list(next())?,
-            want: fixed_list(next())?,
+            sync_id: f.fixed()?,
+            heads: f.list(Fields::fixed)?,
+            want: f.list(Fields::fixed)?,
         },
         14 => Body::Entries {
-            sync_id: fixed(next())?,
-            entries: bytes_list(next())?,
-            more: boolean(next())?,
+            sync_id: f.fixed()?,
+            entries: f.list(Fields::bytes)?,
+            more: f.boolean()?,
         },
         15 => Body::FetchGrants {
-            sync_id: fixed(next())?,
-            have: fixed_list(next())?,
+            sync_id: f.fixed()?,
+            have: f.list(Fields::fixed)?,
         },
         16 => Body::Grants {
-            sync_id: fixed(next())?,
-            grants: bytes_list(next())?,
-            more: boolean(next())?,
+            sync_id: f.fixed()?,
+            grants: f.list(Fields::bytes)?,
+            more: f.boolean()?,
         },
         20 => Body::PutBatches {
-            sync_id: fixed(next())?,
-            batches: bytes_list(next())?,
+            sync_id: f.fixed()?,
+            batches: f.list(Fields::bytes)?,
         },
         22 => Body::FetchBatches {
-            sync_id: fixed(next())?,
-            since: vector(next())?,
-            max_bytes: uint(next())?,
+            sync_id: f.fixed()?,
+            since: f.vector()?,
+            max_bytes: f.uint()?,
         },
         23 => Body::Batches {
-            sync_id: fixed(next())?,
-            batches: bytes_list(next())?,
-            more: boolean(next())?,
+            sync_id: f.fixed()?,
+            batches: f.list(Fields::bytes)?,
+            more: f.boolean()?,
         },
         24 => Body::GetHeads {
-            sync_ids: fixed_list(next())?,
+            sync_ids: f.list(Fields::fixed)?,
         },
         25 => Body::Heads {
-            databases: array(next())?
-                .into_iter()
-                .map(database_heads)
-                .collect::<Result<_, _>>()?,
+            databases: f.list(Fields::database_heads)?,
         },
         30 => Body::PutReport {
-            sync_id: fixed(next())?,
-            report: bytes(next())?,
+            sync_id: f.fixed()?,
+            report: f.bytes()?,
         },
         31 => Body::FetchReports {
-            sync_id: fixed(next())?,
+            sync_id: f.fixed()?,
         },
         32 => Body::Reports {
-            sync_id: fixed(next())?,
-            reports: bytes_list(next())?,
+            sync_id: f.fixed()?,
+            reports: f.list(Fields::bytes)?,
         },
         40 => Body::PutSnapshot {
-            sync_id: fixed(next())?,
-            header: bytes(next())?,
+            sync_id: f.fixed()?,
+            header: f.bytes()?,
         },
         41 => Body::FetchSnapshot {
-            sync_id: fixed(next())?,
+            sync_id: f.fixed()?,
         },
         42 => Body::Snapshot {
-            sync_id: fixed(next())?,
-            header: nullable(next(), bytes)?,
+            sync_id: f.fixed()?,
+            header: f.nullable(Fields::bytes)?,
         },
         50 => Body::MailboxPut {
-            mailbox: fixed(next())?,
-            slot: uint(next())?,
-            body: bytes(next())?,
+            mailbox: f.fixed()?,
+            slot: f.uint()?,
+            body: f.bytes()?,
         },
         51 => Body::MailboxGet {
-            mailbox: fixed(next())?,
-            slot: uint(next())?,
+            mailbox: f.fixed()?,
+            slot: f.uint()?,
         },
         52 => Body::MailboxBody {
-            body: nullable(next(), bytes)?,
+            body: f.nullable(Fields::bytes)?,
         },
         60 => Body::Ping,
         61 => Body::Pong,
         70 => Body::Goodbye {
-            code: uint(next())?,
-            retry_after: uint(next())?,
+            code: f.uint()?,
+            retry_after: f.uint()?,
         },
         98 => Body::Ok,
         99 => {
-            let code = uint(next())?;
+            let code = f.uint()?;
             Body::Error {
                 code,
-                value: value(code, next())?,
+                value: f.value(code)?,
             }
         }
         _ => unreachable!("every type with a field count is read"),
@@ -256,112 +303,137 @@ fn check_limits(body: &Body) -> Result<(), Error> {
     if over { Err(Error::TooLarge) } else { Ok(()) }
 }
 
-/// An item of `results`: `[code, value]`.
-fn outcome(item: Item) -> Result<Outcome, Error> {
-    let mut pair = array(Some(item))?.into_iter();
-    let (Some(code), Some(value_item), None) = (pair.next(), pair.next(), pair.next()) else {
-        return Err(Error::Malformed);
-    };
-    let code = uint(Some(code))?;
-    let value = if code == 0 {
-        Value::Uint(uint(Some(value_item))?)
-    } else {
-        value(code, Some(value_item))?
-    };
-    Ok(Outcome { code, value })
-}
-
-/// The value of an error code: of the kind its row in section 13 gives, or, for a code this
-/// version does not know, any of the three kinds.
-fn value(code: u64, item: Option<Item>) -> Result<Value, Error> {
-    let item = item.ok_or(Error::Malformed)?;
-    let kind = ErrorCode::from_code(code).map(ErrorCode::value_kind);
-    match (kind, item) {
-        (Some(ValueKind::Null | ValueKind::Bytes16OrNull) | None, Item::Null) => Ok(Value::Null),
-        (Some(ValueKind::Uint) | None, Item::Unsigned(n)) => Ok(Value::Uint(n)),
-        (None, Item::Bytes(b)) => Ok(Value::Bytes(b)),
-        (Some(ValueKind::Bytes32), Item::Bytes(b)) if b.len() == 32 => Ok(Value::Bytes(b)),
-        (Some(ValueKind::Bytes16OrNull), Item::Bytes(b)) if b.len() == 16 => Ok(Value::Bytes(b)),
-        _ => Err(Error::Malformed),
+impl Fields<'_> {
+    /// Counts `bytes` of memory against what the message may take.
+    fn spend(&mut self, bytes: usize) -> Result<(), Error> {
+        self.memory = self.memory.checked_sub(bytes).ok_or(Error::TooLarge)?;
+        Ok(())
     }
-}
 
-/// One database in `heads`: `[syncId, batchHeads, entryHeads, reports, snapshot]`.
-fn database_heads(item: Item) -> Result<DatabaseHeads, Error> {
-    let items = array(Some(item))?;
-    if items.len() != 5 {
-        return Err(Error::Malformed);
+    fn uint(&mut self) -> Result<u64, Error> {
+        Ok(self.reader.unsigned()?)
     }
-    let mut f = items.into_iter();
-    Ok(DatabaseHeads {
-        sync_id: fixed(f.next())?,
-        batch_heads: vector(f.next())?,
-        entry_heads: fixed_list(f.next())?,
-        reports: uint(f.next())?,
-        snapshot: nullable(f.next(), fixed)?,
-    })
-}
 
-#[allow(clippy::needless_pass_by_value)] // read like the other fields, from `next()`
-fn uint(item: Option<Item>) -> Result<u64, Error> {
-    match item {
-        Some(Item::Unsigned(n)) => Ok(n),
-        _ => Err(Error::Malformed),
+    fn boolean(&mut self) -> Result<bool, Error> {
+        Ok(self.reader.boolean()?)
     }
-}
 
-#[allow(clippy::needless_pass_by_value)] // read like the other fields, from `next()`
-fn boolean(item: Option<Item>) -> Result<bool, Error> {
-    match item {
-        Some(Item::Bool(b)) => Ok(b),
-        _ => Err(Error::Malformed),
+    fn bytes(&mut self) -> Result<Vec<u8>, Error> {
+        let bytes = self.reader.bytes()?;
+        self.spend(heap_block(bytes.len()))?;
+        Ok(bytes.to_vec())
     }
-}
 
-fn bytes(item: Option<Item>) -> Result<Vec<u8>, Error> {
-    match item {
-        Some(Item::Bytes(b)) => Ok(b),
-        _ => Err(Error::Malformed),
+    /// A byte string of exactly `N` bytes.
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        self.reader
+            .bytes()?
+            .try_into()
+            .map_err(|_| Error::Malformed)
     }
-}
 
-/// A byte string of exactly `N` bytes.
-fn fixed<const N: usize>(item: Option<Item>) -> Result<[u8; N], Error> {
-    bytes(item)?.try_into().map_err(|_| Error::Malformed)
-}
-
-fn array(item: Option<Item>) -> Result<Vec<Item>, Error> {
-    match item {
-        Some(Item::Array(items)) => Ok(items),
-        _ => Err(Error::Malformed),
+    /// An array whose items `read` reads. The memory of the items themselves is counted
+    /// before any is read, so the list is set aside at its exact size.
+    fn list<T>(&mut self, read: impl Fn(&mut Self) -> Result<T, Error>) -> Result<Vec<T>, Error> {
+        let n = self.reader.array()?;
+        self.spend(heap_block(n.saturating_mul(size_of::<T>())))?;
+        let mut items = Vec::with_capacity(n);
+        for _ in 0..n {
+            items.push(read(self)?);
+        }
+        Ok(items)
     }
-}
 
-fn bytes_list(item: Option<Item>) -> Result<Vec<Vec<u8>>, Error> {
-    array(item)?.into_iter().map(|i| bytes(Some(i))).collect()
-}
+    /// A map from 16-byte ids to unsigned integers, its keys in increasing order with no
+    /// repeat (the order of their encodings, as they all have one length).
+    fn vector(&mut self) -> Result<BTreeMap<[u8; 16], u64>, Error> {
+        let n = self.reader.map()?;
+        // A tree of one pair already sets aside a whole node.
+        let first_node = if n == 0 {
+            0
+        } else {
+            heap_block(VECTOR_NODE_MEMORY)
+        };
+        self.spend(
+            n.saturating_mul(VECTOR_PAIR_MEMORY)
+                .saturating_add(first_node),
+        )?;
+        let mut vector = BTreeMap::new();
+        let mut previous: Option<[u8; 16]> = None;
+        for _ in 0..n {
+            let key: [u8; 16] = self.fixed()?;
+            if previous.is_some_and(|previous| previous >= key) {
+                return Err(Error::Malformed);
+            }
+            previous = Some(key);
+            vector.insert(key, self.uint()?);
+        }
+        Ok(vector)
+    }
 
-fn fixed_list<const N: usize>(item: Option<Item>) -> Result<Vec<[u8; N]>, Error> {
-    array(item)?.into_iter().map(|i| fixed(Some(i))).collect()
-}
+    fn nullable<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        if self.reader.null() {
+            Ok(None)
+        } else {
+            read(self).map(Some)
+        }
+    }
 
-/// A map from 16-byte ids to unsigned integers (keys in order, as the reader checked).
-fn vector(item: Option<Item>) -> Result<BTreeMap<[u8; 16], u64>, Error> {
-    let Some(Item::Map(pairs)) = item else {
-        return Err(Error::Malformed);
-    };
-    pairs
-        .into_iter()
-        .map(|(key, value)| Ok((fixed(Some(key))?, uint(Some(value))?)))
-        .collect()
-}
+    /// An item of `results`: `[code, value]`.
+    fn outcome(&mut self) -> Result<Outcome, Error> {
+        if self.reader.array()? != 2 {
+            return Err(Error::Malformed);
+        }
+        let code = self.uint()?;
+        let value = if code == 0 {
+            Value::Uint(self.uint()?)
+        } else {
+            self.value(code)?
+        };
+        Ok(Outcome { code, value })
+    }
 
-fn nullable<T>(
-    item: Option<Item>,
-    read: impl FnOnce(Option<Item>) -> Result<T, Error>,
-) -> Result<Option<T>, Error> {
-    match item {
-        Some(Item::Null) => Ok(None),
-        other => read(other).map(Some),
+    /// The value of an error code: of the kind its row in section 13 gives, or, for a code
+    /// this version does not know, any of the three kinds.
+    fn value(&mut self, code: u64) -> Result<Value, Error> {
+        let kind = ErrorCode::from_code(code).map(ErrorCode::value_kind);
+        if self.reader.null() {
+            return match kind {
+                Some(ValueKind::Null | ValueKind::Bytes16OrNull) | None => Ok(Value::Null),
+                _ => Err(Error::Malformed),
+            };
+        }
+        match (kind, self.reader.peek_major()) {
+            (Some(ValueKind::Uint) | None, Some(0)) => Ok(Value::Uint(self.uint()?)),
+            (None, Some(2)) => Ok(Value::Bytes(self.bytes()?)),
+            (Some(ValueKind::Bytes32), Some(2)) => {
+                let bytes: [u8; 32] = self.fixed()?;
+                self.spend(heap_block(bytes.len()))?;
+                Ok(Value::Bytes(bytes.to_vec()))
+            }
+            (Some(ValueKind::Bytes16OrNull), Some(2)) => {
+                let bytes: [u8; 16] = self.fixed()?;
+                self.spend(heap_block(bytes.len()))?;
+                Ok(Value::Bytes(bytes.to_vec()))
+            }
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    /// One database in `heads`: `[syncId, batchHeads, entryHeads, reports, snapshot]`.
+    fn database_heads(&mut self) -> Result<DatabaseHeads, Error> {
+        if self.reader.array()? != 5 {
+            return Err(Error::Malformed);
+        }
+        Ok(DatabaseHeads {
+            sync_id: self.fixed()?,
+            batch_heads: self.vector()?,
+            entry_heads: self.list(Fields::fixed)?,
+            reports: self.uint()?,
+            snapshot: self.nullable(Fields::fixed)?,
+        })
     }
 }

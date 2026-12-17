@@ -295,6 +295,23 @@ impl DatabaseSync {
                 if !self.follows_start(device_id, number, &taken.link) {
                     return Taking::Refused;
                 }
+                if let Some((hash, shown)) = self.refetched.get_mut(&(device_id, number)) {
+                    if *hash != taken.link.hash {
+                        // Not the batch stored before: a second one signed at that number.
+                        if !*shown {
+                            *shown = true;
+                            out.push(Action::StoreProof {
+                                sync_id: self.sync_id,
+                                device_id,
+                                number,
+                                object,
+                            });
+                            self.notice(Notice::Equivocation { device_id, number });
+                        }
+                        return Taking::Refused;
+                    }
+                    self.refetched.remove(&(device_id, number));
+                }
                 self.reports.wanted = true;
                 let size = (taken.batch.transactions().len(), object.len());
                 self.snapshot_sizes(device_id, number, size.0, size.1);
@@ -387,6 +404,8 @@ impl DatabaseSync {
             match self.held.get(&(device_id, below)) {
                 Some(link) if link.quarantined && link.hash == named => {
                     named = link.previous;
+                    self.refetched
+                        .insert((device_id, below), (link.hash, false));
                     self.held.remove(&(device_id, below));
                     self.done.remove(&(device_id, below));
                     lowest = Some(below);
@@ -742,7 +761,9 @@ impl DatabaseSync {
                 batch
             } else if let Some(batch) = stalled.or(any) {
                 self.pending.remove(&batch);
-                self.held.remove(&batch);
+                if let Some(link) = self.held.remove(&batch) {
+                    self.refetched.insert(batch, (link.hash, false));
+                }
                 batch
             } else {
                 break;
@@ -795,7 +816,8 @@ mod tests {
             added_by: None,
             added_before: None,
         };
-        let mut sync = DatabaseSync::join(joining, options).unwrap();
+        let mut sync = DatabaseSync::join(joining);
+        sync.use_options(options);
         for number in 1..=4 {
             let transaction = PendingTransaction {
                 bytes: vec![0; MIN_CATCH_UP_MEMORY / 4],

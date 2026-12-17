@@ -15,7 +15,7 @@ use super::database::{DatabaseSync, Joining, Requested};
 use super::events::{Action, Event, Failed};
 use super::login::login;
 use super::message::{Body, Message, Value};
-use super::options::{MAX_RETRY_WAIT, SyncOptions, When};
+use super::options::{MAX_RETRY_WAIT, MIN_RETRY, SyncOptions, When};
 use super::pairing::{
     CodeInput, CodeKind, Confirmed, PairingCode, PairingError, PairingId, PairingUpdate, Pairings,
     Replied,
@@ -135,9 +135,10 @@ impl Connection {
         })
     }
 
-    /// Adds a database to sync on this connection. It logs in (or is created) at the next
-    /// chance.
-    pub fn add(&mut self, database: DatabaseSync) {
+    /// Adds a database to sync on this connection, with the connection's options. It logs in
+    /// (or is created) at the next chance.
+    pub fn add(&mut self, mut database: DatabaseSync) {
+        database.use_options(self.options);
         self.databases.insert(database.sync_id(), database);
     }
 
@@ -205,7 +206,11 @@ impl Connection {
             }
             Phase::Off | Phase::Connecting => Vec::new(),
         };
-        let databases = self.databases.values().filter_map(DatabaseSync::wakes_at);
+        let connected = self.phase == Phase::Open;
+        let databases = self
+            .databases
+            .values()
+            .filter_map(|db| db.wakes_at(connected));
         // With no room for a request, the reply that frees one wakes the pairings.
         let room = self.requests.len() < MAX_WAITING_REQUESTS;
         let pairings = self.pairings.wakes_at(self.phase == Phase::Open && room);
@@ -281,7 +286,7 @@ impl Connection {
     /// another device rotates. This device's earlier keys
     /// ([`DeviceStatus::earlier_keys_of_this_device`](super::DeviceStatus::earlier_keys_of_this_device))
     /// are not removed with it: another copy may use them, and the app removes them if the
-    /// person says so. The caller sets [`Stored::leaving`](super::Stored::leaving) so
+    /// person says so. The caller sets [`SyncState::leaving`](super::SyncState::leaving) so
     /// that a restart before then still leaves. A database that left does not log in again to
     /// learn of a reset, until a restart; the app turns its sync off.
     ///
@@ -565,16 +570,8 @@ impl Connection {
                 added: None,
             }
         } else {
-            match DatabaseSync::join(joining, self.options) {
-                Ok(db) => {
-                    self.add(db);
-                    update
-                }
-                Err(_) => PairingUpdate::Failed {
-                    error: PairingError::InvalidValue,
-                    added: None,
-                },
-            }
+            self.add(DatabaseSync::join(joining));
+            update
         };
         out.push(Action::Pairing { pairing, update });
     }
@@ -871,15 +868,17 @@ impl Connection {
             return Ok(());
         }
         let mut creates = Vec::new();
-        for (sync_id, db) in &self.databases {
+        for (sync_id, db) in &mut self.databases {
             if let Some(body) = db.create_request() {
                 if !self.creating.contains(sync_id) && db.wants_create(now) {
+                    db.hold_over();
                     creates.push((*sync_id, body));
                 }
             } else if db.wants_login(now)
                 && self.logging_in != Some(*sync_id)
                 && !self.login_queue.contains(sync_id)
             {
+                db.hold_over();
                 self.login_queue.push_back(*sync_id);
             }
         }
@@ -1066,13 +1065,13 @@ impl Connection {
                 self.logging_in = None;
                 match results.get(&sync_id) {
                     Some(0) => db.logged_in(),
-                    Some(&code) => self.login_failed(sync_id, code, now, random, out),
+                    Some(&code) => self.login_failed(sync_id, code, &Value::Null, now, random, out),
                     None => self.fail(now, random, out),
                 }
             }
-            (Requested::Login, Body::Error { code, .. }) => {
+            (Requested::Login, Body::Error { code, value }) => {
                 self.logging_in = None;
-                self.login_failed(sync_id, code, now, random, out);
+                self.login_failed(sync_id, code, &value, now, random, out);
             }
             (Requested::Heads, Body::Heads { databases }) => {
                 for heads in databases {
@@ -1159,7 +1158,7 @@ impl Connection {
                 size,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.snapshot_made(snapshot_id, address, size);
+                    db.snapshot_made(snapshot_id, address, size, out);
                 }
             }
             Event::SnapshotNotMade {
@@ -1225,7 +1224,7 @@ impl Connection {
             (Requested::PutSnapshot, Body::Ok) => db.snapshot_stored(out),
             (Requested::PutSnapshot, Body::Error { code, value }) => {
                 let known = ErrorCode::from_code(code).unwrap_or(ErrorCode::Internal);
-                db.snapshot_refused(known);
+                db.snapshot_refused(known, &value, out);
                 if !matches!(
                     known,
                     ErrorCode::SnapshotConflict | ErrorCode::Gap | ErrorCode::BlobNotFound
@@ -1240,15 +1239,18 @@ impl Connection {
         }
     }
 
-    /// A login refused for one database (7.1): `notDevice` and `unknownDatabase` while joining
-    /// are tried again a little later, by that database alone (the partner's `createDatabase`
-    /// or entry may not be stored yet);
-    /// codes to log in again or retry close the connection and wait; other codes stop the
-    /// database until the app asks again.
+    /// A login refused for one database (7.1), with the value of the `error` that refused it: `notDevice` and
+    /// `unknownDatabase` while joining are tried again a little later, by that database alone
+    /// (the partner's `createDatabase` or entry may not be stored yet); a retry code
+    /// (`rateLimited` among them) holds that database alone back for the wait given, or
+    /// `retryLater`, and the connection, shared with other databases, stays open; codes to log
+    /// in again close the connection and wait; other codes stop the database until the app
+    /// asks again.
     fn login_failed<R: RandomSource + ?Sized>(
         &mut self,
         sync_id: SyncId,
         code: u64,
+        value: &Value,
         now: u64,
         random: &R,
         out: &mut Vec<Action>,
@@ -1270,7 +1272,16 @@ impl Connection {
             return;
         }
         match code.handling() {
-            Handling::Login | Handling::Retry => {
+            Handling::Retry => {
+                let wait = match value {
+                    Value::Uint(wait) => (*wait).clamp(MIN_RETRY, MAX_RETRY_WAIT),
+                    _ => self.options.retry_later,
+                };
+                let until = now.saturating_add(wait);
+                db.hold_until(until);
+                db.set_error(code.name(), Some(code), Some(until));
+            }
+            Handling::Login => {
                 self.fail(now, random, out);
                 let retry_at = self.retry_at;
                 if let Some(db) = self.databases.get_mut(&sync_id) {
@@ -1303,7 +1314,7 @@ impl Connection {
             return;
         };
         let wait = match (code.handling(), value) {
-            (Handling::Retry, Value::Uint(wait)) => (*wait).clamp(1, MAX_RETRY_WAIT),
+            (Handling::Retry, Value::Uint(wait)) => (*wait).clamp(MIN_RETRY, MAX_RETRY_WAIT),
             _ => self.options.retry_later,
         };
         if stops_the_database(code) {

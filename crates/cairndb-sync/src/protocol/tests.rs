@@ -46,7 +46,6 @@ impl Fixture {
                 epoch_key: Key::from_bytes([1; 32]),
                 admission: None,
             },
-            options,
             &random,
         )
         .unwrap();
@@ -600,7 +599,6 @@ fn a_push_starts_no_exchange_in_manual_mode() {
             epoch_key: Key::from_bytes([1; 32]),
             admission: None,
         },
-        options,
         &random,
     )
     .unwrap();
@@ -703,4 +701,137 @@ fn a_group_that_cannot_be_signed_is_kept_not_dropped() {
     }));
     assert!(matches!(own[0].body, Body::PutBatches { .. }));
     assert_eq!(f.connection.status(&SYNC_ID).unwrap().pending_up, 2);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one story, from the refusal to the login after the wait
+fn a_rate_limited_login_holds_that_database_alone() {
+    let options = SyncOptions {
+        retry_later: 7_000,
+        ..SyncOptions::default()
+    };
+    let mut f = Fixture::with(options);
+    f.logged_in();
+    // A second database joins on the same connection.
+    let other: [u8; 16] = [4; 16];
+    let joining = super::Joining {
+        sync_id: other,
+        identity: [1; 32],
+        device: PrivateKeys::from_seeds(&Seeds::generate(&f.random).unwrap()),
+        target: BTreeMap::new(),
+        added_by: None,
+        added_before: None,
+    };
+    f.connection.add(DatabaseSync::join(joining));
+    let refuse = |f: &mut Fixture, error: Body| {
+        let ask = sent(&f.handle(Event::Timer));
+        assert_eq!(ask[0].body, Body::GetChallenge);
+        let nonce = [6; 32];
+        let login = sent(&f.receive(ask[0].request_id, Body::Challenge { version: 1, nonce }));
+        assert!(matches!(&login[0].body, Body::Login { sync_ids, .. } if sync_ids == &[other]));
+        f.receive(login[0].request_id, error)
+    };
+    // `rateLimited` with its wait: the connection stays open, and the first database goes on.
+    let limited = Body::Error {
+        code: 21,
+        value: Value::Uint(5_000),
+    };
+    let actions = refuse(&mut f, limited);
+    assert!(
+        !actions.contains(&Action::Close),
+        "the shared connection stays open"
+    );
+    let error = f.connection.status(&other).unwrap().error.unwrap();
+    assert_eq!(error.retry_at, Some(f.now + 5_000));
+    // A push of the first database's heads starts its exchange at once.
+    let fetch = sent(&f.reply_heads(0, BTreeMap::from([([7; 16], 1)])));
+    assert!(
+        matches!(
+            fetch[..],
+            [Message {
+                body: Body::FetchBatches { .. },
+                ..
+            }]
+        ),
+        "the first database syncs: {fetch:?}"
+    );
+    let empty = Body::Batches {
+        sync_id: SYNC_ID,
+        batches: Vec::new(),
+        more: false,
+    };
+    f.receive(fetch[0].request_id, empty);
+    assert_eq!(f.wait(4_000), []);
+    // After the wait it logs in again; a retry code in the login's results, which carries no
+    // wait, holds it for `retryLater`.
+    f.now += 1_000;
+    let actions = refuse(
+        &mut f,
+        Body::LoginResult {
+            token: [0; 32],
+            expires: u64::MAX,
+            results: BTreeMap::from([(other, 23)]),
+        },
+    );
+    assert!(!actions.contains(&Action::Close));
+    let error = f.connection.status(&other).unwrap().error.unwrap();
+    assert_eq!(error.retry_at, Some(f.now + 7_000));
+    let held_until = f.now + 7_000;
+    f.handle(Event::Closed);
+    assert_eq!(f.connection.state(), ConnectionState::Waiting);
+    f.now += 2_000;
+    f.handle(Event::Timer);
+    let challenge = f.handle(Event::Connected);
+    assert_eq!(sent(&challenge), []);
+    let login = sent(&f.receive(
+        0,
+        Body::Challenge {
+            version: 1,
+            nonce: [8; 32],
+        },
+    ));
+    assert!(
+        matches!(&login[0].body, Body::Login { sync_ids, .. } if sync_ids == &[SYNC_ID]),
+        "only the first database logs in before the wait is over"
+    );
+    // Once the wait is over, the held database logs in on this new connection.
+    f.receive(
+        login[0].request_id,
+        Body::LoginResult {
+            token: [0; 32],
+            expires: u64::MAX,
+            results: BTreeMap::from([(SYNC_ID, 0)]),
+        },
+    );
+    assert_eq!(
+        f.connection.wakes_at().map(|at| at <= held_until),
+        Some(true)
+    );
+    f.now = held_until;
+    let ask = sent(&f.handle(Event::Timer));
+    assert!(
+        matches!(
+            ask[..],
+            [Message {
+                body: Body::GetChallenge,
+                ..
+            }]
+        ),
+        "{ask:?}"
+    );
+    // The hold is over: while the login goes, it no longer wakes the caller.
+    assert!(f.connection.wakes_at().is_none_or(|at| at > f.now));
+    let again = sent(&f.receive(
+        ask[0].request_id,
+        Body::Challenge {
+            version: 1,
+            nonce: [9; 32],
+        },
+    ));
+    assert!(
+        again
+            .iter()
+            .any(|m| matches!(&m.body, Body::Login { sync_ids, .. } if sync_ids == &[other])),
+        "{again:?}"
+    );
 }

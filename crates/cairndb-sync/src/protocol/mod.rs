@@ -15,6 +15,8 @@
 //! - `pairing`: pairing a new device through the relay's mailbox (section 9), on both sides.
 //! - `codes`: the error codes of section 13, with what a device does about each.
 //! - `options` and `status`: the options of section 16 and the status of section 15.
+//! - `state`: [`SyncState`], the small parts of a database's sync the caller keeps across a
+//!   restart, and their encoding (`spec/storage.md` section 15.1).
 
 mod codes;
 mod connection;
@@ -24,6 +26,7 @@ mod login;
 mod message;
 mod options;
 mod pairing;
+mod state;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -45,4 +48,5 @@ pub use options::{
     Backoff, MIN_CATCH_UP_MEMORY, MIN_INTERVAL, MIN_REPORT_INTERVAL, SyncOptions, When,
 };
 pub use pairing::{CodeInput, CodeKind, PairingCode, PairingError, PairingId, PairingUpdate};
+pub use state::SyncState;
 pub use status::{DeviceStatus, Notice, State, Status, StatusError, WaitingFor};

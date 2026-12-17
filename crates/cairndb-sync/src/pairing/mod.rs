@@ -15,6 +15,6 @@ mod vectors;
 
 pub use code::{MailboxId, ScannedCode, TYPED_CODE_LENGTH, TypedCode};
 pub use slots::{
-    Answer, Facts, commitment, comparison_code, device_payload, open_commitment, open_slot_body,
-    opening, read_device_payload, slot_body,
+    Answer, Facts, MAX_MAILBOX_BYTES, commitment, comparison_code, device_payload, open_commitment,
+    open_slot_body, opening, read_device_payload, slot_body,
 };

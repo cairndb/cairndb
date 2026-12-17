@@ -10,7 +10,7 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use cairndb_crypto::{PrivateKeys, Seeds, make_grant};
 
-use super::{DatabaseSync, Session, Stored};
+use super::{DatabaseSync, Session, Stored, SyncState};
 use crate::batch::Link;
 use crate::batch::{OwnChain, test_transaction};
 use crate::device_list::{DeviceId, Entry, Kind, LastBatch};
@@ -61,26 +61,16 @@ pub(super) fn syncs(mut world: World, entries: &[&Entry]) -> (World, DatabaseSyn
             version_vector: BTreeMap::new(),
             chains: Vec::new(),
             unacknowledged: Vec::new(),
-            created: true,
-            admission: None,
-            target: None,
-            added_by: None,
-            added_before: None,
-            paired_adds: Vec::new(),
-            outbox_entries: Vec::new(),
-            outbox_grants: Vec::new(),
+            state: SyncState {
+                created: true,
+                ..SyncState::default()
+            },
             report_sequence: 0,
             reports: Vec::new(),
             previous_device: None,
-            leaving: false,
-            new_keys_needed: None,
-            earlier_keys: Vec::new(),
-            sealing_held: None,
             snapshots: Vec::new(),
-            started_from: None,
-            compacted: BTreeMap::new(),
         };
-        let mut sync = DatabaseSync::resume(stored, SyncOptions::default()).unwrap();
+        let mut sync = DatabaseSync::resume(stored).unwrap();
         sync.session = Session::Open;
         sync.core_state(1, 0, 0, Vec::new());
         sync
@@ -498,26 +488,17 @@ fn a_restart_after_new_keys_for_a_conflict_resumes_and_reports() {
         version_vector: BTreeMap::new(),
         chains: vec![chain],
         unacknowledged: Vec::new(),
-        created: true,
-        admission: None,
-        target: None,
-        added_by: None,
-        added_before: None,
-        paired_adds: Vec::new(),
-        outbox_entries: Vec::new(),
-        outbox_grants: Vec::new(),
+        state: SyncState {
+            created: true,
+            earlier_keys: vec![(old, sequence)],
+            ..SyncState::default()
+        },
         report_sequence: b.reports.sequence,
         reports: Vec::new(),
         previous_device: None,
-        leaving: false,
-        new_keys_needed: None,
-        earlier_keys: vec![(old, sequence)],
-        sealing_held: None,
         snapshots: Vec::new(),
-        started_from: None,
-        compacted: BTreeMap::new(),
     };
-    let mut resumed = DatabaseSync::resume(stored, SyncOptions::default()).unwrap();
+    let mut resumed = DatabaseSync::resume(stored).unwrap();
     resumed.session = Session::Open;
     resumed.core_state(1, 0, 0, Vec::new());
     assert_eq!(resumed.own_ids, [new_id]);
@@ -1222,7 +1203,7 @@ fn a_batch_waits_for_its_key_no_longer_than_the_age_limit() {
     assert_eq!(a.waiting.len(), 1);
     assert_eq!(a.fetched.get(&b_id), Some(&1));
     let age = a.options.waiting_batch_age;
-    assert_eq!(a.wakes_at(), Some(1_000 + age));
+    assert_eq!(a.wakes_at(true), Some(1_000 + age));
     a.drop_old_waiting(1_000 + age - 1);
     assert_eq!(a.waiting.len(), 1);
     a.drop_old_waiting(1_000 + age);
@@ -1359,14 +1340,10 @@ fn a_joining_device_waits_for_the_entry_that_adds_it() {
         added_before: None,
     };
     let joining_state = crate::protocol::State::Joining;
-    let mut b = DatabaseSync::join(
-        super::Joining {
-            device,
-            ..joining(Some(add_b.hash()))
-        },
-        SyncOptions::default(),
-    )
-    .unwrap();
+    let mut b = DatabaseSync::join(super::Joining {
+        device,
+        ..joining(Some(add_b.hash()))
+    });
     b.session = Session::Open;
     b.on_entries(
         &[create.encode(), add_c.encode()],
@@ -1397,7 +1374,7 @@ fn a_joining_device_waits_for_the_entry_that_adds_it() {
     assert_eq!(status.error, None);
 
     // The partner named an entry that is not the one the relay serves.
-    let mut other = DatabaseSync::join(joining(Some([3; 32])), SyncOptions::default()).unwrap();
+    let mut other = DatabaseSync::join(joining(Some([3; 32])));
     other.session = Session::Open;
     let entries = [create.encode(), add_c.encode(), add_b.encode()];
     other.on_entries(&entries, false, 1_000, &mut Vec::new());
@@ -1425,7 +1402,8 @@ fn a_joining_device_asks_again_by_its_options() {
         added_by: None,
         added_before: None,
     };
-    let mut b = DatabaseSync::join(joining, options).unwrap();
+    let mut b = DatabaseSync::join(joining);
+    b.use_options(options);
     let mut waits = Vec::new();
     for _ in 0..4 {
         b.not_added_yet(crate::protocol::ErrorCode::NotDevice, 0);
@@ -1458,27 +1436,135 @@ fn a_joining_device_that_caught_up_before_a_restart_resumes_joined() {
             version_vector: BTreeMap::new(),
             chains: Vec::new(),
             unacknowledged: Vec::new(),
-            created: true,
-            admission: None,
-            target: Some(BTreeMap::new()),
-            added_by: Some(add_b.hash()),
-            added_before: None,
-            paired_adds: Vec::new(),
-            outbox_entries: Vec::new(),
-            outbox_grants: Vec::new(),
+            state: SyncState {
+                created: true,
+                target: Some(BTreeMap::new()),
+                added_by: Some(add_b.hash()),
+                ..SyncState::default()
+            },
             report_sequence: 0,
             reports: Vec::new(),
             previous_device: None,
-            leaving: false,
-            new_keys_needed: None,
-            earlier_keys: Vec::new(),
-            sealing_held: None,
             snapshots: Vec::new(),
-            started_from: None,
-            compacted: BTreeMap::new(),
         }
     };
-    let sync = DatabaseSync::resume(stored, SyncOptions::default()).unwrap();
+    let sync = DatabaseSync::resume(stored).unwrap();
     let state = sync.status(crate::protocol::State::Syncing).state;
     assert_ne!(state, crate::protocol::State::Joining);
+}
+
+/// A batch dropped from memory before the core took it in is fetched and stored again: the
+/// second `StoreBatch` names the same batch with the same link, so the caller's upsert keeps one
+/// row, as it was (`spec/storage.md` section 15.1).
+#[test]
+fn a_batch_stored_twice_after_a_memory_trim_is_the_same_row() {
+    let (world, mut a, b) = two();
+    let b_id = b.own_ids[0];
+    let batch = sealed(&world, &a, b_id, b.login_keys(), 1, 1);
+    let stores = |out: &[Action]| -> Vec<Action> {
+        out.iter()
+            .filter(|action| matches!(action, Action::StoreBatch { .. }))
+            .cloned()
+            .collect()
+    };
+    let mut first = Vec::new();
+    a.on_batches(vec![batch.clone()], false, 0, &mut first);
+    let first = stores(&first);
+    assert_eq!(first.len(), 1);
+    // The memory runs short before the core holds the transactions: dropped, fetched again.
+    a.drop_held_back(0);
+    assert!(!a.held.contains_key(&(b_id, 1)));
+    let mut again = Vec::new();
+    a.on_batches(vec![batch], false, 0, &mut again);
+    let again = stores(&again);
+    assert_eq!(again, first, "the same batch, number and link");
+    // The caller's table, keyed by device id and number, written as an upsert.
+    let mut table = BTreeMap::new();
+    for action in first.iter().chain(&again) {
+        if let Action::StoreBatch {
+            device_id,
+            number,
+            link,
+            ..
+        } = action
+        {
+            table.insert((*device_id, *number), *link);
+        }
+    }
+    assert_eq!(table.len(), 1);
+}
+
+/// A hold kept across a close of the connection wakes the caller only once the connection is
+/// open again: while it waits or connects, a hold that has passed would wake it at once, over
+/// and over, with nothing to do.
+#[test]
+fn a_hold_kept_across_a_close_wakes_only_an_open_connection() {
+    let (_world, mut a, _b) = two();
+    a.connection_closed();
+    a.session = Session::Closed;
+    a.hold = 5_000;
+    assert_eq!(a.wakes_at(false), None);
+    assert_eq!(a.wakes_at(true), Some(5_000));
+}
+
+/// A batch stored, let go of when memory ran short, and fetched again as another batch signed
+/// at the same number: the second is kept as proof, shown once, and never stored over the first
+/// (6.6).
+#[test]
+fn a_second_batch_fetched_again_after_a_memory_trim_is_an_equivocation() {
+    let (world, mut a, b) = two();
+    let b_id = b.own_ids[0];
+    let first = sealed(&world, &a, b_id, b.login_keys(), 1, 1);
+    let second = sealed(&world, &a, b_id, b.login_keys(), 2, 1);
+    a.on_batches(vec![first], false, 0, &mut Vec::new());
+    a.drop_held_back(0);
+    for _ in 0..2 {
+        let mut out = Vec::new();
+        a.on_batches(vec![second.clone()], false, 0, &mut out);
+        assert!(
+            !out.iter()
+                .any(|action| matches!(action, Action::StoreBatch { .. })),
+            "{out:?}"
+        );
+    }
+    assert_eq!(
+        a.notices,
+        [Notice::Equivocation {
+            device_id: b_id,
+            number: 1
+        }]
+    );
+}
+
+/// After a restart, a batch stored but not yet in the core is fetched again; another batch
+/// signed at its number is a second signing, as before the restart (6.6).
+#[test]
+fn a_second_batch_after_a_restart_is_an_equivocation() {
+    let (world, mut a, b) = two();
+    let b_id = b.own_ids[0];
+    let first = sealed(&world, &a, b_id, b.login_keys(), 1, 1);
+    let second = sealed(&world, &a, b_id, b.login_keys(), 2, 1);
+    a.on_batches(vec![first], false, 0, &mut Vec::new());
+    let link = a.held[&(b_id, 1)];
+    // What a resume finds: the stored row, and a core that does not hold its transactions.
+    a.held.clear();
+    a.pending.clear();
+    a.processed.clear();
+    a.fetched.clear();
+    a.restore_held(vec![(b_id, 1, link)]);
+    assert!(!a.held.contains_key(&(b_id, 1)), "fetched again");
+    let mut out = Vec::new();
+    a.on_batches(vec![second], false, 0, &mut out);
+    assert!(
+        !out.iter()
+            .any(|action| matches!(action, Action::StoreBatch { .. })),
+        "{out:?}"
+    );
+    assert_eq!(
+        a.notices,
+        [Notice::Equivocation {
+            device_id: b_id,
+            number: 1
+        }]
+    );
 }

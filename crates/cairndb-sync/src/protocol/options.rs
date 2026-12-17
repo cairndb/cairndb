@@ -30,9 +30,12 @@ pub struct Backoff {
     pub max: u64,
 }
 
-/// The options of sync for one relay connection, with the defaults of section 16. Whether sync
-/// is on for a database, the relay's origin and local-only collections are given elsewhere:
-/// sync is on for the databases added to a [`Connection`](super::Connection) while it runs.
+/// The options of sync for one relay connection, with the defaults of section 16. They are
+/// given once, to [`Connection::new`](super::Connection::new), and every database added to the
+/// connection uses them; a database that needs other values syncs on a connection of its own.
+/// Whether sync is on for a database, the relay's origin and local-only collections are given
+/// elsewhere: sync is on for the databases added to a [`Connection`](super::Connection) while
+/// it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SyncOptions {
@@ -48,7 +51,8 @@ pub struct SyncOptions {
     /// 4 MiB. Default 1 MiB.
     pub max_batch_bytes: usize,
     /// `catchUpMemory`: the most bytes of fetched batches held while they wait (7.6), all
-    /// waiting batches of a database together; at least 8 MiB. Default 64 MiB.
+    /// waiting batches of a database together; at least 8 MiB. Default 64 MiB. Each database
+    /// on the connection may hold this much.
     pub catch_up_memory: usize,
     /// `reportInterval`: the fewest milliseconds between two reports; at least 10,000.
     /// Default 60,000.
@@ -152,7 +156,7 @@ const MIN_BACKOFF_MAX: u64 = 10_000;
 const MIN_JOIN_RETRY: u64 = 5_000;
 
 /// The smallest `retryLater`: 1 second.
-const MIN_RETRY: u64 = 1_000;
+pub(crate) const MIN_RETRY: u64 = 1_000;
 
 /// The shortest `pairingLifetime`: 1 minute.
 const MIN_PAIRING_LIFETIME: u64 = 60_000;

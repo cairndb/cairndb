@@ -8,7 +8,7 @@
   "properties": {
     "id": { "type": "string", "pattern": "^[a-z]+-[0-9]{3}$" },
     "description": { "type": "string", "minLength": 1 },
-    "spec": { "type": "array", "items": { "type": "string", "pattern": "^sync\\.md#" }, "minItems": 1 },
+    "spec": { "type": "array", "items": { "type": "string", "pattern": "^(sync|storage)\\.md#" }, "minItems": 1 },
     "kind": {
       "enum": [
         "messages",
@@ -25,7 +25,8 @@
         "invalidSnapshots",
         "pairingScan",
         "pairingTyped",
-        "storageKeys"
+        "storageKeys",
+        "syncState"
       ]
     }
   },
@@ -313,6 +314,47 @@
               "type": "object",
               "required": ["object", "key"],
               "properties": { "key": { "type": "string", "pattern": "^cairndb/v1/[0-9a-z/]+$" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "syncState" } } },
+      "then": {
+        "required": ["cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["name", "state", "cbor"],
+              "properties": {
+                "name": { "type": "string" },
+                "state": {
+                  "type": "object",
+                  "properties": {
+                    "created": { "const": true },
+                    "admission": { "$ref": "#/$defs/hex" },
+                    "target": { "type": "object" },
+                    "addedBy": { "$ref": "#/$defs/hash" },
+                    "addedBefore": { "type": "integer", "minimum": 0 },
+                    "pairedAdds": { "type": "array", "items": { "$ref": "#/$defs/hash" }, "minItems": 1 },
+                    "outboxEntries": { "type": "array", "items": { "$ref": "#/$defs/hex" }, "minItems": 1 },
+                    "outboxGrants": { "type": "array", "items": { "$ref": "#/$defs/hex" }, "minItems": 1 },
+                    "leaving": { "const": true },
+                    "newKeysNeeded": { "enum": ["refused", "batchConflict", "equivocation", "keysRefused", "late"] },
+                    "earlierKeys": { "type": "array", "minItems": 1 },
+                    "sealingHeld": { "type": "object", "required": ["entries", "devices", "rotation", "error"] },
+                    "startedFrom": { "type": "object", "required": ["snapshotId", "versionVector"] },
+                    "compacted": { "type": "object", "minProperties": 1 }
+                  },
+                  "additionalProperties": false
+                },
+                "cbor": { "$ref": "#/$defs/hex" }
+              },
+              "additionalProperties": false
             }
           }
         }

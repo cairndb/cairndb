@@ -294,7 +294,7 @@ fn snapshot_required_with_none_makes_and_puts_one() {
     let (id, frontier) = made(&prepare(&world, &mut b)).expect("a MakeSnapshot");
     assert_eq!(frontier, BTreeMap::from([(A_ID, 4)]));
     assert_eq!(prepare(&world, &mut b), [], "one at a time");
-    b.snapshot_made(id, [3; 32], 10);
+    b.snapshot_made(id, [3; 32], 10, &mut Vec::new());
     prepare(&world, &mut b);
     let Some((Body::PutSnapshot { header, .. }, _)) = b.put_snapshot_request() else {
         panic!("a putSnapshot");
@@ -303,15 +303,27 @@ fn snapshot_required_with_none_makes_and_puts_one() {
     header.verify(b.device.public_keys()).unwrap();
     assert_eq!(header.body().frontier, BTreeMap::from([(A_ID, (1, HASH))]));
     assert_eq!(header.body().previous, None);
-    // `gap`: the relay's heads are asked for, and it is made again.
-    b.snapshot_refused(ErrorCode::Gap);
+    // `gap`: the relay's heads are asked for, and it is made again; the content is dropped.
+    let dropped = Action::DropBlob {
+        sync_id: b.sync_id,
+        address: [3; 32],
+    };
+    let mut out = Vec::new();
+    b.snapshot_refused(ErrorCode::Gap, &Value::Null, &mut out);
+    assert_eq!(out, std::slice::from_ref(&dropped));
     assert!(b.heads_due);
     let (id, _) = made(&prepare(&world, &mut b)).expect("made again");
-    b.snapshot_made(id, [3; 32], 10);
+    b.snapshot_made(id, [3; 32], 10, &mut Vec::new());
     prepare(&world, &mut b);
     b.put_snapshot_request().expect("put again");
     // `snapshotConflict`: another device made one, fetched; the duty is done.
-    b.snapshot_refused(ErrorCode::SnapshotConflict);
+    let mut out = Vec::new();
+    b.snapshot_refused(
+        ErrorCode::SnapshotConflict,
+        &Value::Bytes(vec![9; 16]),
+        &mut out,
+    );
+    assert_eq!(out, [dropped]);
     assert!(matches!(
         b.snapshot_request(),
         Some((Body::FetchSnapshot { .. }, _))
@@ -336,7 +348,7 @@ fn a_snapshot_stored_is_current_and_the_next_waits_for_more() {
         panic!("a MakeSnapshot: {out:?}");
     };
     let id = *snapshot_id;
-    b.snapshot_made(id, [3; 32], 10);
+    b.snapshot_made(id, [3; 32], 10, &mut Vec::new());
     prepare(&world, &mut b);
     b.put_snapshot_request().unwrap();
     let mut out = Vec::new();
@@ -359,10 +371,12 @@ fn a_snapshot_whose_blob_is_missing_is_dropped() {
     else {
         panic!("a MakeSnapshot");
     };
-    b.snapshot_made(snapshot_id, [3; 32], 10);
+    b.snapshot_made(snapshot_id, [3; 32], 10, &mut Vec::new());
     prepare(&world, &mut b);
     b.put_snapshot_request().unwrap();
-    b.snapshot_refused(ErrorCode::BlobNotFound);
+    let mut out = Vec::new();
+    b.snapshot_refused(ErrorCode::BlobNotFound, &Value::Null, &mut out);
+    assert_eq!(out, [], "no blob to drop");
     assert_eq!(prepare(&world, &mut b), []);
     let Some(Action::MakeSnapshot { snapshot_id, .. }) = prepare(&world, &mut b).first().cloned()
     else {
@@ -526,14 +540,73 @@ fn a_put_lost_or_held_back_goes_again() {
     else {
         panic!("a MakeSnapshot");
     };
-    b.snapshot_made(snapshot_id, [3; 32], 10);
+    b.snapshot_made(snapshot_id, [3; 32], 10, &mut Vec::new());
     prepare(&world, &mut b);
     let first = b.put_snapshot_request().expect("a putSnapshot").0;
     assert!(b.put_snapshot_request().is_none(), "sent once");
     b.connection_closed();
     assert_eq!(b.put_snapshot_request().expect("sent again").0, first);
-    b.snapshot_refused(ErrorCode::RateLimited);
-    assert_eq!(b.put_snapshot_request().expect("kept").0, first);
+    // Refused for a while, to log in again, or for an entry the relay lacks: kept, and the
+    // entries go first.
+    for code in [
+        ErrorCode::RateLimited,
+        ErrorCode::Unauthenticated,
+        ErrorCode::SessionExpired,
+        ErrorCode::UnknownEpoch,
+        ErrorCode::UnknownDevice,
+    ] {
+        b.heads_due = false;
+        let mut out = Vec::new();
+        b.snapshot_refused(code, &Value::Null, &mut out);
+        let lacks_entry = matches!(code, ErrorCode::UnknownEpoch | ErrorCode::UnknownDevice);
+        let looked_for = b.heads_due || out.iter().any(|a| matches!(a, Action::Outbox { .. }));
+        assert_eq!(
+            looked_for, lacks_entry,
+            "{code}: what the relay lacks is looked for"
+        );
+        assert!(
+            !out.iter().any(|a| matches!(a, Action::DropBlob { .. })),
+            "{code}: nothing dropped"
+        );
+        assert_eq!(b.put_snapshot_request().expect("kept").0, first, "{code}");
+    }
+}
+
+/// Content made for a snapshot given up meanwhile, or under an epoch that changed, is dropped:
+/// the caller deletes its blob.
+#[test]
+fn content_made_for_a_snapshot_given_up_is_dropped() {
+    let (world, a, mut b) = two();
+    stable_a_batch(&world, &a, &mut b);
+    b.snapshot_required(&Value::Null, 0);
+    let Some(Action::MakeSnapshot { snapshot_id, .. }) = prepare(&world, &mut b).first().cloned()
+    else {
+        panic!("a MakeSnapshot");
+    };
+    let mut out = Vec::new();
+    b.snapshot_made([0xee; 16], [4; 32], 10, &mut out);
+    assert_eq!(
+        out,
+        [Action::DropBlob {
+            sync_id: b.sync_id,
+            address: [4; 32]
+        }],
+        "not the snapshot asked for"
+    );
+    let mut out = Vec::new();
+    b.snapshot_made(snapshot_id, [3; 32], 10, &mut out);
+    assert_eq!(out, []);
+    // Made under an epoch that is no longer the current one: dropped, and made again.
+    b.snapshots.made.as_mut().expect("made").0.epoch = 7;
+    let out = prepare(&world, &mut b);
+    assert_eq!(
+        out[0],
+        Action::DropBlob {
+            sync_id: b.sync_id,
+            address: [3; 32]
+        }
+    );
+    assert!(matches!(out[1], Action::MakeSnapshot { .. }), "{out:?}");
 }
 
 /// `snapshotBytes` decides as well as `snapshotTransactions`.
@@ -849,4 +922,35 @@ fn a_removed_signers_header_prunes_nothing() {
     let signed = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
     b.on_snapshot(Some(signed.encode()), 0, &mut Vec::new());
     assert!(b.snapshots.own.contains_key(&(own, 2)));
+}
+
+/// `snapshotConflict` naming the header's own snapshot: an earlier send of it was stored and its
+/// reply lost. It is taken as stored, and its content is kept.
+#[test]
+fn a_conflict_naming_its_own_snapshot_is_a_put_whose_reply_was_lost() {
+    let (world, a, mut b) = two();
+    stable_a_batch(&world, &a, &mut b);
+    b.snapshot_required(&Value::Null, 0);
+    let id = prepare(&world, &mut b)
+        .iter()
+        .find_map(|action| match action {
+            Action::MakeSnapshot { snapshot_id, .. } => Some(*snapshot_id),
+            _ => None,
+        })
+        .expect("a MakeSnapshot");
+    b.snapshot_made(id, [3; 32], 10, &mut Vec::new());
+    prepare(&world, &mut b);
+    b.put_snapshot_request().expect("a putSnapshot");
+    let mut out = Vec::new();
+    b.snapshot_refused(
+        ErrorCode::SnapshotConflict,
+        &Value::Bytes(id.to_vec()),
+        &mut out,
+    );
+    assert!(
+        !out.iter()
+            .any(|action| matches!(action, Action::DropBlob { .. })),
+        "{out:?}"
+    );
+    assert_eq!(b.snapshots.current, Some(id));
 }

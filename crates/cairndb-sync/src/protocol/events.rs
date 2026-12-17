@@ -106,7 +106,7 @@ pub enum Event<'a> {
     },
     /// The caller downloaded, opened and took in the content of the snapshot
     /// [`Action::LoadSnapshot`] named, as the database's starting log (8.4, "Using one"). Keep
-    /// the id and the vector in [`Stored::started_from`](super::Stored::started_from).
+    /// the id and the vector in [`SyncState::started_from`](super::SyncState::started_from).
     SnapshotLoaded {
         /// The database.
         sync_id: SyncId,
@@ -198,7 +198,10 @@ pub enum Action {
         /// The grant.
         grant: Vec<u8>,
     },
-    /// Keep this received batch and its link.
+    /// Keep this received batch and its link, by its device id and number. The same batch may
+    /// come again: after memory ran short before the core took it in, it is fetched and stored
+    /// again. Write it as an upsert (`spec/storage.md` section 15.1): the later action's link
+    /// replaces the row.
     StoreBatch {
         /// The database.
         sync_id: SyncId,
@@ -233,7 +236,7 @@ pub enum Action {
         /// The grants.
         grants: Vec<Vec<u8>>,
         /// The hashes of the paired devices' `addDevice` entries among `entries` (kept as
-        /// [`Stored::paired_adds`](super::Stored::paired_adds)): after a restart the app hears
+        /// [`SyncState::paired_adds`](super::SyncState::paired_adds)): after a restart the app hears
         /// which device was added.
         paired_adds: Vec<Hash>,
     },
@@ -297,7 +300,7 @@ pub enum Action {
     },
     /// Sealing is held, or no longer held, because the relay refused for good an entry of this
     /// device that starts an epoch (7.9). Keep `held` in
-    /// [`Stored::sealing_held`](super::Stored::sealing_held), replacing what was kept, so the
+    /// [`SyncState::sealing_held`](super::SyncState::sealing_held), replacing what was kept, so the
     /// hold survives a restart: the refused entry has left the list by then.
     SealingHeld {
         /// The database.
@@ -311,7 +314,7 @@ pub enum Action {
         /// The database.
         sync_id: SyncId,
         /// The old keys' fingerprint: keep it with the report `sequence` in
-        /// [`Stored::earlier_keys`](super::Stored::earlier_keys), so the status can name the
+        /// [`SyncState::earlier_keys`](super::SyncState::earlier_keys), so the status can name the
         /// old keys as this device's (7.9).
         fingerprint: Fingerprint,
         /// The report sequence when they were replaced: a later report under them is another
@@ -365,7 +368,7 @@ pub enum Action {
     /// Make the content of a snapshot (`spec/sync.md` section 8.4, "Content"): the database's
     /// compacted log at `frontier`, in the export form `spec/storage.md` section 15 gives it,
     /// encrypted as an attachment's stream (`spec/encryption.md` section 10) under `key`, and
-    /// uploaded as a blob (`PUT /v1/blobs/{syncId}/{address}`). Then give
+    /// uploaded as a blob (`PUT /v1/blobs/{syncId}/{address}?snapshot=1`). Then give
     /// [`Event::SnapshotMade`] with the blob's address and size, or [`Event::SnapshotNotMade`].
     /// One is asked for at a time.
     MakeSnapshot {
@@ -397,6 +400,20 @@ pub enum Action {
         /// The key of the content.
         key: ContentKey,
     },
+    /// Delete the blob at `address` (`DELETE /v1/blobs/{syncId}/{address}`): the content of a
+    /// snapshot this device made that will not be put, because the relay refused its header or
+    /// it was made under an epoch that changed. The relay deletes only a blob this device
+    /// uploaded and no header names (`spec/sync.md` section 4.1). With the developer's storage,
+    /// delete it only once the stored headers are listed and none names it (11.3), and only after
+    /// this device's own put of a header naming it has definitely failed: a put that timed out
+    /// may still land. A failure
+    /// changes nothing for sync: the blob then only takes room.
+    DropBlob {
+        /// The database.
+        sync_id: SyncId,
+        /// The blob's address.
+        address: [u8; 32],
+    },
     /// Keep these snapshot headers, in place of the ones kept before; give them back in
     /// [`Stored::snapshots`](super::Stored::snapshots).
     Snapshots {
@@ -424,7 +441,7 @@ pub enum Action {
     },
     /// With compaction on: the core may remove from its log the entries that writes up to
     /// `frontier` replaced, as `spec/storage.md` section 15 defines it (8.3). Keep the frontier
-    /// in [`Stored::compacted`](super::Stored::compacted) when given: from then on the machine
+    /// in [`SyncState::compacted`](super::SyncState::compacted) when given: from then on the machine
     /// acts as if the core had compacted, which is safe whether or when it does. A snapshot that counts
     /// covers it, and every batch in it is stable by this device's own reports.
     CompactTo {

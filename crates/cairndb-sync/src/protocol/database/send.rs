@@ -556,7 +556,7 @@ impl DatabaseSync {
     /// The relay answered `unknownDevice` or `unknownEpoch`: it lacks an entry this device
     /// holds. Every entry held that is neither one of the relay's last heads nor an ancestor of
     /// one goes into the outbox, parents first, unless it is there already (7.5, "Order").
-    fn send_entries_relay_lacks(&mut self, out: &mut Vec<Action>) {
+    pub(super) fn send_entries_relay_lacks(&mut self, out: &mut Vec<Action>) {
         let Some(relay) = &self.relay else {
             self.heads_due = true;
             return;

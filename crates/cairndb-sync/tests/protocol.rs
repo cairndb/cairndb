@@ -36,7 +36,7 @@ use cairndb_sync::device_list::{Body, DeviceId, Entry, Fingerprint, KeyBytes, Ki
 use cairndb_sync::protocol::{
     Action, Body as MessageBody, CodeInput, CodeKind, Connection, DatabaseSync, Event, Joining,
     Message, NewDatabase, NewKeysReason, Notice, PairingCode, PairingId, PairingUpdate,
-    SealingHeld, State, Stored, SyncOptions, Unacknowledged,
+    SealingHeld, State, Stored, SyncOptions, SyncState, Unacknowledged,
 };
 use cairndb_sync::report::ReportHeader;
 
@@ -175,7 +175,7 @@ struct Record {
     earlier_keys: Vec<(Fingerprint, u64)>,
     /// The old keys' seeds while a change of keys waits (`Stored::previous_device`).
     previous: Option<[[u8; 32]; 3]>,
-    /// Whether the app asked to leave (`Stored::leaving`).
+    /// Whether the app asked to leave (`SyncState::leaving`).
     leaving: bool,
     sealing_held: Option<SealingHeld>,
 }
@@ -431,7 +431,7 @@ impl World<'_> {
         let own = device.db.device_id();
         let stored = stored(device);
         let record = std::mem::take(&mut device.record);
-        let sync = DatabaseSync::resume(stored, device.options).unwrap();
+        let sync = DatabaseSync::resume(stored).unwrap();
         device.handed_to = record.chains.get(&own).map_or(0, |chain| chain.last_write);
         device.record = record;
         device.machine = Connection::new(ORIGIN, device.options).unwrap();
@@ -833,25 +833,28 @@ fn stored(device: &Device) -> Stored {
             .copied()
             .collect(),
         unacknowledged: record.unacknowledged.values().cloned().collect(),
-        created: record.created || device.name != 'A',
-        admission: None,
-        target: (!device.writes).then(BTreeMap::new),
-        added_by: None,
-        added_before: None,
-        paired_adds: Vec::new(),
-        outbox_entries: record.outbox.0.clone(),
-        outbox_grants: record.outbox.1.clone(),
+        // Kept as the `syncState` row of `spec/storage.md` section 15.1, and read back.
+        state: kept(&SyncState {
+            created: record.created || device.name != 'A',
+            target: (!device.writes).then(BTreeMap::new),
+            outbox_entries: record.outbox.0.clone(),
+            outbox_grants: record.outbox.1.clone(),
+            leaving: record.leaving,
+            new_keys_needed: record.new_keys_needed,
+            earlier_keys: record.earlier_keys.clone(),
+            sealing_held: record.sealing_held.clone(),
+            ..SyncState::default()
+        }),
         report_sequence: record.report_sequence,
         reports: record.reports.values().cloned().collect(),
         previous_device: record.previous.as_ref().map(|bytes| keys(&seeds_of(bytes))),
-        leaving: record.leaving,
-        new_keys_needed: record.new_keys_needed,
-        earlier_keys: record.earlier_keys.clone(),
-        sealing_held: record.sealing_held.clone(),
         snapshots: Vec::new(),
-        started_from: None,
-        compacted: BTreeMap::new(),
     }
+}
+
+/// `state` as the caller keeps it and reads it back: its encoding.
+fn kept(state: &SyncState) -> SyncState {
+    SyncState::decode(&state.encode()).unwrap()
 }
 
 fn records(db: &Database) -> Vec<Option<cairndb_core::Record>> {
@@ -933,7 +936,6 @@ fn setup(seed: u64, random: &Random) -> Setup {
             epoch_key: Key::from_bytes([1; 32]),
             admission: None,
         },
-        options,
         random,
     )
     .unwrap();
@@ -976,7 +978,7 @@ fn setup(seed: u64, random: &Random) -> Setup {
                 added_by: None,
                 added_before: None,
             };
-            machine.add(DatabaseSync::join(joining, options).unwrap());
+            machine.add(DatabaseSync::join(joining));
             open(
                 seed.wrapping_mul(7).wrapping_add(at as u64),
                 Some(device_id(&SYNC_ID, &fingerprint)),
@@ -1263,7 +1265,7 @@ fn a_copied_database_makes_new_keys() {
         db.apply(&log).unwrap();
         let options = world.devices[C].options;
         let mut machine = Connection::new(ORIGIN, options).unwrap();
-        machine.add(DatabaseSync::resume(stored(&world.devices[C]), options).unwrap());
+        machine.add(DatabaseSync::resume(stored(&world.devices[C])).unwrap());
         let d = world.relay.add_device();
         world.devices.push(Device {
             name: 'D',

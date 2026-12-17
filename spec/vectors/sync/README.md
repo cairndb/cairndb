@@ -25,6 +25,7 @@ Test cases for [sync.md](../../sync.md). Each file is one JSON object with `id` 
 | `pairingScan` | `pairing-001` | Build the code, the mailbox id, the MAC key and each slot's MAC and body. |
 | `pairingTyped` | `pairing-002` | Read each text in `readings` (to the 8-byte secret, or the error), and compute the mailbox id, the slots and the comparison code. |
 | `storageKeys` | `storage-001` | Give each object's key in the developer's storage. |
+| `syncState` | `syncstate-001` | For each case, encode `state` as the `syncState` row of [storage.md section 15.1](../../storage.md#151-tables-for-sync-and-encryption-phase-2) and get exactly `cbor`, and decode `cbor` and get `state`. A part not given is at its default. |
 
 ## Device list vectors
 

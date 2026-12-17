@@ -695,6 +695,7 @@ CREATE TABLE cairn_batches (
   hash      BLOB NOT NULL,     -- this batch's hash (encryption.md section 9.1)
   suite     INTEGER NOT NULL,  -- the signature's suite id
   signature BLOB NOT NULL,     -- the hybrid signature (encryption.md section 7)
+  quarantined INTEGER NOT NULL DEFAULT 0,  -- 1 if its transactions were quarantined for a cut-off (encryption.md section 9.4 step 7)
   PRIMARY KEY (dev, number)
 ) STRICT, WITHOUT ROWID;
 
@@ -709,6 +710,7 @@ CREATE TABLE cairn_sent (
   dev      INTEGER NOT NULL,     -- this device's own device id
   number   INTEGER NOT NULL,     -- batch number
   sealed   BLOB NOT NULL,        -- the sealed batch, the bytes sent every time (sync.md section 7.5)
+  transactions INTEGER NOT NULL, -- how many transactions it holds
   stored   INTEGER NOT NULL,     -- 1 once the relay or store has stored it; the row may then go
   PRIMARY KEY (dev, number)
 ) STRICT, WITHOUT ROWID;
@@ -754,12 +756,51 @@ CREATE TABLE cairn_reports (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE cairn_snapshots (
-  id     BLOB PRIMARY KEY,     -- the snapshot id
-  header BLOB NOT NULL         -- the signed header, as received (sync.md section 8.4)
+  id      BLOB PRIMARY KEY,    -- the snapshot id
+  header  BLOB NOT NULL,       -- the signed header, as received (sync.md section 8.4)
+  counted INTEGER NOT NULL     -- 1 once it has counted on this device
 ) STRICT, WITHOUT ROWID;
 ```
 
-The device list's computed state (current and removed devices, cut-offs, the current epoch) is derived from the entries, like the record tables from the log, and computed again whenever an entry arrives. `cairn_meta` gains `syncId` (the 16-byte sync id), `suite` (the database's current suite), `epoch` (the current epoch), `syncTarget` (the relay's origin or the store the app gave), `syncOn` (whether sync is on) and `reportSequence` (this device's last report sequence, also kept in the record outside the file, [sync.md section 8.1](sync.md#81-reports)). The database keys themselves are not stored: a device opens its own grants with its private key from the platform's key store (encryption.md section 8.3). The batch number used last is recorded with the write number in the record kept outside the file (section 4.5), with the same compare-and-set.
+The device list's computed state (current and removed devices, cut-offs, the current epoch) is derived from the entries, like the record tables from the log, and computed again whenever an entry arrives. `cairn_meta` gains `syncId` (the 16-byte sync id), `identity` (the identity's fingerprint), `suite` (the database's current suite), `epoch` (the current epoch), `syncTarget` (the relay's origin or the store the app gave), `syncOn` (whether sync is on), `reportSequence` (this device's last report sequence, also kept in the record outside the file, [sync.md section 8.1](sync.md#81-reports)) and `syncState` (below). `cairn_devices` gains `own INTEGER NOT NULL DEFAULT 0`: 1 for each device id this device writes or wrote under (a new id comes with new keys, sync.md section 7.9). The database keys themselves are not stored: a device opens its own grants with its private key from the platform's key store (encryption.md section 8.3). The batch number used last is recorded with the write number in the record kept outside the file (section 4.5), with the same compare-and-set.
+
+**What sync keeps across a restart.** A device keeps everything its sync needs to go on after the app starts again, from what sync asked it to store, and gives it back when it resumes. Nothing else is needed. The batch vector and the fetched vector (`cairn_device_ids.processed` and `fetched`) are worked out again on resuming, from the batches held, the version vector and the snapshot started from; batches waiting in memory and the relay's heads are fetched again from the relay. A snapshot header not yet put is not kept (sync.md section 8.4).
+
+| Part | Kept in | From |
+|---|---|---|
+| The sync id and the identity's fingerprint | `cairn_meta` `syncId`, `identity` | creating or joining |
+| This device's keys, and its old keys while new ones wait to be stored (sync.md section 7.9) | the platform's key store, never the file | creating, joining, new keys |
+| This device's device ids | `cairn_devices` rows with `own` 1 | the core |
+| Device list entries | `cairn_device_list`, read back in order of `number` (parents first) | each entry stored |
+| Grants | `cairn_grants` | each grant stored |
+| Batches held: device id, number, first and last write, previous hash, hash, and whether they were quarantined | `cairn_batches` | each batch stored; one may be stored again, after it was let go of to be fetched again, and a later store replaces the row (its `quarantined` may change) |
+| The version vector | `cairn_devices.held` | the core |
+| This device's own batch chains: number, hash and last write of each own batch | `cairn_batches` rows of its own ids | each own batch recorded before it is sent |
+| Own batches not yet acknowledged, with their transaction counts | `cairn_sent` rows with `stored` 0 | each own batch recorded, until acknowledged |
+| The report sequence and the latest report of each device | `cairn_meta` `reportSequence`, `cairn_reports.latest` | each report |
+| Snapshot headers, and whether each has counted on this device | `cairn_snapshots` | each change to the headers kept |
+| Everything else: whether the database is created, the admission value, the join target, what joining waits for, the outbox, the paired `addDevice` entries, a leave asked for, why new keys are needed, earlier keys, a hold on sealing, the snapshot started from and the compacted frontier | `cairn_meta` `syncState` | the action that changes each part |
+
+`syncState` is the deterministic CBOR of [sync.md section 2](sync.md#2-terms-and-conventions) of a map with unsigned integer keys. A part at its default (`false`, none, an empty list or map) is left out, so a state has one encoding, and a reader refuses a part written at its default, a key it does not know, a part of another kind, or a reason or error code it does not know (`malformed`):
+
+| Key | Part | Value | Default |
+|---|---|---|---|
+| 1 | created | `true` once the relay has the database this device created; `true` for a database it joined | `false` |
+| 2 | admission | bytes: the admission value, until created | none |
+| 3 | target | map<bytes16, uint>: the partner's batch vector, while joining (sync.md section 7.3); an empty map is a value | none |
+| 4 | addedBy | bytes32: the `addDevice` the partner named, while joining (sync.md section 9.1) | none |
+| 5 | addedBefore | uint: milliseconds since the Unix epoch by which the list must add this device (sync.md section 9.3) | none |
+| 6 | pairedAdds | list<bytes32>: paired `addDevice` entries in the outbox | empty |
+| 7 | outboxEntries | list<bytes>: this device's own entries still to send, parents first; entries passed on because the relay lacked them are not kept | empty |
+| 8 | outboxGrants | list<bytes>: grants still to send | empty |
+| 9 | leaving | `true`: the app asked this device to leave (sync.md section 7.7) | `false` |
+| 10 | newKeysNeeded | uint: why new keys are needed: 1 `refused`, 2 `batchConflict`, 3 `equivocation`, 4 `keysRefused`, 5 `late` (sync.md section 7.9) | none |
+| 11 | earlierKeys | list<[fingerprint bytes32, reportSequence uint]>: this device's earlier keys | empty |
+| 12 | sealingHeld | [entries list<bytes32>, devices list<bytes32>, rotation bool, error uint]: the hold on sealing after a refused own epoch entry, with the error code (sync.md section 13) | none |
+| 13 | startedFrom | [snapshotId bytes16, versionVector map<bytes16, uint>]: the snapshot this device started from | none |
+| 14 | compacted | map<bytes16, [number uint, lastWrite uint]>: the frontier the core may compact to, last given | empty |
+
+Vector: [`syncstate-001`](vectors/sync/syncstate-001.json).
 
 ## 16. Checklist for implementations
 

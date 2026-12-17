@@ -6,6 +6,11 @@
 //!
 //! This is narrower than the log's CBOR in the core (no text, negative integers or floats), and
 //! its own: sync reads bytes from other devices and the relay, and keeps its reader small.
+//!
+//! [`Item::decode`] reads a whole item into a tree, for the small objects of sync (entries,
+//! headers, slot bodies). [`Reader`] reads one head at a time, with the same rules, for a
+//! caller that knows the form it expects and builds its own values as it reads: a message
+//! (`protocol::message`), whose tree could take many times its size.
 
 /// One data item of sync's CBOR.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +38,12 @@ const RESERVE_AT_MOST: usize = 16;
 /// The bytes did not hold one item in sync's deterministic CBOR (`malformed`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Malformed;
+
+impl From<Malformed> for crate::Error {
+    fn from(_: Malformed) -> Self {
+        Self::Malformed
+    }
+}
 
 impl Item {
     /// The item's deterministic encoding. Map keys are put in the order of their encodings.
@@ -75,11 +86,9 @@ impl Item {
 
     /// Reads exactly one item from `bytes`, refusing any other form.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut reader = Reader { bytes, at: 0 };
+        let mut reader = Reader::new(bytes);
         let item = reader.item(1)?;
-        if reader.at != bytes.len() {
-            return Err(Malformed);
-        }
+        reader.finish()?;
         Ok(item)
     }
 }
@@ -108,12 +117,85 @@ fn head(out: &mut Vec<u8>, major: u8, n: u64) {
     }
 }
 
-struct Reader<'a> {
+/// Reads items of sync's deterministic CBOR one head at a time. Each method reads the next
+/// item, or the head of the next array or map, refusing it if it is not of the kind asked for
+/// or not in its shortest form. A caller reading a map checks the order of its keys.
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    /// Refuses bytes left after what was read.
+    pub(crate) fn finish(&self) -> Result<(), Malformed> {
+        if self.at == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(Malformed)
+        }
+    }
+
+    /// The kind of the next item, without reading it: its major type, or 7 for `false`,
+    /// `true` and `null`.
+    pub(crate) fn peek_major(&self) -> Option<u8> {
+        self.bytes.get(self.at).map(|first| first >> 5)
+    }
+
+    /// An unsigned integer.
+    pub(crate) fn unsigned(&mut self) -> Result<u64, Malformed> {
+        self.head(0)
+    }
+
+    /// A byte string, borrowed from the bytes read.
+    pub(crate) fn bytes(&mut self) -> Result<&'a [u8], Malformed> {
+        let n = self.head(2)?;
+        let n = self.count(n)?;
+        self.take(n)
+    }
+
+    /// The head of an array: its number of items, no more than the bytes left could hold.
+    pub(crate) fn array(&mut self) -> Result<usize, Malformed> {
+        let n = self.head(4)?;
+        self.count(n)
+    }
+
+    /// The head of a map: its number of pairs, no more than the bytes left could hold.
+    pub(crate) fn map(&mut self) -> Result<usize, Malformed> {
+        let n = self.head(5)?;
+        self.count(n)
+    }
+
+    /// `false` or `true`.
+    pub(crate) fn boolean(&mut self) -> Result<bool, Malformed> {
+        match self.take(1)?[0] {
+            0xf4 => Ok(false),
+            0xf5 => Ok(true),
+            _ => Err(Malformed),
+        }
+    }
+
+    /// Reads `null` if it comes next, and says whether it did.
+    pub(crate) fn null(&mut self) -> bool {
+        let null = self.bytes.get(self.at) == Some(&0xf6);
+        if null {
+            self.at += 1;
+        }
+        null
+    }
+
+    /// The argument of a head of major type `major`.
+    fn head(&mut self, major: u8) -> Result<u64, Malformed> {
+        let first = self.take(1)?[0];
+        if first >> 5 != major {
+            return Err(Malformed);
+        }
+        self.argument(first & 0x1f)
+    }
+
     fn item(&mut self, depth: usize) -> Result<Item, Malformed> {
         let first = self.take(1)?[0];
         let major = first >> 5;
@@ -168,9 +250,9 @@ impl Reader<'_> {
         let (n, least) = match info {
             0..=23 => return Ok(u64::from(info)),
             24 => (u64::from(self.take(1)?[0]), 24),
-            25 => (u64::from(u16::from_be_bytes(self.array()?)), 0x100),
-            26 => (u64::from(u32::from_be_bytes(self.array()?)), 0x1_0000),
-            27 => (u64::from_be_bytes(self.array()?), 0x1_0000_0000),
+            25 => (u64::from(u16::from_be_bytes(self.take_array()?)), 0x100),
+            26 => (u64::from(u32::from_be_bytes(self.take_array()?)), 0x1_0000),
+            27 => (u64::from_be_bytes(self.take_array()?), 0x1_0000_0000),
             // Reserved values, and indefinite lengths.
             _ => return Err(Malformed),
         };
@@ -199,14 +281,14 @@ impl Reader<'_> {
         Ok(n)
     }
 
-    fn take(&mut self, n: usize) -> Result<&[u8], Malformed> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Malformed> {
         let end = self.at.checked_add(n).ok_or(Malformed)?;
         let bytes = self.bytes.get(self.at..end).ok_or(Malformed)?;
         self.at = end;
         Ok(bytes)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Malformed> {
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], Malformed> {
         Ok(self.take(N)?.try_into().expect("took N bytes"))
     }
 }

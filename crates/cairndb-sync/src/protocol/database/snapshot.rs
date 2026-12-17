@@ -784,10 +784,26 @@ impl DatabaseSync {
     }
 
     /// The caller made the content asked for: the header is signed at the next chance.
-    pub(crate) fn snapshot_made(&mut self, id: SnapshotId, address: [u8; 32], size: u64) {
-        if let Some(making) = self.snapshots.making.take_if(|making| making.id == id) {
-            self.snapshots.made = Some((making, address, size));
+    /// Content made for another id than the one asked for (one given up meanwhile) is dropped.
+    pub(crate) fn snapshot_made(
+        &mut self,
+        id: SnapshotId,
+        address: [u8; 32],
+        size: u64,
+        out: &mut Vec<Action>,
+    ) {
+        match self.snapshots.making.take_if(|making| making.id == id) {
+            Some(making) => self.snapshots.made = Some((making, address, size)),
+            None => self.drop_blob(address, out),
         }
+    }
+
+    /// Asks the caller to delete the content of a snapshot this device made and will not put.
+    fn drop_blob(&self, address: [u8; 32], out: &mut Vec<Action>) {
+        out.push(Action::DropBlob {
+            sync_id: self.sync_id,
+            address,
+        });
     }
 
     /// The caller could not make it: "When" counts from its frontier, and a duty is tried
@@ -818,18 +834,41 @@ impl DatabaseSync {
         self.snapshots.check_due = true;
     }
 
-    /// The relay refused this device's snapshot (8.4, "Upload"; section 13). It is dropped:
-    /// after `snapshotConflict` the current one is fetched, after `gap` the relay's heads,
-    /// and a duty is tried again at the next exchange, with a frontier the relay holds. Other
-    /// errors go on as for any request.
-    pub(crate) fn snapshot_refused(&mut self, code: ErrorCode) {
+    /// The relay refused this device's snapshot (8.4, "Upload"; section 13). After a retry
+    /// code, a code to log in again, `unknownEpoch` or `unknownDevice`, the same header goes
+    /// again once the hold is over, or the login, or the entries the relay lacks (sent first).
+    /// Otherwise it is dropped, with its content's blob: after `snapshotConflict` the current
+    /// one is fetched, after `gap` the relay's heads, and a duty is tried again at the next
+    /// exchange, with a frontier the relay holds. Other errors go on as for any request.
+    ///
+    /// `snapshotConflict` naming this header's own snapshot means an earlier send of it was
+    /// stored and its reply lost: it is taken as stored, and its content kept.
+    pub(crate) fn snapshot_refused(
+        &mut self,
+        code: ErrorCode,
+        value: &Value,
+        out: &mut Vec<Action>,
+    ) {
+        if code == ErrorCode::SnapshotConflict
+            && let Some((header, _)) = &self.snapshots.putting
+            && matches!(value, Value::Bytes(id) if id[..] == header.body().snapshot_id[..])
+        {
+            self.snapshot_stored(out);
+            return;
+        }
         let Some((header, _)) = self.snapshots.putting.take() else {
             return;
         };
-        if code.handling() == Handling::Retry {
-            // Sent again, as the same header, once the hold is over.
+        let lacks_entry = matches!(code, ErrorCode::UnknownEpoch | ErrorCode::UnknownDevice);
+        if lacks_entry || matches!(code.handling(), Handling::Retry | Handling::Login) {
             self.snapshots.putting = Some((header, false));
+            if lacks_entry {
+                self.send_entries_relay_lacks(out);
+            }
             return;
+        }
+        if code != ErrorCode::BlobNotFound {
+            self.drop_blob(header.body().address, out);
         }
         if code == ErrorCode::SnapshotConflict {
             // Another device made one: the duty to answer `snapshotRequired` is done.
@@ -861,23 +900,21 @@ impl DatabaseSync {
         out: &mut Vec<Action>,
     ) -> Result<(), R::Error> {
         let epoch_now = self.keys.current(&self.list).map(|(epoch, _)| epoch);
-        if self
+        if let Some((_, address, _)) = self
             .snapshots
             .made
-            .as_ref()
-            .is_some_and(|(making, _, _)| Some(making.epoch) != epoch_now)
+            .take_if(|(making, _, _)| Some(making.epoch) != epoch_now)
         {
             // The epoch changed since the content was made: it is made again under the new key.
-            self.snapshots.made = None;
+            self.drop_blob(address, out);
             self.snapshots.check_due = true;
         }
-        if self
+        if let Some((header, _)) = self
             .snapshots
             .putting
-            .as_ref()
-            .is_some_and(|(header, sent)| !sent && Some(header.body().epoch) != epoch_now)
+            .take_if(|(header, sent)| !*sent && Some(header.body().epoch) != epoch_now)
         {
-            self.snapshots.putting = None;
+            self.drop_blob(header.body().address, out);
             self.snapshots.check_due = true;
         }
         if let Some((making, address, size)) = self.snapshots.made.take() {

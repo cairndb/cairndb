@@ -4,12 +4,17 @@
 
 use std::collections::BTreeMap;
 
-use cairndb_crypto::{HashLabel, Key, check_values_match, labelled_hash, pairing_mac};
+use cairndb_crypto::{
+    HashLabel, Key, check_values_match, labelled_hash, pairing_mac, verify_pairing_mac,
+};
 
 use crate::cbor::Item;
 use crate::device_list::{DeviceId, Fingerprint, Hash, KeyBytes, SyncId};
 use crate::error::Error;
-use crate::protocol::MAX_MAILBOX_BYTES;
+
+/// The largest body of a mailbox slot: 16 KiB (`spec/sync.md` section 14). Also the most a
+/// `mailboxPut` or `mailboxBody` message may carry.
+pub const MAX_MAILBOX_BYTES: usize = 16 << 10;
 
 /// A scanned code's slot body: the CBOR `[payload, mac]`, with
 /// `mac = HMAC-SHA-256(macKey, slot || payload)` (9.1).
@@ -27,8 +32,7 @@ pub fn slot_body(mac_key: &Key, slot: u8, payload: &[u8]) -> Vec<u8> {
 #[must_use]
 pub fn open_slot_body(mac_key: &Key, slot: u8, body: &[u8]) -> Option<Vec<u8>> {
     let (payload, mac) = pair(body)?;
-    let mac: [u8; 32] = mac.try_into().ok()?;
-    check_values_match(&pairing_mac(mac_key, slot, &payload), &mac).then_some(payload)
+    verify_pairing_mac(mac_key, slot, &payload, &mac).then_some(payload)
 }
 
 /// A typed code's commitment: `H("pairing-commit", payload || r)` (9.2).
