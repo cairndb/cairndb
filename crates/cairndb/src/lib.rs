@@ -29,12 +29,12 @@
 pub use cairndb_core::serde_json;
 pub use cairndb_core::{
     ApplyReport, Checkpoint, Conflicts, Cursor, CustomInput, Database, Decimal, DeleteConflict,
-    Deletion, DeviceId, Durability, EXPORT_FORMAT, Entry, Error, ErrorKind, Explanation,
-    FieldConflict, FieldType, Found, HistoryChange, HistoryEntry, HistoryKind, ImportReport,
-    ItemType, LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate, Location, LogCallback,
-    LogEntry, LogLevel, Logger, Platform, QuarantineReport, Query, QueryOptions, Read, Record,
-    Result, RuleFailure, RuleFunction, Rules, Schema, SlowQuery, SlowQueryHandler, Transaction,
-    Value, Version, WriteId,
+    Deletion, DeviceId, Durability, EXPORT_FORMAT, Entry, EntryCursor, EntryPage, Error, ErrorKind,
+    Explanation, FieldConflict, FieldType, Found, HistoryChange, HistoryEntry, HistoryKind,
+    ImportReport, ItemType, LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate, Location,
+    LogCallback, LogEntry, LogLevel, Logger, Platform, QuarantineReport, Query, QueryOptions, Read,
+    Record, Result, RuleFailure, RuleFunction, Rules, Schema, SlowQuery, SlowQueryHandler,
+    Transaction, Value, Version, WriteId,
 };
 pub use cairndb_core::{
     MigrationFailure, MigrationFunction, MigrationProgress, Migrations, OpenOptions,

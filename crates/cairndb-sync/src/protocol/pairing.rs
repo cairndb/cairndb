@@ -3,27 +3,25 @@
 //! and writes one slot at a time; what the app must see or decide comes back as
 //! [`Action::Pairing`] with a [`PairingUpdate`].
 //!
-//! A pairing lives in memory only: it lasts at most 10 minutes, and a restart ends it (the app
-//! starts again). The [`Connection`](super::Connection) carries its requests, which need no
-//! login (9.4), once the connection is started.
+//! A pairing lives in memory only: it lasts `pairingLifetime` (10 minutes by default), and a
+//! restart ends it (the app starts again). The [`Connection`](super::Connection) carries its
+//! requests, which need no login (9.4), once the connection is started.
 
 use std::collections::BTreeMap;
 
 use cairndb_crypto::{Key, PrivateKeys, RandomSource};
 
 use super::codes::{ErrorCode, Handling};
-use super::connection::MAX_RETRY_WAIT;
 use super::database::Joining;
 use super::events::Action;
 use super::message::{Body, Value};
+use super::options::{MAX_PAIRING_LIFETIME, MAX_RETRY_WAIT, SyncOptions};
 use crate::device_list::{DeviceId, Fingerprint, Hash, KeyBytes, SyncId};
 use crate::pairing::{
     Answer, Facts, MailboxId, ScannedCode, TypedCode, commitment, comparison_code, device_payload,
     open_commitment, open_slot_body, opening, read_device_payload, slot_body,
 };
 
-/// How long a pairing lasts on each side, from its start: a mailbox lives 10 minutes (9.4).
-pub(crate) const PAIRING_LIFETIME: u64 = 10 * 60 * 1000;
 /// The first wait before reading an empty slot again, and after each step forward.
 const FIRST_READ_WAIT: u64 = 1_000;
 /// The longest wait between reads of an empty slot: a pairing reads at most about 8 times a
@@ -143,9 +141,9 @@ pub enum PairingUpdate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PairingError {
-    /// Its 10 minutes passed.
+    /// Its lifetime passed.
     Expired,
-    /// Its 10 minutes passed, and a slot held a body that failed its check: the relay, or
+    /// Its lifetime passed, and a slot held a body that failed its check: the relay, or
     /// someone who saw the code, changed it.
     Tampered,
     /// A slot this device was to write already held other bytes (`slotTaken`): someone who saw
@@ -291,10 +289,11 @@ pub(crate) enum Replied {
 }
 
 /// The pairings of a connection.
-#[derive(Default)]
 pub(crate) struct Pairings {
     next: u64,
     active: BTreeMap<PairingId, Pairing>,
+    /// `pairingLifetime`.
+    lifetime: u64,
 }
 
 impl std::fmt::Debug for Pairings {
@@ -306,6 +305,15 @@ impl std::fmt::Debug for Pairings {
 }
 
 impl Pairings {
+    /// No pairings yet, with the lifetime of `options`.
+    pub(crate) fn new(options: &SyncOptions) -> Self {
+        Self {
+            next: 0,
+            active: BTreeMap::new(),
+            lifetime: options.pairing_lifetime,
+        }
+    }
+
     /// `E` makes a code for the database `sync_id`, whose identity is `identity` and whose
     /// batch vector is `held` (for a typed code's `payloadE`).
     pub(crate) fn start_existing<R: RandomSource + ?Sized>(
@@ -421,7 +429,7 @@ impl Pairings {
                 mailbox,
                 role,
                 step,
-                expires_at: now.saturating_add(PAIRING_LIFETIME),
+                expires_at: now.saturating_add(self.lifetime),
                 next_at: now,
                 wait: FIRST_READ_WAIT,
                 in_flight: false,
@@ -569,7 +577,7 @@ impl Pairings {
         }
     }
 
-    /// Pairings whose 10 minutes passed end.
+    /// Pairings whose lifetime passed end.
     pub(crate) fn tick(&mut self, now: u64, out: &mut Vec<Action>) {
         let expired: Vec<PairingId> = self
             .active
@@ -618,6 +626,11 @@ impl Pairings {
             return Replied::Nothing;
         };
         pairing.in_flight = false;
+        if now >= pairing.expires_at {
+            // Too late: the relay may have deleted the mailbox, whose slots anyone who saw the
+            // code may then write again. The next tick ends the pairing.
+            return Replied::Nothing;
+        }
         let step = pairing.step.clone();
         match (step, body) {
             (Step::Read(slot), Body::MailboxBody { body: Some(body) }) => {
@@ -859,7 +872,8 @@ impl Pairing {
     }
 
     /// On `N`, once it has `E`'s answer or facts: what the database joins with, and the update
-    /// for the app.
+    /// for the app. The list must add the device within 10 minutes after the pairing's end, the
+    /// longest lifetime, whatever the partner's.
     fn join(self) -> Option<(Joining, PairingUpdate)> {
         let (device, sync_id, identity, target, added_by) = match self.role {
             Role::NewScanned {
@@ -882,7 +896,8 @@ impl Pairing {
             } => (device, facts.sync_id, facts.identity, facts.held, None),
             _ => return None,
         };
-        let added_before = Some(self.expires_at.saturating_add(PAIRING_LIFETIME));
+        // The longest lifetime, as the partner's may be longer than this device's.
+        let added_before = Some(self.expires_at.saturating_add(MAX_PAIRING_LIFETIME));
         let update = PairingUpdate::Joining {
             sync_id,
             identity,
@@ -914,4 +929,65 @@ fn update(pairing: PairingId, update: PairingUpdate) -> Action {
 
 fn failed(pairing: PairingId, error: PairingError, added: Option<Fingerprint>) -> Action {
     update(pairing, PairingUpdate::Failed { error, added })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use cairndb_crypto::{PrivateKeys, Seeds};
+    #[cfg(target_family = "wasm")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    use super::{CodeKind, PairingCode, PairingUpdate, Pairings};
+    use crate::device_list::KeyBytes;
+    use crate::pairing::{ScannedCode, device_payload, slot_body};
+    use crate::protocol::events::Action;
+    use crate::protocol::message::Body;
+    use crate::protocol::options::SyncOptions;
+    use crate::testing::Counter;
+
+    /// A valid slot 1 that comes back at or after the pairing's lifetime is not taken: the
+    /// mailbox may be gone and written again by someone who saw the code. Just before, it is.
+    #[test]
+    fn a_mailbox_reply_after_the_lifetime_is_ignored() {
+        let random = Counter::new();
+        let keys = PrivateKeys::from_seeds(&Seeds::generate(&random).unwrap());
+        let body = |code: &PairingCode| {
+            let PairingCode::Scanned(bytes) = code else {
+                unreachable!()
+            };
+            let mac_key = ScannedCode::read(bytes).unwrap().mac_key();
+            let payload = device_payload(&KeyBytes::of(keys.public_keys()));
+            slot_body(&mac_key, 1, &payload)
+        };
+        let lifetime = SyncOptions::default().pairing_lifetime;
+        for (reply_at, taken) in [(lifetime - 1, true), (lifetime, false)] {
+            let mut pairings = Pairings::new(&SyncOptions::default());
+            let (id, code) = pairings
+                .start_existing(
+                    CodeKind::Scanned,
+                    [9; 16],
+                    [7; 32],
+                    BTreeMap::new(),
+                    0,
+                    &random,
+                )
+                .unwrap();
+            assert_eq!(pairings.requests(0, 1).len(), 1, "slot 1 is read");
+            let mut out = Vec::new();
+            let reply = Body::MailboxBody {
+                body: Some(body(&code)),
+            };
+            pairings.reply(id, reply, reply_at, &mut out);
+            let asks = matches!(
+                out[..],
+                [Action::Pairing {
+                    update: PairingUpdate::AsksToJoin { .. },
+                    ..
+                }]
+            );
+            assert_eq!(asks, taken, "a reply at {reply_at}");
+        }
+    }
 }

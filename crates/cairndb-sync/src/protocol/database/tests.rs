@@ -1405,6 +1405,36 @@ fn a_joining_device_waits_for_the_entry_that_adds_it() {
     assert_eq!(status.state, joining_state);
 }
 
+/// A joining device that is not added yet asks again after `joinRetry.first`, doubling up to
+/// `joinRetry.max`, when the app sets them.
+#[test]
+fn a_joining_device_asks_again_by_its_options() {
+    let world = World::new();
+    let options = SyncOptions {
+        join_retry: super::super::Backoff {
+            first: 6_000,
+            max: 15_000,
+        },
+        ..SyncOptions::default()
+    };
+    let joining = super::Joining {
+        sync_id: SYNC_ID,
+        identity: world.identity.public_keys().fingerprint(),
+        device: PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap()),
+        target: BTreeMap::new(),
+        added_by: None,
+        added_before: None,
+    };
+    let mut b = DatabaseSync::join(joining, options).unwrap();
+    let mut waits = Vec::new();
+    for _ in 0..4 {
+        b.not_added_yet(crate::protocol::ErrorCode::NotDevice, 0);
+        let error = b.status(crate::protocol::State::Syncing).error.unwrap();
+        waits.push(error.retry_at);
+    }
+    assert_eq!(waits, [6_000, 12_000, 15_000, 15_000].map(Some));
+}
+
 /// B stored that it was joining, but it had caught up and held the entry adding it before the
 /// restart: it resumes as joined.
 #[test]

@@ -100,8 +100,11 @@ struct Net {
 
 impl Net {
     fn new(seed: u64) -> Self {
+        Self::with(seed, SyncOptions::default())
+    }
+
+    fn with(seed: u64, options: SyncOptions) -> Self {
         let random = Random(Cell::new(seed));
-        let options = SyncOptions::default();
         let identity = new_keys(&random);
         let id: DeviceId = [0xe0; 16];
         let e_seeds = Seeds::generate(&random).unwrap();
@@ -718,6 +721,31 @@ fn a_stranger_who_answers_first_makes_the_join_fail() {
     assert!(net.machines[N].status(&SYNC_ID).is_none());
     net.run(5_000);
     assert_eq!(net.joins_failed[N].len(), 1);
+}
+
+/// A pairing lasts `pairingLifetime`; a joined device has 10 minutes after the pairing's end to
+/// be added, whatever its lifetime, as its partner's may be longer.
+#[test]
+fn a_pairing_lasts_its_lifetime() {
+    let mut options = SyncOptions::default();
+    options.pairing_lifetime = 120_000;
+    let mut net = Net::with(14, options);
+    let (on_e, _) = net.start(CodeKind::Scanned);
+    net.run(119_000);
+    assert_eq!(net.updates(E, on_e).len(), 0);
+    net.run(2_000);
+    assert_eq!(net.updates(E, on_e), [&failed(PairingError::Expired)]);
+
+    let (on_e, code) = net.start(CodeKind::Scanned);
+    let started = net.now;
+    let on_n = net.read(N, &code);
+    net.run(5_000);
+    net.confirm(E, on_e);
+    net.run(10_000);
+    let [PairingUpdate::Joining { added_before, .. }] = net.updates(N, on_n)[..] else {
+        panic!("N joins");
+    };
+    assert_eq!(*added_before, Some(started + 120_000 + 600_000));
 }
 
 /// E confirms a scanned code and cancels before slot 2 is written: the device it added is

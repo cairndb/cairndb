@@ -4,10 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-use super::{Entry, encoding};
+use super::{Entry, EntryCursor, EntryPage, encoding};
 use crate::database::Database;
 use crate::encoding::cbor::{self, DecodeError, Encoder, Item, Walker};
 use crate::error::{ErrorKind, Result, err};
@@ -158,7 +158,8 @@ pub(crate) fn encode_transaction(conn: &Connection, txn: i64) -> Result<Vec<u8>>
 
 impl Database {
     /// The change log entries this device holds that a device with `vector` lacks, in an order in
-    /// which they can be applied (each after every entry it saw).
+    /// which they can be applied (each after every entry it saw). All at once: for a large log,
+    /// [`Database::entries_page`] gives them in parts.
     ///
     /// **Unstable**: for tests and experiments, until sync between devices is built in a
     /// later version. It may change or go in any version, without notice.
@@ -167,27 +168,77 @@ impl Database {
     ///
     /// `storage` if SQLite fails or the log does not match its stored digests.
     pub fn entries_since(&self, vector: &BTreeMap<DeviceId, u64>) -> Result<Vec<Entry>> {
+        Ok(self.entries_page(vector, None, usize::MAX)?.entries)
+    }
+
+    /// The entries [`Database::entries_since`] gives, a part at a time: those after `after` (from
+    /// the first when `None`), in the same order, up to `max_bytes` of encodings in all. A part
+    /// holds at least one entry when any is left, even one larger than `max_bytes`. Give its
+    /// [`EntryPage::next`] for the next part, with the same `vector`. Entries written in between
+    /// come in a later part, and none comes twice: if the log lost the last entry given since
+    /// (a quarantine), the next part looks through the whole log again, past what was given.
+    /// A cursor is valid only while no quarantined transaction is taken back into the log (the
+    /// `removed` and `late` reasons of `spec/storage.md` section 5.7): transaction numbers are
+    /// used again, so one taken back at the cursor's number, with the same digest, would hide a
+    /// newer transaction below it. The code that takes them back must first make cursors fail
+    /// this check (for example with a counter in `cairn_meta` kept in the cursor).
+    ///
+    /// **Unstable**, as [`Database::entries_since`] is.
+    ///
+    /// # Errors
+    ///
+    /// `storage` if SQLite fails or the log does not match its stored digests.
+    pub fn entries_page(
+        &self,
+        vector: &BTreeMap<DeviceId, u64>,
+        after: Option<EntryCursor>,
+        max_bytes: usize,
+    ) -> Result<EntryPage> {
+        let mut given = BTreeMap::new();
+        let mut start = 0;
+        if let Some(cursor) = after {
+            // A transaction number is used again once the rows above it are gone: start after
+            // the cursor only while its row is the one given. Valid until quarantined
+            // transactions are taken back: see the doc above.
+            let digest: Option<Vec<u8>> = self
+                .conn
+                .query_row(
+                    "SELECT digest FROM cairn_transactions WHERE txn = ?1",
+                    [cursor.txn],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if digest.as_deref() == Some(cursor.digest.as_slice()) {
+                start = cursor.txn;
+            }
+            given = cursor.given;
+        }
         let mut statement = self.conn.prepare_cached(
             "SELECT t.txn, t.last, t.digest, d.id FROM cairn_transactions t
-             JOIN cairn_devices d ON d.dev = t.dev WHERE d.local = 0 ORDER BY t.txn",
+             JOIN cairn_devices d ON d.dev = t.dev WHERE d.local = 0 AND t.txn > ?1
+             ORDER BY t.txn",
         )?;
-        let rows = statement
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut out = Vec::new();
-        for (txn, last, digest, device) in rows {
-            let held = DeviceId::try_from(device.as_slice())
-                .ok()
-                .and_then(|id| vector.get(&id).copied())
+        let mut rows = statement.query([start])?;
+        let mut entries = Vec::new();
+        let mut total = 0_usize;
+        let mut last_taken = None;
+        while let Some(row) = rows.next()? {
+            let (txn, last, digest, device) = (
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            );
+            let id = DeviceId::try_from(device.as_slice()).ok();
+            let held = id
+                .and_then(|id| {
+                    let asked = vector.get(&id).copied();
+                    let sent = given.get(&id).copied();
+                    asked.max(sent)
+                })
                 .unwrap_or(0);
-            if u64::try_from(last).is_ok_and(|last| last <= held) {
+            let last = u64::try_from(last).ok();
+            if last.is_some_and(|last| last <= held) {
                 continue;
             }
             let bytes = encode_transaction(&self.conn, txn)?;
@@ -197,9 +248,26 @@ impl Database {
                     format!("transaction {txn} does not match its stored digest"),
                 );
             }
-            out.push(Entry { bytes });
+            // `last_taken` is `None` only before the first entry, which is always given.
+            if total.saturating_add(bytes.len()) > max_bytes
+                && let Some((txn, digest)) = last_taken
+            {
+                return Ok(EntryPage {
+                    entries,
+                    next: Some(EntryCursor { txn, digest, given }),
+                });
+            }
+            total = total.saturating_add(bytes.len());
+            if let (Some(id), Some(last)) = (id, last) {
+                given.insert(id, last);
+            }
+            last_taken = Some((txn, digest));
+            entries.push(Entry { bytes });
         }
-        Ok(out)
+        Ok(EntryPage {
+            entries,
+            next: None,
+        })
     }
 }
 

@@ -41,6 +41,8 @@ pub use message::{
     MAX_LOGIN_SYNC_IDS, MAX_MAILBOX_BYTES, MAX_MESSAGE_BYTES, MAX_PUT_BATCHES, Message, Outcome,
     Value,
 };
-pub use options::{MIN_CATCH_UP_MEMORY, MIN_INTERVAL, MIN_REPORT_INTERVAL, SyncOptions, When};
+pub use options::{
+    Backoff, MIN_CATCH_UP_MEMORY, MIN_INTERVAL, MIN_REPORT_INTERVAL, SyncOptions, When,
+};
 pub use pairing::{CodeInput, CodeKind, PairingCode, PairingError, PairingId, PairingUpdate};
 pub use status::{DeviceStatus, Notice, State, Status, StatusError, WaitingFor};

@@ -652,6 +652,90 @@ mod tests {
         b.check_derived_tables().unwrap();
     }
 
+    /// Parts of `max_bytes` give the same entries as all at once, in the same order; a part
+    /// holds one entry even when it is larger; entries written between parts come later; a
+    /// version vector leaves out what it holds in every part.
+    #[test]
+    fn entries_come_in_parts_of_at_most_max_bytes() {
+        let (mut a, _) = open(b'A');
+        for key in ["k1", "k2", "k3", "k4", "k5"] {
+            a.insert("notes", &note(key)).unwrap();
+        }
+        let all = a.entries_since(&BTreeMap::new()).unwrap();
+        let size = all[0].as_bytes().len();
+        let pages = |a: &Database, vector: &BTreeMap<DeviceId, u64>, max_bytes| {
+            let mut parts = Vec::new();
+            let mut after = None;
+            loop {
+                let page = a.entries_page(vector, after, max_bytes).unwrap();
+                parts.push(page.entries);
+                match page.next {
+                    Some(next) => after = Some(next),
+                    None => return parts,
+                }
+            }
+        };
+        let parts = pages(&a, &BTreeMap::new(), 2 * size + 1);
+        assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2, 1]);
+        assert_eq!(parts.concat(), all);
+        let parts = pages(&a, &BTreeMap::new(), 1);
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts.concat(), all);
+        assert_eq!(
+            pages(&a, &BTreeMap::new(), usize::MAX),
+            std::slice::from_ref(&all)
+        );
+
+        let first = a.entries_page(&BTreeMap::new(), None, size).unwrap();
+        a.insert("notes", &note("k6")).unwrap();
+        let mut got = first.entries;
+        let mut after = first.next;
+        while let Some(cursor) = after {
+            let page = a
+                .entries_page(&BTreeMap::new(), Some(cursor), size)
+                .unwrap();
+            got.extend(page.entries);
+            after = page.next;
+        }
+        assert_eq!(got, a.entries_since(&BTreeMap::new()).unwrap());
+        assert_eq!(got.len(), 6);
+
+        // The log loses its last rows between parts, as a quarantine removes them: the next
+        // write takes a transaction number already given, and still comes, once.
+        let first = a.entries_page(&BTreeMap::new(), None, 2 * size).unwrap();
+        for txn in 2..=6 {
+            a.conn
+                .execute("DELETE FROM cairn_writes WHERE txn = ?1", [txn])
+                .unwrap();
+            a.conn
+                .execute("DELETE FROM cairn_transactions WHERE txn = ?1", [txn])
+                .unwrap();
+        }
+        a.insert("notes", &note("k7")).unwrap();
+        let mut got = first.entries;
+        let mut after = first.next;
+        while let Some(cursor) = after {
+            let page = a
+                .entries_page(&BTreeMap::new(), Some(cursor), size)
+                .unwrap();
+            got.extend(page.entries);
+            after = page.next;
+        }
+        let held = a.entries_since(&BTreeMap::new()).unwrap();
+        assert_eq!(held.len(), 2, "k1, and k7 under a number given before");
+        assert_eq!(got.len(), 3, "k1 and k2 given, then k7");
+        assert_eq!(got.last(), held.last());
+
+        let vector = BTreeMap::from([(a.device_id(), 3)]);
+        let parts = pages(&a, &vector, size);
+        assert_eq!(parts.concat(), a.entries_since(&vector).unwrap());
+        assert_eq!(parts.concat().len(), 1, "only k7 is above 3");
+        let none = a
+            .entries_page(&a.version_vector().unwrap(), None, size)
+            .unwrap();
+        assert_eq!((none.entries.len(), none.next), (0, None));
+    }
+
     #[test]
     fn the_writes_of_a_transaction_are_found_by_index() {
         let (db, _) = open(b'A');

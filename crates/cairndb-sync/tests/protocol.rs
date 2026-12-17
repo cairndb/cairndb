@@ -383,24 +383,41 @@ impl World<'_> {
             })
             .chain([(own, device.handed_to)])
             .collect();
-        let transactions: Vec<Vec<u8>> = device
-            .db
-            .entries_since(&vector)
-            .unwrap()
-            .into_iter()
-            .map(CoreEntry::into_bytes)
-            .collect();
-        if transactions.is_empty() {
-            return;
+        // A part at a time, as for a large first catch-up: never the whole log in memory. One
+        // entry a part, so that every hand of more than one transaction takes several parts.
+        // What was handed is recorded once the last part is.
+        let handed_to = device.db.version_vector().unwrap().get(&own).copied();
+        let max_bytes = 1;
+        let mut after = None;
+        let mut handed = false;
+        loop {
+            let page = self.devices[at]
+                .db
+                .entries_page(&vector, after, max_bytes)
+                .unwrap();
+            if !page.entries.is_empty() {
+                handed = true;
+                let transactions = page
+                    .entries
+                    .into_iter()
+                    .map(CoreEntry::into_bytes)
+                    .collect();
+                self.handle(
+                    at,
+                    Event::Transactions {
+                        sync_id: SYNC_ID,
+                        transactions,
+                    },
+                );
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
         }
-        device.handed_to = device.db.version_vector().unwrap()[&own];
-        self.handle(
-            at,
-            Event::Transactions {
-                sync_id: SYNC_ID,
-                transactions,
-            },
-        );
+        if handed && let Some(handed_to) = handed_to {
+            self.devices[at].handed_to = handed_to;
+        }
     }
 
     /// Device `at` restarts: the connection drops, and the machine is built again from what

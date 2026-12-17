@@ -11,11 +11,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use cairndb_crypto::{PrivateKeys, RandomSource};
 
 use super::codes::{ErrorCode, Handling};
-use super::database::{DatabaseSync, Joining, RETRY_LATER, Requested};
+use super::database::{DatabaseSync, Joining, Requested};
 use super::events::{Action, Event, Failed};
 use super::login::login;
 use super::message::{Body, Message, Value};
-use super::options::{SyncOptions, When};
+use super::options::{MAX_RETRY_WAIT, SyncOptions, When};
 use super::pairing::{
     CodeInput, CodeKind, Confirmed, PairingCode, PairingError, PairingId, PairingUpdate, Pairings,
     Replied,
@@ -24,28 +24,15 @@ use super::status::{State as StatusState, Status};
 use crate::SendError;
 use crate::device_list::{Fingerprint, SyncId};
 
-/// A device sends `ping` after this long without sending (4.2).
-const KEEPALIVE: u64 = 25_000;
-/// A connection with nothing from the relay for this long is dead (4.2).
-const DEAD_AFTER: u64 = 60_000;
-/// A request with no reply after this long: the connection is closed and opened again, as the
-/// relay may have lost it.
-const REPLY_TIMEOUT: u64 = 60_000;
 /// How long the first login waits for the challenge the relay pushes on opening before it asks
 /// for one.
 const CHALLENGE_WAIT: u64 = 10_000;
-/// The first backoff, and the one after a connection lasted [`STEADY`] (4.2).
-const FIRST_BACKOFF: u64 = 1_000;
-/// The longest backoff (4.2).
-const MAX_BACKOFF: u64 = 60_000;
-/// A connection that lasted this long resets the backoff (4.2).
+/// A connection that lasted this long resets the backoff to `reconnect.first` (4.2).
 const STEADY: u64 = 60_000;
 /// A challenge's nonce is valid for 60 seconds; one older than this is not used.
 const NONCE_LIFETIME: u64 = 55_000;
 /// The most requests waiting for replies on the connection (section 14).
 const MAX_WAITING_REQUESTS: usize = 32;
-/// The longest wait a relay's retry time may set: 24 hours (section 14).
-pub(super) const MAX_RETRY_WAIT: u64 = 24 * 60 * 60 * 1000;
 
 /// Where the connection is (`spec/sync.md` section 12.1). Each database may also be stopped,
 /// which its [`Status`] says.
@@ -130,7 +117,7 @@ impl Connection {
             options,
             phase: Phase::Off,
             databases: BTreeMap::new(),
-            pairings: Pairings::default(),
+            pairings: Pairings::new(&options),
             requests: BTreeMap::new(),
             next_id: 1,
             nonce: None,
@@ -138,7 +125,7 @@ impl Connection {
             login_queue: VecDeque::new(),
             logging_in: None,
             creating: BTreeSet::new(),
-            backoff: FIRST_BACKOFF,
+            backoff: options.reconnect.first,
             retry_at: 0,
             least_retry_at: 0,
             connected_at: 0,
@@ -202,11 +189,11 @@ impl Connection {
             Phase::Waiting => vec![self.retry_at],
             Phase::Open => {
                 let mut times = vec![
-                    self.last_sent.saturating_add(KEEPALIVE),
-                    self.last_received.saturating_add(DEAD_AFTER),
+                    self.last_sent.saturating_add(self.options.keep_alive),
+                    self.last_received.saturating_add(self.options.dead_after),
                 ];
                 if let Some(oldest) = self.requests.values().map(|&(_, at)| at).min() {
-                    times.push(oldest.saturating_add(REPLY_TIMEOUT));
+                    times.push(oldest.saturating_add(self.options.reply_timeout));
                 }
                 if self.challenge_asked && !self.challenge_in_flight() {
                     times.push(self.connected_at.saturating_add(CHALLENGE_WAIT));
@@ -382,8 +369,9 @@ impl Connection {
     /// first, as [`Connection::handle`] returns it. The pairing then reads and writes the
     /// relay's mailbox over this connection, once it is started. [`Action::Pairing`] tells the
     /// app when a device asks to join ([`PairingUpdate::AsksToJoin`]), and how the pairing
-    /// ends. It lasts 10 minutes, in memory only. A failure of the random source after the code
-    /// is made is tried again at the next event, as in [`Connection::handle`].
+    /// ends. It lasts `pairingLifetime` (10 minutes by default), in memory only. A failure of
+    /// the random source after the code is made is tried again at the next event, as in
+    /// [`Connection::handle`].
     ///
     /// # Errors
     ///
@@ -471,7 +459,7 @@ impl Connection {
     ///
     /// [`Failed`], holding the actions up to the failure, and as its error:
     /// [`SendError::Refused`] with [`crate::Error::InvalidValue`] for a pairing that is not
-    /// waiting for a confirmation or whose 10 minutes passed, or, ending the pairing, for a
+    /// waiting for a confirmation or whose lifetime passed, or, ending the pairing, for a
     /// device already in the list or as [`Connection::start_pairing`] when the database can no
     /// longer add a device; [`SendError::Random`] when the random source fails (the pairing
     /// still waits, and may be confirmed again).
@@ -739,21 +727,25 @@ impl Connection {
 
     /// The connection closed: requests in flight are lost; the machine waits a random time up
     /// to the backoff, at least what the relay asked, and connects again (4.2). Without random
-    /// bytes it waits the whole backoff.
+    /// bytes it waits the whole backoff. The waits spread devices out but do not by themselves
+    /// keep within the relay's logins a minute (section 14): its `rateLimited` sets the wait.
     fn closed<R: RandomSource + ?Sized>(&mut self, now: u64, random: &R) {
         if !matches!(self.phase, Phase::Open | Phase::Connecting) {
             return;
         }
         if self.phase == Phase::Open && now.saturating_sub(self.connected_at) >= STEADY {
-            self.backoff = FIRST_BACKOFF;
+            self.backoff = self.options.reconnect.first;
         }
         let mut bytes = [0; 8];
         let wait = match random.fill_random(&mut bytes) {
-            Ok(()) => u64::from_le_bytes(bytes) % (self.backoff + 1),
+            Ok(()) => u64::from_le_bytes(bytes) % self.backoff.saturating_add(1),
             Err(_) => self.backoff,
         };
         self.retry_at = now.saturating_add(wait).max(self.least_retry_at);
-        self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
+        self.backoff = self
+            .backoff
+            .saturating_mul(2)
+            .min(self.options.reconnect.max);
         self.forget_connection();
         self.phase = Phase::Waiting;
     }
@@ -836,10 +828,13 @@ impl Connection {
         let timed_out = self
             .requests
             .values()
-            .any(|&(_, at)| now >= at.saturating_add(REPLY_TIMEOUT));
+            .any(|&(_, at)| now >= at.saturating_add(self.options.reply_timeout));
         match self.phase {
             Phase::Waiting if now >= self.retry_at => self.connect(out),
-            Phase::Open if now >= self.last_received.saturating_add(DEAD_AFTER) || timed_out => {
+            Phase::Open
+                if now >= self.last_received.saturating_add(self.options.dead_after)
+                    || timed_out =>
+            {
                 self.fail(now, random, out);
             }
             Phase::Open => {
@@ -849,7 +844,7 @@ impl Connection {
                 {
                     self.send(Body::GetChallenge, Request::Challenge, now, out);
                 }
-                if now >= self.last_sent.saturating_add(KEEPALIVE) {
+                if now >= self.last_sent.saturating_add(self.options.keep_alive) {
                     self.send(Body::Ping, Request::Ping, now, out);
                 }
                 if self.options.when == When::Interval && now >= self.next_heads_at {
@@ -1309,7 +1304,7 @@ impl Connection {
         };
         let wait = match (code.handling(), value) {
             (Handling::Retry, Value::Uint(wait)) => (*wait).clamp(1, MAX_RETRY_WAIT),
-            _ => RETRY_LATER,
+            _ => self.options.retry_later,
         };
         if stops_the_database(code) {
             db.stop(code);

@@ -1,6 +1,6 @@
 //! The options of sync (`spec/sync.md` section 16), in one struct with their defaults. Every
 //! trade-off is an option; the safety floors (sealing, signing, every check on receipt, the
-//! order of sending) are not.
+//! order of sending, the longest retry time a relay may set) are not.
 
 use cairndb_crypto::DEFAULT_PADDING_MINIMUM;
 
@@ -19,6 +19,15 @@ pub enum When {
     Interval,
     /// Only `syncNow`; pushed `heads` only count for the status.
     Manual,
+}
+
+/// A wait that starts at `first` and doubles after each try, up to `max` (milliseconds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Backoff {
+    /// The first wait.
+    pub first: u64,
+    /// The longest wait.
+    pub max: u64,
 }
 
 /// The options of sync for one relay connection, with the defaults of section 16. Whether sync
@@ -63,6 +72,40 @@ pub struct SyncOptions {
     /// `snapshotBytes`: or once those batches' sealed bytes are more than this many; at least 1.
     /// Default 64 MiB.
     pub snapshot_bytes: u64,
+    /// `keepAlive`: milliseconds without sending after which the device sends `ping` (4.2), from
+    /// 5,000 to 60,000 (the relay closes a connection silent for 90 seconds). Default 25,000.
+    pub keep_alive: u64,
+    /// `deadAfter`: milliseconds without any message from the relay after which the connection
+    /// is dead and opened again (4.2); from twice `keepAlive` (so that a quiet, healthy
+    /// connection is not closed) to 600,000. Default 60,000.
+    pub dead_after: u64,
+    /// `replyTimeout`: milliseconds a request waits for its reply before the connection is
+    /// closed and opened again, as the relay may have lost it; from 10,000 to 600,000. Default
+    /// 60,000.
+    pub reply_timeout: u64,
+    /// `reconnect`: the backoff before connecting again after a close or a failure (4.2). The
+    /// device waits a random time up to the backoff (always: it stops every client of a relay
+    /// connecting again at once), and the backoff starts again from `first` once a connection
+    /// lasted a minute. `first` at least 1,000; `max` at least `first` and 10,000 (so the random
+    /// waits spread), and at most 24 hours. Default 1,000 and 60,000.
+    pub reconnect: Backoff,
+    /// `joinRetry`: the backoff of a joining database that is not added yet before it logs in
+    /// again (9.3). `first` at least 5,000; `max` at least `first` and 10,000 (within the
+    /// relay's 10 logins a minute per address, section 14), and at most 24 hours. Default
+    /// 5,000 and 60,000.
+    pub join_retry: Backoff,
+    /// `retryLater`: milliseconds a database waits before it tries again a request the relay
+    /// refused with an error to fix or to report for one item, or with a retry error that gave
+    /// no time (section 13). From 1,000 to 24 hours. Default 60,000.
+    pub retry_later: u64,
+    /// `pairingLifetime`: milliseconds a pairing lasts on each side from its start (9.3), from
+    /// 60,000 to 600,000. The upper bound is a floor: the relay deletes a mailbox 10 minutes
+    /// after its first put (9.4), and its slots can then be written again; the cap bounds each
+    /// side to a mailbox life it starts or that starts after it (an onlooker's early first put
+    /// is the case left, 9.3). A shorter pairing leaves a shown code usable for less time. A joined
+    /// device that is not added has 10 minutes after the pairing's end, whatever this option,
+    /// so that a partner with a longer lifetime still has time to add it. Default 600,000.
+    pub pairing_lifetime: u64,
 }
 
 /// The smallest `catchUpMemory`: 8 MiB.
@@ -76,6 +119,50 @@ pub const MIN_INTERVAL: u64 = 1_000;
 
 /// The smallest `waitingBatchAge`: 1 second.
 pub const MIN_WAITING_BATCH_AGE: u64 = 1_000;
+
+/// The longest wait a relay's retry time may set: 24 hours (section 14). A floor, not an option:
+/// a hostile relay cannot stop sync for longer. It is also the longest `reconnect.max`,
+/// `joinRetry.max` and `retryLater`.
+pub(crate) const MAX_RETRY_WAIT: u64 = 24 * 60 * 60 * 1000;
+
+/// The smallest `keepAlive`: 5 seconds.
+const MIN_KEEP_ALIVE: u64 = 5_000;
+
+/// The largest `keepAlive`: 60 seconds, under the 90 seconds of silence after which the relay
+/// closes a connection (4.2).
+const MAX_KEEP_ALIVE: u64 = 60_000;
+
+/// The longest `deadAfter` and `replyTimeout`: 10 minutes.
+const MAX_TIMEOUT: u64 = 600_000;
+
+/// The shortest `replyTimeout`: 10 seconds.
+const MIN_REPLY_TIMEOUT: u64 = 10_000;
+
+/// The smallest `reconnect.first`: 1 second, over which the devices of a restarted relay
+/// spread their first reconnects.
+const MIN_RECONNECT: u64 = 1_000;
+
+/// The smallest `reconnect.max` and `joinRetry.max`: 10 seconds, so that random waits spread
+/// and a joining database logs in at most about 6 times a minute. Random reconnect waits
+/// average half the backoff, so reconnects alone may pass section 14's 10 logins a minute;
+/// the relay's `rateLimited` then sets the wait.
+const MIN_BACKOFF_MAX: u64 = 10_000;
+
+/// The smallest `joinRetry.first`: 5 seconds.
+const MIN_JOIN_RETRY: u64 = 5_000;
+
+/// The smallest `retryLater`: 1 second.
+const MIN_RETRY: u64 = 1_000;
+
+/// The shortest `pairingLifetime`: 1 minute.
+const MIN_PAIRING_LIFETIME: u64 = 60_000;
+
+/// The longest `pairingLifetime`, and the time after a pairing's end for a joined device to
+/// be added: 10 minutes, the relay's mailbox life (9.4). A floor: it bounds a pairing to a
+/// mailbox life its own side starts, or one that starts after it (an onlooker who saw the code
+/// can still make the first put early, 9.3); and a not-added window of the longest lifetime
+/// covers a partner whose lifetime is longer than this device's.
+pub(crate) const MAX_PAIRING_LIFETIME: u64 = 10 * 60 * 1000;
 
 /// The default `snapshotTransactions`: 10,000.
 const DEFAULT_SNAPSHOT_TRANSACTIONS: u64 = 10_000;
@@ -97,6 +184,19 @@ impl Default for SyncOptions {
             compaction: false,
             snapshot_transactions: DEFAULT_SNAPSHOT_TRANSACTIONS,
             snapshot_bytes: DEFAULT_SNAPSHOT_BYTES,
+            keep_alive: 25_000,
+            dead_after: 60_000,
+            reply_timeout: 60_000,
+            reconnect: Backoff {
+                first: 1_000,
+                max: 60_000,
+            },
+            join_retry: Backoff {
+                first: 5_000,
+                max: 60_000,
+            },
+            retry_later: 60_000,
+            pairing_lifetime: 10 * 60 * 1000,
         }
     }
 }
@@ -106,22 +206,69 @@ impl SyncOptions {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidValue`] when one is outside them.
+    /// [`Error::InvalidValue`] when one is outside them; [`SyncOptions::invalid_option`] names
+    /// it.
     pub fn check(&self) -> Result<(), Error> {
-        let valid = self.interval >= MIN_INTERVAL
-            && (MIN_BATCH_BYTES..=MAX_TRANSACTION_BYTES).contains(&self.max_batch_bytes)
-            && self.catch_up_memory >= MIN_CATCH_UP_MEMORY
-            && self.report_interval >= MIN_REPORT_INTERVAL
-            && self.padding_minimum.is_power_of_two()
-            && (4_096..=1_048_576).contains(&self.padding_minimum)
-            && self.waiting_batch_age >= MIN_WAITING_BATCH_AGE
-            && self.snapshot_transactions >= 1
-            && self.snapshot_bytes >= 1;
-        if valid {
-            Ok(())
-        } else {
-            Err(Error::InvalidValue)
+        match self.invalid_option() {
+            None => Ok(()),
+            Some(_) => Err(Error::InvalidValue),
         }
+    }
+
+    /// The name in `spec/sync.md` section 16 (`keepAlive`, not `keep_alive`: the names are the
+    /// same in every language) of the first option outside its allowed values, for the message
+    /// of `invalidValue`; `None` when every one is valid.
+    #[must_use]
+    pub fn invalid_option(&self) -> Option<&'static str> {
+        let keep_alive = self.keep_alive;
+        let checks = [
+            ("interval", self.interval >= MIN_INTERVAL),
+            (
+                "maxBatchBytes",
+                (MIN_BATCH_BYTES..=MAX_TRANSACTION_BYTES).contains(&self.max_batch_bytes),
+            ),
+            ("catchUpMemory", self.catch_up_memory >= MIN_CATCH_UP_MEMORY),
+            (
+                "reportInterval",
+                self.report_interval >= MIN_REPORT_INTERVAL,
+            ),
+            (
+                "paddingMinimum",
+                self.padding_minimum.is_power_of_two()
+                    && (4_096..=1_048_576).contains(&self.padding_minimum),
+            ),
+            (
+                "waitingBatchAge",
+                self.waiting_batch_age >= MIN_WAITING_BATCH_AGE,
+            ),
+            ("snapshotTransactions", self.snapshot_transactions >= 1),
+            ("snapshotBytes", self.snapshot_bytes >= 1),
+            (
+                "keepAlive",
+                (MIN_KEEP_ALIVE..=MAX_KEEP_ALIVE).contains(&keep_alive),
+            ),
+            (
+                "deadAfter",
+                (keep_alive.saturating_mul(2)..=MAX_TIMEOUT).contains(&self.dead_after),
+            ),
+            (
+                "replyTimeout",
+                (MIN_REPLY_TIMEOUT..=MAX_TIMEOUT).contains(&self.reply_timeout),
+            ),
+            ("reconnect", backoff_valid(self.reconnect, MIN_RECONNECT)),
+            (
+                "retryLater",
+                (MIN_RETRY..=MAX_RETRY_WAIT).contains(&self.retry_later),
+            ),
+            ("joinRetry", backoff_valid(self.join_retry, MIN_JOIN_RETRY)),
+            (
+                "pairingLifetime",
+                (MIN_PAIRING_LIFETIME..=MAX_PAIRING_LIFETIME).contains(&self.pairing_lifetime),
+            ),
+        ];
+        checks
+            .into_iter()
+            .find_map(|(name, valid)| (!valid).then_some(name))
     }
 
     /// The options of the batching window, for a [`Gatherer`](crate::batch::Gatherer).
@@ -134,6 +281,14 @@ impl SyncOptions {
     }
 }
 
+/// Whether a backoff's `first` is at least `min_first`, and its `max` at least `first` and
+/// 10 seconds and at most 24 hours.
+fn backoff_valid(backoff: Backoff, min_first: u64) -> bool {
+    backoff.first >= min_first
+        && backoff.max >= backoff.first.max(MIN_BACKOFF_MAX)
+        && backoff.max <= MAX_RETRY_WAIT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,30 +297,81 @@ mod tests {
 
     #[test]
     fn defaults_are_valid_and_limits_are_checked() {
+        type Change<'a> = &'a dyn Fn(&mut SyncOptions);
         assert_eq!(SyncOptions::default().check(), Ok(()));
-        let with = |change: fn(&mut SyncOptions)| {
+        assert_eq!(SyncOptions::default().invalid_option(), None);
+        let backoff = |first, max| Backoff { first, max };
+        let with = |change: Change<'_>| {
             let mut options = SyncOptions::default();
             change(&mut options);
-            options.check()
+            options
         };
-        assert_eq!(with(|o| o.batch_window = 0), Ok(()));
-        assert_eq!(with(|o| o.max_batch_bytes = 4 << 20), Ok(()));
-        assert_eq!(with(|o| o.snapshot_transactions = 1), Ok(()));
-        assert_eq!(with(|o| o.compaction = true), Ok(()));
-        for change in [
-            (|o: &mut SyncOptions| o.max_batch_bytes = (64 << 10) - 1) as fn(&mut SyncOptions),
-            |o| o.max_batch_bytes = (4 << 20) + 1,
-            |o| o.catch_up_memory = (8 << 20) - 1,
-            |o| o.report_interval = 9_999,
-            |o| o.interval = 999,
-            |o| o.padding_minimum = 5_000,
-            |o| o.padding_minimum = 2_048,
-            |o| o.padding_minimum = 2 << 20,
-            |o| o.waiting_batch_age = 999,
-            |o| o.snapshot_transactions = 0,
-            |o| o.snapshot_bytes = 0,
-        ] {
-            assert_eq!(with(change), Err(Error::InvalidValue));
+        let valid: [Change<'_>; 21] = [
+            &|o| o.batch_window = 0,
+            &|o| o.max_batch_bytes = 4 << 20,
+            &|o| o.snapshot_transactions = 1,
+            &|o| o.compaction = true,
+            &|o| o.keep_alive = 5_000,
+            &|o| {
+                o.keep_alive = 60_000;
+                o.dead_after = 120_000;
+            },
+            &|o| o.dead_after = 50_000,
+            &|o| o.dead_after = 600_000,
+            &|o| o.reply_timeout = 10_000,
+            &|o| o.reply_timeout = 600_000,
+            &|o| o.reconnect = backoff(1_000, 10_000),
+            &|o| o.reconnect = backoff(20_000, 20_000),
+            &|o| o.reconnect.max = MAX_RETRY_WAIT,
+            &|o| o.join_retry = backoff(5_000, 10_000),
+            &|o| o.join_retry = backoff(20_000, 20_000),
+            &|o| o.join_retry.max = MAX_RETRY_WAIT,
+            &|o| o.retry_later = 1_000,
+            &|o| o.retry_later = MAX_RETRY_WAIT,
+            &|o| o.pairing_lifetime = 60_000,
+            &|o| o.pairing_lifetime = 600_000,
+            &|o| o.interval = 1_000,
+        ];
+        for change in valid {
+            assert_eq!(with(change).invalid_option(), None);
+        }
+        let invalid: [(Change<'_>, &str); 31] = [
+            (&|o| o.max_batch_bytes = (64 << 10) - 1, "maxBatchBytes"),
+            (&|o| o.max_batch_bytes = (4 << 20) + 1, "maxBatchBytes"),
+            (&|o| o.catch_up_memory = (8 << 20) - 1, "catchUpMemory"),
+            (&|o| o.report_interval = 9_999, "reportInterval"),
+            (&|o| o.interval = 999, "interval"),
+            (&|o| o.padding_minimum = 5_000, "paddingMinimum"),
+            (&|o| o.padding_minimum = 2_048, "paddingMinimum"),
+            (&|o| o.padding_minimum = 2 << 20, "paddingMinimum"),
+            (&|o| o.waiting_batch_age = 999, "waitingBatchAge"),
+            (&|o| o.snapshot_transactions = 0, "snapshotTransactions"),
+            (&|o| o.snapshot_bytes = 0, "snapshotBytes"),
+            (&|o| o.keep_alive = 4_999, "keepAlive"),
+            (&|o| o.keep_alive = 60_001, "keepAlive"),
+            (&|o| o.dead_after = 49_999, "deadAfter"),
+            (&|o| o.dead_after = 600_001, "deadAfter"),
+            (&|o| o.keep_alive = 40_000, "deadAfter"),
+            (&|o| o.reply_timeout = 9_999, "replyTimeout"),
+            (&|o| o.reply_timeout = 600_001, "replyTimeout"),
+            (&|o| o.reconnect.first = 999, "reconnect"),
+            (&|o| o.reconnect.max = 9_999, "reconnect"),
+            (&|o| o.reconnect = backoff(20_000, 19_999), "reconnect"),
+            (&|o| o.reconnect.max = MAX_RETRY_WAIT + 1, "reconnect"),
+            (&|o| o.join_retry.first = 4_999, "joinRetry"),
+            (&|o| o.join_retry.max = 9_999, "joinRetry"),
+            (&|o| o.join_retry = backoff(20_000, 19_999), "joinRetry"),
+            (&|o| o.join_retry.max = MAX_RETRY_WAIT + 1, "joinRetry"),
+            (&|o| o.retry_later = 999, "retryLater"),
+            (&|o| o.retry_later = MAX_RETRY_WAIT + 1, "retryLater"),
+            (&|o| o.pairing_lifetime = 59_999, "pairingLifetime"),
+            (&|o| o.pairing_lifetime = 600_001, "pairingLifetime"),
+            (&|o| o.max_batch_bytes = 0, "maxBatchBytes"),
+        ];
+        for (change, name) in invalid {
+            let options = with(change);
+            assert_eq!(options.invalid_option(), Some(name));
+            assert_eq!(options.check(), Err(Error::InvalidValue));
         }
     }
 }

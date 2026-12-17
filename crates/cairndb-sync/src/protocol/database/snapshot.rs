@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cairndb_crypto::RandomSource;
 
-use super::{DatabaseSync, RETRY_LATER, Requested};
+use super::{DatabaseSync, Requested};
 use crate::batch::{HeldBatches, Link, OwnChain};
 use crate::device_list::{DeviceId, Fingerprint, Hash};
 use crate::protocol::codes::{ErrorCode, Handling};
@@ -606,7 +606,7 @@ impl DatabaseSync {
         match value {
             Value::Bytes(bytes) => {
                 let Ok(id) = SnapshotId::try_from(bytes.as_slice()) else {
-                    self.snapshots.batches_after = now.saturating_add(RETRY_LATER);
+                    self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
                     return self.set_error("malformed", None, Some(self.snapshots.batches_after));
                 };
                 self.snapshots.required = Some(Required::Snapshot(id));
@@ -622,7 +622,7 @@ impl DatabaseSync {
             self.snapshots.null_required = true;
             self.snapshots.check_due = true;
         }
-        self.snapshots.batches_after = now.saturating_add(RETRY_LATER);
+        self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
         self.set_error(
             ErrorCode::SnapshotRequired.name(),
             Some(ErrorCode::SnapshotRequired),
@@ -645,7 +645,7 @@ impl DatabaseSync {
                 device: body.signer,
             });
             self.snapshots.required = None;
-            self.snapshots.batches_after = now.saturating_add(RETRY_LATER);
+            self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
             return;
         }
         if self.target.is_none() {
@@ -663,7 +663,7 @@ impl DatabaseSync {
                     device: body.signer,
                 });
                 self.snapshots.required = None;
-                self.snapshots.batches_after = now.saturating_add(RETRY_LATER);
+                self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
                 return;
             }
         }
@@ -671,7 +671,7 @@ impl DatabaseSync {
             // Its epoch's key comes with the grants; judged again when the relay names it.
             self.grants_due = true;
             self.snapshots.required = None;
-            self.snapshots.batches_after = now.saturating_add(RETRY_LATER);
+            self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
             return;
         };
         let key = snapshot_key(key, &self.sync_id, body.epoch, &id);
@@ -753,7 +753,7 @@ impl DatabaseSync {
         {
             self.snapshots.loading = None;
             self.snapshots.required = None;
-            self.snapshots.batches_after = now.saturating_add(RETRY_LATER);
+            self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
         }
     }
 

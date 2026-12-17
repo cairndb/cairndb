@@ -10,11 +10,11 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 use cairndb_crypto::{Key, PrivateKeys, Seeds};
 
 use super::{
-    Action, Body, Connection, ConnectionState, DatabaseHeads, DatabaseSync, Event, Message,
-    NewDatabase, Notice, Outcome, SyncOptions, Value, check_login,
+    Action, Backoff, Body, Connection, ConnectionState, DatabaseHeads, DatabaseSync, Event,
+    Message, NewDatabase, Notice, Outcome, SyncOptions, Value, check_login,
 };
 use crate::batch::test_transaction;
-use crate::testing::Counter;
+use crate::testing::{Counter, Scripted};
 
 const ORIGIN: &str = "https://relay.example.org";
 const SYNC_ID: [u8; 16] = [9; 16];
@@ -30,10 +30,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with(SyncOptions::default())
+    }
+
+    fn with(options: SyncOptions) -> Self {
         let random = Counter::new();
         let identity = PrivateKeys::from_seeds(&Seeds::generate(&random).unwrap());
         let seeds = Seeds::generate(&random).unwrap();
-        let options = SyncOptions::default();
         let db = DatabaseSync::create(
             NewDatabase {
                 sync_id: SYNC_ID,
@@ -242,6 +245,95 @@ fn backoff_doubles_up_to_a_minute() {
         f.now = wakes;
         assert_eq!(f.handle(Event::Timer), [Action::Connect]);
     }
+}
+
+/// The timers of section 4.2 follow `keepAlive`, `deadAfter`, `replyTimeout` and `reconnect`
+/// when the app sets them.
+#[test]
+fn the_connection_timers_follow_their_options() {
+    let options = SyncOptions {
+        keep_alive: 10_000,
+        dead_after: 20_000,
+        reply_timeout: 40_000,
+        ..SyncOptions::default()
+    };
+    let mut f = Fixture::with(options);
+    f.logged_in();
+    let start = f.now;
+    f.now = start + 9_999;
+    assert_eq!(sent(&f.handle(Event::Timer)), []);
+    f.now = start + 10_000;
+    assert_eq!(sent(&f.handle(Event::Timer))[0].body, Body::Ping);
+    // The ping is not answered: nothing from the relay for `deadAfter`.
+    f.now = start + 19_999;
+    assert_eq!(f.handle(Event::Timer), []);
+    f.now = start + 20_000;
+    assert_eq!(f.handle(Event::Timer), [Action::Close]);
+
+    // A reply that never comes, while the relay still sends: `replyTimeout`.
+    let options = SyncOptions {
+        keep_alive: 10_000,
+        dead_after: 60_000,
+        reply_timeout: 20_000,
+        ..SyncOptions::default()
+    };
+    let mut f = Fixture::with(options);
+    f.logged_in();
+    let start = f.now;
+    f.now = start + 10_000;
+    assert_eq!(sent(&f.handle(Event::Timer))[0].body, Body::Ping);
+    f.now = start + 25_000;
+    f.receive(77, Body::Ping);
+    f.now = start + 29_999;
+    assert!(!f.handle(Event::Timer).contains(&Action::Close));
+    f.now = start + 30_000;
+    assert_eq!(f.handle(Event::Timer), [Action::Close]);
+
+    // The backoff starts at `reconnect.first` and doubles up to `reconnect.max`.
+    let options = SyncOptions {
+        reconnect: Backoff {
+            first: 2_500,
+            max: 12_000,
+        },
+        ..SyncOptions::default()
+    };
+    let mut f = Fixture::with(options);
+    f.handle(Event::Start);
+    // With no random bytes the machine waits the whole backoff, so each wait shows it.
+    let no_random = Scripted::new(&[]);
+    for backoff in [2_500, 5_000, 10_000, 12_000, 12_000] {
+        f.connection
+            .handle(Event::Closed, f.now, &no_random)
+            .unwrap();
+        assert_eq!(f.connection.wakes_at(), Some(f.now + backoff));
+        f.now += backoff;
+        assert_eq!(f.handle(Event::Timer), [Action::Connect]);
+    }
+}
+
+/// An error to fix holds the database back for `retryLater`.
+#[test]
+fn a_refused_request_waits_retry_later() {
+    let options = SyncOptions {
+        retry_later: 5_000,
+        ..SyncOptions::default()
+    };
+    let mut f = Fixture::with(options);
+    f.logged_in();
+    let heads = sent(&f.handle(Event::SyncNow));
+    let fetch = sent(&f.reply_heads(heads[0].request_id, BTreeMap::from([([7; 16], 1)])));
+    let error = Body::Error {
+        code: 14,
+        value: Value::Bytes(vec![0; 32]),
+    };
+    assert_eq!(sent(&f.receive(fetch[0].request_id, error)), []);
+    let error = f.connection.status(&SYNC_ID).unwrap().error.unwrap();
+    assert_eq!(error.retry_at, Some(f.now + 5_000));
+    f.now += 4_999;
+    assert_eq!(sent(&f.handle(Event::Timer)), []);
+    f.now += 1;
+    let again = sent(&f.handle(Event::Timer));
+    assert!(matches!(again[0].body, Body::FetchBatches { .. }));
 }
 
 #[test]

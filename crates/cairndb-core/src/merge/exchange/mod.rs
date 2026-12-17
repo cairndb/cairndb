@@ -4,9 +4,10 @@
 //! An [`Entry`] is one transaction in its canonical encoding: the bytes whose SHA-256 is the
 //! transaction's digest. A device tells another what it holds with its version vector
 //! ([`Database::version_vector`]); the other answers with the entries it lacks
-//! ([`Database::entries_since`]); the first applies them ([`Database::apply`]). Applying is
-//! idempotent and does not depend on the order the entries come in. This is the interface sync
-//! will use; framing, signing and sending them is the wire format's job (phase 2).
+//! ([`Database::entries_since`], or in parts with [`Database::entries_page`]); the first applies
+//! them ([`Database::apply`]). Applying is idempotent and does not depend on the order the
+//! entries come in. This is the interface sync will use; framing, signing and sending them is
+//! the wire format's job (phase 2).
 //!
 //! - [`entry`]: an entry's canonical encoding, written from the log and read back, and the
 //!   entries a device lacks.
@@ -21,6 +22,8 @@ mod queue;
 
 pub(crate) use checks::check_change;
 pub(crate) use entry::{MAX_ENTRY_BYTES, encode_transaction, transaction_bound, write_bound};
+
+use std::collections::BTreeMap;
 
 use crate::error::{Error, ErrorKind};
 
@@ -51,6 +54,30 @@ impl Entry {
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
+}
+
+/// A part of the entries another device lacks, as [`Database::entries_page`] gives it.
+///
+/// **Unstable**, as [`Database::entries_page`] is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EntryPage {
+    /// The entries, in an order in which they can be applied.
+    pub entries: Vec<Entry>,
+    /// Where the next part starts; `None` when this part holds the last entries. (Unlike a
+    /// query's cursor, the end is known here, so `None` means no part is left.)
+    pub next: Option<EntryCursor>,
+}
+
+/// Where the next part of [`Database::entries_page`] starts: the last entry given, and how far
+/// each device's entries were given. It is valid for the database that gave it.
+///
+/// **Unstable**, as [`Database::entries_page`] is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryCursor {
+    txn: i64,
+    digest: Vec<u8>,
+    given: BTreeMap<crate::DeviceId, u64>,
 }
 
 /// What applying a list of entries did.

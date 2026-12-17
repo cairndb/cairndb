@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 use cairndb_crypto::RandomSource;
 
-use super::{DatabaseSync, RETRY_LATER, Requested};
+use super::{DatabaseSync, Requested};
 use crate::SendError;
 use crate::batch::{Header, OwnChain, Received, Waiting, open, span};
 use crate::device_list::{DeviceId, Entry, Hash};
@@ -16,13 +16,11 @@ use crate::protocol::events::{Action, NewKeysReason};
 use crate::protocol::message::{
     Body, MAX_FETCH_BYTES, MAX_MESSAGE_BYTES, MAX_PUT_BATCHES, Outcome, Value,
 };
+use crate::protocol::options::MAX_RETRY_WAIT;
 use crate::protocol::status::Notice;
 
 /// Room left in a `putBatches` message for its other bytes.
 const PUT_MESSAGE_ROOM: usize = 64 << 10;
-
-/// The longest wait a relay's retry time may set: 24 hours (section 14).
-pub(crate) const MAX_RETRY_WAIT: u64 = 24 * 60 * 60 * 1000;
 
 /// The exchanges the relay's bytes after `conflict` wait for their epoch's grant before they
 /// count as the relay's fault (7.5 step 1).
@@ -314,7 +312,7 @@ impl DatabaseSync {
         now: u64,
         out: &mut Vec<Action>,
     ) {
-        let later = now.saturating_add(RETRY_LATER);
+        let later = now.saturating_add(self.options.retry_later);
         for (&(device_id, number), outcome) in sent.iter().zip(results) {
             if outcome.code == 0 {
                 self.acknowledge(device_id, number, out);
@@ -357,7 +355,7 @@ impl DatabaseSync {
                 (_, value) if code.handling() == Handling::Retry => {
                     let wait = match value {
                         Value::Uint(wait) => (*wait).clamp(1, MAX_RETRY_WAIT),
-                        _ => RETRY_LATER,
+                        _ => self.options.retry_later,
                     };
                     self.put_after = now.saturating_add(wait);
                     self.set_error(code.name(), Some(code), Some(self.put_after));
@@ -511,7 +509,7 @@ impl DatabaseSync {
                 self.drop_own_batches(device_id, number, out);
             }
             Verdict::RelayFault => {
-                let later = now.saturating_add(RETRY_LATER);
+                let later = now.saturating_add(self.options.retry_later);
                 self.blocked.insert(device_id, later);
                 self.notice(Notice::RelayFault { device_id, number });
                 self.set_error("relayFault", None, Some(later));

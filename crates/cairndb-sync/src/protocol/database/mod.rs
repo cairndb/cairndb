@@ -32,7 +32,7 @@ use super::message::{
     Body, DatabaseHeads, MAX_APPEND_ENTRIES, MAX_APPEND_GRANTS, MAX_FETCH_BYTES, MAX_FETCH_HASHES,
     Outcome, Value,
 };
-use super::options::SyncOptions;
+use super::options::{MAX_RETRY_WAIT, SyncOptions};
 use super::status::{DeviceStatus, Notice, State, Status, StatusError, WaitingFor};
 use crate::batch::{Gatherer, Header, Link, OwnChain};
 use crate::device_list::{
@@ -49,19 +49,10 @@ use report::Reports;
 use send::OwnBatch;
 use snapshot::Snapshots;
 
-pub(crate) use send::MAX_RETRY_WAIT;
-
 /// The most notices kept for the app. When they are all taken, a notice about one entry,
 /// batch or set of transactions gives way to one about the database; later ones of the same
 /// kind are dropped until the app clears them.
 const MAX_NOTICES: usize = 64;
-
-/// The wait before a database tries again a request the relay refused with an error to fix or
-/// to report for one item, or with a retry error that gave no time (section 13).
-pub(crate) const RETRY_LATER: u64 = 60_000;
-/// The first wait before a joining database that is not added yet asks again; it doubles up to
-/// [`RETRY_LATER`].
-const NOT_ADDED_FIRST_WAIT: u64 = 5_000;
 
 /// What a database needs to be created and synced for the first time (7.2).
 #[derive(Debug)]
@@ -770,9 +761,9 @@ impl DatabaseSync {
     }
 
     /// While joining, the relay (`code`, at login) or the list it serves shows this device is
-    /// not added yet (9.1 step 3, 9.2 step 6): the database asks again after 5 s, doubling up
-    /// to 60 s, and its status shows `code` meanwhile. It waits as long as it takes: the app
-    /// may remove the database when its partner never adds it.
+    /// not added yet (9.1 step 3, 9.2 step 6): the database asks again after `joinRetry.first`,
+    /// doubling up to `joinRetry.max`, and its status shows `code` meanwhile. It waits as long
+    /// as it takes: the app may remove the database when its partner never adds it.
     pub(crate) fn not_added_yet(&mut self, code: ErrorCode, now: u64) {
         // After the time to be added, the relay's word that it is not ends the join (9.3).
         if code == ErrorCode::NotDevice
@@ -783,7 +774,12 @@ impl DatabaseSync {
             return;
         }
         let tries = self.not_added.get_or_insert(0);
-        let wait = (NOT_ADDED_FIRST_WAIT << (*tries).min(4)).min(RETRY_LATER);
+        let wait = self
+            .options
+            .join_retry
+            .first
+            .saturating_mul(1 << (*tries).min(32))
+            .min(self.options.join_retry.max);
         *tries += 1;
         let until = now.saturating_add(wait);
         self.hold_until(until);
@@ -991,7 +987,7 @@ impl DatabaseSync {
                 Handling::Retry | Handling::Fix | Handling::Login => {
                     let this_wait = match (code.handling(), &outcome.value) {
                         (Handling::Retry, Value::Uint(wait)) => (*wait).clamp(1, MAX_RETRY_WAIT),
-                        _ => RETRY_LATER,
+                        _ => self.options.retry_later,
                     };
                     wait = wait.max(this_wait);
                     self.set_error(code.name(), Some(code), Some(now.saturating_add(wait)));
