@@ -7,6 +7,15 @@
 //! an empty database, or into one that starts again from it (`restart`), in one SQLite
 //! transaction, every check passed or nothing kept. Both hold at most one item in memory.
 
+#![cfg_attr(
+    not(feature = "raw-entries"),
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "the calls that use it need `raw-entries`"
+    )
+)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 
@@ -106,6 +115,10 @@ impl Database {
     ///
     /// **Unstable**, as [`Database::apply`] is.
     ///
+    /// Only with the core's `raw-entries` feature (which `sync` turns on): a snapshot's
+    /// transactions hold attachment keys and addresses, which no app-facing call gives
+    /// (`spec/data-model.md` section 4.1).
+    ///
     /// # Errors
     ///
     /// `invalidValue`, with nothing written, if the frontier is not one this device can give:
@@ -114,6 +127,7 @@ impl Database {
     /// ([`Database::compacted`]), or holds a pinned transaction. `storage` if SQLite fails or
     /// `out` cannot be written: then what was written is not a content and must be thrown
     /// away.
+    #[cfg(feature = "raw-entries")]
     pub fn export_snapshot(
         &self,
         frontier: &BTreeMap<DeviceId, u64>,
@@ -334,6 +348,10 @@ impl Database {
     ///
     /// **Unstable**, as [`Database::apply`] is.
     ///
+    /// Only with the core's `raw-entries` feature (which `sync` turns on): a snapshot's
+    /// transactions hold attachment keys and addresses, which no app-facing call gives
+    /// (`spec/data-model.md` section 4.1).
+    ///
     /// # Errors
     ///
     /// The database is kept as it was on any error. Outside it, a start that moves transactions
@@ -355,6 +373,7 @@ impl Database {
     /// - `writeIdReused` if it holds a transaction under this device's local id, or under its
     ///   own id that it does not hold as the same transaction;
     /// - `storage` or `storageFull` if SQLite fails or `input` cannot be read.
+    #[cfg(feature = "raw-entries")]
     pub fn load_snapshot(
         &mut self,
         input: &mut dyn Read,

@@ -16,7 +16,7 @@ use crate::{Database, Transaction};
 pub use super::read::{AttachmentConflict, AttachmentInfo, AttachmentVersion};
 pub use super::stream_length::stream_length;
 pub use super::write::AttachmentChoice;
-pub use super::{AttachmentManifest, MAX_ATTACHMENT_SIZE};
+pub use super::{AttachmentKey, AttachmentManifest, MAX_ATTACHMENT_SIZE};
 
 /// Inserts a record with attachments, and returns its key. `attachments` maps each attachment
 /// id to the attachment to put.

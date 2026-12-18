@@ -14,7 +14,10 @@ use sha2::{Digest, Sha256};
 
 use super::stream_length::stream_length;
 use super::write::AttachmentChoice;
-use super::{AttachmentManifest, MAX_ATTACHMENT_SIZE, check_id, length_allowed, media_type_fits};
+use super::{
+    AttachmentKey, AttachmentManifest, MAX_ATTACHMENT_SIZE, check_id, length_allowed,
+    media_type_fits,
+};
 use crate::encoding::cbor::{Encoder, Walker};
 use crate::merge::exchange::Entry;
 use crate::test_random::{self as random, Random};
@@ -58,7 +61,7 @@ fn manifest(content: &str, n: u64) -> AttachmentManifest {
         media_type: "image/png".to_owned(),
         size,
         hash: Sha256::digest(content.as_bytes()).into(),
-        key,
+        key: AttachmentKey::new(key),
         address: key,
         length: stream_length(size, 4_096).unwrap(),
     }
@@ -408,21 +411,21 @@ fn a_manifest_reads_back_from_its_cbor() {
         media_type: "image/png".into(),
         size: 100,
         hash: [1; 32],
-        key: [2; 32],
+        key: AttachmentKey::new([2; 32]),
         address: [3; 32],
         length: 0x1046,
     };
     let bytes = manifest.to_cbor();
-    assert_eq!(
-        AttachmentManifest::from_cbor(&bytes),
-        Some(manifest.clone())
-    );
+    let read = AttachmentManifest::from_cbor(&bytes).expect("reads back");
+    assert_eq!(read.to_cbor(), bytes);
+    assert_eq!(read.key.as_bytes(), &[2; 32]);
     assert!(!format!("{manifest:?}").contains("key"));
+    assert!(!format!("{:?}", manifest.key).contains('2'));
     let wrong = AttachmentManifest {
         length: 0x1047,
         ..manifest
     };
-    assert_eq!(AttachmentManifest::from_cbor(&wrong.to_cbor()), None);
+    assert!(AttachmentManifest::from_cbor(&wrong.to_cbor()).is_none());
 }
 
 /// A cut-off moves a transaction with attachment changes to the quarantine whole, and lifting
@@ -445,4 +448,86 @@ fn quarantine_moves_attachment_changes_out_and_back() {
     assert_eq!(attachment_changes(&a), 1);
     assert_eq!(a.attachments("notes", "n1").unwrap().len(), 1);
     a.check_derived_tables().unwrap();
+}
+
+/// A field edit of a record with attachments takes the edit shortcut, and keeps an open
+/// attachment conflict in the record's `conflict` flag.
+#[test]
+fn a_field_edit_of_a_record_with_attachments_takes_the_shortcut() {
+    let (mut a, _) = open(b'A', &[schema("true")]);
+    let (mut b, _) = open(b'B', &[schema("true")]);
+    a.insert("notes", &note("n1")).unwrap();
+    a.write(|tx| tx.put_attachment("notes", "n1", Some("photo"), &manifest("x", 1)))
+        .unwrap();
+    b.apply(&all(&a)).unwrap();
+    a.write(|tx| tx.put_attachment("notes", "n1", Some("photo"), &manifest("y", 2)))
+        .unwrap();
+    b.write(|tx| tx.put_attachment("notes", "n1", Some("photo"), &manifest("z", 3)))
+        .unwrap();
+    a.apply(&all(&b)).unwrap();
+    assert_eq!(a.attachment_conflicts("notes", "n1").unwrap().len(), 1);
+
+    let before = a.local_edits.get();
+    a.update("notes", "n1", &text("one")).unwrap();
+    assert_eq!(a.local_edits.get(), before + 1);
+    let query = crate::Query::from_json(&serde_json::json!({"hasConflicts": true})).unwrap();
+    assert_eq!(a.find("notes", &query).unwrap().records.len(), 1);
+    a.check_derived_tables().unwrap();
+}
+
+/// A record with many attachments: each put merges in time near its number of attachments,
+/// not their square. Run with `--ignored --nocapture` to see the times.
+#[test]
+#[ignore = "a measurement"]
+fn many_attachments_on_one_record() {
+    for n in [500u64, 1_000, 2_000, 4_000] {
+        let (mut a, _) = open(b'A', &[schema("true")]);
+        a.insert("notes", &note("n1")).unwrap();
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            a.write(|tx| {
+                tx.put_attachment("notes", "n1", Some(&format!("a{i}")), &manifest("x", i))
+            })
+            .unwrap();
+        }
+        let puts = start.elapsed();
+        let start = std::time::Instant::now();
+        for i in 0..100 {
+            a.update("notes", "n1", &text(&format!("t{i}"))).unwrap();
+        }
+        println!(
+            "{n} attachments: {puts:?} for the puts, {:?} for 100 edits",
+            start.elapsed()
+        );
+    }
+}
+
+/// A received field edit of a record with an open attachment conflict takes the shortcut of a
+/// received edit, and keeps the conflict in the record's `conflict` flag.
+#[test]
+fn a_received_field_edit_of_a_record_in_attachment_conflict_takes_the_shortcut() {
+    let (mut a, _) = open(b'A', &[schema("true")]);
+    let (mut b, _) = open(b'B', &[schema("true")]);
+    a.insert("notes", &note("n1")).unwrap();
+    b.apply(&all(&a)).unwrap();
+    a.write(|tx| tx.put_attachment("notes", "n1", Some("photo"), &manifest("y", 2)))
+        .unwrap();
+    b.write(|tx| tx.put_attachment("notes", "n1", Some("photo"), &manifest("z", 3)))
+        .unwrap();
+    b.apply(&all(&a)).unwrap();
+    a.apply(&all(&b)).unwrap();
+    assert_eq!(b.attachment_conflicts("notes", "n1").unwrap().len(), 1);
+
+    a.update("notes", "n1", &text("one")).unwrap();
+    let before = b.received_edits.get();
+    b.apply(&all(&a)).unwrap();
+    assert_eq!(b.received_edits.get(), before + 1);
+    assert_eq!(b.attachment_conflicts("notes", "n1").unwrap().len(), 1);
+    assert_eq!(
+        b.get("notes", "n1").unwrap().unwrap().values.get("text"),
+        Some(&Value::from("one"))
+    );
+    let query = crate::Query::from_json(&serde_json::json!({"hasConflicts": true})).unwrap();
+    assert_eq!(b.find("notes", &query).unwrap().records.len(), 1);
+    b.check_derived_tables().unwrap();
 }

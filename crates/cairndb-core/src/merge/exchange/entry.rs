@@ -2,6 +2,15 @@
 //! entries another device lacks, and decoded and checked for its encoding when received
 //! (check 1 of section 5.5).
 
+#![cfg_attr(
+    not(feature = "raw-entries"),
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "the calls that use it need `raw-entries`"
+    )
+)]
+
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -235,9 +244,14 @@ impl Database {
     /// **Unstable**: for tests and experiments, until sync between devices is built in a
     /// later version. It may change or go in any version, without notice.
     ///
+    /// Only with the core's `raw-entries` feature (which `sync` turns on): entries hold
+    /// attachment keys and addresses, which no app-facing call gives (`spec/data-model.md`
+    /// section 4.1).
+    ///
     /// # Errors
     ///
     /// As [`Database::entries_page`].
+    #[cfg(feature = "raw-entries")]
     pub fn entries_since(&self, vector: &BTreeMap<DeviceId, u64>) -> Result<Vec<Entry>> {
         Ok(self.entries_page(vector, None, usize::MAX)?.entries)
     }
@@ -252,11 +266,16 @@ impl Database {
     ///
     /// **Unstable**, as [`Database::entries_since`] is.
     ///
+    /// Only with the core's `raw-entries` feature (which `sync` turns on): entries hold
+    /// attachment keys and addresses, which no app-facing call gives (`spec/data-model.md`
+    /// section 4.1).
+    ///
     /// # Errors
     ///
     /// `invalidValue`, with a message starting `snapshotRequired`, if `vector` is below what
     /// [`Database::compact_to`] removed ([`Database::compacted`]). `storage` if SQLite fails or
     /// the log does not match its stored digests.
+    #[cfg(feature = "raw-entries")]
     pub fn entries_page(
         &self,
         vector: &BTreeMap<DeviceId, u64>,

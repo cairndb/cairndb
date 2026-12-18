@@ -229,6 +229,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]

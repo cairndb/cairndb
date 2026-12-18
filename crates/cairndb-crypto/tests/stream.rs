@@ -14,8 +14,8 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 use std::cell::RefCell;
 
 use cairndb_crypto::{
-    DEFAULT_PADDING_MINIMUM, Key, STREAM_CHUNK_LENGTH, STREAM_HEADER_LENGTH, decrypt_stream,
-    encrypt_stream,
+    DEFAULT_PADDING_MINIMUM, Key, STREAM_CHUNK_LENGTH, STREAM_HEADER_LENGTH, StreamOpener,
+    StreamSealer, StreamSize, decrypt_stream, encrypt_stream,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -132,7 +132,26 @@ fn attachment_003() {
             .map_or(base["content"]["length"].as_u64().unwrap(), |s| {
                 s.as_u64().unwrap()
             });
-        // The metadata's checks are the caller's, as an attachment's reader makes them.
+        // The reader's opener makes the metadata's checks itself, and agrees with
+        // `decrypt_stream` plus the caller's checks.
+        let checked: [u8; 32] = hash.clone().try_into().unwrap();
+        let read = (bytes.len() >= STREAM_HEADER_LENGTH)
+            .then(|| {
+                StreamOpener::new(
+                    &key,
+                    &bytes[..STREAM_HEADER_LENGTH],
+                    bytes.len() as u64,
+                    size,
+                    &checked,
+                )
+                .ok()
+            })
+            .flatten()
+            .map(|mut opener| open_all(&mut opener, &bytes));
+        let read_ok = matches!(&read, Some((_, None)));
+        if let Some((_, Some(error))) = &read {
+            assert_eq!(error.name(), "tampered", "{note}");
+        }
         let outcome = decrypt_stream(&key, &bytes).and_then(|content| {
             if content.len() as u64 != size || Sha256::digest(&content).to_vec() != hash {
                 Err(cairndb_crypto::Error::Length)
@@ -140,6 +159,7 @@ fn attachment_003() {
                 Ok(content)
             }
         });
+        assert_eq!(read_ok, outcome.is_ok(), "{note}");
         if let Some(length) = case["expect"].get("contentLength") {
             assert_eq!(
                 outcome.unwrap().len() as u64,
@@ -151,4 +171,204 @@ fn attachment_003() {
             assert!(outcome.is_err(), "{note}");
         }
     }
+}
+
+/// The streamed sealer, given the content in pieces of any size, makes the vector's bytes; the
+/// streamed opener, given them a chunk at a time, gives the content back, the last chunk's only
+/// once the hash matches.
+#[test]
+fn streamed_sealing_and_opening_match_the_vectors() {
+    for text in [
+        include_str!("../../../spec/vectors/encryption/attachment-001.json"),
+        include_str!("../../../spec/vectors/encryption/attachment-002.json"),
+    ] {
+        let vector = vector(text);
+        let stream = made(&vector);
+        let key = Key::from_bytes(hex(&vector["attachmentKey"]).try_into().unwrap());
+        let content = content(&vector);
+        let size = content.len() as u64;
+        for piece in [1, 7, 4_096, STREAM_CHUNK_LENGTH, STREAM_CHUNK_LENGTH + 3] {
+            let random = Fixed(RefCell::new(hex(&vector["noncePrefix"])));
+            let lengths = StreamSize::new(size, DEFAULT_PADDING_MINIMUM).unwrap();
+            assert_eq!(lengths.stream_length(), stream.len() as u64);
+            let mut sealer = StreamSealer::new(&key, lengths, &random).unwrap();
+            let mut out = sealer.header().to_vec();
+            for part in content.chunks(piece) {
+                sealer.update(part, &mut out).unwrap();
+            }
+            sealer.finish(&mut out).unwrap();
+            assert_eq!(out, stream, "pieces of {piece}");
+        }
+
+        let hash: [u8; 32] = Sha256::digest(&content).into();
+        let (header, mut body) = stream.split_at(STREAM_HEADER_LENGTH);
+        let mut opener = StreamOpener::new(&key, header, stream.len() as u64, size, &hash).unwrap();
+        let mut given = Vec::new();
+        while opener.next_chunk_length() > 0 {
+            let (chunk, rest) = body.split_at(opener.next_chunk_length());
+            opener.open(&mut chunk.to_vec(), &mut given).unwrap();
+            body = rest;
+        }
+        assert_eq!(body, &[] as &[u8]);
+        assert_eq!(opener.content_length(), Some(size));
+        assert_eq!(given, content);
+    }
+}
+
+/// A size no stream can hold is refused before anything is sealed; a sealer refuses content
+/// of another length than its size.
+#[test]
+fn a_sealer_refuses_content_of_another_size() {
+    assert_eq!(
+        StreamSize::new(u64::MAX - 3, DEFAULT_PADDING_MINIMUM),
+        Err(cairndb_crypto::Error::ContentSize)
+    );
+    assert_eq!(
+        StreamSize::new(1 << 50, DEFAULT_PADDING_MINIMUM),
+        Err(cairndb_crypto::Error::ContentSize)
+    );
+    let key = Key::from_bytes([7; 32]);
+    let random = || Fixed(RefCell::new(vec![1; 19]));
+    let size = StreamSize::new(3, DEFAULT_PADDING_MINIMUM).unwrap();
+    let mut more = StreamSealer::new(&key, size, &random()).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(
+        more.update(b"four", &mut out),
+        Err(cairndb_crypto::Error::ContentSize)
+    );
+    let mut less = StreamSealer::new(&key, size, &random()).unwrap();
+    less.update(b"tw", &mut out).unwrap();
+    assert_eq!(
+        less.finish(&mut out),
+        Err(cairndb_crypto::Error::ContentSize)
+    );
+}
+
+/// Opens `stream` a chunk at a time with `opener`; returns the content given and the first
+/// error.
+fn open_all(opener: &mut StreamOpener, stream: &[u8]) -> (Vec<u8>, Option<cairndb_crypto::Error>) {
+    let mut body = &stream[STREAM_HEADER_LENGTH..];
+    let mut given = Vec::new();
+    while opener.next_chunk_length() > 0 {
+        let take = opener.next_chunk_length().min(body.len());
+        let (chunk, rest) = body.split_at(take);
+        if let Err(error) = opener.open(&mut chunk.to_vec(), &mut given) {
+            return (given, Some(error));
+        }
+        body = rest;
+    }
+    (given, None)
+}
+
+/// An opener refuses another key, a chunk changed, a chunk of the wrong length, another size
+/// or hash, and gives nothing after an error: never the last chunk's content of a content whose
+/// hash does not match.
+#[test]
+fn an_opener_refuses_what_does_not_open() {
+    let vector = vector(include_str!(
+        "../../../spec/vectors/encryption/attachment-002.json"
+    ));
+    let stream = made(&vector);
+    let content = content(&vector);
+    let key = Key::from_bytes(hex(&vector["attachmentKey"]).try_into().unwrap());
+    let header = &stream[..STREAM_HEADER_LENGTH];
+    let length = stream.len() as u64;
+    let size = content.len() as u64;
+    let hash: [u8; 32] = Sha256::digest(&content).into();
+    let opener = |length: u64, size: u64, hash: &[u8; 32]| {
+        StreamOpener::new(&key, header, length, size, hash).unwrap()
+    };
+    assert_eq!(
+        StreamOpener::new(&Key::from_bytes([9; 32]), header, length, size, &hash).err(),
+        Some(cairndb_crypto::Error::Commitment)
+    );
+
+    let mut changed = stream.clone();
+    changed[STREAM_HEADER_LENGTH + 100] ^= 1;
+    let mut first = opener(length, size, &hash);
+    let (given, error) = open_all(&mut first, &changed);
+    assert_eq!((given.len(), error), (0, Some(cairndb_crypto::Error::Tag)));
+    assert_eq!(first.next_chunk_length(), 0);
+
+    let mut short = opener(length, size, &hash);
+    assert_eq!(
+        short.open(&mut [0; 10], &mut Vec::new()),
+        Err(cairndb_crypto::Error::Length)
+    );
+    // A length one past the real one moves where the last chunk ends.
+    let (_, error) = open_all(&mut opener(length + 1, size, &hash), &stream);
+    assert!(error.is_some());
+    let (given, error) = open_all(&mut opener(length, size + 1, &hash), &stream);
+    assert_eq!(
+        (given.len(), error),
+        (0, Some(cairndb_crypto::Error::Length))
+    );
+
+    let mut other = hash;
+    other[0] ^= 1;
+    let (given, error) = open_all(&mut opener(length, size, &other), &stream);
+    assert_eq!(error, Some(cairndb_crypto::Error::ContentHash));
+    assert!(given.len() < content.len());
+    assert_eq!(given[..], content[..given.len()]);
+}
+
+/// When the content ends before the last chunk (chunks of padding only follow), the opener
+/// holds back the chunk where it ends until the last chunk has opened and the hash matches.
+#[test]
+fn an_opener_holds_back_the_end_of_content_followed_by_padding_only() {
+    let key = Key::from_bytes([5; 32]);
+    for (size, minimum) in [(100u64, 1 << 20), (70_000, 1 << 20)] {
+        let content: Vec<u8> = (0..size).map(|i| (i % 251) as u8 + 1).collect();
+        let random = Fixed(RefCell::new(vec![2; 19]));
+        let stream = encrypt_stream(&key, &content, minimum, &random).unwrap();
+        let header = &stream[..STREAM_HEADER_LENGTH];
+        let hash: [u8; 32] = Sha256::digest(&content).into();
+        let length = stream.len() as u64;
+        let mut right = StreamOpener::new(&key, header, length, size, &hash).unwrap();
+        assert_eq!(open_all(&mut right, &stream), (content.clone(), None));
+        let mut other = hash;
+        other[0] ^= 1;
+        let mut wrong = StreamOpener::new(&key, header, length, size, &other).unwrap();
+        let (given, error) = open_all(&mut wrong, &stream);
+        assert_eq!(error, Some(cairndb_crypto::Error::ContentHash));
+        assert!(given.len() < content.len(), "{size}: {} given", given.len());
+    }
+}
+
+/// A stream cut after any chunk opens chunk by chunk without error; only `finish` tells it
+/// from a whole one.
+#[test]
+fn finish_refuses_a_stream_cut_after_any_chunk() {
+    let key = Key::from_bytes([9; 32]);
+    let content: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let random = Fixed(RefCell::new(vec![3; 19]));
+    let stream = encrypt_stream(&key, &content, DEFAULT_PADDING_MINIMUM, &random).unwrap();
+    let header = &stream[..STREAM_HEADER_LENGTH];
+    let hash: [u8; 32] = Sha256::digest(&content).into();
+    let length = stream.len() as u64;
+    let chunks = (stream.len() - STREAM_HEADER_LENGTH).div_ceil(65_536 + 16);
+    for cut in 0..=chunks {
+        let mut opener =
+            StreamOpener::new(&key, header, length, content.len() as u64, &hash).unwrap();
+        let mut body = &stream[STREAM_HEADER_LENGTH..];
+        let mut given = Vec::new();
+        for _ in 0..cut {
+            let (chunk, rest) = body.split_at(opener.next_chunk_length());
+            opener.open(&mut chunk.to_vec(), &mut given).unwrap();
+            body = rest;
+        }
+        let whole = opener.finish();
+        if cut == chunks {
+            assert_eq!(whole, Ok(()));
+            assert_eq!(given, content);
+        } else {
+            assert_eq!(whole, Err(cairndb_crypto::Error::Length), "cut after {cut}");
+        }
+    }
+    // After an error, too.
+    let mut opener = StreamOpener::new(&key, header, length, content.len() as u64, &hash).unwrap();
+    let mut bad = stream[STREAM_HEADER_LENGTH..][..opener.next_chunk_length()].to_vec();
+    bad[0] ^= 1;
+    assert!(opener.open(&mut bad, &mut Vec::new()).is_err());
+    assert_eq!(opener.finish(), Err(cairndb_crypto::Error::Length));
 }

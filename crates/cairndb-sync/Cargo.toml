@@ -21,7 +21,7 @@ serde_json.workspace = true
 # the relay's logic, which the protocol test's devices sync through. Not in WebAssembly: the tests
 # open databases on the native platform.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-cairndb-core = { workspace = true, features = ["test-platform"] }
+cairndb-core = { workspace = true, features = ["test-platform", "raw-entries"] }
 cairndb-relay.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]

@@ -8,6 +8,7 @@
 //! the versions every current version saw, when it is a put. Attachments have no defaults,
 //! custom rules or migrations, so the base is always one write's value or none.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::attachment::{AttachmentManifest, same_change};
@@ -21,21 +22,23 @@ pub(super) fn merge(
     writes: &[Rc<LogWrite>],
     life: &[usize],
 ) -> (Vec<AttachmentRow>, bool) {
-    let mut ids: Vec<&str> = life
-        .iter()
-        .flat_map(|&w| writes[w].attachments.keys().map(String::as_str))
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
+    // Each id's writes, in write order, found in one pass over the life: a record with many
+    // attachments merges in time near its number of attachment changes, not ids times writes.
+    let mut by_id: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for &w in life {
+        for id in writes[w].attachments.keys() {
+            by_id.entry(id.as_str()).or_default().push(w);
+        }
+    }
     let mut rows = Vec::new();
     let mut conflict = false;
-    for id in ids {
+    for (id, candidates) in by_id {
         let one = Id {
             log,
             writes,
             name: id,
         };
-        conflict |= one.merge(life, &mut rows);
+        conflict |= one.merge(&candidates, &mut rows);
     }
     rows.sort();
     (rows, conflict)
@@ -54,7 +57,7 @@ impl Id<'_> {
         self.writes[w]
             .attachments
             .get(self.name)
-            .and_then(|a| a.value.as_ref())
+            .and_then(|a| a.value.as_deref())
     }
 
     /// Whether two writes' changes are equal (`spec/merge-rules.md` section 10).
@@ -67,14 +70,10 @@ impl Id<'_> {
         self.log.unseen(candidates)
     }
 
-    /// Adds the id's rows; returns whether it has an open conflict.
-    fn merge(&self, life: &[usize], rows: &mut Vec<AttachmentRow>) -> bool {
-        let candidates: Vec<usize> = life
-            .iter()
-            .copied()
-            .filter(|&w| self.writes[w].attachments.contains_key(self.name))
-            .collect();
-        let current = self.current(&candidates);
+    /// Adds the id's rows, given the life's writes with a change to it in write order; returns
+    /// whether it has an open conflict.
+    fn merge(&self, candidates: &[usize], rows: &mut Vec<AttachmentRow>) -> bool {
+        let current = self.current(candidates);
         let Some(&latest) = current.last() else {
             return false;
         };
@@ -89,7 +88,7 @@ impl Id<'_> {
             // An open conflict: every current version, removals included, and the base when it
             // is a put.
             rows.extend(current.iter().map(|&v| row(attachment_role::VERSION, v)));
-            if let Some(base) = self.base(&candidates, &current) {
+            if let Some(base) = self.base(candidates, &current) {
                 rows.push(row(attachment_role::BASE, base));
             }
             return true;

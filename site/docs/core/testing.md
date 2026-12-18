@@ -30,7 +30,7 @@ The example uses Node's own test runner; any runner works.
 - `entries(db)` gives the changes the database would send to another device, each a `Uint8Array`, in an order another device can take them in. Changes to local-only collections are left out.
 - `applyEntries(db, list)` takes in such changes as if another device sent them, with the same checks, and gives a report: how many it took in (`applied`), already had (`alreadyHeld`) or must wait with (`heldBack`, a change it depends on is missing), and the ones it refused (`refused`, each with its place in the list and an error `code` and `message`).
 
-`entries` and `applyEntries` may change until sync between devices is built.
+`entries` and `applyEntries` may change until sync between devices is built. They, and `sync`, work only on databases that `createTestDatabase` made: the changes they move hold the keys of attachments, so a database made by `createDatabase`, or one that already existed when a test opened it, refuses them with `NotSupportedError`. So a test cannot sync a file test database again after closing and reopening it.
 
 ## Options
 

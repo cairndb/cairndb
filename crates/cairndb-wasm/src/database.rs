@@ -237,6 +237,10 @@ pub struct WasmDatabase {
     pub(crate) inner: Option<Database>,
     pub(crate) id: u32,
     pub(crate) platform: DatabasePlatform,
+    /// Whether it gives and takes raw change log entries (`raw_entries.rs`): only a test
+    /// database this open made, so no database an app made is read through them, even opened
+    /// as a test database.
+    pub(crate) raw_log: bool,
     pub(crate) subscriptions: BTreeMap<u32, Subscription>,
     pub(crate) next_subscription: u32,
 }
@@ -339,10 +343,12 @@ impl WasmDatabase {
         };
         let options = open_options(id, config)?;
         let mut db = Database::open_with(location, &name, &schemas, boxed, options)?;
+        let raw_log = matches!(platform, DatabasePlatform::Test(_)) && db.created_on_open();
         db.set_query_options(slow_query_options(id, false, false));
         Ok(WasmDatabase {
             inner: Some(db),
             id,
+            raw_log,
             platform,
             subscriptions: BTreeMap::new(),
             next_subscription: 1,

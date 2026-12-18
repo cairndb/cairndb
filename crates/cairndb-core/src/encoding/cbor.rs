@@ -441,6 +441,11 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
+    /// How many bytes are left after where it stands.
+    pub fn rest(&self) -> usize {
+        self.bytes.len() - self.at
+    }
+
     /// The raw bytes of the next data item.
     pub fn span(&mut self) -> Result<&[u8], DecodeError> {
         let start = self.at;

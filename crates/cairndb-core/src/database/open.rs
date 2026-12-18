@@ -363,6 +363,8 @@ impl Database {
             staged_imports: crate::import::StagedImports::default(),
             #[cfg(feature = "sync")]
             take_unsettled: false,
+            #[cfg(feature = "raw-entries")]
+            created: !exists,
             #[cfg(test)]
             local_edits: std::cell::Cell::new(0),
             #[cfg(test)]

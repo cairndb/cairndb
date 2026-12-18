@@ -36,6 +36,7 @@ pub(crate) use entry::{
     write_bound,
 };
 pub use set_aside::SetAsideReport;
+#[cfg(feature = "raw-entries")]
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotLoad, SnapshotReport};
 
 use std::collections::BTreeMap;
@@ -50,6 +51,10 @@ pub struct Entry {
     bytes: Vec<u8>,
 }
 
+#[cfg_attr(
+    not(feature = "raw-entries"),
+    allow(dead_code, reason = "the calls that use it need `raw-entries`")
+)]
 impl Entry {
     /// An entry from its bytes, as another device sent them. Nothing is checked until it is
     /// applied.

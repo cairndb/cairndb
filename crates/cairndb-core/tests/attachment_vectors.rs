@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cairndb_core::attachments::{
-    self, AttachmentChoice, AttachmentInfo, AttachmentManifest, stream_length,
+    self, AttachmentChoice, AttachmentInfo, AttachmentKey, AttachmentManifest, stream_length,
 };
 use cairndb_core::{Database, Entry, Location, Schema, TestPlatform, Value};
 use serde_json::{Value as JsonValue, json};
@@ -81,7 +81,7 @@ impl Contents {
             media_type: media_type.to_owned(),
             size,
             hash,
-            key,
+            key: AttachmentKey::new(key),
             address,
             length: stream_length(size, 4_096).expect("a length"),
         }
@@ -425,7 +425,7 @@ fn encoding_contents(id: &str, vector: &JsonValue) -> BTreeMap<String, Attachmen
                 media_type: String::new(),
                 size,
                 hash: Sha256::digest(&content).into(),
-                key: to32("attachmentKey"),
+                key: AttachmentKey::new(to32("attachmentKey")),
                 address: to32("address"),
                 length: stream_length(size, 4_096).expect("a length"),
             },
@@ -445,9 +445,16 @@ fn encoding_vector(vector: &JsonValue) {
     let (mut db, platform) = open(&schemas, 1, b'A');
     let own = unhex(vector["device"].as_str().expect("a device"));
     let manifests = encoding_contents(id, vector);
-    let with_type = |content: &str, media_type: &str| AttachmentManifest {
-        media_type: media_type.to_owned(),
-        ..manifests[content].clone()
+    let with_type = |content: &str, media_type: &str| {
+        let m = &manifests[content];
+        AttachmentManifest {
+            media_type: media_type.to_owned(),
+            size: m.size,
+            hash: m.hash,
+            key: AttachmentKey::new(*m.key.as_bytes()),
+            address: m.address,
+            length: m.length,
+        }
     };
     for m in vector["manifests"].as_array().expect("manifests") {
         let manifest = with_type(

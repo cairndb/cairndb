@@ -34,6 +34,7 @@ mod files;
 mod nodefs;
 mod ops;
 mod platform;
+mod raw_entries;
 mod storage;
 mod stream;
 #[cfg(feature = "encryption")]

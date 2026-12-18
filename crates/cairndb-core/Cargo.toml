@@ -15,7 +15,11 @@ test-platform = []
 # The calls only the sync host makes: what sync keeps in the file, the device ids it gives,
 # and the transactions it sets aside. Off by default, so that an app does not reach them; the
 # `sync` feature of the `cairndb` crate turns it on.
-sync = []
+sync = ["raw-entries"]
+# The raw change log: `Database::entries_since`, `entries_page`, `apply`, `export_snapshot` and
+# `load_snapshot`. Their entries hold attachment keys and addresses, which no app-facing call
+# gives (`spec/data-model.md` section 4.1), so they are for the sync host and tests only.
+raw-entries = []
 # Schemas that turn attachments on (`spec/data-model.md` section 4.1). Without it such a schema
 # is refused with `notSupported`; the log keeps and merges attachment changes either way. It
 # also builds the `attachments` module, the calls the attachments add-on builds on. The facade
@@ -24,6 +28,8 @@ attachments = []
 
 [dependencies]
 sha2.workspace = true
+# Wipes attachment keys the core holds in memory (`attachment::AttachmentKey`).
+zeroize.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -35,7 +41,7 @@ rusqlite = { workspace = true, features = ["ffi-sqlite-wasm-rs"] }
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["bundled"] }
 # The crate's own tests use `TestPlatform`.
-cairndb-core = { path = ".", features = ["test-platform", "sync", "attachments"] }
+cairndb-core = { path = ".", features = ["test-platform", "sync", "raw-entries", "attachments"] }
 
 [lints]
 workspace = true

@@ -205,6 +205,41 @@ mod tests {
         .unwrap()
     }
 
+    /// A database is made by the open that finds its file empty or missing, and by an open in
+    /// memory; reopening its file does not make it.
+    #[test]
+    fn created_on_open_tells_a_new_database_from_one_reopened() {
+        let dir = std::env::temp_dir().join(format!("cairndb-created-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // One platform, so that reopening finds the write-number record it left.
+        let platform = Arc::new(TestPlatform::new(1_000, 2));
+        let schema = Schema::parse(
+            r#"{"version": 1, "collections": {"items": {"primaryKey": "id",
+                "fields": {"id": {"type": "string"}}}}}"#,
+        )
+        .unwrap();
+        let at = |location: Location<'_>| {
+            Database::open(
+                location,
+                "test",
+                std::slice::from_ref(&schema),
+                Box::new(Arc::clone(&platform)),
+            )
+            .unwrap()
+        };
+        let path = dir.join("made.db");
+        let first = at(Location::File(&path));
+        assert!(first.created_on_open());
+        drop(first);
+        assert!(!at(Location::File(&path)).created_on_open());
+        let empty = dir.join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(at(Location::File(&empty)).created_on_open());
+        assert!(at(Location::Memory).created_on_open());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_settings_reach_sqlite_and_the_defaults_are_sqlites() {
         let dir = std::env::temp_dir().join(format!("cairndb-settings-{}", std::process::id()));

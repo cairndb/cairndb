@@ -82,4 +82,7 @@ pub use random::RandomSource;
 pub use recovery::{RecoveryRoot, RecoveryWords, WordCount};
 pub use seal::{NONCE_LENGTH, SEAL_OVERHEAD, open, open_key, seal};
 pub use signature::SIGNATURE_LENGTH;
-pub use stream::{STREAM_CHUNK_LENGTH, STREAM_HEADER_LENGTH, decrypt_stream, encrypt_stream};
+pub use stream::{
+    STREAM_CHUNK_LENGTH, STREAM_HEADER_LENGTH, STREAM_TAG_LENGTH, StreamOpener, StreamSealer,
+    StreamSize, decrypt_stream, encrypt_stream,
+};

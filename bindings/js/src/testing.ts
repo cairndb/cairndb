@@ -111,6 +111,8 @@ export interface SyncReport {
  * Exchanges log entries between `databases` until none lacks any, as devices that sync would.
  *
  * @throws {StorageError} if a database refuses an entry or holds one back.
+ * @throws {NotSupportedError} for a database that `createTestDatabase` did not make when it
+ *   opened it: an app's own, or a test database's file opened again.
  */
 export async function sync(...databases: object[]): Promise<SyncReport> {
   let applied = 0;
@@ -162,6 +164,8 @@ export interface ApplyReport {
  * Every log entry a database holds, except those of local-only collections: each one
  * transaction in its canonical encoding (`spec/storage.md` section 5.6), in an order in which
  * they can be applied (each after every entry it saw). Unstable until sync is built.
+ *
+ * @throws {NotSupportedError} as {@link sync} does.
  */
 export async function entries(db: object): Promise<Uint8Array[]> {
   return (await access(db).request({ op: "entriesSince", vector: [] })) as Uint8Array[];
@@ -170,6 +174,8 @@ export async function entries(db: object): Promise<Uint8Array[]> {
 /**
  * Takes in log entries as if another device sent them (`spec/storage.md` section 5.5), with the
  * same checks. Unstable until sync is built.
+ *
+ * @throws {NotSupportedError} as {@link sync} does.
  */
 export async function applyEntries(db: object, list: Uint8Array[]): Promise<ApplyReport> {
   return (await access(db).request({ op: "apply", entries: list })) as ApplyReport;

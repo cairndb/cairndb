@@ -106,7 +106,7 @@ On Windows and Linux desktops, the key store protects the file key from other us
 
 ### 5.6 The app, its developer, and the supply chain
 
-The app sees all data in plain form; CairnDB cannot protect data from the app that uses it, or from the developer who controls the app's code or its releases (A10). Nor does it protect against a hostile release of CairnDB or of its dependencies. Signed releases and reproducible builds reduce this risk; they are decided separately.
+The app sees all data in plain form; CairnDB cannot protect data from the app that uses it, or from the developer who controls the app's code or its releases (A10). Nor does it protect against a hostile release of CairnDB or of its dependencies. Signed releases and reproducible builds reduce this risk; they are decided separately. Attachment keys are kept from the app's calls (data-model.md section 4.1), but not from the app itself: they are in the database file, as protected as the file (encryption.md section 10), and a native build with sync has the raw change log, which holds them, among the sync host's unstable calls on the database. An app that calls those could send its keys anywhere; moving them off the app's database object is an open item.
 
 ### 5.7 What a removed device or member keeps
 

@@ -438,7 +438,12 @@ pub(super) struct RestartPlan {
     above: Vec<(i64, DeviceId, i64)>,
     /// The new id they move under; `None`, in place.
     new_id: Option<DeviceId>,
-    /// The records moved for the new id (id, from, to): put back if the load fails.
+    /// The records moved for the new id (id, from, to): put back if the load fails. Only a
+    /// build with `sync` moves records.
+    #[cfg_attr(
+        not(feature = "sync"),
+        allow(dead_code, reason = "only a build with `sync` moves records")
+    )]
     pub moved: Vec<(DeviceId, u64, u64)>,
 }
 

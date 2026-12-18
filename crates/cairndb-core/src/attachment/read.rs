@@ -155,6 +155,68 @@ pub(super) fn rows(db: &Database, view: &View<'_>, key: &str) -> Result<BTreeMap
     Ok(out)
 }
 
+/// Whether one of a record's attachment ids has an open conflict: versions whose media type,
+/// size and hash are not all those of the latest (as [`Rows::conflict`]). It compares the
+/// first three items of each stored value and never decodes keys or addresses.
+pub(crate) fn any_conflict(db: &Database, view: &View<'_>, key: &str) -> Result<bool> {
+    let mut statement = db.conn.prepare_cached(
+        "SELECT a.id, c.value
+         FROM cairn_attachments a
+         JOIN cairn_writes w ON w.dev = a.dev AND w.number = a.number
+         JOIN cairn_devices d ON d.dev = a.dev
+         JOIN cairn_attachment_changes c ON c.dev = a.dev AND c.number = a.number AND c.id = a.id
+         WHERE a.collection = ?1 AND a.key = ?2 AND a.role = ?3
+         ORDER BY a.id, w.wall, w.count, d.id, a.number",
+    )?;
+    let mut found = statement.query(params![view.id, key, attachment_role::VERSION])?;
+    // Each id's versions in write order: the content of each, then of the latest.
+    let mut id: Option<String> = None;
+    let mut contents: Vec<Option<Vec<u8>>> = Vec::new();
+    let differ = |contents: &[Option<Vec<u8>>]| {
+        contents
+            .last()
+            .is_some_and(|latest| contents.iter().any(|c| c != latest))
+    };
+    while let Some(r) = found.next()? {
+        let this: String = r.get(0)?;
+        if id.as_deref() != Some(this.as_str()) {
+            if differ(&contents) {
+                return Ok(true);
+            }
+            contents.clear();
+            id = Some(this);
+        }
+        let value = r
+            .get_ref(1)?
+            .as_blob()
+            .map_err(|_| corrupt("an attachment value that is not bytes"))?;
+        contents.push(content_of(value)?.map(<[u8]>::to_vec));
+    }
+    Ok(differ(&contents))
+}
+
+/// The CBOR of a stored value's media type, size and hash, or `None` for a removal. The log
+/// holds deterministic CBOR, so two puts have the same content exactly when these bytes are
+/// equal.
+fn content_of(value: &[u8]) -> Result<Option<&[u8]>> {
+    if value == super::NULL {
+        return Ok(None);
+    }
+    let mut walker = crate::encoding::cbor::Walker::new(value);
+    let read = (|| {
+        let (major, items) = walker.head()?;
+        let start = value.len() - walker.rest();
+        for _ in 0..3 {
+            walker.skip()?;
+        }
+        Ok::<_, crate::encoding::cbor::DecodeError>((major == 4 && items == 6, start))
+    })();
+    match read {
+        Ok((true, start)) => Ok(Some(&value[start..value.len() - walker.rest()])),
+        _ => Err(corrupt("an attachment that does not fit its form")),
+    }
+}
+
 impl Database {
     /// The attachments a record shows, in order of id: each one's id, media type, size and
     /// hash (`spec/data-model.md` section 4.1). An attachment in conflict shows its latest
@@ -238,21 +300,25 @@ impl Database {
     ) -> Result<Vec<AttachmentManifest>> {
         let view = self.view(collection)?;
         self.must_have_record(&view, key)?;
-        let all = rows(self, &view, key)?;
-        let Some((rows, shown)) = all.get(id).and_then(|r| Some((r, r.shown()?))) else {
+        let mut all = rows(self, &view, key)?;
+        let Some(mut versions) = all
+            .remove(id)
+            .filter(|r| r.shown().is_some())
+            .map(|r| r.versions)
+        else {
             return err(
                 ErrorKind::NotFound,
                 format!("`{key}` shows no attachment `{id}`"),
             );
         };
-        Ok(rows
-            .versions
-            .iter()
-            .rev()
-            .filter_map(|v| v.value.as_ref())
-            .filter(|m| m.same_content(shown))
-            .cloned()
-            .collect())
+        let mut out: Vec<AttachmentManifest> = Vec::with_capacity(versions.len());
+        while let Some(v) = versions.pop() {
+            let Some(m) = v.value else { continue };
+            if out.first().is_none_or(|shown| m.same_content(shown)) {
+                out.push(m);
+            }
+        }
+        Ok(out)
     }
 
     /// Fails with `notFound` if the record does not exist.

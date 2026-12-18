@@ -506,19 +506,8 @@ fn has_conflicts_of_removed_fields(db: &Database, view: &View<'_>, key: &str) ->
 }
 
 /// Whether the database and the record allow the shortcut: no rule but `keepBoth` and
-/// `lastWins` is known, and the record has no delete write and no attachment rows (an
-/// attachment conflict keeps the record's `conflict` flag, which the shortcut sets from field
-/// conflicts only).
+/// `lastWins` is known, and the record has no delete write.
 fn edit_allowed(db: &Database, view: &View<'_>, key: &str) -> Result<bool> {
-    let any_attachment: bool = db
-        .conn
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM cairn_attachments WHERE collection = ?1 AND key = ?2)",
-        )?
-        .query_row(params![view.id, key], |r| r.get(0))?;
-    if any_attachment {
-        return Ok(false);
-    }
     let other_rules: bool = db
         .conn
         .prepare_cached(
@@ -625,13 +614,15 @@ impl Edit {
             for &(field, _) in &self.sets {
                 close.execute(params![view.id, key, field])?;
             }
-            // No delete write, so no delete conflict: only field conflicts can be left.
+            // No delete write, so no delete conflict: only field conflicts can be left, and
+            // attachment conflicts, which an edit without attachment changes leaves as they are.
             conflict = db
                 .conn
                 .prepare_cached(
                     "SELECT EXISTS (SELECT 1 FROM cairn_conflicts WHERE collection = ?1 AND key = ?2)",
                 )?
-                .query_row(params![view.id, key], |r| r.get(0))?;
+                .query_row(params![view.id, key], |r| r.get(0))?
+                || crate::attachment::any_conflict(db, view, key)?;
         }
         let mut values = vec![
             SqlValue::Text(key.to_owned()),

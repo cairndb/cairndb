@@ -66,10 +66,12 @@ pub use log::{LogCallback, LogEntry, LogLevel, Logger};
 pub use merge::WriteId;
 pub use merge::conflicts::{Conflicts, DeleteConflict, Deletion, FieldConflict};
 pub use merge::custom::{CustomInput, RuleFailure, RuleFunction, Rules, Version};
+/// The raw change log's types: only with the calls that take and give them.
+#[cfg(feature = "raw-entries")]
 pub use merge::exchange::{
-    ApplyReport, CompactReport, Entry, EntryCursor, EntryPage, SNAPSHOT_FORMAT, SetAsideReport,
-    SnapshotLoad, SnapshotReport,
+    ApplyReport, Entry, EntryCursor, EntryPage, SNAPSHOT_FORMAT, SnapshotLoad, SnapshotReport,
 };
+pub use merge::exchange::{CompactReport, SetAsideReport};
 pub use merge::history::{HistoryChange, HistoryEntry, HistoryKind};
 pub use merge::quarantine::QuarantineReport;
 pub use migrate::{

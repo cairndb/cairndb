@@ -18,9 +18,13 @@ encryption = [
     "dep:rusqlite",
     "dep:zeroize",
 ]
+# The raw change log: `Database::entries_since`, `entries_page`, `apply`, `export_snapshot` and
+# `load_snapshot`, for tests (unstable). Their entries hold attachment keys and addresses, which
+# no app-facing call gives (`spec/data-model.md` section 4.1). `sync` turns it on for its host.
+raw-entries = ["cairndb-core/raw-entries"]
 # Sync (`sync` module, `spec/sync.md`): the host that runs one database's sync against the core,
 # over a transport the app gives. It keeps device keys in the encryption module's key store.
-sync = ["encryption", "dep:cairndb-sync", "dep:sha2", "cairndb-core/sync"]
+sync = ["encryption", "raw-entries", "dep:cairndb-sync", "dep:sha2", "cairndb-core/sync"]
 
 [dependencies]
 cairndb-core.workspace = true

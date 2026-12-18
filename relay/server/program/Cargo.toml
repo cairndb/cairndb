@@ -29,7 +29,7 @@ base64.workspace = true
 zeroize = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
-cairndb-core = { workspace = true, features = ["test-platform"] }
+cairndb-core = { workspace = true, features = ["test-platform", "raw-entries"] }
 serde_json.workspace = true
 tungstenite = { workspace = true, features = ["handshake"] }
 base64.workspace = true

@@ -4,8 +4,10 @@
 //! This crate is the public facade: it re-exports the core's API and adds a platform for
 //! native programs, [`SystemPlatform`]. Queries run once ([`Database::find`]) or live
 //! ([`Database::subscribe`]). With the `sync` feature, the `sync` module syncs a database with
-//! other devices through a relay. [`Database::entries_since`] and [`Database::apply`] exchange
-//! change log entries between databases directly, for tests. They are **unstable**, as are [`Database::version_vector`],
+//! other devices through a relay. With the `raw-entries` feature, `Database::entries_since` and
+//! `Database::apply` exchange change log entries between databases directly, for tests; their
+//! entries hold attachment keys, which no call an app is meant to use gives. The `sync` feature
+//! turns them on for its host: they are not for apps then either. They are **unstable**, as are [`Database::version_vector`],
 //! [`Database::check_derived_tables`] and [`Database::explain`]: each may change or go in any
 //! version, without notice.
 //!
@@ -27,16 +29,20 @@
 //! ```
 
 pub use cairndb_core::serde_json;
+/// The raw change log's types, with the calls that take and give them (`raw-entries`).
+#[cfg(feature = "raw-entries")]
 pub use cairndb_core::{
-    ApplyReport, Checkpoint, CompactReport, Conflicts, Cursor, CustomInput, DEFAULT_MAX_LINE_BYTES,
-    Database, Decimal, DeleteConflict, Deletion, DeviceId, Durability, EXPORT_FORMAT, Entry,
-    EntryCursor, EntryPage, Error, ErrorKind, Explanation, ExportOptions, FieldConflict, FieldType,
-    Found, HistoryChange, HistoryEntry, HistoryKind, ImportOptions, ImportReport, ItemType,
-    KeyGenerator, LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate, Location, LogCallback,
-    LogEntry, LogLevel, Logger, MAX_LINE_LIMIT, OnExisting, Platform, QuarantineReport, Query,
-    QueryOptions, Read, Record, Result, RuleFailure, RuleFunction, Rules, SNAPSHOT_FORMAT, Schema,
-    SetAsideReport, SlowQuery, SlowQueryHandler, SnapshotLoad, SnapshotReport, Transaction, Value,
-    Version, WriteId,
+    ApplyReport, Entry, EntryCursor, EntryPage, SNAPSHOT_FORMAT, SnapshotLoad, SnapshotReport,
+};
+pub use cairndb_core::{
+    Checkpoint, CompactReport, Conflicts, Cursor, CustomInput, DEFAULT_MAX_LINE_BYTES, Database,
+    Decimal, DeleteConflict, Deletion, DeviceId, Durability, EXPORT_FORMAT, Error, ErrorKind,
+    Explanation, ExportOptions, FieldConflict, FieldType, Found, HistoryChange, HistoryEntry,
+    HistoryKind, ImportOptions, ImportReport, ItemType, KeyGenerator, LiveChange, LiveEvent,
+    LiveQuery, LiveResult, LiveUpdate, Location, LogCallback, LogEntry, LogLevel, Logger,
+    MAX_LINE_LIMIT, OnExisting, Platform, QuarantineReport, Query, QueryOptions, Read, Record,
+    Result, RuleFailure, RuleFunction, Rules, Schema, SetAsideReport, SlowQuery, SlowQueryHandler,
+    Transaction, Value, Version, WriteId,
 };
 pub use cairndb_core::{
     MigrationFailure, MigrationFunction, MigrationProgress, Migrations, OpenOptions,

@@ -16,6 +16,7 @@
 /// - The key file's own cases have their names: `storage` when no copy is readable or the key
 ///   is right but the file is damaged, `formatTooNew`, `wrongKey`, and `invalidValue` for a
 ///   change the key file's limits refuse.
+/// - Content too large to seal as a stream, or not the size given, is `invalidValue`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -80,6 +81,11 @@ pub enum Error {
     LastSlot,
     /// A page size that is not a power of two from 512 to 65,536.
     PageSize,
+    /// An attachment's content opened whole, but its SHA-256 is not the attachment's hash.
+    ContentHash,
+    /// Content the device is sealing as a stream is too large for one (more than 2^32 chunks),
+    /// or is not the size given to the sealer.
+    ContentSize,
 }
 
 impl Error {
@@ -98,7 +104,8 @@ impl Error {
             | Self::Length
             | Self::OtherRecipient
             | Self::KeyCheck
-            | Self::PublicKey => "tampered",
+            | Self::PublicKey
+            | Self::ContentHash => "tampered",
             Self::BadSignature => "badSignature",
             Self::UnsupportedSuite => "unsupportedSuite",
             Self::CostOutOfLimits
@@ -117,7 +124,8 @@ impl Error {
             | Self::SlotLimit
             | Self::SlotIdTaken
             | Self::LastSlot
-            | Self::PageSize => "invalidValue",
+            | Self::PageSize
+            | Self::ContentSize => "invalidValue",
         }
     }
 }
@@ -132,6 +140,8 @@ impl std::fmt::Display for Error {
             Self::Tag => "the sealed bytes were changed or damaged",
             Self::WrongKind => "the kind byte is not the one expected",
             Self::Length => "the opened plaintext is not the length expected",
+            Self::ContentHash => "the content's hash is not the one expected",
+            Self::ContentSize => "the content is too large for a stream, or not the size given",
             Self::BadSignature => "the signature is not valid",
             Self::UnsupportedSuite => "the object names a suite this version does not know",
             Self::OtherRecipient => "the grant is for another recipient",

@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use rusqlite::{Connection, params};
 
@@ -63,8 +64,9 @@ pub(crate) struct LogWrite {
 pub(crate) struct LogAttachment {
     /// The rule's name: `keepBoth` or `lastWins`.
     pub rule: String,
-    /// The attachment as the log holds it; `None` for a removal.
-    pub value: Option<AttachmentManifest>,
+    /// The attachment as the log holds it; `None` for a removal. Shared, so that a copy of
+    /// the write (a migration's translation) does not copy its key.
+    pub value: Option<Rc<AttachmentManifest>>,
 }
 
 impl LogWrite {
@@ -217,7 +219,7 @@ impl RecordLog {
                 .copied()
                 .ok_or_else(|| corrupt("an attachment change without its write"))?;
             let bytes: Vec<u8> = row.get(4)?;
-            let value = AttachmentManifest::from_stored(&bytes)?;
+            let value = AttachmentManifest::from_stored(&bytes)?.map(Rc::new);
             writes[at].attachments.insert(
                 row.get(2)?,
                 LogAttachment {

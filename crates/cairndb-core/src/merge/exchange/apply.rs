@@ -1,6 +1,15 @@
 //! Applying received entries (`spec/storage.md` section 9.2): one SQLite transaction per call,
 //! a savepoint per entry, and the live queries told once at the end.
 
+#![cfg_attr(
+    not(feature = "raw-entries"),
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "the calls that use it need `raw-entries`"
+    )
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -47,6 +56,10 @@ impl Database {
     /// **Unstable**: for tests and experiments, until sync between devices is built in a
     /// later version. It may change or go in any version, without notice.
     ///
+    /// Only with the core's `raw-entries` feature (which `sync` turns on): entries hold
+    /// attachment keys and addresses, which no app-facing call gives (`spec/data-model.md`
+    /// section 4.1).
+    ///
     /// # Errors
     ///
     /// `invalidValue` if the database was opened with [`Durability::Normal`]: a power cut
@@ -61,6 +74,7 @@ impl Database {
     /// of this call: it is listed in the report.
     ///
     /// Live queries get at most one update for the whole call, after the entries are in.
+    #[cfg(feature = "raw-entries")]
     pub fn apply(&mut self, entries: &[Entry]) -> Result<ApplyReport> {
         if self.durability == Durability::Normal {
             return err(

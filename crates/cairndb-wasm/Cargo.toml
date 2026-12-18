@@ -27,8 +27,9 @@ encryption = [
 # Everything is for wasm32-unknown-unknown; on other targets the crate is empty.
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 # `test-platform`: the package's `cairndb/testing` opens test databases with a clock the test
-# sets. Apps reach it only through that subpath, never through `createDatabase`.
-cairndb = { workspace = true, features = ["test-platform"] }
+# sets. Apps reach it only through that subpath, never through `createDatabase`. `raw-entries`:
+# its `sync`, `entries` and `applyEntries`, which `raw_entries.rs` serves for test databases only.
+cairndb = { workspace = true, features = ["test-platform", "raw-entries"] }
 rusqlite = { workspace = true, features = ["ffi-sqlite-wasm-rs"] }
 serde_json.workspace = true
 wasm-bindgen.workspace = true

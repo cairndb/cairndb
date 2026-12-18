@@ -118,6 +118,9 @@ pub struct Database {
     /// claimed under the current id.
     #[cfg(feature = "sync")]
     pub(crate) take_unsettled: bool,
+    /// Whether this open made the database: its file held no CairnDB database before.
+    #[cfg(feature = "raw-entries")]
+    pub(crate) created: bool,
     /// How many local edits took the shortcut of `spec/storage.md` section 9.1, for tests.
     #[cfg(test)]
     pub(crate) local_edits: std::cell::Cell<u64>,
@@ -195,6 +198,18 @@ impl Drop for SqlTransaction<'_> {
 }
 
 impl Database {
+    /// Whether this open made the database, rather than opening one its file held: a binding
+    /// gives the raw change log of a test database only when the test made it (it is not an
+    /// app's own file opened as a test database).
+    ///
+    /// **Unstable**: it may change or go in any version, without notice. Only with
+    /// `raw-entries`, as the calls it guards.
+    #[cfg(feature = "raw-entries")]
+    #[must_use]
+    pub fn created_on_open(&self) -> bool {
+        self.created
+    }
+
     /// This device's id.
     #[must_use]
     pub fn device_id(&self) -> DeviceId {

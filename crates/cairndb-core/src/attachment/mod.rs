@@ -23,6 +23,9 @@ mod write;
 
 use std::fmt;
 
+use zeroize::Zeroizing;
+
+pub(crate) use read::any_conflict;
 pub(crate) use stream_length::length_allowed;
 
 use crate::encoding::cbor::{Encoder, Item};
@@ -38,8 +41,8 @@ pub(crate) const MAX_ID_BYTES: usize = 255;
 /// only the core and the attachments add-on see (key, address, stream length).
 ///
 /// The key, the address and the length never reach the app (`spec/data-model.md` section
-/// 4.1). Its `Debug` form leaves the key out.
-#[derive(Clone, PartialEq, Eq)]
+/// 4.1). Its `Debug` form leaves the key out. It is not `Clone`, so that its key is not copied
+/// by accident; compare two with [`AttachmentManifest::same_content`].
 pub struct AttachmentManifest {
     /// The media type, as the app gave it.
     pub media_type: String,
@@ -48,7 +51,7 @@ pub struct AttachmentManifest {
     /// The SHA-256 of the content.
     pub hash: [u8; 32],
     /// The attachment key.
-    pub key: [u8; 32],
+    pub key: AttachmentKey,
     /// The SHA-256 of the encrypted stream: where a store keeps it.
     pub address: [u8; 32],
     /// The encrypted stream's length in bytes.
@@ -74,7 +77,7 @@ impl AttachmentManifest {
         e.text(&self.media_type);
         e.unsigned(self.size);
         e.bytes(&self.hash);
-        e.bytes(&self.key);
+        e.bytes(self.key.as_bytes());
         e.bytes(&self.address);
         e.unsigned(self.length);
         e.into_bytes()
@@ -101,7 +104,7 @@ impl AttachmentManifest {
             media_type: media_type.clone(),
             size: *size,
             hash: hash.as_slice().try_into().ok()?,
-            key: key.as_slice().try_into().ok()?,
+            key: AttachmentKey::new(key.as_slice().try_into().ok()?),
             address: address.as_slice().try_into().ok()?,
             length: *length,
         };
@@ -135,6 +138,30 @@ impl AttachmentManifest {
     #[must_use]
     pub fn same_content(&self, other: &Self) -> bool {
         self.media_type == other.media_type && self.size == other.size && self.hash == other.hash
+    }
+}
+
+/// An attachment key: 32 bytes, wiped when dropped, never copied by `Clone`, and left out of
+/// `Debug`.
+pub struct AttachmentKey(Zeroizing<[u8; 32]>);
+
+impl AttachmentKey {
+    /// A key of these bytes.
+    #[must_use]
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// Its bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for AttachmentKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AttachmentKey(..)")
     }
 }
 
