@@ -1,0 +1,175 @@
+{
+  "id": "merge-004",
+  "description": "A removal and a replacement at the same time: a conflict whose later version decides what shows, the removal included.",
+  "spec": [
+    "merge-rules.md#57-attachments",
+    "merge-rules.md#62-the-base"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "notes": {
+        "primaryKey": "id",
+        "attachments": true,
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r1"
+      },
+      "attachments": {
+        "photo": {
+          "mediaType": "image/png",
+          "content": "v1"
+        }
+      }
+    },
+    {
+      "device": "A",
+      "time": 1001,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r2"
+      },
+      "attachments": {
+        "photo": {
+          "mediaType": "image/png",
+          "content": "v1"
+        }
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "removeAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "v2"
+    },
+    {
+      "device": "B",
+      "time": 2150,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r2",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "v3"
+    },
+    {
+      "device": "A",
+      "time": 2200,
+      "op": "removeAttachment",
+      "collection": "notes",
+      "key": "r2",
+      "id": "photo"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "notes": {
+      "r1": {
+        "values": {
+          "id": "r1"
+        },
+        "attachments": {
+          "photo": {
+            "mediaType": "image/png",
+            "content": "v2"
+          }
+        },
+        "attachmentConflicts": {
+          "photo": {
+            "base": {
+              "mediaType": "image/png",
+              "content": "v1"
+            },
+            "versions": [
+              {
+                "value": null,
+                "device": "A",
+                "time": 2000
+              },
+              {
+                "value": {
+                  "mediaType": "image/png",
+                  "content": "v2"
+                },
+                "device": "B",
+                "time": 2100
+              }
+            ]
+          }
+        }
+      },
+      "r2": {
+        "values": {
+          "id": "r2"
+        },
+        "attachmentConflicts": {
+          "photo": {
+            "base": {
+              "mediaType": "image/png",
+              "content": "v1"
+            },
+            "versions": [
+              {
+                "value": {
+                  "mediaType": "image/png",
+                  "content": "v3"
+                },
+                "device": "B",
+                "time": 2150
+              },
+              {
+                "value": null,
+                "device": "A",
+                "time": 2200
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

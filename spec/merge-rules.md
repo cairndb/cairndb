@@ -110,11 +110,21 @@ The function MUST be deterministic: same input, same output, on every device and
 
 If the function fails or returns a value of the wrong type, the field MUST be treated as `keepBoth` until a later write replaces the versions, and the failure MUST be reported to the app.
 
+### 5.7 Attachments
+
+A record's attachments ([data-model.md section 4.1](data-model.md#41-attachments)) merge **per attachment id**: each id of a record is merged as if it were a field of the record. A put of that id writes a value, the attachment's metadata; a removal writes no value, as unsetting a field does. Everything in this document about one field then holds for one attachment id: what a write saw (section 4), current versions, conflicts and their base (section 6), resolving (section 7), deletes and edits (section 8), inserts and lives (section 9). In particular:
+
+- Writes to different ids never compete, nor do writes to an id and to a field.
+- The rule is the collection's attachment rule, `keepBoth` or `lastWins` (sections 5.1 and 5.2), recorded with each put and removal and chosen as [data-model.md section 9.2](data-model.md#92-changing-a-merge-rule) chooses a field's rule. Custom rules are not offered for attachments.
+- Two puts are **equal** (section 10) when their media types, sizes and hashes are equal, whatever their keys and addresses: the same file added on two devices at the same time gives no conflict. The record shows the latest of them, and keeps the others' content too, so a read can fall back on another equal version when the latest one's content is not available or does not check ([storage.md section 15.2](storage.md#152-attachments-phase-2)). Two removals are equal.
+- A put or a removal is an edit of the record (section 8.1). An insert that starts a new life starts with only the attachments it puts (section 9).
+- A conflict on an attachment shows, like a field's, the base (an attachment or none) and the versions in write order, each an attachment or none, with author, device and time; the record shows the latest version, so a removal that is the latest version shows no attachment of that id.
+
 ## 6. Conflicts
 
 ### 6.1 What the app sees
 
-A record is in conflict while any of its fields has an open conflict, or while it has a delete conflict (section 8). For each field in conflict the app can read:
+A record is in conflict while any of its fields or attachments (section 5.7) has an open conflict, or while it has a delete conflict (section 8). For each field in conflict the app can read:
 
 ```text
 field:    "price"
@@ -191,4 +201,5 @@ Two versions are equal if their values are equal: same type and same content, co
 - Provisional value: the latest version (section 5.1).
 - Base: the value before the competing changes (section 6.2).
 - Custom functions: deterministic, computed on read (section 5.6).
+- Attachments: merged per id as fields, equal by media type, size and hash (section 5.7).
 - Every testable rule here has a case in [`vectors/merge/`](vectors/merge/), described in [`vectors/README.md`](vectors/README.md).

@@ -1,0 +1,147 @@
+{
+  "id": "merge-006",
+  "description": "A put the delete did not see keeps the record in a delete conflict with its attachments; a new life after the delete starts with none.",
+  "spec": [
+    "merge-rules.md#57-attachments",
+    "merge-rules.md#8-deleted-on-one-device-edited-on-another",
+    "merge-rules.md#9-inserts"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "notes": {
+        "primaryKey": "id",
+        "attachments": true,
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r1",
+        "title": "Trip"
+      },
+      "attachments": {
+        "photo": {
+          "mediaType": "image/png",
+          "content": "v1"
+        }
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "delete",
+      "collection": "notes",
+      "key": "r1"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "scan",
+      "mediaType": "application/pdf",
+      "content": "v2"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "check": [
+        "A",
+        "B"
+      ],
+      "expect": {
+        "notes": {
+          "r1": {
+            "values": {
+              "id": "r1",
+              "title": "Trip"
+            },
+            "attachments": {
+              "photo": {
+                "mediaType": "image/png",
+                "content": "v1"
+              },
+              "scan": {
+                "mediaType": "application/pdf",
+                "content": "v2"
+              }
+            },
+            "deleteConflict": {
+              "device": "A",
+              "time": 2000
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "A",
+      "time": 3000,
+      "op": "resolveDelete",
+      "collection": "notes",
+      "key": "r1",
+      "keep": false
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 4000,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r1",
+        "title": "Again"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "notes": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "title": "Again"
+        }
+      }
+    }
+  }
+}

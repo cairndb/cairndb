@@ -39,7 +39,7 @@ Objects defined by encryption.md (sealed batches, grants) are carried as byte st
 | Device list entry | section 6.1 | Everyone (signed, not sealed) | All, for good |
 | Report | section 8.1 | Its header: everyone. The rest: holders of the epoch's key | The latest per device |
 | Snapshot header | section 8.4 | Everyone (signed) | The current one, and those it replaced until deleted |
-| Blob | section 8.4 and the attachments spec | Its address and size: everyone | By address |
+| Blob | sections 7.10 and 8.4 | Its address and size: everyone | By address |
 | Mailbox body | section 9 | The two devices that pair | Ten minutes |
 
 The relay reads the clear headers to store and serve objects. It never holds a database key.
@@ -57,7 +57,7 @@ A relay serves one origin (scheme, host and port), for example `https://relay.ex
 | `PUT /v1/blobs/{syncId}/{address}` | Upload a blob; `Content-Range` allowed for resuming; `?snapshot=1` marks snapshot content (8.4) |
 | `HEAD /v1/blobs/{syncId}/{address}` | Whether a blob exists, and how many bytes of it are stored |
 | `GET /v1/blobs/{syncId}/{address}` | Download a blob, with `Range` |
-| `DELETE /v1/blobs/{syncId}/{address}` | Delete a blob that the session's device uploaded first, while that device is current, and that no snapshot header the relay stores names; any other is kept, with HTTP 409 |
+| `DELETE /v1/blobs/{syncId}/{address}` | Delete a blob: snapshot content that the session's device uploaded first, while that device is current, and that no snapshot header the relay stores names; or, after a grace period, attachment content asked by any current device (7.10); a blob not yet whole at once; any other is kept, with HTTP 409 |
 | `GET /v1/health` | `ok`, for the operator |
 
 `{syncId}` and `{address}` are lower-case hexadecimal. Blob requests carry the session token as `Authorization: Bearer` followed by the token in unpadded base64url ([RFC 4648 section 5](https://www.rfc-editor.org/rfc/rfc4648#section-5)). The relay MUST check that the SHA-256 of an uploaded blob equals its address, else `addressMismatch`, and that the session holds the database.
@@ -69,7 +69,7 @@ Blob answers:
 - `GET` takes an optional `Range` of one span (`bytes={first}-{last}` or `bytes={first}-`; a span past the end is cut at it) and may answer fewer bytes than asked, at least one: 206 with `Content-Range` saying which, and the device asks again for the rest. Without `Range`, a blob that fits in one answer comes with 200.
 - A refused request answers with the `error` message of section 13 as its body (`application/cbor`) and an HTTP status: 400 `malformed` (also for a path or a `Range` that cannot be read), 401 `unauthenticated`, 403 `deviceRemoved` or `notDevice`, 404 `blobNotFound` or `unknownDatabase`, 409 `conflict`, 413 `tooLarge`, 416 `malformed` for a range that starts at or after the end of a blob that is not empty (an empty blob answers 200 with no bytes), 422 `addressMismatch`, 429 `rateLimited`, 507 `quotaExceeded`, and 500 for anything else. A bare 404 with no body is a version the relay does not serve.
 
-The relay records the device that uploaded a blob first; a later upload of the same address does not change it. It makes the checks of a `DELETE` and the deletion in one transaction with `putSnapshot`'s check that the blob is stored (8.4), so no header becomes current for a blob being deleted. A device sends `DELETE` only for the content of a snapshot it drops (8.4, "Upload"). The relay MUST delete only a blob that was uploaded as snapshot content: an upload says whether it is snapshot content (`?snapshot=1`), the relay records that with the first uploader, and it answers 409 to a `DELETE` of any other blob, so attachments and any other blob are never deleted this way. A device that took new keys (7.9) can no longer delete what it uploaded before; that content stays until the operator removes it.
+The relay records the device that uploaded a blob first; a later upload of the same address does not change it. It makes the checks of a `DELETE` and the deletion in one transaction with `putSnapshot`'s check that the blob is stored (8.4), so no header becomes current for a blob being deleted. A device sends `DELETE` for the content of a snapshot it drops (8.4, "Upload") and for attachment content that no record can show again (7.10). An upload says whether it is snapshot content (`?snapshot=1`), and the relay records that with the first uploader. Any current device may delete a blob that is not yet whole, whatever its mark, which cancels an upload that has not finished. For whole snapshot content, the relay deletes only under the rule above, and answers 409 otherwise; a device that took new keys (7.9) can no longer delete snapshot content it uploaded before, which then stays until the operator removes it. Any other whole blob is attachment content, and its deletion is **deferred**: a `DELETE` by any current device of the database, whoever uploaded it, only marks the blob with the asking device and the time (answered 202), and the relay goes on serving `HEAD` and `GET` for it. The relay deletes a marked blob after the grace period (8.4: 30 days by default, an operator setting of at least 7 days) counted from the first mark still standing. A mark is cancelled when the relay stores an entry that removes the asking device, or a reset that does not keep it, before then; a `PUT` of a marked address by a current device clears every mark on it. Marked blobs count against the quota. The relay answers 409 if a snapshot header it stores names the address. So a thief or a device about to be removed cannot destroy content at once: its marks fall with its removal. Deleting a blob that is not yet whole stays immediate. A `DELETE` of a blob the relay does not hold answers 404 `blobNotFound`, which the device counts as done.
 
 The protocol version is the `/v1/` in the path. A relay that does not serve a version answers HTTP 404; a device then reports `unsupportedVersion` (section 13). A new version may change any message; sealed batches, grants and entries keep their own formats and suite ids.
 
@@ -405,6 +405,54 @@ A removed device whose sync is on tries to log in once a day; when a reset has k
 
 [storage.md section 4.5](storage.md#45-a-copied-or-restored-database) detects a database that was copied or restored from a backup. In a database that syncs, the copy, or a device that finds its own device id in another device's `refused` (8.1), MUST NOT go on under its keys: two copies under one fingerprint would mix their reports and could seal two different batches under one number. It makes new device keys for the database and adds itself with an `addDevice` signed by its old keys (which are still current), with grants of every epoch key it holds, so its new device id is derived from its new keys, and writes only under that id from then on. It logs in with its old keys until the relay has stored that entry, and seals its first batch under the new id after that, so the relay knows the new device before it sees its batches; then it logs in with the new keys and forgets the old ones. If the device restarts after the relay answered but before it learned the answer, it logs in with the new keys, and forgets the old ones only once that login works. If the relay refuses the entry for good, or refuses the new keys' login with `notDevice` after such a restart, the relay's word alone could make the device forget keys that an entry the others hold names: the device logs in with its old keys and asks for the entry by hash (`fetchEntries` `want`). If the relay serves it, it holds it, and the device goes on with the new keys and forgets the old ones. Only if it does not does the device take the entry back out of its list (with any entry built on it), log in with its old keys again, still sealing nothing under their id, and ask for other keys; the app can also recover with a reset (7.8). Every entry of its own the relay refuses for good leaves its list in the same way, so that its list stays the one the others hold. When that entry started an epoch (a removal, a rotation, a reset), the device seals nothing until no device that such a refused entry removed is current any more in its list (after a refused rotation, also until an entry of its own that starts an epoch is stored, or another device's rotation gives the list a current epoch), or the relay serves every refused one after all; several refusals add up, and the caller keeps the hold, so it holds across a restart; and no grant goes to a device such an entry removed. A device seals nothing under the key of an epoch it started until the relay has stored the entry, and forgets that key when the entry is refused for good, so that no write goes under the key a removed device may hold; the status gives the relay's error, and the app removes the device again or resets. Its old keys stay with the other copy, if there is one. A device whose old keys no other copy uses (no report under them is newer than the change) stops reporting under them, and CairnDB names them in the status as this device's earlier keys, blocking compaction, so the app can offer removing them. CairnDB does not remove them by itself, not even when the device leaves (7.7), since another copy may be a device the person still uses, away or behind. While new keys are needed, the device sends no report under its old keys either.
 
+### 7.10 Attachment content
+
+Attachments ([data-model.md section 4.1](data-model.md#41-attachments)) travel in two parts. Their metadata, a write's attachment changes ([storage.md section 15.2](storage.md#152-attachments-phase-2)), is part of the write's transaction and goes in batches like any other change. Their content, the encrypted stream of [encryption.md section 10](encryption.md#10-attachments), goes to a **remote store** as a blob named by its address, and is downloaded from there.
+
+**The remote store** is set by the option `attachmentStore` (section 16):
+
+- `sync`, the default: where the database syncs. With a relay, its blob endpoints (4.1); with the developer's storage, the key `cairndb/v1/{syncId}/blobs/{address}` there (11.2).
+- An object store of the app's own, with the three operations below, under the same keys. So an app can sync through a relay and keep content in storage it runs.
+- `none`: content stays on the device that put it. Other devices show the attachments with the content state `unavailable` (`noStore`).
+
+A database that does not sync has no remote store, and content of a local-only collection is never uploaded. Every device of a database MUST give the same `attachmentStore`, since devices upload to and download from the store it names; apps built from one codebase do.
+
+**The attachment store interface.** What CairnDB needs of a remote store, by key (the blob key above), the same in every binding:
+
+| Operation | Does |
+|---|---|
+| `put(key, stream)` | Stores the stream at the key. Storing the same bytes again is harmless. |
+| `get(key, offset)` | Returns a stream of the bytes from `offset` to the end, or nothing if the key holds nothing. |
+| `delete(key)` | Removes the key; a key that holds nothing is not an error. |
+
+A relay gives these with `PUT` and `Content-Range`, `GET` and `Range`, and `DELETE` (4.1). An app's own store gives them as functions; the developer's object store (11.1) has them in this form already. The store cannot change once content was uploaded to it: `remote` (storage.md section 15.2) means the store the database has, and content already deleted from devices is only there. An app that moves to another store copies the blobs itself, keys unchanged, before its devices use the new one.
+
+**Uploading.** While sync runs, the device uploads the content it prepared that a committed write in a collection that syncs names and that the remote store does not hold yet (`own` 1, `remote` 0; storage.md section 15.2), oldest first. That includes content prepared before sync was turned on, or before the remote store was set; content named only by local-only collections never leaves the device. Batches do not wait for uploads, nor uploads for batches: records sync at once, and a large file does not hold back the writes after it. A device that takes in an attachment before its content is uploaded finds it missing (below) until it is. With a relay, the device asks `HEAD` first and sends only the bytes the relay lacks (4.1); if `HEAD` gives another size than the stream's length, or a `PUT` is refused with `malformed` or `addressMismatch`, another device has started the blob with other bytes: the device deletes it (any current device may delete a blob that is not whole, 4.1) and uploads again, once per exchange. If that `DELETE` is refused, or the blob is whole with other bytes, the upload fails: the device raises `attachmentNotUploaded` and tries again after `retryLater`. With an object store, it puts the whole stream, which is harmless if it is there already. When the store holds the whole stream, `remote` becomes 1. An upload refused with `tooLarge` or `quotaExceeded` keeps the content and raises the notice `attachmentNotUploaded`; one refused with `quotaExceeded` is tried again at a later exchange, after `retryLater`, and one refused with `tooLarge`, a limit that does not pass, only when the app asks for an exchange (`syncNow`) or sync starts again. Other errors are handled as section 13 says. Content that is dropped (below) before it is uploaded is not uploaded.
+
+**Downloading.** A device downloads content:
+
+- when the app reads an attachment whose content it does not hold;
+- with `attachmentDownload` set to `all` or `upTo` (section 16), for each attachment a record shows, up to the size `upTo` gives, once it has taken in the transaction that put it.
+
+It asks for the stream from `stored`, the bytes it already holds, and adds parts as they arrive (storage.md section 15.2), so a broken download goes on where it stopped, and it checks the download in the order of encryption.md section 10: no byte past the attachment's `length`, then the address over the whole stream, then the content. A read waits until the whole stream is held and matches its address, then streams the content from the device store; it never hands the app bytes of a download in progress. Downloads under `all` or `upTo` take what current devices put, up to 4 GiB each whatever the collection's `maxSize`, so an app that sets them should expect the storage that takes. Then:
+
+- **Bounded.** A `get` from an object store reads at most the largest length the attachment's size allows (encryption.md section 10), whatever the store sends.
+- **Missing.** A store that does not hold the stream (`blobNotFound`, or `get` returns nothing) gives the content state `unavailable` (`notFound`), and a read fails with `attachmentUnavailable` (`notFound`). The device that put it may not have uploaded it yet, so the download is tried again: by the app's next read, and, for content `attachmentDownload` wants, at later exchanges after `retryLater`. A store that cannot be reached fails a read with `attachmentUnavailable` (`offline`).
+- **Wrong bytes.** A store that gives the stream another size, or a stream whose SHA-256 is not its address (the relay checks on upload, a store of the app's own does not), is discarded, and the download counts as missing; the device raises `attachmentNotDownloaded` (`addressMismatch`). It is never `tampered`: the store's fault does not make the attachment unreadable for good.
+- **Tampered.** A stream at the right address that does not fit the attachment's key, size or hash is `tampered` for good (encryption.md section 10): every read of that attachment fails with `tampered`, and the device raises `attachmentNotDownloaded` (`tampered`) once per opening of the database. The content is checked when it is read, so a stream that `attachmentDownload` fetched shows as `local` until a read finds it tampered.
+
+**Deleting content.** On a device, content is **dropped** when no record can show it again:
+
+1. no row of `cairn_attachments` names its address (it is not in use, storage.md section 15.2); and
+2. every write the device holds of every record whose writes name the address is in a stable batch (8.2); and
+3. this device holds no quarantined transaction, and no current device's latest settled report (8.1, 8.2) shows `quarantined` above 0, as for compaction (8.3): a quarantined transaction taken back could name the address again.
+
+An honest device names an address in the writes of one record only: a put names new content, and a resolve that keeps a version names that version's address, in the same record. A write that names it in another record only makes the device wait for that record too. A stable batch is held by every current device, and every transaction still to come from a current device saw it. So every write still to come to that record saw every write that named the address and every write that took it out of use: none competes with them, and none can show the attachment again. A record that keeps getting writes keeps its old content until it is quiet long enough for its writes to become stable.
+
+The device looks at the addresses in `cairn_unused` whenever stability moves (8.2), and a current device deletes content it finds dropped from the remote store, then removes it from `cairn_unused` and, if it holds it, from its device store. Every current device does so for the addresses it has seen leave use; a deletion the relay marks for later (202), deleting what is already gone (404), or what the relay keeps as snapshot content (409), counts as done. Content that is in use, or not yet dropped, is never deleted by CairnDB. Device ids that are not current, and transactions taken back after a quarantine (storage.md section 5.7), can bring back an attachment whose content was deleted; it then shows as `unavailable` (`notFound`).
+
+On the device, content leaves the device store as storage.md section 15.2 says: when it is dropped, when it is out of use and the remote store holds it, or when the app releases it.
+
 ## 8. Reports, stability, compaction and snapshots
 
 ### 8.1 Reports
@@ -557,7 +605,7 @@ Vector: `relay-001`.
 - **`putReport`:** the header's fingerprint MUST be the signer of the session for that sync id (else `notDevice`), its epoch one of the list (else `unknownEpoch`), and its sequence as 8.1. The relay cannot check the signature inside the seal; devices do.
 - **Admission.** Who may create a database is the operator's policy, outside this protocol: open, a token in `admission` that the operator checks (for example one the app's own server signs), or closed. The open-source relay offers these three. The project's public demo relay is for trying example apps only: no promise of uptime, data may be deleted, low limits.
 - **Quotas:** the operator sets bytes per database and databases per admission value. A refused upload stores nothing.
-- **Deletion:** batches above a cut-off, after 90 days (6.7); covered batches and replaced snapshots after the grace period (8.4); mailboxes after 10 minutes; a blob when its uploader asks and no stored header names it (4.1). A database the operator deletes is gone for every device; devices keep their copies.
+- **Deletion:** batches above a cut-off, after 90 days (6.7); covered batches and replaced snapshots after the grace period (8.4); mailboxes after 10 minutes; a snapshot's blob when its uploader asks and no stored header names it, and attachment content a grace period after a current device asks, unless that device is removed first (4.1, 7.10); a blob not yet whole when a current device asks. A database the operator deletes is gone for every device; devices keep their copies.
 
 Vector: `relay-002` (entries the relay accepts and refuses).
 
@@ -569,8 +617,8 @@ Instead of a relay, the app MAY give CairnDB an object store with four operation
 
 | Operation | Does |
 |---|---|
-| `put(key, bytes)` | Stores the bytes at the key. Storing the same bytes again is harmless. |
-| `get(key)` | Returns the bytes, or nothing. |
+| `put(key, bytes)` | Stores the bytes, given whole or as a stream, at the key. Storing the same bytes again is harmless. |
+| `get(key, offset)` | Returns the bytes from `offset` (0 when left out) to the end, as a stream, or nothing. |
 | `list(prefix, after, limit)` | Returns up to `limit` keys that start with `prefix` and come after `after`, in byte order, each with the time the store says it was written. |
 | `delete(key)` | Removes the key. |
 
@@ -599,13 +647,13 @@ Vector: `storage-001` gives the keys of a set of objects.
 
 - Devices check what a relay would have checked, as far as it concerns what they read: entries as 6.2 says, batches against cut-offs and the device list. A device ignores objects that fail. The relay's extra refusal of 6.7 (an entry signed by a device removed since) does not apply: with a store every device reads the same objects, so each keeps every authorised entry and the rules of 6.4 decide its effect, which keeps all devices in agreement.
 - New objects are found by listing: entries (all keys; the list is small), batches per device id after the batch vector, reports per device. Devices list on the timer and when the app asks; the store pushes nothing.
-- Times come from `list`. Batches above a cut-off are deleted after 90 days by any current device. A device that makes a snapshot deletes, after the grace period, the batches it covers and the snapshots its frontier is above, and the blob of a snapshot it drops (8.4, "Upload") once it has listed the stored headers and none names it. Mailbox slots are deleted by the device that read the last slot, and by any device that finds one older than 10 minutes. A device writing a report deletes its own reports but the latest two.
+- Times come from `list`. Batches above a cut-off are deleted after 90 days by any current device. A device that makes a snapshot deletes, after the grace period, the batches it covers and the snapshots its frontier is above, and the blob of a snapshot it drops (8.4, "Upload") once it has listed the stored headers and none names it. Mailbox slots are deleted by the device that read the last slot, and by any device that finds one older than 10 minutes. A device writing a report deletes its own reports but the latest two. Attachment content is deleted as 7.10 says.
 
 ### 11.4 What a store cannot do
 
 The documentation states these limits plainly:
 
-- **It refuses no one.** A removed device that still has the app's credentials for the store can write entries and batches, and delete objects; devices put back, from what they hold, what disappears (as they pass on batches to a relay, 7.5), but objects only it held are lost. Devices ignore what is not authorised, but a removed device can still sign removals as if it had not yet learned of its own removal; those count (6.4), and the person may need a reset with the recovery words (7.8). The app should take a removed device's store credentials away; CairnDB returns the removal as data so it can.
+- **It refuses no one.** A removed device that still has the app's credentials for the store can write entries and batches, and delete objects; devices put back, from what they hold, the entries and batches that disappear (not attachment content, which no device need hold, 7.10) (as they pass on batches to a relay, 7.5), but objects only it held are lost. Devices ignore what is not authorised, but a removed device can still sign removals as if it had not yet learned of its own removal; those count (6.4), and the person may need a reset with the recovery words (7.8). The app should take a removed device's store credentials away; CairnDB returns the removal as data so it can.
 - **It pushes nothing.** Other devices see changes at their next listing.
 - **It keeps no quota** and runs no grace period on its own.
 
@@ -701,7 +749,7 @@ These limits stop memory exhaustion and abuse. A relay MAY set lower ones for up
 | Logins | 10 a minute per IP address; an IPv6 address counts by its /64 |
 | Mailbox requests | 60 a minute per IP address; an IPv6 address counts by its /64 |
 | Batches stored | 50 a second per device, bursts of 500 |
-| Blobs | as the attachments spec sets; snapshots up to the operator's quota |
+| Blobs | an attachment's stream: at most 4,363,141,174 bytes, the stream of 4 GiB of content (encryption.md section 10); a relay MAY set a lower limit and answers a larger upload with `tooLarge` and its limit; snapshots up to the operator's quota |
 | A retry time in `goodbye` or an error | at most 24 hours; a device treats a larger value as 24 hours |
 
 A relay MAY also limit its open connections, HTTP requests a second and blob transfers in flight per IP address or per session (an IPv6 address by its /64, or a wider block for transfers), and its memory for requests and replies in flight overall, answering a reply it has no memory for with `rateLimited` and the wait; it MAY read no more of a WebSocket while many of its replies are unread, and MAY refuse a message over a smaller size (the reference: 256 KiB) on a connection with no login, with `tooLarge`, the limit and code 1009. Past a limit it answers HTTP 429 with `rateLimited` and the wait, reads no more until there is room, or, for a connection it cannot answer, closes it; a device treats a closed connection as a network failure and reconnects with backoff (4.2).
@@ -728,6 +776,7 @@ On a removed device, making a pairing code and removing a device fail with `devi
 | `error` | The last error: its name (section 13), and when the device will try again, if it will |
 | `notices` | The list below, each with its data, until the app clears it |
 | `devices` | The list below |
+| `pendingAttachments` | Attachment content this device must still upload: how many streams, and their bytes (7.10) |
 
 **Each device of the list:** its fingerprint; its device ids; whether it is this device; `current` or `removed`; the entries that added it and who signed them; for a removed device, the removal's time as its remover's report gave it (the first report read from the remover that holds the removal; none for a removal by a reset; the device keeps it in memory, so after a restart it is the first such report read again) and the devices it added that stay current; the time and schema version of its latest report; `blocksCompaction` if it is current and has no settled report.
 
@@ -748,6 +797,8 @@ On a removed device, making a pairing code and removing a device fail with `devi
 | `batchRefused` | device id, batch number, the error's name | A batch the relay sent failed the checks of [encryption.md section 9.4](encryption.md#94-taking-in-a-batch); the device does not take it in, and fetches it again at the next exchange |
 | `invalidEntry` | the entry's hash | A device list entry failed its checks |
 | `unsupportedVersion` | — | Another device uses a newer protocol or entry kind; this app needs updating |
+| `attachmentNotUploaded` | the attachments (collection, key, id), the error's name | The remote store refused this device's content, with `tooLarge` or `quotaExceeded`; it keeps the content and tries again (7.10) |
+| `attachmentNotDownloaded` | the attachment (collection, key, id), `addressMismatch` or `tampered` | Downloaded content was not the attachment's: the store's bytes were wrong (tried again later), or the device that put it made it so (never tried again) (7.10) |
 | `snapshotNotTaken` | snapshot id, reason | A snapshot the relay named is not taken and not asked for again: `notJoining` (only a joining device loads one yet) or `refused` (the core refused its content); batches the relay deleted stay out of reach (8.4) |
 
 **Helpers** the app calls: start, pause and stop sync; `flushSync` (end the batching window now); `syncNow` (exchange now); make a pairing code and read one (section 9); the comparison code and confirming it; cancelling a pairing (9.3); remove a device; leave (7.7); reset with the recovery words; give new device keys (7.9). Each returns data or an error; none decides what the person sees.
@@ -779,8 +830,10 @@ Every trade-off is an option with a default ([ADR 0012](../decisions/0012-sync-p
 | `retryLater` | milliseconds before a request refused with an error to fix, or to report for one item, or with a retry error that gave no time, is tried again (section 13); from 1,000 to 24 hours | 60,000 |
 | `pairingLifetime` | milliseconds a pairing lasts (9.3), from 60,000 to 600,000 | 600,000 |
 | `connection` | `shared` (one per relay), `perDatabase` | `shared` |
+| `attachmentStore` | `sync`, an attachment store of the app's (7.10), or `none` | `sync` |
+| `attachmentDownload` | `onDemand`, `all`, or `upTo` with a size in bytes: when content is downloaded without the app reading it (7.10) | `onDemand` |
 
-`sync`, `relay` or `store`, and the per-collection choice are given for each database. Every other option is given once for each connection, and every database synced on it uses it: with `connection` `shared`, once for each relay or store; with `perDatabase`, for each database's own connection, so a database that needs other values syncs on a connection of its own.
+`sync`, `relay` or `store`, `attachmentStore`, `attachmentDownload` and the per-collection choice are given for each database; every device of a database gives the same `attachmentStore` (7.10). Every other option is given once for each connection, and every database synced on it uses it: with `connection` `shared`, once for each relay or store; with `perDatabase`, for each database's own connection, so a database that needs other values syncs on a connection of its own.
 
 In every `when` mode the connection stays open while sync runs, the device's own batches go once sealed, and the app can ask for an exchange (`syncNow`). In `live` a `heads` push starts an exchange; in `interval` the interval does, and in `manual` only the app; there a push only updates the status (section 15).
 
@@ -806,7 +859,7 @@ The other specs and decisions agree with this document. What each holds for sync
 
 - **Bringing devices back to one schema** after quarantines for `schemaMismatch` or `invalidValue`: reports carry each device's schema version and quarantine count, and the app gets them; deciding what happens to quarantined transactions is left to a later decision.
 - **Taking a snapshot on a device that already holds a log** (phase 2): the core loads a snapshot's content only into an empty database ([storage.md section 5.9](storage.md#59-snapshot-content)); how a device that is not joining and gets `snapshotRequired` starts again from one, keeping its own writes not yet sent, comes with the sync host.
-- **Attachments** (phase 2): their sync (when content is uploaded and fetched, merging of a record's attachments) belongs to the attachments spec, written with them; this document gives only the blob endpoints.
+- **Putting back attachment content** that a remote store lost, from a device that still holds it, as devices put back batches (7.5).
 - **Backups** made by CairnDB (phase 2): their format comes with them, under the `backup-key` label ([encryption.md section 3](encryption.md#3-key-derivation)).
 - **Direct sync** (phase 3): the same objects between devices, with the receiving checks.
 - **Members and roles** (phase 4): device list kinds 8 to 31.
@@ -833,6 +886,8 @@ Vectors are under [`vectors/sync/`](vectors/sync/), in the format of [`vectors/s
 | `storage-001` | Object keys in the developer's storage (11.2) |
 | `syncstate-001` | The sync state a device keeps across a restart ([storage.md section 15.1](storage.md#151-tables-for-sync-and-encryption-phase-2)) |
 
+The vectors of attachment changes, their checks on receipt and their merging are in [`vectors/attachments/`](vectors/attachments/) (section 7.10, [storage.md section 15.2](storage.md#152-attachments-phase-2)).
+
 Signatures in these vectors are placeholders: encryption.md's vectors test signing. A runner treats every signature as valid and uses the hashes the vectors give.
 
 ## 20. Checklist for implementations
@@ -851,4 +906,5 @@ Signatures in these vectors are placeholders: encryption.md's vectors test signi
 - A copy makes new keys (7.9); a device login opens one database (7.1).
 - The relay's results in the order of 10.2; nothing announced before it is committed (10.1).
 - With the developer's storage, content-named keys, and every check made by devices (section 11).
+- Attachment content uploaded beside batches, never holding them back; downloads checked against the address; content deleted from the remote store only once dropped (7.10).
 - Status and notices returned as data; no screen, no automatic removal (section 15).

@@ -219,7 +219,7 @@ The list MUST have at least one path, and no path twice. `select` changes only w
 
 - A field with an open conflict is queried, sorted and returned by its **provisional value** ([merge-rules.md section 6.1](merge-rules.md#61-what-the-app-sees)). The other versions and the base are not searched.
 - A field merged with a custom rule is queried by the value the rule gives.
-- `hasConflicts: true` matches a record that has an open conflict on any field, or an open delete conflict. `hasConflicts: false` matches every other record.
+- `hasConflicts: true` matches a record that has an open conflict on any field or attachment ([data-model.md section 4.1](data-model.md#41-attachments)), or an open delete conflict. `hasConflicts: false` matches every other record.
 - Each returned record carries its conflicts, as [merge-rules.md section 6.1](merge-rules.md#61-what-the-app-sees) describes, whether or not the query used `hasConflicts`.
 
 ## 10. Indexes

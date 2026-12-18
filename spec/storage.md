@@ -138,6 +138,7 @@ Every other field path gets the next unused id of its collection, in order of pa
   - `primaryKey`: the name of the primary key field;
   - `onDelete`: the delete rule, `"keepBoth"` when not set;
   - `local`: only when the collection is local-only ([data-model.md section 3.1](data-model.md#31-local-only-collections)), `true`;
+  - `attachments`: only when the collection turns attachments on ([data-model.md section 4.1](data-model.md#41-attachments)), `{"conflicts":<rule>,"maxSize":<bytes>}`, with the effective rule and size after defaults;
   - `history`: the history setting, `{"days":90}` when not set;
   - `indexes`: the declared indexes, each a list of field paths in its declared order, the list sorted by the canonical JSON of each index; `[]` when there are none;
   - `fields`: an object from field path to an object. There is one entry for every path of the collection, nested fields and `object` fields included, as for field ids above. Each entry has:
@@ -152,7 +153,7 @@ Every other field path gets the next unused id of its collection, in order of pa
 
 The database name is not part of the form. Nor is the database's `conflicts`: it takes effect through each field's `rule`.
 
-*canonical*ᵥ, the input of the hash, is the resolved form without each collection's `history` and `indexes`. Both settings act only on the device that has them (history only filters reads, section 12; indexes change no data, [query.md section 10.1](query.md#101-declaring-indexes)), so two builds whose versions differ only in them MUST get the same hash. `cairn_schemas` still stores them as part of the resolved form.
+*canonical*ᵥ, the input of the hash, is the resolved form without each collection's `history` and `indexes`, and without `maxSize` in `attachments`, which limits only the device's own writes. Both settings act only on the device that has them (history only filters reads, section 12; indexes change no data, [query.md section 10.1](query.md#101-declaring-indexes)), so two builds whose versions differ only in them MUST get the same hash. `cairn_schemas` still stores them as part of the resolved form.
 
 `cairn_schemas` holds each version's resolved form and its chained hash. `cairn_collections` and `cairn_fields` hold the ids and what each one names. Wherever this document compares schema hashes (sections 4.4, 5.5 and 10), it compares these chained hashes.
 
@@ -202,6 +203,7 @@ An upgrade is one way: an upgraded database refuses older cores with `formatTooN
 |---|---|
 | 1 | The first format. |
 | 2 | Adds the `local` column of `cairn_devices` and the row of the local id (section 4.7), the tables of migrated writes (section 13), role 4 of `cairn_conflicts` (section 8), and the indexes `cairn_writes_txn` and `cairn_writes_deletes` (section 5). Rows of `cairn_conflicts` are kept. Early format 2 files lack one or both indexes: a core MUST create them when it opens a format 2 file without them. |
+| 2 (with attachments) | Adds the tables of section 15.2, created empty when a core that has them opens a format 2 file without them, and the eighth part of a write, without a new format number, for the reason given in the next row. The same holds on the wire: no core that syncs may be released without the eighth part's parser, so no released device refuses a write that has one. |
 | 2 (with sync) | Compaction (section 5.8) removes writes and changes and adds the `compacted` row, without a new format number: no core that writes format 2 has been released, so no older core can open a compacted file. A format change after the first release that writes format 2 gets a new number. |
 
 ### 4.7 Local-only collections
@@ -284,7 +286,7 @@ Each write has its own write number and its own clock reading. A device takes a 
 | `kind` | Write | History kind ([data-model.md section 8.1](data-model.md#81-what-is-kept)) |
 |---|---|---|
 | 1 | insert | `insert` |
-| 2 | update, counter addition, set addition or removal | `update` |
+| 2 | update, counter addition, set addition or removal, attachment put or removal (section 15.2) | `update` |
 | 3 | delete, or `resolveDelete(false)` | `delete` |
 | 4 | `resolve` | `resolve` |
 | 5 | `resolveDelete(true)` | `keep` |
@@ -304,7 +306,7 @@ Each change names a field by id and holds one operation:
 | 3 | add a value to a set | the value |
 | 4 | remove a value from a set | the value |
 
-Operations for `text` fields will be added with the text algorithm ([merge-rules.md section 5.5](merge-rules.md#55-text)).
+Attachment puts and removals are not changes of a field; they are kept beside them (phase 2, section 15.2). Operations for `text` fields will be added with the text algorithm ([merge-rules.md section 5.5](merge-rules.md#55-text)).
 
 A write has at most one change per field. Which changes each kind of write has:
 
@@ -344,7 +346,7 @@ A transaction held back by a gap, by waiting or as excluded is **not stored**: t
 
 A transaction that passes these tests is still **refused**, and nothing of it is stored, if one of these checks fails. A device MUST make all of them. Check 1 comes first, on every transaction that arrives: one that fails it is refused at once, before the tests above, even if it would also be held back or held already, since its parts cannot be read.
 
-1. **Encoding** (`invalidEncoding`): the transaction is one data item of well-formed CBOR in the deterministic encoding of section 6.1, with nothing after it, and every text string in it is valid UTF-8. No item in it is nested more than 64 levels inside the transaction's array (the array is level 0 and a change's value level 5), so that decoding needs a bounded depth. It has the shape of section 5.6: a device id of 16 bytes; `first` from 1, with the write number of its last write at most 2⁶³ − 1; `schema` from 1 to 2³² − 1; a hash of 32 bytes; at least one write; each write an array of seven parts whose key is a text string, and each change an array of four parts whose rule is a text string or `null`; a write's changes in increasing order of field id, so at most one per field; collection and field ids from 1 to 2⁶³ − 1, since ids start at 1 (section 4.3) and a smaller one names nothing any version has; and every other number in a write or a change (the clock's *wall* and *count*, kind, `onDelete` and op) a whole number from −2⁶³ to 2⁶³ − 1. `saw` is a map from 16-byte byte strings to whole numbers from 1 to 2⁶³ − 1, with no key twice, and without the sending device's own id. Its canonical encoding is at most 4 MiB (4,194,304 bytes), the largest transaction there may be ([sync.md section 14](sync.md#14-limits)); a larger one is refused before it is decoded. A device refuses, with `invalidValue`, an app transaction whose encoding would be larger than 4 MiB less 64 bytes (4,194,240 bytes), so that every transaction it writes can be taken in: the 64 bytes leave room for the `saw` entry a move to a new device id adds (section 4.5), at most 28 bytes.
+1. **Encoding** (`invalidEncoding`): the transaction is one data item of well-formed CBOR in the deterministic encoding of section 6.1, with nothing after it, and every text string in it is valid UTF-8. No item in it is nested more than 64 levels inside the transaction's array (the array is level 0 and a change's value level 5), so that decoding needs a bounded depth. It has the shape of section 5.6: a device id of 16 bytes; `first` from 1, with the write number of its last write at most 2⁶³ − 1; `schema` from 1 to 2³² − 1; a hash of 32 bytes; at least one write; each write an array of seven parts (eight with attachment changes, section 15.2) whose key is a text string, and each change an array of four parts whose rule is a text string or `null`; a write's changes in increasing order of field id, so at most one per field; collection and field ids from 1 to 2⁶³ − 1, since ids start at 1 (section 4.3) and a smaller one names nothing any version has; and every other number in a write or a change (the clock's *wall* and *count*, kind, `onDelete` and op) a whole number from −2⁶³ to 2⁶³ − 1. `saw` is a map from 16-byte byte strings to whole numbers from 1 to 2⁶³ − 1, with no key twice, and without the sending device's own id. Its canonical encoding is at most 4 MiB (4,194,304 bytes), the largest transaction there may be ([sync.md section 14](sync.md#14-limits)); a larger one is refused before it is decoded. A device refuses, with `invalidValue`, an app transaction whose encoding would be larger than 4 MiB less 64 bytes (4,194,240 bytes), so that every transaction it writes can be taken in: the 64 bytes leave room for the `saw` entry a move to a new device id adds (section 4.5), at most 28 bytes.
 2. **Schema** (`schemaMismatch`): if the device holds the transaction's schema version, the transaction's hash equals the device's chained hash for that version (section 4.3). Otherwise the two devices run different schemas under the same version number.
 3. **Values** (`invalidValue`): each write's `kind` and `onDelete` are numbers from section 5.2, and its key is a valid primary key ([data-model.md section 5](data-model.md#5-primary-keys)). No write is to a collection the device's schema marks local-only (section 4.7). For each change to a field the device's schema knows:
    - the op fits the field: op 2 only on `counter` fields; op 3 and 4 only on sets; op 1 on a set only in an insert; op 1 never on a `counter` field;
@@ -355,11 +357,13 @@ A transaction that passes these tests is still **refused**, and nothing of it is
 
    Each write, whatever its fields, MUST also have changes that fit its kind (section 5.3) and a clock reading in range:
    - an insert (kind 1) has only op 1 and op 2 changes;
-   - an update (kind 2) has at least one change, each of op 1 to 4;
-   - a resolve (kind 4) has exactly one change, of op 1;
+   - an update (kind 2) has at least one change or attachment change (section 15.2), each change of op 1 to 4;
+   - a resolve (kind 4) has exactly one change, of op 1, or exactly one attachment change and no change;
    - a delete or keep (kinds 3 and 5) has no changes;
    - its clock reading is in range: *wall* from 0 to 2⁶³ − 1 and *count* from 0 to 2³² − 1. (A part that is not a whole number from −2⁶³ to 2⁶³ − 1 at all fails check 1, `invalidEncoding`.) ([merge-rules.md section 3.2](merge-rules.md#32-hybrid-logical-clock));
    - its *wall* is at most the ceiling, 2⁶², or at most *f* + 1, where *f* is the largest *wall* of the writes it follows: every write of each device in `saw` up to the number `saw` gives it (section 5.4; all of them, not only the last, and none after it); the sending device's earlier writes; and the earlier writes of the same transaction. The receiving device's own clock plays no part, so every device decides the same ([merge-rules.md section 3.2](merge-rules.md#32-hybrid-logical-clock)).
+
+Attachment changes (phase 2) get the checks of section 15.2 as parts of checks 1 and 3.
 
 Changes to fields the device does not know, and writes to collections it does not know, get checks 1 and 2 on receipt, and the parts of check 3 that do not need the field: the write's kind, `onDelete`, key and clock reading, and the changes its kind allows. The rest of check 3 runs on them when the device moves to the version that knows them; a transaction that fails it then is quarantined (section 5.7). In the same way, a transaction made under a version the device does not hold passes check 2 on receipt, and its hash is compared when the device moves to that version (section 4.4).
 
@@ -370,7 +374,7 @@ Every transaction has one **canonical encoding**: the deterministic CBOR (sectio
 `[device, first, saw, schema, hash, writes]`
 
 - `device` is the 16-byte id of the device that made it; `first`, `saw`, `schema` and `hash` are as stored (`saw` placed in the array as the CBOR map it is).
-- `writes` has one entry per write, in order of write number: `[wall, count, kind, collection, key, onDelete, changes]`.
+- `writes` has one entry per write, in order of write number: `[wall, count, kind, collection, key, onDelete, changes]`, with an eighth part, `attachments`, when the write puts or removes attachments (phase 2, section 15.2).
 - `changes` has one entry per change, in order of field id: `[field, op, rule, value]`. `rule` is the rule's name (`"keepBoth"`, `"lastWins"` or `"custom:<name>"`) or `null`; `value` is the stored value, placed in the array as the CBOR data item it already is.
 
 The encoding uses device ids and rule names, not local numbers, so every device that holds the transaction builds the same bytes from its log. Its SHA-256 is the transaction's **digest**, stored in `cairn_transactions`. The digest tells a transaction sent again apart from another transaction under the same write ids (section 5.5).
@@ -410,7 +414,7 @@ Excluded transactions still in the log are moved out as in steps 3 and 4 above, 
 With sync, a device MAY remove from its log the writes that later writes replaced, once no write still to come can need them ([sync.md section 8.3](sync.md#83-compaction)). The core does it when sync gives it a **frontier**: for each device id, a write number such that every device holds that device's writes up to it and every transaction still to arrive saw them (a snapshot frontier that counts, [sync.md section 8.4](sync.md#84-snapshots)). Compaction is one SQLite transaction: a crash part way leaves the log as it was.
 
 1. **The limit.** The frontier is lowered to what the device holds of each device id, and so that every transaction in `cairn_quarantine` saw it: for each quarantined transaction, the limit of its own device is at most its `first` − 1, and that of every other device at most what its `saw` gives (0 if it names none). A transaction taken back later then never needs a removed write. The local id (section 4.7) has no limit, so local-only collections are never compacted. While a schema move is under way (`migrating` is set, section 10), nothing is removed.
-2. **Candidate transactions.** A transaction can go only as a whole, and only if its `last` is at most its device's limit; it was made under a schema version the device holds, and saw no transaction made under a newer one (a later move could quarantine that one, and this one with it as `dependent`, section 5.7); and each of its writes is an update (kind 2) with a clock reading below the ceiling of [merge-rules.md section 3.2](merge-rules.md#32-hybrid-logical-clock) and only op 1 changes. Inserts, deletes, keeps, resolves, counter additions and set changes always stay: they decide a record's lives, its delete conflicts, its counters and its sets.
+2. **Candidate transactions.** A transaction can go only as a whole, and only if its `last` is at most its device's limit; it was made under a schema version the device holds, and saw no transaction made under a newer one (a later move could quarantine that one, and this one with it as `dependent`, section 5.7); and each of its writes is an update (kind 2) with a clock reading below the ceiling of [merge-rules.md section 3.2](merge-rules.md#32-hybrid-logical-clock), only op 1 changes and no attachment changes (section 15.2). Inserts, deletes, keeps, resolves, counter additions and set changes always stay: they decide a record's lives, its delete conflicts, its counters and its sets.
 3. **Replaced writes.** A write *e* of a candidate transaction is **replaced** when all of these hold in the record's writes still in the log:
    - its record has no translated shape and no failed translation (section 13): a translation reads the writes the translated write saw;
    - the collection's history setting of the running version no longer shows it (section 12.1), and no conflict row points to it (section 8);
@@ -546,7 +550,7 @@ CREATE TABLE cairn_c1 (
 - There is one row per record that exists: not deleted, or kept by an open delete conflict. A deleted record has no row; its delete write in the log is the tombstone ([data-model.md section 7](data-model.md#7-deletion)).
 - Each field except the primary key and `object` fields has a column `f` + field id, with the type of section 6.2. The column holds the value the field shows now: the merged value, the provisional value of a field in conflict, or a custom rule's result ([query.md section 9](query.md#9-conflicts-in-queries)).
 - A field with no write in the record's current life shows its `default`, if it has one, or no value ([data-model.md section 9.1](data-model.md#91-allowed-changes)). A counter or a set shows its additions in the current life instead: with none, 0 or `[]`, whatever its `default`. Its default is written as additions by the insert that uses it (section 5.3), so a record inserted before the field was added has none ([data-model.md section 4](data-model.md#4-record)).
-- `conflict` is 1 while any field of the record has an open conflict or the record has a delete conflict. The query flag `hasConflicts` reads it.
+- `conflict` is 1 while any field or attachment (section 15.2) of the record has an open conflict or the record has a delete conflict. The query flag `hasConflicts` reads it.
 
 **Indexes.** Each declared index ([query.md section 10.1](query.md#101-declaring-indexes)) is a SQLite index on its fields' columns, in order, followed by `key`, so records with equal values come in primary-key order. It is named `cairn_c<collection id>_i` followed by its field ids, each after `_`: the index `["category", "price"]` with field ids 3 and 5 is `cairn_c1_i_3_5`. The primary key column is the table's own key.
 
@@ -760,7 +764,7 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 - The wire format ([sync.md](sync.md)): how transactions are framed and sent. It carries the canonical encoding of section 5.6, or the same content in another form from which that encoding is rebuilt exactly. Transactions travel in sealed, signed **batches** ([encryption.md section 9](encryption.md#9-sealed-batches), [ADR 0011](../decisions/0011-encryption.md)): one signature covers a batch's transaction digests (section 5.6), so a device can pass a batch on from its log and the signature still checks.
 - **What compaction leaves for later** (section 5.8 says which writes go): removing a deleted record's whole life with its tombstone, and folding counter additions into totals with the write number each total is folded through; keeping each signed batch's bounds, digests, previous hash and signature (`cairn_batches`, section 15.1), and the transactions' canonical encodings or enough to rebuild them, for a device that passes batches on after compacting them.
 - Encryption at rest: the file layout, the key file and the rules for creating and copying an encrypted database are in [encryption.md section 5](encryption.md#5-encryption-at-rest). They change no table of this document.
-- Where attachments and their content are kept ([ADR 0008](../decisions/0008-attachments.md)).
+- Attachments ([ADR 0008](../decisions/0008-attachments.md)): their changes in the log, the attachments each record shows and their content on the device are in section 15.2.
 - Operations and columns for `text` fields.
 
 ### 15.1 Tables for sync and encryption (phase 2)
@@ -884,6 +888,85 @@ The device list's computed state (current and removed devices, cut-offs, the cur
 
 Vector: [`syncstate-001`](vectors/sync/syncstate-001.json).
 
+### 15.2 Attachments (phase 2)
+
+**Phase 2; with the attachments add-on.** What attachments ([data-model.md section 4.1](data-model.md#41-attachments)) need on the device: their puts and removals in the log, the attachments each record shows, and their content. The core keeps all of it, so a device merges attachments whether or not the app uses them; the add-on encrypts, uploads and downloads content and offers the API. The format is format 2 (section 4.6).
+
+```sql
+CREATE TABLE cairn_attachment_changes (
+  dev    INTEGER NOT NULL,
+  number INTEGER NOT NULL,     -- the write
+  id     TEXT NOT NULL,        -- the attachment id
+  rule   INTEGER NOT NULL,     -- 1 keepBoth or 2 lastWins (cairn_rules)
+  value  BLOB NOT NULL,        -- deterministic CBOR (section 6.1): the attachment, or null for a removal
+  PRIMARY KEY (dev, number, id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_attachments (
+  collection INTEGER NOT NULL,
+  key        TEXT NOT NULL,
+  id         TEXT NOT NULL,     -- the attachment id
+  role       INTEGER NOT NULL,  -- 1 base of a conflict, 2 version
+  dev        INTEGER NOT NULL,  -- the write whose change holds it
+  number     INTEGER NOT NULL,
+  PRIMARY KEY (collection, key, id, role, dev, number)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_contents (
+  content INTEGER PRIMARY KEY,  -- local number, never sent
+  address BLOB UNIQUE,          -- SHA-256 of the encrypted stream (encryption.md section 10); NULL while a put prepares it
+  length  INTEGER NOT NULL,     -- the stream's length in bytes
+  stored  INTEGER NOT NULL,     -- how many of its bytes, from the start, the device holds
+  own     INTEGER NOT NULL,     -- 1 if this device prepared it
+  remote  INTEGER NOT NULL      -- 1 once the remote store is known to hold it whole
+) STRICT;
+
+CREATE TABLE cairn_content_parts (
+  content INTEGER NOT NULL,
+  offset  INTEGER NOT NULL,     -- where the part starts in the stream
+  bytes   BLOB NOT NULL,        -- 1 to 1,048,576 bytes
+  PRIMARY KEY (content, offset)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE cairn_unused (
+  address BLOB PRIMARY KEY      -- content that left use on this device and is not yet dropped (sync.md section 7.10)
+) STRICT, WITHOUT ROWID;
+```
+
+**An attachment**, as the log holds it, is the deterministic CBOR array `[mediaType text, size uint, hash bytes32, key bytes32, address bytes32, length uint]`: the media type and size of data-model.md section 4.1, the SHA-256 of the content, the attachment key, the address of the encrypted stream and the stream's length in bytes ([encryption.md section 10](encryption.md#10-attachments)). A removal is CBOR `null`. The key travels only inside sealed batches; the relay never sees it.
+
+**In the log.** A write's puts and removals are its **attachment changes**, at most one per attachment id, each with the rule its schema gave the collection's attachments (`cairn_rules` numbers 1 and 2; a device merges by the stored rule, as for fields, section 5.3). They fit the kinds of section 5.2:
+
+- an insert (kind 1) may have attachment changes, puts only;
+- an update (kind 2) may have them; its attachment changes count as changes, so an update with attachment changes only is allowed;
+- a resolve (kind 4) has exactly one change in all, a field's or an attachment's;
+- a delete or keep (kinds 3 and 5) has none.
+
+**Canonical encoding** (section 5.6). A write with attachment changes has an eighth part, after `changes`: `attachments`, one entry per attachment change in order of the id's UTF-8 bytes, each `[id, rule, value]`, with `rule` the rule's name (`"keepBoth"` or `"lastWins"`) and `value` the attachment or `null`, placed as the CBOR data item it is. A write without attachment changes keeps its seven parts, so the encodings and digests of such writes do not change.
+
+**Checks on receipt** (section 5.5):
+
+- Check 1, encoding (`invalidEncoding`): a write has seven or eight parts; the eighth, if there is one, is a non-empty array of arrays of three parts, each with a text string id and a text string rule; ids in strictly increasing order of their bytes, so at most one per id.
+- Check 3, values (`invalidValue`): the id is 1 to 255 bytes without U+0000; the rule is `keepBoth` or `lastWins`; the value is `null` or an array of six parts: a media type of the form of data-model.md section 4.1, a size of at most 4 GiB (2³² bytes), three byte strings of 32 bytes, and a length that is one the size allows (encryption.md section 10, "The stream's length"); the value is deterministic CBOR, as every value of the transaction is (check 1); the write's kind allows its attachment changes (above). The collection's `maxSize` is not checked on receipt: it limits only the device's own writes, and another device or version may allow more. None of these needs the schema, so every device makes all of them on receipt. Attachment changes to a collection whose attachments the device's schema does not turn on are kept, as changes to a field it does not know are, and merged once the device moves to a version that turns them on.
+
+**Records** (section 9.3, step 4). For each attachment id of a record that exists, the device finds the current versions among the current life's attachment changes to that id and applies the rule ([merge-rules.md section 5.7](merge-rules.md#57-attachments)), choosing it from each version's stored rule and its transaction's `schema` as for a field. `cairn_attachments` then holds:
+
+- for an id with an open conflict (`keepBoth`, two or more current versions not all equal): one row per current version (role 2), removals included, and one base row (role 1) when the base is a put. The base is always one write's value or none: attachments have no defaults, custom rules or migrations;
+- otherwise, when the value shown is a put: one row (role 2) for each current version, so for each of several equal puts (merge-rules.md section 10), whose addresses all stay in use; the latest is the one shown, and a read of it that finds its content `unavailable` or `tampered` reads an equal version's content instead, the latest first, so an equal put with bad content cannot hide good content;
+- nothing for an id whose value shown is no attachment, and nothing for a deleted record.
+
+A record has an open attachment conflict when one id has role 2 rows that are not all equal. Migrations (section 13) leave attachment changes as stored. Compaction (section 5.8) never takes a transaction with an attachment change as a candidate. A snapshot's content (section 5.9) holds attachment changes in the transactions' canonical encodings, never the content.
+
+**Content.** `cairn_contents` and `cairn_content_parts` are the **device store**: each encrypted stream as [encryption.md section 10](encryption.md#10-attachments) makes it, the same bytes a remote store holds, so no plain copy of content is written. The attachment key is in the same file, so content is as readable as the file: protected at rest only when the file is encrypted. Removing an attachment does not erase it, as compaction is not erasure (section 5.8). The parts of a content start at offset 0 and follow on without gaps or overlaps; together they are its first `stored` bytes, and `stored` equals `length` when the device holds it whole. A download (sync.md section 7.10) adds parts as bytes arrive, so a broken one goes on from `stored`.
+
+- **Preparing.** The app gives the size first, so the stream's length is known and the first chunk, which begins with the content's length, can be sealed at once. The add-on reads the content once, encrypting it and writing parts under a new `content` number, in SQLite transactions of its own outside any app transaction, and sets `address` when the last part is written. The put then names that address in the app's transaction. Prepared content that no committed write names is kept until a committed write names it, the app discards it, or the database closes; it is removed when the database opens. A put in a transaction that fails leaves it prepared, so the app can put it again.
+- **What the device keeps.** Content is **in use** when an attachment of a `cairn_attachments` row has its address: an attachment a record shows, a version of a conflict, or a base. The device keeps the content it holds that is in use. Content leaves use when the last such row goes; its address then goes into `cairn_unused`. So does, when a transaction commits, every address its writes name that is not in use after it (a put removed or deleted in the same transaction). Content that left use is removed from the device store at once if the remote store holds it (`remote` 1) or no other device can bring it back: in a database that does not sync, and when only writes to local-only collections name it. Other content that left use, the device's only copy for all it knows, stays until it is dropped (sync.md section 7.10), since a write still to come can bring its attachment back.
+- **Uploading.** Content with `own` 1 and `remote` 0 that a write in a collection that syncs names is uploaded when the database has a remote store (sync.md section 7.10), whenever that store is set: content prepared before sync was turned on is uploaded once it is. `remote` becomes 1 when an upload ends with the store holding the whole stream, and for a download checked against the address.
+- **Releasing.** `releaseAttachment` removes the parts of content with `remote` 1 and sets `stored` to 0; it does nothing to other content, so the only copy is never released.
+- **Tampered content.** A downloaded stream counts as whole only once its SHA-256 is its address (otherwise its parts are removed), so the device store never holds a whole stream of wrong bytes. An attachment whose key, size or hash does not fit the stream at its address fails every read with `tampered` ([encryption.md section 10](encryption.md#10-attachments)); the device keeps that it failed in memory, not in the file.
+
+Deleting the database file deletes its attachment content with it.
+
 ## 16. Checklist for implementations
 
 - The derived tables are a function of the log: a rebuild gives the same tables (section 1).
@@ -901,4 +984,5 @@ Vector: [`syncstate-001`](vectors/sync/syncstate-001.json).
 - Every write but a delete is an edit; an edit keeps a record if any open delete did not see it; the delete rule is chosen from the competing writes, like a merge rule (section 9.3).
 - A base that is not one write's value is stored by value (section 8).
 - The history setting only hides expired writes from history reads; formats 1 and 2 remove nothing from the log (section 12).
+- Attachment changes: an eighth part of a write only when there are any; rules recorded per change; content kept while in use or waiting to upload, removed otherwise (section 15.2).
 - Migrations write nothing: writes made under older versions are read in their translated shapes, kept as derived tables; moving to a version with migration steps is one transaction at the end, with batches before it allowed (sections 10 and 13).

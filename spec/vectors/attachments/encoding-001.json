@@ -1,0 +1,109 @@
+{
+  "id": "encoding-001",
+  "description": "Puts and removals of attachments in local transactions: the eighth part of a write, its order by id, the attachment's CBOR (the manifest), an update that only removes, and the canonical encoding and digest.",
+  "spec": [
+    "storage.md#152-attachments-phase-2",
+    "storage.md#56-canonical-encoding-and-digest",
+    "data-model.md#41-attachments"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "notes": {
+          "primaryKey": "id",
+          "attachments": true,
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "canonical": "{\"collections\":{\"notes\":{\"attachments\":{\"conflicts\":\"keepBoth\"},\"fields\":{\"id\":{\"type\":\"string\"},\"title\":{\"required\":false,\"rule\":\"keepBoth\",\"type\":\"string\"}},\"onDelete\":\"keepBoth\",\"primaryKey\":\"id\"}},\"version\":1}",
+  "schemaHash": "9b3a2cc57899740cd98b6645952e4c24cc01a3e6bc04cb55fa01210e133a891b",
+  "contents": {
+    "c1": {
+      "pattern": "byte i is i mod 251",
+      "length": 100,
+      "attachmentKey": "20bf8439e4cf87e6e0371a757a6f0e60584648c4eda2a5eee4dc6ce311070f8f",
+      "noncePrefix": "a58c29b7db6b736b3792c697cd43a76840e411",
+      "address": "c84aa3066f9c23086740b89dcfddf1465ed9f63429d1db309225282fd67af7ad",
+      "encryption": "attachment-001"
+    },
+    "c2": {
+      "pattern": "byte i is i mod 251",
+      "length": 150000,
+      "attachmentKey": "fc5e1d32a30772f8351c4a409640db8d3a03736709fe6bfa8decd40ca496205e",
+      "noncePrefix": "46ac6cdf8f0c7e7ddc7ade0b84d608f57c21a9",
+      "address": "f94be76b38ef2ad978b0736839049da5841a6a67f065cb03e77fa3ab957f8cb2",
+      "encryption": "attachment-002"
+    }
+  },
+  "manifests": [
+    {
+      "content": "c1",
+      "mediaType": "image/png",
+      "cbor": "8669696d6167652f706e6718645820bce0aff19cf5aa6a7469a30d61d04e4376e4bbf6381052ee9e7f33925c954d52582020bf8439e4cf87e6e0371a757a6f0e60584648c4eda2a5eee4dc6ce311070f8f5820c84aa3066f9c23086740b89dcfddf1465ed9f63429d1db309225282fd67af7ad191046"
+    },
+    {
+      "content": "c2",
+      "mediaType": "application/pdf",
+      "cbor": "866f6170706c69636174696f6e2f7064661a000249f0582002675bf9284bd74223e98ceea96ebee4c9a469272ead358f462d89753f8c909b5820fc5e1d32a30772f8351c4a409640db8d3a03736709fe6bfa8decd40ca496205e5820f94be76b38ef2ad978b0736839049da5841a6a67f065cb03e77fa3ab957f8cb21a00025066"
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "time": 1000,
+      "transaction": [
+        {
+          "op": "insert",
+          "collection": "notes",
+          "values": {
+            "id": "r1",
+            "title": "Trip"
+          },
+          "attachments": {
+            "photo": {
+              "mediaType": "image/png",
+              "content": "c1"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000001a00158209b3a2cc57899740cd98b6645952e4c24cc01a3e6bc04cb55fa01210e133a891b81881903e80001016272310181840201686b656570426f7468645472697081836570686f746f686b656570426f74688669696d6167652f706e6718645820bce0aff19cf5aa6a7469a30d61d04e4376e4bbf6381052ee9e7f33925c954d52582020bf8439e4cf87e6e0371a757a6f0e60584648c4eda2a5eee4dc6ce311070f8f5820c84aa3066f9c23086740b89dcfddf1465ed9f63429d1db309225282fd67af7ad191046",
+        "digest": "9303356f348afa9ef87c036927c5d1cfcef62fc954beaeb251aaa487ab1bac16"
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "putAttachment",
+          "collection": "notes",
+          "key": "r1",
+          "id": "scan",
+          "mediaType": "application/pdf",
+          "content": "c2"
+        },
+        {
+          "op": "removeAttachment",
+          "collection": "notes",
+          "key": "r1",
+          "id": "photo"
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000002a00158209b3a2cc57899740cd98b6645952e4c24cc01a3e6bc04cb55fa01210e133a891b82881907d000020162723101808183647363616e686b656570426f7468866f6170706c69636174696f6e2f7064661a000249f0582002675bf9284bd74223e98ceea96ebee4c9a469272ead358f462d89753f8c909b5820fc5e1d32a30772f8351c4a409640db8d3a03736709fe6bfa8decd40ca496205e5820f94be76b38ef2ad978b0736839049da5841a6a67f065cb03e77fa3ab957f8cb21a00025066881907d0010201627231018081836570686f746f686b656570426f7468f6",
+        "digest": "3a5730f6f20406db6be1f81c7424e7ebb3585afce2810e7c911a9fa84a55fffc"
+      }
+    }
+  ]
+}

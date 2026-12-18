@@ -8,6 +8,7 @@ Test vectors are test cases written as data, so that every implementation and ev
 | [`query/`](query/) | [query.md](../query.md) | [`query.schema.json`](query.schema.json) |
 | [`storage/`](storage/) | the byte-exact rules of [storage.md](../storage.md) (ids, resolved forms and hashes, canonical encodings, value CBOR, canonical JSON, counter totals, the checks on receipt) and the export of [data-model.md](../data-model.md) | [`storage.schema.json`](storage.schema.json) |
 | [`encryption/`](encryption/) | [encryption.md](../encryption.md) | [`encryption.schema.json`](encryption.schema.json) |
+| [`attachments/`](attachments/) | attachment changes in the log and their merging ([storage.md section 15.2](../storage.md#152-attachments-phase-2), [merge-rules.md section 5.7](../merge-rules.md#57-attachments), [data-model.md section 4.1](../data-model.md#41-attachments)) | [`attachments.schema.json`](attachments.schema.json) |
 | [`sync/`](sync/) | [sync.md](../sync.md) | [`sync.schema.json`](sync.schema.json); the fields of each kind are in [`sync/README.md`](sync/README.md) |
 
 ## Merge vectors
@@ -261,3 +262,26 @@ An encryption vector gives the inputs and outputs of one object of [encryption.m
 ### Checks
 
 Every encryption vector MUST be valid against [`encryption.schema.json`](encryption.schema.json) (JSON Schema 2020-12).
+
+## Attachment vectors
+
+Attachments come with the attachments add-on (phase 2). Their vectors have three forms, told apart by the file name.
+
+- **`encoding-NNN`**: local transactions that put and remove attachments, in the storage vector form (section "Storage vectors"), with the encodings and digests they MUST give. `canonical` and `schemaHash` are the resolved form, written as the hash's input, and the chained hash of the schema, which names `attachments` (storage.md section 4.3). `contents` names each content a step puts: its bytes (`pattern` and `length`, as in the encryption vectors), and the attachment key and nonce prefix the runner MUST use in place of random ones, through a hook that only test builds have, so the address comes out as given; `encryption` names the encryption vector with the same stream. `manifests` gives each attachment's CBOR as the log holds it. A write step may put attachments with an insert (`attachments`, by id), or with `putAttachment` and `removeAttachment`.
+- **`received-NNN`**: transactions the device receives, in the form of the storage vectors' `receive` steps, each with a `note` saying what it tests. Refusals give the check's error.
+- **`merge-NNN`**: devices that write and sync, in the merge vector form (section "Merge vectors"), with these steps and expected fields added:
+
+| Step or field | Meaning |
+|---|---|
+| `… "op": "insert", "attachments": {"photo": {"mediaType": "image/png", "content": "v1"}}` | An insert that puts attachments. |
+| `… "op": "putAttachment", "key": "r1", "id": "photo", "mediaType": "image/png", "content": "v2"` | Put an attachment. `content` stands for its bytes: the UTF-8 of the string. The runner picks keys and nonces at random. |
+| `… "op": "removeAttachment", "key": "r1", "id": "photo"` | Remove an attachment. |
+| `… "op": "resolveAttachment", "key": "r1", "id": "photo", "value": {…}` or `null` | Resolve an attachment's conflict, with an attachment or none. |
+| `attachments` | In an expected record: the attachments it shows, by id, each with `mediaType` and `content`. Left out when there are none. |
+| `attachmentConflicts` | In an expected record: open attachment conflicts, by id: `base` (`null` if none) and `versions` in write order, each with `value` (an attachment, or `null` for a removal), `device` and `time`. Left out when there are none. |
+
+Two attachments are the same in an expected state when their media types and contents are; keys and addresses are not compared.
+
+### Checks
+
+The runner of the attachments add-on runs every attachment vector, natively and in WebAssembly. Until it is built, the core's merge and storage runners do not read this folder, and `scripts/check-vectors.ts` checks only the vectors' form. The streams themselves are tested by the encryption vectors `attachment-001` to `attachment-003`.

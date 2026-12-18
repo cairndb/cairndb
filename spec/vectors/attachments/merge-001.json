@@ -1,0 +1,121 @@
+{
+  "id": "merge-001",
+  "description": "Two devices replace the same attachment with different content: a conflict under keepBoth, showing the later one.",
+  "spec": [
+    "merge-rules.md#57-attachments",
+    "merge-rules.md#51-keepboth"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "notes": {
+        "primaryKey": "id",
+        "attachments": true,
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r1",
+        "title": "Trip"
+      },
+      "attachments": {
+        "photo": {
+          "mediaType": "image/png",
+          "content": "v1"
+        }
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "v2"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "v3"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "notes": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "title": "Trip"
+        },
+        "attachments": {
+          "photo": {
+            "mediaType": "image/png",
+            "content": "v3"
+          }
+        },
+        "attachmentConflicts": {
+          "photo": {
+            "base": {
+              "mediaType": "image/png",
+              "content": "v1"
+            },
+            "versions": [
+              {
+                "value": {
+                  "mediaType": "image/png",
+                  "content": "v2"
+                },
+                "device": "A",
+                "time": 2000
+              },
+              {
+                "value": {
+                  "mediaType": "image/png",
+                  "content": "v3"
+                },
+                "device": "B",
+                "time": 2100
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

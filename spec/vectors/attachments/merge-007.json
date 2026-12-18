@@ -1,0 +1,113 @@
+{
+  "id": "merge-007",
+  "description": "Two inserts of one key that did not see each other merge their attachments per id: a conflict with no base on the shared id.",
+  "spec": [
+    "merge-rules.md#57-attachments",
+    "merge-rules.md#9-inserts"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "notes": {
+        "primaryKey": "id",
+        "attachments": true,
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r1"
+      },
+      "attachments": {
+        "a": {
+          "mediaType": "image/png",
+          "content": "x"
+        }
+      }
+    },
+    {
+      "device": "B",
+      "time": 1100,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r1"
+      },
+      "attachments": {
+        "a": {
+          "mediaType": "image/png",
+          "content": "y"
+        },
+        "b": {
+          "mediaType": "image/png",
+          "content": "z"
+        }
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "notes": {
+      "r1": {
+        "values": {
+          "id": "r1"
+        },
+        "attachments": {
+          "a": {
+            "mediaType": "image/png",
+            "content": "y"
+          },
+          "b": {
+            "mediaType": "image/png",
+            "content": "z"
+          }
+        },
+        "attachmentConflicts": {
+          "a": {
+            "base": null,
+            "versions": [
+              {
+                "value": {
+                  "mediaType": "image/png",
+                  "content": "x"
+                },
+                "device": "A",
+                "time": 1000
+              },
+              {
+                "value": {
+                  "mediaType": "image/png",
+                  "content": "y"
+                },
+                "device": "B",
+                "time": 1100
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

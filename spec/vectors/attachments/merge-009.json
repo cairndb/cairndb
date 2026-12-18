@@ -1,0 +1,428 @@
+{
+  "id": "merge-009",
+  "description": "Two removals are equal; a put by a device that holds every version closes a conflict; two resolutions at once conflict again; a removal closes a conflict whose shown version is a removal.",
+  "spec": [
+    "merge-rules.md#57-attachments",
+    "merge-rules.md#7-resolving-a-conflict",
+    "merge-rules.md#10-equal-values",
+    "data-model.md#41-attachments"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "notes": {
+        "primaryKey": "id",
+        "attachments": true,
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r1"
+      },
+      "attachments": {
+        "photo": {
+          "mediaType": "image/png",
+          "content": "v1"
+        }
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "removeAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "removeAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 3000,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r2"
+      },
+      "attachments": {
+        "photo": {
+          "mediaType": "image/png",
+          "content": "v1"
+        }
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 3100,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r2",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "v2"
+    },
+    {
+      "device": "B",
+      "time": 3200,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r2",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "v3"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 3300,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r2",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "v4"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 4000,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r3"
+      },
+      "attachments": {
+        "photo": {
+          "mediaType": "image/png",
+          "content": "v1"
+        }
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 4100,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r3",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "v2"
+    },
+    {
+      "device": "B",
+      "time": 4200,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r3",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "v3"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 4300,
+      "op": "resolveAttachment",
+      "collection": "notes",
+      "key": "r3",
+      "id": "photo",
+      "value": {
+        "mediaType": "image/png",
+        "content": "v2"
+      }
+    },
+    {
+      "device": "B",
+      "time": 4400,
+      "op": "resolveAttachment",
+      "collection": "notes",
+      "key": "r3",
+      "id": "photo",
+      "value": {
+        "mediaType": "image/png",
+        "content": "v3"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 5000,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r4"
+      },
+      "attachments": {
+        "photo": {
+          "mediaType": "image/png",
+          "content": "v1"
+        }
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 5050,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r4",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "v2"
+    },
+    {
+      "device": "A",
+      "time": 5100,
+      "op": "removeAttachment",
+      "collection": "notes",
+      "key": "r4",
+      "id": "photo"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "check": [
+        "A",
+        "B"
+      ],
+      "expect": {
+        "notes": {
+          "r1": {
+            "values": {
+              "id": "r1"
+            }
+          },
+          "r2": {
+            "values": {
+              "id": "r2"
+            },
+            "attachments": {
+              "photo": {
+                "mediaType": "image/png",
+                "content": "v4"
+              }
+            }
+          },
+          "r3": {
+            "values": {
+              "id": "r3"
+            },
+            "attachments": {
+              "photo": {
+                "mediaType": "image/png",
+                "content": "v3"
+              }
+            },
+            "attachmentConflicts": {
+              "photo": {
+                "base": {
+                  "mediaType": "image/png",
+                  "content": "v3"
+                },
+                "versions": [
+                  {
+                    "value": {
+                      "mediaType": "image/png",
+                      "content": "v2"
+                    },
+                    "device": "A",
+                    "time": 4300
+                  },
+                  {
+                    "value": {
+                      "mediaType": "image/png",
+                      "content": "v3"
+                    },
+                    "device": "B",
+                    "time": 4400
+                  }
+                ]
+              }
+            }
+          },
+          "r4": {
+            "values": {
+              "id": "r4"
+            },
+            "attachmentConflicts": {
+              "photo": {
+                "base": {
+                  "mediaType": "image/png",
+                  "content": "v1"
+                },
+                "versions": [
+                  {
+                    "value": {
+                      "mediaType": "image/png",
+                      "content": "v2"
+                    },
+                    "device": "B",
+                    "time": 5050
+                  },
+                  {
+                    "value": null,
+                    "device": "A",
+                    "time": 5100
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "device": "B",
+      "time": 5200,
+      "op": "removeAttachment",
+      "collection": "notes",
+      "key": "r4",
+      "id": "photo"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "notes": {
+      "r1": {
+        "values": {
+          "id": "r1"
+        }
+      },
+      "r2": {
+        "values": {
+          "id": "r2"
+        },
+        "attachments": {
+          "photo": {
+            "mediaType": "image/png",
+            "content": "v4"
+          }
+        }
+      },
+      "r3": {
+        "values": {
+          "id": "r3"
+        },
+        "attachments": {
+          "photo": {
+            "mediaType": "image/png",
+            "content": "v3"
+          }
+        },
+        "attachmentConflicts": {
+          "photo": {
+            "base": {
+              "mediaType": "image/png",
+              "content": "v3"
+            },
+            "versions": [
+              {
+                "value": {
+                  "mediaType": "image/png",
+                  "content": "v2"
+                },
+                "device": "A",
+                "time": 4300
+              },
+              {
+                "value": {
+                  "mediaType": "image/png",
+                  "content": "v3"
+                },
+                "device": "B",
+                "time": 4400
+              }
+            ]
+          }
+        }
+      },
+      "r4": {
+        "values": {
+          "id": "r4"
+        }
+      }
+    }
+  }
+}

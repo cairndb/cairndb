@@ -1,0 +1,161 @@
+{
+  "id": "merge-008",
+  "description": "Attachment writes that fail and write nothing: an id or media type out of form, content over maxSize, a collection without attachments, a missing record or attachment.",
+  "spec": [
+    "data-model.md#41-attachments",
+    "data-model.md#10-errors"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "notes": {
+        "primaryKey": "id",
+        "attachments": {
+          "maxSize": 4
+        },
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "plain": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r1"
+      }
+    },
+    {
+      "device": "A",
+      "time": 1100,
+      "op": "insert",
+      "collection": "plain",
+      "values": {
+        "id": "p1"
+      }
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "",
+      "mediaType": "image/png",
+      "content": "x",
+      "expectError": "invalidValue"
+    },
+    {
+      "device": "A",
+      "time": 2001,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo",
+      "mediaType": "png",
+      "content": "x",
+      "expectError": "invalidValue"
+    },
+    {
+      "device": "A",
+      "time": 2002,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "12345",
+      "expectError": "invalidValue"
+    },
+    {
+      "device": "A",
+      "time": 2003,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r9",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "x",
+      "expectError": "notFound"
+    },
+    {
+      "device": "A",
+      "time": 2004,
+      "op": "putAttachment",
+      "collection": "plain",
+      "key": "p1",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "x",
+      "expectError": "invalidValue"
+    },
+    {
+      "device": "A",
+      "time": 2005,
+      "op": "removeAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "nope",
+      "expectError": "notFound"
+    },
+    {
+      "device": "A",
+      "time": 2006,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "1234"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "notes": {
+      "r1": {
+        "values": {
+          "id": "r1"
+        },
+        "attachments": {
+          "photo": {
+            "mediaType": "image/png",
+            "content": "1234"
+          }
+        }
+      }
+    },
+    "plain": {
+      "p1": {
+        "values": {
+          "id": "p1"
+        }
+      }
+    }
+  }
+}

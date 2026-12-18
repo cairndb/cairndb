@@ -1,0 +1,115 @@
+{
+  "id": "merge-003",
+  "description": "The same file put on two devices at once is one version (equal by media type, size and hash, whatever the keys); puts of different ids never compete.",
+  "spec": [
+    "merge-rules.md#57-attachments",
+    "merge-rules.md#10-equal-values"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "notes": {
+        "primaryKey": "id",
+        "attachments": true,
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r1"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "same"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "same"
+    },
+    {
+      "device": "A",
+      "time": 2200,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "front",
+      "mediaType": "image/png",
+      "content": "f"
+    },
+    {
+      "device": "B",
+      "time": 2300,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "back",
+      "mediaType": "image/png",
+      "content": "b"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "notes": {
+      "r1": {
+        "values": {
+          "id": "r1"
+        },
+        "attachments": {
+          "back": {
+            "mediaType": "image/png",
+            "content": "b"
+          },
+          "front": {
+            "mediaType": "image/png",
+            "content": "f"
+          },
+          "photo": {
+            "mediaType": "image/png",
+            "content": "same"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,122 @@
+{
+  "id": "merge-005",
+  "description": "Resolving an attachment conflict closes it on every device; resolving again finds no conflict.",
+  "spec": [
+    "merge-rules.md#57-attachments",
+    "merge-rules.md#7-resolving-a-conflict",
+    "data-model.md#41-attachments"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "notes": {
+        "primaryKey": "id",
+        "attachments": true,
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "notes",
+      "values": {
+        "id": "r1"
+      },
+      "attachments": {
+        "photo": {
+          "mediaType": "image/png",
+          "content": "v1"
+        }
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 2000,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "v2"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "putAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo",
+      "mediaType": "image/png",
+      "content": "v3"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 3000,
+      "op": "resolveAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo",
+      "value": {
+        "mediaType": "image/png",
+        "content": "v2"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "A",
+      "time": 4000,
+      "op": "resolveAttachment",
+      "collection": "notes",
+      "key": "r1",
+      "id": "photo",
+      "value": null,
+      "expectError": "noConflict"
+    }
+  ],
+  "expect": {
+    "notes": {
+      "r1": {
+        "values": {
+          "id": "r1"
+        },
+        "attachments": {
+          "photo": {
+            "mediaType": "image/png",
+            "content": "v2"
+          }
+        }
+      }
+    }
+  }
+}

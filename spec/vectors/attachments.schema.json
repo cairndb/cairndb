@@ -1,0 +1,301 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cairndb.github.io/cairndb/spec/vectors/attachments.schema.json",
+  "title": "CairnDB attachments test vector",
+  "description": "Three forms, told apart by the id: encoding-NNN (local transactions and their canonical encodings), received-NNN (received transactions and the checks on receipt), merge-NNN (devices that write and sync, in the merge vector form with attachment steps).",
+  "oneOf": [
+    { "$ref": "#/$defs/encoding" },
+    { "$ref": "#/$defs/received" },
+    { "$ref": "#/$defs/merge" }
+  ],
+  "$defs": {
+    "hex": { "type": "string", "pattern": "^([0-9a-f]{2})*$" },
+    "hex32": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "deviceId": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+    "letter": { "type": "string", "pattern": "^[A-Z]$" },
+    "spec": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "pattern": "^(data-model|merge-rules|storage|sync|encryption)\\.md#[a-z0-9-]+$"
+      }
+    },
+    "schema": {
+      "type": "object",
+      "required": ["version", "collections"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 1 },
+        "collections": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "required": ["primaryKey", "fields"],
+            "properties": {
+              "attachments": {
+                "oneOf": [
+                  { "const": true },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "maxSize": { "type": "integer", "minimum": 1, "maximum": 4294967296 },
+                      "conflicts": { "enum": ["keepBoth", "lastWins"] }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "attachmentValue": {
+      "description": "An attachment in a merge vector: its media type and its content, the UTF-8 bytes of the string.",
+      "type": "object",
+      "required": ["mediaType", "content"],
+      "additionalProperties": false,
+      "properties": {
+        "mediaType": { "type": "string" },
+        "content": { "type": "string" }
+      }
+    },
+    "localWrite": {
+      "type": "object",
+      "required": ["op", "collection"],
+      "properties": {
+        "op": {
+          "enum": ["insert", "update", "delete", "putAttachment", "removeAttachment", "resolveAttachment"]
+        },
+        "collection": { "type": "string" },
+        "key": { "type": "string" },
+        "values": { "type": "object" },
+        "id": { "type": "string" },
+        "mediaType": { "type": "string" },
+        "content": { "type": "string" },
+        "attachments": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "mediaType": { "type": "string" },
+              "content": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "encoding": {
+      "type": "object",
+      "required": ["id", "description", "spec", "schemas", "canonical", "schemaHash", "contents", "manifests", "device", "steps"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^encoding-[0-9]{3}$" },
+        "description": { "type": "string", "minLength": 1 },
+        "spec": { "$ref": "#/$defs/spec" },
+        "schemas": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/schema" } },
+        "canonical": { "type": "string", "minLength": 1 },
+        "schemaHash": { "$ref": "#/$defs/hex32" },
+        "contents": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["pattern", "length", "attachmentKey", "noncePrefix", "address", "encryption"],
+            "additionalProperties": false,
+            "properties": {
+              "pattern": { "const": "byte i is i mod 251" },
+              "length": { "type": "integer", "minimum": 0 },
+              "attachmentKey": { "$ref": "#/$defs/hex32" },
+              "noncePrefix": { "type": "string", "pattern": "^[0-9a-f]{38}$" },
+              "address": { "$ref": "#/$defs/hex32" },
+              "encryption": { "type": "string", "pattern": "^attachment-[0-9]{3}$" }
+            }
+          }
+        },
+        "manifests": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["content", "mediaType", "cbor"],
+            "additionalProperties": false,
+            "properties": {
+              "content": { "type": "string" },
+              "mediaType": { "type": "string" },
+              "cbor": { "$ref": "#/$defs/hex" }
+            }
+          }
+        },
+        "device": { "$ref": "#/$defs/deviceId" },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["time", "transaction", "expect"],
+            "additionalProperties": false,
+            "properties": {
+              "time": { "type": "integer", "minimum": 0 },
+              "transaction": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/localWrite" } },
+              "expect": {
+                "type": "object",
+                "required": ["entry", "digest"],
+                "additionalProperties": false,
+                "properties": { "entry": { "$ref": "#/$defs/hex" }, "digest": { "$ref": "#/$defs/hex32" } }
+              }
+            }
+          }
+        }
+      }
+    },
+    "received": {
+      "type": "object",
+      "required": ["id", "description", "spec", "schemas", "device", "steps"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^received-[0-9]{3}$" },
+        "description": { "type": "string", "minLength": 1 },
+        "spec": { "$ref": "#/$defs/spec" },
+        "schemas": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/schema" } },
+        "device": { "$ref": "#/$defs/deviceId" },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["receive", "note", "expect"],
+            "additionalProperties": false,
+            "properties": {
+              "receive": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/hex" } },
+              "note": { "type": "string", "minLength": 1 },
+              "expect": {
+                "type": "object",
+                "required": ["applied", "alreadyHeld", "heldBack", "refused"],
+                "additionalProperties": false,
+                "properties": {
+                  "applied": { "type": "integer", "minimum": 0 },
+                  "alreadyHeld": { "type": "integer", "minimum": 0 },
+                  "heldBack": { "type": "integer", "minimum": 0 },
+                  "refused": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": ["index", "error"],
+                      "additionalProperties": false,
+                      "properties": {
+                        "index": { "type": "integer", "minimum": 0 },
+                        "error": { "enum": ["invalidEncoding", "invalidValue", "schemaMismatch", "writeIdReused"] }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "merge": {
+      "type": "object",
+      "required": ["id", "description", "spec", "schema", "devices", "steps", "expect"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^merge-[0-9]{3}$" },
+        "description": { "type": "string", "minLength": 1 },
+        "spec": { "$ref": "#/$defs/spec" },
+        "schema": { "$ref": "#/$defs/schema" },
+        "devices": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/letter" } },
+        "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/mergeStep" } },
+        "expect": { "$ref": "#/$defs/state" }
+      }
+    },
+    "mergeStep": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["sync"],
+          "additionalProperties": false,
+          "properties": { "sync": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/letter" } } }
+        },
+        {
+          "type": "object",
+          "required": ["check", "expect"],
+          "additionalProperties": false,
+          "properties": {
+            "check": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/letter" } },
+            "expect": { "$ref": "#/$defs/state" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["device", "time", "op", "collection"],
+          "additionalProperties": false,
+          "properties": {
+            "device": { "$ref": "#/$defs/letter" },
+            "time": { "type": "integer", "minimum": 0 },
+            "op": {
+              "enum": ["insert", "update", "delete", "resolveDelete", "putAttachment", "removeAttachment", "resolveAttachment"]
+            },
+            "collection": { "type": "string" },
+            "key": { "type": "string" },
+            "values": { "type": "object" },
+            "keep": { "type": "boolean" },
+            "id": { "type": "string" },
+            "mediaType": { "type": "string" },
+            "content": { "type": "string" },
+            "value": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/attachmentValue" }] },
+            "attachments": { "type": "object", "additionalProperties": { "$ref": "#/$defs/attachmentValue" } },
+            "expectError": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "exists": { "type": "boolean" },
+            "values": { "type": "object" },
+            "attachments": { "type": "object", "additionalProperties": { "$ref": "#/$defs/attachmentValue" } },
+            "attachmentConflicts": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "required": ["base", "versions"],
+                "additionalProperties": false,
+                "properties": {
+                  "base": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/attachmentValue" }] },
+                  "versions": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                      "type": "object",
+                      "required": ["value", "device", "time"],
+                      "additionalProperties": false,
+                      "properties": {
+                        "value": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/attachmentValue" }] },
+                        "device": { "$ref": "#/$defs/letter" },
+                        "time": { "type": "integer", "minimum": 0 }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "deleteConflict": {
+              "type": "object",
+              "required": ["device", "time"],
+              "additionalProperties": false,
+              "properties": { "device": { "$ref": "#/$defs/letter" }, "time": { "type": "integer" } }
+            }
+          }
+        }
+      }
+    }
+  }
+}
