@@ -441,7 +441,7 @@ impl DatabaseSync {
                     compacted,
                 },
         } = stored;
-        check_device_ids(&device_ids)?;
+        check_resumed_ids(&device_ids)?;
         let written = device_ids.clone();
         let mut list = DeviceList::new(sync_id, identity);
         for entry in &entries {
@@ -454,35 +454,7 @@ impl DatabaseSync {
         sync.restore_chains(chains);
         sync.resume_snapshots(&snapshots, started_from, compacted);
         sync.restore_held(batches);
-        for batch in unacknowledged {
-            let header = Header::read(&batch.object)?;
-            // An own batch above its stored chain means the chain was lost: going on would
-            // sign a second batch under a number already used.
-            let chain = sync.chains.get(&header.device_id).map_or(0, |c| c.number);
-            if header.sync_id != sync_id
-                || !written.contains(&header.device_id)
-                || header.number > chain
-            {
-                return Err(Error::InvalidValue);
-            }
-            // Its hash, to tell it from the relay's bytes after a `conflict` (7.5), and the one
-            // before it, the last the relay may hold.
-            let (hash, previous) = match crate::batch::open(&batch.object, &sync.keys, &sync.list) {
-                Ok(crate::batch::Received::Ready(opened)) => {
-                    (Some(opened.hash), Some(opened.batch.previous()))
-                }
-                _ => (None, None),
-            };
-            sync.unacked.push_back(OwnBatch::new(
-                header.device_id,
-                header.number,
-                batch.object,
-                batch.transactions,
-                hash,
-                previous,
-            ));
-        }
-        sync.unacked.make_contiguous().sort_by_key(OwnBatch::number);
+        sync.restore_unacked(unacknowledged, &written)?;
         if !created {
             let entry = entries.first().cloned().ok_or(Error::InvalidValue)?;
             sync.create = Some(Body::CreateDatabase {
@@ -514,6 +486,48 @@ impl DatabaseSync {
         // Caught up before the restart: nothing fetched or processed would end joining.
         sync.end_joining_when_caught_up();
         Ok(sync)
+    }
+
+    /// Restores the own batches the relay had not acknowledged before a restart, each with its
+    /// hash and the end of the chain before it when it opens.
+    fn restore_unacked(
+        &mut self,
+        unacknowledged: Vec<Unacknowledged>,
+        written: &[DeviceId],
+    ) -> Result<(), Error> {
+        for batch in unacknowledged {
+            let header = Header::read(&batch.object)?;
+            // An own batch above its stored chain means the chain was lost: going on would
+            // sign a second batch under a number already used.
+            let chain = self.chains.get(&header.device_id).map_or(0, |c| c.number);
+            if header.sync_id != self.sync_id
+                || !written.contains(&header.device_id)
+                || header.number > chain
+            {
+                return Err(Error::InvalidValue);
+            }
+            // Its hash, to tell it from the relay's bytes after a `conflict` (7.5), and the one
+            // before it, the last the relay may hold.
+            let (hash, previous) = match crate::batch::open(&batch.object, &self.keys, &self.list) {
+                Ok(crate::batch::Received::Ready(opened)) => {
+                    let before = crate::batch::check_writes(&opened.batch, None, None)
+                        .ok()
+                        .map(|(first, _)| (opened.batch.previous(), first - 1));
+                    (Some(opened.hash), before)
+                }
+                _ => (None, batch.before),
+            };
+            self.unacked.push_back(OwnBatch::new(
+                header.device_id,
+                header.number,
+                batch.object,
+                batch.transactions,
+                hash,
+                previous,
+            ));
+        }
+        self.unacked.make_contiguous().sort_by_key(OwnBatch::number);
+        Ok(())
     }
 
     /// The batches stored: those whose transactions the core holds (or that were quarantined)
@@ -1488,7 +1502,8 @@ impl DatabaseSync {
                     && !cutoff.is_disputed()
                     && cutoff.hashes.first() == Some(&link.hash)
             })
-            .map(|link| link.last_write);
+            .map(|link| link.last_write)
+            .or_else(|| self.own_batch_named(id, cutoff));
         let accepted = named.unwrap_or_else(|| {
             self.held
                 .range((id, 0)..(id, cutoff.number))
@@ -1500,6 +1515,23 @@ impl DatabaseSync {
             .map(|link| link.first_write.saturating_sub(1))
             .min();
         unproven.map_or(accepted, |cap| accepted.min(cap))
+    }
+
+    /// The last write of the batch `cutoff` names when this device sealed it, under an id of
+    /// its keys since replaced (7.9): such batches are its own, never held as another
+    /// device's, and a removal of the earlier keys names one of them. None when this device
+    /// sealed no batch with that number and hash.
+    fn own_batch_named(&self, id: DeviceId, cutoff: &crate::device_list::Cutoff) -> Option<u64> {
+        let chain = self.chains.get(&id)?;
+        if cutoff.number == 0 || cutoff.is_disputed() {
+            return None;
+        }
+        let (hash, last_write) = if cutoff.number == chain.number {
+            (chain.hash, chain.last_write)
+        } else {
+            *self.snapshots.own.get(&(id, cutoff.number))?
+        };
+        (cutoff.hashes.first() == Some(&hash)).then_some(last_write)
     }
 
     /// Whether the chain of `id` splits at or below its cut-off: the cut-off is disputed, or the
@@ -1554,6 +1586,16 @@ impl DatabaseSync {
 }
 
 /// The device ids of a `create`, or of a device resuming: at least one, in increasing order.
+/// As [`check_device_ids`], but none is allowed: the core writes under an id no keys own and
+/// this device sealed under none, so it seals nothing until it has new keys (7.9).
+fn check_resumed_ids(ids: &[DeviceId]) -> Result<(), Error> {
+    if ids.is_empty() {
+        Ok(())
+    } else {
+        check_device_ids(ids)
+    }
+}
+
 fn check_device_ids(ids: &[DeviceId]) -> Result<(), Error> {
     if ids.is_empty() || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(Error::InvalidValue);

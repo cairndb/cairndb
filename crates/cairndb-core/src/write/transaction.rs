@@ -29,6 +29,9 @@ pub(crate) struct Numbers {
     pub(crate) device_row: i64,
     /// Its highest write number.
     pub(crate) held: u64,
+    /// The batch numbers claimed under it: its record outside the file holds `held` plus
+    /// these (`spec/storage.md` section 15.1).
+    pub(crate) claimed: u64,
     /// The highest write number of the local id (`spec/storage.md` section 4.7).
     pub(crate) local_held: u64,
 }
@@ -104,13 +107,17 @@ impl Database {
     ///
     /// The error `body` returns, or `storage` if SQLite or the platform fails on commit.
     pub fn write<T>(&mut self, body: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T> {
+        #[cfg(feature = "sync")]
+        self.settle_take()?;
         let tx = SqlTransaction::begin(&self.conn)?;
+        let claimed = self.claimed_of(self.device_row)?;
         let mut transaction = Transaction {
             db: self,
             numbers: Numbers {
                 device: self.device,
                 device_row: self.device_row,
                 held: self.held,
+                claimed,
                 local_held: self.local.held,
             },
             shared: Lane::default(),
@@ -231,10 +238,19 @@ impl Database {
     /// The version vector without `device`, as deterministic CBOR: what a new transaction of
     /// `device` saw (`spec/storage.md` section 5.4).
     pub(crate) fn saw_excluding(&self, device: &DeviceId) -> Result<Vec<u8>> {
+        let caps = self.saw_caps()?;
         let vector: Vec<(DeviceId, u64)> = self
             .version_vector()?
             .into_iter()
             .filter(|(id, _)| id != device)
+            .filter_map(|(id, held)| {
+                // An id another copy may send, or no device will: capped at what is sealed.
+                let held = caps
+                    .iter()
+                    .find(|(capped, _)| *capped == id)
+                    .map_or(held, |&(_, cap)| held.min(cap));
+                (held > 0).then_some((id, held))
+            })
             .collect();
         let mut e = Encoder::new();
         e.map(vector.len());
@@ -295,22 +311,32 @@ impl Transaction<'_> {
                     ),
                 );
             }
-            if db
-                .platform
-                .compare_and_set_write_number(&numbers.device, numbers.held, last)?
-            {
-                let before = self.recorded.map_or(numbers.held, |r| r.before);
+            // The record holds the write number plus the batch numbers claimed: a write and a
+            // claim each move it by one, so a copy is found at its first step that differs.
+            let base = numbers.held + numbers.claimed;
+            if db.platform.compare_and_set_write_number(
+                &numbers.device,
+                base,
+                base + shared.writes,
+            )? {
+                let before = self.recorded.map_or(base, |r| r.before);
                 self.recorded = Some(Recorded {
                     device: numbers.device,
                     before,
-                    now: last,
+                    now: base + shared.writes,
                 });
+                // What it saw of an id another copy may send was capped: its records are
+                // computed again from the log, as other devices will compute them.
+                if !db.saw_caps()?.is_empty() {
+                    db.recompute_transaction(txn)?;
+                }
             } else {
                 // Another copy of this file used these write numbers.
                 let (device, device_row) =
                     db.move_transaction(txn, shared.writes, numbers.device_row, numbers.held)?;
                 self.numbers.device = device;
                 self.numbers.device_row = device_row;
+                self.numbers.claimed = 0;
                 self.moved = true;
                 // Another copy changed the old id's record, so nothing can be given back to it;
                 // the new id's record is new and its rows go if the transaction fails.

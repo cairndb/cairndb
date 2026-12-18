@@ -11,6 +11,7 @@ use cairndb_crypto::{Key, PrivateKeys, RandomSource, database_key_check, make_gr
 
 use super::{DatabaseSync, PairedAdd, Session};
 use crate::SendError;
+use crate::batch::Gatherer;
 use crate::device_list::{
     Body, Cutoff, DeviceId, Entry, EpochStart, Fingerprint, Hash, KeyBytes, Kind, LastBatch,
     device_id,
@@ -219,6 +220,12 @@ impl DatabaseSync {
                 reason,
             });
         }
+    }
+
+    /// The core writes under an id the keys do not own (7.9): new keys, and until then nothing
+    /// sealed or reported.
+    pub(crate) fn id_not_owned(&mut self) {
+        self.needs_new_keys(NewKeysReason::IdNotOwned);
     }
 
     /// Removes the current devices `devices` (7.7): one `removeDevice` each, in one request,
@@ -738,6 +745,11 @@ impl DatabaseSync {
         }
         let old = std::mem::replace(&mut self.device, device);
         self.own_ids = vec![device_id(&self.sync_id, &new)];
+        // Own transactions handed and not sealed are under ids it no longer seals under: the
+        // caller moves them under the new id (`spec/storage.md` section 15.1) and hands them
+        // again.
+        self.gatherer = Gatherer::new(self.options.gather()).expect("checked by `Connection::new`");
+        self.unsealed.clear();
         self.fingerprint = new;
         self.lifecycle.previous = Some(Previous {
             keys: old,

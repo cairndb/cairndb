@@ -430,6 +430,110 @@ fn new_keys_the_relay_refuses_bring_the_old_keys_back_and_a_reset_works() {
     assert!(!reset.body().parents.contains(&add));
 }
 
+/// B seals batches 1 (writes 1 to 2) and 2 (write 3) under its id; the relay holds another
+/// batch 2, signed by another holder of the epoch's key. Batch 2 is dropped, and the chain goes
+/// back whole to batch 1: its number, hash and last write, as the file keeps it once the batch
+/// is forgotten. A restart that kept both batches unacknowledged drops it the same way.
+#[test]
+fn a_dropped_own_batch_takes_the_chain_back_to_its_last_write() {
+    let (world, a, mut b) = two();
+    let id = b.own_ids[0];
+    let mut out = Vec::new();
+    for (first, count) in [(1, 2), (3, 1)] {
+        b.own_transactions(
+            vec![test_transaction(id, first, count)],
+            0,
+            &world.random,
+            &mut out,
+        )
+        .unwrap();
+        b.poll_window(0, true, &world.random, &mut out).unwrap();
+    }
+    let recorded: Vec<(OwnChain, Vec<u8>)> = out
+        .iter()
+        .filter_map(|action| match action {
+            Action::RecordOwnBatch { chain, object, .. } => Some((*chain, object.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded.len(), 2, "two batches sealed");
+    let (first, _) = recorded[0];
+    assert_eq!((first.number, first.last_write), (1, 2));
+    // Another batch 2 under B's id, chained to B's batch 1 and signed by A's keys.
+    let (theirs, _) = first
+        .sign_next(
+            SYNC_ID,
+            vec![test_transaction(id, 3, 1)],
+            &a.device,
+            &world.random,
+        )
+        .unwrap();
+    let key = b.keys.batch_key(&World::epoch_key(1), 1);
+    let theirs = theirs.seal(1, &key, 4_096, &world.random).unwrap();
+    let dropped = |out: &[Action]| {
+        out.iter()
+            .find_map(|a| match a {
+                Action::OwnBatchesDropped { from, chain, .. } => Some((*from, *chain)),
+                _ => None,
+            })
+            .expect("dropped")
+    };
+
+    let mut out = Vec::new();
+    b.on_conflict_batches(id, 2, std::slice::from_ref(&theirs), 0, &mut out);
+    let (from, chain) = dropped(&out);
+    assert_eq!(from, 2);
+    assert_eq!(chain, first, "the chain is batch 1's, last write included");
+    assert_eq!(b.chains[&id], first);
+
+    // After a restart: the file holds both batches, unacknowledged, and the chain at batch 2.
+    let entries: Vec<Vec<u8>> = b.list.entries().map(Entry::encode).collect();
+    let grant = make_grant(
+        &SYNC_ID,
+        1,
+        &World::epoch_key(1),
+        b.device.public_keys(),
+        &a.device,
+        &world.random,
+    )
+    .unwrap();
+    let mut device = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    std::mem::swap(&mut device, &mut b.device);
+    let stored = Stored {
+        sync_id: SYNC_ID,
+        identity: b.list.identity(),
+        device,
+        device_ids: b.own_ids.clone(),
+        entries,
+        grants: vec![grant],
+        batches: Vec::new(),
+        version_vector: BTreeMap::new(),
+        chains: vec![recorded[1].0],
+        unacknowledged: recorded
+            .iter()
+            .map(|(_, object)| super::super::events::Unacknowledged {
+                object: object.clone(),
+                transactions: 1,
+                before: None,
+            })
+            .collect(),
+        state: SyncState {
+            created: true,
+            ..SyncState::default()
+        },
+        report_sequence: 0,
+        reports: Vec::new(),
+        previous_device: None,
+        snapshots: Vec::new(),
+    };
+    let mut restarted = DatabaseSync::resume(stored).unwrap();
+    restarted.core_state(1, 0, 0, Vec::new());
+    let mut out = Vec::new();
+    restarted.on_conflict_batches(id, 2, std::slice::from_ref(&theirs), 0, &mut out);
+    assert_eq!(dropped(&out), (2, first), "the same after a restart");
+    assert_eq!(restarted.chains[&id], first);
+}
+
 #[test]
 fn a_restart_after_new_keys_for_a_conflict_resumes_and_reports() {
     let (world, _, mut b) = two();
@@ -455,7 +559,7 @@ fn a_restart_after_new_keys_for_a_conflict_resumes_and_reports() {
         _ => None,
     });
     let (from, chain) = dropped.expect("dropped");
-    assert_eq!((from, chain.number), (1, 0));
+    assert_eq!((from, chain.number, chain.last_write), (1, 0, 0));
     assert_eq!(b.pending_up(), 0);
     let new = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
     let new_id = crate::device_list::device_id(&SYNC_ID, &new.public_keys().fingerprint());

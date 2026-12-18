@@ -13,6 +13,12 @@
 //! - [`delete`]: deleting a whole database.
 //! - [`layer`]: a layer the database's files go through (encryption at rest), and its connection.
 //! - [`swap`]: changing the database's files by copying them into new ones.
+//! - `sealed`: what sync records outside the file beside the write number: the batch number
+//!   sealed last, claimed before a batch is sent, and the report sequence (feature `sync`).
+//! - `sync_record`: what sync keeps in the file across a restart, and this device's own ids
+//!   (feature `sync`).
+//! - `take_id`: a device id sync gives, with the transactions never sent moved under it
+//!   (feature `sync`).
 
 mod copies;
 mod delete;
@@ -24,8 +30,14 @@ mod open;
 mod path;
 mod probe;
 mod read;
+#[cfg(feature = "sync")]
+mod sealed;
 mod settings;
 mod swap;
+#[cfg(feature = "sync")]
+mod sync_record;
+#[cfg(feature = "sync")]
+mod take_id;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -47,6 +59,8 @@ pub(crate) use meta::{meta_i64, set_meta, write_number_to_i64};
 pub use open::OpenOptions;
 pub use settings::{Checkpoint, Durability};
 pub use swap::FileChange;
+#[cfg(feature = "sync")]
+pub use sync_record::{SyncBatch, SyncChange, SyncMeta, SyncRecord, SyncSent};
 
 /// Where a database is stored.
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +113,11 @@ pub struct Database {
     pub(crate) key_generator: Option<Box<crate::write::KeyGenerator>>,
     /// The staged imports under way ([`Database::import_begin`]).
     pub(crate) staged_imports: crate::import::StagedImports,
+    /// Whether a take of a device id that did not reach the file left records it could not
+    /// put back (`spec/storage.md` section 15.1): until they go back, nothing is written or
+    /// claimed under the current id.
+    #[cfg(feature = "sync")]
+    pub(crate) take_unsettled: bool,
     /// How many local edits took the shortcut of `spec/storage.md` section 9.1, for tests.
     #[cfg(test)]
     pub(crate) local_edits: std::cell::Cell<u64>,

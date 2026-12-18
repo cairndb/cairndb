@@ -51,7 +51,8 @@ CREATE TABLE cairn_devices (
   id   BLOB NOT NULL UNIQUE,  -- the 16-byte device id
   held INTEGER NOT NULL,      -- highest write number held from this device
   refused INTEGER NOT NULL DEFAULT 0,  -- 1 once a transaction of this id was refused with writeIdReused
-  local INTEGER NOT NULL DEFAULT 0     -- 1 for the local id of local-only collections (section 4.7)
+  local INTEGER NOT NULL DEFAULT 0,    -- 1 for the local id of local-only collections (section 4.7)
+  own  INTEGER NOT NULL DEFAULT 0      -- 1 for each id this device writes or wrote under (section 15.1)
 ) STRICT;
 
 CREATE TABLE cairn_schemas (
@@ -190,6 +191,8 @@ A crash between recording and committing leaves the record ahead of the file, so
 
 So two copies on one machine never commit writes under the same write ids; the second to commit moves to a new id.
 
+In a database that syncs, the record holds the write number plus the batch numbers claimed under the id (section 15.1, "The record outside the file"), and each comparison above is made with that sum. The old id's writes the file holds when it moves are shared with the id's other holder, or, after a restore, may be held by no other device: what a write under the new id saw of the old id is then capped at the last write of a batch the file holds for it (its own batches, and those it took in), so that no device waits for a write that may never be sent. The records such a write touches are computed again from the log, as other devices compute them. A database that does not sync caps nothing.
+
 **In a database that syncs** (phase 2), a new device id alone is not enough: other devices know a device by its keys, and two copies under one set of keys would mix their reports and could seal two batches under one number. A copy, or a device whose write ids another device refuses, makes new device keys and adds itself to the device list, and its new device id is the one derived from its new keys ([sync.md section 7.9](sync.md#79-a-copied-or-restored-database)). Likewise, a device added to a database that syncs takes the device id derived from its keys ([sync.md section 6.1](sync.md#61-entries)), not a random one.
 
 ### 4.6 Storage format upgrades
@@ -206,7 +209,7 @@ An upgrade is one way: an upgraded database refuses older cores with `formatTooN
 | 1 | The first format. |
 | 2 | Adds the `local` column of `cairn_devices` and the row of the local id (section 4.7), the tables of migrated writes (section 13), role 4 of `cairn_conflicts` (section 8), and the indexes `cairn_writes_txn` and `cairn_writes_deletes` (section 5). Rows of `cairn_conflicts` are kept. Early format 2 files lack one or both indexes: a core MUST create them when it opens a format 2 file without them. |
 | 2 (with attachments) | Adds the tables of section 15.2, created empty when a core that has them opens a format 2 file without them, and the eighth part of a write, without a new format number, for the reason given in the next row. The same holds on the wire: no core that syncs may be released without the eighth part's parser, so no released device refuses a write that has one. |
-| 2 (with sync) | Compaction (section 5.8) removes writes and changes and adds the `compacted` row, without a new format number: no core that writes format 2 has been released, so no older core can open a compacted file. A format change after the first release that writes format 2 gets a new number. |
+| 2 (with sync) | Compaction (section 5.8) removes writes and changes and adds the `compacted` row, without a new format number: no core that writes format 2 has been released, so no older core can open a compacted file. For the same reason, sync's tables (section 15.1) and the `own` column of `cairn_devices` come without a new number: a core that syncs creates the tables if they are missing when it creates or opens a database, and adds `own` with the current device id marked. A format change after the first release that writes format 2 gets a new number. |
 
 ### 4.7 Local-only collections
 
@@ -791,30 +794,28 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 
 ### 15.1 Tables for sync and encryption (phase 2)
 
-**Phase 2; not part of format 2.** These tables come with the storage format that adds sync. They hold what [encryption.md](encryption.md), [sync.md](sync.md) and ADRs [0011](../decisions/0011-encryption.md) and [0012](../decisions/0012-sync-protocol.md) need on the device: the signed batches of each device id, this device's own sealed batches until the relay has them, its grants, the device list and what is computed from it, the reports and snapshots it has read, and its sync state. Their names and columns are fixed here so the specs agree; the code that builds sync may add columns.
+These tables hold what [encryption.md](encryption.md), [sync.md](sync.md) and ADRs [0011](../decisions/0011-encryption.md) and [0012](../decisions/0012-sync-protocol.md) need on the device: the batches held of each device id, this device's own sealed batches until the relay has them, its grants, the device list, the reports and snapshots it has read, and its sync state. They are part of format 2: a database gets them, empty, when it is created or first opened by a version that syncs (`CREATE TABLE IF NOT EXISTS`), and only a database that syncs fills them. What the device list makes of its entries (the devices, their keys and ids, cut-offs, the batch vector) is not stored: the sync machine works it out again from the entries and the batches held when it resumes.
 
 ```sql
-CREATE TABLE cairn_batches (
+CREATE TABLE IF NOT EXISTS cairn_batches (
   dev       INTEGER NOT NULL,  -- the device id (cairn_devices.dev) that made the batch
   number    INTEGER NOT NULL,  -- batch number: 1, 2, 3, ... per device id
   first     INTEGER NOT NULL,  -- write number of the batch's first write
   last      INTEGER NOT NULL,  -- write number of its last write
   previous  BLOB NOT NULL,     -- hash of batch number - 1 of the same id; 32 zero bytes for batch 1
   hash      BLOB NOT NULL,     -- this batch's hash (encryption.md section 9.1)
-  suite     INTEGER NOT NULL,  -- the signature's suite id
-  signature BLOB NOT NULL,     -- the hybrid signature (encryption.md section 7)
   quarantined INTEGER NOT NULL DEFAULT 0,  -- 1 if its transactions were quarantined for a cut-off (encryption.md section 9.4 step 7)
   PRIMARY KEY (dev, number)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE cairn_batch_proofs (
+CREATE TABLE IF NOT EXISTS cairn_batch_proofs (
   dev    INTEGER NOT NULL,     -- the device id whose keys signed two different batches
   number INTEGER NOT NULL,     -- under this batch number
   batch  BLOB NOT NULL,        -- the other signed batch, as received (encryption.md section 9.4)
   PRIMARY KEY (dev, number)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE cairn_sent (
+CREATE TABLE IF NOT EXISTS cairn_sent (
   dev      INTEGER NOT NULL,     -- this device's own device id
   number   INTEGER NOT NULL,     -- batch number
   sealed   BLOB NOT NULL,        -- the sealed batch, the bytes sent every time (sync.md section 7.5)
@@ -823,15 +824,12 @@ CREATE TABLE cairn_sent (
   PRIMARY KEY (dev, number)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE cairn_grants (
-  epoch    INTEGER NOT NULL,     -- the database key's epoch
-  keyCheck BLOB NOT NULL,        -- the key check value of the entry that started it (encryption.md section 8.1)
-  suite    INTEGER NOT NULL,     -- the grant's suite id
-  grant    BLOB NOT NULL,        -- this device's grant for that key (encryption.md section 8.2)
-  PRIMARY KEY (epoch, keyCheck)  -- two entries of one epoch number on two branches have two keys (sync.md section 6.5)
+CREATE TABLE IF NOT EXISTS cairn_grants (
+  hash  BLOB PRIMARY KEY,      -- SHA-256 of the grant: a grant stored twice is kept once
+  grant BLOB NOT NULL          -- this device's grant for a database key (encryption.md section 8.2)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE cairn_device_list (
+CREATE TABLE IF NOT EXISTS cairn_device_list (
   hash   BLOB PRIMARY KEY,     -- the entry's hash (sync.md section 6.1)
   number INTEGER NOT NULL,     -- the entry's number: one more than its highest parent's
   kind   INTEGER NOT NULL,     -- 1 create, 2 addDevice, 4 removeDevice, 5 rotate, 6 reset (sync.md section 6.1)
@@ -839,53 +837,47 @@ CREATE TABLE cairn_device_list (
   entry  BLOB NOT NULL         -- the signed entry, as received
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE cairn_device_keys (
-  fingerprint BLOB PRIMARY KEY,  -- the device's fingerprint
-  ed25519     BLOB NOT NULL,     -- its public keys
-  mldsa65     BLOB NOT NULL,
-  xwing       BLOB NOT NULL,
-  added       BLOB NOT NULL,     -- hash of an entry that added it
-  removed     INTEGER NOT NULL   -- 1 if the state of the list (sync.md section 6.4) counts it removed
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE cairn_device_ids (
-  dev         INTEGER PRIMARY KEY,  -- cairn_devices.dev of a device id
-  fingerprint BLOB NOT NULL,        -- the device it is bound to
-  processed   INTEGER NOT NULL,     -- the batch vector: every batch up to it is processed (sync.md section 2)
-  fetched     INTEGER NOT NULL,     -- the fetched vector: every batch up to it is stored
-  cutNumber   INTEGER,              -- after a removal: the cut-off's batch number, or NULL
-  cutHash     BLOB                  -- and that batch's hash, or NULL when none or disputed (sync.md section 6.6)
-) STRICT;
-
-CREATE TABLE cairn_reports (
+CREATE TABLE IF NOT EXISTS cairn_reports (
   fingerprint BLOB PRIMARY KEY,  -- the reporting device
   latest      BLOB NOT NULL,     -- its latest report, as received (sync.md section 8.1)
   settled     BLOB               -- its latest settled report (sync.md section 8.2), or NULL
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE cairn_snapshots (
+CREATE TABLE IF NOT EXISTS cairn_snapshots (
   id      BLOB PRIMARY KEY,    -- the snapshot id
   header  BLOB NOT NULL,       -- the signed header, as received (sync.md section 8.4)
   counted INTEGER NOT NULL     -- 1 once it has counted on this device
 ) STRICT, WITHOUT ROWID;
 ```
 
-The device list's computed state (current and removed devices, cut-offs, the current epoch) is derived from the entries, like the record tables from the log, and computed again whenever an entry arrives. `cairn_meta` gains `syncId` (the 16-byte sync id), `identity` (the identity's fingerprint), `suite` (the database's current suite), `epoch` (the current epoch), `syncTarget` (the relay's origin or the store the app gave), `syncOn` (whether sync is on), `reportSequence` (this device's last report sequence, also kept in the record outside the file, [sync.md section 8.1](sync.md#81-reports)) and `syncState` (below). `cairn_devices` gains `own INTEGER NOT NULL DEFAULT 0`: 1 for each device id this device writes or wrote under (a new id comes with new keys, sync.md section 7.9). The database keys themselves are not stored: a device opens its own grants with its private key from the platform's key store (encryption.md section 8.3). The batch number used last is recorded with the write number in the record kept outside the file (section 4.5), with the same compare-and-set.
+`cairn_meta` gains `syncId` (the 16-byte sync id), `identity` (the identity's fingerprint), `syncTarget` (the relay's origin, as UTF-8 bytes), `syncKeys` (the fingerprint of this device's keys for the database), `syncPreviousKeys` (the fingerprint of its old keys while new ones wait, sync.md section 7.9), `syncPendingKeys` (the fingerprints of keys being made, one after another, below), `syncTaking` (the ids a take of a device id is moving the records of, below), `reportSequence` (this device's last report sequence, 8 bytes big-endian; also kept in the record outside the file, below and [sync.md section 8.1](sync.md#81-reports)) and `syncState` (below). A database syncs when it has `syncId`. `cairn_devices` gains `own INTEGER NOT NULL DEFAULT 0`: 1 for each device id this device writes or wrote under (the one it was created with, one it moved to after a copy, a cut-off or new keys); a database made before the column came gets it when it is opened, with its current device id marked. It also gains `claimed`, `pending` and `capped` (`INTEGER NOT NULL DEFAULT 0`): the batch numbers claimed under an own id, whether the last claim is kept in the file but not yet in the record outside it, and whether what new writes saw of the id is capped (below, and section 4.5). The keys themselves are not stored in the file: their seeds are in the platform's key store, under `cairndb-sync-device/` followed by the fingerprint in lowercase hex and `/ed25519`, `/mldsa65` or `/xwing`, so a copy of the file holds no key; a device opens its grants with them (encryption.md section 8.3). Old keys' seeds stay in the key store after a change of keys: a copy of the file on the same machine finds its keys there by their fingerprint and may still use them (sync.md section 7.9), and a removal of them does not end that, since a reset's `keep` may bring a removed device back (sync.md section 7.8). The device forgets them once it has left the database (7.7), except old keys the device list it holds still shows current: those are another copy's on the same machine, which shares the key store. An app that deletes a database that synced first forgets the keys it names (`forget_device_keys`): its keys and keys being made, and its old keys the list does not show current. Keys the deleted file uses now are forgotten even if a copy uses them too, as two copies do before either makes keys of its own: such a copy is not deleted that way.
 
-**What sync keeps across a restart.** A device keeps everything its sync needs to go on after the app starts again, from what sync asked it to store, and gives it back when it resumes. Nothing else is needed. The batch vector and the fetched vector (`cairn_device_ids.processed` and `fetched`) are worked out again on resuming, from the batches held, the version vector and the snapshot started from; batches waiting in memory and the relay's heads are fetched again from the relay. A snapshot header not yet put is not kept (sync.md section 8.4).
+**The record outside the file.** The batch numbers used under each own id MUST be counted in the record kept outside the file (section 4.5), with the write number, as one value under one compare-and-set: the record holds the id's write number plus the number of batches claimed under it (`cairn_devices.claimed`). A local write moves it from *n* to *n* + its writes, and a claim of the next batch number moves it from *n* to *n* + 1. Sealing alone does not move the write number, so the write number alone would miss two files that both seal what was written before they parted: two copies on one machine that share the record and both open before either writes, and a backup taken after writes but before they were sealed, restored once they were. With one value, the file that falls behind is found at its first step that differs from the other holder's, whether it is a write or a claim, and a restored file is found when it opens.
+
+Before an own batch is sent, the device keeps it, its sealed bytes and its claim in the file in one SQLite transaction, marked pending (`cairn_devices.pending`); then it moves the record with the compare-and-set, and clears the mark. When the compare-and-set fails, the file is a copy or a restore that another holder of the id moved past: the batch and its bytes are forgotten and never sent, the core moves at once to a new random device id, as after a copy, and the device makes new keys (`idNotOwned`, sync.md section 7.9). A process that stops between the two leaves the claim pending: on opening, the core finishes it if the record is just below it, and otherwise forgets the batch and moves to a new id. One that stops after the record moved but before the mark is cleared finds the record at the claim, which another copy's claim of the same number could also have made, and takes the safe side: it forgets the batch, logs `claimUnconfirmed` (level `warn`, apart from `copied`), and moves. The mark is cleared in its own statement right after the compare-and-set, not with a later write, to keep that window short.
+
+The writes under the old id that the file held before it fell behind are shared with the id's other holder, which seals and sends them: the device never seals or moves them. Only the writes it makes from then on go under the new id, starting with the one being committed when the record refused it. After a restore no other holder may have them: a restored file's writes that were never sealed are then not sent by any device, and stay only in that file. This is the limit of a restore; what the device's later writes saw of them is capped (section 4.5), so nothing waits for them. A second limit is the window above: when the process stops after a claim moved the record and before the file cleared its mark, the batch is forgotten although no other copy holds it, and the writes in it, also never sent by any device, stay only on this device, capped the same way. A third: a restored file, or a copy, that holds writes under an id another holder later moved under a new id (as above) leaves that id when it opens, and keeps those writes; when the moved writes arrive under the new id, it holds them twice, as two transactions. Restore a database that syncs by pairing the device anew rather than from a backup.
+
+The report sequence is kept in the record too, under an id derived from the sync id (the first 16 bytes of SHA-256 of a label and the id), so a platform keeps it as it keeps write numbers: it is raised there with a compare-and-set before a report is sent, and on resuming the device goes on from the larger of it and `reportSequence` (sync.md section 8.1).
+
+**Keys being made.** Before the seeds of new device keys go in the key store, the device adds their fingerprint to `syncPendingKeys`; the step that takes the keys (creating, joining after a pairing, new keys) removes the row in the same SQLite transaction that names them in `syncKeys`. A new device that pairs with several codes at once keeps a fingerprint for each, and forgets the keys of the other pairings before it joins. When a step fails part way, or the process dies, the seeds may be in the key store with no state naming them: when the database is next opened for sync, the device forgets every key `syncPendingKeys` names, except one `syncKeys` or `syncPreviousKeys` names, and removes the row.
+
+**Taking a device id.** A device that joins, or makes new keys, takes the id derived from them (sync.md sections 6.1 and 7.9). It takes it in one SQLite transaction with the rows that make the step: the keys' fingerprints, the entry and grants that add them, and the state. In the same transaction it moves under the new id the transactions it never sent: those of every own id its keys do not own (an id the core moved to after a copy, a cut-off or a late rule, under which nothing was sealed), and those of the id it wrote under, above the last write it sealed. The core refuses to move a write at or below the last write of a batch the file holds for that id: that batch was sealed and may be held by others. They move in the log's order, their writes numbered from 1 under the new id, each with its writes and the rows derived from them; each one's `saw` keeps, for each id they moved from, only the writes that stay under it (for one that was under that id, all of its writes there before its own), since the moved writes before it are now earlier writes of its own id; and its digest (section 5.6) is computed again. The ids they moved from keep their earlier writes, `held` lowered to the last that stays, and nothing is written under them again. Before that transaction, the record of each id they move from is moved, with the compare-and-set, to the take's **target**: what the file holds of it plus 2^40 plus the take's own random offset, from 1 to 2^39 − 1, drawn from the operating system's generator (a take without random bytes is not made). No copy's writes and claims reach that value from where the file holds the id, and another take of the same id, by another copy, draws the same only by a 1 in 2^39 chance, so it tells this take's move apart from the others (a target that could pass 2^63 − 1 refuses the take with `invalidValue`); another copy that still holds the id (a backup put back, or a copy that shares the record) is then found when it opens or at its next write or claim, and does not move the same transactions again under its own new id. The new id, and the ids with the values they move from and their targets, are kept first, in `cairn_meta` `syncTaking` (the new id's 16 bytes, then each id's 16 bytes with the value and the target as 8 bytes big-endian each, one id after another), in a SQLite transaction of their own; when a compare-and-set loses, the row is written again without that id, in a SQLite transaction of its own, before anything else; the take's transaction removes the row. When the take fails after the records moved, or a compare-and-set fails with an error part way, the device moves each record already moved back from exactly its target to the value, with the compare-and-set, and removes the row; if one does not go back, the row stays, and the running database writes and claims nothing (`storage`) until it does, at a later write or when it is opened again. A process that stops in between leaves the row: on opening, before the check of section 4.5, each record that holds exactly its target, while the file still holds its id at the value, is this take's and goes back, and the row goes; the take is made again later, and the file is not taken for a copy. The new id's record is kept before the take's transaction commits: when it exists on opening, the take reached another file, of which this one is a copy made while the take ran, so each id whose record holds the target is left (capped, its writes never moved by this file) and nothing goes back. A process that stops after keeping that record and before its commit is the one case that also reads so: it leaves the ids, and their unsent writes stay only on this device. A record at any other value means the take's compare-and-set never landed or lost to another copy: it stays as it is, and the check of section 4.5 then finds the file behind, so the device leaves the id and moves nothing of it. An id with nothing above the last write that stays under it is left out: nothing of it moves and its record stays. When the compare-and-set fails, another copy moved the record first: that id's transactions stay under it for that copy, what new writes saw of it is capped (section 4.5), and the device never moves it again. The moved transactions' write ids change: an app that kept the write id of one (sync.md section 15) finds it under the new id. No other device takes the moved transactions in under their old ids: none was in a batch the relay holds. A batch this device sealed but the relay never took (it holds another at that number, which only a peer that signs two histories, or a bug, makes) is dropped, and the id's chain goes back to the batch before it, its number, hash and last write together, so its transactions are above the last write sealed and move; the relay's other batch holds other transactions. Transactions the original wrote under its id before the file was copied stay as they are: the original sends them.
+
+**What sync keeps across a restart.** A device keeps everything its sync needs to go on after the app starts again, from what sync asked it to store, and gives it back when it resumes. Nothing else is needed. The batch vector and the fetched vector are worked out again on resuming, from the batches held, the version vector and the snapshot started from; batches waiting in memory and the relay's heads are fetched again from the relay. A snapshot header not yet put is not kept (sync.md section 8.4).
 
 | Part | Kept in | From |
 |---|---|---|
-| The sync id and the identity's fingerprint | `cairn_meta` `syncId`, `identity` | creating or joining |
-| This device's keys, and its old keys while new ones wait to be stored (sync.md section 7.9) | the platform's key store, never the file | creating, joining, new keys |
-| This device's device ids | `cairn_devices` rows with `own` 1 | the core |
+| The sync id, the identity's fingerprint and the relay's origin | `cairn_meta` `syncId`, `identity`, `syncTarget` | creating or joining |
+| This device's keys, and its old keys while new ones wait to be stored (sync.md section 7.9) | the platform's key store, named by the fingerprints in `cairn_meta` `syncKeys` and `syncPreviousKeys`; keys being made, by `syncPendingKeys` | creating, joining, new keys |
+| This device's device ids | `cairn_devices` rows with `own` 1 that its keys own: bound to them in the device list, derived from them, or under which it sealed a batch; none when the core writes under an id no keys own and the device sealed under none (a copy, before it has keys of its own) | the core |
 | Device list entries | `cairn_device_list`, read back in order of `number` (parents first) | each entry stored |
 | Grants | `cairn_grants` | each grant stored |
 | Batches held: device id, number, first and last write, previous hash, hash, and whether they were quarantined | `cairn_batches` | each batch stored; one may be stored again, after it was let go of to be fetched again, and a later store replaces the row (its `quarantined` may change) |
 | The version vector | `cairn_devices.held` | the core |
-| This device's own batch chains: number, hash and last write of each own batch | `cairn_batches` rows of its own ids | each own batch recorded before it is sent |
+| This device's own batch chains: number, hash and last write of each own batch | `cairn_batches` rows of its own ids; the number used last, also in the record outside the file | each own batch recorded before it is sent |
 | Own batches not yet acknowledged, with their transaction counts | `cairn_sent` rows with `stored` 0 | each own batch recorded, until acknowledged |
-| The report sequence and the latest report of each device | `cairn_meta` `reportSequence`, `cairn_reports.latest` | each report |
+| The report sequence and the latest report of each device | `cairn_meta` `reportSequence` and the record outside the file, `cairn_reports.latest` | each report |
 | Snapshot headers, and whether each has counted on this device | `cairn_snapshots` | each change to the headers kept |
 | Everything else: whether the database is created, the admission value, the join target, what joining waits for, the outbox, the paired `addDevice` entries, a leave asked for, why new keys are needed, earlier keys, a hold on sealing, the snapshot started from and the compacted frontier | `cairn_meta` `syncState` | the action that changes each part |
 
@@ -902,7 +894,7 @@ The device list's computed state (current and removed devices, cut-offs, the cur
 | 7 | outboxEntries | list<bytes>: this device's own entries still to send, parents first; entries passed on because the relay lacked them are not kept | empty |
 | 8 | outboxGrants | list<bytes>: grants still to send | empty |
 | 9 | leaving | `true`: the app asked this device to leave (sync.md section 7.7) | `false` |
-| 10 | newKeysNeeded | uint: why new keys are needed: 1 `refused`, 2 `batchConflict`, 3 `equivocation`, 4 `keysRefused`, 5 `late` (sync.md section 7.9) | none |
+| 10 | newKeysNeeded | uint: why new keys are needed: 1 `refused`, 2 `batchConflict`, 3 `equivocation`, 4 `keysRefused`, 5 `late`, 6 `idNotOwned` (sync.md section 7.9) | none |
 | 11 | earlierKeys | list<[fingerprint bytes32, reportSequence uint]>: this device's earlier keys | empty |
 | 12 | sealingHeld | [entries list<bytes32>, devices list<bytes32>, rotation bool, error uint]: the hold on sealing after a refused own epoch entry, with the error code (sync.md section 13) | none |
 | 13 | startedFrom | [snapshotId bytes16, versionVector map<bytes16, uint>]: the snapshot this device started from | none |

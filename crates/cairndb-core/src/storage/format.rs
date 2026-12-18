@@ -11,7 +11,9 @@ use crate::database::{SqlTransaction, meta_i64, set_meta};
 use crate::error::{ErrorKind, Result, err};
 use crate::log::{LogLevel, log_to};
 use crate::platform::Platform;
-use crate::storage::{CREATE_WRITES_DELETES_INDEX, CREATE_WRITES_TXN_INDEX, FORMAT};
+use crate::storage::{
+    CREATE_SYNC_TABLES, CREATE_WRITES_DELETES_INDEX, CREATE_WRITES_TXN_INDEX, FORMAT,
+};
 
 /// Checks the format of an open database file and upgrades it to [`FORMAT`] if it is older.
 pub(crate) fn check_and_upgrade(
@@ -40,7 +42,9 @@ pub(crate) fn check_and_upgrade(
         // would misread.
         conn.execute_batch(CREATE_WRITES_TXN_INDEX)?;
         conn.execute_batch(CREATE_WRITES_DELETES_INDEX)?;
-        return Ok(());
+        let tx = SqlTransaction::begin(conn)?;
+        add_sync_layout(conn)?;
+        return tx.commit();
     }
     let tx = SqlTransaction::begin(conn)?;
     for from in format..FORMAT {
@@ -49,6 +53,7 @@ pub(crate) fn check_and_upgrade(
     // Also after an upgrade from an early format 2 file, once there is a format 3.
     conn.execute_batch(CREATE_WRITES_TXN_INDEX)?;
     conn.execute_batch(CREATE_WRITES_DELETES_INDEX)?;
+    add_sync_layout(conn)?;
     set_meta(conn, "format", FORMAT)?;
     tx.commit()?;
     log_to(platform, database, LogLevel::Info, "formatUpgraded", |_| {
@@ -109,6 +114,40 @@ ALTER TABLE cairn_conflicts_2 RENAME TO cairn_conflicts;
 CREATE INDEX cairn_conflicts_record ON cairn_conflicts (collection, key, field);
 CREATE INDEX cairn_writes_txn ON cairn_writes (txn, number);
 ";
+
+/// What sync keeps in the file (`spec/storage.md` section 15.1): the `own`, `claimed`,
+/// `pending` and `capped` columns of `cairn_devices` (`own` set for the device id in use), and
+/// the sync tables. Format 2 files made
+/// before them gain them here; they change nothing an older core of format 2 would misread, and
+/// no core that writes format 2 has been released (section 4.6).
+fn add_sync_layout(conn: &Connection) -> Result<()> {
+    let has_own: bool = conn.query_row(
+        "SELECT count(*) FROM pragma_table_info('cairn_devices') WHERE name = 'own'",
+        [],
+        |r| r.get::<_, i64>(0).map(|n| n > 0),
+    )?;
+    if !has_own {
+        conn.execute_batch(
+            "ALTER TABLE cairn_devices ADD COLUMN own INTEGER NOT NULL DEFAULT 0;
+             UPDATE cairn_devices SET own = 1
+               WHERE dev = (SELECT value FROM cairn_meta WHERE name = 'device');",
+        )?;
+    }
+    for column in ["claimed", "pending", "capped"] {
+        let has: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('cairn_devices') WHERE name = ?1",
+            [column],
+            |r| r.get::<_, i64>(0).map(|n| n > 0),
+        )?;
+        if !has {
+            conn.execute_batch(&format!(
+                "ALTER TABLE cairn_devices ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+            ))?;
+        }
+    }
+    conn.execute_batch(CREATE_SYNC_TABLES)?;
+    Ok(())
+}
 
 /// One step: from format `from` to the next.
 fn upgrade_from(conn: &Connection, platform: &dyn Platform, from: i64) -> Result<()> {

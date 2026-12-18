@@ -39,16 +39,17 @@ pub struct SetAsideReport {
     /// Whether this device took a new device id: one of the quarantined transactions was its
     /// own, or a cut-off names its id (it was removed, and its writes from now on would be
     /// above the cut-off). The new id is random, as after a copy (`spec/storage.md` section
-    /// 4.5), and
-    /// the host must make new keys (`spec/sync.md` section 7.9). For a cut-off, the sync state
-    /// machine has no event for this yet; making the new id the one derived from the new keys
-    /// is left to the stage that builds the sync host.
+    /// 4.5). The id is owned by no keys: the sync host makes new keys and moves the core to the
+    /// id derived from them ([`Database::take_device_id`](crate::Database::take_device_id),
+    /// `spec/sync.md` section 7.9).
     pub own: bool,
     /// Transactions the rules exclude that stay in the log because they are at or below what
     /// compaction removed (`spec/storage.md` section 5.8): moving them out would need writes
     /// that are gone. The device now differs from those that did not compact; the host must
     /// keep the rule, not send these on, and advise a reset (`spec/sync.md` section 8.3).
     pub pinned: usize,
+    /// Transactions [`Database::quarantine_received`] was given that do not decode: left out.
+    pub unreadable: usize,
 }
 
 /// The cut-offs and frontiers sync gave last.
@@ -156,8 +157,8 @@ impl Database {
     /// id (0 if not named), and its `saw` is below the frontier's number for another id the
     /// frontier names. Giving the same frontiers again changes nothing.
     ///
-    /// Only transactions the core holds are taken back: those sync set aside before handing
-    /// them to the core (`Quarantine` actions) are not in its quarantine.
+    /// Transactions sync set aside before handing them to the core are taken back too, once
+    /// kept with [`Database::quarantine_received`].
     ///
     /// **Unstable**, as [`Database::cutoff`] is.
     ///
@@ -168,6 +169,86 @@ impl Database {
         let set: BTreeSet<&BTreeMap<DeviceId, u64>> = frontiers.iter().collect();
         self.change_rules(Replaces::Frontiers, |rules| {
             rules.frontiers = set.into_iter().cloned().collect();
+        })
+    }
+
+    /// Keeps transactions sync set aside before handing them to the core (`spec/storage.md`
+    /// section 5.7): received ones a cut-off (`late` false, reason `removed`) or a snapshot
+    /// (`late` true, reason `late`) excludes. They go to `cairn_quarantine` as they are, and
+    /// [`Database::cutoff`] or [`Database::late`] takes them back in once nothing excludes
+    /// them. One the log holds already is left out, and so is one that does not decode,
+    /// counted in [`SetAsideReport::unreadable`]. One that uses write ids a different
+    /// quarantined transaction of its device uses (the same first write, or ranges that
+    /// overlap) is counted in [`SetAsideReport::refused`], and its device marked as one that
+    /// reused write ids. Returns how many were kept, in [`SetAsideReport::quarantined`].
+    ///
+    /// **Unstable**, as [`Database::cutoff`] is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::cutoff`].
+    #[cfg(feature = "sync")]
+    pub fn quarantine_received(&mut self, entries: &[Entry], late: bool) -> Result<SetAsideReport> {
+        if self.durability == Durability::Normal {
+            return err(
+                ErrorKind::InvalidValue,
+                "a database opened with durability normal cannot take in other devices' \
+                 transactions: open it with durability full",
+            );
+        }
+        let reason = if late { "late" } else { "removed" };
+        self.in_received_transaction(Partly::Undone, |db, _| {
+            let mut report = SetAsideReport::default();
+            for entry in entries {
+                let Ok(received) = decode(entry.as_bytes()) else {
+                    report.unreadable += 1;
+                    continue;
+                };
+                db.conn.execute(
+                    "INSERT OR IGNORE INTO cairn_devices (id, held) VALUES (?1, 0)",
+                    [received.device.as_slice()],
+                )?;
+                let (dev, held): (i64, i64) = db.conn.query_row(
+                    "SELECT dev, held FROM cairn_devices WHERE id = ?1",
+                    [received.device.as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if received.last <= held {
+                    continue;
+                }
+                let kept: Option<Vec<u8>> = db
+                    .conn
+                    .query_row(
+                        "SELECT body FROM cairn_quarantine WHERE dev = ?1 AND first = ?2",
+                        params![dev, received.first],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let reused = match &kept {
+                    Some(body) => body.as_slice() != entry.as_bytes(),
+                    None => overlaps_quarantined(&db.conn, dev, received.first, received.last)?,
+                };
+                match kept {
+                    Some(_) if !reused => {}
+                    _ if reused => {
+                        // Write ids reused, as `apply` finds them.
+                        db.conn.execute(
+                            "UPDATE cairn_devices SET refused = 1 WHERE dev = ?1",
+                            [dev],
+                        )?;
+                        report.refused += 1;
+                    }
+                    _ => {
+                        db.conn.execute(
+                            "INSERT INTO cairn_quarantine (dev, first, reason, version, body)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![dev, received.first, reason, db.version, entry.as_bytes()],
+                        )?;
+                        report.quarantined += 1;
+                    }
+                }
+            }
+            Ok(report)
         })
     }
 
@@ -672,6 +753,33 @@ fn is_late(
             .any(|(id, &last)| *id != device && saw.get(id).copied().unwrap_or(0) < number(last))
 }
 
+/// Whether a quarantined transaction of `dev` uses one of the write numbers `first` to `last`
+/// other than from the same first write: one that starts inside them, or the one that starts
+/// last before them if it reaches `first`.
+#[cfg(feature = "sync")]
+fn overlaps_quarantined(conn: &Connection, dev: i64, first: i64, last: i64) -> Result<bool> {
+    let inside: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM cairn_quarantine WHERE dev = ?1 AND first > ?2 AND first <= ?3)",
+        params![dev, first, last],
+        |r| r.get(0),
+    )?;
+    if inside {
+        return Ok(true);
+    }
+    let before: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT body FROM cairn_quarantine WHERE dev = ?1 AND first < ?2
+             ORDER BY first DESC LIMIT 1",
+            params![dev, first],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // A kept body that does not decode names no range: it reuses nothing known.
+    Ok(before
+        .and_then(|body| decode(&body).ok())
+        .is_some_and(|kept| kept.last >= first))
+}
+
 /// A write number from sync, as the log stores it: one beyond 2^63 - 1 is above every write.
 fn number(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
@@ -988,6 +1096,65 @@ mod tests {
             .apply(&a.entries_since(&BTreeMap::new()).unwrap())
             .unwrap();
         assert_eq!((report.applied, report.held_back), (3, 0));
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn transactions_sync_set_aside_before_the_core_are_kept_and_taken_back() {
+        let mut b = open(b'B');
+        b.insert("notes", &note("b1")).unwrap();
+        b.insert("notes", &note("b2")).unwrap();
+        let entries = own_entries(&b);
+        let mut a = open(b'A');
+        a.apply(&entries[..1]).unwrap();
+        a.cutoff(b.device_id(), Some(1)).unwrap();
+        // Sync sets b2 aside before the core sees it; b1, held already, is left out.
+        let report = a.quarantine_received(&entries, false).unwrap();
+        assert_eq!((report.quarantined, report.refused), (1, 0));
+        assert_eq!(reasons(&a), ["removed"]);
+        assert_eq!(a.quarantine_counts().unwrap().0, 1);
+        // Given again, nothing changes.
+        assert_eq!(
+            a.quarantine_received(&entries, false).unwrap().quarantined,
+            0
+        );
+        assert!(!has(&a, "b2"));
+        // The cut-off goes: the core takes it back in.
+        let report = a.cutoff(b.device_id(), None).unwrap();
+        assert_eq!(report.taken_back, 1);
+        assert!(has(&a, "b1") && has(&a, "b2"));
+        assert_eq!(reasons(&a), Vec::<String>::new());
+        a.check_derived_tables().unwrap();
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn a_set_aside_transaction_over_quarantined_write_ids_is_refused() {
+        // B writes b1 and b2 in one transaction; a copy of it writes c2 alone as its second.
+        let mut b = open(b'B');
+        b.write(|tx| {
+            tx.insert("notes", &note("b1"))?;
+            tx.insert("notes", &note("b2")).map(|_| ())
+        })
+        .unwrap();
+        let mut copy = open(b'B');
+        copy.insert("notes", &note("c1")).unwrap();
+        copy.insert("notes", &note("c2")).unwrap();
+        let mut a = open(b'A');
+        a.cutoff(b.device_id(), Some(0)).unwrap();
+        let report = a.quarantine_received(&own_entries(&b), false).unwrap();
+        assert_eq!((report.quarantined, report.refused), (1, 0));
+        // c2's write id 2 is inside b's range 1 to 2: reused, though no first write is the same.
+        let report = a
+            .quarantine_received(&own_entries(&copy)[1..], false)
+            .unwrap();
+        assert_eq!((report.quarantined, report.refused), (0, 1));
+        assert_eq!(a.quarantine_counts().unwrap().2, [b.device_id()]);
+        // One that does not decode is counted, not kept.
+        let report = a
+            .quarantine_received(&[Entry::from_bytes(vec![1, 2, 3])], false)
+            .unwrap();
+        assert_eq!((report.quarantined, report.unreadable), (0, 1));
     }
 
     #[test]

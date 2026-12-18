@@ -18,6 +18,7 @@ mod layout;
 mod local_edit_properties;
 
 pub(crate) use layout::{
-    CREATE_TABLES, CREATE_WRITES_DELETES_INDEX, CREATE_WRITES_TXN_INDEX, FORMAT, column,
-    column_declaration, create_index, create_record_table, index_name, kind, op, table,
+    CREATE_SYNC_TABLES, CREATE_TABLES, CREATE_WRITES_DELETES_INDEX, CREATE_WRITES_TXN_INDEX,
+    FORMAT, column, column_declaration, create_index, create_record_table, index_name, kind, op,
+    table,
 };

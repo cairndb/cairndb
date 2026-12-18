@@ -205,6 +205,7 @@ impl Record {
                 let batch = Unacknowledged {
                     object: object.clone(),
                     transactions: *transactions,
+                    before: None,
                 };
                 self.unacknowledged
                     .insert((chain.device_id, chain.number), batch);

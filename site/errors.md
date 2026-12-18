@@ -52,6 +52,26 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 **Fix:** Update the app to a version of CairnDB that knows this encryption suite.
 
+## Sync
+
+### Database not empty
+
+`databaseNotEmpty` (`DatabaseNotEmptyError`). The app asked to join a database that syncs with a database that already holds data.
+
+**Fix:** Join with a new, empty database: one that holds data cannot join a database that syncs.
+
+### Device removed
+
+`deviceRemoved` (`DeviceRemovedError`). A sync step needs this device to be one of the database's devices, and it was removed.
+
+**Fix:** This device was removed from the database: reset with the recovery words to keep it, or pair it again with a new, empty database.
+
+### Pairing failed
+
+`pairingFailed` (`PairingFailedError`). A pairing did not finish. The message says why.
+
+**Fix:** Start the pairing again with a new code; the message says why this one failed.
+
 ## Closed databases
 
 ### Database closed

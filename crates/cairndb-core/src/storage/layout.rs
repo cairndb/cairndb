@@ -22,7 +22,11 @@ CREATE TABLE cairn_devices (
   id   BLOB NOT NULL UNIQUE,
   held INTEGER NOT NULL,
   refused INTEGER NOT NULL DEFAULT 0,
-  local INTEGER NOT NULL DEFAULT 0
+  local INTEGER NOT NULL DEFAULT 0,
+  own  INTEGER NOT NULL DEFAULT 0,
+  claimed INTEGER NOT NULL DEFAULT 0,
+  pending INTEGER NOT NULL DEFAULT 0,
+  capped INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE cairn_schemas (
@@ -174,6 +178,63 @@ pub const CREATE_WRITES_TXN_INDEX: &str =
 /// so a local edit can tell in one lookup that its record has none (section 9.1). Early format 2
 /// files were made without it, so it is created, if missing, whenever a database is opened.
 pub const CREATE_WRITES_DELETES_INDEX: &str = "CREATE INDEX IF NOT EXISTS cairn_writes_deletes ON cairn_writes (collection, key) WHERE kind = 3;";
+
+/// The tables of what sync keeps across a restart (`spec/storage.md` section 15.1). Early
+/// format 2 files were made without them, so they are created, if missing, whenever a database
+/// is opened; they stay empty until sync stores something.
+pub const CREATE_SYNC_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS cairn_device_list (
+  hash   BLOB PRIMARY KEY,
+  number INTEGER NOT NULL,
+  kind   INTEGER NOT NULL,
+  signer BLOB NOT NULL,
+  entry  BLOB NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cairn_grants (
+  hash    BLOB PRIMARY KEY,
+  grant   BLOB NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cairn_batches (
+  dev       INTEGER NOT NULL,
+  number    INTEGER NOT NULL,
+  first     INTEGER NOT NULL,
+  last      INTEGER NOT NULL,
+  previous  BLOB NOT NULL,
+  hash      BLOB NOT NULL,
+  quarantined INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (dev, number)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cairn_batch_proofs (
+  dev    INTEGER NOT NULL,
+  number INTEGER NOT NULL,
+  batch  BLOB NOT NULL,
+  PRIMARY KEY (dev, number)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cairn_sent (
+  dev      INTEGER NOT NULL,
+  number   INTEGER NOT NULL,
+  sealed   BLOB NOT NULL,
+  transactions INTEGER NOT NULL,
+  stored   INTEGER NOT NULL,
+  PRIMARY KEY (dev, number)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cairn_reports (
+  fingerprint BLOB PRIMARY KEY,
+  latest      BLOB NOT NULL,
+  settled     BLOB
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cairn_snapshots (
+  id      BLOB PRIMARY KEY,
+  header  BLOB NOT NULL,
+  counted INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+";
 
 /// Write kinds (`spec/storage.md` section 5.2).
 pub mod kind {

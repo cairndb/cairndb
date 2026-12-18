@@ -76,6 +76,11 @@ pub struct SyncOptions {
     /// `snapshotBytes`: or once those batches' sealed bytes are more than this many; at least 1.
     /// Default 64 MiB.
     pub snapshot_bytes: u64,
+    /// `maxSnapshotBytes`: the largest snapshot content, as its header gives the blob's size,
+    /// that a joining device downloads and opens in memory (8.4, "Using one"); one larger is
+    /// not taken, with the notice [`SnapshotNotTaken`](super::Notice::SnapshotNotTaken)
+    /// `tooLarge`. At least 1 MiB. Default 1 GiB.
+    pub max_snapshot_bytes: u64,
     /// `keepAlive`: milliseconds without sending after which the device sends `ping` (4.2), from
     /// 5,000 to 60,000 (the relay closes a connection silent for 90 seconds). Default 25,000.
     pub keep_alive: u64,
@@ -174,6 +179,12 @@ const DEFAULT_SNAPSHOT_TRANSACTIONS: u64 = 10_000;
 /// The default `snapshotBytes`: 64 MiB.
 const DEFAULT_SNAPSHOT_BYTES: u64 = 64 << 20;
 
+/// The default `maxSnapshotBytes`: 1 GiB.
+const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 1 << 30;
+
+/// The smallest `maxSnapshotBytes`: 1 MiB.
+const MIN_MAX_SNAPSHOT_BYTES: u64 = 1 << 20;
+
 impl Default for SyncOptions {
     fn default() -> Self {
         Self {
@@ -188,6 +199,7 @@ impl Default for SyncOptions {
             compaction: false,
             snapshot_transactions: DEFAULT_SNAPSHOT_TRANSACTIONS,
             snapshot_bytes: DEFAULT_SNAPSHOT_BYTES,
+            max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
             keep_alive: 25_000,
             dead_after: 60_000,
             reply_timeout: 60_000,
@@ -247,6 +259,10 @@ impl SyncOptions {
             ),
             ("snapshotTransactions", self.snapshot_transactions >= 1),
             ("snapshotBytes", self.snapshot_bytes >= 1),
+            (
+                "maxSnapshotBytes",
+                self.max_snapshot_bytes >= MIN_MAX_SNAPSHOT_BYTES,
+            ),
             (
                 "keepAlive",
                 (MIN_KEEP_ALIVE..=MAX_KEEP_ALIVE).contains(&keep_alive),

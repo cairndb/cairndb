@@ -12,6 +12,10 @@ publish.workspace = true
 # `TestPlatform`: a platform for tests, whose clock the test sets and whose random bytes are not
 # secure. Off by default, so that an app cannot use it by mistake.
 test-platform = []
+# The calls only the sync host makes: what sync keeps in the file, the device ids it gives,
+# and the transactions it sets aside. Off by default, so that an app does not reach them; the
+# `sync` feature of the `cairndb` crate turns it on.
+sync = []
 
 [dependencies]
 sha2.workspace = true
@@ -26,7 +30,7 @@ rusqlite = { workspace = true, features = ["ffi-sqlite-wasm-rs"] }
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["bundled"] }
 # The crate's own tests use `TestPlatform`.
-cairndb-core = { path = ".", features = ["test-platform"] }
+cairndb-core = { path = ".", features = ["test-platform", "sync"] }
 
 [lints]
 workspace = true

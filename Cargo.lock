@@ -211,10 +211,13 @@ dependencies = [
  "cairndb",
  "cairndb-core",
  "cairndb-crypto",
+ "cairndb-relay",
+ "cairndb-sync",
  "criterion",
  "getrandom 0.4.4",
  "rusqlite",
  "serde_json",
+ "sha2",
  "zeroize",
 ]
 
@@ -293,6 +296,7 @@ dependencies = [
  "cairndb-relay",
  "serde_json",
  "sha2",
+ "subtle",
  "wasm-bindgen-test",
  "zeroize",
 ]

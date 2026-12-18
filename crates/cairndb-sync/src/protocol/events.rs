@@ -135,6 +135,14 @@ pub enum Event<'a> {
         /// The database.
         sync_id: SyncId,
     },
+    /// The core writes under a device id this device's keys do not own: the database was
+    /// copied or restored, or a cut-off or late rule set this device's own writes aside
+    /// (`spec/sync.md` section 7.9). The machine asks for new keys, and seals and reports
+    /// nothing until they are given; the caller hands it no transaction of that id.
+    IdNotOwned {
+        /// The database.
+        sync_id: SyncId,
+    },
 }
 
 /// Why a database needs new device keys (`spec/sync.md` section 7.9). The caller makes them,
@@ -158,6 +166,8 @@ pub enum NewKeysReason {
     /// One of this device's own transactions is late under a snapshot that counts
     /// (`spec/sync.md` section 8.4): the others set it aside.
     Late,
+    /// The core writes under a device id the keys do not own ([`Event::IdNotOwned`]).
+    IdNotOwned,
 }
 
 /// Something the caller does, in the order given: a store or a record comes before the
@@ -220,7 +230,11 @@ pub enum Action {
         link: Link,
     },
     /// Record this device's own new batch and the end of its chain, in the database and in the
-    /// record outside the file, before it is sent (7.5, "Sealing").
+    /// record outside the file, before it is sent (7.5, "Sealing"): the record's value, the
+    /// id's write number plus the batches claimed, moves by one with a compare-and-set
+    /// (`spec/storage.md` section 15.1). When that fails, the file is a copy or a restore: the
+    /// caller forgets the batch, sends nothing this machine asked for after it, and makes the
+    /// machine again from the file.
     RecordOwnBatch {
         /// The database.
         sync_id: SyncId,
@@ -261,7 +275,8 @@ pub enum Action {
         number: u64,
     },
     /// Keep this as the sequence of the device's last report, in the record outside the
-    /// database file (8.1), before the report is sent; give it back in
+    /// database file and with the database (8.1), before the report is sent; give back the
+    /// larger of the two in
     /// [`Stored::report_sequence`](super::Stored::report_sequence).
     ReportSequence {
         /// The database.
@@ -451,7 +466,8 @@ pub enum Action {
     /// too; carrying it out twice changes nothing. The core's `Database::late` carries it out
     /// for the transactions the core holds; its report says whether one of this device's own
     /// transactions was quarantined. Transactions set aside with [`Action::Quarantine`] before
-    /// reaching the core are not in its quarantine, and are not taken back yet.
+    /// reaching the core are in its quarantine once the caller kept them there, and are taken
+    /// back the same way.
     Late {
         /// The database.
         sync_id: SyncId,
@@ -507,6 +523,11 @@ pub struct Unacknowledged {
     pub object: Vec<u8>,
     /// How many transactions it holds.
     pub transactions: usize,
+    /// The batch before it, as the caller kept it: its hash and last write (the batch's
+    /// `previous` and first write minus one), when known. Used when the batch does not open
+    /// after a restart (its epoch's key not held yet), so that a drop still takes the chain
+    /// back.
+    pub before: Option<(Hash, u64)>,
 }
 
 /// The random source failed while [`Connection::handle`](super::Connection::handle) took an

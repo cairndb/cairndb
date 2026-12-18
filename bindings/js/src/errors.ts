@@ -86,6 +86,12 @@ export class WrongKeyError extends CairnDBError {}
 export class KeyUnavailableError extends CairnDBError {}
 /** An encrypted database or object names an encryption suite this version does not know. */
 export class UnsupportedSuiteError extends CairnDBError {}
+/** A database that holds data cannot join a database that syncs. */
+export class DatabaseNotEmptyError extends CairnDBError {}
+/** A sync step needs this device to be current, and it was removed. */
+export class DeviceRemovedError extends CairnDBError {}
+/** A pairing did not finish; the message says why. */
+export class PairingFailedError extends CairnDBError {}
 
 const classes: Record<ErrorCode, new (code: ErrorCode, message: string) => CairnDBError> = {
   formatTooNew: FormatTooNewError,
@@ -112,6 +118,9 @@ const classes: Record<ErrorCode, new (code: ErrorCode, message: string) => Cairn
   wrongKey: WrongKeyError,
   keyUnavailable: KeyUnavailableError,
   unsupportedSuite: UnsupportedSuiteError,
+  databaseNotEmpty: DatabaseNotEmptyError,
+  deviceRemoved: DeviceRemovedError,
+  pairingFailed: PairingFailedError,
 };
 
 /** An error as it crosses from the wasm core or a Worker: the spec name and a message. */

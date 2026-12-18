@@ -103,6 +103,14 @@ pub trait KeyStore: Send + Sync {
     ///
     /// `storage` when the store fails.
     fn put(&self, identifier: &[u8], key: &Key) -> Result<()>;
+
+    /// Forgets the key kept under `identifier`, if any: sync forgets a database's old device
+    /// keys once new ones replace them (`spec/sync.md` section 7.9).
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the store fails.
+    fn remove(&self, identifier: &[u8]) -> Result<()>;
 }
 
 /// One way to unlock an encrypted database's file key (the `unlock` option of

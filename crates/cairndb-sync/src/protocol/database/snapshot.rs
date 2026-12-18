@@ -684,6 +684,13 @@ impl DatabaseSync {
             self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
             return;
         }
+        // Its content is opened in memory: one larger than the app allows is not taken.
+        if body.size > self.options.max_snapshot_bytes {
+            self.not_taken(id, "tooLarge");
+            self.snapshots.required = None;
+            self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
+            return;
+        }
         // A forked device list can start one epoch number twice, with two keys (6.5): the
         // header does not say which, so the caller tries each.
         let keys: Vec<ContentKey> = self

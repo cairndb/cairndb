@@ -1,11 +1,11 @@
-//! CairnDB: a local-first database. Records live on the device and merge with a rule per field;
-//! sync between devices is planned.
+//! CairnDB: a local-first database. Records live on the device and merge with a rule per field,
+//! and sync between devices through a relay (the `sync` feature).
 //!
 //! This crate is the public facade: it re-exports the core's API and adds a platform for
 //! native programs, [`SystemPlatform`]. Queries run once ([`Database::find`]) or live
-//! ([`Database::subscribe`]). Network sync follows (see the repository's `ROADMAP.md`); until
-//! then, [`Database::entries_since`] and [`Database::apply`] exchange change log entries between
-//! databases for tests. They are **unstable**, as are [`Database::version_vector`],
+//! ([`Database::subscribe`]). With the `sync` feature, the `sync` module syncs a database with
+//! other devices through a relay. [`Database::entries_since`] and [`Database::apply`] exchange
+//! change log entries between databases directly, for tests. They are **unstable**, as are [`Database::version_vector`],
 //! [`Database::check_derived_tables`] and [`Database::explain`]: each may change or go in any
 //! version, without notice.
 //!
@@ -53,6 +53,8 @@ pub use system::SystemPlatform;
 
 #[cfg(feature = "encryption")]
 pub mod encryption;
+#[cfg(feature = "sync")]
+pub mod sync;
 pub use cairndb_core::{FileLayer, LayerSettings};
 
 /// The version of this crate, shared by every CairnDB crate and package.

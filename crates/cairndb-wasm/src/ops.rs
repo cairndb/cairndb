@@ -189,9 +189,10 @@ impl WasmDatabase {
             {
                 let db = self.db()?;
                 // Held under the device id it was stored with, even if the database has taken
-                // a new one since.
-                let held = db.version_vector()?.get(&done.device).copied().unwrap_or(0);
-                if done.number <= held {
+                // a new one since. The platform recorded the number its record held then: the
+                // write number plus any batch numbers claimed, as the core counts them.
+                let recorded = db.recorded_number(&done.device)?;
+                if done.number <= recorded {
                     // Stored before the tab that held the database closed: send the result.
                     return serde_json::from_str(&done.result).map_err(|e| {
                         Error::new(ErrorKind::Storage, format!("a stored result: {e}"))

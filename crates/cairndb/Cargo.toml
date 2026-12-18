@@ -18,10 +18,15 @@ encryption = [
     "dep:rusqlite",
     "dep:zeroize",
 ]
+# Sync (`sync` module, `spec/sync.md`): the host that runs one database's sync against the core,
+# over a transport the app gives. It keeps device keys in the encryption module's key store.
+sync = ["encryption", "dep:cairndb-sync", "dep:sha2", "cairndb-core/sync"]
 
 [dependencies]
 cairndb-core.workspace = true
 cairndb-crypto = { workspace = true, optional = true }
+cairndb-sync = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 # The core's SQLite, for the encrypting layer's file system (its `ffi`).
 rusqlite = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
@@ -39,10 +44,15 @@ rusqlite.workspace = true
 # (benches/README.md). Plain SQLite is the same bundled build the core uses.
 [dev-dependencies]
 # The benchmarks use the facade's TestPlatform.
-cairndb = { path = ".", features = ["test-platform", "encryption"] }
+cairndb = { path = ".", features = ["test-platform", "encryption", "sync"] }
 criterion.workspace = true
 rusqlite = { workspace = true, features = ["bundled"] }
 serde_json.workspace = true
+
+# The relay's logic, which the sync host's tests sync through. Not in WebAssembly: the tests open
+# databases on the native platform.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+cairndb-relay.workspace = true
 
 [[bench]]
 name = "compare"

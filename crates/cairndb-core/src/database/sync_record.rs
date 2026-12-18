@@ -1,0 +1,868 @@
+//! What sync keeps in the database file across a restart (`spec/storage.md` section 15.1):
+//! its tables and its rows of `cairn_meta`, written as sync asks and read back whole when it
+//! resumes, and this device's own device ids.
+//!
+//! The core does not read what sync keeps: it stores the bytes and the columns sync gives, so
+//! that they live and are backed up with the log they describe.
+//!
+//! **Unstable**, as the other calls for sync are.
+
+use rusqlite::params;
+
+use super::meta::{meta, set_meta, to_u64, write_number_to_i64};
+use super::{Database, SqlTransaction};
+use crate::error::{Error, ErrorKind, Result, err};
+use crate::platform::DeviceId;
+
+/// A row of `cairn_meta` that sync keeps (`spec/storage.md` section 15.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SyncMeta {
+    /// `syncId`: the database's sync id.
+    SyncId,
+    /// `identity`: the identity's fingerprint.
+    Identity,
+    /// `syncTarget`: the relay's origin, or the store, the app gave.
+    Target,
+    /// `syncState`: the small parts of sync's state, in their encoding.
+    State,
+    /// `reportSequence`: this device's last report sequence, as 8 big-endian bytes.
+    ReportSequence,
+    /// `syncKeys`: the fingerprint of this device's keys for the database, by which the
+    /// platform's key store finds them.
+    Keys,
+    /// `syncPreviousKeys`: the fingerprint of this device's old keys while a change of keys
+    /// waits (`spec/sync.md` section 7.9).
+    PreviousKeys,
+    /// `syncPendingKeys`: the fingerprint of keys the host is making, kept before their seeds
+    /// go in the key store, so that seeds a failed or interrupted step leaves there are found
+    /// and forgotten.
+    PendingKeys,
+}
+
+impl SyncMeta {
+    fn name(self) -> &'static str {
+        match self {
+            Self::SyncId => "syncId",
+            Self::Identity => "identity",
+            Self::Target => "syncTarget",
+            Self::State => "syncState",
+            Self::ReportSequence => "reportSequence",
+            Self::Keys => "syncKeys",
+            Self::PreviousKeys => "syncPreviousKeys",
+            Self::PendingKeys => "syncPendingKeys",
+        }
+    }
+}
+
+/// A batch held, as `cairn_batches` keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncBatch {
+    /// The device id that made it.
+    pub device: DeviceId,
+    /// Its number.
+    pub number: u64,
+    /// The write number of its first write.
+    pub first: u64,
+    /// The write number of its last write.
+    pub last: u64,
+    /// The hash of the batch before it.
+    pub previous: [u8; 32],
+    /// Its hash.
+    pub hash: [u8; 32],
+    /// Whether its transactions were quarantined for a cut-off.
+    pub quarantined: bool,
+}
+
+/// One of this device's own sealed batches the relay has not stored yet, as `cairn_sent`
+/// keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncSent {
+    /// The device id it is under.
+    pub device: DeviceId,
+    /// Its number.
+    pub number: u64,
+    /// The sealed bytes, sent the same every time.
+    pub sealed: Vec<u8>,
+    /// How many transactions it holds.
+    pub transactions: u64,
+}
+
+/// A change to what sync keeps. Each [`Database::write_sync`] call makes its changes in one
+/// SQLite transaction.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum SyncChange<'a> {
+    /// Sets a row of `cairn_meta`, or removes it with `None`.
+    Meta(SyncMeta, Option<&'a [u8]>),
+    /// Keeps a device list entry, by its hash, with its number, kind and signer.
+    Entry {
+        /// The entry's hash.
+        hash: [u8; 32],
+        /// Its number.
+        number: u64,
+        /// Its kind.
+        kind: u64,
+        /// The signer's fingerprint.
+        signer: [u8; 32],
+        /// The signed entry.
+        entry: &'a [u8],
+    },
+    /// Forgets device list entries, by hash.
+    ForgetEntries(&'a [[u8; 32]]),
+    /// Keeps a grant, by the SHA-256 of its bytes.
+    Grant(&'a [u8]),
+    /// Keeps a batch, replacing the row of the same device id and number.
+    Batch(&'a SyncBatch),
+    /// Forgets the batches of a device id from a number on.
+    ForgetBatches {
+        /// The device id.
+        device: DeviceId,
+        /// The first number forgotten.
+        from: u64,
+    },
+    /// Keeps a batch as possible proof, replacing the one kept under the same id and number.
+    Proof {
+        /// The device id.
+        device: DeviceId,
+        /// The batch number.
+        number: u64,
+        /// The batch, as received.
+        batch: &'a [u8],
+    },
+    /// Keeps an own sealed batch until the relay stores it.
+    Sent(&'a SyncSent),
+    /// The relay stored this own batch: its row goes.
+    Stored {
+        /// The device id.
+        device: DeviceId,
+        /// The batch number.
+        number: u64,
+    },
+    /// Forgets the own sealed batches of a device id from a number on.
+    ForgetSent {
+        /// The device id.
+        device: DeviceId,
+        /// The first number forgotten.
+        from: u64,
+    },
+    /// Keeps a device's latest report, replacing the one kept before.
+    Report {
+        /// The device's fingerprint.
+        fingerprint: [u8; 32],
+        /// The report.
+        report: &'a [u8],
+    },
+    /// Keeps these snapshot headers, by id, in place of all those kept before.
+    Snapshots(&'a [([u8; 16], Vec<u8>, bool)]),
+    /// This device writes under `id` from now on (`spec/storage.md` section 15.1, "Taking a
+    /// device id"), and the transactions it never sent move under it: for each own id of
+    /// `from`, those above the write number given, in the log's order, numbered from 1. The
+    /// old ids' writes up to those numbers stay in the log, and nothing is written under them
+    /// again. The moved writes' write ids change: a write id kept from one of them names it no
+    /// more. Refused (`invalidValue`) when a number given is below the last write of a batch
+    /// kept for that id: what was sealed stays. Nothing changes when `id` is already the
+    /// device's and `from` is empty.
+    TakeDeviceId {
+        /// The new id.
+        id: DeviceId,
+        /// The own ids whose unsent transactions move, each with the last write number that
+        /// stays under it.
+        from: &'a [(DeviceId, u64)],
+        /// This take's own random offset, in `1..2^39`, which the caller MUST draw from a
+        /// secure random source for each take and never reuse (`spec/storage.md` section 15.1):
+        /// the record of each id that moves goes to its value plus 2^40 plus this, a target
+        /// another take shares only by a 1 in 2^39 chance. Refused (`invalidValue`) out of that
+        /// range when anything moves; unused when nothing does.
+        offset: u64,
+    },
+}
+
+/// Everything sync kept, read back to resume.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SyncRecord {
+    /// The rows of `cairn_meta` sync keeps, those present.
+    pub meta: Vec<(SyncMeta, Vec<u8>)>,
+    /// The device list entries, parents first (in order of their numbers).
+    pub entries: Vec<Vec<u8>>,
+    /// The grants.
+    pub grants: Vec<Vec<u8>>,
+    /// The batches held, own ones included.
+    pub batches: Vec<SyncBatch>,
+    /// The own sealed batches the relay has not stored.
+    pub sent: Vec<SyncSent>,
+    /// The latest report of each device.
+    pub reports: Vec<Vec<u8>>,
+    /// The snapshot headers, each with whether it has counted.
+    pub snapshots: Vec<(Vec<u8>, bool)>,
+}
+
+impl SyncRecord {
+    /// The row `name` of `cairn_meta`, if kept.
+    #[must_use]
+    pub fn meta(&self, name: SyncMeta) -> Option<&[u8]> {
+        self.meta
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.as_slice())
+    }
+}
+
+const ALL_META: [SyncMeta; 8] = [
+    SyncMeta::SyncId,
+    SyncMeta::Identity,
+    SyncMeta::Target,
+    SyncMeta::State,
+    SyncMeta::ReportSequence,
+    SyncMeta::Keys,
+    SyncMeta::PreviousKeys,
+    SyncMeta::PendingKeys,
+];
+
+impl Database {
+    /// Makes `changes` to what sync keeps, in one SQLite transaction: all or none.
+    ///
+    /// **Unstable**: for the sync host. It may change or go in any version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when SQLite fails, or a change names a number beyond 63 bits;
+    /// `invalidValue` when [`SyncChange::TakeDeviceId`] names an id the log already knows, or
+    /// moves from an id that is not this device's own.
+    pub fn write_sync(&mut self, changes: &[SyncChange<'_>]) -> Result<()> {
+        // A take that could not put records back finishes that first.
+        self.settle_take()?;
+        // A take checks and moves the records of the ids it moves from first; when the rest
+        // does not reach the file, they go back (`spec/storage.md` section 15.1).
+        let plan = match changes.iter().find_map(|change| match change {
+            SyncChange::TakeDeviceId { id, from, offset } => Some((*id, *from, *offset)),
+            _ => None,
+        }) {
+            Some((id, from, offset)) => self.prepare_take(id, from, offset)?,
+            None => None,
+        };
+        let taken = match self.write_sync_in(changes, plan.as_ref()) {
+            Ok(taken) => taken,
+            Err(error) => {
+                if let Some(plan) = &plan
+                    && !matches!(self.back_out_take(&plan.moved), Ok(true))
+                {
+                    // The mark stays, and the next opening puts them back. Until then this
+                    // instance writes and claims nothing, rather than leave an id whose record
+                    // only stands ahead because of the take.
+                    self.take_unsettled = true;
+                }
+                return Err(error);
+            }
+        };
+        if let Some(taken) = taken {
+            self.device = taken.device;
+            self.device_row = taken.dev;
+            self.held = taken.held;
+        }
+        Ok(())
+    }
+
+    /// Reads back everything sync kept.
+    ///
+    /// **Unstable**: for the sync host. It may change or go in any version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when SQLite fails or a row is not in its form.
+    pub fn read_sync(&self) -> Result<SyncRecord> {
+        let mut record = SyncRecord::default();
+        for name in ALL_META {
+            match meta(&self.conn, name.name())? {
+                None => {}
+                Some(rusqlite::types::Value::Blob(bytes)) => record.meta.push((name, bytes)),
+                Some(_) => {
+                    return err(
+                        ErrorKind::Storage,
+                        format!("`{}` is not bytes", name.name()),
+                    );
+                }
+            }
+        }
+        record.entries =
+            self.column_list("SELECT entry FROM cairn_device_list ORDER BY number, hash")?;
+        record.grants = self.column_list("SELECT grant FROM cairn_grants ORDER BY hash")?;
+        record.reports =
+            self.column_list("SELECT latest FROM cairn_reports ORDER BY fingerprint")?;
+        let mut statement = self.conn.prepare(
+            "SELECT d.id, b.number, b.first, b.last, b.previous, b.hash, b.quarantined
+             FROM cairn_batches b JOIN cairn_devices d ON d.dev = b.dev ORDER BY d.id, b.number",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+                r.get::<_, Vec<u8>>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (device, number, first, last, previous, hash, quarantined) = row?;
+            record.batches.push(SyncBatch {
+                device: fixed(device)?,
+                number: to_u64(number)?,
+                first: to_u64(first)?,
+                last: to_u64(last)?,
+                previous: fixed(previous)?,
+                hash: fixed(hash)?,
+                quarantined: quarantined != 0,
+            });
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT d.id, s.number, s.sealed, s.transactions FROM cairn_sent s
+             JOIN cairn_devices d ON d.dev = s.dev WHERE s.stored = 0 ORDER BY d.id, s.number",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (device, number, sealed, transactions) = row?;
+            record.sent.push(SyncSent {
+                device: fixed(device)?,
+                number: to_u64(number)?,
+                sealed,
+                transactions: to_u64(transactions)?,
+            });
+        }
+        let mut statement = self
+            .conn
+            .prepare("SELECT header, counted FROM cairn_snapshots ORDER BY id")?;
+        record.snapshots = statement
+            .query_map([], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)? != 0))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(record)
+    }
+
+    /// This device's own device ids: every id it writes or wrote under (`cairn_devices.own`),
+    /// in increasing order of their bytes.
+    ///
+    /// **Unstable**: for the sync host. It may change or go in any version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when SQLite fails.
+    pub fn own_device_ids(&self) -> Result<Vec<DeviceId>> {
+        let mut ids = self
+            .column_list("SELECT id FROM cairn_devices WHERE own = 1 AND local = 0")?
+            .into_iter()
+            .map(fixed)
+            .collect::<Result<Vec<DeviceId>>>()?;
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    /// The own ids this device left because another copy of the database may also use them
+    /// (`spec/storage.md` section 4.5): their transactions are that copy's to send or move.
+    ///
+    /// **Unstable**: for the sync host. It may change or go in any version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when SQLite fails.
+    pub fn left_device_ids(&self) -> Result<Vec<DeviceId>> {
+        self.column_list("SELECT id FROM cairn_devices WHERE own = 1 AND capped = 1 ORDER BY id")?
+            .into_iter()
+            .map(fixed)
+            .collect()
+    }
+
+    /// What this device's reports tell the others of what the core holds (`spec/sync.md`
+    /// section 8.1): how many transactions it has quarantined, how many of them for
+    /// `schemaMismatch`, and the device ids whose transactions it refuses with `writeIdReused`.
+    ///
+    /// **Unstable**: for the sync host. It may change or go in any version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when SQLite fails.
+    pub fn quarantine_counts(&self) -> Result<(u64, u64, Vec<DeviceId>)> {
+        let (all, mismatch): (i64, i64) = self.conn.query_row(
+            "SELECT count(*), count(*) FILTER (WHERE reason = 'schemaMismatch') FROM cairn_quarantine",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let refused = self
+            .column_list("SELECT id FROM cairn_devices WHERE refused = 1 ORDER BY id")?
+            .into_iter()
+            .map(fixed)
+            .collect::<Result<Vec<DeviceId>>>()?;
+        Ok((to_u64(all)?, to_u64(mismatch)?, refused))
+    }
+
+    /// Writes this device's next transactions under `id` from now on: as
+    /// [`SyncChange::TakeDeviceId`] with nothing moved, alone.
+    ///
+    /// **Unstable**: for the sync host. It may change or go in any version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write_sync`].
+    pub fn take_device_id(&mut self, id: DeviceId) -> Result<()> {
+        self.write_sync(&[SyncChange::TakeDeviceId {
+            id,
+            from: &[],
+            offset: 0,
+        }])
+    }
+
+    /// The SQLite transaction of [`Database::write_sync`], with the take `plan` prepared.
+    fn write_sync_in(
+        &self,
+        changes: &[SyncChange<'_>],
+        plan: Option<&super::take_id::TakePlan>,
+    ) -> Result<Option<super::take_id::Taken>> {
+        let tx = SqlTransaction::begin(&self.conn)?;
+        let mut taken = None;
+        let mut take_count = 0;
+        for change in changes {
+            if let SyncChange::TakeDeviceId { .. } = change {
+                take_count += 1;
+                if take_count > 1 {
+                    return err(ErrorKind::InvalidValue, "one id taken in one call");
+                }
+                if let Some(plan) = plan {
+                    taken = Some(self.take_id_in(plan)?);
+                }
+            } else {
+                self.write_sync_change(change)?;
+            }
+        }
+        tx.commit()?;
+        Ok(taken)
+    }
+
+    pub(super) fn write_sync_change(&self, change: &SyncChange<'_>) -> Result<()> {
+        let conn = &self.conn;
+        match change {
+            SyncChange::Meta(name, Some(value)) => set_meta(conn, name.name(), value)?,
+            SyncChange::Meta(name, None) => {
+                conn.execute("DELETE FROM cairn_meta WHERE name = ?1", [name.name()])?;
+            }
+            SyncChange::Entry {
+                hash,
+                number,
+                kind,
+                signer,
+                entry,
+            } => {
+                conn.execute(
+                    "INSERT OR REPLACE INTO cairn_device_list (hash, number, kind, signer, entry)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        hash.as_slice(),
+                        write_number_to_i64(*number)?,
+                        write_number_to_i64(*kind)?,
+                        signer.as_slice(),
+                        entry
+                    ],
+                )?;
+            }
+            SyncChange::ForgetEntries(hashes) => {
+                for hash in *hashes {
+                    conn.execute(
+                        "DELETE FROM cairn_device_list WHERE hash = ?1",
+                        [hash.as_slice()],
+                    )?;
+                }
+            }
+            SyncChange::Grant(grant) => {
+                use sha2::Digest;
+                let hash = sha2::Sha256::digest(grant);
+                conn.execute(
+                    "INSERT OR IGNORE INTO cairn_grants (hash, grant) VALUES (?1, ?2)",
+                    params![hash.as_slice(), grant],
+                )?;
+            }
+            SyncChange::Batch(_)
+            | SyncChange::ForgetBatches { .. }
+            | SyncChange::Proof { .. }
+            | SyncChange::Sent(_)
+            | SyncChange::Stored { .. }
+            | SyncChange::ForgetSent { .. } => self.write_batch_change(change)?,
+            SyncChange::Report {
+                fingerprint,
+                report,
+            } => {
+                conn.execute(
+                    "INSERT INTO cairn_reports (fingerprint, latest) VALUES (?1, ?2)
+                     ON CONFLICT (fingerprint) DO UPDATE SET latest = excluded.latest",
+                    params![fingerprint.as_slice(), report],
+                )?;
+            }
+            SyncChange::TakeDeviceId { .. } => {}
+            SyncChange::Snapshots(headers) => {
+                conn.execute("DELETE FROM cairn_snapshots", [])?;
+                for (id, header, counted) in *headers {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO cairn_snapshots (id, header, counted) VALUES (?1, ?2, ?3)",
+                        params![id.as_slice(), header, i64::from(*counted)],
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The changes to the batch tables: `cairn_batches`, `cairn_batch_proofs`, `cairn_sent`.
+    fn write_batch_change(&self, change: &SyncChange<'_>) -> Result<()> {
+        let conn = &self.conn;
+        match change {
+            SyncChange::Batch(batch) => {
+                let dev = self.dev_of(&batch.device)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO cairn_batches
+                       (dev, number, first, last, previous, hash, quarantined)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        dev,
+                        write_number_to_i64(batch.number)?,
+                        write_number_to_i64(batch.first)?,
+                        write_number_to_i64(batch.last)?,
+                        batch.previous.as_slice(),
+                        batch.hash.as_slice(),
+                        i64::from(batch.quarantined)
+                    ],
+                )?;
+            }
+            SyncChange::ForgetBatches { device, from } => {
+                let dev = self.dev_of(device)?;
+                conn.execute(
+                    "DELETE FROM cairn_batches WHERE dev = ?1 AND number >= ?2",
+                    params![dev, write_number_to_i64(*from)?],
+                )?;
+            }
+            SyncChange::Proof {
+                device,
+                number,
+                batch,
+            } => {
+                let dev = self.dev_of(device)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO cairn_batch_proofs (dev, number, batch) VALUES (?1, ?2, ?3)",
+                    params![dev, write_number_to_i64(*number)?, batch],
+                )?;
+            }
+            SyncChange::Sent(sent) => {
+                let dev = self.dev_of(&sent.device)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO cairn_sent (dev, number, sealed, transactions, stored)
+                     VALUES (?1, ?2, ?3, ?4, 0)",
+                    params![
+                        dev,
+                        write_number_to_i64(sent.number)?,
+                        sent.sealed,
+                        write_number_to_i64(sent.transactions)?
+                    ],
+                )?;
+            }
+            SyncChange::Stored { device, number } => {
+                let dev = self.dev_of(device)?;
+                conn.execute(
+                    "DELETE FROM cairn_sent WHERE dev = ?1 AND number = ?2",
+                    params![dev, write_number_to_i64(*number)?],
+                )?;
+            }
+            SyncChange::ForgetSent { device, from } => {
+                let dev = self.dev_of(device)?;
+                conn.execute(
+                    "DELETE FROM cairn_sent WHERE dev = ?1 AND number >= ?2",
+                    params![dev, write_number_to_i64(*from)?],
+                )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The `dev` of device id `id`, added as another device's if the log does not know it.
+    fn dev_of(&self, id: &DeviceId) -> Result<i64> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO cairn_devices (id, held) VALUES (?1, 0)",
+            [id.to_vec()],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT dev FROM cairn_devices WHERE id = ?1",
+            [id.to_vec()],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn column_list(&self, sql: &str) -> Result<Vec<Vec<u8>>> {
+        let mut statement = self.conn.prepare(sql)?;
+        Ok(statement
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// `bytes` as an array of `N`, or `storage` when another length is kept.
+fn fixed<const N: usize>(bytes: Vec<u8>) -> Result<[u8; N]> {
+    bytes.try_into().map_err(|_| {
+        Error::new(
+            ErrorKind::Storage,
+            "a sync row holds bytes of the wrong length",
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_platform::TestPlatform;
+    use crate::{Location, Schema};
+
+    fn open() -> Database {
+        open_as(7)
+    }
+
+    fn open_as(seed: u64) -> Database {
+        let schema = Schema::from_json(&serde_json::json!({
+            "version": 1,
+            "collections": { "items": { "primaryKey": "id", "fields": { "id": { "type": "string" } } } }
+        }))
+        .unwrap();
+        Database::open(
+            Location::Memory,
+            "t",
+            &[schema],
+            Box::new(TestPlatform::new(1, seed)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn what_sync_writes_is_read_back() {
+        let mut db = open();
+        let own = db.device_id();
+        let other = [5; 16];
+        let batch = SyncBatch {
+            device: other,
+            number: 2,
+            first: 3,
+            last: 4,
+            previous: [1; 32],
+            hash: [2; 32],
+            quarantined: true,
+        };
+        let sent = SyncSent {
+            device: own,
+            number: 1,
+            sealed: vec![9, 9],
+            transactions: 2,
+        };
+        db.write_sync(&[
+            SyncChange::Meta(SyncMeta::SyncId, Some(&[3; 16])),
+            SyncChange::Entry {
+                hash: [7; 32],
+                number: 2,
+                kind: 2,
+                signer: [8; 32],
+                entry: b"second",
+            },
+            SyncChange::Entry {
+                hash: [9; 32],
+                number: 1,
+                kind: 1,
+                signer: [8; 32],
+                entry: b"first",
+            },
+            SyncChange::Grant(b"grant"),
+            SyncChange::Grant(b"grant"),
+            SyncChange::Batch(&batch),
+            SyncChange::Sent(&sent),
+            SyncChange::Report {
+                fingerprint: [4; 32],
+                report: b"old",
+            },
+            SyncChange::Report {
+                fingerprint: [4; 32],
+                report: b"new",
+            },
+            SyncChange::Snapshots(&[([1; 16], b"header".to_vec(), true)]),
+        ])
+        .unwrap();
+        let record = db.read_sync().unwrap();
+        assert_eq!(record.meta(SyncMeta::SyncId), Some(&[3; 16][..]));
+        assert_eq!(record.entries, [b"first".to_vec(), b"second".to_vec()]);
+        assert_eq!(record.grants, [b"grant".to_vec()]);
+        assert_eq!(record.batches, [batch]);
+        assert_eq!(record.sent, [sent]);
+        assert_eq!(record.reports, [b"new".to_vec()]);
+        assert_eq!(record.snapshots, [(b"header".to_vec(), true)]);
+        // The other device's id is not this device's.
+        assert_eq!(db.own_device_ids().unwrap(), [own]);
+
+        db.write_sync(&[
+            SyncChange::Meta(SyncMeta::SyncId, None),
+            SyncChange::ForgetEntries(&[[7; 32]]),
+            SyncChange::Stored {
+                device: own,
+                number: 1,
+            },
+            SyncChange::ForgetBatches {
+                device: other,
+                from: 2,
+            },
+            SyncChange::Snapshots(&[]),
+        ])
+        .unwrap();
+        let record = db.read_sync().unwrap();
+        assert_eq!(record.meta(SyncMeta::SyncId), None);
+        assert_eq!(record.entries, [b"first".to_vec()]);
+        assert!(record.batches.is_empty() && record.sent.is_empty() && record.snapshots.is_empty());
+    }
+
+    #[test]
+    fn a_taken_device_id_is_written_under_and_kept_as_own() {
+        let mut db = open();
+        let first = db.device_id();
+        let id = [0xab; 16];
+        db.take_device_id(id).unwrap();
+        assert_eq!(db.device_id(), id);
+        db.write(|tx| {
+            tx.insert(
+                "items",
+                &std::collections::BTreeMap::from([("id".to_owned(), crate::Value::from("a"))]),
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(db.version_vector().unwrap().get(&id), Some(&1));
+        let mut own = vec![first, id];
+        own.sort_unstable();
+        assert_eq!(db.own_device_ids().unwrap(), own);
+        // Again: nothing changes. The first id: refused, its numbers may be used.
+        db.take_device_id(id).unwrap();
+        let refused = db.take_device_id(first).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidValue);
+    }
+
+    fn insert(db: &mut Database, keys: &[&str]) {
+        db.write(|tx| {
+            for key in keys {
+                tx.insert(
+                    "items",
+                    &std::collections::BTreeMap::from([(
+                        "id".to_owned(),
+                        crate::Value::from(*key),
+                    )]),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn keys(db: &Database) -> Vec<bool> {
+        ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|key| db.get("items", key).unwrap().is_some())
+            .collect()
+    }
+
+    #[test]
+    fn a_taken_id_moves_the_unsent_transactions_of_the_ids_given() {
+        let mut db = open();
+        let first = db.device_id();
+        // Under the first id: a (sent, say), then b and c, in one transaction, never sent.
+        insert(&mut db, &["a"]);
+        insert(&mut db, &["b", "c"]);
+        // Under an id no keys own: d.
+        let orphan = [0x0d; 16];
+        db.take_device_id(orphan).unwrap();
+        insert(&mut db, &["d"]);
+        let new = [0xab; 16];
+        db.write_sync(&[SyncChange::TakeDeviceId {
+            id: new,
+            from: &[(first, 1), (orphan, 0)],
+            offset: 7,
+        }])
+        .unwrap();
+        assert_eq!(db.device_id(), new);
+        let vector = db.version_vector().unwrap();
+        assert_eq!(vector.get(&first), Some(&1));
+        assert_eq!(vector.get(&orphan), None);
+        assert_eq!(vector.get(&new), Some(&3));
+        db.check_derived_tables().unwrap();
+        // The moved transactions read as new ones of the new id, which saw the write that
+        // stays; a device that takes the log in holds the same records.
+        let mut other = open_as(8);
+        let report = other
+            .apply(
+                &db.entries_since(&std::collections::BTreeMap::new())
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!((report.applied, report.held_back), (3, 0));
+        assert_eq!(keys(&other), keys(&db));
+        assert_eq!(keys(&db), [true, true, true, true, false]);
+        // Writes go on under the new id.
+        insert(&mut db, &["e"]);
+        assert_eq!(db.version_vector().unwrap().get(&new), Some(&4));
+        // An id that is not this device's own moves nothing.
+        let foreign = other.device_id();
+        let refused = db
+            .write_sync(&[SyncChange::TakeDeviceId {
+                id: [0xcd; 16],
+                from: &[(foreign, 0)],
+                offset: 7,
+            }])
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidValue);
+        assert_eq!(db.device_id(), new);
+    }
+
+    #[test]
+    fn transactions_of_a_sealed_batch_do_not_move() {
+        let mut db = open();
+        let first = db.device_id();
+        insert(&mut db, &["a"]);
+        insert(&mut db, &["b"]);
+        db.write_sync(&[SyncChange::Batch(&SyncBatch {
+            device: first,
+            number: 1,
+            first: 1,
+            last: 2,
+            previous: [0; 32],
+            hash: [1; 32],
+            quarantined: false,
+        })])
+        .unwrap();
+        // Write 2 was sealed: whoever holds batch 1 holds it, under this id.
+        let refused = db
+            .write_sync(&[SyncChange::TakeDeviceId {
+                id: [0xab; 16],
+                from: &[(first, 1)],
+                offset: 7,
+            }])
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidValue);
+        assert_eq!(db.device_id(), first);
+        assert_eq!(db.version_vector().unwrap().get(&first), Some(&2));
+        // Above what was sealed, they move.
+        insert(&mut db, &["c"]);
+        db.write_sync(&[SyncChange::TakeDeviceId {
+            id: [0xab; 16],
+            from: &[(first, 2)],
+            offset: 7,
+        }])
+        .unwrap();
+        assert_eq!(db.version_vector().unwrap().get(&[0xab; 16]), Some(&1));
+    }
+}

@@ -318,6 +318,11 @@ impl KeyStore for MemoryStore {
             .insert(identifier.to_vec(), *key.as_bytes());
         Ok(())
     }
+
+    fn remove(&self, identifier: &[u8]) -> cairndb::Result<()> {
+        self.0.lock().unwrap().remove(identifier);
+        Ok(())
+    }
 }
 
 #[test]

@@ -335,15 +335,7 @@ impl Database {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         settings.apply(&conn)?;
         check_held_versions(&conn, &chain)?;
-        let dev = meta_i64(&conn, "device")?;
-        let (device, held): (Vec<u8>, i64) = conn.query_row(
-            "SELECT id, held FROM cairn_devices WHERE dev = ?1",
-            [dev],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let device: DeviceId = device
-            .try_into()
-            .map_err(|_| Error::new(ErrorKind::Storage, "a device id that is not 16 bytes"))?;
+        let (dev, device, held) = current_device(&conn)?;
         let local = LocalDevice::load(&conn)?;
         let mut db = Self {
             conn,
@@ -352,7 +344,7 @@ impl Database {
             version: 0,
             device,
             device_row: dev,
-            held: to_u64(held)?,
+            held,
             clock: (0, 0),
             rules,
             rule_failures: RefCell::new(Vec::new()),
@@ -369,6 +361,8 @@ impl Database {
             durability: settings.durability,
             key_generator,
             staged_imports: crate::import::StagedImports::default(),
+            #[cfg(feature = "sync")]
+            take_unsettled: false,
             #[cfg(test)]
             local_edits: std::cell::Cell::new(0),
             #[cfg(test)]
@@ -516,7 +510,7 @@ pub(super) fn create(conn: &Connection, name: &str, platform: &dyn Platform) -> 
     let tx = SqlTransaction::begin(conn)?;
     conn.execute_batch(CREATE_TABLES)?;
     conn.execute(
-        "INSERT INTO cairn_devices (dev, id, held) VALUES (1, ?1, 0)",
+        "INSERT INTO cairn_devices (dev, id, held, own) VALUES (1, ?1, 0, 1)",
         [device.to_vec()],
     )?;
     set_meta(conn, "format", storage::FORMAT)?;
@@ -562,4 +556,18 @@ pub(super) fn check_held_versions(conn: &Connection, chain: &Chain) -> Result<()
         }
     }
     Ok(())
+}
+
+/// The device's current id, as its `dev` row, its 16 bytes and its write number.
+fn current_device(conn: &Connection) -> Result<(i64, DeviceId, u64)> {
+    let dev = meta_i64(conn, "device")?;
+    let (device, held): (Vec<u8>, i64) = conn.query_row(
+        "SELECT id, held FROM cairn_devices WHERE dev = ?1",
+        [dev],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let device: DeviceId = device
+        .try_into()
+        .map_err(|_| Error::new(ErrorKind::Storage, "a device id that is not 16 bytes"))?;
+    Ok((dev, device, to_u64(held)?))
 }

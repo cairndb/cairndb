@@ -50,7 +50,12 @@ pub trait Platform: Send {
     /// recorded `number`. A missing record does not hold `expected`.
     ///
     /// The core calls it before each local transaction commits, with `expected` the write number
-    /// the device had before the transaction.
+    /// the device had before the transaction. In a database that syncs, the number recorded is
+    /// the write number plus the batch numbers claimed under the id (`spec/storage.md` section
+    /// 15.1), and the core also calls it to claim a batch, moving the record by one: a platform
+    /// that keeps the number with something of its own, such as a forwarded write, compares it
+    /// with that sum ([`Database::recorded_number`](crate::Database::recorded_number)), not with
+    /// the write number alone.
     ///
     /// # Errors
     ///

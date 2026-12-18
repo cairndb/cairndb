@@ -11,7 +11,7 @@ Phase 2 syncs a database between one person's devices through a relay that sees 
 What the earlier decisions give:
 
 - **The log is the source of truth.** Each transaction has a canonical encoding and a digest; a device takes in a transaction only without gaps and only when it holds everything the transaction saw; held-back transactions are dropped and fetched again later ([storage.md section 5.5](../spec/storage.md#55-taking-in-a-transaction-from-another-device)).
-- **Each device numbers its writes without holes** and keeps the highest number outside the database file, so a copy takes a new device id ([storage.md section 4.5](../spec/storage.md#45-a-copied-or-restored-database)). Batch numbers are recorded the same way ([ADR 0011](0011-encryption.md) decision 1.2).
+- **Each device numbers its writes without holes** and keeps the highest number outside the database file, so a copy takes a new device id ([storage.md section 4.5](../spec/storage.md#45-a-copied-or-restored-database)). Batch numbers are recorded the same way, claimed with a compare-and-set before each batch is sent, and the report sequence with them ([ADR 0011](0011-encryption.md) decision 1.2 and its amendment of 2026-12-18).
 - **Nothing is removed from the log until the sync protocol says when it is safe** ([ADR 0009](0009-format-1-keeps-the-whole-log.md)).
 - **CairnDB is a library.** It returns data and helpers; the app decides what to show and when. Trade-offs are options of the app, with defaults; only safety floors are fixed.
 - **The relay is open-source software that anyone can run.** The project's own public relay serves demos only; real apps run the relay themselves or have someone run it for them.

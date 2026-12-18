@@ -65,6 +65,14 @@ pub enum ErrorKind {
     /// The key file, or an object, names an encryption suite this version of CairnDB does not
     /// know (`spec/encryption.md` section 12).
     UnsupportedSuite,
+    /// The app asks to join a database that syncs with a database that holds data
+    /// (`spec/sync.md` section 7.3).
+    DatabaseNotEmpty,
+    /// A sync step needs this device to be current, and it was removed (`spec/sync.md` section
+    /// 15).
+    DeviceRemoved,
+    /// A pairing did not finish (`spec/sync.md` section 9.3); the message says why.
+    PairingFailed,
 }
 
 impl ErrorKind {
@@ -96,6 +104,9 @@ impl ErrorKind {
         Self::WrongKey,
         Self::KeyUnavailable,
         Self::UnsupportedSuite,
+        Self::DatabaseNotEmpty,
+        Self::DeviceRemoved,
+        Self::PairingFailed,
     ];
 
     /// The error's name as the spec writes it, such as `invalidValue`.
@@ -126,6 +137,9 @@ impl ErrorKind {
             Self::WrongKey => "wrongKey",
             Self::KeyUnavailable => "keyUnavailable",
             Self::UnsupportedSuite => "unsupportedSuite",
+            Self::DatabaseNotEmpty => "databaseNotEmpty",
+            Self::DeviceRemoved => "deviceRemoved",
+            Self::PairingFailed => "pairingFailed",
         }
     }
 
@@ -198,6 +212,15 @@ impl ErrorKind {
             }
             Self::UnsupportedSuite => {
                 "Update the app to a version of CairnDB that knows this encryption suite."
+            }
+            Self::DatabaseNotEmpty => {
+                "Join with a new, empty database: one that holds data cannot join a database that syncs."
+            }
+            Self::DeviceRemoved => {
+                "This device was removed from the database: reset with the recovery words to keep it, or pair it again with a new, empty database."
+            }
+            Self::PairingFailed => {
+                "Start the pairing again with a new code; the message says why this one failed."
             }
         }
     }
@@ -334,9 +357,12 @@ mod tests {
             ErrorKind::WrongKey => 21,
             ErrorKind::KeyUnavailable => 22,
             ErrorKind::UnsupportedSuite => 23,
+            ErrorKind::DatabaseNotEmpty => 24,
+            ErrorKind::DeviceRemoved => 25,
+            ErrorKind::PairingFailed => 26,
         };
         let places: Vec<usize> = ErrorKind::ALL.iter().map(|k| place(*k)).collect();
-        assert_eq!(places, (0..24).collect::<Vec<_>>());
+        assert_eq!(places, (0..27).collect::<Vec<_>>());
     }
 
     #[test]

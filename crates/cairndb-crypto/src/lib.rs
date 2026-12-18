@@ -5,11 +5,11 @@
 //! labels of signatures and hashes, the committed seal, fingerprints, padding and the kind
 //! bytes), the key file, its slots and the passphrase slot's Argon2id (5.1, 5.2), sealed pages
 //! and WAL frames (5.3, 5.4), the recovery root and its words (6), a device's or the identity's
-//! keys (6.2), hybrid signatures (7), grants (8), the MAC of a scanned pairing code's slots
-//! (`spec/sync.md` section 9.1) and the MAC of a relay's admission token (10.3). Random bytes
-//! come from a [`RandomSource`] the caller gives: the operating system's generator
-//! (`OsRandom`, feature `os-random`), never an app's platform; the crate draws from no
-//! generator the caller did not give.
+//! keys (6.2), hybrid signatures (7), grants (8), an attachment's stream (10), the MAC of a
+//! scanned pairing code's slots (`spec/sync.md` section 9.1) and the MAC of a relay's admission
+//! token (10.3). Random bytes come from a [`RandomSource`] the caller gives: the operating
+//! system's generator (`OsRandom`, feature `os-random`), never an app's platform; the crate
+//! draws from no generator the caller did not give.
 //!
 //! ```
 //! use cairndb_crypto::{DeriveLabel, Key, RandomSource, derive, open, seal};
@@ -51,6 +51,7 @@ mod random;
 mod recovery;
 mod seal;
 mod signature;
+mod stream;
 
 pub use admission::{admission_mac, verify_admission_mac};
 pub use at_rest::{PAGE_RESERVED_BYTES, PageKey, WAL_FRAME_HEADER_LENGTH};
@@ -81,3 +82,4 @@ pub use random::RandomSource;
 pub use recovery::{RecoveryRoot, RecoveryWords, WordCount};
 pub use seal::{NONCE_LENGTH, SEAL_OVERHEAD, open, open_key, seal};
 pub use signature::SIGNATURE_LENGTH;
+pub use stream::{STREAM_CHUNK_LENGTH, STREAM_HEADER_LENGTH, decrypt_stream, encrypt_stream};

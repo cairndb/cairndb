@@ -207,7 +207,7 @@ fn other_encodings_are_refused() {
             "addedBy of 31 bytes",
         ),
         (
-            map(vec![(10, Item::Unsigned(6))]),
+            map(vec![(10, Item::Unsigned(7))]),
             "an unknown reason for new keys",
         ),
         (map(vec![(10, Item::Unsigned(0))]), "reason 0"),

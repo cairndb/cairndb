@@ -32,7 +32,7 @@ mod status;
 mod tests;
 
 pub use codes::{ErrorCode, Handling};
-pub use connection::{Connection, ConnectionState};
+pub use connection::{Connection, ConnectionState, SessionToken};
 pub use database::{DatabaseSync, Joining, NewDatabase, Stored};
 pub use events::{
     Action, ContentKey, Event, Failed, FrontierBatch, KeptHeader, NewKeysReason, QuarantineReason,

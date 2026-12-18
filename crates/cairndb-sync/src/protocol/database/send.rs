@@ -46,8 +46,9 @@ pub(super) struct OwnBatch {
     transactions: usize,
     /// The signed batch's hash, when known.
     hash: Option<Hash>,
-    /// The hash of the batch before it under the same id, when known (zeros for batch 1).
-    previous: Option<Hash>,
+    /// The batch before it under the same id, when known: its hash (zeros for batch 1) and
+    /// its last write number (0 for batch 1).
+    previous: Option<(Hash, u64)>,
 }
 
 impl OwnBatch {
@@ -57,7 +58,7 @@ impl OwnBatch {
         object: Vec<u8>,
         transactions: usize,
         hash: Option<Hash>,
-        previous: Option<Hash>,
+        previous: Option<(Hash, u64)>,
     ) -> Self {
         Self {
             device_id,
@@ -70,6 +71,11 @@ impl OwnBatch {
     }
 
     pub(super) fn previous(&self) -> Option<Hash> {
+        self.previous.map(|(hash, _)| hash)
+    }
+
+    /// The batch before it: its hash and last write number, when known.
+    pub(super) fn before(&self) -> Option<(Hash, u64)> {
         self.previous
     }
 
@@ -226,7 +232,7 @@ impl DatabaseSync {
                 object,
                 count,
                 Some(next.hash),
-                Some(chain.hash),
+                Some((chain.hash, chain.last_write)),
             ));
         };
         // The groups kept go back first, in their order, before those not tried.
@@ -527,7 +533,7 @@ impl DatabaseSync {
             .unacked
             .iter()
             .find(|b| b.device_id == device_id && b.number == number)
-            .and_then(OwnBatch::previous);
+            .and_then(OwnBatch::before);
         self.unacked
             .retain(|b| !(b.device_id == device_id && b.number >= number));
         self.blocked.remove(&device_id);
@@ -540,9 +546,12 @@ impl DatabaseSync {
             .get(&device_id)
             .copied()
             .unwrap_or_else(|| OwnChain::new(device_id));
-        if let Some(previous) = previous {
+        // The chain goes back whole: number, hash and last write, as the file keeps it after
+        // the batches are forgotten, so a restart finds the same chain.
+        if let Some((hash, last_write)) = previous {
             chain.number = number - 1;
-            chain.hash = previous;
+            chain.hash = hash;
+            chain.last_write = last_write;
             self.chains.insert(device_id, chain);
         }
         out.push(Action::OwnBatchesDropped {

@@ -242,6 +242,7 @@ fn reason_code(reason: NewKeysReason) -> u64 {
         NewKeysReason::Equivocation => 3,
         NewKeysReason::KeysRefused => 4,
         NewKeysReason::Late => 5,
+        NewKeysReason::IdNotOwned => 6,
     }
 }
 
@@ -252,6 +253,7 @@ fn reason_of(code: u64) -> Result<NewKeysReason, Error> {
         3 => NewKeysReason::Equivocation,
         4 => NewKeysReason::KeysRefused,
         5 => NewKeysReason::Late,
+        6 => NewKeysReason::IdNotOwned,
         _ => return Err(Error::Malformed),
     })
 }

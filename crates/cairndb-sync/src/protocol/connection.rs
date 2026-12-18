@@ -21,6 +21,9 @@ use super::pairing::{
     Replied,
 };
 use super::status::{State as StatusState, Status};
+use subtle::ConstantTimeEq as _;
+use zeroize::Zeroizing;
+
 use crate::SendError;
 use crate::device_list::{Fingerprint, SyncId};
 
@@ -95,6 +98,42 @@ pub struct Connection {
     last_sent: u64,
     last_received: u64,
     next_heads_at: u64,
+    /// The session token of each database's last login, for its blob requests (4.1).
+    tokens: BTreeMap<SyncId, SessionToken>,
+}
+
+/// A database's session token, which blob requests carry (`spec/sync.md` section 4.1). Its
+/// bytes are wiped from memory when it is dropped, compared in constant time, and never shown
+/// by `Debug`.
+#[derive(Clone)]
+pub struct SessionToken(Zeroizing<[u8; 32]>);
+
+impl SessionToken {
+    /// A token of these bytes.
+    #[must_use]
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// Its bytes, to send.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl PartialEq for SessionToken {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.0.ct_eq(&*other.0))
+    }
+}
+
+impl Eq for SessionToken {}
+
+impl std::fmt::Debug for SessionToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionToken(..)")
+    }
 }
 
 impl Connection {
@@ -132,6 +171,7 @@ impl Connection {
             last_sent: 0,
             last_received: 0,
             next_heads_at: 0,
+            tokens: BTreeMap::new(),
         })
     }
 
@@ -146,6 +186,14 @@ impl Connection {
     #[must_use]
     pub fn database(&self, sync_id: &SyncId) -> Option<&DatabaseSync> {
         self.databases.get(sync_id)
+    }
+
+    /// The session token of a database's last login, which blob requests carry (`spec/sync.md`
+    /// section 4.1). It may have expired; a blob request refused with `unauthenticated` waits
+    /// for the next login.
+    #[must_use]
+    pub fn session_token(&self, sync_id: &SyncId) -> Option<SessionToken> {
+        self.tokens.get(sync_id).cloned()
     }
 
     /// Where the connection is.
@@ -557,6 +605,7 @@ impl Connection {
     /// Stops syncing a database on this connection: it is forgotten, with what waits for it.
     fn drop_database(&mut self, sync_id: &SyncId) {
         self.databases.remove(sync_id);
+        self.tokens.remove(sync_id);
         self.login_queue.retain(|queued| queued != sync_id);
         self.creating.remove(sync_id);
     }
@@ -701,6 +750,11 @@ impl Connection {
                     db.core_state(schema, quarantined, schema_mismatch, refused);
                 }
             }
+            Event::IdNotOwned { sync_id } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.id_not_owned();
+                }
+            }
             event @ (Event::SnapshotMade { .. }
             | Event::SnapshotNotMade { .. }
             | Event::SnapshotLoaded { .. }
@@ -753,6 +807,8 @@ impl Connection {
     }
 
     fn forget_connection(&mut self) {
+        // A token belongs to the session the connection logged in: it goes with it.
+        self.tokens.clear();
         self.requests.clear();
         self.nonce = None;
         self.challenge_asked = false;
@@ -1039,6 +1095,7 @@ impl Connection {
     }
 
     /// A reply to a database's request.
+    #[expect(clippy::too_many_lines, reason = "one arm for each kind of reply")]
     fn reply<R: RandomSource + ?Sized>(
         &mut self,
         sync_id: SyncId,
@@ -1066,10 +1123,13 @@ impl Connection {
                 db.created(out);
                 self.creating.remove(&sync_id);
             }
-            (Requested::Login, Body::LoginResult { results, .. }) => {
+            (Requested::Login, Body::LoginResult { results, token, .. }) => {
                 self.logging_in = None;
                 match results.get(&sync_id) {
-                    Some(0) => db.logged_in(),
+                    Some(0) => {
+                        db.logged_in();
+                        self.tokens.insert(sync_id, SessionToken::new(token));
+                    }
                     Some(&code) => self.login_failed(sync_id, code, &Value::Null, now, random, out),
                     None => self.fail(now, random, out),
                 }

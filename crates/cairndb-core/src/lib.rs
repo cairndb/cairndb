@@ -53,6 +53,8 @@ mod write;
 pub use database::{
     Checkpoint, Database, Durability, FileChange, FileLayer, LayerSettings, Location, OpenOptions,
 };
+#[cfg(feature = "sync")]
+pub use database::{SyncBatch, SyncChange, SyncMeta, SyncRecord, SyncSent};
 pub use error::{Error, ErrorKind, Result};
 pub use export::{EXPORT_FORMAT, ExportOptions};
 pub use import::{DEFAULT_MAX_LINE_BYTES, ImportOptions, ImportReport, MAX_LINE_LIMIT, OnExisting};

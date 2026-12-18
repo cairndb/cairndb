@@ -28,7 +28,10 @@ export type ErrorCode =
   | "databaseClosed"
   | "wrongKey"
   | "keyUnavailable"
-  | "unsupportedSuite";
+  | "unsupportedSuite"
+  | "databaseNotEmpty"
+  | "deviceRemoved"
+  | "pairingFailed";
 
 /** The hint of each error, as the core gives it. */
 export const hints: Record<ErrorCode, string> = {
@@ -70,6 +73,11 @@ export const hints: Record<ErrorCode, string> = {
   keyUnavailable:
     "The key store has no key for this database, or the person cancelled: ask again, or unlock it another way.",
   unsupportedSuite: "Update the app to a version of CairnDB that knows this encryption suite.",
+  databaseNotEmpty:
+    "Join with a new, empty database: one that holds data cannot join a database that syncs.",
+  deviceRemoved:
+    "This device was removed from the database: reset with the recovery words to keep it, or pair it again with a new, empty database.",
+  pairingFailed: "Start the pairing again with a new code; the message says why this one failed.",
 };
 
 /** The section of each error on the documentation's error page. */
@@ -98,4 +106,7 @@ export const docsAnchors: Record<ErrorCode, string> = {
   wrongKey: "errors#wrong-key",
   keyUnavailable: "errors#key-unavailable",
   unsupportedSuite: "errors#unsupported-suite",
+  databaseNotEmpty: "errors#database-not-empty",
+  deviceRemoved: "errors#device-removed",
+  pairingFailed: "errors#pairing-failed",
 };

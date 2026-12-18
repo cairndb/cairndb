@@ -272,6 +272,20 @@ const REMOVE_DEVICE: u64 = 4;
 const ROTATE: u64 = 5;
 const RESET: u64 = 6;
 
+impl Kind {
+    /// The kind's number (section 6.1), as `spec/storage.md` section 15.1 keeps it.
+    #[must_use]
+    pub fn number(&self) -> u64 {
+        match self {
+            Self::Create { .. } => CREATE,
+            Self::AddDevice { .. } => ADD_DEVICE,
+            Self::RemoveDevice { .. } => REMOVE_DEVICE,
+            Self::Rotate(..) => ROTATE,
+            Self::Reset { .. } => RESET,
+        }
+    }
+}
+
 impl Body {
     /// The body's deterministic CBOR: `[syncId, number, parents, signer, kind, …the kind's
     /// fields]`.
