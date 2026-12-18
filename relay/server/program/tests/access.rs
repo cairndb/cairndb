@@ -161,3 +161,61 @@ fn the_hook_sees_the_app_token_of_each_connection() {
     );
     assert!(http(port, &blob).unwrap().starts_with("HTTP/1.1 400"));
 }
+
+/// Opens a WebSocket with these `Cookie` header values, as a browser sends them.
+fn socket_with_cookies(port: u16, cookies: &[&str]) -> Result<(), u16> {
+    let mut asked = format!("ws://127.0.0.1:{port}/v1/sync")
+        .into_client_request()
+        .unwrap();
+    for cookie in cookies {
+        asked
+            .headers_mut()
+            .append("cookie", cookie.parse().unwrap());
+    }
+    match tungstenite::connect(asked) {
+        Ok(_) => Ok(()),
+        Err(tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
+        Err(other) => panic!("{other}"),
+    }
+}
+
+/// A browser's WebSocket cannot send the header: the relay reads the token from the cookie
+/// `cairndb-app-token` instead, and the header wins when both come.
+#[test]
+fn the_hook_sees_the_app_token_from_a_cookie_when_no_header_comes() {
+    let folder = Folder::new("access-cookie");
+    let port = start(&folder.0.join("relay.sqlite3"));
+    assert_eq!(
+        socket_with_cookies(port, &["theme=dark; cairndb-app-token=member"]),
+        Ok(())
+    );
+    assert_eq!(
+        socket_with_cookies(port, &["theme=dark", "cairndb-app-token=owner"]),
+        Ok(())
+    );
+    assert_eq!(
+        socket_with_cookies(port, &["cairndb-app-token=stranger"]),
+        Err(401)
+    );
+    assert_eq!(socket_with_cookies(port, &["other-token=member"]), Err(401));
+    assert_eq!(
+        socket_with_cookies(port, &["cairndb-app-token=member; cairndb-app-token=owner"]),
+        Err(400),
+        "two cookies: neither is chosen"
+    );
+    // The header wins over the cookie.
+    let mut asked = format!("ws://127.0.0.1:{port}/v1/sync")
+        .into_client_request()
+        .unwrap();
+    asked
+        .headers_mut()
+        .append("cairndb-app-token", "stranger".parse().unwrap());
+    asked
+        .headers_mut()
+        .append("cookie", "cairndb-app-token=member".parse().unwrap());
+    let refused = match tungstenite::connect(asked) {
+        Err(tungstenite::Error::Http(response)) => response.status().as_u16(),
+        other => panic!("{:?}", other.is_ok()),
+    };
+    assert_eq!(refused, 401);
+}

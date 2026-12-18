@@ -6,9 +6,11 @@
 //! (the crate's README). Before a request reaches the relay's thread, the program's own limits
 //! apply: connections open at once, overall and per client address (`limits`), requests a
 //! second per address, the memory for bytes in flight, and time limits on reading a request's
-//! headers (10 seconds) and on writing an answer (`write_deadline`, a minute).
+//! headers (10 seconds) and on writing an answer (`write_deadline`, a minute). Requests from
+//! web pages on other origins are let through for the origins the operator lists (`cors`).
 
 mod blobs;
+pub(crate) mod cors;
 mod limits;
 mod socket;
 mod write_deadline;
@@ -64,8 +66,13 @@ struct Shared {
     rates: Rates,
     /// The relay's largest blob, given with `tooLarge`.
     max_blob_bytes: u64,
-    /// The request header that carries the app's token, for the app's access hook.
-    app_token_header: String,
+    /// The cookie that carries the app's token when no header does, for the app's access hook.
+    app_token_cookie: String,
+    /// The relay's own origin, as a browser writes it: without a list, the one page origin
+    /// let in (`cors`).
+    own_origin: Option<String>,
+    /// The web origins whose pages may make requests (`cors`); none: no CORS, no check.
+    allowed_origins: Vec<String>,
 }
 
 /// A connection's places in the connection limits, overall and for its address. When it
@@ -113,7 +120,9 @@ pub async fn serve(
         token_transfers: Arc::new(Addresses::keys(limits::TRANSFERS_PER_TOKEN)),
         rates: Rates::new(),
         max_blob_bytes: config.settings.max_blob_bytes,
-        app_token_header: config.app_token_header.clone(),
+        app_token_cookie: config.app_token_cookie.clone(),
+        own_origin: cors::normalize(&config.settings.origin),
+        allowed_origins: config.allowed_origins.clone(),
     });
     let router = Router::new()
         .route("/v1/health", get(health))
@@ -221,7 +230,21 @@ async fn admit(
         address,
         proxied: from_proxy && shared.client_address_header.is_some(),
     });
-    router.call(request).await
+    let origin = cors::origin(
+        &shared.allowed_origins,
+        shared.own_origin.as_deref(),
+        request.headers(),
+    );
+    if cors::is_preflight(request.method()) && origin != cors::Origin::Unchecked {
+        return Ok(cors::preflight(&origin));
+    }
+    // A page on an origin that is not listed: no blob request and no WebSocket.
+    if origin == cors::Origin::Refused {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+    let mut response = router.call(request).await?;
+    cors::allow(&origin, &mut response);
+    Ok(response)
 }
 
 /// Whether `peer` is a proxy whose client address header is read.
@@ -283,18 +306,40 @@ fn client_address(
 /// The largest app token read from a request.
 const MAX_APP_TOKEN: usize = 8 << 10;
 
-/// The app's token in `headers`, for the app's access hook: the app token header's value as
-/// it came, `None` without one. `malformed` when the header comes more than once or its value
-/// is over 8 KiB, so that a hook never sees a token cut short or one of two chosen for it.
+/// The header that carries the app's token.
+const APP_TOKEN_HEADER: &str = "cairndb-app-token";
+
+/// The app's token in `headers`, for the app's access hook: the `cairndb-app-token` header's
+/// value as it came, or else the value of the app token cookie, as a browser's WebSocket sends
+/// it; `None` without either. `malformed` when the header or the cookie comes more than once or
+/// its value is over 8 KiB, so that a hook never sees a token cut short or one of two chosen
+/// for it.
 fn app_token(shared: &Shared, headers: &HeaderMap) -> Result<Option<Vec<u8>>, ErrorCode> {
-    let mut values = headers.get_all(shared.app_token_header.as_str()).iter();
-    let Some(value) = values.next() else {
-        return Ok(None);
-    };
-    if values.next().is_some() || value.len() > MAX_APP_TOKEN {
-        return Err(ErrorCode::Malformed);
+    let mut values = headers.get_all(APP_TOKEN_HEADER).iter();
+    if let Some(value) = values.next() {
+        if values.next().is_some() || value.len() > MAX_APP_TOKEN {
+            return Err(ErrorCode::Malformed);
+        }
+        return Ok(Some(value.as_bytes().to_vec()));
     }
-    Ok(Some(value.as_bytes().to_vec()))
+    let mut found: Option<&[u8]> = None;
+    for line in headers.get_all(header::COOKIE) {
+        for pair in line.as_bytes().split(|&b| b == b';') {
+            let pair = pair.trim_ascii();
+            let Some(at) = pair.iter().position(|&b| b == b'=') else {
+                continue;
+            };
+            if pair[..at] != *shared.app_token_cookie.as_bytes() {
+                continue;
+            }
+            let value = &pair[at + 1..];
+            if found.is_some() || value.len() > MAX_APP_TOKEN {
+                return Err(ErrorCode::Malformed);
+            }
+            found = Some(value);
+        }
+    }
+    Ok(found.map(<[u8]>::to_vec))
 }
 
 /// Sends `command` to the relay's thread and waits for its answer.

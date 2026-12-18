@@ -1,0 +1,158 @@
+//! The host's status, notices and updates as the JSON the package reads.
+
+use cairndb::sync::{HostUpdate, Notice, PairingError, PairingUpdate, State, Status};
+use cairndb_sync::protocol::{ErrorCode, QuarantineReason};
+use serde_json::{Value as JsonValue, json};
+use wasm_bindgen::prelude::*;
+
+use super::transport::hex;
+use crate::errors::JsResult;
+
+pub(super) fn to_js(value: &JsonValue) -> JsResult<JsValue> {
+    js_sys::JSON::parse(&value.to_string())
+}
+
+fn state_name(state: State) -> &'static str {
+    match state {
+        State::Off => "off",
+        State::Joining => "joining",
+        State::Connecting => "connecting",
+        State::Syncing => "syncing",
+        State::UpToDate => "upToDate",
+        State::Waiting => "waiting",
+        State::Stopped => "stopped",
+        _ => "unknown",
+    }
+}
+
+/// The status as the package gives it: names as `spec/sync.md` section 15 writes them, ids
+/// and fingerprints in hex, times in milliseconds since the Unix epoch.
+pub(super) fn status_json(status: &Status) -> JsonValue {
+    json!({
+        "state": state_name(status.state),
+        "pendingUp": status.pending_up,
+        "pendingDown": status.pending_down,
+        "pendingEntries": status.pending_entries,
+        "identityNeeded": status.identity_needed,
+        "leaving": status.leaving,
+        "snapshot": status.snapshot.map(|id| hex(&id)),
+        "waitingFor": {
+            "transactions": status.waiting_for.transactions,
+            "deviceIds": status.waiting_for.device_ids.iter().map(|id| hex(id)).collect::<Vec<_>>(),
+        },
+        "lastExchange": status.last_exchange,
+        "error": status.error.as_ref().map(|e| json!({
+            "name": e.name,
+            "relayCode": e.code.map(ErrorCode::name),
+            "retryAt": e.retry_at,
+        })),
+        "notices": status.notices.iter().map(notice_json).collect::<Vec<_>>(),
+        "devices": status.devices.iter().map(|d| json!({
+            "fingerprint": hex(&d.fingerprint),
+            "deviceIds": d.device_ids.iter().map(|id| hex(id)).collect::<Vec<_>>(),
+            "thisDevice": d.this_device,
+            "current": d.current,
+            "added": d.added.iter().map(|f| hex(f)).collect::<Vec<_>>(),
+            "removedAt": d.removed_at,
+            "reportTime": d.report_time,
+            "reportSchema": d.report_schema,
+            "earlierKeysOfThisDevice": d.earlier_keys_of_this_device,
+            "blocksCompaction": d.blocks_compaction,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn notice_json(notice: &Notice) -> JsonValue {
+    match notice {
+        Notice::DeviceRemoved => json!({ "kind": "deviceRemoved" }),
+        Notice::NeedsReset => json!({ "kind": "needsReset" }),
+        Notice::ResetAdvised => json!({ "kind": "resetAdvised" }),
+        Notice::Reinstated => json!({ "kind": "reinstated" }),
+        Notice::ResetNotMade { reason } => json!({ "kind": "resetNotMade", "reason": reason }),
+        Notice::BatchConflict { device_id, number } => {
+            json!({ "kind": "batchConflict", "deviceId": hex(device_id), "number": number })
+        }
+        Notice::Equivocation { device_id, number } => {
+            json!({ "kind": "equivocation", "deviceId": hex(device_id), "number": number })
+        }
+        Notice::ForkSuspected { device } => {
+            json!({ "kind": "forkSuspected", "device": hex(device) })
+        }
+        Notice::RelayFault { device_id, number } => {
+            json!({ "kind": "relayFault", "deviceId": hex(device_id), "number": number })
+        }
+        Notice::BatchRefused {
+            device_id,
+            number,
+            error,
+        } => json!({
+            "kind": "batchRefused", "deviceId": hex(device_id), "number": number, "error": error,
+        }),
+        Notice::Quarantined {
+            transactions,
+            reason,
+        } => json!({
+            "kind": "quarantined",
+            "transactions": transactions,
+            "reason": match reason {
+                QuarantineReason::Removed => "removed",
+                QuarantineReason::Late => "late",
+                _ => "unknown",
+            },
+        }),
+        Notice::InvalidEntry { hash, error } => json!({
+            "kind": "invalidEntry", "hash": hash.map(|h| hex(&h)), "error": error,
+        }),
+        Notice::UnsupportedVersion => json!({ "kind": "unsupportedVersion" }),
+        Notice::SnapshotNotTaken {
+            snapshot_id,
+            reason,
+        } => json!({
+            "kind": "snapshotNotTaken", "snapshot": hex(snapshot_id), "reason": reason,
+        }),
+        _ => json!({ "kind": "unknown" }),
+    }
+}
+
+fn pairing_error_json(error: PairingError) -> JsonValue {
+    json!({ "code": error.name(), "reason": error.reason() })
+}
+
+/// An update for the app, as `{ kind, ... }`.
+pub(super) fn update_json(update: &HostUpdate) -> JsonValue {
+    match update {
+        HostUpdate::Pairing { pairing, update } => {
+            let mut value = match update {
+                PairingUpdate::AsksToJoin {
+                    fingerprint,
+                    comparison,
+                } => json!({
+                    "kind": "asksToJoin", "fingerprint": hex(fingerprint), "comparison": comparison,
+                }),
+                PairingUpdate::Compare { comparison } => {
+                    json!({ "kind": "compare", "comparison": comparison })
+                }
+                PairingUpdate::Added { fingerprint } => {
+                    json!({ "kind": "added", "fingerprint": hex(fingerprint) })
+                }
+                PairingUpdate::Joining { sync_id, .. } => {
+                    json!({ "kind": "joining", "syncId": hex(sync_id) })
+                }
+                PairingUpdate::Failed { error, added } => json!({
+                    "kind": "failed",
+                    "error": pairing_error_json(*error),
+                    "added": added.map(|f| hex(&f)),
+                }),
+                _ => json!({ "kind": "unknown" }),
+            };
+            value["type"] = "pairing".into();
+            value["pairing"] = pairing.0.into();
+            value
+        }
+        HostUpdate::IdentityNeeded => json!({ "type": "identityNeeded" }),
+        HostUpdate::JoinFailed(error) => {
+            json!({ "type": "joinFailed", "error": pairing_error_json(*error) })
+        }
+        _ => json!({ "type": "unknown" }),
+    }
+}

@@ -168,6 +168,10 @@ impl SyncHost {
         host.machine.add(sync);
         host.sync_id = Some(sync_id);
         host.keys = Some(fingerprint);
+        // The `create` entry and this device's grant go into the file now, as the machine
+        // queued them: a database closed before `start` resumes from them. With the machine
+        // off, `Stop` does nothing else.
+        host.handle(db, Event::Stop, 0)?;
         Ok(host)
     }
 
@@ -275,6 +279,11 @@ impl SyncHost {
     }
 
     fn new(new: NewSync<'_>) -> Result<Self> {
+        if !over_tls(new.origin) {
+            return Err(invalid(
+                "the relay is reached over TLS (https:); http: only for a relay on this machine",
+            ));
+        }
         let machine = Connection::new(new.origin, new.options)
             .map_err(|_| invalid("the relay's origin or the sync options are not valid"))?;
         Ok(Self {
@@ -630,6 +639,13 @@ impl SyncHost {
             .ok_or_else(|| invalid("the database does not sync"))?;
         let result = self.machine.send_reset(&sync_id, identity, now, &OsRandom);
         self.finish_step(db, result, now)
+    }
+
+    /// Whether a step failed part way, so that every later call fails until the host is made
+    /// again with [`SyncHost::resume`] (see [`SyncHost`]).
+    #[must_use]
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 
     /// `storage` once a step failed part way (see [`SyncHost`]).
@@ -1049,4 +1065,24 @@ fn send_error<E>(error: &SendError<E>) -> Error {
         }
         SendError::Random(_) => no_random(),
     }
+}
+
+/// Whether `origin` is reached over TLS (`spec/sync.md` section 4.1), or is plain `http:` on
+/// this machine (a loopback host), for a relay run while developing or testing.
+fn over_tls(origin: &str) -> bool {
+    if origin.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    let host = match rest.rfind(':') {
+        Some(at) if !rest[at..].contains(']') => &rest[..at],
+        _ => rest,
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host == "[::1]"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
 }

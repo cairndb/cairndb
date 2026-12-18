@@ -40,6 +40,10 @@
         "default": "./dist/encryption-browser.js"
       }
     },
+    "./sync": {
+      "types": "./dist/sync-setup.d.ts",
+      "default": "./dist/sync-setup.js"
+    },
     "./testing": {
       "node": {
         "types": "./dist/testing-node.d.ts",

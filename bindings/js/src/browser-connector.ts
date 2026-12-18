@@ -133,6 +133,12 @@ let pageWasm: Promise<WasmModule> | undefined;
  * Rules and migration functions may be given as functions, as in Node.
  */
 async function openInPage(options: ConnectOptions): Promise<Connection> {
+  if (options.sync) {
+    throw new InvalidValueError(
+      "invalidValue",
+      'a database that syncs runs in a Worker, which keeps its device keys: leave out `thread: "main"`',
+    );
+  }
   if (options.storage !== "memory") {
     throw new InvalidValueError(
       "invalidValue",

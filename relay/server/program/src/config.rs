@@ -26,10 +26,10 @@ pub struct Config {
     pub settings: Settings,
     /// Who may create a database (`CAIRNDB_RELAY_ADMISSION`).
     pub admission: Admission,
-    /// The request header that carries the app's token to the app's access hook
-    /// ([`run_with`](crate::run_with)): `cairndb-app-token` by default. With `cookie`, the
-    /// hook gets the request's cookies, as a browser sends them, to read its own.
-    pub app_token_header: String,
+    /// The cookie that carries the app's token to the app's access hook
+    /// ([`run_with`](crate::run_with)) when a request has no `cairndb-app-token` header, as a
+    /// browser's WebSocket cannot send one: `cairndb-app-token` by default.
+    pub app_token_cookie: String,
     /// A warning about the admission key file, such as other users being able to read it.
     pub(crate) key_file_warning: Option<String>,
     /// The request header that a proxy in front of the relay sets to the client's address
@@ -62,6 +62,11 @@ pub struct Config {
     /// handled them or they are written. Past it,
     /// requests wait.
     pub buffer_bytes: usize,
+    /// The origins of the web pages that may make requests (`CAIRNDB_RELAY_ALLOWED_ORIGINS`,
+    /// exact origins such as `https://app.example.org`, separated by commas): each gets CORS
+    /// headers for the blob requests, and a WebSocket or request from a page on any other
+    /// origin is refused. None by default: no CORS headers, and no `Origin` is checked.
+    pub allowed_origins: Vec<String>,
 }
 
 /// Who may create a database (`spec/sync.md` section 10.3).
@@ -256,6 +261,23 @@ fn accept_clock(variable: impl Fn(&str) -> Option<String>) -> Result<bool, Strin
     }
 }
 
+/// `CAIRNDB_RELAY_ALLOWED_ORIGINS`: the web origins whose pages may make requests, each
+/// written as a browser writes it; none when it is not set.
+fn allowed_origins(variable: impl Fn(&str) -> Option<String>) -> Result<Vec<String>, String> {
+    let Some(text) = variable("CAIRNDB_RELAY_ALLOWED_ORIGINS") else {
+        return Ok(Vec::new());
+    };
+    text.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            crate::http::cors::normalize(part).ok_or(format!(
+                "CAIRNDB_RELAY_ALLOWED_ORIGINS: not an origin such as https://app.example.org: {part}"
+            ))
+        })
+        .collect()
+}
+
 /// The settings given in days, kept in milliseconds.
 const IN_DAYS: &[&str] = &["snapshot_grace", "unfinished_blob_lifetime"];
 /// A day, in milliseconds.
@@ -342,6 +364,7 @@ impl Config {
             DEFAULT_BUFFER_BYTES,
             LEAST_BUFFER_BYTES,
         )?;
+        let allowed_origins = allowed_origins(&variable)?;
         if max_connections > most || buffer_bytes > most {
             return Err(format!(
                 "CAIRNDB_RELAY_MAX_CONNECTIONS and CAIRNDB_RELAY_BUFFER_BYTES: at most {most}"
@@ -353,13 +376,14 @@ impl Config {
             settings,
             admission,
             key_file_warning,
-            app_token_header: "cairndb-app-token".to_owned(),
+            app_token_cookie: "cairndb-app-token".to_owned(),
             client_address_header,
             trusted_proxies,
             max_connections,
             connections_per_address,
             transfers_per_address,
             buffer_bytes,
+            allowed_origins,
         })
     }
 
@@ -580,6 +604,26 @@ mod tests {
     }
 
     #[test]
+    fn allowed_origins_are_exact_origins() {
+        assert_eq!(
+            config(&[ORIGIN, OPEN]).unwrap().allowed_origins,
+            Vec::<String>::new()
+        );
+        let two = (
+            "CAIRNDB_RELAY_ALLOWED_ORIGINS",
+            "https://App.example.org:443, http://localhost:5173,",
+        );
+        assert_eq!(
+            config(&[ORIGIN, OPEN, two]).unwrap().allowed_origins,
+            ["https://app.example.org", "http://localhost:5173"]
+        );
+        for bad in ["*", "https://app.example.org/", "app.example.org", "null"] {
+            let given = ("CAIRNDB_RELAY_ALLOWED_ORIGINS", bad);
+            assert!(config(&[ORIGIN, OPEN, given]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn an_open_relay_limits_databases_per_address() {
         let open = config(&[ORIGIN, OPEN]).unwrap();
         assert_eq!(open.settings.databases_per_address, Some(10));
@@ -604,7 +648,7 @@ mod tests {
         settings.databases_per_address = Some(10);
         assert_eq!(config.settings, settings);
         assert!(matches!(config.admission, Admission::Open));
-        assert_eq!(config.app_token_header, "cairndb-app-token");
+        assert_eq!(config.app_token_cookie, "cairndb-app-token");
         assert_eq!(config.client_address_header, None);
         assert_eq!(config.trusted_proxies, LOOPBACK);
         assert_eq!(config.max_connections, 10_000);

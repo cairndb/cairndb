@@ -8,10 +8,17 @@ import type { KeyFileAtOpen } from "./encryption-unlock.ts";
 import type { WasmDb, WasmOpenConfig } from "./engine.ts";
 import { InvalidValueError } from "./errors.ts";
 import type { ChangeData, EngineEvent, LogLevel, RecordData } from "./protocol.ts";
+import type { WasmSync } from "./sync-driver.ts";
 
 /** The exports of the wasm module's JavaScript glue. */
 export interface WasmModule {
   Db: new (config: WasmOpenConfig) => WasmDb;
+  /** The encryption build: one database's sync (`sync-driver.ts`). */
+  Sync?: new () => WasmSync;
+  /** A wrapping key for the device keys, held in wasm memory (the encryption build). */
+  SyncKeyWrap?: new (
+    bytes: Uint8Array,
+  ) => { free(): void };
   /** Instantiates the module from its bytes (Node). */
   initSync(options: { module: BufferSource }): unknown;
   /** Instantiates the module from a URL (browsers). */

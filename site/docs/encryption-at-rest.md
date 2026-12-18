@@ -21,7 +21,7 @@ The encryption has **not been reviewed by an outside security expert**, and no r
 
 Import `encryption` from `cairndb/encryption` and give its result as the `encryption` option of `createDatabase`. The first time, CairnDB creates the database encrypted, and a small **key file** beside it (`shop.cairndb-key` in Node), which holds the database's key locked under your secret. After that, the same option opens it. Every page of the database file is encrypted before it is written, so the records, their history and the schema never reach the disk in the clear (a database encrypted later is another case: see Limits).
 
-Encryption is a separate part of the package. An app that never imports `cairndb/encryption` does not download it: its code adds about 110 KB (gzipped) to what a browser loads.
+Encryption is a separate part of the package. An app that never imports `cairndb/encryption` (or `cairndb/sync`, which comes in the same build) does not download it: the build with encryption and sync adds about 500 KB (gzipped) to what a browser loads.
 
 ## Unlock with a key
 

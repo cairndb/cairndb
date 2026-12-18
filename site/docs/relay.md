@@ -4,7 +4,7 @@ title: Run a relay
 
 # Run a relay
 
-A preview for operators: the relay program can be built and run, but no CairnDB package syncs through it yet. Sync is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+Devices sync through a relay from the alpha after `0.1.0-alpha.1`: see [Sync](sync.md). Some parts do not work from the package yet, such as token admission: see [Limits](#limits).
 
 A **relay** is the server that devices sync through. Each device sends its changes to the relay, sealed so that only the database's devices can read them, and fetches the changes of the others. You run the relay yourself, as one program, `cairndb-relay`, with its data in one SQLite file. This page shows how to run it with Docker behind a proxy that handles TLS, how to set it, back it up and upgrade it, and what it can and cannot see.
 
@@ -85,7 +85,7 @@ These examples are not run by the site's tests: they were checked with `caddy va
 
 ### Admission by token
 
-Your app's server decides who may create a database on the relay, and the relay checks its decision. They share a secret key. The relay's side works today; the device's side, which asks your server for a token and sends it, comes with sync in apps ([planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
+Your app's server decides who may create a database on the relay, and the relay checks its decision. They share a secret key. The relay's side works today; the device's side, which asks your server for a token and sends it, is not supported from the package yet (see [Sync](sync.md#limits)).
 
 1. Make a key of 32 random bytes, written as 64 hexadecimal digits, for example with `openssl rand -hex 32`.
 2. Give it to the relay with `CAIRNDB_RELAY_ADMISSION=token`, in a file (one key per line) named by `CAIRNDB_RELAY_ADMISSION_KEYS_FILE`, or in `CAIRNDB_RELAY_ADMISSION_KEYS`. A file keeps the key out of the container's settings, where `docker inspect` would show it; on Linux, make it readable by the relay's user only (`chmod 600`), or the relay warns at start. The relay removes `CAIRNDB_RELAY_ADMISSION_KEYS` from its environment once it has read it. With the Docker image, mount it read-only and let the image's user read it (the image runs as user 65532), for example `-v /etc/cairndb/admission-keys:/run/admission-keys:ro -e CAIRNDB_RELAY_ADMISSION_KEYS_FILE=/run/admission-keys`. The relay never prints a key.
@@ -114,7 +114,7 @@ The store is one SQLite file in the volume, `cairndb-relay.sqlite3`, with a writ
 - **Stop, copy, start.** `docker stop relay` stops it cleanly (see [Upgrade](#upgrade)), and leaves the whole store in the one file. Copy it, then `docker start relay`. Devices reconnect by themselves.
 - **A snapshot of the disk** taken at one instant, such as a cloud volume snapshot or a file system snapshot, while the relay runs. Keep both files from the same snapshot: SQLite finishes the last write from the write-ahead file when the relay opens the copy.
 
-To restore, put the copy back in the volume while the relay is stopped. Devices keep full copies of their databases: once the relay is back, they are meant to send it again what it lost since the backup, as far as they still hold it, and to log in again where their sessions ended. (No CairnDB package syncs yet, so this is how the protocol is designed, not something you can try today.)
+To restore, put the copy back in the volume while the relay is stopped. Devices keep full copies of their databases: once the relay is back, they are meant to send it again what it lost since the backup, as far as they still hold it, and to log in again where their sessions ended.
 
 ## Upgrade
 
@@ -136,7 +136,7 @@ The relay still sees:
 - for each change sent: which device sent it, its number, its padded size, and when it arrived;
 - the sizes of files and snapshots, and which changes each snapshot covers;
 - when each device connects, and pairing messages (sealed) while a new device is added;
-- the databases of one person: each database's list of devices starts with the keys of the person who created it, and one device syncs all its databases over one connection unless the app asks for one per database, so the relay can link them.
+- the databases of one person: each database's list of devices starts with the keys of the person who created it, and the protocol lets one device sync all its databases over one connection, so the relay can link them (the JavaScript package opens one connection per database for now).
 
 Its store keeps the ids, keys, lists, grants, reports, changes, snapshots and files, the sessions of logged-in devices and the sealed pairing messages, with the times it needs for its rules, not the time of each change. It sees the client's IP address and keeps it in memory for its limits, never in its store. Its logs never show an IP address: the two warnings about addresses, each printed once (a client that reaches the limit of connections per address, and a connection that sends the client address header without being a trusted proxy), leave the address out. From all this it can tell how many devices a database has, when each is used, and roughly how much each writes.
 
@@ -159,6 +159,7 @@ Set them as environment variables. The origin and admission are required; sizes 
 | `CAIRNDB_RELAY_STORE` | path | `cairndb-relay.sqlite3` (`/data/cairndb-relay.sqlite3` in the image) | The store's file |
 | `CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER` | header name | none | The header the proxy sets to the client's address, such as `X-Forwarded-For` |
 | `CAIRNDB_RELAY_TRUSTED_PROXIES` | addresses or networks, separated by commas | `127.0.0.0/8, ::1` | The proxies whose header is read |
+| `CAIRNDB_RELAY_ALLOWED_ORIGINS` | origins, separated by commas | none | The web origins whose pages may sync through the relay, such as `https://app.example.org` (see [Let web apps in](#let-web-apps-in)) |
 | `CAIRNDB_RELAY_QUOTA_BYTES` | number | 1 GiB | The space one database may use |
 | `CAIRNDB_RELAY_MAX_BLOB_BYTES` | number | 1 GiB | The largest file |
 | `CAIRNDB_RELAY_SNAPSHOT_GRACE_DAYS` | number, at least 1 | 30 | How long a snapshot is current before the changes it covers are deleted, and how long one no longer current is kept |
@@ -171,11 +172,20 @@ Set them as environment variables. The origin and admission are required; sizes 
 
 The relay's other limits (logins and pairing requests a minute, changes a second per device, entries in a database's list of devices, the race window, its cache of device lists) are in the [program's README](https://github.com/cairndb/cairndb/blob/main/relay/server/program/README.md#configuration). Those of the protocol's own limits may be lowered, never raised; the race window may be set up to an hour, and the cache as large as you like. A value out of range stops the relay at start with a message that names it.
 
+## Let web apps in
+
+A web app syncs from a page on its own origin, such as `https://app.example.org`, which is another origin than the relay's. A browser lets the page's file uploads and downloads through only when the relay allows that origin (CORS). List each origin of your app in `CAIRNDB_RELAY_ALLOWED_ORIGINS`, exactly as the browser shows it: scheme, host, and port if it is not the default.
+
+```sh
+CAIRNDB_RELAY_ALLOWED_ORIGINS=https://app.example.org,http://localhost:5173
+```
+
+With a list, the relay answers a listed origin with that origin (never `*`, and no cookies), and refuses a page on any other origin, its WebSocket connections included. Apps that are not web pages, such as Node, send no origin and are not affected. Without a list, the relay sends no CORS headers and refuses a page on any origin but its own (`CAIRNDB_RELAY_ORIGIN`), its WebSocket connections included, so browsers can sync only from a page on the relay's own origin, and a page elsewhere cannot connect with the person's cookies.
+
 ## Limits
 
-- No CairnDB package syncs through the relay yet: sync in apps is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+- A database that [syncs](sync.md) from the package cannot use token admission yet: the package does not ask your server for a token.
 - With open admission, the limit of databases per address is kept in memory: a restart forgets it, and someone with many addresses passes it (see the warning at the top).
-- Browsers on another origin cannot upload or download files from the relay yet: allowed origins (CORS) are not built. WebSocket connections are not affected.
 - Plain HTTPS requests at `POST /v1/sync`, for devices that cannot keep a WebSocket open, answer 501 for now.
 - One relay process serves one store. To serve more devices than one machine can, run more relays, each with its own databases.
 

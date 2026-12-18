@@ -51,6 +51,7 @@
 
 import { type KeyGenerator, loadFunctions, loadKeyGenerator } from "./app-functions.ts";
 import { DEFAULT_LEADER_WAIT, requestTimedOut } from "./deadline.ts";
+import { deviceKeyWrap } from "./device-key-wrap.ts";
 import type { EncryptionData, EncryptionWire } from "./encryption-data.ts";
 import { type Ask, unlockExisting, waysForNew, waysForOpen } from "./encryption-unlock.ts";
 import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
@@ -168,6 +169,8 @@ function askPage(side: "open" | "from" | "to"): Ask {
  * number given by `unlockKeyFile` (kept in the wasm build).
  */
 let unlocked: EncryptionWire | undefined;
+/** The handle of the key that seals the sync device keys, while this tab leads. */
+let syncKeyWrap: { free(): void } | undefined;
 
 /**
  * The encryption to open or copy the database at `DATABASE_FILE` with: its key file read and
@@ -237,13 +240,13 @@ async function checkWithLeader(): Promise<void> {
  * `encryption` says), the default otherwise (its wasm file from `wasmUrl` if the app gives one).
  */
 async function loadWasm(
-  encryption: EncryptionData | undefined,
+  build: EncryptionData["build"] | undefined,
   wasmUrl: string | undefined,
 ): Promise<WasmModule> {
-  const module = await importGlue(encryption?.build.glue);
-  const file = encryption ? encryption.build.wasm : (wasmUrl ?? wasmFileUrl);
+  const module = await importGlue(build?.glue);
+  const file = build ? build.wasm : (wasmUrl ?? wasmFileUrl);
   const exports = await module.default({ module_or_path: file });
-  if (encryption) checkEncryptionBuild(exports, String(file));
+  if (build) checkEncryptionBuild(exports, String(file));
   return module;
 }
 
@@ -693,6 +696,31 @@ async function lead(): Promise<void> {
     }
   }
   const encryption = options.encryption ? unlocked : undefined;
+  const Sync = wasm.Sync;
+  if (options.sync && !Sync) throw { code: "invalidValue", message: "this wasm build has no sync" };
+  // The browser's key for the device keys lives in wasm memory: JS keeps only a handle.
+  let wrap: object | undefined;
+  if (options.sync && !options.sync.keyWrap && !memory && wasm.SyncKeyWrap) {
+    const bytes = await deviceKeyWrap(directoryOf(options, options.name));
+    try {
+      syncKeyWrap?.free();
+      syncKeyWrap = new wasm.SyncKeyWrap(bytes);
+      wrap = syncKeyWrap;
+    } finally {
+      bytes.fill(0);
+    }
+  }
+  const sync =
+    options.sync && Sync
+      ? {
+          wire: options.sync,
+          makeSync: () => {
+            const made = new Sync();
+            if (wrap) made.setKeyWrap(wrap);
+            return made;
+          },
+        }
+      : undefined;
   engine = new Engine(
     (config) => new wasm.Db(config),
     {
@@ -713,6 +741,7 @@ async function lead(): Promise<void> {
       pageSize: options.pageSize,
       log: options.log,
       encryption,
+      sync,
     },
     emit,
     () => {
@@ -761,7 +790,7 @@ async function lead(): Promise<void> {
 
 async function init(message: ToWorker & { kind: "init" }): Promise<void> {
   options = message.options;
-  wasm = await loadWasm(options.encryption, options.wasmUrl);
+  wasm = await loadWasm(options.encryption?.build ?? options.sync?.build, options.wasmUrl);
   // Before anything is named after it: the database's OPFS directory, its locks and channel.
   wasm.checkDatabaseName(options.name);
   rules = await loadFunctions<RuleFunction>(options.rules, "rules");
@@ -842,7 +871,7 @@ async function changeClosed(
   target: (ToWorker & { kind: "changeFiles" })["options"],
 ): Promise<void> {
   const { location, change, from, to } = target;
-  wasm = await loadWasm(from ?? to, location.wasmUrl);
+  wasm = await loadWasm((from ?? to)?.build, location.wasmUrl);
   wasm.checkDatabaseName(location.name);
   if (location.storage === "memory") {
     throw { code: "invalidValue", message: "a database in memory has no files to change" };
@@ -899,6 +928,10 @@ function close(id: number): void {
     // The file key unlocked for this tab is wiped now, not when the Worker ends.
     if (unlocked?.unlocked !== undefined) wasm.forgetUnlocked?.(unlocked.unlocked);
     unlocked = undefined;
+    // So are the sync device keys' wrapping key and the app's `deviceKeysKey` copy.
+    syncKeyWrap?.free();
+    syncKeyWrap = undefined;
+    options.sync?.keyWrap?.fill(0);
     releaseLock?.();
     releaseTabLock?.();
     channel?.close();

@@ -37,7 +37,8 @@ pub async fn run(config: Config) -> Result<(), String> {
 
 /// As [`run`], with the app's access hook (`spec/sync.md` section 4.1, "app token"): `access`
 /// is asked on every connection, login and blob request with the app's token, which a request
-/// carries in the header [`Config::app_token_header`]. It is also asked on each
+/// carries in the header `cairndb-app-token`, or else in the cookie
+/// [`Config::app_token_cookie`]. It is also asked on each
 /// `createDatabase` that the operator's admission policy ([`Config::admission`]) lets through,
 /// and may refuse it. With `token` admission, the quota counts the token's subject, and what
 /// the hook's [`Admit::Admitted`] says it counts under is not used.
@@ -46,10 +47,14 @@ pub async fn run(config: Config) -> Result<(), String> {
 ///
 /// As [`run`].
 pub async fn run_with<A: Access + Send + 'static>(config: Config, access: A) -> Result<(), String> {
-    if axum::http::HeaderName::from_bytes(config.app_token_header.as_bytes()).is_err() {
+    let cookie = &config.app_token_cookie;
+    if cookie.is_empty()
+        || !cookie
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"=;,\"".contains(&b))
+    {
         return Err(format!(
-            "the app token header is not a header name: {}",
-            config.app_token_header
+            "the app token cookie is not a cookie name: {cookie}"
         ));
     }
     let policy = Policy {

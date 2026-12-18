@@ -7,7 +7,15 @@
 
 import type { EncryptionWire } from "./encryption-data.ts";
 import type { ErrorData } from "./errors.ts";
-import type { EngineEvent, LogLevel, QueryOptions, Request, VersionData } from "./protocol.ts";
+import type {
+  EngineEvent,
+  LogLevel,
+  QueryOptions,
+  Request,
+  SyncWire,
+  VersionData,
+} from "./protocol.ts";
+import { SyncDriver, type WasmSync } from "./sync-driver.ts";
 import type { ImportReport, OnExisting } from "./transfer.ts";
 
 /** The wasm database (`crates/cairndb-wasm`, `WasmDatabase`, class `Db`). */
@@ -101,6 +109,8 @@ const NO_QUERY_OPTIONS: QueryOptions = { requireIndex: false, development: false
 /** How the engine opens its database. */
 export interface EngineConfig extends Omit<WasmOpenConfig, "schemas" | "notify"> {
   development: boolean;
+  /** Sync, with the build's `Sync` class to run it (`makeSync`). */
+  sync?: { wire: SyncWire; makeSync: () => WasmSync } | undefined;
 }
 
 /** A session's subscription, by the session's own number. */
@@ -125,6 +135,17 @@ function noImport(number: number): ErrorData {
     message: `no import ${number} is under way: it ended, or the tab holding the database changed; import again`,
   };
 }
+
+function noSync(): ErrorData {
+  return {
+    code: "invalidValue",
+    message:
+      "this database was opened without `sync`: give `sync` from `cairndb/sync` to createDatabase",
+  };
+}
+
+/** The requests after which the database may hold new own transactions for sync. */
+const WRITES = new Set(["write", "import", "importFinish", "apply"]);
 
 function noDatabase(): ErrorData {
   return {
@@ -152,6 +173,10 @@ export class Engine {
   #busy = false;
   /** The query options the database has now: those of the last read. */
   #queryOptions: QueryOptions = { requireIndex: false, development: false };
+  /** Sync, once the database is open, if it was opened with `sync`. */
+  #sync: SyncDriver | undefined;
+  /** Why sync could not resume when the database opened, given to each sync call. */
+  #syncError: unknown;
 
   /**
    * `open` opens the wasm database; `emit` delivers an event to a session; `deleteFiles` deletes
@@ -216,6 +241,7 @@ export class Engine {
    */
   close(): void {
     if (this.#busy) throw reentered();
+    this.#stopSync();
     const db = this.#db;
     this.#db = undefined;
     this.#owners.clear();
@@ -234,6 +260,54 @@ export class Engine {
     return this.#db;
   }
 
+  #stopSync(): void {
+    const sync = this.#sync;
+    this.#sync = undefined;
+    sync?.close();
+  }
+
+  /** Starts sync once the database opened, resuming a database that synced before. */
+  #startSync(db: WasmDb): void {
+    const config = this.#config.sync;
+    if (!config) return;
+    const sync = new SyncDriver(config.makeSync(), config.wire, {
+      database: () => {
+        if (this.#db !== db) throw this.#gone ?? noDatabase();
+        return db;
+      },
+      run: (step) => this.#runStep(step),
+      broadcast: (event) => this.#broadcast(event),
+    });
+    this.#sync = sync;
+    try {
+      sync.open();
+    } catch (error) {
+      // The database opens all the same; each sync call reports why sync could not resume.
+      this.#syncError = error;
+    }
+  }
+
+  /**
+   * Runs a sync step: at once inside a request, which delivers its events; on its own (a
+   * message, a timer) as a request does, then delivers.
+   */
+  #runStep<T>(step: () => T): T {
+    if (this.#busy) return step();
+    this.#busy = true;
+    try {
+      return step();
+    } finally {
+      this.#busy = false;
+      this.#deliver(undefined);
+    }
+  }
+
+  #syncRequest(call: Extract<Request, { op: "sync" }>): unknown {
+    if (!this.#sync) throw noSync();
+    if (this.#syncError !== undefined) throw this.#syncError;
+    return this.#sync.handle(call.call, call.args);
+  }
+
   /** Sends an event to every session. */
   #broadcast(event: EngineEvent): void {
     for (const session of this.#sessions) this.#emit(session, event);
@@ -248,6 +322,20 @@ export class Engine {
       this.#useQueryOptions(this.#db, "options" in request ? request.options : NO_QUERY_OPTIONS);
     }
     if (request.op === "schemas") return this.#schemasRequest(request.schemas);
+    if (request.op === "sync") return this.#syncRequest(request);
+    if (WRITES.has(request.op)) {
+      const result = this.#runRequest(session, request);
+      try {
+        this.#sync?.localWrites();
+      } catch {
+        // The write is stored; sync shows its error in its status, and sends it later.
+      }
+      return result;
+    }
+    return this.#runRequest(session, request);
+  }
+
+  #runRequest(session: string, request: Request): unknown {
     if (request.op === "close") {
       this.dropSession(session);
       return undefined;
@@ -330,6 +418,7 @@ export class Engine {
         db.importAbort(request.import);
         return undefined;
       case "deleteDatabase":
+        this.#stopSync();
         this.#db = undefined;
         this.#owners.clear();
         this.#imports.clear();
@@ -394,6 +483,7 @@ export class Engine {
       });
       this.#schemas = schemas;
       this.#queryOptions = { requireIndex: false, development: false };
+      this.#startSync(this.#db);
     } else if (schemas !== this.#schemas) {
       this.#db.migrate(schemas);
       this.#schemas = schemas;
@@ -403,9 +493,9 @@ export class Engine {
 
   /**
    * Sends the events waiting in the core to the sessions they concern. A `slowQuery` warning
-   * goes to `session`, whose read caused it.
+   * goes to `session`, whose read caused it (to every session after a sync step).
    */
-  #deliver(session: string): void {
+  #deliver(session: string | undefined): void {
     const db = this.#db;
     if (!db) return;
     for (const event of db.takeEvents()) {
@@ -414,7 +504,7 @@ export class Engine {
         if (!owner) continue;
         if (event.type === "ended") this.#owners.delete(event.subscription);
         this.#emit(owner.session, { ...event, subscription: owner.subscription });
-      } else if (event.type === "slowQuery") {
+      } else if (event.type === "slowQuery" && session !== undefined) {
         this.#emit(session, event);
       } else {
         this.#broadcast(event);

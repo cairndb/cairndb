@@ -52,6 +52,9 @@ enum Store {
     Memory {
         numbers: HashMap<DeviceId, u64>,
         forwarded: BTreeMap<String, Forwarded>,
+        /// The sync key store's values (the encryption build's).
+        #[cfg_attr(not(feature = "encryption"), allow(dead_code))]
+        keys: HashMap<Vec<u8>, Vec<u8>>,
     },
     File(Connection),
 }
@@ -102,6 +105,7 @@ impl WebPlatform {
             store: Mutex::new(Store::Memory {
                 numbers: HashMap::new(),
                 forwarded: BTreeMap::new(),
+                keys: HashMap::new(),
             }),
             logger,
             pending: Mutex::new(None),
@@ -125,7 +129,9 @@ impl WebPlatform {
                  device BLOB PRIMARY KEY, number INTEGER NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS forwarded (
                  request TEXT PRIMARY KEY, device BLOB NOT NULL, number INTEGER NOT NULL,
-                 result TEXT NOT NULL) STRICT;",
+                 result TEXT NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS sync_keys (
+                 identifier BLOB PRIMARY KEY, value BLOB NOT NULL) STRICT;",
         )
         .map_err(|e| sqlite(&e))?;
         Ok(Self {
@@ -133,6 +139,50 @@ impl WebPlatform {
             logger,
             pending: Mutex::new(None),
         })
+    }
+
+    /// The value the sync key store keeps under `identifier` (`crate::sync`), if any.
+    #[cfg(feature = "encryption")]
+    pub fn key(&self, identifier: &[u8]) -> Result<Option<Vec<u8>>> {
+        match &*lock(&self.store) {
+            Store::Memory { keys, .. } => Ok(keys.get(identifier).cloned()),
+            Store::File(conn) => conn
+                .query_row(
+                    "SELECT value FROM sync_keys WHERE identifier = ?1",
+                    [identifier],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sqlite(&e)),
+        }
+    }
+
+    /// Keeps `value` under `identifier` for the sync key store, or forgets it (`None`). On the
+    /// disk when it returns: the record database is written with `synchronous = FULL`.
+    #[cfg(feature = "encryption")]
+    pub fn set_key(&self, identifier: &[u8], value: Option<&[u8]>) -> Result<()> {
+        match (&mut *lock(&self.store), value) {
+            (Store::Memory { keys, .. }, Some(value)) => {
+                keys.insert(identifier.to_vec(), value.to_vec());
+                Ok(())
+            }
+            (Store::Memory { keys, .. }, None) => {
+                keys.remove(identifier);
+                Ok(())
+            }
+            (Store::File(conn), Some(value)) => conn
+                .execute(
+                    "INSERT INTO sync_keys (identifier, value) VALUES (?1, ?2)
+                     ON CONFLICT (identifier) DO UPDATE SET value = excluded.value",
+                    params![identifier, value],
+                )
+                .map(|_| ())
+                .map_err(|e| sqlite(&e)),
+            (Store::File(conn), None) => conn
+                .execute("DELETE FROM sync_keys WHERE identifier = ?1", [identifier])
+                .map(|_| ())
+                .map_err(|e| sqlite(&e)),
+        }
     }
 
     /// Marks the running transaction as the forwarded request `request`, with `result`.
@@ -282,7 +332,9 @@ impl Platform for WebPlatform {
         let mut store = lock(&self.store);
         let mut pending = lock(&self.pending);
         match &mut *store {
-            Store::Memory { numbers, forwarded } => {
+            Store::Memory {
+                numbers, forwarded, ..
+            } => {
                 if numbers.get(device) != Some(&expected) {
                     return Ok(false);
                 }

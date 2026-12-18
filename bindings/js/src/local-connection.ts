@@ -1,7 +1,8 @@
 /**
  * A database whose engine runs in the app's own thread: in Node (`thread: "main"`, the default)
  * and in a browser page (`thread: "main"`). Each request runs in a later microtask, and the
- * engine's events reach the app once the request that made them is done.
+ * engine's events reach the app once the request that made them is done; events of sync, made
+ * between requests, in a later microtask.
  */
 
 import type { Engine } from "./engine.ts";
@@ -26,7 +27,21 @@ export function localConnection(
 ): Connection {
   let listener: (event: EngineEvent) => void = () => {};
   const pending: EngineEvent[] = [];
-  const engine = open((_session, event) => pending.push(event));
+  /** Whether a request runs: its events reach the app when it is done. */
+  let running = false;
+  let flushing = false;
+  const flush = () => {
+    flushing = false;
+    for (const event of pending.splice(0)) listener(event);
+  };
+  const engine = open((_session, event) => {
+    pending.push(event);
+    // An event of sync, made between requests, reaches the app in a later microtask.
+    if (!running && !flushing) {
+      flushing = true;
+      queueMicrotask(flush);
+    }
+  });
   let closed = false;
   return {
     request(request) {
@@ -36,6 +51,7 @@ export function localConnection(
           let result: unknown;
           let failure: unknown;
           let failed = false;
+          running = true;
           try {
             if (closed) throw { code: "databaseClosed", message: "the database is closed" };
             result = engine.handle("local", request);
@@ -43,6 +59,8 @@ export function localConnection(
           } catch (error) {
             failed = true;
             failure = error;
+          } finally {
+            running = false;
           }
           for (const event of pending.splice(0)) listener(event);
           if (failed) reject(failure);

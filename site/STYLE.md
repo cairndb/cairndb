@@ -9,7 +9,7 @@ Rules for every page of the site, so that the pages read as one guide. Follow th
 - Use only the glossary's words, in its senses: **record**, **field**, **change** (what is stored), **write** (the method call that stores it), **collection**, **device**, **merge rule**, **conflict**. Internal words (write id, transaction log, CBOR, hybrid clock, derive, quarantine) belong on reference pages only; if another page needs one, explain it where it is used.
 - Headings are tasks or plain nouns: "Query records", "Listen to changes", "Options", "Limits". Not "Advanced usage".
 - Be plain about limits. Say what is not supported yet, and what fails and how.
-- Features that are not built (sync, encryption, attachments, shared spaces, other platforms) appear only as **planned**, with a link to the [roadmap](../ROADMAP.md). Never describe them as available. Never name other products.
+- Features that are not built (attachments, shared spaces, other platforms) appear only as **planned**, with a link to the [roadmap](../ROADMAP.md). Never describe them as available. Never name other products.
 - CairnDB is a library: describe its API, its options and their defaults. Do not tell apps what screens to show.
 
 ## One example app

@@ -32,7 +32,7 @@ Rules:
 - Crates depend only downwards: add-ons use the core, never the reverse.
 - Folder names say what is inside. No `utils`, `misc` or `common`.
 - Every entity has the same name on every platform: `Database`, `Schema`, `Collection`, `Record`, `Query`, `LiveQuery`, `Space`, `Member`, `Invite`, `File`. No product prefix in code.
-- Add-ons switch on the same way everywhere: cargo features in Rust, subpath entry points in JavaScript (`cairndb/sync-relay`), products in Swift, modules in Kotlin.
+- Add-ons switch on the same way everywhere: cargo features in Rust, subpath entry points in JavaScript (`cairndb/sync`), products in Swift, modules in Kotlin.
 
 The documentation site is built from `site/` and deployed on every merge to `main`. Every code sample on it comes from a file that CI compiles or runs.
 

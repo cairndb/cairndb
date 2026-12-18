@@ -1,0 +1,180 @@
+/**
+ * `cairndb/sync`: the `sync` function, whose result `createDatabase` takes as `sync`. Its
+ * import loads the build of CairnDB that syncs (the encryption build); apps that do not import
+ * it never download it.
+ */
+
+import { InvalidValueError } from "./errors.ts";
+import { address } from "./open.ts";
+import { SYNC, type Sync } from "./sync-data.ts";
+
+export type {
+  CreateSyncOptions,
+  DatabaseSync,
+  PairingCode,
+  PairingEvent,
+  SyncDevice,
+  SyncNotice,
+  SyncState,
+  SyncStatus,
+} from "./sync.ts";
+
+/** The build that syncs, next to this module. */
+const BUILD = {
+  glue: new URL("./wasm/encryption/cairndb_wasm.js", import.meta.url).href,
+  wasm: new URL("./wasm/encryption/cairndb_wasm_bg.wasm", import.meta.url).href,
+};
+
+export type { Sync } from "./sync-data.ts";
+
+/**
+ * The sync options (`spec/sync.md` section 16). Each has a default; an option outside its
+ * values makes `db.sync.create`, `pairWithCode` and every sync call of a database that synced
+ * before fail with `invalidValue`, naming it.
+ */
+export interface SyncTuning {
+  /** When exchanges run: on the relay's pushes (`live`, default), on a timer, or when asked. */
+  when?: "live" | "interval" | "manual";
+  /** Milliseconds between exchanges in `interval` mode. Default 30,000; at least 1,000. */
+  interval?: number;
+  /** Milliseconds writes gather before they are sealed and sent. Default 2,000; 0 or more. */
+  batchWindow?: number;
+  /** Bytes of writes per batch, from 64 KiB to 4 MiB. Default 1 MiB. */
+  maxBatchBytes?: number;
+  /** Bytes of fetched batches held while waiting for others. Default 64 MiB; at least 8 MiB. */
+  catchUpMemory?: number;
+  /** Milliseconds between reports. Default 60,000; at least 10,000. */
+  reportInterval?: number;
+  /** Milliseconds a fetched batch waits before it is fetched again. Default 600,000. */
+  waitingBatchAge?: number;
+  /** Stable transactions before a device makes a snapshot. Default 10,000. */
+  snapshotTransactions?: number;
+  /** Sealed bytes before a device makes a snapshot. Default 64 MiB. */
+  snapshotBytes?: number;
+  /** The largest snapshot a joining device opens. Default 1 GiB; at least 1 MiB. */
+  maxSnapshotBytes?: number;
+  /** Milliseconds without sending before a ping, from 5,000 to 60,000. Default 25,000. */
+  keepAlive?: number;
+  /** Milliseconds without a message before the connection is dead. Default 60,000. */
+  deadAfter?: number;
+  /** Milliseconds a request waits for its reply. Default 60,000. */
+  replyTimeout?: number;
+  /** The wait before connecting again, doubling from `first` to `max` milliseconds. */
+  reconnect?: { first: number; max: number };
+  /** The wait before a joining device that is not added yet logs in again. */
+  joinRetry?: { first: number; max: number };
+  /** Milliseconds before a refused request is tried again. Default 60,000. */
+  retryLater?: number;
+  /** Milliseconds a pairing lasts, from 60,000 to 600,000. Default 600,000. */
+  pairingLifetime?: number;
+}
+
+/** What {@link sync} takes. */
+export interface SyncOptions extends SyncTuning {
+  /**
+   * The relay's origin, such as `https://relay.example.org`: scheme, host and port, no path.
+   * Every device of a database gives the same one.
+   */
+  relay: string | URL;
+  /** Whether a database that synced before starts syncing when it opens. Default `true`. */
+  start?: boolean;
+  /** The app's own sign-in token, if the relay's operator checks one; see `setAppToken`. */
+  appToken?: string;
+  /**
+   * 32 bytes that seal this device's sync keys where CairnDB keeps them, for example a key your
+   * app's key management gives. Give the same bytes at every open. In Node the keys are kept
+   * unsealed without it; in browsers the default is a key the browser keeps for your site.
+   */
+  deviceKeysKey?: Uint8Array;
+  /** The address of the build's wasm file, if the app serves it elsewhere. */
+  wasmUrl?: URL | string;
+}
+
+const TUNING = [
+  "when",
+  "interval",
+  "batchWindow",
+  "maxBatchBytes",
+  "catchUpMemory",
+  "reportInterval",
+  "waitingBatchAge",
+  "snapshotTransactions",
+  "snapshotBytes",
+  "maxSnapshotBytes",
+  "keepAlive",
+  "deadAfter",
+  "replyTimeout",
+  "reconnect",
+  "joinRetry",
+  "retryLater",
+  "pairingLifetime",
+] as const;
+
+/**
+ * Sync for a database, to give `createDatabase` as `sync`:
+ *
+ * ```ts
+ * import { sync } from "cairndb/sync";
+ * const db = await createDatabase({ name: "notes", sync: sync({ relay: "https://relay.example.org" }) });
+ * ```
+ *
+ * Then `db.sync` turns it on: `create` on the first device, `pairWithCode` on the others.
+ */
+export function sync(options: SyncOptions): Sync {
+  if (typeof options !== "object" || options === null) {
+    throw new InvalidValueError("invalidValue", "`sync` takes an object with `relay`");
+  }
+  const relay = relayOrigin(options.relay);
+  if (options.appToken !== undefined && typeof options.appToken !== "string") {
+    throw new InvalidValueError("invalidValue", "`appToken` must be a string");
+  }
+  const key = options.deviceKeysKey;
+  if (key !== undefined && (!(key instanceof Uint8Array) || key.length !== 32)) {
+    throw new InvalidValueError("invalidValue", "`deviceKeysKey` must be a Uint8Array of 32 bytes");
+  }
+  const tuning: Record<string, unknown> = {};
+  for (const name of TUNING) {
+    if (options[name] !== undefined) tuning[name] = options[name];
+  }
+  return {
+    [SYNC]: {
+      relay,
+      options: tuning,
+      start: options.start ?? true,
+      appToken: options.appToken,
+      keyWrap: key && new Uint8Array(key),
+      build: { glue: BUILD.glue, wasm: address("wasmUrl", options.wasmUrl) ?? BUILD.wasm },
+    },
+  };
+}
+
+function loopback(host: string): boolean {
+  return host === "localhost" || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host);
+}
+
+/** The relay's origin as `https://host[:port]`, or `invalidValue`. */
+function relayOrigin(relay: unknown): string {
+  let url: URL | undefined;
+  try {
+    url = new URL(relay instanceof URL ? relay.href : String(relay));
+  } catch {
+    // Refused below.
+  }
+  if (
+    !url ||
+    // The relay is reached over TLS (`spec/sync.md` section 4.1); plain `http:` only on this
+    // machine, for a relay run while developing or testing.
+    !(url.protocol === "https:" || (url.protocol === "http:" && loopback(url.hostname))) ||
+    url.username ||
+    url.password ||
+    (url.pathname !== "/" && url.pathname !== "") ||
+    url.search ||
+    url.hash
+  ) {
+    throw new InvalidValueError(
+      "invalidValue",
+      "`relay` must be the relay's origin, such as https://relay.example.org (http: only for localhost): no path, query or user",
+    );
+  }
+  return url.origin;
+}

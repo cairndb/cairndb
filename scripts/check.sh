@@ -156,9 +156,12 @@ js_checks() {
   step "js: typecheck scripts" "${PNPM[@]}" exec tsc -p tsconfig.json
   step "js: typecheck packages" "${PNPM[@]}" -r run typecheck
   js_wasm_build
+  # The relay program, which the sync tests and the sync example run on localhost.
+  step "js: relay program for the sync tests" cargo build -p cairndb-relay-server
   step "js: tests" "${PNPM[@]}" -r run test
   step "js: build" "${PNPM[@]}" -r --filter '!cairndb-site' run build
   js_readme_node
+  js_sync_example
   js_browser_tests
   js_packed_install
   site_checks
@@ -186,6 +189,15 @@ site_checks() {
     return
   fi
   step "site: samples in Node" "${PNPM[@]}" --filter cairndb-site run test:samples
+}
+
+# Two devices syncing through the relay program, paired with a typed code (examples/sync-notes).
+js_sync_example() {
+  if [ ! -f bindings/js/dist/wasm/encryption/cairndb_wasm_bg.wasm ]; then
+    skip "js: sync example in Node" "no wasm build"
+    return
+  fi
+  step "js: sync example in Node" "${PNPM[@]}" --filter cairndb-example-sync-notes run test:node
 }
 
 # The README's quickstart, taken from the README and run as written in Node (examples/readme).

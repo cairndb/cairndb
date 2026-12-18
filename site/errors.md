@@ -42,9 +42,9 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 ### Key unavailable
 
-`keyUnavailable` (`KeyUnavailableError`). The platform's key store has no key for this database, or the person cancelled the prompt that asks for it. In JavaScript, also when the `answer` function of an `encryption` challenge throws or rejects, when a key store's `get` gives no key, or when either gives back anything but 32 bytes.
+`keyUnavailable` (`KeyUnavailableError`). The platform's key store has no key for this database, or the person cancelled the prompt that asks for it. In JavaScript, also when the `answer` function of an `encryption` challenge throws or rejects, when a key store's `get` gives no key, or when either gives back anything but 32 bytes. For a database that syncs, also when this device's sync keys cannot be found or opened: the file was moved or copied to another path, or `deviceKeysKey` is missing or different.
 
-**Fix:** The key store has no key for this database, or the person cancelled: ask again, or unlock it another way.
+**Fix:** The key store has no key for this database, or the person cancelled: ask again, or unlock it another way. For sync keys, give the same `deviceKeysKey` as before, or pair the database again as a new device.
 
 ### Unsupported suite
 
@@ -188,4 +188,4 @@ These come with sync, from changes other devices made. A change refused so is no
 
 **Fix:** A copy of a database wrote under another copy's device id; the docs on copied databases say what to do.
 
-The change is not stored, and this database refuses every later change made under that device id, because those changes may build on the refused one. Changes it already holds are not affected. It happens when a database file was copied, backed up or restored together with its record of write numbers, so the copy could not tell that it is a copy. To prevent it, copy and back up only the database file, never the device folder with it ([Copy or restore a database file](docs/core/database.md#copy-or-restore-a-database-file)). The alpha has no sync between devices, so this happens only in tests that exchange changes with `cairndb/testing`. With sync (planned), the copy whose device id is refused will take a new device id on its own.
+The change is not stored, and this database refuses every later change made under that device id, because those changes may build on the refused one. Changes it already holds are not affected. It happens when a database file was copied, backed up or restored together with its record of write numbers, so the copy could not tell that it is a copy. To prevent it, copy and back up only the database file, never the device folder with it ([Copy or restore a database file](docs/core/database.md#copy-or-restore-a-database-file)). It can happen through [sync](docs/sync.md), or in tests that exchange changes with `cairndb/testing`. With sync, the copy whose device id is refused takes a new device id on its own.

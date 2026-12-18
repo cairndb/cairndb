@@ -12,7 +12,7 @@ In most apps, the data lives on a server, and the app asks the server for it. Wi
 
 In a **local-first** app, the data lives on the device first. Your app reads and writes a database on the device, so every read and write is fast and works with no network. Devices then exchange their changes in the background, when they can.
 
-CairnDB is that database. In the alpha it stores data on one device; exchanging changes between devices (**sync**) is planned (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)). Everything below about several devices is already how the database stores and merges changes, and you can try it today in tests, where [`cairndb/testing`](../core/testing.md) connects databases in one process.
+CairnDB is that database. Exchanging changes between devices is called **sync**: from the alpha after `0.1.0-alpha.1`, the devices of one person sync through a relay (see [Sync](../sync.md)). You can also try everything below about several devices in tests, where [`cairndb/testing`](../core/testing.md) connects databases in one process.
 
 ## Changes, not copies
 

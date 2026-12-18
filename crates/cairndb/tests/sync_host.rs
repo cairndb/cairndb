@@ -1431,6 +1431,67 @@ fn a_database_opened_with_durability_normal_cannot_sync() {
     assert!(keys.0.lock().unwrap().is_empty(), "no keys were made");
 }
 
+/// The relay is reached over TLS; plain `http:` only on this machine (`spec/sync.md` 4.1).
+#[test]
+fn a_relay_without_tls_is_refused_unless_on_this_machine() {
+    for (origin, allowed) in [
+        ("http://relay.example.org", false),
+        ("ftp://relay.example.org", false),
+        ("http://localhost:8080", true),
+        ("http://127.0.0.1:8080", true),
+        ("http://[::1]:8080", true),
+    ] {
+        let mut world = World::new(options());
+        let a = world.add('A');
+        let identity = PrivateKeys::from_seeds(&world.identity);
+        let device = &mut world.devices[a];
+        let new = NewSync {
+            origin,
+            options: options(),
+            key_store: device.keys.clone(),
+            transport: Box::new(Pipe(device.wire.clone())),
+        };
+        let made = SyncHost::create(device.db.as_mut().unwrap(), new, &identity, None);
+        match made {
+            Ok(_) => assert!(allowed, "{origin}"),
+            Err(refused) => {
+                assert!(!allowed, "{origin}: {refused}");
+                assert_eq!(refused.kind(), ErrorKind::InvalidValue);
+            }
+        }
+    }
+}
+
+/// A database closed between `create` and `start` resumes, and syncs once started.
+#[test]
+fn a_database_closed_before_it_started_resumes() {
+    let mut world = World::new(options());
+    let a = world.add('A');
+    world.write(a, 1);
+    let options = world.options;
+    let identity = PrivateKeys::from_seeds(&world.identity);
+    let device = &mut world.devices[a];
+    let new = device.new_sync(options);
+    let host = SyncHost::create(device.db.as_mut().unwrap(), new, &identity, None).unwrap();
+    device.host = Some(host);
+    let made = fingerprint(&world, a);
+    let device = &mut world.devices[a];
+    device.host = None;
+    device.db.take().unwrap().close().unwrap();
+    device.db = Some(open(&device.dir, &device.record, device.zeros));
+    let transport = Box::new(Pipe(device.wire.clone()));
+    let keys = device.keys.clone();
+    let host = SyncHost::resume(device.db(), options, keys, transport)
+        .unwrap()
+        .expect("the database syncs");
+    device.host = Some(host);
+    assert_eq!(fingerprint(&world, a), made);
+    let now = world.now;
+    host!(world, a, |h, db| h.start(db, now)).unwrap();
+    world.settle();
+    assert_eq!(world.devices[a].status().unwrap().state, State::UpToDate);
+}
+
 /// A database that holds data cannot join one that syncs (`spec/sync.md` section 7.3).
 #[test]
 fn a_database_with_data_cannot_join() {

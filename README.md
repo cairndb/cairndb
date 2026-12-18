@@ -199,13 +199,15 @@ More in the package guides: [`cairndb`](bindings/js/README.md) and [`@cairndb/re
 
 <br />
 
-## Coming next: sync and sharing (planned API)
+## Sync, and sharing next (planned API)
+
+Sync through a relay comes with the alpha after `0.1.0-alpha.1` ([Sync](site/docs/sync.md)); sharing is planned:
 
 ```ts
-import { syncRelay } from "cairndb/sync-relay";
-import { syncDirect } from "cairndb/sync-direct";
+import { sync } from "cairndb/sync";
 
-await db.addSync(syncRelay({ url: "wss://relay.example.com" }), syncDirect());
+const db = await createDatabase({ name: "shop", collections, sync: sync({ relay: "https://relay.example.com" }) });
+const { recoveryWords } = await db.sync.create();
 
 const space = await db.createSpace({ name: "Shop team", collections: ["products"] });
 const link  = await space.invite({ role: "editor", expiresIn: "7d" });

@@ -44,7 +44,7 @@ An import is all or nothing: if any line fails, nothing is stored, and the error
 By default, a record whose key the database already holds fails the import with [`exists`](../generated/errors.md#exists). The `onExisting` option chooses otherwise:
 
 - `"skip"` leaves the record as it is. Its line is not checked against the schema. The report counts it under `skipped`.
-- `"replace"` makes the record show the line's values, as if the line were inserted: a field the line leaves out gets its default, or no value. The import does this with ordinary changes of this device, which stay in the record's [history](records.md#read-a-records-history): it sets the fields whose values differ, adds the difference to each counter, and adds and removes set values. A field in [conflict](conflicts.md) is set too, which closes the conflict. A record that already shows the line's values gets no change, but the report still counts it under `replaced`. Once sync comes (planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)), these changes reach other devices like any others, so an amount that another device adds to a counter at the same time is kept on top of the imported value.
+- `"replace"` makes the record show the line's values, as if the line were inserted: a field the line leaves out gets its default, or no value. The import does this with ordinary changes of this device, which stay in the record's [history](records.md#read-a-records-history): it sets the fields whose values differ, adds the difference to each counter, and adds and removes set values. A field in [conflict](conflicts.md) is set too, which closes the conflict. A record that already shows the line's values gets no change, but the report still counts it under `replaced`. With [sync](../sync.md), these changes reach other devices like any others, so an amount that another device adds to a counter at the same time is kept on top of the imported value.
 
 A key given twice in one import meets, the second time, the record the first line wrote: by default the import fails, and with `"skip"` or `"replace"` the second line is skipped or replaces the first.
 
@@ -73,7 +73,7 @@ With `conflicts: true`, a record whose `title` two devices changed at once is wr
 - A large import makes the database file grow by the input's size while it runs, besides the records it stores. A full disk fails it with [`storageFull`](../generated/errors.md#storage-full), and nothing is stored.
 - In Node, an export is made in memory in full.
 - An import of any size is stored in as many transactions as the size limit of a transaction needs (4 MiB less 64 bytes once CairnDB has encoded them), all committed together. One record whose encoding alone is over that limit fails the import with [`invalidValue`](../generated/errors.md#invalid-value) and stores nothing.
-- Once sync comes (planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)), other devices receive a large import as several transactions, so a device that takes them in may hold part of the import for a while before the rest arrives.
+- With [sync](../sync.md), other devices receive a large import as several transactions, so a device that takes them in may hold part of the import for a while before the rest arrives.
 
 ## Learn more
 

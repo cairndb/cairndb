@@ -17,7 +17,7 @@ CairnDB is for **private data owned by people and teams that must keep working o
 | How many people share one space? | 1 to a few hundred | A few thousand | Tens of thousands or more |
 | How fast must others see a change? | Seconds | Under a second on a direct link | Tens of milliseconds, guaranteed |
 
-Some answers depend on features that are **planned**: sync, shared spaces, a trusted helper device and partial sync. The alpha is the local database; see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+Some answers depend on features that are **planned**: shared spaces, a trusted helper device and partial sync. [Sync](../sync.md) between the devices of one person is available from the alpha after `0.1.0-alpha.1`; see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md) for the rest.
 
 ## Examples
 

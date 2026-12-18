@@ -42,7 +42,7 @@ Add-ons that talk to the network (sync) follow the same rule: the protocol logic
 
 ## 5. Add-ons switch on the same way everywhere
 
-Cargo features in Rust, subpath entry points in JavaScript (`cairndb/sync-relay`), products in Swift, modules in Kotlin. An app that uses no add-on ships none.
+Cargo features in Rust, subpath entry points in JavaScript (`cairndb/encryption`, `cairndb/sync`), products in Swift, modules in Kotlin. An app that uses no add-on ships none.
 
 In JavaScript, the core and SQLite are one WebAssembly file, and an add-on must be compiled into that same file: encryption at rest is a file layer inside SQLite, and sync reads the core's change log in the same memory. The Rust toolchain cannot yet link separate WebAssembly files together at run time with one shared memory. So add-ons reach JavaScript as builds of that one file:
 
@@ -50,7 +50,7 @@ In JavaScript, the core and SQLite are one WebAssembly file, and an add-on must 
 - An app names the add-ons it uses when it opens a database, and the Worker loads the smallest prebuilt build that holds them. A browser downloads only that build.
 - An app that wants exactly its own set builds the file with the package's build script and gives the package its address.
 
-The package's files still hold every prebuilt build, so a service worker that caches every file of an app would fetch them all; an app that cares uses its own build. The list of prebuilt builds, and this choice, are recorded in [ADR 0011](decisions/0011-encryption.md#2026-12-10-encryption-at-rest-on-the-web), with the first add-on: for now the core alone, and the core with encryption at rest, which an app opts into by importing `cairndb/encryption`.
+The package's files still hold every prebuilt build, so a service worker that caches every file of an app would fetch them all; an app that cares uses its own build. The list of prebuilt builds, and this choice, are recorded in [ADR 0011](decisions/0011-encryption.md#2026-12-10-encryption-at-rest-on-the-web), with the first add-on: for now the core alone, and the core with encryption at rest and sync, which an app opts into by importing `cairndb/encryption` or `cairndb/sync`.
 
 ## 6. A library, not an app
 

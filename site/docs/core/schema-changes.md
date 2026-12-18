@@ -62,11 +62,11 @@ A custom step names a function you give in `migrations`. It gets the step's `fro
 
 Each custom step has **examples**: inputs and the outputs your function must give. CairnDB runs them every time the database opens, so a function that changed by mistake is caught. Put in the inputs where platforms differ most: text beyond ASCII, large integers, fractions.
 
-Keep the functions of every version in your app: once sync comes (planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)), a change made under version 1 can arrive from another device at any time, and the database reads it through every later version's migration.
+Keep the functions of every version in your app: with [sync](../sync.md), a change made under version 1 can arrive from another device at any time, and the database reads it through every later version's migration.
 
 ## How a migration runs
 
-A migration **never rewrites your data**. Instead, each device reads changes made under an older version through the migration, and merges them with the changes made under the new version as usual. This is what lets devices on different versions keep working together: when sync comes, a change from a device still on an old version is translated on arrival, and nothing written at the same time is lost.
+A migration **never rewrites your data**. Instead, each device reads changes made under an older version through the migration, and merges them with the changes made under the new version as usual. This is what lets devices on different versions keep working together: when they sync, a change from a device still on an old version is translated on arrival, and nothing written at the same time is lost.
 
 When a database moves to a new version, it translates the existing records while it opens. The `migrationProgress` event reports how far it has got. This takes time on large collections: see [Performance](../performance.md).
 

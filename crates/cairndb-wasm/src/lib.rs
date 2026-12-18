@@ -36,6 +36,8 @@ mod ops;
 mod platform;
 mod storage;
 mod stream;
+#[cfg(feature = "encryption")]
+mod sync;
 
 pub use database::WasmDatabase;
 pub use storage::{install_nodefs, install_opfs, opfs_capacity};

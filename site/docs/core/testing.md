@@ -48,7 +48,7 @@ The options of `createTestDatabase`, besides those of `createDatabase` (`collect
 ## Limits
 
 - Test databases use a random source that is not secure. Never use them in your app.
-- `sync` is a test tool: it is not the sync between devices, which is planned (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
+- `sync` is a test tool: it is not the [sync](../sync.md) between devices through a relay.
 
 ## Learn more
 

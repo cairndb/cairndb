@@ -32,7 +32,7 @@ import {
   type WayRequest,
 } from "./encryption-data.ts";
 import { waysForNew, waysForOpen } from "./encryption-unlock.ts";
-import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
+import { Engine, type EngineConfig, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { InvalidValueError, StorageError } from "./errors.ts";
 import { localConnection } from "./local-connection.ts";
 import {
@@ -50,6 +50,7 @@ import type {
   ConnectOptions,
   Connector,
   DeleteOptions,
+  SyncWire,
 } from "./protocol.ts";
 import {
   type CallLog,
@@ -93,6 +94,14 @@ async function loadWasm(build?: EncryptionBuild, wasmUrl?: string): Promise<Wasm
     loaded.set(glue, module);
   }
   return module;
+}
+
+/** Sync for the engine, run by the build's `Sync` class. */
+export function syncConfig(module: WasmModule, wire: SyncWire | undefined): EngineConfig["sync"] {
+  if (!wire) return undefined;
+  const Sync = module.Sync;
+  if (!Sync) throw new InvalidValueError("invalidValue", "this wasm build has no sync");
+  return { wire, makeSync: () => new Sync() };
 }
 
 /**
@@ -224,7 +233,10 @@ export async function openHere(
   options: ConnectOptions,
   hooks: HereHooks = {},
 ): Promise<OpenedHere> {
-  const module = await loadWasm(options.encryption?.data.build, options.wasmUrl);
+  const module = await loadWasm(
+    options.encryption?.data.build ?? options.sync?.build,
+    options.wasmUrl,
+  );
   // Before anything is made for the database: its lock file and write-number record.
   module.checkDatabaseName(options.name);
   const rules = await loadFunctions<RuleFunction>(options.rules, "rules");
@@ -289,6 +301,7 @@ export async function openHere(
             pageSize: options.pageSize,
             log: options.log,
             encryption,
+            sync: syncConfig(module, options.sync),
           },
           emit,
           () => {

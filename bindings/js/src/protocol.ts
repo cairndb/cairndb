@@ -98,7 +98,50 @@ export type Request =
    * which a tab that does not hold the database checks its own `encryption` against.
    */
   | { op: "keyFile" }
+  /** A call of `db.sync`, run by the engine's sync driver (`sync-driver.ts`). */
+  | { op: "sync"; call: SyncCall; args: unknown[] }
   | { op: "close" };
+
+/** The calls of `db.sync`, as they cross to the engine. */
+export type SyncCall =
+  | "create"
+  | "forPairing"
+  | "start"
+  | "stop"
+  | "syncNow"
+  | "flush"
+  | "status"
+  | "fingerprint"
+  | "syncId"
+  | "setAppToken"
+  | "clearNotices"
+  | "startPairing"
+  | "pairWithCode"
+  | "confirmPairing"
+  | "cancelPairing"
+  | "removeDevices"
+  | "leave"
+  | "reset"
+  | "sendReset";
+
+/**
+ * Sync as it crosses to the engine (`cairndb/sync`'s `sync` function): plain data. When the
+ * app gives no `keyWrap`, a browser's Worker gives the wasm side a key it derives, as a handle.
+ */
+export interface SyncWire {
+  /** The relay's origin, such as `https://relay.example.org`. */
+  relay: string;
+  /** The sync options of `spec/sync.md` section 16, as the wasm crate reads them. */
+  options?: Record<string, unknown> | undefined;
+  /** Whether a database that synced before starts syncing when it opens. Default true. */
+  start?: boolean | undefined;
+  /** The app's sign-in token at the open, if any. */
+  appToken?: string | undefined;
+  /** The build that syncs: the encryption build's glue and wasm file. */
+  build: { glue: string; wasm: string };
+  /** The key the device keys' seeds are sealed with in the write-number record, if any. */
+  keyWrap?: Uint8Array | undefined;
+}
 
 /** The result of one item of a bulk write: its key, or the error that left it out. */
 export type BulkItemData = { key: string } | { error: ErrorData };
@@ -200,6 +243,13 @@ export type EngineEvent =
       message: string;
     }
   | { type: "exportChunk"; stream: number; chunk: Uint8Array }
+  /** Sync's status changed (`spec/sync.md` section 15); the fields are the status's. */
+  | ({ type: "syncStatus" } & Record<string, unknown>)
+  /** A pairing's step (`spec/sync.md` section 9). */
+  | ({ type: "pairing"; pairing: number; kind: string } & Record<string, unknown>)
+  | { type: "syncIdentityNeeded" }
+  | { type: "syncJoinFailed"; error: { code: string; reason: string } }
+  | { type: "syncStartFailed"; error: { code: string; message: string } }
   | {
       type: "slowQuery";
       collection: string;
@@ -303,6 +353,8 @@ export interface ConnectOptions extends PlaceOptions {
   test?: { time: number; seed: number; deviceByte: number } | undefined;
   /** Encryption at rest, from `cairndb/encryption`. */
   encryption?: EncryptionParts | undefined;
+  /** Sync, from `cairndb/sync`. */
+  sync?: SyncWire | undefined;
   /**
    * Where the engine runs: `"worker"`, in a Worker of its own (in Node, a worker thread), or
    * `"main"`, in the app's own thread. Each platform has its default.

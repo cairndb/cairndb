@@ -1,0 +1,85 @@
+// Samples of the page "Sync" (docs/sync.md). Type-checked by the site's build; two devices
+// syncing through the relay program are tested in bindings/js (test/sync.test.ts).
+import { createDatabase } from "cairndb";
+
+declare const collections: NonNullable<Parameters<typeof createDatabase>[0]["collections"]>;
+declare function showOnce(words: string): void;
+declare function showQrCode(bytes: Uint8Array): void;
+declare function scanQrCode(): Promise<Uint8Array>;
+declare function askPerson(question: string): Promise<boolean>;
+declare function signInToken(): Promise<string>;
+declare function saveDevice(fingerprint: string): void;
+
+// #region open
+import { sync } from "cairndb/sync";
+
+const db = await createDatabase({
+  name: "shop",
+  collections,
+  sync: sync({ relay: "https://relay.example.org" }),
+});
+// #endregion open
+
+// #region create
+// on the first device, once: the database starts syncing
+const { recoveryWords } = await db.sync.create();
+showOnce(recoveryWords); // the person writes the 24 words down; CairnDB keeps no copy
+// #endregion create
+
+// #region pair-current
+// on the laptop, which syncs: make a code for the phone
+db.on("pairing", async (event) => {
+  if (event.kind === "asksToJoin") {
+    // both screens show the start of the phone's fingerprint
+    const same = await askPerson(`Is the phone showing ${event.fingerprint.slice(0, 8)}?`);
+    if (same) await db.sync.confirmPairing(event.pairing);
+    else await db.sync.cancelPairing(event.pairing);
+  }
+});
+const code = await db.sync.pairingCode("scanned");
+if (code.kind === "scanned") showQrCode(code.code);
+// #endregion pair-current
+
+// #region pair-new
+// on the phone, whose database is empty
+const phone = await createDatabase({
+  name: "shop",
+  collections,
+  sync: sync({ relay: "https://relay.example.org" }),
+});
+const { fingerprint } = await phone.sync.pairWithCode(await scanQrCode());
+// show fingerprint.slice(0, 8); the phone syncs once the laptop confirms
+phone.on("pairing", (event) => {
+  if (event.kind === "joining") console.log("joined", event.syncId);
+});
+// #endregion pair-new
+console.log(fingerprint);
+
+// #region status
+db.on("syncStatus", (status) => {
+  console.log(status.state, status.pendingUp); // "upToDate" 0
+  for (const device of status.devices) console.log(device.fingerprint, device.current);
+});
+const status = await db.sync.status(); // undefined while the database does not sync
+// #endregion status
+console.log(status);
+
+// #region device
+// this device's fingerprint: 64 hex digits, the same for as long as it keeps its keys
+const mine = await db.sync.fingerprint();
+if (mine) saveDevice(mine);
+// #endregion device
+
+// #region sign-in
+const signed = await createDatabase({
+  name: "shop",
+  collections,
+  sync: sync({ relay: "https://relay.example.org", appToken: await signInToken() }),
+});
+// when your sign-in is refreshed, give the new token: the next connection carries it
+await signed.sync.setAppToken(await signInToken());
+// #endregion sign-in
+
+// #region remove
+await db.sync.removeDevices(["0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"]);
+// #endregion remove

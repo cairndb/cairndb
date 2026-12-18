@@ -11,6 +11,7 @@ import { internal } from "./internals.ts";
 import { checkLogOptions, type LogOptions, logSettings } from "./log.ts";
 import type { Connector, PlaceOptions } from "./protocol.ts";
 import type { CollectionsInput, SchemaVersion, Shapes } from "./schema.ts";
+import { type Sync, syncParts } from "./sync-data.ts";
 
 /** How a database is stored. */
 export type StorageKind = "opfs" | "file" | "memory";
@@ -185,6 +186,12 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput>
    */
   encryption?: Encryption;
   /**
+   * Sync with a relay: make it with the `sync` function of `cairndb/sync`, whose import loads
+   * the build of CairnDB that syncs. Then `db.sync` turns it on. A database that syncs needs
+   * `durability: "full"`, the default.
+   */
+  sync?: Sync;
+  /**
    * Event listeners, connected before the database opens, so that events of opening are not
    * missed: `migrationProgress` while a move translates, `migrationFailed`, `quarantine`.
    * {@link Database.on} adds more later.
@@ -271,6 +278,13 @@ export async function openDatabase<const C extends CollectionsInput>(
       : typeof options.rules === "string"
         ? options.rules
         : undefined;
+  const sync = options.sync === undefined ? undefined : syncParts(options.sync);
+  if (sync && options.durability === "normal") {
+    throw new InvalidValueError(
+      "invalidValue",
+      '`durability: "normal"` can lose the last writes in a power cut, which a database that syncs must never do: leave `durability` out, or give "full"',
+    );
+  }
   checkWholeNumber("batchWrites", options.batchWrites, 1);
   checkWholeNumber("statementCache", options.statementCache, 0);
   checkFileSettings(options);
@@ -314,6 +328,7 @@ export async function openDatabase<const C extends CollectionsInput>(
       pageSize: options.pageSize,
       test,
       encryption,
+      sync,
       thread: options.thread,
       timeout: options.timeout,
       ...place,

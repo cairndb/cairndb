@@ -62,7 +62,7 @@ A relay serves one origin (scheme, host and port), for example `https://relay.ex
 
 `{syncId}` and `{address}` are lower-case hexadecimal. Blob requests carry the session token as `Authorization: Bearer` followed by the token in unpadded base64url ([RFC 4648 section 5](https://www.rfc-editor.org/rfc/rfc4648#section-5)). The relay MUST check that the SHA-256 of an uploaded blob equals its address, else `addressMismatch`, and that the session holds the database.
 
-The WebSocket's upgrade request and each blob request MAY also carry the **app token**: the app's own sign-in, which an access check that the operator adds may use to let a request through or refuse it (401 `unauthenticated`); CairnDB's own login does not depend on it, and it never sees a key. The open-source relay reads it from the header `cairndb-app-token` (its program can read the request's cookies instead, for browsers) and refuses a request that sends that header twice, or a value over 8 KiB, with 400 `malformed`.
+The WebSocket's upgrade request and each blob request MAY also carry the **app token**: the app's own sign-in, which an access check that the operator adds may use to let a request through or refuse it (401 `unauthenticated`); CairnDB's own login does not depend on it, and it never sees a key. The open-source relay reads it from the header `cairndb-app-token`, or, from a request without that header, from the cookie `cairndb-app-token` (a browser's WebSocket cannot send a header; the program can name another cookie), and refuses a request that sends that header twice, or a value over 8 KiB, with 400 `malformed`.
 
 Blob answers:
 

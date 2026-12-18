@@ -6,7 +6,7 @@ title: Conflicts
 
 A **conflict** is how CairnDB tells your app that two devices changed the same field to different values at the same time, and that the field's merge rule (`keepBoth`, the default) wants a person or your code to choose. Nothing is lost: both values are kept until your app resolves the conflict.
 
-Conflicts appear when devices merge their changes. Sync between devices is **planned** (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)), so in the alpha you meet conflicts in tests, where [`cairndb/testing`](testing.md) connects two databases in one process. The examples on this page do that: `laptop` and `phone` stand for two devices.
+Conflicts appear when devices merge their changes, when they [sync](../sync.md). You can also meet them in tests, where [`cairndb/testing`](testing.md) connects two databases in one process. The examples on this page do that: `laptop` and `phone` stand for two devices.
 
 ## See two devices merge
 

@@ -60,7 +60,7 @@ Updating a record that does not exist fails with [`notFound`](../generated/error
 ```ts file=samples/run/writes.ts region=delete
 ```
 
-A deleted record is gone from reads and queries. CairnDB keeps a small marker of the delete, so that other devices learn of it when sync comes. You can insert the same key again later: it starts a new record, with nothing carried over.
+A deleted record is gone from reads and queries. CairnDB keeps a small marker of the delete, so that other devices learn of it when they [sync](../sync.md). You can insert the same key again later: it starts a new record, with nothing carried over.
 
 ## Write many records at once
 
@@ -92,7 +92,7 @@ A deleted record is gone from reads and queries. CairnDB keeps a small marker of
 - A counter total that would no longer fit 64 bits on this device fails with [`counterOverflow`](../generated/errors.md#counter-overflow).
 - A value with arrays and objects nested more than 64 levels deep, or one that contains itself, fails with [`invalidValue`](../generated/errors.md#invalid-value). So does a call that holds more than a million values in all, counting a value held in two places twice: a bulk write or a transaction counts as one call.
 - The writes of a transaction, and so of a bulk write, to collections that sync (every collection but [local-only](local-only.md) ones) may take at most 4 MiB less 64 bytes (4,194,240 bytes) once CairnDB has encoded them; a larger one fails with [`invalidValue`](../generated/errors.md#invalid-value), and nothing is written. Split it into smaller ones. A single insert or update must fit too, so one write cannot give a record more than that.
-- Two devices that insert the same key without seeing each other's insert do not fail: once sync comes (planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)), the two records merge field by field. If your app wants two separate records, let CairnDB make the keys.
+- Two devices that insert the same key without seeing each other's insert do not fail: once they [sync](../sync.md), the two records merge field by field. If your app wants two separate records, let CairnDB make the keys.
 
 ## Learn more
 

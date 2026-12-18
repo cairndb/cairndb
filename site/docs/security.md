@@ -18,7 +18,7 @@ The alpha is a database on one device. It protects your data from mistakes, not 
 ## What it does not protect yet
 
 - **Data on disk is not encrypted unless you turn it on.** Anyone who can read the database file, or the browser profile, can read the records of a plain database. [Encryption at rest](encryption-at-rest.md) keeps the file unreadable without its secret; it has not been reviewed by an outside security expert.
-- **Nothing leaves the device**, because sync is not built yet. End-to-end encryption of everything that leaves the device is planned, together with sync.
+- **Sync's encryption has not been reviewed** by an outside security expert. With [sync](sync.md), every change is encrypted on the device, with keys the relay never sees.
 - **No access control.** Any code that runs in your app's process, or on your site's origin in a browser, can open the database.
 
 The encryption, built and planned, is described in [ADR 0011](https://github.com/cairndb/cairndb/blob/main/decisions/0011-encryption.md) and a draft [threat model](https://github.com/cairndb/cairndb/blob/main/spec/threat-model.md): what it will protect, from whom, and what it will not. The parts not built yet are proposals and may change before they are. The encryption has not been reviewed by an outside security expert; its [specification](https://github.com/cairndb/cairndb/blob/main/spec/encryption.md) and [test vectors](https://github.com/cairndb/cairndb/tree/main/spec/vectors/encryption) are public, for anyone to check. See the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).

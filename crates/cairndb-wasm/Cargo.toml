@@ -12,9 +12,17 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# Encryption at rest (`spec/encryption.md` section 5): the package's second wasm build, which an
-# app loads only when it imports `cairndb/encryption`. The default build holds no cryptography.
-encryption = ["cairndb/encryption", "dep:getrandom", "dep:zeroize"]
+# Encryption at rest (`spec/encryption.md` section 5) and sync (`spec/sync.md`): the package's
+# second wasm build, which an app loads only when it imports `cairndb/encryption` or
+# `cairndb/sync`. The default build holds no cryptography.
+encryption = [
+    "cairndb/encryption",
+    "cairndb/sync",
+    "dep:cairndb-crypto",
+    "dep:cairndb-sync",
+    "dep:getrandom",
+    "dep:zeroize",
+]
 
 # Everything is for wasm32-unknown-unknown; on other targets the crate is empty.
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
@@ -34,6 +42,10 @@ rsqlite-vfs.workspace = true
 # only.
 getrandom = { workspace = true, optional = true, features = ["wasm_js"] }
 zeroize = { workspace = true, optional = true }
+# Sync in the encryption build: the recovery words, the seal of device keys in the key store, and
+# the sync status's types.
+cairndb-crypto = { workspace = true, optional = true }
+cairndb-sync = { workspace = true, optional = true }
 
 [lints]
 workspace = true

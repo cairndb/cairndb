@@ -13,7 +13,7 @@ A **local-only collection** keeps its records on the device that wrote them: the
 
 `local: true` in a collection's schema makes it local-only. Everything else works as in any collection: writes, queries, live queries, conflicts, history and transactions. One transaction may write to local-only and other collections; it is still stored whole or not at all.
 
-Sync is **planned** (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)). When it comes, a local-only collection's changes stay out of it, and its records never arrive from another device. A test with [`cairndb/testing`](testing.md) shows this already.
+When the database [syncs](../sync.md), a local-only collection's changes stay out of it, and its records never arrive from another device. A test with [`cairndb/testing`](testing.md) shows this too.
 
 ## Options
 

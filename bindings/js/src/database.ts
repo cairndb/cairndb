@@ -37,6 +37,7 @@ import type {
   Shape,
   Shapes,
 } from "./schema.ts";
+import { DatabaseSync, type PairingEvent, type SyncStatus } from "./sync.ts";
 import {
   runTransaction,
   type Transaction,
@@ -93,6 +94,19 @@ export interface DatabaseEvents {
     write: WriteId;
     message: string;
   };
+  /** Sync's status changed (`spec/sync.md` section 15). */
+  syncStatus: SyncStatus;
+  /** A step of a pairing (`spec/sync.md` section 9). */
+  pairing: PairingEvent;
+  /** A reset waits and the recovery words are needed again: call `db.sync.sendReset`. */
+  syncIdentityNeeded: Record<string, never>;
+  /** The database joined by pairing but was not added in time: it no longer syncs. */
+  syncJoinFailed: { error: { code: "pairingFailed"; reason: string } };
+  /**
+   * `db.sync.create` made the identity but sync could not start: the recovery words came back
+   * all the same. Call `db.sync.start` again.
+   */
+  syncStartFailed: { error: { code: string; message: string } };
 }
 
 /**
@@ -148,6 +162,11 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   readonly #onListenerError: ListenerErrorHandler | undefined;
   #queryOptions: QueryOptions;
   #closed = false;
+  /**
+   * Sync of this database (`spec/sync.md`): turning it on, pairing, the status. The database
+   * must be opened with `sync` from `cairndb/sync`.
+   */
+  readonly sync: DatabaseSync = new DatabaseSync((request) => this.#request(request));
   readonly #internals: DatabaseInternals = {
     request: (request) => this.#request(request),
     write: (ops) => this.#write(ops),

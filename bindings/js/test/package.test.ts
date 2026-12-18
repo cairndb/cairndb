@@ -79,11 +79,11 @@ test("the package exports the API and nothing of its insides", () => {
   assert.deepEqual(Object.keys(encryptionBrowser).sort(), ENCRYPTION);
 });
 
-test("only `cairndb/encryption` names the encryption build", () => {
+test("only `cairndb/encryption` and `cairndb/sync` name the encryption build", () => {
   // An app that does not import it must not download it: no other module may hold its address.
   const folder = new URL("../src/", import.meta.url);
   for (const file of readdirSync(folder).filter((f) => f.endsWith(".ts"))) {
-    if (file === "encryption.ts") continue;
+    if (file === "encryption.ts" || file === "sync-setup.ts") continue;
     const text = readFileSync(new URL(file, folder), "utf8");
     assert.doesNotMatch(text, /wasm\/encryption/, `${file} names the encryption build`);
   }

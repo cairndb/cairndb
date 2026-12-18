@@ -107,6 +107,19 @@ importers:
         specifier: 8.4.2
         version: 8.4.2(@types/node@22.20.7)(jiti@1.21.7)(terser@5.51.4)(yaml@2.9.1)
 
+  examples/sync-notes:
+    dependencies:
+      cairndb:
+        specifier: workspace:*
+        version: link:../../bindings/js
+    devDependencies:
+      '@types/node':
+        specifier: 22.20.7
+        version: 22.20.7
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+
   integrations/react:
     devDependencies:
       '@playwright/test':

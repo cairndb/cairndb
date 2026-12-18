@@ -306,6 +306,8 @@ name = "cairndb-wasm"
 version = "0.1.0-alpha.1"
 dependencies = [
  "cairndb",
+ "cairndb-crypto",
+ "cairndb-sync",
  "getrandom 0.4.4",
  "js-sys",
  "rsqlite-vfs",
