@@ -1,0 +1,214 @@
+//! What the program's end-to-end tests share: the `cairndb-relay` binary started on localhost
+//! with its store in a folder of its own, raw HTTP requests, and WebSocket connections to it, one
+//! of them logged in to a new database.
+
+#![allow(dead_code, reason = "each test file uses part of it")]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use cairndb_crypto::{Key, OsRandom, PrivateKeys, Seeds};
+use cairndb_sync::protocol::{DatabaseSync, NewDatabase};
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+pub const SYNC_ID: [u8; 16] = [9; 16];
+
+/// The relay program, killed when dropped.
+pub struct RelayProcess {
+    child: Child,
+}
+
+impl RelayProcess {
+    pub fn start(port: u16, store: &Path) -> Self {
+        Self::start_with(port, store, &[])
+    }
+
+    /// As [`RelayProcess::start`], with more environment variables.
+    pub fn start_with(port: u16, store: &Path, variables: &[(&str, &str)]) -> Self {
+        let child = Command::new(env!("CARGO_BIN_EXE_cairndb-relay"))
+            .env("CAIRNDB_RELAY_ORIGIN", origin(port))
+            .env("CAIRNDB_RELAY_ADMISSION", "open")
+            .env("CAIRNDB_RELAY_LISTEN", format!("127.0.0.1:{port}"))
+            .env("CAIRNDB_RELAY_STORE", store)
+            .envs(variables.iter().copied())
+            .spawn()
+            .expect("the relay starts");
+        let relay = Self { child };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while http(port, "GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n").is_none() {
+            assert!(Instant::now() < deadline, "the relay never answered");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        relay
+    }
+}
+
+impl Drop for RelayProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn origin(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+pub fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+pub fn now() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+/// A folder for one test's store, removed at the end.
+pub struct Folder(pub PathBuf);
+
+impl Folder {
+    pub fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("cairndb-e2e-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One raw HTTP request; the response's text, or `None` if the relay is not there.
+pub fn http(port: u16, request: &str) -> Option<String> {
+    http_bytes(port, request.as_bytes())
+}
+
+/// As [`http`], with a request of any bytes.
+pub fn http_bytes(port: u16, request: &[u8]) -> Option<String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(request).ok()?;
+    let mut response = Vec::new();
+    let mut buffer = [0; 4096];
+    // Up to the end of the headers and the body that `Content-Length` gives, or the close.
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => response.extend_from_slice(&buffer[..n]),
+        }
+        let text = String::from_utf8_lossy(&response);
+        if let Some(end) = text.find("\r\n\r\n") {
+            let length = text[..end]
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(str::to_owned)
+                })
+                .and_then(|l| l.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let head = text[..end].to_ascii_uppercase();
+            if response.len() >= end + 4 + length || head.starts_with("HEAD") {
+                break;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&response).into_owned())
+}
+
+pub fn connect(port: u16) -> Option<WebSocket<MaybeTlsStream<TcpStream>>> {
+    let (socket, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}/v1/sync")).ok()?;
+    if let MaybeTlsStream::Plain(stream) = socket.get_ref() {
+        stream.set_nonblocking(true).unwrap();
+    }
+    Some(socket)
+}
+
+/// Sends one request on a blocking WebSocket and returns the reply's body.
+pub fn request(
+    socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    id: u32,
+    body: cairndb_sync::protocol::Body,
+) -> cairndb_sync::protocol::Body {
+    use cairndb_sync::protocol::Message as Wire;
+    socket
+        .send(Message::Binary(Wire::new(id, body).encode().into()))
+        .unwrap();
+    loop {
+        if let Message::Binary(bytes) = socket.read().unwrap() {
+            let reply = Wire::decode(&bytes).unwrap();
+            if reply.request_id == id {
+                return reply.body;
+            }
+        }
+    }
+}
+
+/// A WebSocket on which A created the database and logged in, and A's session token.
+pub fn logged_in(port: u16) -> (WebSocket<MaybeTlsStream<TcpStream>>, [u8; 32]) {
+    use cairndb_sync::protocol::{Body as Wire, login};
+
+    let identity = PrivateKeys::from_seeds(&Seeds::generate(&OsRandom).unwrap());
+    let a_seeds = Seeds::generate(&OsRandom).unwrap();
+    let a_keys = PrivateKeys::from_seeds(&a_seeds);
+    let sync = DatabaseSync::create(
+        NewDatabase {
+            sync_id: SYNC_ID,
+            identity: &identity,
+            device: PrivateKeys::from_seeds(&a_seeds),
+            device_ids: vec![[1; 16]],
+            epoch_key: Key::from_bytes([1; 32]),
+            admission: None,
+        },
+        &OsRandom,
+    )
+    .unwrap();
+    let list = sync.device_list();
+    let create = list
+        .entry(list.state().heads().first().unwrap())
+        .unwrap()
+        .encode();
+    let mut socket = connect(port).unwrap();
+    if let MaybeTlsStream::Plain(stream) = socket.get_ref() {
+        stream.set_nonblocking(false).unwrap();
+    }
+    let Message::Binary(first) = socket.read().unwrap() else {
+        panic!("a challenge")
+    };
+    let Wire::Challenge { nonce, .. } = cairndb_sync::protocol::Message::decode(&first)
+        .unwrap()
+        .body
+    else {
+        panic!("a challenge")
+    };
+    let created = Wire::CreateDatabase {
+        sync_id: SYNC_ID,
+        entry: create,
+        grants: Vec::new(),
+        admission: None,
+    };
+    assert_eq!(request(&mut socket, 1, created), Wire::Ok);
+    let body = login(&a_keys, &origin(port), &nonce, SYNC_ID, &OsRandom).unwrap();
+    let Wire::LoginResult { token, .. } = request(&mut socket, 2, body) else {
+        panic!("a login")
+    };
+    (socket, token)
+}

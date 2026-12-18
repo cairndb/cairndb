@@ -30,7 +30,7 @@ impl Limits {
     /// Counts a login from `address`; `Err` with the milliseconds to wait when it is over
     /// `per_minute`.
     pub(crate) fn login(&mut self, address: IpAddr, per_minute: u32, now: u64) -> Result<(), u64> {
-        count(&mut self.logins, key(address), per_minute, now)
+        count(&mut self.logins, address_key(address), per_minute, now)
     }
 
     /// Counts a mailbox request from `address`, as [`Limits::login`] does.
@@ -40,7 +40,7 @@ impl Limits {
         per_minute: u32,
         now: u64,
     ) -> Result<(), u64> {
-        count(&mut self.mailbox, key(address), per_minute, now)
+        count(&mut self.mailbox, address_key(address), per_minute, now)
     }
 
     /// Takes one batch from `device`'s bucket of `burst`, refilled at `per_second`; `Err` with
@@ -90,9 +90,10 @@ impl Limits {
 /// A thousandth of a batch is a bucket's unit.
 const ONE: u64 = 1_000;
 
-/// The key an address counts under: an IPv6 address by its /64, an IPv4 address (also one
-/// written as IPv6) whole.
-fn key(address: IpAddr) -> IpAddr {
+/// The key an address counts under in every limit per address (section 14): an IPv6 address
+/// by its /64, an IPv4 address (also one written as IPv6) whole.
+#[must_use]
+pub fn address_key(address: IpAddr) -> IpAddr {
     match address {
         IpAddr::V4(_) => address,
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(

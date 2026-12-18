@@ -311,10 +311,12 @@ impl RelayStore for MemoryStore {
         sync_id: &SyncId,
         address: &Hash,
         bytes: &[u8],
+        hash_state: &[u8],
     ) -> Result<(), Infallible> {
         if let Some((info, held)) = self.db_mut(sync_id).blobs.get_mut(address) {
             held.extend_from_slice(bytes);
             info.stored = held.len() as u64;
+            info.hash_state = hash_state.to_vec();
         }
         Ok(())
     }

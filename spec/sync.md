@@ -64,7 +64,7 @@ A relay serves one origin (scheme, host and port), for example `https://relay.ex
 
 Blob answers:
 
-- `PUT` sends the bytes from the offset that `Content-Range: bytes {first}-{last}/{size}` gives, or the whole blob from 0 with `Content-Length` and no `Content-Range`; one of the two is required. It answers 200 once the blob is whole, and 202 while bytes are missing.
+- `PUT` sends the bytes from the offset that `Content-Range: bytes {first}-{last}/{size}` gives, or the whole blob from 0 with `Content-Length` and no `Content-Range`; one of the two is required. It answers 200 once the blob is whole, and 202 while bytes are missing. A relay MAY stop reading a `PUT` that sends too slowly or stalls, keeping the bytes received, and answer 202 or close the connection; after a 202 that leaves bytes missing, or a broken connection, the device asks `HEAD` and goes on from the bytes stored.
 - `HEAD` answers 404 when the relay holds none of the blob. Otherwise it answers 200 with the blob's size as `Content-Length`, and the bytes stored as `Content-Range: bytes 0-{last}/{size}` (`bytes */{size}` when none is stored yet).
 - `GET` takes an optional `Range` of one span (`bytes={first}-{last}` or `bytes={first}-`; a span past the end is cut at it) and may answer fewer bytes than asked, at least one: 206 with `Content-Range` saying which, and the device asks again for the rest. Without `Range`, a blob that fits in one answer comes with 200.
 - A refused request answers with the `error` message of section 13 as its body (`application/cbor`) and an HTTP status: 400 `malformed` (also for a path or a `Range` that cannot be read), 401 `unauthenticated`, 403 `deviceRemoved` or `notDevice`, 404 `blobNotFound` or `unknownDatabase`, 409 `conflict`, 413 `tooLarge`, 416 `malformed` for a range that starts at or after the end of a blob that is not empty (an empty blob answers 200 with no bytes), 422 `addressMismatch`, 429 `rateLimited`, 507 `quotaExceeded`, and 500 for anything else. A bare 404 with no body is a version the relay does not serve.
@@ -78,7 +78,7 @@ The protocol version is the `/v1/` in the path. A relay that does not serve a ve
 - Every WebSocket message is one **binary** message holding one CBOR message (section 5). A text message, or a message that is not valid, closes the connection with close code 1002 after an `error` message `malformed`.
 - On opening, the relay sends `challenge` (request id 0); a device that has none 10 seconds after opening, when it wants to log in, asks with `getChallenge`. The device logs in (7.1) before any other request but `getChallenge`, `createDatabase`, `mailboxPut`, `mailboxGet` and `ping`; another request before login gets `unauthenticated`.
 - The relay handles one connection's requests in order and replies in that order. A device MAY send further requests before earlier replies arrive, up to the limit of section 14.
-- **Keepalive.** Browsers cannot send WebSocket pings from script, so keepalive is a message. A device sends `ping` when it has sent nothing for `keepAlive` (25 seconds by default), and treats `deadAfter` (60 seconds) without any message from the relay as a dead connection; `deadAfter` is at least twice `keepAlive`, so that a quiet, healthy connection is not closed. A request with no reply after `replyTimeout` (60 seconds) also closes the connection, as the relay may have lost it. The relay closes a connection that has sent nothing for 90 seconds. Section 16 gives the ranges.
+- **Keepalive.** Browsers cannot send WebSocket pings from script, so keepalive is a message. A device sends `ping` when it has sent nothing for `keepAlive` (25 seconds by default), and treats `deadAfter` (60 seconds) without any message from the relay as a dead connection; `deadAfter` is at least twice `keepAlive`, so that a quiet, healthy connection is not closed. A request with no reply after `replyTimeout` (60 seconds) also closes the connection, as the relay may have lost it. The relay closes a connection that has sent nothing for 90 seconds, and one with no login 60 seconds after it opened or after its last mailbox request not refused with `rateLimited` (12.2). Section 16 gives the ranges.
 - **Reconnecting.** After a close or a failure, the device waits a random time from 0 to *b*, where *b* starts at `reconnect.first` (1 second by default) and doubles after each failure up to `reconnect.max` (60 seconds); *b* goes back to `reconnect.first` once a connection has lasted 60 seconds. The random wait is not an option, `reconnect.first` is at least 1 second and `reconnect.max` at least 10 seconds: together they stop every device of a relay connecting again at once. A `goodbye` or an error with a retry time sets the least wait.
 - **One connection per relay** carries every database the device syncs there, unless the app asks for one per database (section 16).
 
@@ -629,7 +629,7 @@ A device MUST NOT drop a transaction or a sealed batch because of an error. Its 
 
 | State | Accepts | Moves to |
 |---|---|---|
-| `new` | Sends `challenge`; accepts `getChallenge`, `login`, `createDatabase`, `mailboxPut`, `mailboxGet`, `ping` | `ready` on a login that opened a database; closed after a refused login or 90 seconds of silence |
+| `new` | Sends `challenge`; accepts `getChallenge`, `login`, `createDatabase`, `mailboxPut`, `mailboxGet`, `ping` | `ready` on a login that opened a database; closed after a refused login, 90 seconds of silence, or 60 seconds with no login since it opened or since its last `mailboxPut` or `mailboxGet` that was not refused with `rateLimited` (a pairing's mailbox reads keep it open) |
 | `ready` | Every request for the databases the sessions opened (one session per sync id); `login` again to open more | closed on `goodbye` (session expired, device removed, the relay stopping) or silence |
 
 When a device is removed or reset away, the relay sends its connections `goodbye` `deviceRemoved` and closes them, and its tokens stop working.
@@ -703,6 +703,8 @@ These limits stop memory exhaustion and abuse. A relay MAY set lower ones for up
 | Batches stored | 50 a second per device, bursts of 500 |
 | Blobs | as the attachments spec sets; snapshots up to the operator's quota |
 | A retry time in `goodbye` or an error | at most 24 hours; a device treats a larger value as 24 hours |
+
+A relay MAY also limit its open connections, HTTP requests a second and blob transfers in flight per IP address or per session (an IPv6 address by its /64, or a wider block for transfers), and its memory for requests and replies in flight overall, answering a reply it has no memory for with `rateLimited` and the wait; it MAY read no more of a WebSocket while many of its replies are unread, and MAY refuse a message over a smaller size (the reference: 256 KiB) on a connection with no login, with `tooLarge`, the limit and code 1009. Past a limit it answers HTTP 429 with `rateLimited` and the wait, reads no more until there is room, or, for a connection it cannot answer, closes it; a device treats a closed connection as a network failure and reconnects with backoff (4.2).
 
 ## 15. Sync status for the app
 

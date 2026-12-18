@@ -12,7 +12,8 @@
 //! - **Format.** The file says it is a relay store (`application_id`) and gives its format
 //!   (`user_version`): another file, or a format this program does not know, is refused.
 //! - **Blobs** are in the same file, in parts as they arrive, so that a blob's checks and its
-//!   deletion are in the same transactions as the rest.
+//!   deletion are in the same transactions as the rest. Each blob's row keeps the SHA-256 state of
+//!   its bytes so far, so the last part only finishes the hash.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -30,7 +31,8 @@ pub(crate) struct SqliteStore {
 /// What SQLite's `application_id` holds in a relay store: "CDBR".
 const APPLICATION_ID: i64 = 0x4344_4252;
 /// The store's format, in `user_version`. A later format comes with its upgrade from this one.
-const FORMAT: i64 = 1;
+/// Format 1 (before each blob kept its hash state) was never released, and is refused.
+const FORMAT: i64 = 2;
 
 /// The tables. Ids, fingerprints and hashes are blobs of their bytes; times are milliseconds
 /// since the Unix epoch.
@@ -94,6 +96,7 @@ CREATE TABLE IF NOT EXISTS blobs (
     stored INTEGER NOT NULL,
     uploader BLOB NOT NULL,
     snapshot INTEGER NOT NULL,
+    hash_state BLOB NOT NULL,
     PRIMARY KEY (sync_id, address)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blob_parts (
@@ -457,7 +460,7 @@ impl RelayStore for SqliteStore {
     fn blob(&self, sync_id: &SyncId, address: &Hash) -> rusqlite::Result<Option<BlobInfo>> {
         self.db
             .prepare_cached(
-                "SELECT stored, size, uploader, snapshot FROM blobs
+                "SELECT stored, size, uploader, snapshot, hash_state FROM blobs
                  WHERE sync_id = ?1 AND address = ?2",
             )?
             .query_row(params![sync_id, address], |row| {
@@ -466,6 +469,7 @@ impl RelayStore for SqliteStore {
                     size: row.get(1)?,
                     uploader: row.get(2)?,
                     snapshot: row.get(3)?,
+                    hash_state: row.get(4)?,
                 })
             })
             .optional()
@@ -479,15 +483,17 @@ impl RelayStore for SqliteStore {
     ) -> rusqlite::Result<()> {
         self.db
             .prepare_cached(
-                "INSERT OR REPLACE INTO blobs (sync_id, address, size, stored, uploader, snapshot)
-                 VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+                "INSERT OR REPLACE INTO blobs
+                 (sync_id, address, size, stored, uploader, snapshot, hash_state)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
             )?
             .execute(params![
                 sync_id,
                 address,
                 info.size,
                 info.uploader,
-                info.snapshot
+                info.snapshot,
+                info.hash_state
             ])?;
         Ok(())
     }
@@ -497,6 +503,7 @@ impl RelayStore for SqliteStore {
         sync_id: &SyncId,
         address: &Hash,
         bytes: &[u8],
+        hash_state: &[u8],
     ) -> rusqlite::Result<()> {
         let Some(info) = self.blob(sync_id, address)? else {
             return Ok(());
@@ -510,8 +517,15 @@ impl RelayStore for SqliteStore {
             )?
             .execute(params![sync_id, address, info.stored, bytes])?;
         self.db
-            .prepare_cached("UPDATE blobs SET stored = ?3 WHERE sync_id = ?1 AND address = ?2")?
-            .execute(params![sync_id, address, info.stored + bytes.len() as u64])?;
+            .prepare_cached(
+                "UPDATE blobs SET stored = ?3, hash_state = ?4 WHERE sync_id = ?1 AND address = ?2",
+            )?
+            .execute(params![
+                sync_id,
+                address,
+                info.stored + bytes.len() as u64,
+                hash_state
+            ])?;
         Ok(())
     }
 
@@ -747,12 +761,18 @@ mod tests {
             size: 10,
             uploader: [9; 32],
             snapshot: true,
+            hash_state: vec![1],
         };
         store.create_blob(&SYNC_ID, &[5; 32], info).unwrap();
-        store.append_blob(&SYNC_ID, &[5; 32], b"0123").unwrap();
-        store.append_blob(&SYNC_ID, &[5; 32], b"456789").unwrap();
+        store
+            .append_blob(&SYNC_ID, &[5; 32], b"0123", &[2])
+            .unwrap();
+        store
+            .append_blob(&SYNC_ID, &[5; 32], b"456789", &[3, 3])
+            .unwrap();
         let blob = store.blob(&SYNC_ID, &[5; 32]).unwrap().unwrap();
         assert!(blob.is_complete());
+        assert_eq!(blob.hash_state, [3, 3]);
         assert_eq!(store.read_blob(&SYNC_ID, &[5; 32], 2, 5).unwrap(), b"23456");
         assert_eq!(store.read_blob(&SYNC_ID, &[5; 32], 8, 100).unwrap(), b"89");
         assert_eq!(store.used(&SYNC_ID).unwrap(), 10);

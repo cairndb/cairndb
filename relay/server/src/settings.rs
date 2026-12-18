@@ -14,6 +14,9 @@ pub(crate) const TOKEN_LIFETIME: u64 = DAY;
 pub(crate) const TOKEN_AFTER_CLOSE: u64 = 10 * MINUTE;
 /// A connection that has sent nothing for this long is closed (4.2).
 pub(crate) const SILENCE: u64 = 90_000;
+/// A connection with no login is closed this long after it opened or sent its last mailbox
+/// request (12.2): a pairing's mailbox reads keep it open.
+pub(crate) const LOGIN_WAIT: u64 = MINUTE;
 /// The least time between two `heads` pushes to one connection (5.2).
 pub(crate) const PUSH_INTERVAL: u64 = 1_000;
 /// How long a mailbox lives from its first put (9.4).

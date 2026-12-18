@@ -54,6 +54,9 @@ pub struct BlobInfo {
     pub uploader: Fingerprint,
     /// Whether the first upload said it is snapshot content (`?snapshot=1`).
     pub snapshot: bool,
+    /// The SHA-256 state after the bytes stored, as the relay serialised it: each part
+    /// carries it on, so the last part only finishes the hash. The store keeps it as given.
+    pub hash_state: Vec<u8>,
 }
 
 impl BlobInfo {
@@ -307,7 +310,8 @@ pub trait RelayStore {
         info: BlobInfo,
     ) -> Result<(), Self::Error>;
 
-    /// Adds `bytes` after the bytes stored of the blob at `address`.
+    /// Adds `bytes` after the bytes stored of the blob at `address`, and keeps `hash_state` as
+    /// its [`BlobInfo::hash_state`].
     ///
     /// # Errors
     ///
@@ -317,6 +321,7 @@ pub trait RelayStore {
         sync_id: &SyncId,
         address: &Hash,
         bytes: &[u8],
+        hash_state: &[u8],
     ) -> Result<(), Self::Error>;
 
     /// Up to `length` bytes of the blob at `address`, from `start`.

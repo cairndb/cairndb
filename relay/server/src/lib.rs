@@ -34,7 +34,8 @@ mod snapshots;
 mod store;
 
 pub use access::{Access, Closed, Open};
-pub use blobs::BlobUpload;
+pub use blobs::{BlobUpload, MAX_BLOB_READ};
+pub use limits::address_key;
 pub use memory::MemoryStore;
 pub use relay::{ConnectionId, Output, Relay};
 pub use settings::{InvalidSetting, Settings};

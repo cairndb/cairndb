@@ -33,6 +33,7 @@ serde_json.workspace = true
 tungstenite = { workspace = true, features = ["handshake"] }
 base64.workspace = true
 sha2.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

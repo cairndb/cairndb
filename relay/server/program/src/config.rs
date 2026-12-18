@@ -1,14 +1,18 @@
 //! The program's configuration, read from environment variables: where to listen, where the
 //! store is, the relay's public origin, and the operator's settings (`spec/sync.md` section 16,
 //! "Relay operator settings"). Only the origin is required; every other value has a default.
-//! The limits of section 14 may be lowered, never raised ([`Settings::check`]). Not read yet:
+//! The limits of section 14 may be lowered, never raised ([`Settings::check`]). The program's
+//! own limits on connections and memory, and the proxies it trusts, are read here too. Not read yet:
 //! admission by a token the operator checks (10.3), the access hook, browser origins (CORS) and
 //! the snapshot grace period.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use cairndb_relay::Settings;
+use cairndb_relay::{MAX_BLOB_READ, Settings};
+use cairndb_sync::protocol::MAX_MESSAGE_BYTES;
+
+use crate::network::{LOOPBACK, Network};
 
 /// Everything the program reads at start.
 #[derive(Clone, Debug)]
@@ -22,12 +26,47 @@ pub struct Config {
     /// Whether new databases may be created (`CAIRNDB_RELAY_ADMISSION`, `open` or `closed`).
     pub admission_open: bool,
     /// The request header that a proxy in front of the relay sets to the client's address
-    /// (`CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER`, for example `X-Forwarded-For`): the rate
-    /// limits count by that address, its last value, the one the proxy added. Without it,
-    /// they count by the address the connection comes from. Set it only when every request
-    /// comes through such a proxy: a client could otherwise give any address.
+    /// (`CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER`, for example `X-Forwarded-For`): the limits per
+    /// address count by that address, its last value, the one the proxy added. It is read only
+    /// on connections from [`Config::trusted_proxies`]; others count by the address they come
+    /// from.
     pub client_address_header: Option<String>,
+    /// The proxies whose client address header is read (`CAIRNDB_RELAY_TRUSTED_PROXIES`,
+    /// addresses or networks such as `10.0.0.0/8`, separated by commas): this host's own
+    /// (loopback) by default.
+    pub(crate) trusted_proxies: Vec<Network>,
+    /// The most connections open at once (`CAIRNDB_RELAY_MAX_CONNECTIONS`, 10,000 by
+    /// default): past it, the relay accepts no more until one closes. Keep it well under the
+    /// process's limit of open files.
+    pub max_connections: usize,
+    /// The most connections one client address may hold open
+    /// (`CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS`, 32 by default), an IPv6 address counting by
+    /// its /64; through a trusted proxy, its WebSocket connections. Raise it for many clients
+    /// behind one address, such as an office or a carrier's network.
+    pub connections_per_address: usize,
+    /// The most blob uploads and downloads one client address may have in flight
+    /// (`CAIRNDB_RELAY_TRANSFERS_PER_ADDRESS`, 8 by default), an IPv6 address counting by its
+    /// /56; each may hold 4 MiB of the memory for bytes in flight. One session token has at
+    /// most 2.
+    pub transfers_per_address: usize,
+    /// The memory for request bytes in flight (`CAIRNDB_RELAY_BUFFER_BYTES`, 256 MiB by
+    /// default, at least 20 MiB): upload parts, WebSocket messages, download answers and
+    /// WebSocket replies over 64 KiB, from when they are read or made until the relay has
+    /// handled them or they are written. Past it,
+    /// requests wait.
+    pub buffer_bytes: usize,
 }
+
+/// Connections open at once unless the operator sets another number.
+const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
+/// Connections per client address unless the operator sets another number.
+const DEFAULT_CONNECTIONS_PER_ADDRESS: usize = 32;
+const DEFAULT_TRANSFERS_PER_ADDRESS: usize = 8;
+/// Memory for bytes in flight unless the operator sets another amount: 256 MiB.
+const DEFAULT_BUFFER_BYTES: usize = 256 << 20;
+/// The least memory for bytes in flight: an upload part or a download answer, and a largest
+/// message, twice over.
+const LEAST_BUFFER_BYTES: usize = 2 * (MAX_BLOB_READ + MAX_MESSAGE_BYTES);
 
 /// Each database's quota unless the operator sets one: 1 GiB.
 const DEFAULT_QUOTA: u64 = 1 << 30;
@@ -101,15 +140,124 @@ impl Config {
                 .map_or(invalid.field, |(name, _)| name);
             format!("{name}: from {} to {}", invalid.least, invalid.most)
         })?;
-        let client_address_header =
-            variable("CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER").filter(|h| !h.is_empty());
+        let client_address_header = header_name(&variable)?;
+        let trusted_proxies = match variable("CAIRNDB_RELAY_TRUSTED_PROXIES") {
+            Some(text) => text
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    Network::parse(part).ok_or(format!(
+                        "CAIRNDB_RELAY_TRUSTED_PROXIES: not an address or network: {part}"
+                    ))
+                })
+                .collect::<Result<_, _>>()?,
+            None => LOOPBACK.to_vec(),
+        };
+        let max_connections = number(
+            &variable,
+            "CAIRNDB_RELAY_MAX_CONNECTIONS",
+            DEFAULT_MAX_CONNECTIONS,
+            1,
+        )?;
+        let most = tokio::sync::Semaphore::MAX_PERMITS;
+        let connections_per_address = number(
+            &variable,
+            "CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS",
+            DEFAULT_CONNECTIONS_PER_ADDRESS,
+            1,
+        )?;
+        let transfers_per_address = number(
+            &variable,
+            "CAIRNDB_RELAY_TRANSFERS_PER_ADDRESS",
+            DEFAULT_TRANSFERS_PER_ADDRESS,
+            1,
+        )?;
+        let buffer_bytes = number(
+            &variable,
+            "CAIRNDB_RELAY_BUFFER_BYTES",
+            DEFAULT_BUFFER_BYTES,
+            LEAST_BUFFER_BYTES,
+        )?;
+        if max_connections > most || buffer_bytes > most {
+            return Err(format!(
+                "CAIRNDB_RELAY_MAX_CONNECTIONS and CAIRNDB_RELAY_BUFFER_BYTES: at most {most}"
+            ));
+        }
         Ok(Self {
             listen,
             store,
             settings,
             admission_open,
             client_address_header,
+            trusted_proxies,
+            max_connections,
+            connections_per_address,
+            transfers_per_address,
+            buffer_bytes,
         })
+    }
+
+    /// What looks wrong in how the client's address is found, for the program to print at
+    /// start.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let named = self.trusted_proxies != LOOPBACK;
+        match &self.client_address_header {
+            None if named => warnings.push(
+                "CAIRNDB_RELAY_TRUSTED_PROXIES is set but CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER is not: \
+                 no header is read, and every client counts by the address it comes from"
+                    .to_owned(),
+            ),
+            Some(header) => {
+                if self.trusted_proxies.iter().any(Network::is_everything) {
+                    warnings.push(format!(
+                        "CAIRNDB_RELAY_TRUSTED_PROXIES trusts every address: any client can set \
+                         {header} to an address of its choice"
+                    ));
+                }
+                let only_loopback = self.trusted_proxies.iter().all(Network::is_loopback);
+                if only_loopback && !self.listen.ip().is_loopback() {
+                    warnings.push(format!(
+                        "{header} is read only from a proxy on this host, but the relay listens \
+                         on {}: if the proxy is elsewhere, name it in CAIRNDB_RELAY_TRUSTED_PROXIES",
+                        self.listen
+                    ));
+                }
+            }
+            None => {}
+        }
+        warnings
+    }
+}
+
+/// The whole number in `name`, at least `least`; `default` when it is not set.
+/// `CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER`, if set: it must be a header name.
+fn header_name(variable: &impl Fn(&str) -> Option<String>) -> Result<Option<String>, String> {
+    let name = variable("CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER").filter(|h| !h.is_empty());
+    match name {
+        Some(name) if axum::http::HeaderName::try_from(name.as_str()).is_err() => Err(format!(
+            "CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER: not a header name: {name}"
+        )),
+        name => Ok(name),
+    }
+}
+
+fn number(
+    variable: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: usize,
+    least: usize,
+) -> Result<usize, String> {
+    let Some(text) = variable(name) else {
+        return Ok(default);
+    };
+    match text.parse::<usize>() {
+        Ok(value) if value >= least => Ok(value),
+        _ => Err(format!(
+            "{name}: a whole number of at least {least}, not {text}"
+        )),
     }
 }
 
@@ -171,6 +319,66 @@ mod tests {
         assert_eq!(config.settings, settings);
         assert!(config.admission_open);
         assert_eq!(config.client_address_header, None);
+        assert_eq!(config.trusted_proxies, LOOPBACK);
+        assert_eq!(config.max_connections, 10_000);
+        assert_eq!(config.connections_per_address, 32);
+        assert_eq!(config.transfers_per_address, 8);
+        assert_eq!(config.buffer_bytes, 256 << 20);
+        assert_eq!(config.warnings(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn proxies_are_networks_and_odd_ones_are_warned_of() {
+        let proxies = |text| {
+            config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_TRUSTED_PROXIES", text)])
+                .map(|c| c.trusted_proxies)
+        };
+        let networks = proxies("10.0.0.0/8, 2001:db8::/32,192.0.2.7").unwrap();
+        let has = |ip: &str| networks.iter().any(|n| n.contains(ip.parse().unwrap()));
+        assert!(has("10.200.3.4"));
+        assert!(has("::ffff:10.1.1.1"), "IPv4 written as IPv6");
+        assert!(has("2001:db8:ffff::1"));
+        assert!(has("192.0.2.7"));
+        assert!(!has("192.0.2.8"));
+        assert!(!has("11.0.0.1"));
+        assert!(proxies("10.0.0.0/33").is_err());
+        assert!(proxies("proxy.example.org").is_err());
+
+        let header = ("CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER", "X-Forwarded-For");
+        let everyone = ("CAIRNDB_RELAY_TRUSTED_PROXIES", "0.0.0.0/0");
+        let wide = config(&[ORIGIN, OPEN, header, everyone]).unwrap();
+        assert!(wide.trusted_proxies[0].contains("203.0.113.9".parse().unwrap()));
+        assert!(wide.warnings()[0].contains("every address"));
+        let open_port = ("CAIRNDB_RELAY_LISTEN", "0.0.0.0:8080");
+        let elsewhere = config(&[ORIGIN, OPEN, header, open_port]).unwrap();
+        assert!(elsewhere.warnings()[0].contains("only from a proxy on this host"));
+        let unused =
+            config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_TRUSTED_PROXIES", "10.0.0.1")]).unwrap();
+        assert!(unused.warnings()[0].contains("no header is read"));
+        let bad = ("CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER", "X Forwarded");
+        assert!(config(&[ORIGIN, OPEN, bad]).is_err());
+        let fine = config(&[ORIGIN, OPEN, header]).unwrap();
+        assert_eq!(fine.warnings(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn connection_and_memory_limits_have_floors() {
+        let set = |name, value| config(&[ORIGIN, OPEN, (name, value)]);
+        assert_eq!(
+            set("CAIRNDB_RELAY_MAX_CONNECTIONS", "50")
+                .unwrap()
+                .max_connections,
+            50
+        );
+        assert!(set("CAIRNDB_RELAY_MAX_CONNECTIONS", "0").is_err());
+        let per = set("CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS", "500").unwrap();
+        assert_eq!(per.connections_per_address, 500);
+        assert!(set("CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS", "0").is_err());
+        assert!(set("CAIRNDB_RELAY_BUFFER_BYTES", "1000").is_err());
+        let huge = usize::MAX.to_string();
+        assert!(set("CAIRNDB_RELAY_BUFFER_BYTES", &huge).is_err());
+        let memory = set("CAIRNDB_RELAY_BUFFER_BYTES", "33554432").unwrap();
+        assert_eq!(memory.buffer_bytes, 32 << 20);
     }
 
     #[test]

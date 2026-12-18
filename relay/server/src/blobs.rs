@@ -8,14 +8,15 @@
 use cairndb_sync::device_list::{Fingerprint, Hash, SyncId};
 use cairndb_sync::protocol::ErrorCode;
 use cairndb_sync::snapshot::SnapshotHeader;
+use sha2::digest::common::hazmat::{SerializableState, SerializedState};
 use sha2::{Digest, Sha256};
 
 use crate::access::Access;
 use crate::relay::{Relay, sha256};
 use crate::store::{BlobInfo, RelayStore};
 
-/// The most bytes of a blob read at once: a download's part, and a step of the hash.
-const MAX_BLOB_READ: usize = 4 << 20;
+/// The most bytes of a blob one download answers: the client asks again for the rest.
+pub const MAX_BLOB_READ: usize = 4 << 20;
 
 /// One part of an upload: `bytes` from `offset` of a blob of `size` bytes.
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +80,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                         size: upload.size,
                         uploader,
                         snapshot: upload.snapshot,
+                        hash_state: Sha256::new().serialize().to_vec(),
                     };
                     relay
                         .store
@@ -94,35 +96,23 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             {
                 return Err(ErrorCode::Malformed);
             }
+            // The hash goes on from where the parts before left it, so the last part only
+            // finishes it: no part reads the blob back.
+            let state =
+                SerializedState::<Sha256>::try_from(info.hash_state.as_slice()).map_err(store)?;
+            let mut hasher = Sha256::deserialize(&state).map_err(store)?;
+            hasher.update(upload.bytes);
             relay
                 .store
-                .append_blob(sync_id, address, upload.bytes)
+                .append_blob(sync_id, address, upload.bytes, &hasher.serialize())
                 .map_err(store)?;
             let stored = info.stored + upload.bytes.len() as u64;
-            if stored == info.size && relay.blob_hash(sync_id, address, info.size)? != *address {
+            if stored == info.size && Hash::from(hasher.finalize()) != *address {
                 relay.store.delete_blob(sync_id, address).map_err(store)?;
                 return Ok(Err(ErrorCode::AddressMismatch));
             }
             Ok(Ok(stored))
         })?
-    }
-
-    /// The SHA-256 of a whole blob, read in parts.
-    fn blob_hash(&self, sync_id: &SyncId, address: &Hash, size: u64) -> Result<Hash, ErrorCode> {
-        let mut hasher = Sha256::new();
-        let mut at = 0;
-        while at < size {
-            let part = self
-                .store
-                .read_blob(sync_id, address, at, MAX_BLOB_READ)
-                .map_err(store)?;
-            if part.is_empty() {
-                return Err(ErrorCode::Internal);
-            }
-            hasher.update(&part);
-            at += part.len() as u64;
-        }
-        Ok(hasher.finalize().into())
     }
 
     /// `HEAD /v1/blobs/{syncId}/{address}`: the bytes stored of a blob and its full size, or

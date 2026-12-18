@@ -529,6 +529,46 @@ fn only_the_first_uploader_deletes_its_snapshot_content() {
     );
 }
 
+/// The hash goes on part by part, across block edges: the right bytes in odd-sized parts are
+/// kept, and bytes that are not their address are found at the last part and dropped whole.
+#[test]
+fn a_blob_in_odd_parts_is_checked_at_its_last() {
+    let mut world = World::new();
+    let token = world.token(A);
+    let now = world.now;
+    let content: Vec<u8> = (0..=250u8).cycle().take(1000).collect();
+    let address: [u8; 32] = Sha256::digest(&content).into();
+    let mut wrong = content.clone();
+    wrong[999] ^= 1;
+    // The wrong bytes first: refused at their last part and dropped, so the right ones start
+    // again from 0.
+    for (bytes, expected) in [
+        (&wrong, Err(ErrorCode::AddressMismatch)),
+        (&content, Ok(1000)),
+    ] {
+        let mut offset = 0;
+        let mut last = Ok(0);
+        for part in bytes.chunks(37) {
+            let upload = BlobUpload {
+                offset,
+                size: 1000,
+                bytes: part,
+                snapshot: false,
+            };
+            last = world
+                .relay
+                .put_blob(&token, None, &SYNC_ID, &address, upload, now);
+            offset += part.len() as u64;
+        }
+        assert_eq!(last, expected);
+    }
+    let (stored, _) = world
+        .relay
+        .get_blob(&token, None, &SYNC_ID, &address, (0, None), now)
+        .unwrap();
+    assert_eq!(stored, content);
+}
+
 #[test]
 fn a_mailbox_slot_is_written_once_and_lives_ten_minutes() {
     let mut world = World::new();
@@ -791,6 +831,59 @@ fn a_session_ends_at_its_expiry_and_is_swept() {
         }));
     }
     assert_eq!(world.relay.store().session(&hash).unwrap(), None, "swept");
+}
+
+/// A connection with no login is closed a minute after its last mailbox request: a pairing's
+/// mailbox reads keep it open, pings and challenges do not. Logged-in connections stay.
+#[test]
+fn a_connection_with_no_login_is_closed_after_a_minute() {
+    let mut world = World::new();
+    let get = Body::MailboxGet {
+        mailbox: [4; 16],
+        slot: 1,
+    };
+    // Five minutes of mailbox reads every 8 seconds, with pings from A and B: all stay open.
+    for _ in 0..40 {
+        world.now += 8_000;
+        world.request(X, get.clone());
+        world.request(A, Body::Ping);
+        world.request(B, Body::Ping);
+        let out = world.relay.tick(world.now);
+        assert!(
+            !out.iter().any(|o| matches!(o, Output::Close { .. })),
+            "{out:?}"
+        );
+    }
+    // Then only pings and challenges: X is closed a minute after its last read, A and B are not.
+    let last_read = world.now;
+    let mut closed = Vec::new();
+    while world.now < last_read + 80_000 {
+        world.now += 5_000;
+        for connection in [A, B, X] {
+            if !closed.contains(&connection) {
+                world.request(connection, Body::Ping);
+            }
+        }
+        if closed.is_empty() {
+            world.request(X, Body::GetChallenge);
+        }
+        // The relay asks to be woken no later than the minute's end.
+        assert!(
+            world
+                .relay
+                .wakes_at()
+                .is_some_and(|at| at <= last_read + 60_000)
+                || !closed.is_empty()
+        );
+        for output in world.relay.tick(world.now) {
+            if let Output::Close { connection, code } = output {
+                assert_eq!((connection, code), (X, 1001));
+                assert!(world.now >= last_read + 60_000);
+                closed.push(connection);
+            }
+        }
+    }
+    assert_eq!(closed, [X]);
 }
 
 #[test]

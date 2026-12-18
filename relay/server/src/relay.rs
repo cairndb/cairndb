@@ -3,7 +3,8 @@
 //! no clock or network itself (ARCHITECTURE.md section 2), and takes random bytes from the
 //! caller.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::net::IpAddr;
 
 use cairndb_crypto::RandomSource;
@@ -14,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::access::{Access, Open};
 use crate::database::Database;
 use crate::limits::Limits;
-use crate::settings::{PUSH_INTERVAL, SILENCE, Settings, TOKEN_AFTER_CLOSE};
+use crate::settings::{LOGIN_WAIT, PUSH_INTERVAL, SILENCE, Settings, TOKEN_AFTER_CLOSE};
 use crate::store::RelayStore;
 
 /// A connection, named by the server that holds it.
@@ -36,7 +37,8 @@ pub enum Output {
         /// The connection.
         connection: ConnectionId,
         /// 1000 after `goodbye` or a refused login, 1002 after a message it could not read,
-        /// 1009 after one over 6 MiB, 1001 after 90 seconds of silence (4.2).
+        /// 1009 after one over 6 MiB, 1001 after 90 seconds of silence (4.2) or a minute with no
+        /// login and no mailbox request (12.2).
         code: u16,
     },
 }
@@ -47,6 +49,10 @@ pub struct Relay<S, A = Open> {
     pub(crate) store: S,
     pub(crate) access: A,
     pub(crate) connections: BTreeMap<ConnectionId, Connection>,
+    /// When each connection next has something for [`Relay::tick`] to do, the soonest first, so
+    /// that a tick looks only at the connections due. An entry may be out of date: one whose
+    /// time is not its connection's [`Connection::scheduled`] is dropped when it comes up.
+    wake: BinaryHeap<Reverse<(u64, ConnectionId)>>,
     /// Each database's device list and what the rules read of it, built from the store when
     /// first needed, and dropped after a store error so that it is built again. It holds at
     /// most [`Settings::device_list_cache_bytes`] of entries: the least recently used lists go
@@ -75,8 +81,34 @@ pub(crate) struct Connection {
     /// closed then, and its tokens end 10 minutes after it closes.
     pub(crate) tokens: Vec<(Hash, u64)>,
     pub(crate) heard: u64,
+    /// When it opened or last had a mailbox request answered: with no login, it is closed
+    /// [`LOGIN_WAIT`] after (12.2).
+    pub(crate) asked: u64,
     pub(crate) last_push: Option<u64>,
     pub(crate) pending_push: BTreeSet<SyncId>,
+    /// The time of its soonest entry in [`Relay::wake`]; `u64::MAX` for none.
+    pub(crate) scheduled: u64,
+}
+
+impl Connection {
+    /// Whether a login opened a database on it, or the identity logged in.
+    fn logged_in(&self) -> bool {
+        !self.sessions.is_empty() || self.identity.is_some()
+    }
+
+    /// When [`Relay::tick`] next has something to do for it: a push held back, its silence, its
+    /// wait for a login, or the expiry of one of its sessions.
+    fn due(&self) -> u64 {
+        let push = (!self.pending_push.is_empty())
+            .then(|| self.last_push.map_or(0, |last| last + PUSH_INTERVAL));
+        let expiry = self.tokens.iter().map(|(_, expires)| *expires).min();
+        let login = (!self.logged_in()).then_some(self.asked + LOGIN_WAIT);
+        [push, expiry, login, Some(self.heard + SILENCE)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(u64::MAX)
+    }
 }
 
 /// Who opened a database on a connection.
@@ -154,10 +186,19 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             store,
             access,
             connections: BTreeMap::new(),
+            wake: BinaryHeap::new(),
             databases: HashMap::new(),
             database_reads: 0,
             limits: Limits::default(),
         }
+    }
+
+    /// Whether a login opened a database on `connection`, or the identity logged in there.
+    #[must_use]
+    pub fn logged_in(&self, connection: ConnectionId) -> bool {
+        self.connections
+            .get(&connection)
+            .is_some_and(Connection::logged_in)
     }
 
     /// The store.
@@ -194,10 +235,13 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 identity: None,
                 tokens: Vec::new(),
                 heard: now,
+                asked: now,
                 last_push: None,
                 pending_push: BTreeSet::new(),
+                scheduled: u64::MAX,
             },
         );
+        self.schedule(connection);
         let challenge = Body::Challenge { version: 1, nonce };
         Ok(vec![send(connection, 0, challenge)])
     }
@@ -231,7 +275,20 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if message.body == Body::Pong {
             return Vec::new();
         }
+        let mailbox = matches!(
+            message.body,
+            Body::MailboxPut { .. } | Body::MailboxGet { .. }
+        );
         let answer = self.answer(connection, message.body, now, random);
+        // A pairing reads the mailbox without a login: each of its requests answered gives it
+        // time, not one refused for its rate.
+        let limited = matches!(&answer.reply, Err(r) if r.code == ErrorCode::RateLimited);
+        if mailbox
+            && !limited
+            && let Some(open) = self.connections.get_mut(&connection)
+        {
+            open.asked = now;
+        }
         let mut out = vec![match answer.reply {
             Ok(body) => send(connection, message.request_id, body),
             Err(refusal) => send(connection, message.request_id, error_body(&refusal)),
@@ -250,6 +307,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 code: 1000,
             });
         }
+        // A login may have made a session that expires sooner than what was due.
+        self.schedule(connection);
         out
     }
 
@@ -282,50 +341,27 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     }
 
     /// Moves time on: sends the `heads` pushes held back by the once-a-second limit, closes
-    /// connections silent for 90 seconds and those whose sessions expired (with `goodbye`
-    /// `sessionExpired`), deletes expired sessions and mailboxes older than 10 minutes, and
-    /// forgets rate counts that no longer count. The server calls it at [`Relay::wakes_at`],
-    /// and at least once a minute.
+    /// connections silent for 90 seconds, those with no login that sent no mailbox request for a
+    /// minute (nor opened in it), and those whose sessions expired (with `goodbye` `sessionExpired`),
+    /// deletes expired sessions and mailboxes older than 10 minutes, and forgets rate counts
+    /// that no longer count. Only the connections due are looked at. The server calls it at
+    /// [`Relay::wakes_at`], and at least once a minute.
     pub fn tick(&mut self, now: u64) -> Vec<Output> {
         let mut out = Vec::new();
-        let due: Vec<ConnectionId> = self
-            .connections
-            .iter()
-            .filter(|(_, c)| {
-                !c.pending_push.is_empty()
-                    && c.last_push.is_none_or(|last| last + PUSH_INTERVAL <= now)
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in due {
-            out.extend(self.send_heads(id, now));
-        }
-        let silent: Vec<ConnectionId> = self
-            .connections
-            .iter()
-            .filter(|(_, c)| c.heard + SILENCE <= now)
-            .map(|(id, _)| *id)
-            .collect();
-        for connection in silent {
-            self.close(connection, now);
-            out.push(Output::Close {
-                connection,
-                code: 1001,
-            });
-        }
-        let expired: Vec<ConnectionId> = self
-            .connections
-            .iter()
-            .filter(|(_, c)| c.tokens.iter().any(|(_, expires)| *expires <= now))
-            .map(|(id, _)| *id)
-            .collect();
-        for connection in expired {
-            out.push(send(connection, 0, goodbye(ErrorCode::SessionExpired)));
-            self.forget(connection, now);
-            out.push(Output::Close {
-                connection,
-                code: 1000,
-            });
+        while let Some(&Reverse((at, id))) = self.wake.peek() {
+            if at > now {
+                break;
+            }
+            self.wake.pop();
+            let Some(c) = self.connections.get_mut(&id) else {
+                continue;
+            };
+            if c.scheduled != at {
+                continue;
+            }
+            c.scheduled = u64::MAX;
+            out.extend(self.wake_connection(id, now));
+            self.schedule(id);
         }
         self.sweep_mailboxes(now);
         // A failure leaves them for the next tick: an expired session is refused when read.
@@ -336,19 +372,54 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         out
     }
 
+    /// What is due for connection `id` at `now`: its held-back push, or its close.
+    fn wake_connection(&mut self, id: ConnectionId, now: u64) -> Vec<Output> {
+        let mut out = Vec::new();
+        let Some(c) = self.connections.get(&id) else {
+            return out;
+        };
+        if !c.pending_push.is_empty() && c.last_push.is_none_or(|last| last + PUSH_INTERVAL <= now)
+        {
+            out.extend(self.send_heads(id, now));
+        }
+        let c = &self.connections[&id];
+        let silent = c.heard + SILENCE <= now;
+        let no_login = !c.logged_in() && c.asked + LOGIN_WAIT <= now;
+        let expired = c.tokens.iter().any(|(_, expires)| *expires <= now);
+        if silent || no_login {
+            self.close(id, now);
+            out.push(Output::Close {
+                connection: id,
+                code: 1001,
+            });
+        } else if expired {
+            out.push(send(id, 0, goodbye(ErrorCode::SessionExpired)));
+            self.forget(id, now);
+            out.push(Output::Close {
+                connection: id,
+                code: 1000,
+            });
+        }
+        out
+    }
+
     /// When [`Relay::tick`] next has something to do for a connection: a push held back, its 90
-    /// seconds of silence, or the expiry of one of its sessions.
+    /// seconds of silence, its minute without a login, or the expiry of one of its sessions.
+    /// It may be sooner than needed, never later.
     #[must_use]
     pub fn wakes_at(&self) -> Option<u64> {
-        self.connections
-            .values()
-            .flat_map(|c| {
-                let push = (!c.pending_push.is_empty())
-                    .then(|| c.last_push.map_or(0, |last| last + PUSH_INTERVAL));
-                let expiry = c.tokens.iter().map(|(_, expires)| *expires).min();
-                push.into_iter().chain(expiry).chain([c.heard + SILENCE])
-            })
-            .min()
+        self.wake.peek().map(|Reverse((at, _))| *at)
+    }
+
+    /// Queues connection `id`'s next wake, unless one as soon is queued.
+    fn schedule(&mut self, id: ConnectionId) {
+        if let Some(c) = self.connections.get_mut(&id) {
+            let due = c.due();
+            if due < c.scheduled {
+                c.scheduled = due;
+                self.wake.push(Reverse((due, id)));
+            }
+        }
     }
 
     /// Runs one request in a transaction of the store, and drops what the relay read of the
@@ -523,6 +594,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             c.pending_push.insert(sync_id);
             if c.last_push.is_none_or(|last| last + PUSH_INTERVAL <= now) {
                 out.extend(self.send_heads(id, now));
+            } else {
+                self.schedule(id);
             }
         }
         out

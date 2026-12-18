@@ -17,6 +17,9 @@ async fn main() -> std::process::ExitCode {
         config.listen,
         config.store.display()
     );
+    for warning in config.warnings() {
+        eprintln!("cairndb-relay: warning: {warning}");
+    }
     match cairndb_relay_server::run(config).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
