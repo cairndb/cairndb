@@ -203,17 +203,7 @@ impl Database {
             let mut e = Encoder::new();
             write_map(&mut e, &compacted);
             set_meta(&self.conn, "compacted", e.into_bytes())?;
-            // A file made with incremental vacuum gives the freed pages back to the file system
-            // at commit; the file shrinks at the next checkpoint.
-            let vacuum: i64 = self
-                .conn
-                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
-            if vacuum == 2 {
-                // It frees one page each step: step it to the end.
-                let mut statement = self.conn.prepare("PRAGMA incremental_vacuum")?;
-                let mut rows = statement.query([])?;
-                while rows.next()?.is_some() {}
-            }
+            crate::database::give_back_free_pages(&self.conn)?;
         }
         Ok(report)
     }

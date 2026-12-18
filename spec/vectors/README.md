@@ -191,6 +191,7 @@ Byte strings are lower-case hexadecimal. A long one is written as `{"parts": [..
 | `… "expect": {"error": "invalidValue"}` | The transaction MUST fail with this error and add no entry. |
 | `{"receive": [entries], "expect": {"applied": 1, "alreadyHeld": 0, "heldBack": 0, "refused": [{"index": 0, "error": "invalidEncoding"}]}}` | Takes in the entries as if another device sent them, in one call. The counts and the refused entries, by their place in the list, MUST be these. |
 | `{"export": {}, "expect": [lines]}` | Exports every collection (or `{"collections": [...]}`, those). The text MUST be the lines, each ended by a line feed. |
+| `{"import": {"lines": [lines], "onExisting": "replace"}, "expect": {"records": 1, "replaced": 1, "skipped": 0}}` | Imports the lines, each ended by a line feed (or `"text": "…"`, the input as it is), with `onExisting` (`fail` when left out) and `maxLineBytes` (4 MiB when left out). The counts of records inserted, replaced and skipped MUST be these; or, with `"expect": {"error": "exists", "line": 3}`, the import MUST fail with this error, its message naming the line (`line 3: …`), and store nothing. |
 | `{"column": {"collection": "c", "key": "big", "field": "n"}, "expect": {"blob": "…"}}` | The record column of that field in the database file MUST hold these bytes (`blob`) or this text (`text`). |
 | `{"compact": {"<device id>": 3}, "expect": {"transactions": 1, "writes": 1}}` | Compacts at that frontier ([storage.md section 5.8](../storage.md#58-compaction)); it MUST remove that many transactions' writes and that many writes. |
 | `{"snapshot": {"<device id>": 3}, "expect": {"content": "…"}}` | The snapshot content at that frontier ([storage.md section 5.9](../storage.md#59-snapshot-content)) MUST be these bytes. A new, empty database that loads it, taking a compacted content (as the caller does only with sync's `compaction` option on), MUST hold the frontier as its version vector and show the same records. |
@@ -212,6 +213,9 @@ Not covered here: a received `saw` that names the receiving device (its id diffe
 | `clock-001` | Ranges of clock readings and the ceiling, on receipt. |
 | `size-001` | The largest transaction on receipt and the largest an app may write. |
 | `export-001`, `counter-001` | Canonical JSON in exports and array columns; counter totals as 16-byte columns and exact decimals. |
+| `export-002` | An export with conflicts. |
+| `import-001` | What an import does with a key the database holds: `fail`, `skip` and `replace`. |
+| `import-002` | Line ends, blank lines, a skipped line's values, `maxLineBytes` and its value count, and a replaced counter difference beyond 64 bits. |
 | `snapshot-001` | A snapshot's content after compaction, with a transaction given as its row only; contents refused whole. |
 
 ### Checks

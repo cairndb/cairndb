@@ -14,6 +14,8 @@ Each CairnDB database is one SQLite database. It holds three parts:
 2. **The change log** (section 5): every write this device made or received, with what it saw. The log is the source of truth. Sync sends it, and merging, conflicts and history are computed from it. In formats 1 and 2 nothing is ever removed from the log (section 12).
 3. **Derived tables** (sections 7, 8 and 13): one record table per collection with the value each field shows now, the open conflicts, counter totals, and the shapes of writes translated by migrations. Queries read these.
 
+While a staged import runs, the file also holds its waiting text (section 4.9), which is none of these parts.
+
 The derived tables are a function of the log: two devices that hold the same writes, run the same chain of schema versions (section 4.3) and have the same custom rules and migration functions registered MUST hold the same derived tables, whatever order the writes arrived in. An implementation MUST be able to rebuild them from the log and the schema chain, and a rebuild MUST give the tables it already holds. This is the main test of an implementation of this document. The columns and rows of removed fields and the tables of removed collections are no longer derived tables (section 10): a rebuild leaves them out.
 
 Only the core writes to the database ([ADR 0006](../decisions/0006-records-and-queries-foundation.md)). Apps read and write through the API, never with their own SQL.
@@ -223,6 +225,24 @@ When the device's storage is full (SQLite reports `SQLITE_FULL`, for example bec
 - The whole SQLite transaction is rolled back, as when a check fails (section 9.1): nothing of it is stored, live queries are not told, and the device's `held` and clock stay as they were. A received transaction that fails so is not taken in, and is not refused: the sender sends it again later. When several received transactions share one SQLite transaction (section 9.2), only the failing one's savepoint may be rolled back.
 - If the core had already recorded the transaction's `last` in the platform's storage (section 4.5), it puts back the number it replaced, with the same compare-and-set, so the next transaction need not take a new device id. If that fails too, the next opening takes a new id, which is safe.
 - The database stays open and usable: reads work, and writes work again once there is space.
+
+### 4.9 Staged import text
+
+An import whose input arrives in pieces while the database serves other requests ([data-model.md section 12](data-model.md#12-export-and-import)) MAY keep the pieces in this table until the last has come:
+
+```sql
+CREATE TABLE cairn_import (
+  piece  INTEGER PRIMARY KEY,  -- the pieces of all imports under way, in the order they came
+  import INTEGER NOT NULL,     -- the import the piece belongs to
+  text   BLOB NOT NULL         -- the piece: UTF-8 bytes, split anywhere
+) STRICT;
+```
+
+- It exists only while an import is staged. A core creates it at the first staged import, reads an import's pieces in `piece` order when the import ends, deletes them whether the import succeeds or fails, and drops the table when no staged import is left. Imports are numbered by the core that runs them; the numbers mean nothing to another opening of the file.
+- It is not part of the database's content: not metadata, log or derived table. A rebuild, compaction, a snapshot (section 5.9), an export and sync never read it.
+- Text left by a database that was not closed belongs to no import: a core MUST NOT read it as an import's, SHOULD drop the table when it opens a database and when it closes one, and drops it at the latest when its next staged import ends. A drop that fails on open, on a full disk say, does not stop the open. A file made with incremental vacuum (section 3) gives the freed pages back to the file system, as compaction does.
+- Dropping the table is not erasure. The staged text, a skipped line's or a failed import's too, can stay in the file's free pages and in the write-ahead log until SQLite writes over them; in a file made without incremental vacuum the free pages stay in the file for later writes. An app that imports data it must not leave behind uses encryption at rest ([encryption.md](encryption.md)), which encrypts these pages too.
+- The storage format does not change: a file holds the table only while an import is staged, and an older core that finds it opens the file as usual and never reads it.
 
 ## 5. The change log
 

@@ -1,6 +1,6 @@
 /**
  * Export and import (`spec/data-model.md` section 12): the streams of exports under way, and an
- * import's input read into chunks.
+ * import's input read in pieces of at most {@link IMPORT_PIECE} bytes.
  */
 
 import { InvalidValueError } from "./errors.ts";
@@ -25,10 +25,36 @@ export interface ExportOptions {
   conflicts?: boolean;
 }
 
+/** What an import does with a record whose key the database holds already. */
+export type OnExisting = "fail" | "skip" | "replace";
+
+/** Options of {@link Database.import}. */
+export interface ImportOptions {
+  /**
+   * What happens to a record whose key the database holds already:
+   * - `"fail"` (the default): the import fails with {@link ExistsError}, and nothing is stored;
+   * - `"skip"`: the record is left as it is;
+   * - `"replace"`: the record is made to show the line's values, as an insert of it would give
+   *   them, through ordinary changes, as an update makes.
+   */
+  onExisting?: OnExisting;
+  /**
+   * The longest line the import reads, in bytes; default 4 MiB, at most 64 MiB. A longer line, or one with more
+   * than one value for each 16 bytes of this limit, fails with {@link InvalidValueError}. The
+   * memory an import needs is up to about 20 times this limit (80 MiB at the default): raise it only to import records larger
+   * than a transaction may be (local-only collections), from input you trust.
+   */
+  maxLineBytes?: number;
+}
+
 /** What an import stored. */
 export interface ImportReport {
   /** How many records it inserted. */
   records: number;
+  /** How many existing records it replaced (`onExisting: "replace"`), changed or not. */
+  replaced: number;
+  /** How many existing records it left as they were (`onExisting: "skip"`). */
+  skipped: number;
 }
 
 /** @internal The exports of one database under way, each a stream the engine's chunks fill. */
@@ -76,45 +102,147 @@ export class ExportStreams {
   }
 }
 
-/** An import's input as a list of UTF-8 chunks, in order. */
-export async function readChunks(input: ImportInput): Promise<Uint8Array[]> {
-  const encoder = new TextEncoder();
-  const chunks: Uint8Array[] = [];
-  const take = (chunk: unknown) => {
-    if (typeof chunk === "string") chunks.push(encoder.encode(chunk));
-    else if (chunk instanceof Uint8Array) chunks.push(own(chunk));
-    else {
-      throw new InvalidValueError(
-        "invalidValue",
-        "an import reads text: strings or Uint8Array chunks",
-      );
+/** The most bytes of an import's input sent to the database at a time: 1 MiB. */
+export const IMPORT_PIECE = 1 << 20;
+
+/** The most UTF-16 code units of a string encoded at a time: at most 3 bytes each. */
+const STRING_SLICE = IMPORT_PIECE / 4;
+
+/** The most bytes `maxLineBytes` may be: 64 MiB. */
+const MAX_LINE_LIMIT = 64 << 20;
+
+/** Checks `maxLineBytes`; `undefined` for the default. */
+export function maxLineBytesOption(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 1 &&
+    value <= MAX_LINE_LIMIT
+  ) {
+    return value;
+  }
+  throw new InvalidValueError(
+    "invalidValue",
+    `\`maxLineBytes\` must be a whole number of bytes from 1 to ${MAX_LINE_LIMIT}; got ${String(value)}`,
+  );
+}
+
+/** Checks `onExisting` and gives its default. */
+export function onExistingOption(value: unknown): OnExisting {
+  if (value === undefined) return "fail";
+  if (value === "fail" || value === "skip" || value === "replace") return value;
+  throw new InvalidValueError(
+    "invalidValue",
+    `\`onExisting\` is "fail", "skip" or "replace"; got ${String(value)}`,
+  );
+}
+
+/**
+ * An import's input as UTF-8 bytes in pieces of at most {@link IMPORT_PIECE} bytes, in order:
+ * small chunks are joined and large ones split, so that no more than about one piece is in
+ * memory at a time (besides what the app holds itself, such as a whole string).
+ */
+export async function* importPieces(input: ImportInput): AsyncGenerator<Uint8Array> {
+  let parts: Uint8Array[] = [];
+  let size = 0;
+  for await (const bytes of utf8Chunks(input)) {
+    for (let at = 0; at < bytes.length; ) {
+      const take = Math.min(IMPORT_PIECE - size, bytes.length - at);
+      parts.push(bytes.subarray(at, at + take));
+      size += take;
+      at += take;
+      if (size === IMPORT_PIECE) {
+        yield join(parts, size);
+        parts = [];
+        size = 0;
+      }
     }
+  }
+  if (size > 0) yield join(parts, size);
+}
+
+/** The input's chunks as UTF-8 bytes. */
+async function* utf8Chunks(input: ImportInput): AsyncGenerator<Uint8Array> {
+  const text = new TextSlicer();
+  const take = (chunk: unknown): Iterable<Uint8Array> => {
+    if (typeof chunk === "string") return text.encode(chunk);
+    if (chunk instanceof Uint8Array) return [...text.end(), chunk];
+    throw new InvalidValueError(
+      "invalidValue",
+      "an import reads text: strings or Uint8Array chunks",
+    );
   };
   if (typeof input === "string" || input instanceof Uint8Array) {
-    take(input);
+    yield* take(input);
   } else if (typeof Blob !== "undefined" && input instanceof Blob) {
-    take(new Uint8Array(await input.arrayBuffer()));
+    for (let at = 0; at < input.size; at += IMPORT_PIECE) {
+      yield new Uint8Array(await input.slice(at, at + IMPORT_PIECE).arrayBuffer());
+    }
   } else if (typeof ReadableStream !== "undefined" && input instanceof ReadableStream) {
     const reader = (input as ReadableStream<Uint8Array | string>).getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      take(value);
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        yield* take(value);
+      }
+    } finally {
+      reader.releaseLock();
     }
   } else if (typeof input === "object" && input !== null && Symbol.asyncIterator in input) {
-    for await (const chunk of input as AsyncIterable<Uint8Array | string>) take(chunk);
+    for await (const chunk of input as AsyncIterable<Uint8Array | string>) yield* take(chunk);
   } else {
     throw new InvalidValueError(
       "invalidValue",
       "an import reads a string, a Uint8Array, a Blob, a ReadableStream or an async iterable",
     );
   }
-  return chunks;
+  yield* text.end();
 }
 
-/** A view that covers only part of its buffer, copied, so that sending it copies no more. */
-function own(chunk: Uint8Array): Uint8Array {
-  return chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
-    ? chunk
-    : chunk.slice();
+/**
+ * Encodes strings a slice at a time. A string that ends inside a character (a high surrogate)
+ * keeps that half for the next string, so text split anywhere is encoded as one.
+ */
+class TextSlicer {
+  readonly #encoder = new TextEncoder();
+  #pending = "";
+
+  *encode(chunk: string): Generator<Uint8Array> {
+    const text = this.#pending + chunk;
+    this.#pending = "";
+    let end = text.length;
+    if (end > 0 && isHighSurrogate(text.charCodeAt(end - 1))) {
+      this.#pending = text.slice(end - 1);
+      end -= 1;
+    }
+    for (let at = 0; at < end; ) {
+      let to = Math.min(at + STRING_SLICE, end);
+      if (to < end && isHighSurrogate(text.charCodeAt(to - 1))) to -= 1;
+      yield this.#encoder.encode(text.slice(at, to));
+      at = to;
+    }
+  }
+
+  /** The half character kept, if any, encoded as it is. */
+  *end(): Generator<Uint8Array> {
+    if (this.#pending) yield this.#encoder.encode(this.#pending);
+    this.#pending = "";
+  }
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+/** `parts` as one array of `size` bytes, its own buffer, so that sending it copies no more. */
+function join(parts: Uint8Array[], size: number): Uint8Array {
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
 }

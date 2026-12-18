@@ -49,8 +49,11 @@ import {
   type ExportOptions,
   ExportStreams,
   type ImportInput,
+  type ImportOptions,
   type ImportReport,
-  readChunks,
+  importPieces,
+  maxLineBytesOption,
+  onExistingOption,
 } from "./transfer.ts";
 
 /** The events a database reports without being asked. */
@@ -360,16 +363,72 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
    * Reads an export into the database (`spec/data-model.md` section 12), all or nothing, in as
    * many transactions as its size needs: each record is inserted into the collection of the
    * same name, checked like any insert. If any line fails, nothing is stored, and the error's
-   * message names the line.
+   * message names the line. `onExisting` says what a record whose key the database holds gets.
    *
-   * @throws {ExistsError} if the database holds a record with a key the export has.
-   * @throws {InvalidValueError} if the input is not an export of collections the schema has.
+   * The input is read a piece of at most 1 MiB at a time. Input larger than that waits in the
+   * database until its end has come, and other calls are answered meanwhile; the records show
+   * only once the import ends. The last step, which stores the records, makes other calls wait
+   * until it ends. For a database kept in a file, the waiting input is in the file,
+   * which grows by its size (later changes reuse the space), so a file or stream is never in
+   * memory whole; for a database kept in memory, it is in memory.
+   *
+   * ```ts
+   * const report = await db.import(file.stream(), { onExisting: "skip" });
+   * ```
+   *
+   * @throws {ExistsError} with `onExisting: "fail"` (the default), if the database holds a
+   * record with a key the export has.
+   * @throws {InvalidValueError} if the input is not an export of collections the schema has, a
+   * line is longer than `maxLineBytes` or holds more values than it allows, or an option is out
+   * of its range.
    * @throws {FormatTooNewError} if the export was written in a newer format.
+   * @throws {RequiredError} if a record leaves out a required field that has no default.
+   * @throws {CounterOverflowError} with `onExisting: "replace"`, if a counter's total on this
+   * device would leave 64 bits.
+   * @throws {StorageFullError} if the storage is full. Nothing is stored.
    */
-  async import(input: ImportInput): Promise<ImportReport> {
-    const chunks = await readChunks(input);
-    const records = (await this.#request({ op: "import", chunks })) as number;
-    return { records };
+  async import(input: ImportInput, options: ImportOptions = {}): Promise<ImportReport> {
+    const onExisting = onExistingOption(options?.onExisting);
+    const maxLineBytes = maxLineBytesOption(options?.maxLineBytes);
+    const pieces = importPieces(input);
+    let first: IteratorResult<Uint8Array>;
+    let second: IteratorResult<Uint8Array>;
+    try {
+      first = await pieces.next();
+      second = first.done ? first : await pieces.next();
+    } catch (error) {
+      await pieces.return(undefined).catch(() => {});
+      throw error;
+    }
+    if (second.done) {
+      // All of it in one piece: one request.
+      const chunks = first.done ? [] : [first.value];
+      return (await this.#request({
+        op: "import",
+        chunks,
+        onExisting,
+        maxLineBytes,
+      })) as ImportReport;
+    }
+    let number: number;
+    try {
+      number = (await this.#request({ op: "importBegin", onExisting, maxLineBytes })) as number;
+    } catch (error) {
+      await pieces.return(undefined).catch(() => {});
+      throw error;
+    }
+    try {
+      await this.#request({ op: "importChunk", import: number, chunk: first.value as Uint8Array });
+      await this.#request({ op: "importChunk", import: number, chunk: second.value });
+      for await (const chunk of pieces) {
+        await this.#request({ op: "importChunk", import: number, chunk });
+      }
+    } catch (error) {
+      await pieces.return(undefined).catch(() => {});
+      await this.#request({ op: "importAbort", import: number }).catch(() => {});
+      throw error;
+    }
+    return (await this.#request({ op: "importFinish", import: number })) as ImportReport;
   }
 
   /**

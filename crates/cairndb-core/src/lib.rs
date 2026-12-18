@@ -34,6 +34,7 @@ mod database;
 mod encoding;
 mod error;
 mod export;
+mod import;
 mod live;
 mod log;
 mod merge;
@@ -53,7 +54,8 @@ pub use database::{
     Checkpoint, Database, Durability, FileChange, FileLayer, LayerSettings, Location, OpenOptions,
 };
 pub use error::{Error, ErrorKind, Result};
-pub use export::{EXPORT_FORMAT, ExportOptions, ImportReport};
+pub use export::{EXPORT_FORMAT, ExportOptions};
+pub use import::{DEFAULT_MAX_LINE_BYTES, ImportOptions, ImportReport, MAX_LINE_LIMIT, OnExisting};
 pub use live::{LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate};
 pub use log::{LogCallback, LogEntry, LogLevel, Logger};
 pub use merge::WriteId;

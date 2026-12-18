@@ -97,6 +97,8 @@ pub struct Database {
     pub(crate) durability: Durability,
     /// The app's function giving the key of a record inserted without one.
     pub(crate) key_generator: Option<Box<crate::write::KeyGenerator>>,
+    /// The staged imports under way ([`Database::import_begin`]).
+    pub(crate) staged_imports: crate::import::StagedImports,
     /// How many local edits took the shortcut of `spec/storage.md` section 9.1, for tests.
     #[cfg(test)]
     pub(crate) local_edits: std::cell::Cell<u64>,
@@ -192,4 +194,18 @@ impl Database {
     pub fn schema_version(&self) -> u32 {
         self.version
     }
+}
+
+/// Gives the file's free pages back to the file system, in a file made with incremental vacuum
+/// (`spec/storage.md` section 3); the file shrinks at the next checkpoint. A file made without
+/// it keeps them for later writes.
+pub(crate) fn give_back_free_pages(conn: &rusqlite::Connection) -> Result<()> {
+    let vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    if vacuum == 2 {
+        // It frees one page each step: step it to the end.
+        let mut statement = conn.prepare("PRAGMA incremental_vacuum")?;
+        let mut rows = statement.query([])?;
+        while rows.next()?.is_some() {}
+    }
+    Ok(())
 }

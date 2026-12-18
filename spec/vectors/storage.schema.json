@@ -108,7 +108,7 @@
       "additionalProperties": { "type": "integer", "minimum": 1 }
     },
     "errorName": {
-      "enum": ["invalidEncoding", "invalidValue", "schemaMismatch", "writeIdReused", "exists", "notFound", "required", "formatTooNew"]
+      "enum": ["invalidEncoding", "invalidValue", "schemaMismatch", "writeIdReused", "exists", "notFound", "required", "formatTooNew", "counterOverflow"]
     },
     "bytes": {
       "description": "Bytes as hexadecimal, or as parts: hexadecimal, and runs of one byte repeated.",
@@ -229,6 +229,48 @@
             },
             "note": { "type": "string" },
             "expect": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["import", "expect"],
+          "properties": {
+            "import": {
+              "type": "object",
+              "oneOf": [{ "required": ["lines"] }, { "required": ["text"] }],
+              "properties": {
+                "lines": { "type": "array", "items": { "type": "string" } },
+                "text": { "type": "string" },
+                "onExisting": { "enum": ["fail", "skip", "replace"] },
+                "maxLineBytes": { "type": "integer", "minimum": 1 }
+              },
+              "additionalProperties": false
+            },
+            "note": { "type": "string" },
+            "expect": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": ["records", "replaced", "skipped"],
+                  "properties": {
+                    "records": { "type": "integer", "minimum": 0 },
+                    "replaced": { "type": "integer", "minimum": 0 },
+                    "skipped": { "type": "integer", "minimum": 0 }
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "required": ["error", "line"],
+                  "properties": {
+                    "error": { "$ref": "#/$defs/errorName" },
+                    "line": { "type": "integer", "minimum": 1 }
+                  },
+                  "additionalProperties": false
+                }
+              ]
+            }
           },
           "additionalProperties": false
         },

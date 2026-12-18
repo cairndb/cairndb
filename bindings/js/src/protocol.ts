@@ -7,6 +7,7 @@
 import type { EncryptionParts } from "./encryption-data.ts";
 import type { ErrorData } from "./errors.ts";
 import type { LogOptions } from "./log.ts";
+import type { OnExisting } from "./transfer.ts";
 
 /** One write of a transaction. */
 export type WriteOp =
@@ -71,8 +72,22 @@ export type Request =
       conflicts?: boolean | undefined;
       stream: number;
     }
-  /** Reads an export's UTF-8 text, given in order; answers the number of records. */
-  | { op: "import"; chunks: Uint8Array[] }
+  /** Reads an export's UTF-8 text, given in order; answers the import's report. */
+  | {
+      op: "import";
+      chunks: Uint8Array[];
+      onExisting: OnExisting;
+      maxLineBytes?: number | undefined;
+    }
+  /**
+   * An import whose text comes in pieces, which wait in the database file: `importBegin`
+   * answers the import's number, `importChunk` adds a piece, `importFinish` reads them as one
+   * import and answers its report, `importAbort` drops them. Only the session that began an
+   * import may use its number.
+   */
+  | { op: "importBegin"; onExisting: OnExisting; maxLineBytes?: number | undefined }
+  | { op: "importChunk"; import: number; chunk: Uint8Array }
+  | { op: "importFinish" | "importAbort"; import: number }
   /**
    * Closes the database and deletes it. In browsers, a tab that does not know yet which tab
    * leads waits up to `wait` milliseconds (default 5000) to learn it.

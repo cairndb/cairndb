@@ -35,7 +35,7 @@ describe("export and import", { skip }, () => {
     assert.match(exported, /"revenue":"12.50"/);
 
     const copy = await createDatabase({ name: "shop", collections: shop });
-    assert.deepEqual(await copy.import(exported), { records: 2 });
+    assert.deepEqual(await copy.import(exported), { records: 2, replaced: 0, skipped: 0 });
     assert.equal(await exportText(copy.export()), exported);
     assert.equal((await copy.collections.products.get("tea"))?.stock, 9_007_199_254_740_993n);
 
@@ -72,13 +72,17 @@ describe("export and import", { skip }, () => {
       },
     });
     const fromStream = await createDatabase({ name: "big", collections: shop });
-    assert.deepEqual(await fromStream.import(stream), { records: 3000 });
+    assert.deepEqual(await fromStream.import(stream), { records: 3000, replaced: 0, skipped: 0 });
 
     async function* pieces(): AsyncIterable<string> {
       for (const line of exported.split("\n")) if (line) yield `${line}\n`;
     }
     const fromIterable = await createDatabase({ name: "big", collections: shop });
-    assert.deepEqual(await fromIterable.import(pieces()), { records: 3000 });
+    assert.deepEqual(await fromIterable.import(pieces()), {
+      records: 3000,
+      replaced: 0,
+      skipped: 0,
+    });
     assert.equal(await exportText(fromIterable.export()), exported);
     for (const d of [db, fromStream, fromIterable]) await d.close();
   });
@@ -107,7 +111,7 @@ describe("export and import", { skip }, () => {
     assert.equal(second.conflicts, undefined);
     assert.doesNotMatch(await exportText(a.export()), /conflicts/);
     const copy = await createTestDatabase({ device: "C", collections: notes });
-    assert.deepEqual(await copy.import(text), { records: 2 });
+    assert.deepEqual(await copy.import(text), { records: 2, replaced: 0, skipped: 0 });
     assert.equal((await copy.collections.notes.get("n1"))?.inConflict, false);
     for (const db of [a, b, copy]) await db.close();
   });
@@ -131,5 +135,139 @@ describe("export and import", { skip }, () => {
       FormatTooNewError,
     );
     await db.close();
+  });
+
+  const header =
+    '{"cairndbExport":1,"collections":["products"],"database":"shop","schemaVersion":1}';
+  const line = (key: string, values: object) =>
+    JSON.stringify({ collection: "products", key, values });
+
+  test("`onExisting` fails, skips or replaces a record the database holds", async () => {
+    const db = await createDatabase({ name: "shop", collections: shop });
+    await db.collections.products.insert({
+      id: "tea",
+      name: "Tea",
+      price: 4.5,
+      tags: ["a", "b"],
+      sold: 3,
+    });
+    const input = `${[header, line("tea", { name: "Green tea", sold: "5", tags: ["b", "c"] }), line("cup", { name: "Cup" })].join("\n")}\n`;
+    await assert.rejects(db.import(input, { onExisting: "fail" }), ExistsError);
+    assert.deepEqual(await db.import(input, { onExisting: "skip" }), {
+      records: 1,
+      replaced: 0,
+      skipped: 1,
+    });
+    assert.equal((await db.collections.products.get("tea"))?.name, "Tea");
+    await db.collections.products.delete("cup");
+    assert.deepEqual(await db.import(input, { onExisting: "replace" }), {
+      records: 1,
+      replaced: 1,
+      skipped: 0,
+    });
+    const tea = await db.collections.products.get("tea");
+    assert.equal(tea?.name, "Green tea");
+    assert.equal(tea?.price, undefined);
+    assert.equal(tea?.sold, 5n);
+    assert.deepEqual(tea?.tags, ["b", "c"]);
+    const kinds = (await db.collections.products.history("tea")).map((e) => e.kind);
+    assert.equal(kinds[0], "insert");
+    assert.ok(kinds.slice(1).every((kind) => kind === "update"));
+    await assert.rejects(
+      // @ts-expect-error: not one of the values
+      db.import(input, { onExisting: "merge" }),
+      InvalidValueError,
+    );
+    // The longest line: too small for these lines, or out of range.
+    const short = await db.import(input, { maxLineBytes: 50 }).catch((e: unknown) => e);
+    assert.ok(short instanceof InvalidValueError);
+    assert.match(short.message, /^line 1: longer/);
+    await assert.rejects(db.import(input, { maxLineBytes: 0 }), InvalidValueError);
+    await assert.rejects(db.import(input, { maxLineBytes: 1.5 }), InvalidValueError);
+    assert.deepEqual(await db.import(input, { onExisting: "skip", maxLineBytes: 4096 }), {
+      records: 0,
+      replaced: 0,
+      skipped: 2,
+    });
+    await db.close();
+  });
+
+  test("an import larger than one piece is streamed and stays all or nothing", async () => {
+    const lines = [header];
+    for (let i = 0; i < 2_000; i += 1) {
+      lines.push(
+        line(`p${String(i).padStart(5, "0")}`, {
+          name: `caf\u00e9 \u{1F375} ${"x".repeat(1100)} ${i}`,
+        }),
+      );
+    }
+    const text = `${lines.join("\n")}\n`;
+    const bytes = new TextEncoder().encode(text);
+    assert.ok(bytes.length > 2 * 1024 * 1024, `${bytes.length} bytes`);
+    const report = { records: 2_000, replaced: 0, skipped: 0 };
+
+    // Bytes cut anywhere, even inside a character.
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < bytes.length; i += 4097)
+          controller.enqueue(bytes.subarray(i, i + 4097));
+        controller.close();
+      },
+    });
+    const fromStream = await createDatabase({ name: "shop", collections: shop });
+    assert.deepEqual(await fromStream.import(stream), report);
+    const exported = await exportText(fromStream.export());
+
+    // Strings cut between the two halves of a character.
+    async function* halves(): AsyncIterable<string> {
+      for (let i = 0; i < text.length; i += 1001) yield text.slice(i, i + 1001);
+    }
+    let split = 0;
+    for (let i = 1001; i < text.length; i += 1001) {
+      const code = text.charCodeAt(i - 1);
+      if (code >= 0xd800 && code <= 0xdbff) split += 1;
+    }
+    assert.ok(split > 0, "some strings end inside a character");
+    const fromStrings = await createDatabase({ name: "shop", collections: shop });
+    assert.deepEqual(await fromStrings.import(halves()), report);
+    assert.equal(await exportText(fromStrings.export()), exported);
+
+    const fromBlob = await createDatabase({ name: "shop", collections: shop });
+    assert.deepEqual(await fromBlob.import(new Blob([bytes])), report);
+    assert.equal(await exportText(fromBlob.export()), exported);
+
+    // The last line fails: nothing is stored, and the next import starts afresh.
+    const failing = await createDatabase({ name: "shop", collections: shop });
+    const error = await failing
+      .import(`${text}${line("p00001", { name: "again" })}\n`)
+      .catch((e: unknown) => e);
+    assert.ok(error instanceof ExistsError);
+    assert.match(error.message, /^line 2002: /);
+    assert.equal(await failing.collections.products.count().exec(), 0);
+
+    // An input that fails partway: the import is dropped.
+    async function* broken(): AsyncIterable<Uint8Array> {
+      yield bytes.subarray(0, 3 * 1024 * 1024);
+      throw new Error("the input broke");
+    }
+    await assert.rejects(failing.import(broken()), /the input broke/);
+    assert.equal(await failing.collections.products.count().exec(), 0);
+    assert.deepEqual(await failing.import(text), report);
+
+    // The line limit holds for a streamed import too.
+    const short = await failing.import(text, { maxLineBytes: 1024 }).catch((e: unknown) => e);
+    assert.ok(short instanceof InvalidValueError);
+    assert.match(short.message, /^line 2: longer/);
+
+    // A stream whose import fails is let go, so it can be cancelled or read again.
+    for (const db of [fromStream, fromStrings, fromBlob, failing]) await db.close();
+    const unread = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    });
+    await assert.rejects(failing.import(unread));
+    assert.equal(unread.locked, false);
   });
 });

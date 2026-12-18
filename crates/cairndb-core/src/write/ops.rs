@@ -429,6 +429,20 @@ impl Transaction<'_> {
         }
         let units = counter_units(amount, def.scale, field)?;
         self.must_exist(&view, key)?;
+        self.push_addition(&view, key, id, i128::from(units), field)
+    }
+
+    /// Writes a counter addition of `units` to the counter `id` of a live record, once this
+    /// device's total is known to stay within 64 bits.
+    pub(super) fn push_addition(
+        &mut self,
+        view: &View<'_>,
+        key: &str,
+        id: FieldId,
+        units: i128,
+        path: &str,
+    ) -> Result<()> {
+        let db = self.db;
         let totals = counter_totals(db, view.id, key, id)?;
         let own_dev = if view.def.local {
             db.local.dev
@@ -436,18 +450,16 @@ impl Transaction<'_> {
             self.numbers.device_row
         };
         let own = totals.get(&own_dev).copied().unwrap_or(0);
-        let new_own = own + i128::from(units);
-        if i64::try_from(new_own).is_err() {
+        let (Ok(units), Ok(_)) = (i64::try_from(units), i64::try_from(own + units)) else {
             return err(
                 ErrorKind::CounterOverflow,
-                format!("{field}: this device's total would leave 64 bits"),
+                format!("{path}: this device's total would leave 64 bits"),
             );
-        }
-
+        };
         let mut e = Encoder::new();
         e.integer(units);
         self.push(
-            &view,
+            view,
             kind::UPDATE,
             key,
             vec![Change {

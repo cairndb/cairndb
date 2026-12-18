@@ -8,6 +8,7 @@
 import type { EncryptionWire } from "./encryption-data.ts";
 import type { ErrorData } from "./errors.ts";
 import type { EngineEvent, LogLevel, QueryOptions, Request, VersionData } from "./protocol.ts";
+import type { ImportReport, OnExisting } from "./transfer.ts";
 
 /** The wasm database (`crates/cairndb-wasm`, `WasmDatabase`, class `Db`). */
 export interface WasmDb {
@@ -37,7 +38,11 @@ export interface WasmDb {
     conflicts: boolean,
     sink: (chunk: Uint8Array) => void,
   ): number;
-  import(chunks: Uint8Array[]): number;
+  import(chunks: Uint8Array[], onExisting: OnExisting, maxLineBytes?: number): ImportReport;
+  importBegin(onExisting: OnExisting, maxLineBytes?: number): number;
+  importChunk(importNumber: number, chunk: Uint8Array): void;
+  importFinish(importNumber: number): ImportReport;
+  importAbort(importNumber: number): void;
   deleteDatabase(): void;
   close(): void;
   free(): void;
@@ -113,6 +118,14 @@ function reentered(): ErrorData {
   };
 }
 
+/** A staged import's number that is not one of the session's imports under way. */
+function noImport(number: number): ErrorData {
+  return {
+    code: "invalidValue",
+    message: `no import ${number} is under way: it ended, or the tab holding the database changed; import again`,
+  };
+}
+
 function noDatabase(): ErrorData {
   return {
     code: "invalidValue",
@@ -129,6 +142,8 @@ export class Engine {
   readonly #deleteFiles: () => void;
   /** The core's subscription numbers, with the session and number that own each. */
   readonly #owners = new Map<number, Owner>();
+  /** The staged imports under way, by the core's number, with the session that began each. */
+  readonly #imports = new Map<number, string>();
   /** Every session that has made a request, for events that concern them all. */
   readonly #sessions = new Set<string>();
   /** Set once the database was deleted, or deleting it failed: every later request fails. */
@@ -175,9 +190,18 @@ export class Engine {
     }
   }
 
-  /** Forgets a session that closed: ends its live queries. */
+  /** Forgets a session that closed: ends its live queries and drops its imports under way. */
   dropSession(session: string): void {
     this.#sessions.delete(session);
+    for (const [number, owner] of this.#imports) {
+      if (owner !== session) continue;
+      this.#imports.delete(number);
+      try {
+        this.#db?.importAbort(number);
+      } catch {
+        // Its text goes when the next import begins.
+      }
+    }
     for (const [number, owner] of this.#owners) {
       if (owner.session === session) {
         this.#owners.delete(number);
@@ -195,6 +219,7 @@ export class Engine {
     const db = this.#db;
     this.#db = undefined;
     this.#owners.clear();
+    this.#imports.clear();
     if (db) {
       try {
         db.close();
@@ -285,10 +310,29 @@ export class Engine {
           this.#emit(session, { type: "exportChunk", stream: request.stream, chunk }),
         );
       case "import":
-        return db.import(request.chunks);
+        return db.import(request.chunks, request.onExisting, request.maxLineBytes);
+      case "importBegin": {
+        const number = db.importBegin(request.onExisting, request.maxLineBytes);
+        this.#imports.set(number, session);
+        return number;
+      }
+      case "importChunk":
+        this.#ownImport(session, request.import);
+        db.importChunk(request.import, request.chunk);
+        return undefined;
+      case "importFinish":
+        this.#ownImport(session, request.import);
+        this.#imports.delete(request.import);
+        return db.importFinish(request.import);
+      case "importAbort":
+        this.#ownImport(session, request.import);
+        this.#imports.delete(request.import);
+        db.importAbort(request.import);
+        return undefined;
       case "deleteDatabase":
         this.#db = undefined;
         this.#owners.clear();
+        this.#imports.clear();
         try {
           this.#runDelete(() => db.deleteDatabase());
         } finally {
@@ -296,6 +340,11 @@ export class Engine {
         }
         return undefined;
     }
+  }
+
+  /** Throws unless `session` began the staged import `number`, still under way. */
+  #ownImport(session: string, number: number): void {
+    if (this.#imports.get(number) !== session) throw noImport(number);
   }
 
   /** Runs `remove`, which deletes the database; every later request fails either way. */

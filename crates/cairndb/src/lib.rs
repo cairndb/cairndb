@@ -28,14 +28,15 @@
 
 pub use cairndb_core::serde_json;
 pub use cairndb_core::{
-    ApplyReport, Checkpoint, CompactReport, Conflicts, Cursor, CustomInput, Database, Decimal,
-    DeleteConflict, Deletion, DeviceId, Durability, EXPORT_FORMAT, Entry, EntryCursor, EntryPage,
-    Error, ErrorKind, Explanation, ExportOptions, FieldConflict, FieldType, Found, HistoryChange,
-    HistoryEntry, HistoryKind, ImportReport, ItemType, KeyGenerator, LiveChange, LiveEvent,
-    LiveQuery, LiveResult, LiveUpdate, Location, LogCallback, LogEntry, LogLevel, Logger, Platform,
-    QuarantineReport, Query, QueryOptions, Read, Record, Result, RuleFailure, RuleFunction, Rules,
-    SNAPSHOT_FORMAT, Schema, SetAsideReport, SlowQuery, SlowQueryHandler, SnapshotLoad,
-    SnapshotReport, Transaction, Value, Version, WriteId,
+    ApplyReport, Checkpoint, CompactReport, Conflicts, Cursor, CustomInput, DEFAULT_MAX_LINE_BYTES,
+    Database, Decimal, DeleteConflict, Deletion, DeviceId, Durability, EXPORT_FORMAT, Entry,
+    EntryCursor, EntryPage, Error, ErrorKind, Explanation, ExportOptions, FieldConflict, FieldType,
+    Found, HistoryChange, HistoryEntry, HistoryKind, ImportOptions, ImportReport, ItemType,
+    KeyGenerator, LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate, Location, LogCallback,
+    LogEntry, LogLevel, Logger, MAX_LINE_LIMIT, OnExisting, Platform, QuarantineReport, Query,
+    QueryOptions, Read, Record, Result, RuleFailure, RuleFunction, Rules, SNAPSHOT_FORMAT, Schema,
+    SetAsideReport, SlowQuery, SlowQueryHandler, SnapshotLoad, SnapshotReport, Transaction, Value,
+    Version, WriteId,
 };
 pub use cairndb_core::{
     MigrationFailure, MigrationFunction, MigrationProgress, Migrations, OpenOptions,

@@ -45,6 +45,17 @@ test("export, import, upserts, bulk writes, local-only collections and logs", as
       const again = await new Response(copy.export()).text();
       const a = await copy.collections.notes.get("a");
 
+      // Larger than one piece: staged in the database through the Worker.
+      const big = [exported.split("\n")[0]];
+      big.push(JSON.stringify({ collection: "notes", key: "a", values: { text: "replaced" } }));
+      for (let i = 0; i < 1500; i += 1) {
+        big.push(
+          JSON.stringify({ collection: "notes", key: `k${i}`, values: { text: "x".repeat(1000) } }),
+        );
+      }
+      const staged = await db.import(new Blob([`${big.join("\n")}\n`]), { onExisting: "replace" });
+      const replaced = (await db.collections.notes.get("a")).text;
+
       const x = await createTestDatabase({ device: "X", collections });
       const y = await createTestDatabase({ device: "Y", collections });
       await x.collections.notes.insert({ id: "shared" });
@@ -55,6 +66,8 @@ test("export, import, upserts, bulk writes, local-only collections and logs", as
         lines: exported.split("\n").length,
         same: again === exported,
         imported,
+        staged,
+        replaced,
         text: a.text,
         n: String(a.n),
         synced: (await y.collections.notes.get("shared")) !== undefined,
@@ -70,7 +83,9 @@ test("export, import, upserts, bulk writes, local-only collections and logs", as
   expect(result.bulk).toEqual(["exists", "b"]);
   expect(result.lines).toBe(5);
   expect(result.same).toBe(true);
-  expect(result.imported).toEqual({ records: 3 });
+  expect(result.imported).toEqual({ records: 3, replaced: 0, skipped: 0 });
+  expect(result.staged).toEqual({ records: 1500, replaced: 1, skipped: 0 });
+  expect(result.replaced).toBe("replaced");
   expect(result.text).toBe("first");
   expect(result.n).toBe("9007199254740993");
   expect(result.synced).toBe(true);

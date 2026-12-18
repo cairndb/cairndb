@@ -53,5 +53,20 @@ console.log(report.records); // 1
 // #endregion import
 assert.equal(report.records, 1); // hide
 assert.equal((await copy.collections.products.get("tea"))?.stock, 12n); // hide
+
+// #region on-existing
+await copy.collections.products.update("tea", { name: "Tea" });
+
+// keep the copy's records as they are
+const skipped = await copy.import(createReadStream("shop.jsonl"), { onExisting: "skip" });
+console.log(skipped); // { records: 0, replaced: 0, skipped: 1 }
+
+// make them show the export's values again
+const replaced = await copy.import(createReadStream("shop.jsonl"), { onExisting: "replace" });
+console.log(replaced); // { records: 0, replaced: 1, skipped: 0 }
+// #endregion on-existing
+assert.deepEqual(skipped, { records: 0, replaced: 0, skipped: 1 }); // hide
+assert.deepEqual(replaced, { records: 0, replaced: 1, skipped: 0 }); // hide
+assert.equal((await copy.collections.products.get("tea"))?.name, "Green tea"); // hide
 await db.close(); // hide
 await copy.close(); // hide

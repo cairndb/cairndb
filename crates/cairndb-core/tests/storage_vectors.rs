@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cairndb_core::{
-    Database, DeviceId, Entry, ExportOptions, Location, Schema, SnapshotLoad, TestPlatform,
-    Transaction, Value,
+    Database, DeviceId, Entry, ExportOptions, ImportOptions, Location, OnExisting, Schema,
+    SnapshotLoad, TestPlatform, Transaction, Value,
 };
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
@@ -364,6 +364,48 @@ fn export_step(id: &str, device: &mut Device, step: &JsonValue) {
     assert_eq!(text, expected, "{id}: export");
 }
 
+/// Imports the step's lines, joined by line feeds, with its `onExisting`; the report or the
+/// error, with the line it names, must be the step's.
+fn import_step(id: &str, device: &mut Device, step: &JsonValue) {
+    let on_existing = match step["import"]["onExisting"].as_str() {
+        None | Some("fail") => OnExisting::Fail,
+        Some("skip") => OnExisting::Skip,
+        Some("replace") => OnExisting::Replace,
+        Some(other) => panic!("{id}: onExisting {other}"),
+    };
+    let text: String = match step["import"]["text"].as_str() {
+        Some(text) => text.to_owned(),
+        None => step["import"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|line| [line.as_str().unwrap(), "\n"])
+            .collect(),
+    };
+    let mut options = ImportOptions::default().with_on_existing(on_existing);
+    if let Some(bytes) = step["import"]["maxLineBytes"].as_u64() {
+        options = options.with_max_line_bytes(usize::try_from(bytes).unwrap());
+    }
+    let result = device.db().import_with(&options, &mut text.as_bytes());
+    let expect = &step["expect"];
+    match (result, expect["error"].as_str()) {
+        (Ok(report), None) => {
+            let got = [report.records, report.replaced, report.skipped];
+            let want = ["records", "replaced", "skipped"].map(|k| expect[k].as_u64().unwrap());
+            assert_eq!(
+                got, want,
+                "{id}: import report (records, replaced, skipped)"
+            );
+        }
+        (Err(e), Some(error)) => {
+            assert_eq!(e.name(), error, "{id}: {e}");
+            let line = format!("line {}: ", expect["line"].as_u64().unwrap());
+            assert!(e.message().starts_with(&line), "{id}: {e} must name {line}");
+        }
+        (got, _) => panic!("{id}: import gave {got:?}; want {expect}"),
+    }
+}
+
 fn frontier(json: &JsonValue) -> BTreeMap<DeviceId, u64> {
     json.as_object()
         .expect("a frontier")
@@ -533,6 +575,8 @@ fn run_vector(vector: &JsonValue) {
             receive_step(id, &mut device, step);
         } else if step.get("export").is_some() {
             export_step(id, &mut device, step);
+        } else if step.get("import").is_some() {
+            import_step(id, &mut device, step);
         } else if step.get("compact").is_some() {
             compact_step(id, &mut device, step);
         } else if step.get("snapshot").is_some() {

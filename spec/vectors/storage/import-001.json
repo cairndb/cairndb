@@ -1,0 +1,154 @@
+{
+  "id": "import-001",
+  "description": "What an import does with a record whose key the database holds: fail (the default) stores nothing and names the line; skip leaves the record; replace makes it show what an insert of the line gives, defaults included, counters and sets too. Blank lines are skipped.",
+  "spec": [
+    "data-model.md#12-export-and-import"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string",
+              "required": true
+            },
+            "price": {
+              "type": "number"
+            },
+            "qty": {
+              "type": "integer",
+              "default": 1
+            },
+            "tags": {
+              "type": "array",
+              "items": "string",
+              "conflicts": "set"
+            },
+            "stock": {
+              "type": "counter"
+            },
+            "money": {
+              "type": "counter",
+              "scale": 2
+            },
+            "address": {
+              "type": "object",
+              "fields": {
+                "city": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "note": "an import into an empty database inserts every record",
+      "import": {
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"address\":{\"city\":\"Leeds\"},\"money\":\"1.50\",\"name\":\"Tea\",\"price\":2.5,\"qty\":4,\"stock\":\"15\",\"tags\":[\"a\",\"b\",\"c\"]}}",
+          "",
+          "{\"collection\":\"items\",\"key\":\"r2\",\"values\":{\"name\":\"Mug\"}}"
+        ]
+      },
+      "expect": {
+        "records": 2,
+        "replaced": 0,
+        "skipped": 0
+      }
+    },
+    {
+      "note": "by default a key the database holds fails the import, naming the line, and nothing is stored",
+      "import": {
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"items\",\"key\":\"r3\",\"values\":{\"name\":\"Pot\"}}",
+          "{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"name\":\"Other\"}}"
+        ]
+      },
+      "expect": {
+        "error": "exists",
+        "line": 3
+      }
+    },
+    {
+      "note": "skip leaves r1 as it is and inserts r3; a key given twice is skipped the second time",
+      "import": {
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"name\":\"Other\"}}",
+          "{\"collection\":\"items\",\"key\":\"r3\",\"values\":{\"name\":\"Pot\"}}",
+          "{\"collection\":\"items\",\"key\":\"r3\",\"values\":{\"name\":\"Pan\"}}"
+        ],
+        "onExisting": "skip"
+      },
+      "expect": {
+        "records": 1,
+        "replaced": 0,
+        "skipped": 2
+      }
+    },
+    {
+      "export": {},
+      "expect": [
+        "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+        "{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"address\":{\"city\":\"Leeds\"},\"money\":\"1.50\",\"name\":\"Tea\",\"price\":2.5,\"qty\":4,\"stock\":\"15\",\"tags\":[\"a\",\"b\",\"c\"]}}",
+        "{\"collection\":\"items\",\"key\":\"r2\",\"values\":{\"money\":\"0.00\",\"name\":\"Mug\",\"qty\":1,\"stock\":\"0\",\"tags\":[]}}",
+        "{\"collection\":\"items\",\"key\":\"r3\",\"values\":{\"money\":\"0.00\",\"name\":\"Pot\",\"qty\":1,\"stock\":\"0\",\"tags\":[]}}"
+      ]
+    },
+    {
+      "note": "replace: fields left out get their default or no value, counters their line's amount, sets the line's values; a key given twice is replaced twice",
+      "import": {
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"money\":\"2.00\",\"name\":\"Green tea\",\"stock\":\"7\",\"tags\":[\"b\",\"d\"]}}",
+          "{\"collection\":\"items\",\"key\":\"r2\",\"values\":{\"name\":\"Cup\",\"tags\":[\"x\"]}}",
+          "{\"collection\":\"items\",\"key\":\"r2\",\"values\":{\"name\":\"Cup\",\"qty\":3}}",
+          "{\"collection\":\"items\",\"key\":\"r4\",\"values\":{\"name\":\"Jar\"}}"
+        ],
+        "onExisting": "replace"
+      },
+      "expect": {
+        "records": 1,
+        "replaced": 3,
+        "skipped": 0
+      }
+    },
+    {
+      "export": {},
+      "expect": [
+        "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+        "{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"money\":\"2.00\",\"name\":\"Green tea\",\"qty\":1,\"stock\":\"7\",\"tags\":[\"b\",\"d\"]}}",
+        "{\"collection\":\"items\",\"key\":\"r2\",\"values\":{\"money\":\"0.00\",\"name\":\"Cup\",\"qty\":3,\"stock\":\"0\",\"tags\":[]}}",
+        "{\"collection\":\"items\",\"key\":\"r3\",\"values\":{\"money\":\"0.00\",\"name\":\"Pot\",\"qty\":1,\"stock\":\"0\",\"tags\":[]}}",
+        "{\"collection\":\"items\",\"key\":\"r4\",\"values\":{\"money\":\"0.00\",\"name\":\"Jar\",\"qty\":1,\"stock\":\"0\",\"tags\":[]}}"
+      ]
+    },
+    {
+      "note": "a replacement checks the line like an insert: a required field left out fails the import",
+      "import": {
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"price\":1}}"
+        ],
+        "onExisting": "replace"
+      },
+      "expect": {
+        "error": "required",
+        "line": 2
+      }
+    }
+  ]
+}

@@ -488,7 +488,8 @@ function releaseFiles(): void {
 
 /**
  * The error for a request that must not go to a new leader: an export would repeat chunks the
- * stream holds already, and an import may have been stored by the old leader.
+ * stream holds already, an import may have been stored by the old leader, and a staged import's
+ * pieces wait in the old leader's engine, which no longer serves it.
  */
 function notRepeated(request: Request): ErrorData | undefined {
   if (request.op === "export") {
@@ -497,11 +498,22 @@ function notRepeated(request: Request): ErrorData | undefined {
       message: "the tab holding the database closed during the export; export again",
     };
   }
-  if (request.op === "import") {
+  if (request.op === "import" || request.op === "importFinish") {
     return {
       code: "storage",
       message:
         "the tab holding the database closed during the import; it may have been stored, so check before importing again",
+    };
+  }
+  if (
+    request.op === "importBegin" ||
+    request.op === "importChunk" ||
+    request.op === "importAbort"
+  ) {
+    return {
+      code: "storage",
+      message:
+        "the tab holding the database closed during the import; nothing was stored, import again",
     };
   }
   return undefined;

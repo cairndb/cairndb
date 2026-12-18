@@ -210,6 +210,41 @@ async function exportStep(db: object, step: Obj, at: string) {
   if (text !== want) fail(`${at}: the export differs\n got: ${text}\nwant: ${want}`);
 }
 
+/** Imports the step's lines; the report, or the error and the line it names, must be the step's. */
+async function importStep(db: object, step: Obj, at: string) {
+  const options = step.import as Obj;
+  const text =
+    typeof options.text === "string"
+      ? options.text
+      : (options.lines as string[]).map((line) => `${line}\n`).join("");
+  const expect = step.expect as Obj;
+  const onExisting = (options.onExisting as string | undefined) ?? "fail";
+  const maxLineBytes = options.maxLineBytes as number | undefined;
+  try {
+    // biome-ignore lint/suspicious/noExplicitAny: the database's collections are dynamic here
+    const report = await (db as any).import(text, {
+      onExisting,
+      ...(maxLineBytes === undefined ? {} : { maxLineBytes }),
+    });
+    if (expect.error !== undefined) {
+      return fail(
+        `${at}: the import must fail with ${expect.error}; it gave ${JSON.stringify(report)}`,
+      );
+    }
+    const want = { records: expect.records, replaced: expect.replaced, skipped: expect.skipped };
+    if (JSON.stringify(report) !== JSON.stringify(want)) {
+      fail(`${at}: import report ${JSON.stringify(report)}; want ${JSON.stringify(want)}`);
+    }
+  } catch (e) {
+    if (expect.error === undefined || (e as Error).message.startsWith(`${at}:`)) throw e;
+    if (code(e) !== expect.error) fail(`${at}: the import failed with ${code(e)}: ${e}`);
+    const message = (e as Error).message;
+    if (!message.startsWith(`line ${expect.line}: `)) {
+      fail(`${at}: the error must name line ${expect.line}: ${message}`);
+    }
+  }
+}
+
 async function runVector(api: StorageApi, vector: Obj): Promise<number> {
   const id = vector.id as string;
   const schemas = vector.schemas;
@@ -235,6 +270,7 @@ async function runVector(api: StorageApi, vector: Obj): Promise<number> {
       if ("transaction" in step) await localStep(api, db, own, step, at);
       else if ("receive" in step) await receiveStep(api, db, step, at);
       else if ("export" in step) await exportStep(db, step, at);
+      else if ("import" in step) await importStep(db, step, at);
       else if (["column", "compact", "snapshot", "load"].some((k) => k in step)) fileChecks += 1;
       else fail(`${at}: unknown step`);
       await api.checkDerivedTables(db);

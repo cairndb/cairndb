@@ -368,6 +368,7 @@ impl Database {
             local,
             durability: settings.durability,
             key_generator,
+            staged_imports: crate::import::StagedImports::default(),
             #[cfg(test)]
             local_edits: std::cell::Cell::new(0),
             #[cfg(test)]
@@ -386,6 +387,13 @@ impl Database {
         );
         db.check_copied()?;
         db.check_pending()?;
+        // Best effort: text that belongs to no import must not stop an open (on a full disk,
+        // say); the next staged import drops it.
+        if let Err(error) = crate::import::drop_staged_text(&db.conn) {
+            db.log(LogLevel::Warn, "importCleanup", |_| {
+                format!("staged import text left in the file was not dropped: {error}")
+            });
+        }
         for version in db.version + 1..=db.chain.newest() {
             db.move_to(version)?;
         }
@@ -406,6 +414,13 @@ impl Database {
     ///
     /// `storage` if SQLite cannot close it cleanly.
     pub fn close(self) -> Result<()> {
+        // Imports under way end with the database, and text left by a drop that failed goes
+        // too: it would only take space.
+        if let Err(error) = crate::import::drop_staged_text(&self.conn) {
+            self.log(LogLevel::Warn, "importCleanup", |_| {
+                format!("staged import text was not dropped: {error}")
+            });
+        }
         self.conn.close().map_err(|(_, e)| e.into())
     }
 }

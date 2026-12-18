@@ -14,12 +14,14 @@
 //! - [`flatten`]: a record's nested objects as field paths.
 //! - [`keys`]: new record keys, the app's or `UUIDv7`s.
 //! - [`bulk`]: upserts and bulk writes.
+//! - [`replace`]: an import's replacing of an existing record.
 
 mod append;
 mod bulk;
 mod flatten;
 mod keys;
 mod ops;
+mod replace;
 mod transaction;
 
 pub(crate) use append::Change;

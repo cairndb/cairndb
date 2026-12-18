@@ -1,0 +1,148 @@
+{
+  "id": "import-002",
+  "description": "Import input and limits: line ends, a last line without one, blank lines; a skipped line's values are not checked; the app's line limit, and its one value for each 16 bytes; a replacement whose counter difference is beyond 64 bits.",
+  "spec": [
+    "data-model.md#12-export-and-import"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "n": {
+              "type": "integer"
+            },
+            "tags": {
+              "type": "array",
+              "items": "string",
+              "conflicts": "set"
+            },
+            "stock": {
+              "type": "counter"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "note": "carriage return and line feed, a blank line of spaces and tabs, and a last line with no end",
+      "import": {
+        "text": "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}\r\n{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"name\":\"Tea\",\"stock\":\"-5\",\"tags\":[]}}\r\n \t\r\n{\"collection\":\"items\",\"key\":\"r2\",\"values\":{\"name\":\"Mug\"}}"
+      },
+      "expect": {
+        "records": 2,
+        "replaced": 0,
+        "skipped": 0
+      }
+    },
+    {
+      "note": "skip does not check the values of a line whose key the database holds",
+      "import": {
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"n\":\"not an integer\",\"unknown\":1}}"
+        ],
+        "onExisting": "skip"
+      },
+      "expect": {
+        "records": 0,
+        "replaced": 0,
+        "skipped": 1
+      }
+    },
+    {
+      "note": "but a line whose key is new is inserted, and checked",
+      "import": {
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"items\",\"key\":\"r3\",\"values\":{\"n\":\"not an integer\"}}"
+        ],
+        "onExisting": "skip"
+      },
+      "expect": {
+        "error": "invalidValue",
+        "line": 2
+      }
+    },
+    {
+      "note": "a line longer than maxLineBytes",
+      "import": {
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"items\",\"key\":\"r4\",\"values\":{\"name\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}"
+        ],
+        "maxLineBytes": 200
+      },
+      "expect": {
+        "error": "invalidValue",
+        "line": 2
+      }
+    },
+    {
+      "note": "more values than one for each 16 bytes of maxLineBytes: 160 bytes allow 10; this line counts 17, its keys included",
+      "import": {
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"items\",\"key\":\"r4\",\"values\":{\"tags\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\"]}}"
+        ],
+        "maxLineBytes": 160
+      },
+      "expect": {
+        "error": "invalidValue",
+        "line": 2
+      }
+    },
+    {
+      "note": "the same lines within a larger limit",
+      "import": {
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"items\",\"key\":\"r4\",\"values\":{\"name\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}",
+          "{\"collection\":\"items\",\"key\":\"r5\",\"values\":{\"tags\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\"]}}"
+        ],
+        "maxLineBytes": 400
+      },
+      "expect": {
+        "records": 2,
+        "replaced": 0,
+        "skipped": 0
+      }
+    },
+    {
+      "note": "replace: from -5 to 2^63 - 1 is a difference beyond 64 bits, written as two additions; this device's total fits throughout",
+      "import": {
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"name\":\"Tea\",\"stock\":\"9223372036854775807\"}}"
+        ],
+        "onExisting": "replace"
+      },
+      "expect": {
+        "records": 0,
+        "replaced": 1,
+        "skipped": 0
+      }
+    },
+    {
+      "export": {},
+      "expect": [
+        "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+        "{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"name\":\"Tea\",\"stock\":\"9223372036854775807\",\"tags\":[]}}",
+        "{\"collection\":\"items\",\"key\":\"r2\",\"values\":{\"name\":\"Mug\",\"stock\":\"0\",\"tags\":[]}}",
+        "{\"collection\":\"items\",\"key\":\"r4\",\"values\":{\"name\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\"stock\":\"0\",\"tags\":[]}}",
+        "{\"collection\":\"items\",\"key\":\"r5\",\"values\":{\"stock\":\"0\",\"tags\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\"]}}"
+      ]
+    }
+  ]
+}
