@@ -28,6 +28,8 @@ mod snapshot;
 
 pub(crate) use checks::check_change;
 pub use compact::CompactReport;
+#[cfg(test)]
+pub(crate) use entry::with_saw;
 pub(crate) use entry::{
     MAX_ENTRY_BYTES, count_log_move, encode_transaction, transaction_bound, write_bound,
 };

@@ -315,6 +315,37 @@ impl Database {
 /// decoded form, some 32 bytes for each byte of a flat array, is never built.
 pub(crate) const MAX_ENTRY_BYTES: usize = 4 << 20;
 
+/// For tests: the entry `bytes` with its `saw` replaced by `saw`, less the entry's own device,
+/// in deterministic order. The digest of a received entry is computed from its bytes, so the
+/// result is a well-formed entry that claims to have seen what `saw` says.
+#[cfg(test)]
+pub(crate) fn with_saw(bytes: &[u8], saw: &BTreeMap<DeviceId, u64>) -> Vec<u8> {
+    let mut walker = Walker::new(bytes);
+    walker.head().expect("an array head");
+    let device = walker.span().expect("the device id").to_vec();
+    let first = walker.span().expect("`first`").to_vec();
+    let old_saw = walker.span().expect("`saw`").len();
+    let rest = &bytes[1 + device.len() + first.len() + old_saw..];
+    let own = cbor::decode(&device).expect("the device id");
+    let entries: Vec<(&DeviceId, &u64)> = saw
+        .iter()
+        .filter(|(id, _)| !matches!(&own, Item::Bytes(b) if b.as_slice() == id.as_slice()))
+        .collect();
+    let mut e = Encoder::new();
+    e.array(6);
+    e.raw(&device);
+    e.raw(&first);
+    // 16-byte keys have heads of one length: their order is the ids' order.
+    e.map(entries.len());
+    for (id, number) in entries {
+        e.bytes(id);
+        e.unsigned(*number);
+    }
+    let mut out = e.into_bytes();
+    out.extend_from_slice(rest);
+    out
+}
+
 /// Decodes an entry and checks its encoding (check 1 of `spec/storage.md` section 5.5).
 #[expect(
     clippy::too_many_lines,

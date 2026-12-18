@@ -5,7 +5,7 @@ What CairnDB costs beside plain SQLite doing the same work, as [ADR 0006](../../
 | File | What it measures |
 |---|---|
 | [`compare.rs`](compare.rs) | Writes, receiving another device's transactions, queries and a live query update, each beside plain SQLite. Files on disk. |
-| [`slow_spots.rs`](slow_spots.rs) | Costs that grow: a write as its record's history grows, a commit as the log grows, listing transactions for another device, a schema move, concurrent writes on one record, migrations. In memory, so the numbers are the core's own work. |
+| [`slow_spots.rs`](slow_spots.rs) | Costs that grow: a write as its record's history grows, a commit as the log grows, listing transactions for another device, a schema move, concurrent writes on one record, one record's long run of writes taken in from another device, migrations. In memory, so the numbers are the core's own work. |
 | [`size.rs`](size.rs) | Size on disk of 100,000 records. Prints a table; not a criterion benchmark. |
 | [`encryption.rs`](encryption.rs) | What encryption at rest costs: one write per transaction and a cold query, on a plain and an encrypted database file. |
 | [`workload/`](workload/) | The workload they share: the schema, records, databases and plain SQLite table. |
@@ -66,6 +66,8 @@ Intel Core Ultra 7 258V, 32 GB RAM, Windows 11, NVMe SSD; Rust 1.99.1, release b
 | List every transaction for another device | 1,000 / 10,000 transactions | 32.5 ms / 328 ms (53.8 ms / 2.34 s) |
 | Schema move adding a field with a default | 1,000 / 10,000 records | 114 ms / 1.12 s (123 ms / 1.25 s); SQLite `ADD COLUMN` in memory, 10,000 rows: 1.33 ms |
 | One round of concurrent writes on one record (two devices, both ways) | after 10 / 100 / 1,000 rounds | 555 µs / 1.19 ms / 7.48 ms (829 µs / 2.14 ms / 13.3 ms) |
+| Apply one record's writes from another device, in one call (taken 2026-12-18, with other work running) | 1,000 / 5,000 / 20,000 writes | 191 ms / 1.89 s / 4.96 s; counter additions: 252 ms / 1.21 s / 6.08 s (before the fix, one-off runs: 1.34 s / 25.9 s / about 950 s; counter 1.06 s / 23.9 s / 782 s) |
+| The same, after one write of the receiver that the sender never saw | 1,000 / 2,000 writes | 3.24 s / 11.1 s |
 | Migration translating one insert per record | 1,000 / 10,000 records | 317 ms / 3.38 s (362 ms / 3.60 s) |
 | Migration of one record whose writes change a two-input step's inputs in turn | 10 / 100 / 1,000 / 3,000 writes | 1.33 ms / 3.09 ms / 52.2 ms / 365 ms |
 
@@ -116,9 +118,11 @@ Fixed after the first measurements:
 - **Applying** takes in all the transactions of one call in one SQLite transaction, a savepoint each, instead of committing and flushing each.
 - **A plain local edit updates its record in place** (`local_edit` in `crates/cairndb-core/src/storage/derived.rs`): a local update of value fields or counters no longer computes the record from its whole log, so it costs the same whatever the record's history. Records with a delete write, collections with migration steps and databases with custom rules still take the full computation. The partial index `cairn_writes_deletes` finds a record's deletes in one lookup.
 
+- **A received update that saw every write of its record takes the same shortcut** (`received_edit` in `crates/cairndb-core/src/storage/derived.rs`): it is a local edit of its sender. Taking in one record's run of updates from another device grew with the square of its length (20,000 updates took about 15 minutes); now it grows in step with it. Whether the update saw every write is read from the index `cairn_writes_record`: two lookups per device that wrote to the record.
+
 Still open:
 
-- **A write the shortcut does not cover**, and every received write, computes its record again from the record's whole log: about 1.4 µs more per earlier write of that record. Concurrent rounds still grow for that reason: each round applies the other device's write.
+- **A write the shortcut does not cover** computes its record again from the record's whole log: about 1.4 µs more per earlier write of that record. Among received writes, these are the ones concurrent with a write the receiver holds, inserts, and transactions with several writes to one record. Concurrent rounds still grow for that reason, and so does a long run of received updates that did not see one write of the receiver: it grows with the square of its length ("after one write of the receiver" above).
 - **Schema moves and migrations compute every record again**: 112 µs per record for a move with a new default, 338 µs per record for a migration step, while the database opens.
 - **A migration step with several inputs** grows with the square of the record's writes: 3,000 writes take 365 ms (not measured again).
 - **The platform's write-number file** (`SystemPlatform` in `crates/cairndb/src/system.rs`) is written and flushed on every commit: most of what a native write costs beyond the core's own work.

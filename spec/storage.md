@@ -632,6 +632,8 @@ When a transaction is taken in (section 5.5), in one SQLite transaction the core
 5. updates the derived tables for each record the transaction touched, by section 9.3;
 6. commits, then tells live queries.
 
+A received write that saw every write of its record this device holds (section 5.4) is, for that record, like a local write of its sender, so step 5 MAY take the shortcuts of section 9.1, provided the result equals what section 9.3 gives. Computing the record again from its whole log for each received write makes taking in a long run of updates to one record grow with the square of its length.
+
 A core MAY take in several received transactions in one SQLite transaction, each inside its own savepoint, so that each is still taken in whole or not at all. If one of them fails (for example with `storageFull`, section 4.8), only its savepoint is rolled back: those before it are kept and committed, unless SQLite rolled back the whole SQLite transaction itself, in which case none of them is stored and the device's `held` and clock stay as they were before. Live queries are told after the SQLite transaction commits.
 
 ### 9.3 Computing a record from the log

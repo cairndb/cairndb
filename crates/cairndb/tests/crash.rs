@@ -308,10 +308,33 @@ fn compact_first(db: &mut Database, out: &mut impl Write) {
 
 /// When to kill the child.
 enum Kill {
-    /// After this long.
-    After(Duration),
-    /// Once it printed that it compacted (at most a minute).
+    /// This long after it printed that it starts to open the database. Counting from that
+    /// line, not from the start of the process, keeps where the kills land the same on a busy
+    /// machine, where starting a process can take longer than the delay.
+    AfterOpening(Duration),
+    /// Once it printed that it compacted.
     Compacted,
+}
+
+/// How long the parent waits for a line of the child before it gives up: far more than the
+/// child needs, even on a busy machine.
+const CHILD_LINE_WAIT: Duration = Duration::from_secs(60);
+
+/// Collects the child's lines into `lines` until one ends with `end`, or until
+/// [`CHILD_LINE_WAIT`] has passed. Returns whether that line came.
+fn wait_for_line(received: &mpsc::Receiver<String>, lines: &mut Vec<String>, end: &str) -> bool {
+    let until = std::time::Instant::now() + CHILD_LINE_WAIT;
+    while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+        let Ok(line) = received.recv_timeout(left) else {
+            return false;
+        };
+        let found = line.ends_with(end);
+        lines.push(line);
+        if found {
+            return true;
+        }
+    }
+    false
 }
 
 /// Starts the child and kills it as `kill` says.
@@ -347,21 +370,13 @@ fn run_child(dir: &Path, newest: u32, seed: u64, kill: &Kill, compact: bool) -> 
     });
     let mut lines: Vec<String> = Vec::new();
     match kill {
-        Kill::After(delay) => std::thread::sleep(*delay),
-        Kill::Compacted => {
-            let until = std::time::Instant::now() + Duration::from_secs(60);
-            while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
-                match received.recv_timeout(left) {
-                    Ok(line) => {
-                        let done = line.ends_with("compacted");
-                        lines.push(line);
-                        if done {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
+        Kill::AfterOpening(delay) => {
+            if wait_for_line(&received, &mut lines, "opening") {
+                std::thread::sleep(*delay);
             }
+        }
+        Kill::Compacted => {
+            wait_for_line(&received, &mut lines, "compacted");
         }
     }
     let _ = child.kill();
@@ -537,8 +552,9 @@ fn kill_runs(kills: u64, compact: bool) {
         assert!(run.opened, "the first child never opened");
         check(&dir, 1, run.last.as_deref(), None);
     }
-    // Kills before the child even started to open count for nothing: run until `kills` kills
-    // landed while it opened, moved or wrote.
+    // Each kill waits for the child to start opening, so it lands while the child opens, moves
+    // or writes. A kill before that, of a child that never printed its first line, counts for
+    // nothing: run until `kills` kills landed after it.
     let mut run_number = 0_u64;
     while while_opening + writing < kills {
         assert!(
@@ -553,8 +569,8 @@ fn kill_runs(kills: u64, compact: bool) {
             (1 + u32::try_from(done * u64::from(NEWEST) / kills).expect("small")).min(NEWEST)
         };
         let seed = random.next();
-        let delay = Duration::from_millis(20 + random.below(200));
-        let run = run_child(&dir, newest, seed, &Kill::After(delay), compact);
+        let delay = Duration::from_millis(random.below(200));
+        let run = run_child(&dir, newest, seed, &Kill::AfterOpening(delay), compact);
         match (run.started, run.opened) {
             (false, _) => before_open += 1,
             (true, false) => while_opening += 1,

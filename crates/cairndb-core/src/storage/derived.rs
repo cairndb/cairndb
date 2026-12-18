@@ -293,7 +293,48 @@ pub(crate) fn local_edit(
     changes: &[crate::write::Change],
     dev: i64,
 ) -> Result<bool> {
-    if write_kind != kind::UPDATE || changes.is_empty() || db.last_steps(db.version, view.id) != 0 {
+    let changes = changes.iter().map(|c| (c.field, c.op, c.value.as_slice()));
+    let done = edit(db, view, key, write_kind, changes, dev, "a local edit")?;
+    #[cfg(test)]
+    if done {
+        db.local_edits.set(db.local_edits.get() + 1);
+    }
+    Ok(done)
+}
+
+/// The same shortcut for a write received from another device (`spec/storage.md` section 9.2),
+/// already in the log, that saw every write of its record this device holds: the caller checks
+/// that, and that the write was made under the running schema version, so its fields are the
+/// running version's. Such a write is as a local edit of its sender: `dev`, the sender's local
+/// number, is the device whose counter total its additions go to. The same conditions apply.
+pub(crate) fn received_edit<'v>(
+    db: &Database,
+    view: &View<'_>,
+    key: &str,
+    write_kind: i64,
+    changes: impl IntoIterator<Item = (FieldId, i64, &'v [u8])>,
+    dev: i64,
+) -> Result<bool> {
+    let done = edit(db, view, key, write_kind, changes, dev, "a received edit")?;
+    #[cfg(test)]
+    if done {
+        db.received_edits.set(db.received_edits.get() + 1);
+    }
+    Ok(done)
+}
+
+/// The shortcut of [`local_edit`] and [`received_edit`], for a write of device row `dev` whose
+/// changes are (field, op, value). `what` names the write in the message of a mismatch.
+fn edit<'v>(
+    db: &Database,
+    view: &View<'_>,
+    key: &str,
+    write_kind: i64,
+    changes: impl IntoIterator<Item = (FieldId, i64, &'v [u8])>,
+    dev: i64,
+    what: &str,
+) -> Result<bool> {
+    if write_kind != kind::UPDATE || db.last_steps(db.version, view.id) != 0 {
         return Ok(false);
     }
     let Some(edit) = Edit::of(view, changes)? else {
@@ -319,18 +360,86 @@ pub(crate) fn local_edit(
         // A mismatch is a bug in the core. An error, not a panic: the write is rolled back and
         // an app's debug build keeps running; tests fail on it all the same.
         if expected != actual {
+            // Field names only: the message may reach a log, and values are the app's data.
             return err(
                 ErrorKind::Storage,
                 format!(
-                    "collection `{}`, record `{key}`: the shortcut of a local edit gave {actual:?}, the log gives {expected:?}; please report this bug",
-                    view.name
+                    "collection `{}`, record `{key}`: the shortcut of {what} differs from the log in {}; please report this bug",
+                    view.name,
+                    differences(view, &expected, &actual)
                 ),
             );
         }
     }
-    #[cfg(test)]
-    db.local_edits.set(db.local_edits.get() + 1);
+    #[cfg(not(debug_assertions))]
+    let _ = what;
     Ok(true)
+}
+
+/// Where two computations of a record differ, by field name and table, without any value.
+#[cfg(debug_assertions)]
+fn differences(view: &View<'_>, expected: &Derived, actual: &Derived) -> String {
+    let name = |field: FieldId| {
+        view.value_fields()
+            .find_map(|(path, id, _)| (id == field).then(|| path.clone()))
+            .unwrap_or_else(|| format!("field {field}"))
+    };
+    let mut fields = std::collections::BTreeSet::new();
+    match (&expected.row, &actual.row) {
+        (Some(e), Some(a)) => {
+            for (field, value) in e {
+                if a.get(field) != Some(value) {
+                    fields.insert(name(*field));
+                }
+            }
+            for field in a.keys().filter(|f| !e.contains_key(f)) {
+                fields.insert(name(*field));
+            }
+        }
+        (None, None) => {}
+        _ => {
+            fields.insert("whether the record exists".to_owned());
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !fields.is_empty() {
+        parts.push(format!(
+            "the row ({})",
+            fields.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let named = |list: Vec<FieldId>| {
+        let names: std::collections::BTreeSet<String> = list.into_iter().map(name).collect();
+        names.into_iter().collect::<Vec<_>>().join(", ")
+    };
+    if expected.conflict != actual.conflict {
+        parts.push("the conflict flag".to_owned());
+    }
+    if expected.counters != actual.counters {
+        let keys = expected.counters.keys().chain(actual.counters.keys());
+        let differ = keys
+            .filter(|k| expected.counters.get(k) != actual.counters.get(k))
+            .map(|(field, _)| *field)
+            .collect();
+        parts.push(format!("counter totals ({})", named(differ)));
+    }
+    if expected.conflicts != actual.conflicts {
+        let all = expected.conflicts.iter().chain(&actual.conflicts);
+        parts.push(format!(
+            "conflicts ({})",
+            named(all.map(|c| c.field).collect())
+        ));
+    }
+    if expected.delete_conflicts != actual.delete_conflicts {
+        parts.push("delete conflicts".to_owned());
+    }
+    if expected.migrated != actual.migrated
+        || expected.migrated_changes != actual.migrated_changes
+        || expected.failures != actual.failures
+    {
+        parts.push("migration rows".to_owned());
+    }
+    parts.join("; ")
 }
 
 /// Whether the record has conflict rows of fields the running version does not have.
@@ -366,7 +475,7 @@ fn edit_allowed(db: &Database, view: &View<'_>, key: &str) -> Result<bool> {
     Ok(!any_delete)
 }
 
-/// A local edit's changes, as the shortcut applies them.
+/// An edit's changes, as the shortcut applies them.
 struct Edit {
     /// Value fields set, with their new columns.
     sets: Vec<(FieldId, SqlValue)>,
@@ -375,24 +484,27 @@ struct Edit {
 }
 
 impl Edit {
-    /// The changes, or `None` if one of them is not a value set or a counter addition of a
-    /// field the running version knows.
-    fn of(view: &View<'_>, changes: &[crate::write::Change]) -> Result<Option<Self>> {
+    /// The changes, given as (field, op, value), or `None` if there are none or one of them is
+    /// not a value set or a counter addition of a field the running version knows.
+    fn of<'v>(
+        view: &View<'_>,
+        changes: impl IntoIterator<Item = (FieldId, i64, &'v [u8])>,
+    ) -> Result<Option<Self>> {
         let mut edit = Self {
             sets: Vec::new(),
             additions: Vec::new(),
         };
-        for change in changes {
+        for (field, change_op, value) in changes {
             let Some(def) = view
                 .value_fields()
-                .find_map(|(_, id, def)| (id == change.field).then_some(def))
+                .find_map(|(_, id, def)| (id == field).then_some(def))
             else {
                 return Ok(None);
             };
-            match change.op {
+            match change_op {
                 op::SET if def.ty != FieldType::Counter && !def.is_set() => {
                     // The column as the merge decodes it (`merge::record`).
-                    let item = cbor::decode(&change.value)
+                    let item = cbor::decode(value)
                         .map_err(|_| corrupt("a value that is not deterministic CBOR"))?;
                     let column = if matches!(item, Item::Null) {
                         SqlValue::Null
@@ -401,17 +513,20 @@ impl Edit {
                             .ok_or_else(|| corrupt("a value that does not fit its field"))?
                             .to_sql()
                     };
-                    edit.sets.push((change.field, column));
+                    edit.sets.push((field, column));
                 }
                 op::ADD if def.ty == FieldType::Counter => {
-                    let amount = cbor::decode(&change.value)
+                    let amount = cbor::decode(value)
                         .ok()
                         .and_then(|item| item.as_i64())
                         .ok_or_else(|| corrupt("a counter amount that is not a 64-bit integer"))?;
-                    edit.additions.push((change.field, amount));
+                    edit.additions.push((field, amount));
                 }
                 _ => return Ok(None),
             }
+        }
+        if edit.sets.is_empty() && edit.additions.is_empty() {
+            return Ok(None);
         }
         Ok(Some(edit))
     }

@@ -371,6 +371,8 @@ impl Database {
             #[cfg(test)]
             local_edits: std::cell::Cell::new(0),
             #[cfg(test)]
+            received_edits: std::cell::Cell::new(0),
+            #[cfg(test)]
             apply_tries: std::cell::Cell::new(0),
             layer,
             files_lock,

@@ -1,7 +1,7 @@
 //! The slow spots earlier work noted, measured as they grow: a local write as its record's
 //! history grows, a schema move that computes a whole collection again, many alternating
-//! concurrent writes on one record, and migrations translating old writes, also into a step
-//! with two inputs.
+//! concurrent writes on one record, one record's long run of writes taken in from another
+//! device, and migrations translating old writes, also into a step with two inputs.
 //!
 //! Databases are in memory on the test platform, so the numbers are the core's own work,
 //! without the disk.
@@ -243,6 +243,92 @@ fn alternating(c: &mut Criterion) {
     group.finish();
 }
 
+/// Version 1 of a collection with a counter, for the counter case of [`apply_updates`].
+fn counted_v1() -> Schema {
+    Schema::from_json(&json!({ "version": 1, "collections": { "items": {
+        "primaryKey": "id",
+        "fields": { "id": { "type": "string" }, "stock": { "type": "counter" } }
+    } } }))
+    .expect("a valid schema")
+}
+
+/// One record's `n` writes, each its own transaction, as another device receives them: an
+/// insert, then `n - 1` updates of `price`, or with `counter` additions to `stock`.
+fn one_record_entries(n: usize, counter: bool) -> (Schema, Vec<cairndb::Entry>) {
+    let schema = if counter {
+        counted_v1()
+    } else {
+        items_v1("forever")
+    };
+    let mut a = open_memory(1, std::slice::from_ref(&schema));
+    if counter {
+        let record = BTreeMap::from([("id".to_owned(), Value::from(workload::key(0).as_str()))]);
+        a.insert("items", &record).expect("inserts");
+    } else {
+        fill(&mut a, 0, 1);
+    }
+    for j in 1..n {
+        if counter {
+            a.add("items", &workload::key(0), "stock", &Value::Integer(1))
+                .expect("adds");
+        } else {
+            a.update("items", &workload::key(0), &price_update(whole(j)))
+                .expect("updates");
+        }
+    }
+    let entries = a.entries_since(&BTreeMap::new()).expect("entries");
+    assert_eq!(entries.len(), n);
+    (schema, entries)
+}
+
+/// Another device takes in one record's `n` writes in one call. Each received update saw every
+/// earlier write of the record, so it takes the shortcut of a local edit. A last case shows what
+/// the shortcut does not cover: updates concurrent with a write of the receiver.
+fn apply_updates(c: &mut Criterion) {
+    let mut group = c.benchmark_group("apply one record's writes from another device, by writes");
+    group.sample_size(10);
+    for counter in [false, true] {
+        for n in [1_000, 5_000, 20_000] {
+            let (schema, entries) = one_record_entries(n, counter);
+            let name = if counter { "counter" } else { "value" };
+            group.bench_function(BenchmarkId::new(name, n), |b| {
+                b.iter_batched(
+                    || open_memory(2, std::slice::from_ref(&schema)),
+                    |mut db| {
+                        let report = db.apply(&entries).expect("applies");
+                        assert_eq!(report.applied, n);
+                        db
+                    },
+                    BatchSize::PerIteration,
+                );
+            });
+        }
+    }
+    // The receiver first holds the insert and made one update of its own that the sender never
+    // saw: each received update is concurrent with it, so each computes the record in full.
+    for n in [1_000, 2_000] {
+        let (schema, entries) = one_record_entries(n, false);
+        group.bench_function(BenchmarkId::new("value after a concurrent write", n), |b| {
+            b.iter_batched(
+                || {
+                    let mut db = open_memory(2, std::slice::from_ref(&schema));
+                    db.apply(&entries[..1]).expect("applies");
+                    db.update("items", &workload::key(0), &price_update(-1.0))
+                        .expect("updates");
+                    db
+                },
+                |mut db| {
+                    let report = db.apply(&entries[1..]).expect("applies");
+                    assert_eq!(report.applied, n - 1);
+                    db
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
 fn people_v1() -> Schema {
     Schema::from_json(&json!({ "version": 1, "collections": { "people": {
         "primaryKey": "id",
@@ -350,6 +436,7 @@ criterion_group!(
     entries_to_send,
     schema_move,
     alternating,
+    apply_updates,
     translate_records,
     translate_history
 );

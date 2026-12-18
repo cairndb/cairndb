@@ -100,6 +100,10 @@ pub struct Database {
     /// How many local edits took the shortcut of `spec/storage.md` section 9.1, for tests.
     #[cfg(test)]
     pub(crate) local_edits: std::cell::Cell<u64>,
+    /// How many received writes took the same shortcut (`spec/storage.md` section 9.2), for
+    /// tests.
+    #[cfg(test)]
+    pub(crate) received_edits: std::cell::Cell<u64>,
     /// How many times `apply` tried an entry, for tests.
     #[cfg(test)]
     pub(crate) apply_tries: std::cell::Cell<usize>,

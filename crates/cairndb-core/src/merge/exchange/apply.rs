@@ -1,11 +1,11 @@
 //! Applying received entries (`spec/storage.md` section 9.2): one SQLite transaction per call,
 //! a savepoint per entry, and the live queries told once at the end.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::entry::{Received, decode};
+use super::entry::{Received, ReceivedWrite, decode};
 use super::queue::Queue;
 use super::set_aside::{Replaces, Rules};
 use super::{ApplyReport, Entry, encoding};
@@ -13,7 +13,7 @@ use crate::database::{Database, Durability, set_meta};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::merge::clock::{self, WallCache};
 use crate::schema::chain::CollectionId;
-use crate::storage::derived;
+use crate::storage::{derived, kind};
 
 /// The records a taken-in entry touched.
 pub(super) type TouchedRecords = BTreeSet<(CollectionId, String)>;
@@ -524,7 +524,14 @@ impl Database {
         let txn = self.conn.last_insert_rowid();
         let mut clock = self.clock;
         let mut touched = BTreeSet::new();
+        // Each record's write and its number, while the record has one write in the transaction.
+        let mut only_writes: BTreeMap<(CollectionId, &str), Option<(i64, &ReceivedWrite)>> =
+            BTreeMap::new();
         for (number, write) in (received.first..).zip(&received.writes) {
+            only_writes
+                .entry((write.collection, write.key.as_str()))
+                .and_modify(|only| *only = None)
+                .or_insert(Some((number, write)));
             self.conn
                 .prepare_cached(
                     "INSERT INTO cairn_writes (dev, number, txn, wall, count, kind, collection, key, onDelete)
@@ -571,12 +578,137 @@ impl Database {
         )?;
         set_meta(&self.conn, "clockWall", clock.0)?;
         set_meta(&self.conn, "clockCount", clock.1)?;
-        derived::recompute(self, touched.iter().cloned())?;
+        let saw = SawMap::of(received);
+        for (&(collection, key), only) in &only_writes {
+            let edited = match only {
+                Some((number, write)) => self.received_edit(&saw, dev, *number, write)?,
+                None => false,
+            };
+            if !edited {
+                derived::recompute(self, std::iter::once((collection, key.to_owned())))?;
+            }
+        }
         savepoint.release()?;
         self.clock = clock;
         Ok(touched)
     }
+
+    /// Updates the derived rows of the record of `write`, number `number` of `received` and
+    /// its only write to that record, by the shortcut of `spec/storage.md` section 9.1 if it
+    /// covers the write ([`derived::received_edit`]): the write was made under the running
+    /// schema version, and saw every write of its record this device holds. Returns `false`,
+    /// having changed nothing, if not.
+    fn received_edit(
+        &self,
+        saw: &SawMap<'_>,
+        dev: i64,
+        number: i64,
+        write: &ReceivedWrite,
+    ) -> Result<bool> {
+        if write.kind != kind::UPDATE || saw.received.schema != self.version {
+            return Ok(false);
+        }
+        let Some(view) = self.view_by_id(write.collection) else {
+            return Ok(false);
+        };
+        if !self.saw_every_write(saw, dev, number, write)? {
+            return Ok(false);
+        }
+        let changes = write
+            .changes
+            .iter()
+            .map(|c| (c.field, c.op, c.value.as_slice()));
+        derived::received_edit(self, &view, &write.key, write.kind, changes, dev)
+    }
+
+    /// Whether `write`, number `number` of `received` from device row `dev`, saw every write of
+    /// its record this device holds (`spec/storage.md` section 5.4). Reads the highest write
+    /// number of each device that wrote to the record: two index lookups per device, however
+    /// many writes the record has.
+    fn saw_every_write(
+        &self,
+        saw: &SawMap<'_>,
+        dev: i64,
+        number: i64,
+        write: &ReceivedWrite,
+    ) -> Result<bool> {
+        let mut after = i64::MIN;
+        loop {
+            let writer: Option<i64> = self
+                .conn
+                .prepare_cached(NEXT_WRITER_OF_RECORD)?
+                .query_row(params![write.collection, write.key, after], |r| r.get(0))?;
+            let Some(writer) = writer else {
+                return Ok(true);
+            };
+            let highest: i64 = self
+                .conn
+                .prepare_cached(HIGHEST_WRITE_OF_RECORD)?
+                .query_row(params![write.collection, write.key, writer], |r| r.get(0))?;
+            // A write saw the earlier writes of its own device, and those `saw` names.
+            let seen = if writer == dev {
+                number
+            } else {
+                let id: Vec<u8> = self
+                    .conn
+                    .prepare_cached("SELECT id FROM cairn_devices WHERE dev = ?1")?
+                    .query_row([writer], |r| r.get(0))?;
+                saw.seen_of(&id)
+            };
+            if highest > seen {
+                return Ok(false);
+            }
+            after = writer;
+        }
+    }
 }
+
+/// A received transaction's `saw`, by device id, for [`Database::saw_every_write`]. That check
+/// reads it as the full computation does ([`crate::merge::record_log`]), and relies on what
+/// `decode` and the checks of `spec/storage.md` section 5.5 make sure of before an entry is taken
+/// in: `saw` names each device at most once, never names the sender (whose earlier writes the
+/// write saw by their numbers), and names no write this device lacks (each number is at most
+/// the device's `held`). So a writer `saw` does not name saw none of that writer's writes.
+struct SawMap<'r> {
+    received: &'r Received,
+    by_id: BTreeMap<&'r [u8], i64>,
+}
+
+impl<'r> SawMap<'r> {
+    fn of(received: &'r Received) -> Self {
+        let by_id: BTreeMap<&[u8], i64> = received
+            .saw
+            .iter()
+            .map(|(id, number)| (id.as_slice(), *number))
+            .collect();
+        debug_assert_eq!(
+            by_id.len(),
+            received.saw.len(),
+            "`saw` names a device twice"
+        );
+        debug_assert!(
+            !by_id.contains_key(received.device.as_slice()),
+            "`saw` names the sender"
+        );
+        Self { received, by_id }
+    }
+
+    /// The highest write number of device `id` the transaction saw, or 0.
+    fn seen_of(&self, id: &[u8]) -> i64 {
+        self.by_id.get(id).copied().unwrap_or(0)
+    }
+}
+
+/// The lowest device row above `?3` with a write to the record (`?1`, `?2`). The index
+/// `cairn_writes_record` holds `dev` and `number` after the record, as the key of
+/// `cairn_writes`: one lookup.
+const NEXT_WRITER_OF_RECORD: &str =
+    "SELECT min(dev) FROM cairn_writes WHERE collection = ?1 AND key = ?2 AND dev > ?3";
+
+/// The highest write number of device row `?3` to the record (`?1`, `?2`): one lookup in
+/// `cairn_writes_record`.
+const HIGHEST_WRITE_OF_RECORD: &str =
+    "SELECT max(number) FROM cairn_writes WHERE collection = ?1 AND key = ?2 AND dev = ?3";
 
 /// A savepoint for one received entry, inside the SQLite transaction of an `apply` call: rolled
 /// back unless released, so the entry is stored whole or not at all.
@@ -620,7 +752,8 @@ mod tests {
     fn schema() -> Schema {
         Schema::parse(
             r#"{"version": 1, "collections": {"notes": {"primaryKey": "id",
-                "fields": {"id": {"type": "string"}, "text": {"type": "string"}}}}}"#,
+                "fields": {"id": {"type": "string"}, "text": {"type": "string"},
+                    "likes": {"type": "counter"}}}}}"#,
         )
         .unwrap()
     }
@@ -643,6 +776,10 @@ mod tests {
             ("id".to_owned(), Value::from(id)),
             ("text".to_owned(), Value::from(id)),
         ])
+    }
+
+    fn text_of(text: &str) -> BTreeMap<String, Value> {
+        BTreeMap::from([("text".to_owned(), Value::from(text))])
     }
 
     /// Device A's three inserts, `first`, `bad` and `last`, one per transaction, made at times
@@ -856,6 +993,133 @@ mod tests {
             .entries_page(&a.version_vector().unwrap(), None, size)
             .unwrap();
         assert_eq!((none.entries.len(), none.next), (0, None));
+    }
+
+    /// A received update that saw every write of its record takes the shortcut of a local
+    /// edit, for value fields and counters; one concurrent with a write this device holds, an
+    /// insert, or a transaction with two writes to the record take the full computation.
+    #[test]
+    fn received_updates_that_saw_every_write_take_the_shortcut() {
+        let (mut a, _) = open(b'A');
+        let (mut b, _) = open(b'B');
+        let sync = |from: &Database, to: &mut Database| {
+            let vector = to.version_vector().unwrap();
+            to.apply(&from.entries_since(&vector).unwrap()).unwrap();
+            to.check_derived_tables().unwrap();
+        };
+        a.insert("notes", &note("k")).unwrap();
+        sync(&a, &mut b);
+        assert_eq!(b.received_edits.get(), 0, "an insert is computed in full");
+        for text in ["one", "two", "three"] {
+            a.update("notes", "k", &text_of(text)).unwrap();
+        }
+        a.add("notes", "k", "likes", &Value::Integer(2)).unwrap();
+        sync(&a, &mut b);
+        assert_eq!(b.received_edits.get(), 4);
+        assert_eq!(b.get("notes", "k").unwrap(), a.get("notes", "k").unwrap());
+
+        // B's own write, which A has not seen: A's next update is concurrent with it.
+        b.update("notes", "k", &text_of("b")).unwrap();
+        a.update("notes", "k", &text_of("a")).unwrap();
+        sync(&a, &mut b);
+        assert_eq!(
+            b.received_edits.get(),
+            4,
+            "a concurrent write is computed in full"
+        );
+        assert!(b.get("notes", "k").unwrap().unwrap().in_conflict);
+
+        // Once A saw B's write, its updates take the shortcut again, and close the conflict.
+        sync(&b, &mut a);
+        a.update("notes", "k", &text_of("both")).unwrap();
+        sync(&a, &mut b);
+        assert_eq!(b.received_edits.get(), 5);
+        assert!(!b.get("notes", "k").unwrap().unwrap().in_conflict);
+
+        a.write(|tx| {
+            tx.update("notes", "k", &text_of("first"))?;
+            tx.update("notes", "k", &text_of("second"))
+        })
+        .unwrap();
+        sync(&a, &mut b);
+        assert_eq!(
+            b.received_edits.get(),
+            5,
+            "two writes to the record are computed in full"
+        );
+        assert_eq!(b.get("notes", "k").unwrap(), a.get("notes", "k").unwrap());
+
+        // A third device's write that A saw: B finds it in the `saw` of A's update.
+        let (mut c, _) = open(b'C');
+        sync(&a, &mut c);
+        c.update("notes", "k", &text_of("c")).unwrap();
+        sync(&c, &mut a);
+        a.update("notes", "k", &text_of("after c")).unwrap();
+        let before = b.received_edits.get();
+        sync(&c, &mut b);
+        sync(&a, &mut b);
+        assert_eq!(
+            b.received_edits.get(),
+            before + 2,
+            "C's update and A's after it"
+        );
+        assert_eq!(b.get("notes", "k").unwrap(), a.get("notes", "k").unwrap());
+    }
+
+    /// A `saw` may name writes the sender never held, as long as the receiver holds them. B
+    /// holds C's five writes of a record; A, which never held any of C's writes, sends an update
+    /// whose `saw` claims all five: B takes the shortcut, and gets what its log gives.
+    #[test]
+    fn a_saw_naming_writes_the_sender_never_held_gives_what_the_log_gives() {
+        let (mut a, _) = open(b'A');
+        let (mut b, _) = open(b'B');
+        let (mut c, _) = open(b'C');
+        c.insert("notes", &note("k")).unwrap();
+        for text in ["2", "3", "4", "5"] {
+            c.update("notes", "k", &text_of(text)).unwrap();
+        }
+        b.apply(&c.entries_since(&BTreeMap::new()).unwrap())
+            .unwrap();
+        b.insert("notes", &note("other")).unwrap();
+        a.insert("notes", &note("k")).unwrap();
+        a.update("notes", "k", &text_of("from a")).unwrap();
+        let mut entries = a.entries_since(&BTreeMap::new()).unwrap();
+        let saw = BTreeMap::from([(b.device_id(), 1), (c.device_id(), 5)]);
+        entries[1] = Entry::from_bytes(crate::merge::exchange::with_saw(
+            entries[1].as_bytes(),
+            &saw,
+        ));
+        let before = b.received_edits.get();
+        let report = b.apply(&entries).unwrap();
+        assert_eq!(report.applied, 2, "{report:?}");
+        assert_eq!(
+            b.received_edits.get(),
+            before + 1,
+            "the forged update took the shortcut"
+        );
+        b.check_derived_tables().unwrap();
+        let record = b.get("notes", "k").unwrap().unwrap();
+        assert_eq!(record.values["text"], Value::from("from a"));
+    }
+
+    #[test]
+    fn a_records_writers_are_found_by_index() {
+        let (db, _) = open(b'A');
+        for sql in [super::NEXT_WRITER_OF_RECORD, super::HIGHEST_WRITE_OF_RECORD] {
+            let plan: Vec<String> = db
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params![1, "k", 1], |r| r.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(plan.len(), 1, "{plan:?}");
+            assert!(
+                plan[0].starts_with("SEARCH cairn_writes USING COVERING INDEX cairn_writes_record"),
+                "{plan:?}"
+            );
+        }
     }
 
     #[test]

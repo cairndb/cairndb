@@ -1,9 +1,11 @@
 //! Property test of the local edit shortcut (`spec/storage.md` section 9.1,
-//! [`crate::storage::derived::local_edit`]): random local writes, writes received from other
+//! [`crate::storage::derived::local_edit`]), also as received writes take it
+//! ([`crate::storage::derived::received_edit`]): random local writes, writes received from other
 //! devices, conflicts, deletes, transactions of several writes, a local-only collection and schema
-//! moves, on 2 or 3 devices. After every step, every device's derived tables must equal what its
-//! log gives (`spec/storage.md` section 9.3). In debug builds the shortcut also checks itself
-//! against the full computation after each write it makes.
+//! moves, on 2 or 3 devices; at the end of some cases, entries with a forged `saw`. After every
+//! step, every device's derived tables must equal what its log gives (`spec/storage.md` section
+//! 9.3). In debug builds the shortcut also checks itself against the full computation after each
+//! write it makes.
 //!
 //! The number of cases and the seed come from `CAIRNDB_LOCAL_EDIT_CASES` (default 1000) and
 //! `CAIRNDB_LOCAL_EDIT_SEED` (default a fixed seed). A failing case prints its own seed;
@@ -17,7 +19,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use crate::{Database, ErrorKind, Location, Schema, TestPlatform, Value};
+use crate::{Database, Entry, ErrorKind, Location, Schema, TestPlatform, Value};
 
 const KEYS: [&str; 2] = ["k1", "k2"];
 const NAMES: [&str; 3] = ["Tea", "Coffee", "Cocoa"];
@@ -240,8 +242,9 @@ fn random_write(
     }
 }
 
-/// Sends some of the entries `from` holds that `to` lacks, in a random order.
-fn random_send(random: &mut Random, devices: &mut [Device], from: usize, to: usize) {
+/// Sends some of the entries `from` holds that `to` lacks, in a random order. Returns how many
+/// received writes took the shortcut.
+fn random_send(random: &mut Random, devices: &mut [Device], from: usize, to: usize) -> u64 {
     let vector = if random.chance(20) {
         BTreeMap::new()
     } else {
@@ -253,8 +256,62 @@ fn random_send(random: &mut Random, devices: &mut [Device], from: usize, to: usi
         let keep = random.below(entries.len() + 1);
         entries.truncate(keep);
     }
+    let before = devices[to].db.received_edits.get();
     let report = devices[to].db.apply(&entries).expect("applies");
     assert!(report.refused.is_empty(), "refused: {report:?}");
+    devices[to].db.received_edits.get() - before
+}
+
+/// A random `saw` another device could send `to`: some of the devices `to` holds writes of, by
+/// id, each with a number from 1 to what `to` holds of it, never its local id. It may claim
+/// writes the sender never held, or leave out writes it saw.
+fn random_saw(random: &mut Random, to: &Device) -> BTreeMap<crate::DeviceId, u64> {
+    let devices: Vec<(Vec<u8>, i64)> = to
+        .db
+        .conn
+        .prepare("SELECT id, held FROM cairn_devices WHERE held > 0 ORDER BY dev")
+        .expect("prepares")
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("reads")
+        .collect::<rusqlite::Result<_>>()
+        .expect("reads");
+    let mut saw = BTreeMap::new();
+    for (id, held) in devices {
+        if id.as_slice() == to.db.local.id.as_slice() || !random.chance(60) {
+            continue;
+        }
+        let held = usize::try_from(held).expect("positive");
+        let id: crate::DeviceId = id.try_into().expect("16 bytes");
+        saw.insert(id, 1 + random.below(held) as u64);
+    }
+    saw
+}
+
+/// Sends `to` the entries `from` holds that it lacks, some of them with a forged `saw`
+/// ([`random_saw`]), which the sender's own `saw` check (`decode`) leaves without the sender.
+/// Such an entry takes in a transaction the sender never made, so it ends a case: `from` could
+/// never send `to` that transaction again. An entry may be refused; whatever is taken in must
+/// still give the derived tables the log gives. Returns how many received writes took the
+/// shortcut.
+fn forged_send(random: &mut Random, devices: &mut [Device], from: usize, to: usize) -> u64 {
+    let vector = devices[to].db.version_vector().expect("a vector");
+    let entries: Vec<Entry> = devices[from]
+        .db
+        .entries_since(&vector)
+        .expect("entries")
+        .into_iter()
+        .map(|entry| {
+            if random.chance(50) {
+                let saw = random_saw(random, &devices[to]);
+                Entry::from_bytes(crate::merge::exchange::with_saw(entry.as_bytes(), &saw))
+            } else {
+                entry
+            }
+        })
+        .collect();
+    let before = devices[to].db.received_edits.get();
+    devices[to].db.apply(&entries).expect("applies");
+    devices[to].db.received_edits.get() - before
 }
 
 /// What the cases reached, to show the test covers the interesting states.
@@ -264,6 +321,10 @@ struct Reached {
     shortcuts: u64,
     /// Of those, edits of a record in conflict.
     in_conflict: u64,
+    /// Received writes that took the shortcut.
+    received: u64,
+    /// Received writes that took it in a send with forged `saw` vectors.
+    forged: u64,
     /// Steps that ended with a field conflict or a delete conflict on some device.
     conflicts: u64,
     moves: u64,
@@ -298,7 +359,7 @@ fn run_case(seed: u64, reached: &mut Reached) {
         if roll < 30 {
             let from = random.below(count);
             let to = (from + 1 + random.below(count - 1)) % count;
-            random_send(&mut random, &mut devices, from, to);
+            reached.received += random_send(&mut random, &mut devices, from, to);
         } else if roll < 36 {
             let device = &mut devices[random.below(count)];
             if device.version < 4 {
@@ -340,6 +401,12 @@ fn run_case(seed: u64, reached: &mut Reached) {
             })
         }));
     }
+    if random.chance(50) {
+        let from = random.below(count);
+        let to = (from + 1 + random.below(count - 1)) % count;
+        reached.forged += forged_send(&mut random, &mut devices, from, to);
+        check(seed, steps, &devices);
+    }
 }
 
 #[test]
@@ -356,13 +423,20 @@ fn local_edits_by_the_shortcut_equal_the_full_computation() {
         run_case(seeds.next(), &mut reached);
     }
     println!(
-        "local edits: {cases} random cases passed (seed {seed}); {} edits took the shortcut, {} of them in a record in conflict; {} steps with a conflict; {} schema moves",
-        reached.shortcuts, reached.in_conflict, reached.conflicts, reached.moves
+        "local edits: {cases} random cases passed (seed {seed}); {} edits took the shortcut, {} of them in a record in conflict; {} received writes took it, and {} more in sends with forged `saw` vectors; {} steps with a conflict; {} schema moves",
+        reached.shortcuts,
+        reached.in_conflict,
+        reached.received,
+        reached.forged,
+        reached.conflicts,
+        reached.moves
     );
     if cases >= 1000 {
         assert!(
             reached.shortcuts > 0
                 && reached.in_conflict > 0
+                && reached.received > 0
+                && reached.forged > 0
                 && reached.conflicts > 0
                 && reached.moves > 0,
             "the cases no longer reach every interesting state"
