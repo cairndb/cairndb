@@ -58,6 +58,18 @@ impl CollectionDef {
         if self.local {
             map.insert("local".to_owned(), Json::Bool(true));
         }
+        if let Some(settings) = &self.attachments {
+            // `maxSize` limits only this device's own writes: not in the schema hash.
+            let mut attachments =
+                BTreeMap::from([("conflicts".to_owned(), Json::Str(settings.rule.name()))]);
+            if with_local_settings {
+                attachments.insert(
+                    "maxSize".to_owned(),
+                    Json::Int(i128::from(settings.max_size)),
+                );
+            }
+            map.insert("attachments".to_owned(), Json::Object(attachments));
+        }
         if with_local_settings {
             map.insert("history".to_owned(), self.history.to_json());
             let indexes = self

@@ -259,10 +259,14 @@ pub(crate) fn move_out(db: &Database, version: u32, moved: &[Moved]) -> Result<O
         for record in statement.query_map([row.txn], |r| Ok((r.get(0)?, r.get(1)?)))? {
             touched.insert(record?);
         }
-        conn.execute(
-            "DELETE FROM cairn_changes WHERE (dev, number) IN (SELECT dev, number FROM cairn_writes WHERE txn = ?1)",
-            [row.txn],
-        )?;
+        for table in ["cairn_changes", "cairn_attachment_changes"] {
+            conn.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE (dev, number) IN (SELECT dev, number FROM cairn_writes WHERE txn = ?1)"
+                ),
+                [row.txn],
+            )?;
+        }
         conn.execute("DELETE FROM cairn_writes WHERE txn = ?1", [row.txn])?;
         conn.execute("DELETE FROM cairn_transactions WHERE txn = ?1", [row.txn])?;
         let entry = lowest.entry(row.dev).or_insert(row.first);

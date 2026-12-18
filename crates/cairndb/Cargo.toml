@@ -45,6 +45,10 @@ rusqlite.workspace = true
 [dev-dependencies]
 # The benchmarks use the facade's TestPlatform.
 cairndb = { path = ".", features = ["test-platform", "encryption", "sync"] }
+# The core's attachment calls, for the test that its stream lengths are the cryptography
+# crate's (`tests/attachment_streams.rs`). It is on for every facade test, so no facade test
+# can see the `notSupported` of an attachment schema: test that in the core.
+cairndb-core = { workspace = true, features = ["attachments"] }
 criterion.workspace = true
 rusqlite = { workspace = true, features = ["bundled"] }
 serde_json.workspace = true

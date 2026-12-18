@@ -16,6 +16,11 @@ test-platform = []
 # and the transactions it sets aside. Off by default, so that an app does not reach them; the
 # `sync` feature of the `cairndb` crate turns it on.
 sync = []
+# Schemas that turn attachments on (`spec/data-model.md` section 4.1). Without it such a schema
+# is refused with `notSupported`; the log keeps and merges attachment changes either way. It
+# also builds the `attachments` module, the calls the attachments add-on builds on. The facade
+# has no such feature yet: the add-on will turn it on.
+attachments = []
 
 [dependencies]
 sha2.workspace = true
@@ -30,7 +35,7 @@ rusqlite = { workspace = true, features = ["ffi-sqlite-wasm-rs"] }
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["bundled"] }
 # The crate's own tests use `TestPlatform`.
-cairndb-core = { path = ".", features = ["test-platform", "sync"] }
+cairndb-core = { path = ".", features = ["test-platform", "sync", "attachments"] }
 
 [lints]
 workspace = true

@@ -34,7 +34,7 @@ impl Database {
         // The old id's row still holds `held` as it was before the transaction, so the vector
         // without the new id is what the transaction saw plus the old id.
         let saw = self.saw_excluding(&device)?;
-        for table in ["cairn_changes", "cairn_writes"] {
+        for table in ["cairn_changes", "cairn_attachment_changes", "cairn_writes"] {
             self.conn.execute(
                 &format!(
                     "UPDATE {table} SET dev = ?1, number = number - ?2 WHERE dev = ?3 AND number > ?2"

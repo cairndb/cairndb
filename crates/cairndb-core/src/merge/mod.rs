@@ -6,12 +6,15 @@
 //! - [`record_log`]: a record's writes as the change log holds them, and what each saw.
 //! - [`record`]: computing a record from its writes, by the field rules, with conflicts, delete
 //!   conflicts and counter totals (`spec/storage.md` section 9.3).
+//! - [`attachments`]: merging a record's attachments per attachment id (`spec/merge-rules.md`
+//!   section 5.7).
 //! - [`conflicts`]: reading a record's conflicts, and resolving them.
 //! - [`history`]: reading a record's history, and restoring a value from it.
 //! - [`custom`]: custom rules the app registers.
 //! - [`quarantine`]: setting aside received transactions that a schema move finds bad
 //!   (`spec/storage.md` section 5.7).
 
+mod attachments;
 pub(crate) mod clock;
 pub(crate) mod conflicts;
 pub(crate) mod custom;

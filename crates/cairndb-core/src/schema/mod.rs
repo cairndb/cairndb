@@ -15,7 +15,10 @@ mod resolved;
 
 use std::collections::BTreeMap;
 
-pub(crate) use fields::{CollectionDef, FieldDef, History, OnDelete, Rule};
+pub(crate) use fields::{
+    AttachmentSettings, CollectionDef, DEFAULT_ATTACHMENT_MAX_SIZE, FieldDef, History, OnDelete,
+    Rule,
+};
 pub use fields::{FieldType, ItemType};
 pub(crate) use parse::bytes_as_base64;
 

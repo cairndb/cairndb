@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value as JsonValue};
 
-use super::{CollectionDef, FieldDef, FieldType, History, ItemType, OnDelete, Rule, Schema};
+use super::{
+    AttachmentSettings, CollectionDef, DEFAULT_ATTACHMENT_MAX_SIZE, FieldDef, FieldType, History,
+    ItemType, OnDelete, Rule, Schema,
+};
 use crate::encoding::json::{Json, base64_decode};
 use crate::encoding::typed::{coerce, counter_units};
 use crate::error::{ErrorKind, Result, err};
@@ -147,6 +150,7 @@ fn parse_collection(
             "fields",
             "migrate",
             "local",
+            "attachments",
         ],
         &what,
     )?;
@@ -231,6 +235,7 @@ fn parse_collection(
         Some(json) => crate::migrate::steps::parse(json, name)?,
         None => Vec::new(),
     };
+    let attachments = parse_attachments(object.get("attachments"), conflicts.as_ref(), &what)?;
     Ok(CollectionDef {
         primary_key,
         on_delete,
@@ -239,7 +244,62 @@ fn parse_collection(
         fields,
         migrate,
         local,
+        attachments,
     })
+}
+
+/// A collection's `attachments` setting (`spec/data-model.md` section 4.1). `inherited` is the
+/// collection's `conflicts`, or else the schema's.
+fn parse_attachments(
+    json: Option<&JsonValue>,
+    inherited: Option<&Rule>,
+    what: &str,
+) -> Result<Option<AttachmentSettings>> {
+    let wrong = || {
+        invalid(format!(
+            "{what}: `attachments` is true, false, or an object with `maxSize` (1 to 4 GiB) and \
+             `conflicts` (keepBoth or lastWins)"
+        ))
+    };
+    let object = match json {
+        None | Some(JsonValue::Bool(false)) => return Ok(None),
+        Some(JsonValue::Bool(true)) => None,
+        Some(JsonValue::Object(object)) => Some(object),
+        Some(_) => return Err(wrong()),
+    };
+    let mut settings = AttachmentSettings {
+        max_size: DEFAULT_ATTACHMENT_MAX_SIZE,
+        rule: if inherited == Some(&Rule::LastWins) {
+            Rule::LastWins
+        } else {
+            Rule::KeepBoth
+        },
+    };
+    if let Some(object) = object {
+        if object.keys().any(|k| k != "maxSize" && k != "conflicts") {
+            return Err(wrong());
+        }
+        if let Some(max) = object.get("maxSize") {
+            settings.max_size = max
+                .as_u64()
+                .filter(|n| (1..=crate::attachment::MAX_ATTACHMENT_SIZE).contains(n))
+                .ok_or_else(wrong)?;
+        }
+        if let Some(rule) = object.get("conflicts") {
+            settings.rule = match rule.as_str() {
+                Some("keepBoth") => Rule::KeepBoth,
+                Some("lastWins") => Rule::LastWins,
+                _ => return Err(wrong()),
+            };
+        }
+    }
+    if !cfg!(feature = "attachments") {
+        return err(
+            ErrorKind::NotSupported,
+            format!("{what}: attachments need the attachments add-on"),
+        );
+    }
+    Ok(Some(settings))
 }
 
 fn parse_history(json: &JsonValue) -> Option<History> {

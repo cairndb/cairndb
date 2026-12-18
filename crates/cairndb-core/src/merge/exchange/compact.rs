@@ -309,6 +309,11 @@ impl Database {
         let mut other_ops = self.conn.prepare_cached(
             "SELECT 1 FROM cairn_changes WHERE dev = ?1 AND number BETWEEN ?2 AND ?3 AND op != ?4",
         )?;
+        // A transaction with an attachment change is never a candidate (`spec/storage.md`
+        // section 15.2): its puts and removals stay in the log.
+        let mut attachment_changes = self.conn.prepare_cached(
+            "SELECT 1 FROM cairn_attachment_changes WHERE dev = ?1 AND number BETWEEN ?2 AND ?3",
+        )?;
         let mut out = BTreeMap::new();
         let mut eligible = HashSet::new();
         let (mut examined, mut next) = (0_usize, None);
@@ -366,7 +371,10 @@ impl Database {
                         *number == expected && *k == kind::UPDATE && *wall < WALL_CEILING
                     })
                 && rows.len() == usize::try_from(last - first + 1).unwrap_or(0);
-            if !whole || other_ops.exists(params![dev, first, last, op::SET])? {
+            if !whole
+                || other_ops.exists(params![dev, first, last, op::SET])?
+                || attachment_changes.exists(params![dev, first, last])?
+            {
                 continue;
             }
             out.insert(

@@ -359,6 +359,12 @@ fn check_change(
                 "collection `{name}`: `local` cannot change; add a new collection and move the data"
             ));
         }
+        if old_collection.attachments.is_some() && collection.attachments.is_none() {
+            // Records may hold attachments (`spec/data-model.md` section 9.1).
+            return refuse(format!(
+                "collection `{name}`: attachments cannot be turned off once a version turned them on"
+            ));
+        }
         for (path, field_id) in new_paths {
             let field = &collection.fields[path];
             let what = format!("field `{path}` of collection `{name}`");

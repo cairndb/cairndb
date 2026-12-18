@@ -46,6 +46,7 @@ impl Database {
             earlier = earlier.max(write.wall);
             check_kind(write)?;
             check_key(&write.key)?;
+            check_attachments(write)?;
             let Some(view) = self.view_by_id(write.collection) else {
                 continue;
             };
@@ -89,16 +90,28 @@ pub(crate) fn value_fits(item: &Item, ty: ItemType) -> bool {
     }
 }
 
-/// The changes each kind of write has (`spec/storage.md` section 5.3), whatever the fields.
+/// The changes each kind of write has (`spec/storage.md` sections 5.3 and 15.2), whatever the
+/// fields: an attachment change counts as a change.
 fn check_kind(write: &ReceivedWrite) -> Result<()> {
     let ops = |allowed: &[i64]| write.changes.iter().all(|c| allowed.contains(&c.op));
+    let attachments = write.attachments.len();
     let fits = match write.kind {
-        kind::INSERT => ops(&[op::SET, op::ADD]),
-        kind::UPDATE => {
-            !write.changes.is_empty() && ops(&[op::SET, op::ADD, op::SET_ADD, op::SET_REMOVE])
+        kind::INSERT => {
+            ops(&[op::SET, op::ADD])
+                && write
+                    .attachments
+                    .iter()
+                    .all(|a| !matches!(a.item, Item::Null))
         }
-        kind::RESOLVE => write.changes.len() == 1 && ops(&[op::SET]),
-        _ => write.changes.is_empty(),
+        kind::UPDATE => {
+            (!write.changes.is_empty() || attachments > 0)
+                && ops(&[op::SET, op::ADD, op::SET_ADD, op::SET_REMOVE])
+        }
+        kind::RESOLVE => {
+            (write.changes.len() == 1 && attachments == 0 && ops(&[op::SET]))
+                || (write.changes.is_empty() && attachments == 1)
+        }
+        _ => write.changes.is_empty() && attachments == 0,
     };
     if fits {
         Ok(())
@@ -108,6 +121,27 @@ fn check_kind(write: &ReceivedWrite) -> Result<()> {
             write.kind
         )))
     }
+}
+
+/// Check 3 of `spec/storage.md` section 15.2 for a write's attachment changes. None needs the
+/// schema, so every device makes all of them on receipt.
+fn check_attachments(write: &ReceivedWrite) -> Result<()> {
+    for change in &write.attachments {
+        crate::attachment::check_id(&change.id)
+            .map_err(|_| invalid("an attachment id is 1 to 255 bytes, without U+0000"))?;
+        if !matches!(change.rule.as_str(), "keepBoth" | "lastWins") {
+            return Err(invalid("an attachment change records keepBoth or lastWins"));
+        }
+        if !matches!(change.item, Item::Null)
+            && crate::attachment::AttachmentManifest::from_item(&change.item).is_none()
+        {
+            return Err(invalid(
+                "an attachment is a media type, a size of at most 4 GiB, a hash, a key and an \
+                 address of 32 bytes, and a stream length its size allows",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Check 3 of `spec/storage.md` section 5.5 for one change to a known field.

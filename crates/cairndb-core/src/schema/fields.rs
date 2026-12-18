@@ -270,4 +270,18 @@ pub struct CollectionDef {
     /// Whether the collection is local-only: its records never leave this device
     /// (`spec/data-model.md` section 3.1).
     pub local: bool,
+    /// Its attachment settings, when it turns attachments on (`spec/data-model.md` section 4.1).
+    pub attachments: Option<AttachmentSettings>,
 }
+
+/// A collection's attachment settings (`spec/data-model.md` section 4.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentSettings {
+    /// The largest content a write on this device may put, in bytes.
+    pub max_size: u64,
+    /// The merge rule of its attachments: `keepBoth` or `lastWins`.
+    pub rule: Rule,
+}
+
+/// The default `maxSize`: 64 MiB.
+pub(crate) const DEFAULT_ATTACHMENT_MAX_SIZE: u64 = 64 << 20;

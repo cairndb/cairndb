@@ -236,6 +236,31 @@ CREATE TABLE IF NOT EXISTS cairn_snapshots (
 ) STRICT, WITHOUT ROWID;
 ";
 
+/// The tables of attachments in the log and the records (`spec/storage.md` section 15.2), in
+/// format 2 without a new number: files made before them gain them, empty, whenever they are
+/// opened. A core without them never reads a write with attachment changes, since a format 2
+/// core that writes them has not been released (section 4.6).
+pub const CREATE_ATTACHMENT_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS cairn_attachment_changes (
+  dev    INTEGER NOT NULL,
+  number INTEGER NOT NULL,
+  id     TEXT NOT NULL,
+  rule   INTEGER NOT NULL,
+  value  BLOB NOT NULL,
+  PRIMARY KEY (dev, number, id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cairn_attachments (
+  collection INTEGER NOT NULL,
+  key        TEXT NOT NULL,
+  id         TEXT NOT NULL,
+  role       INTEGER NOT NULL,
+  dev        INTEGER NOT NULL,
+  number     INTEGER NOT NULL,
+  PRIMARY KEY (collection, key, id, role, dev, number)
+) STRICT, WITHOUT ROWID;
+";
+
 /// Write kinds (`spec/storage.md` section 5.2).
 pub mod kind {
     /// An insert.

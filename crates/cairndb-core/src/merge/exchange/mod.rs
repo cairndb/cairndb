@@ -31,7 +31,8 @@ pub use compact::CompactReport;
 #[cfg(test)]
 pub(crate) use entry::with_saw;
 pub(crate) use entry::{
-    MAX_ENTRY_BYTES, count_log_move, encode_transaction, transaction_bound, write_bound,
+    MAX_ENTRY_BYTES, attachments_bound, count_log_move, encode_transaction, transaction_bound,
+    write_bound,
 };
 pub use set_aside::SetAsideReport;
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotLoad, SnapshotReport};

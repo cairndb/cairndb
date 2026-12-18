@@ -207,13 +207,23 @@ impl Context<'_> {
             columns.insert(field, column);
         }
         conflicts.sort();
+        // Attachment changes to a collection whose attachments this version does not turn on
+        // are kept, and merged once a version turns them on (`spec/storage.md` section 15.2).
+        let (attachments, attachment_conflict) = if self.input.view.def.attachments.is_some() {
+            super::attachments::merge(self.input.log, self.input.writes, &self.life)
+        } else {
+            (Vec::new(), false)
+        };
         Ok(Merged {
             derived: Derived {
                 row: Some(columns),
-                conflict: !conflicts.is_empty() || !delete_conflicts.is_empty(),
+                conflict: !conflicts.is_empty()
+                    || !delete_conflicts.is_empty()
+                    || attachment_conflict,
                 counters,
                 conflicts,
                 delete_conflicts,
+                attachments,
                 ..Derived::default()
             },
             open_migration_delete,

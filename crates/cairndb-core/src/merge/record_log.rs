@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::{Connection, params};
 
+use crate::attachment::AttachmentManifest;
 use crate::encoding::cbor::{self, Item};
 use crate::error::{Error, ErrorKind, Result};
 use crate::platform::DeviceId;
@@ -52,6 +53,18 @@ pub(crate) struct LogWrite {
     pub txn: i64,
     /// Its changes, by field id.
     pub changes: BTreeMap<FieldId, LogChange>,
+    /// Its attachment changes, by attachment id (`spec/storage.md` section 15.2). Migrations
+    /// leave them as stored.
+    pub attachments: BTreeMap<String, LogAttachment>,
+}
+
+/// One attachment change of a write: a put or a removal of one attachment id.
+#[derive(Clone, Debug)]
+pub(crate) struct LogAttachment {
+    /// The rule's name: `keepBoth` or `lastWins`.
+    pub rule: String,
+    /// The attachment as the log holds it; `None` for a removal.
+    pub value: Option<AttachmentManifest>,
 }
 
 impl LogWrite {
@@ -160,6 +173,7 @@ impl RecordLog {
                     .map_err(|_| corrupt("a schema version beyond 32 bits"))?,
                 txn,
                 changes: BTreeMap::new(),
+                attachments: BTreeMap::new(),
             });
         }
         drop(rows);
@@ -185,6 +199,30 @@ impl RecordLog {
                     value: row.get(5)?,
                     made,
                     step: None,
+                },
+            );
+        }
+        drop(rows);
+        let mut statement = conn.prepare_cached(
+            "SELECT a.dev, a.number, a.id, r.name, a.value
+             FROM cairn_attachment_changes a
+             JOIN cairn_writes w ON w.dev = a.dev AND w.number = a.number
+             JOIN cairn_rules r ON r.rule = a.rule
+             WHERE w.collection = ?1 AND w.key = ?2",
+        )?;
+        let mut rows = statement.query(params![collection, key])?;
+        while let Some(row) = rows.next()? {
+            let at = index
+                .get(&(row.get(0)?, row.get(1)?))
+                .copied()
+                .ok_or_else(|| corrupt("an attachment change without its write"))?;
+            let bytes: Vec<u8> = row.get(4)?;
+            let value = AttachmentManifest::from_stored(&bytes)?;
+            writes[at].attachments.insert(
+                row.get(2)?,
+                LogAttachment {
+                    rule: row.get(3)?,
+                    value,
                 },
             );
         }

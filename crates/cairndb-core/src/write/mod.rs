@@ -24,6 +24,7 @@ mod ops;
 mod replace;
 mod transaction;
 
-pub(crate) use append::Change;
+pub(crate) use append::{AttachmentChange, Change};
 pub use keys::KeyGenerator;
+pub(crate) use keys::uuid_v7;
 pub use transaction::Transaction;

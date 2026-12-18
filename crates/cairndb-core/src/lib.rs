@@ -30,6 +30,7 @@
 //! # Ok::<(), cairndb_core::Error>(())
 //! ```
 
+mod attachment;
 mod database;
 mod encoding;
 mod error;
@@ -50,6 +51,8 @@ mod test_random;
 mod value;
 mod write;
 
+#[cfg(feature = "attachments")]
+pub use attachment::api as attachments;
 pub use database::{
     Checkpoint, Database, Durability, FileChange, FileLayer, LayerSettings, Location, OpenOptions,
 };

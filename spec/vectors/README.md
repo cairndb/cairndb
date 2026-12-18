@@ -288,4 +288,4 @@ Two attachments are the same in an expected state when their media types and con
 
 ### Checks
 
-The runner of the attachments add-on runs every attachment vector, natively and in WebAssembly. Until it is built, the core's merge and storage runners do not read this folder, and `scripts/check-vectors.ts` checks only the vectors' form. The streams themselves are tested by the encryption vectors `attachment-001` to `attachment-003`.
+The core's runner (`crates/cairndb-core/tests/attachment_vectors.rs`) runs every attachment vector natively. It makes each attachment as the add-on would, from the content's hash, the vector's key and address or unique ones, and the stream length of the default padding minimum. A runner in WebAssembly comes with the attachments add-on. The core's merge and storage runners do not read this folder. The streams themselves are tested by the encryption vectors `attachment-001` to `attachment-003`.

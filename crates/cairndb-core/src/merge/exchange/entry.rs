@@ -23,6 +23,17 @@ pub(super) struct ReceivedWrite {
     pub(super) key: String,
     pub(super) on_delete: i64,
     pub(super) changes: Vec<ReceivedChange>,
+    /// Its attachment changes, in order of id (`spec/storage.md` section 15.2).
+    pub(super) attachments: Vec<ReceivedAttachment>,
+}
+
+/// One received attachment change.
+pub(super) struct ReceivedAttachment {
+    pub(super) id: String,
+    pub(super) rule: String,
+    /// The value's bytes, as they arrived: the attachment, or `null`.
+    pub(super) value: Vec<u8>,
+    pub(super) item: Item,
 }
 
 /// One received change.
@@ -79,6 +90,19 @@ pub(crate) fn write_bound(
         .sum::<usize>()
 }
 
+/// The most bytes a write's attachment changes add to its encoding, given each one's id, rule
+/// name and value lengths (`spec/storage.md` section 15.2): the eighth part.
+pub(crate) fn attachments_bound(changes: impl Iterator<Item = (usize, usize, usize)>) -> usize {
+    let mut any = false;
+    let parts: usize = changes
+        .map(|(id, rule, value)| {
+            any = true;
+            1 + (MAX_HEAD + id) + (MAX_HEAD + rule) + value
+        })
+        .sum();
+    if any { MAX_HEAD + parts } else { 0 }
+}
+
 /// Builds the canonical encoding of the transaction with local number `txn` from the log.
 pub(crate) fn encode_transaction(conn: &Connection, txn: i64) -> Result<Vec<u8>> {
     let (dev, first, saw, schema, hash, device): (i64, i64, Vec<u8>, i64, Vec<u8>, Vec<u8>) = conn
@@ -115,6 +139,7 @@ pub(crate) fn encode_transaction(conn: &Connection, txn: i64) -> Result<Vec<u8>>
          LEFT JOIN cairn_rules r ON r.rule = c.rule
          WHERE c.dev = ?1 AND c.number = ?2 ORDER BY c.field",
     )?;
+    let mut attachment_changes = conn.prepare_cached(ATTACHMENT_CHANGES_OF_WRITE)?;
     let mut e = Encoder::new();
     e.array(6);
     e.bytes(&device);
@@ -134,7 +159,16 @@ pub(crate) fn encode_transaction(conn: &Connection, txn: i64) -> Result<Vec<u8>>
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        e.array(7);
+        let attachments = attachment_changes
+            .query_map(params![dev, number], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        e.array(if attachments.is_empty() { 7 } else { 8 });
         e.integer(wall);
         e.integer(count);
         e.integer(write_kind);
@@ -152,9 +186,25 @@ pub(crate) fn encode_transaction(conn: &Connection, txn: i64) -> Result<Vec<u8>>
             }
             e.raw(&value);
         }
+        if !attachments.is_empty() {
+            e.array(attachments.len());
+            for (id, rule, value) in attachments {
+                e.array(3);
+                e.text(&id);
+                e.text(&rule);
+                e.raw(&value);
+            }
+        }
     }
     Ok(e.into_bytes())
 }
+
+/// A write's attachment changes, in order of the id's bytes (`spec/storage.md` section 15.2):
+/// SQLite compares text with `BINARY`, byte by byte.
+pub(crate) const ATTACHMENT_CHANGES_OF_WRITE: &str =
+    "SELECT a.id, r.name, a.value FROM cairn_attachment_changes a
+     JOIN cairn_rules r ON r.rule = a.rule
+     WHERE a.dev = ?1 AND a.number = ?2 ORDER BY a.id";
 
 /// How many times quarantine or take-back moved transactions out of the log or back in
 /// (`spec/storage.md` section 4.1, `logMoves`): a cursor of [`Database::entries_page`] given
@@ -420,9 +470,14 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Received> {
         let Item::Array(fields) = write else {
             return Err(encoding("a write is a CBOR array"));
         };
-        let [wall, count, write_kind, collection, key, on_delete, changes] = fields.as_slice()
-        else {
-            return Err(encoding("a write has seven parts"));
+        let (head, attachment_part) = match fields.as_slice() {
+            [head @ .., attachments] if fields.len() == 8 => (head, Some(attachments)),
+            head => (head, None),
+        };
+        let [wall, count, write_kind, collection, key, on_delete, changes] = head else {
+            return Err(encoding(
+                "a write has seven parts, or eight with attachment changes",
+            ));
         };
         let int = |item: &Item, what: &str| {
             item.as_i64()
@@ -471,6 +526,10 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Received> {
                 item: value.clone(),
             });
         }
+        let attachments = match attachment_part {
+            Some(part) => decode_attachments(part, &mut walker)?,
+            None => Vec::new(),
+        };
         out.push(ReceivedWrite {
             wall: int(wall, "clock reading")?,
             count: int(count, "clock count")?,
@@ -479,6 +538,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Received> {
             key: key.clone(),
             on_delete: int(on_delete, "delete rule")?,
             changes: parsed,
+            attachments,
         });
     }
     Ok(Received {
@@ -492,6 +552,47 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Received> {
         digest: Sha256::digest(bytes).into(),
         writes: out,
     })
+}
+
+/// A write's eighth part, its attachment changes, checked for its encoding (check 1 of
+/// `spec/storage.md` section 15.2): a non-empty array of `[id, rule, value]`, ids text strings in
+/// strictly increasing order of their bytes, rules text strings. `walker` stands at the part.
+fn decode_attachments(part: &Item, walker: &mut Walker<'_>) -> Result<Vec<ReceivedAttachment>> {
+    let Item::Array(items) = part else {
+        return Err(encoding("a write's attachment changes are a CBOR array"));
+    };
+    if items.is_empty() {
+        return Err(encoding(
+            "a write without attachment changes has seven parts, not an empty eighth",
+        ));
+    }
+    walked(walker.head())?;
+    let mut out: Vec<ReceivedAttachment> = Vec::with_capacity(items.len());
+    for item in items {
+        let Item::Array(parts) = item else {
+            return Err(encoding("an attachment change is a CBOR array"));
+        };
+        let [Item::Text(id), Item::Text(rule), value] = parts.as_slice() else {
+            return Err(encoding(
+                "an attachment change has three parts: a text id, a text rule and a value",
+            ));
+        };
+        if out.last().is_some_and(|a| a.id.as_bytes() >= id.as_bytes()) {
+            return Err(encoding(
+                "attachment changes are in order of id, one per attachment",
+            ));
+        }
+        walked(walker.head())?;
+        walked(walker.skip())?;
+        walked(walker.skip())?;
+        out.push(ReceivedAttachment {
+            id: id.clone(),
+            rule: rule.clone(),
+            value: walked(walker.span())?.to_vec(),
+            item: value.clone(),
+        });
+    }
+    Ok(out)
 }
 
 /// A collection or field id: ids start at 1, so a smaller one names nothing any version has.

@@ -52,6 +52,23 @@ pub(crate) struct ConflictRow {
     pub value: Option<Vec<u8>>,
 }
 
+/// Roles of `cairn_attachments` rows (`spec/storage.md` section 15.2).
+pub(crate) mod attachment_role {
+    /// The base of an open conflict, when it is a put.
+    pub const BASE: i64 = 1;
+    /// A current version: of an open conflict, or a put the record shows.
+    pub const VERSION: i64 = 2;
+}
+
+/// One `cairn_attachments` row of a record.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct AttachmentRow {
+    pub id: String,
+    pub role: i64,
+    pub dev: i64,
+    pub number: i64,
+}
+
 /// A record's derived rows.
 #[derive(Debug, Default)]
 pub(crate) struct Derived {
@@ -65,6 +82,9 @@ pub(crate) struct Derived {
     pub conflicts: Vec<ConflictRow>,
     /// The open deletes of a delete conflict, as (`dev`, write number), sorted.
     pub delete_conflicts: Vec<(i64, i64)>,
+    /// Its attachments: what it shows and the versions and bases of open conflicts, sorted
+    /// (`spec/storage.md` section 15.2).
+    pub attachments: Vec<AttachmentRow>,
     /// The shapes of its writes that migrations translated, sorted (`spec/storage.md`
     /// section 13).
     pub migrated: Vec<MigratedRow>,
@@ -84,6 +104,7 @@ impl PartialEq for Derived {
             && self.counters == other.counters
             && self.conflicts == other.conflicts
             && self.delete_conflicts == other.delete_conflicts
+            && self.attachments == other.attachments
             && self.migrated == other.migrated
             && self.migrated_changes == other.migrated_changes
             && self.failures == other.failures
@@ -168,12 +189,27 @@ fn held(db: &Database, view: &View<'_>, key: &str) -> Result<Derived> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let (migrated, migrated_changes, failures) =
         crate::migrate::held_rows(db, view.id, key, db.version)?;
+    let mut statement = db.conn.prepare_cached(
+        "SELECT id, role, dev, number FROM cairn_attachments WHERE collection = ?1 AND key = ?2
+         ORDER BY id, role, dev, number",
+    )?;
+    let attachments = statement
+        .query_map(params![view.id, key], |r| {
+            Ok(AttachmentRow {
+                id: r.get(0)?,
+                role: r.get(1)?,
+                dev: r.get(2)?,
+                number: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Derived {
         row,
         conflict,
         counters,
         conflicts,
         delete_conflicts,
+        attachments,
         migrated,
         migrated_changes,
         failures,
@@ -222,6 +258,16 @@ pub(crate) fn write(db: &Database, view: &View<'_>, key: &str, derived: &Derived
     )?;
     for (dev, number) in &derived.delete_conflicts {
         insert_delete.execute(params![view.id, key, dev, number])?;
+    }
+    db.conn
+        .prepare_cached("DELETE FROM cairn_attachments WHERE collection = ?1 AND key = ?2")?
+        .execute(params![view.id, key])?;
+    let mut insert_attachment = db.conn.prepare_cached(
+        "INSERT INTO cairn_attachments (collection, key, id, role, dev, number)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for a in &derived.attachments {
+        insert_attachment.execute(params![view.id, key, a.id, a.role, a.dev, a.number])?;
     }
     crate::migrate::write_rows(db, view, key, derived)?;
     let Some(columns) = &derived.row else {
@@ -433,6 +479,9 @@ fn differences(view: &View<'_>, expected: &Derived, actual: &Derived) -> String 
     if expected.delete_conflicts != actual.delete_conflicts {
         parts.push("delete conflicts".to_owned());
     }
+    if expected.attachments != actual.attachments {
+        parts.push("attachments".to_owned());
+    }
     if expected.migrated != actual.migrated
         || expected.migrated_changes != actual.migrated_changes
         || expected.failures != actual.failures
@@ -457,8 +506,19 @@ fn has_conflicts_of_removed_fields(db: &Database, view: &View<'_>, key: &str) ->
 }
 
 /// Whether the database and the record allow the shortcut: no rule but `keepBoth` and
-/// `lastWins` is known, and the record has no delete write.
+/// `lastWins` is known, and the record has no delete write and no attachment rows (an
+/// attachment conflict keeps the record's `conflict` flag, which the shortcut sets from field
+/// conflicts only).
 fn edit_allowed(db: &Database, view: &View<'_>, key: &str) -> Result<bool> {
+    let any_attachment: bool = db
+        .conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM cairn_attachments WHERE collection = ?1 AND key = ?2)",
+        )?
+        .query_row(params![view.id, key], |r| r.get(0))?;
+    if any_attachment {
+        return Ok(false);
+    }
     let other_rules: bool = db
         .conn
         .prepare_cached(

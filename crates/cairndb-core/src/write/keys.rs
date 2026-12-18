@@ -26,7 +26,7 @@ pub(super) fn new_key(db: &Database, collection: &str) -> Result<String> {
 }
 
 /// Makes a new key: a `UUIDv7` in lower case with hyphens (`spec/data-model.md` section 5).
-fn uuid_v7(db: &Database) -> Result<String> {
+pub(crate) fn uuid_v7(db: &Database) -> Result<String> {
     let mut bytes = [0u8; 16];
     db.platform.fill_random(&mut bytes[6..])?;
     let time = u64::try_from(db.platform.now()).unwrap_or(0) & 0xffff_ffff_ffff;

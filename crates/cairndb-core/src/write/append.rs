@@ -7,7 +7,7 @@ use super::Transaction;
 use crate::database::{View, write_number_to_i64};
 use crate::error::Result;
 use crate::merge::clock;
-use crate::merge::exchange::{transaction_bound, write_bound};
+use crate::merge::exchange::{attachments_bound, transaction_bound, write_bound};
 use crate::schema::Rule;
 use crate::schema::chain::FieldId;
 use crate::storage::derived;
@@ -21,6 +21,16 @@ pub(crate) struct Change {
     pub field: FieldId,
     pub op: i64,
     pub rule: Option<Rule>,
+    pub value: Vec<u8>,
+}
+
+/// One attachment change of a write, before it is stored (`spec/storage.md` section 15.2).
+pub(crate) struct AttachmentChange {
+    /// The attachment id.
+    pub id: String,
+    /// The collection's attachment rule: `keepBoth` or `lastWins`.
+    pub rule: Rule,
+    /// The attachment's CBOR, or CBOR `null` for a removal.
     pub value: Vec<u8>,
 }
 
@@ -80,14 +90,27 @@ impl Transaction<'_> {
         view: &View<'_>,
         write_kind: i64,
         key: &str,
+        changes: Vec<Change>,
+    ) -> Result<()> {
+        self.push_with_attachments(view, write_kind, key, changes, Vec::new())
+    }
+
+    /// Adds a checked write with attachment changes to the log and computes its record again.
+    pub(crate) fn push_with_attachments(
+        &mut self,
+        view: &View<'_>,
+        write_kind: i64,
+        key: &str,
         mut changes: Vec<Change>,
+        mut attachments: Vec<AttachmentChange>,
     ) -> Result<()> {
         changes.sort_by_key(|c| c.field);
+        attachments.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
         // A local update sees every write the device holds: it changes the values and conflicts
         // of the fields it writes, and the record's existence only through an open delete
         // (its `onDelete` can differ from theirs), which is checked after it is computed.
         let edit = matches!(write_kind, kind::UPDATE | kind::RESOLVE);
-        if edit {
+        if edit && attachments.is_empty() {
             self.touched
                 .fields(view.id, key, changes.iter().map(|c| c.field));
         } else {
@@ -100,6 +123,10 @@ impl Transaction<'_> {
             changes
                 .iter()
                 .map(|c| (c.rule.as_ref().map(|r| r.name().len()), c.value.len())),
+        ) + attachments_bound(
+            attachments
+                .iter()
+                .map(|a| (a.id.len(), a.rule.name().len(), a.value.len())),
         );
         let (dev, held, txn) = self.lane_for(view.def.local, bytes)?;
         let lane = if view.def.local {
@@ -146,7 +173,17 @@ impl Transaction<'_> {
                     change.value
                 ])?;
         }
-        if derived::local_edit(db, view, key, write_kind, &changes, dev)? {
+        for attachment in &attachments {
+            let rule = db.rule_number_by_name(&attachment.rule.name())?;
+            db.conn
+                .prepare_cached(
+                    "INSERT INTO cairn_attachment_changes (dev, number, id, rule, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?
+                .execute(params![dev, number, attachment.id, rule, attachment.value])?;
+        }
+        if attachments.is_empty() && derived::local_edit(db, view, key, write_kind, &changes, dev)?
+        {
             // The shortcut changes no record's existence.
             return Ok(());
         }

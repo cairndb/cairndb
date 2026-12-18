@@ -12,7 +12,8 @@ use crate::error::{ErrorKind, Result, err};
 use crate::log::{LogLevel, log_to};
 use crate::platform::Platform;
 use crate::storage::{
-    CREATE_SYNC_TABLES, CREATE_WRITES_DELETES_INDEX, CREATE_WRITES_TXN_INDEX, FORMAT,
+    CREATE_ATTACHMENT_TABLES, CREATE_SYNC_TABLES, CREATE_WRITES_DELETES_INDEX,
+    CREATE_WRITES_TXN_INDEX, FORMAT,
 };
 
 /// Checks the format of an open database file and upgrades it to [`FORMAT`] if it is older.
@@ -44,6 +45,7 @@ pub(crate) fn check_and_upgrade(
         conn.execute_batch(CREATE_WRITES_DELETES_INDEX)?;
         let tx = SqlTransaction::begin(conn)?;
         add_sync_layout(conn)?;
+        conn.execute_batch(CREATE_ATTACHMENT_TABLES)?;
         return tx.commit();
     }
     let tx = SqlTransaction::begin(conn)?;
@@ -54,6 +56,7 @@ pub(crate) fn check_and_upgrade(
     conn.execute_batch(CREATE_WRITES_TXN_INDEX)?;
     conn.execute_batch(CREATE_WRITES_DELETES_INDEX)?;
     add_sync_layout(conn)?;
+    conn.execute_batch(CREATE_ATTACHMENT_TABLES)?;
     set_meta(conn, "format", FORMAT)?;
     tx.commit()?;
     log_to(platform, database, LogLevel::Info, "formatUpgraded", |_| {

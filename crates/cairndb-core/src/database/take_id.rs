@@ -19,9 +19,10 @@ use crate::schema::chain::CollectionId;
 use crate::storage::derived;
 
 /// The tables that hold a write's rows by its device and write number.
-const WRITE_TABLES: [&str; 5] = [
+const WRITE_TABLES: [&str; 6] = [
     "cairn_writes",
     "cairn_changes",
+    "cairn_attachment_changes",
     "cairn_migrated",
     "cairn_migrated_changes",
     "cairn_migration_failures",

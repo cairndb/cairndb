@@ -548,26 +548,7 @@ impl Database {
                     write.key,
                     write.on_delete
                 ])?;
-            for change in &write.changes {
-                let rule = change
-                    .rule
-                    .as_deref()
-                    .map(|name| self.rule_number_by_name(name))
-                    .transpose()?;
-                self.conn
-                    .prepare_cached(
-                        "INSERT INTO cairn_changes (dev, number, field, op, rule, value)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    )?
-                    .execute(params![
-                        dev,
-                        number,
-                        change.field,
-                        change.op,
-                        rule,
-                        change.value
-                    ])?;
-            }
+            self.store_changes(dev, number, write)?;
             // The clock on receiving a write (`spec/merge-rules.md` section 3.2).
             clock = clock::follow(clock, (write.wall, write.count));
             touched.insert((write.collection, write.key.clone()));
@@ -593,6 +574,41 @@ impl Database {
         Ok(touched)
     }
 
+    /// Stores a received write's changes and attachment changes, under its device row `dev`
+    /// and write number.
+    fn store_changes(&self, dev: i64, number: i64, write: &ReceivedWrite) -> Result<()> {
+        for change in &write.changes {
+            let rule = change
+                .rule
+                .as_deref()
+                .map(|name| self.rule_number_by_name(name))
+                .transpose()?;
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO cairn_changes (dev, number, field, op, rule, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute(params![
+                    dev,
+                    number,
+                    change.field,
+                    change.op,
+                    rule,
+                    change.value
+                ])?;
+        }
+        for attachment in &write.attachments {
+            let rule = self.rule_number_by_name(&attachment.rule)?;
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO cairn_attachment_changes (dev, number, id, rule, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?
+                .execute(params![dev, number, attachment.id, rule, attachment.value])?;
+        }
+        Ok(())
+    }
+
     /// Updates the derived rows of the record of `write`, number `number` of `received` and
     /// its only write to that record, by the shortcut of `spec/storage.md` section 9.1 if it
     /// covers the write ([`derived::received_edit`]): the write was made under the running
@@ -605,7 +621,10 @@ impl Database {
         number: i64,
         write: &ReceivedWrite,
     ) -> Result<bool> {
-        if write.kind != kind::UPDATE || saw.received.schema != self.version {
+        if write.kind != kind::UPDATE
+            || saw.received.schema != self.version
+            || !write.attachments.is_empty()
+        {
             return Ok(false);
         }
         let Some(view) = self.view_by_id(write.collection) else {

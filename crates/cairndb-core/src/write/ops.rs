@@ -227,6 +227,16 @@ impl Transaction<'_> {
         collection: &str,
         record: &BTreeMap<String, Value>,
     ) -> Result<String> {
+        self.insert_with(collection, record, Vec::new())
+    }
+
+    /// Inserts a record with attachment changes, checked, and returns its key.
+    pub(crate) fn insert_with(
+        &mut self,
+        collection: &str,
+        record: &BTreeMap<String, Value>,
+        attachments: Vec<super::AttachmentChange>,
+    ) -> Result<String> {
         let db = self.db;
         let view = db.view(collection)?;
         let mut flat = Flat::new();
@@ -318,7 +328,7 @@ impl Transaction<'_> {
         }
         // A local insert saw everything before it, so it starts a new life: computing the record
         // again leaves nothing of an earlier one.
-        self.push(&view, kind::INSERT, &key, changes)?;
+        self.push_with_attachments(&view, kind::INSERT, &key, changes, attachments)?;
         Ok(key)
     }
 

@@ -12,8 +12,8 @@ use super::{Database, SqlTransaction};
 use crate::error::Result;
 use crate::log::LogLevel;
 use crate::merge::quarantine::{self, QuarantineReport};
-use crate::schema::Schema;
 use crate::schema::chain::{Chain, CollectionId, FieldId};
+use crate::schema::{CollectionDef, Schema};
 use crate::storage;
 use crate::storage::derived;
 
@@ -120,6 +120,7 @@ impl Database {
                     // spec): its records are computed again, which drops their rows.
                     let kept: BTreeSet<FieldId> = paths.values().copied().collect();
                     needs_refresh |= any_conflict_on(conn, id, old_ids.difference(&kept))?;
+                    needs_refresh |= attachments_turned_on(conn, id, old_def, def)?;
                     if needs_refresh {
                         refresh.push(name.clone());
                     }
@@ -271,4 +272,25 @@ pub(super) fn index_names(chain: &Chain, version: u32) -> BTreeMap<String, Strin
         }
     }
     out
+}
+
+/// Whether the move turns collection `id`'s attachments on and some of its writes have
+/// attachment changes. Changes kept while attachments were off merge once they are on
+/// (`spec/storage.md` section 15.2), whatever version their writes were made under.
+fn attachments_turned_on(
+    conn: &Connection,
+    id: CollectionId,
+    before: &CollectionDef,
+    after: &CollectionDef,
+) -> Result<bool> {
+    if before.attachments.is_some() || after.attachments.is_none() {
+        return Ok(false);
+    }
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM cairn_attachment_changes a
+               JOIN cairn_writes w ON w.dev = a.dev AND w.number = a.number
+               WHERE w.collection = ?1)",
+        )?
+        .query_row([id], |r| r.get(0))?)
 }
