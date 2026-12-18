@@ -441,6 +441,39 @@ Limits, left to later decisions:
 - A restore ([data-model.md section 8.3](data-model.md#83-restoring-a-value)) of a removed write fails with `notFound`, as for any write the device does not hold.
 - A history setting `{ days: n }` is judged by the device's clock at compaction; a clock set back afterwards cannot show the removed writes again.
 
+### 5.9 Snapshot content
+
+With sync, a device that joins can start from a **snapshot** instead of every batch ([sync.md section 8.4](sync.md#84-snapshots)). Its content is the device's log at a **frontier**: for each device id, a write number; an id not named counts as 0.
+
+**Form.** The content is a sequence of items, each a 4-byte big-endian length followed by that many bytes of deterministic CBOR (section 6.1), one data item. Nothing follows the last item.
+
+1. The **header**: the array `[form, frontier, compacted, schemas, transactions]`.
+   - `form` is `1`.
+   - `frontier` maps each device id (16-byte byte string) to its write number, from 1.
+   - `compacted` is the device's `compacted` (section 4.1), each value at most the frontier's.
+   - `schemas` lists `[version, hash]` for every schema version and chained hash (section 4.3) the transactions were made under, sorted by version and then hash, no pair twice. A version newer than the device's can come twice, under two hashes, from two devices on different later schemas.
+   - `transactions` is how many items follow.
+2. One item per transaction of the log whose writes are all at or below the frontier for its own device id, in an order in which they can be taken in (each after its device's earlier ones and the writes its `saw` names; local transaction order is one):
+   - a transaction with its writes: its canonical encoding (section 5.6), an array of six;
+   - a transaction whose writes compaction removed (section 5.8): the array of seven `[device bytes16, first uint, last uint, saw map, schema uint, hash bytes32, digest bytes32]`, as stored in `cairn_transactions`: `first` from 1, `last` at least `first`, `saw` placed as the CBOR map it is (device ids to write numbers from 1, never the transaction's own id), `schema` from 1. Such a transaction lies at or below the header's `compacted` for its device, and holds at most 2^19 writes (`last - first` below 2^19), the most a transaction of 4 MiB can hold.
+
+Transactions of the local id (section 4.7) are never in it. A header is at most 1 MiB and every other item at most the largest transaction, 4 MiB.
+
+**Making one.** A device gives a snapshot only at a frontier it can give whole: one that does not name the local id, at most what it holds of each id (`held`, so none of it is quarantined), ending each id at the last write of a transaction, closed (every transaction within it saw only writes within it), at or above `compacted` for every id, so every replacing write (section 5.8) is in it, and below every pinned transaction (`pinned`, section 5.8), which the device must not send on. It refuses any other with `invalidValue` and writes nothing. It reads the log in one read transaction and writes the content as it reads, one transaction at a time.
+
+**Loading one.** Only an empty database takes in a content: no transaction in its log, its local id's included, or its quarantine; and, as for any received transaction, one opened with `durability` `full`. A device that already holds a log does not load one; what it does instead is left to sync ([sync.md section 8.4](sync.md#84-snapshots)). It reads one item at a time, never setting memory aside for a length before the bytes come, and takes the content in one SQLite transaction. The caller says whether it takes a content made by a device that compacted, and may give the device ids the frontier must name (those of a signed header, [sync.md section 8.4](sync.md#84-snapshots)). It refuses the whole content, and keeps nothing, if any check fails:
+
+- the options: a content with a non-empty `compacted` or any compacted transaction when the caller does not take one, or a frontier naming other ids than the caller gave (`invalidValue`);
+
+- the form: a length beyond the bounds above, a content cut short or with bytes after its last item, an item not in the form, a compacted transaction beyond the header's `compacted` for its device or with more writes than a transaction holds (`invalidEncoding`); a `form` above 1 (`formatTooNew`);
+- the schema: a version in `schemas` that this device holds under another hash (`schemaMismatch`); a transaction under a version and hash `schemas` does not name (`invalidEncoding`); a compacted transaction under a version this device does not hold (`schemaMismatch`), since it cannot check what it would have held: a device on an older app version cannot join from a snapshot whose compacted transactions are under a newer one until the app is updated;
+- the frontier: a transaction beyond the frontier, or that saw a write beyond it, or one that does not come at `held + 1` of its device with every write its `saw` names held (`invalidValue`); and at the end, a version vector other than the frontier (`invalidValue`);
+- every transaction with its writes passes the checks of section 5.5 as a received one, and is taken in as section 9.2 says; a compacted one that the kept cut-offs or late frontiers exclude (section 5.7) is refused (`invalidValue`), as one with its writes would be, and any other is stored as its row, and changes no record, since every write that replaced its writes is in the content too. A transaction under this device's own id or its local id is refused (`writeIdReused`).
+
+Afterwards the version vector is the frontier, and `compacted` is the header's: the limit the content's device compacted to, which covers the writes that replaced the removed ones too, so the device answers, judges later transactions and pins under a later cut-off (section 5.8) as that device does. What the content lacks cannot stand in for it, since the loading device cannot tell which writes replaced the removed ones. So a signer that publishes a raised `compacted` gives the device a standing late frontier that outlives the signer's removal; this is why a caller takes a compacted content only while sync's `compaction` option is on, which it is not by default (sync.md section 16), and with it off such a content is refused. The records equal those of that device's log at the frontier, and after it takes in the transactions above the frontier, those of a device that took the whole log.
+
+Vector: [`snapshot-001`](vectors/storage/snapshot-001.json).
+
 ## 6. Values
 
 ### 6.1 In the log: deterministic CBOR
@@ -710,7 +743,7 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 
 | Error | When |
 |---|---|
-| `formatTooNew` | The database was written in a storage format newer than the core knows (sections 3 and 4.6), or its key file in a newer version ([encryption.md section 5.2](encryption.md#52-opening-the-key-file)). |
+| `formatTooNew` | The database was written in a storage format newer than the core knows (sections 3 and 4.6), its key file in a newer version ([encryption.md section 5.2](encryption.md#52-opening-the-key-file)), or a snapshot's content in a newer form (section 5.9). |
 | `schemaTooOld` | The database holds a schema version newer than the newest the app gives (section 4.4). |
 | `invalidSchema` | The app's list of schema versions does not start at 1 or has a gap, or a `renamedFrom` names no field or the same field twice (section 4.3). Other cases are in [data-model.md section 3](data-model.md#3-collection) and [migrations.md section 3.2](migrations.md#32-what-is-allowed). |
 | `schemaChangeNotAllowed` | A schema version the database holds has another chained hash than the app's version with that number (section 4.4), or a change is not allowed ([data-model.md section 9.1](data-model.md#91-allowed-changes)). |
@@ -725,7 +758,7 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 ## 15. Left to later phases
 
 - The wire format ([sync.md](sync.md)): how transactions are framed and sent. It carries the canonical encoding of section 5.6, or the same content in another form from which that encoding is rebuilt exactly. Transactions travel in sealed, signed **batches** ([encryption.md section 9](encryption.md#9-sealed-batches), [ADR 0011](../decisions/0011-encryption.md)): one signature covers a batch's transaction digests (section 5.6), so a device can pass a batch on from its log and the signature still checks.
-- **What compaction leaves for later** (section 5.8 says which writes go): the form of a snapshot's content, from which a device that joins or comes back catches up; removing a deleted record's whole life with its tombstone, and folding counter additions into totals with the write number each total is folded through; keeping each signed batch's bounds, digests, previous hash and signature (`cairn_batches`, section 15.1), and the transactions' canonical encodings or enough to rebuild them, for a device that passes batches on after compacting them.
+- **What compaction leaves for later** (section 5.8 says which writes go): removing a deleted record's whole life with its tombstone, and folding counter additions into totals with the write number each total is folded through; keeping each signed batch's bounds, digests, previous hash and signature (`cairn_batches`, section 15.1), and the transactions' canonical encodings or enough to rebuild them, for a device that passes batches on after compacting them.
 - Encryption at rest: the file layout, the key file and the rules for creating and copying an encrypted database are in [encryption.md section 5](encryption.md#5-encryption-at-rest). They change no table of this document.
 - Where attachments and their content are kept ([ADR 0008](../decisions/0008-attachments.md)).
 - Operations and columns for `text` fields.

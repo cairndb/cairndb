@@ -60,7 +60,8 @@ pub use merge::WriteId;
 pub use merge::conflicts::{Conflicts, DeleteConflict, Deletion, FieldConflict};
 pub use merge::custom::{CustomInput, RuleFailure, RuleFunction, Rules, Version};
 pub use merge::exchange::{
-    ApplyReport, CompactReport, Entry, EntryCursor, EntryPage, SetAsideReport,
+    ApplyReport, CompactReport, Entry, EntryCursor, EntryPage, SNAPSHOT_FORMAT, SetAsideReport,
+    SnapshotLoad, SnapshotReport,
 };
 pub use merge::history::{HistoryChange, HistoryEntry, HistoryKind};
 pub use merge::quarantine::QuarantineReport;

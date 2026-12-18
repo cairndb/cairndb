@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cairndb_core::{Database, Entry, Location, Schema, TestPlatform, Transaction, Value};
+use cairndb_core::{
+    Database, DeviceId, Entry, Location, Schema, SnapshotLoad, TestPlatform, Transaction, Value,
+};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 
@@ -359,6 +361,97 @@ fn export_step(id: &str, device: &mut Device, step: &JsonValue) {
     assert_eq!(text, expected, "{id}: export");
 }
 
+fn frontier(json: &JsonValue) -> BTreeMap<DeviceId, u64> {
+    json.as_object()
+        .expect("a frontier")
+        .iter()
+        .map(|(id, n)| {
+            let id: DeviceId = unhex(id).try_into().expect("a 16-byte id");
+            (id, n.as_u64().expect("a write number"))
+        })
+        .collect()
+}
+
+fn compact_step(id: &str, device: &mut Device, step: &JsonValue) {
+    let report = device
+        .db()
+        .compact_to(&frontier(&step["compact"]))
+        .unwrap_or_else(|e| panic!("{id}: compact: {e}"));
+    let got = (report.transactions, report.writes);
+    let want = (
+        step["expect"]["transactions"].as_u64().unwrap(),
+        step["expect"]["writes"].as_u64().unwrap(),
+    );
+    assert_eq!(got, want, "{id}: transactions and writes compacted");
+}
+
+/// Loading that takes in a content made by a device that compacted, as the vectors' are.
+fn accepting() -> SnapshotLoad {
+    let mut options = SnapshotLoad::default();
+    options.compacted = true;
+    options
+}
+
+/// A new, empty database with the device's schemas, in memory.
+fn empty(device: &Device) -> Database {
+    let platform = TestPlatform::new(0, 2).with_device_byte(b'L');
+    Database::open(
+        Location::Memory,
+        "test",
+        &device.schemas,
+        Box::new(platform),
+    )
+    .expect("opens")
+}
+
+/// Every record, as an export writes them.
+fn records(db: &Database) -> String {
+    let mut out = Vec::new();
+    db.export(None, &mut out).expect("exports");
+    String::from_utf8(out).expect("UTF-8")
+}
+
+/// The content of a snapshot must be the vector's bytes, and an empty database that loads it
+/// must show the same records and hold the frontier.
+fn snapshot_step(id: &str, device: &mut Device, step: &JsonValue) {
+    let at = frontier(&step["snapshot"]);
+    let mut content = Vec::new();
+    device
+        .db()
+        .export_snapshot(&at, &mut content)
+        .unwrap_or_else(|e| panic!("{id}: snapshot: {e}"));
+    assert_eq!(
+        hex(&content),
+        hex(&bytes(&step["expect"]["content"])),
+        "{id}: the content"
+    );
+    let mut loaded = empty(device);
+    loaded
+        .load_snapshot(&mut content.as_slice(), &accepting())
+        .unwrap_or_else(|e| panic!("{id}: load: {e}"));
+    assert_eq!(loaded.version_vector().unwrap(), at, "{id}: the frontier");
+    assert_eq!(records(&loaded), records(device.db()), "{id}: the records");
+    loaded.check_derived_tables().expect("derived tables");
+}
+
+/// An empty database refuses the content, and stays empty.
+fn load_step(id: &str, device: &Device, step: &JsonValue) {
+    let note = step["note"].as_str().unwrap_or_default();
+    let mut db = empty(device);
+    let error = db
+        .load_snapshot(&mut bytes(&step["load"]).as_slice(), &accepting())
+        .expect_err(&format!("{id}: {note}: the content must be refused"));
+    assert_eq!(
+        error.name(),
+        step["expect"]["error"].as_str().unwrap(),
+        "{id}: {note}: {error}"
+    );
+    assert!(
+        db.version_vector().unwrap().is_empty(),
+        "{id}: {note}: nothing is kept"
+    );
+}
+
 fn column_step(id: &str, device: &mut Device, step: &JsonValue) {
     let c = &step["column"];
     let (collection, key, field) = (
@@ -437,6 +530,12 @@ fn run_vector(vector: &JsonValue) {
             receive_step(id, &mut device, step);
         } else if step.get("export").is_some() {
             export_step(id, &mut device, step);
+        } else if step.get("compact").is_some() {
+            compact_step(id, &mut device, step);
+        } else if step.get("snapshot").is_some() {
+            snapshot_step(id, &mut device, step);
+        } else if step.get("load").is_some() {
+            load_step(id, &device, step);
         } else if step.get("column").is_some() {
             column_step(id, &mut device, step);
         } else {
@@ -460,7 +559,7 @@ fn storage_vectors() {
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .collect();
     files.sort();
-    assert!(files.len() >= 17, "found {} storage vectors", files.len());
+    assert!(files.len() >= 18, "found {} storage vectors", files.len());
     let mut failed = Vec::new();
     for file in &files {
         let text = std::fs::read_to_string(file).expect("a vector");

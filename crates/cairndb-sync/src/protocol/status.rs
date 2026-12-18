@@ -155,6 +155,16 @@ pub enum Notice {
     },
     /// Another device uses a newer protocol, entry kind or suite; this app needs updating.
     UnsupportedVersion,
+    /// A snapshot the relay named is not taken, and not asked for again (`spec/sync.md`
+    /// section 8.4): `notJoining`, since only a device that joins loads one yet, or
+    /// `refused`, since the core refused its content (its signer is at fault, or this
+    /// app is too old for it). Batches the relay deleted stay out of reach.
+    SnapshotNotTaken {
+        /// The snapshot's id.
+        snapshot_id: SnapshotId,
+        /// `notJoining` or `refused`.
+        reason: &'static str,
+    },
 }
 
 /// A device of the list, as the app sees it.

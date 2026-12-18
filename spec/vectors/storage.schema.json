@@ -80,10 +80,15 @@
         "onDelete": { "enum": ["keepBoth", "editWins", "deleteWins"] },
         "local": { "type": "boolean" },
         "history": {
-          "type": "object",
-          "required": ["days"],
-          "properties": { "days": { "type": "integer", "minimum": 1 } },
-          "additionalProperties": false
+          "oneOf": [
+            { "const": "off" },
+            {
+              "type": "object",
+              "required": ["days"],
+              "properties": { "days": { "type": "integer", "minimum": 1 } },
+              "additionalProperties": false
+            }
+          ]
         },
         "indexes": {
           "type": "array",
@@ -97,8 +102,13 @@
     "hex": { "type": "string", "pattern": "^([0-9a-f]{2})*$" },
     "deviceId": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
     "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "frontier": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[0-9a-f]{32}$" },
+      "additionalProperties": { "type": "integer", "minimum": 1 }
+    },
     "errorName": {
-      "enum": ["invalidEncoding", "invalidValue", "schemaMismatch", "writeIdReused", "exists", "notFound", "required"]
+      "enum": ["invalidEncoding", "invalidValue", "schemaMismatch", "writeIdReused", "exists", "notFound", "required", "formatTooNew"]
     },
     "bytes": {
       "description": "Bytes as hexadecimal, or as parts: hexadecimal, and runs of one byte repeated.",
@@ -216,6 +226,54 @@
             },
             "note": { "type": "string" },
             "expect": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["compact", "expect"],
+          "properties": {
+            "compact": { "$ref": "#/$defs/frontier" },
+            "note": { "type": "string" },
+            "expect": {
+              "type": "object",
+              "required": ["transactions", "writes"],
+              "properties": {
+                "transactions": { "type": "integer", "minimum": 0 },
+                "writes": { "type": "integer", "minimum": 0 }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["snapshot", "expect"],
+          "properties": {
+            "snapshot": { "$ref": "#/$defs/frontier" },
+            "note": { "type": "string" },
+            "expect": {
+              "type": "object",
+              "required": ["content"],
+              "properties": { "content": { "$ref": "#/$defs/bytes" } },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["load", "expect"],
+          "properties": {
+            "load": { "$ref": "#/$defs/bytes" },
+            "note": { "type": "string" },
+            "expect": {
+              "type": "object",
+              "required": ["error"],
+              "properties": { "error": { "$ref": "#/$defs/errorName" } },
+              "additionalProperties": false
+            }
           },
           "additionalProperties": false
         },

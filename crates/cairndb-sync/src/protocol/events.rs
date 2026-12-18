@@ -2,7 +2,7 @@
 //! The machine does no input or output: the caller moves the bytes, keeps the time, stores
 //! what it is told to, and hands transactions to the core.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cairndb_crypto::{Key, check_values_match};
 
@@ -122,6 +122,11 @@ pub enum Event<'a> {
         sync_id: SyncId,
         /// The snapshot's id.
         snapshot_id: SnapshotId,
+        /// `true` if the core refused the content: it is not asked for again. `false` for a
+        /// failure that may pass: the network, the storage, or no key opening the content (on
+        /// a forked list the other branch's key may come a moment later); it is asked for again
+        /// later.
+        refused: bool,
     },
     /// Carrying out an [`Action::Late`], the core found one of this device's own transactions
     /// late: another copy, or a reset, left this device behind a snapshot that counts. The
@@ -367,7 +372,7 @@ pub enum Action {
         last_write: Option<u64>,
     },
     /// Make the content of a snapshot (`spec/sync.md` section 8.4, "Content"): the database's
-    /// compacted log at `frontier`, in the export form `spec/storage.md` section 15 gives it,
+    /// compacted log at `frontier`, in the form of `spec/storage.md` section 5.9,
     /// encrypted as an attachment's stream (`spec/encryption.md` section 10) under `key`, and
     /// uploaded as a blob (`PUT /v1/blobs/{syncId}/{address}?snapshot=1`). Then give
     /// [`Event::SnapshotMade`] with the blob's address and size, or [`Event::SnapshotNotMade`].
@@ -384,9 +389,12 @@ pub enum Action {
         key: ContentKey,
     },
     /// Download the blob at `address` (`GET /v1/blobs/{syncId}/{address}`), check that it has
-    /// `size` bytes and that its SHA-256 is `address`, open it with `key`, and take its content
-    /// in as the database's starting log (8.4, "Using one"). Then give
-    /// [`Event::SnapshotLoaded`] or [`Event::SnapshotNotLoaded`]. Batches are not fetched
+    /// `size` bytes and that its SHA-256 is `address`, open it with the first of `keys` that
+    /// opens it, and take its content in as the database's starting log (8.4, "Using one"),
+    /// with the core's `load_snapshot` given `ids` and `compacted`. Then give
+    /// [`Event::SnapshotLoaded`], or [`Event::SnapshotNotLoaded`] with `refused` set when the
+    /// core refuses the content: that snapshot is then never asked for again, and the app gets
+    /// a notice. When no key opens it, `refused` is not set: a key may still come. Batches are not fetched
     /// meanwhile. `size` comes from a header the relay served: read the blob as a stream, and
     /// do not set aside memory for `size` before the bytes come.
     LoadSnapshot {
@@ -398,8 +406,16 @@ pub enum Action {
         address: [u8; 32],
         /// The blob's size in bytes.
         size: u64,
-        /// The key of the content.
-        key: ContentKey,
+        /// The keys the content may be under: one per key this device holds of the header's
+        /// epoch, more than one only when a forked device list started that epoch twice
+        /// (`spec/sync.md` section 6.5). Never empty.
+        keys: Vec<ContentKey>,
+        /// The device ids the signed header's frontier names: give them to the core
+        /// (`SnapshotLoad::ids`), which refuses a content whose frontier names others.
+        ids: BTreeSet<DeviceId>,
+        /// Whether to take in a content made by a device that compacted (`SnapshotLoad::
+        /// compacted`): the `compaction` option. While it is off, such a content is refused.
+        compacted: bool,
     },
     /// Delete the blob at `address` (`DELETE /v1/blobs/{syncId}/{address}`): the content of a
     /// snapshot this device made that will not be put, because the relay refused its header or

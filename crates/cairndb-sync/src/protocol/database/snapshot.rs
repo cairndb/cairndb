@@ -76,6 +76,9 @@ pub(super) struct Snapshots {
     counted: BTreeSet<Hash>,
     /// Snapshots already reported for a hash that differs.
     forks_noticed: BTreeSet<Hash>,
+    /// Snapshots this device does not take: their content was refused, or this device is not
+    /// joining. `snapshotRequired` naming one fetches nothing more.
+    not_taken: BTreeSet<SnapshotId>,
     /// The frontier the core compacted to (8.3).
     pub(super) compacted: BTreeMap<DeviceId, FrontierBatch>,
     /// Transactions and sealed bytes of the batches held, taken in or sealed in this run, for
@@ -609,6 +612,14 @@ impl DatabaseSync {
                     self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
                     return self.set_error("malformed", None, Some(self.snapshots.batches_after));
                 };
+                if self.snapshots.not_taken.contains(&id) {
+                    self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
+                    return self.set_error(
+                        ErrorCode::SnapshotRequired.name(),
+                        Some(ErrorCode::SnapshotRequired),
+                        Some(self.snapshots.batches_after),
+                    );
+                }
                 self.snapshots.required = Some(Required::Snapshot(id));
                 self.snapshots.fetch_due = true;
             }
@@ -666,15 +677,27 @@ impl DatabaseSync {
                 self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
                 return;
             }
+            // The core loads a content only into an empty database (`spec/storage.md` section
+            // 5.9): starting again from a snapshot is not built yet.
+            self.not_taken(id, "notJoining");
+            self.snapshots.required = None;
+            self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
+            return;
         }
-        let Some(key) = self.keys.of_epoch(body.epoch).next() else {
+        // A forked device list can start one epoch number twice, with two keys (6.5): the
+        // header does not say which, so the caller tries each.
+        let keys: Vec<ContentKey> = self
+            .keys
+            .of_epoch(body.epoch)
+            .map(|key| ContentKey(snapshot_key(key, &self.sync_id, body.epoch, &id)))
+            .collect();
+        if keys.is_empty() {
             // Its epoch's key comes with the grants; judged again when the relay names it.
             self.grants_due = true;
             self.snapshots.required = None;
             self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
             return;
-        };
-        let key = snapshot_key(key, &self.sync_id, body.epoch, &id);
+        }
         self.snapshots.required = Some(Required::Loading);
         self.snapshots.loading = Some((id, header_key));
         out.push(Action::LoadSnapshot {
@@ -682,7 +705,9 @@ impl DatabaseSync {
             snapshot_id: id,
             address: body.address,
             size: body.size,
-            key: ContentKey(key),
+            keys,
+            ids: body.frontier.keys().copied().collect(),
+            compacted: self.options.compaction,
         });
     }
 
@@ -744,8 +769,10 @@ impl DatabaseSync {
         });
     }
 
-    /// The caller could not take the snapshot in: asked again later.
-    pub(crate) fn snapshot_not_loaded(&mut self, id: SnapshotId, now: u64) {
+    /// The caller could not take the snapshot in. A failure that may pass is asked again
+    /// later; a content refused is never downloaded again, since its signer is at fault or
+    /// this app is too old for it, and the app is told.
+    pub(crate) fn snapshot_not_loaded(&mut self, id: SnapshotId, refused: bool, now: u64) {
         if self
             .snapshots
             .loading
@@ -754,7 +781,19 @@ impl DatabaseSync {
             self.snapshots.loading = None;
             self.snapshots.required = None;
             self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
+            if refused {
+                self.not_taken(id, "refused");
+            }
         }
+    }
+
+    /// Takes the snapshot `id` no more, and tells the app why.
+    fn not_taken(&mut self, id: SnapshotId, reason: &'static str) {
+        self.snapshots.not_taken.insert(id);
+        self.notice(Notice::SnapshotNotTaken {
+            snapshot_id: id,
+            reason,
+        });
     }
 
     /// A batch after the frontier of the snapshot this device started from must chain to it

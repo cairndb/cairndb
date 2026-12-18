@@ -187,11 +187,45 @@ fn a_header_with_a_bad_signature_is_refused() {
     assert_eq!(b.status(crate::protocol::State::Syncing).snapshot, None);
 }
 
+/// On a forked list that started the header's epoch twice, the content may be under either
+/// key: the caller is given both (6.5).
+#[test]
+fn a_forked_epoch_gives_both_keys() {
+    let (world, _a, mut b) = two();
+    b.target = Some(BTreeMap::new());
+    let other = cairndb_crypto::Key::from_bytes([9; 32]);
+    b.keys.insert(1, other.clone());
+    b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
+    assert!(matches!(next(&mut b), Body::FetchSnapshot { .. }));
+    let mut out = Vec::new();
+    b.on_snapshot(
+        Some(header(&world, &b, 'C', SNAPSHOT).encode()),
+        0,
+        &mut out,
+    );
+    let keys = out
+        .iter()
+        .find_map(|action| match action {
+            Action::LoadSnapshot { keys, .. } => Some(keys.clone()),
+            _ => None,
+        })
+        .expect("a LoadSnapshot");
+    let want = [
+        snapshot_key(&World::epoch_key(1), &SYNC_ID, 1, &SNAPSHOT),
+        snapshot_key(&other, &SYNC_ID, 1, &SNAPSHOT),
+    ];
+    assert_eq!(keys.len(), 2);
+    for key in &want {
+        assert!(keys.iter().any(|k| k.0.as_bytes() == key.as_bytes()));
+    }
+}
+
 /// After `snapshotRequired` with an id, the snapshot is fetched, judged and loaded; the batch
 /// vector starts at its frontier, and a batch after it must chain to it (8.4, "Using one").
 #[test]
 fn snapshot_required_loads_the_snapshot_and_checks_what_follows() {
     let (world, _a, mut b) = two();
+    b.target = Some(BTreeMap::new());
     b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
     assert!(matches!(next(&mut b), Body::FetchSnapshot { .. }));
     assert!(!b.batches_allowed(0), "no batches while it is judged");
@@ -209,13 +243,13 @@ fn snapshot_required_loads_the_snapshot_and_checks_what_follows() {
                 snapshot_id,
                 address,
                 size,
-                key: content_key,
+                keys,
                 ..
             } => Some((
                 *snapshot_id,
                 *address,
                 *size,
-                content_key.0.as_bytes() == key.as_bytes(),
+                keys.len() == 1 && keys[0].0.as_bytes() == key.as_bytes(),
             )),
             _ => None,
         })
@@ -887,6 +921,7 @@ fn a_snapshot_naming_another_hash_than_held_is_not_taken() {
 #[test]
 fn the_loaded_header_alone_is_kept_under_its_id() {
     let (world, _a, mut b) = two();
+    b.target = Some(BTreeMap::new());
     let mut body = header(&world, &b, 'C', SNAPSHOT).body().clone();
     body.frontier = BTreeMap::from([(A_ID, (9, [2; 32]))]);
     let forged = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
@@ -953,4 +988,96 @@ fn a_conflict_naming_its_own_snapshot_is_a_put_whose_reply_was_lost() {
         "{out:?}"
     );
     assert_eq!(b.snapshots.current, Some(id));
+}
+
+/// A device that is not joining does not load a snapshot, since the core loads one only into
+/// an empty database: the app is told, and the snapshot is not fetched again.
+#[test]
+fn a_device_not_joining_does_not_load_a_snapshot() {
+    let (world, _a, mut b) = two();
+    b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
+    next(&mut b);
+    let mut out = Vec::new();
+    b.on_snapshot(
+        Some(header(&world, &b, 'C', SNAPSHOT).encode()),
+        0,
+        &mut out,
+    );
+    assert!(
+        !out.iter()
+            .any(|action| matches!(action, Action::LoadSnapshot { .. }))
+    );
+    assert!(b.notices.contains(&Notice::SnapshotNotTaken {
+        snapshot_id: SNAPSHOT,
+        reason: "notJoining",
+    }));
+    b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
+    assert!(!b.snapshots.fetch_due, "not fetched again");
+}
+
+/// A joining device gives the header's ids and the compaction option with the content to
+/// load. A content refused is not asked for again; a failure that may pass is.
+#[test]
+fn a_refused_content_is_not_asked_for_again() {
+    let (world, _a, mut b) = two();
+    b.target = Some(BTreeMap::new());
+    let load = |b: &mut DatabaseSync| {
+        b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
+        next(b);
+        let mut out = Vec::new();
+        b.on_snapshot(Some(header(&world, b, 'C', SNAPSHOT).encode()), 0, &mut out);
+        out.into_iter().find_map(|action| match action {
+            Action::LoadSnapshot { ids, compacted, .. } => Some((ids, compacted)),
+            _ => None,
+        })
+    };
+    let (ids, compacted) = load(&mut b).expect("a LoadSnapshot");
+    let header_ids: std::collections::BTreeSet<DeviceId> = header(&world, &b, 'C', SNAPSHOT)
+        .body()
+        .frontier
+        .keys()
+        .copied()
+        .collect();
+    assert_eq!((ids, compacted), (header_ids, false));
+    b.snapshot_not_loaded(SNAPSHOT, false, 0);
+    assert!(
+        load(&mut b).is_some(),
+        "asked for again after a failure that may pass"
+    );
+    b.snapshot_not_loaded(SNAPSHOT, true, 0);
+    assert!(b.notices.contains(&Notice::SnapshotNotTaken {
+        snapshot_id: SNAPSHOT,
+        reason: "refused",
+    }));
+    b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
+    assert!(
+        !b.snapshots.fetch_due,
+        "a refused content is not fetched again"
+    );
+}
+
+/// No key opening the content is a failure that may pass: on a forked list the other
+/// branch's key may come a moment later. The snapshot is asked for again, with no notice.
+#[test]
+fn a_content_no_key_opens_is_asked_for_again() {
+    let (world, _a, mut b) = two();
+    b.target = Some(BTreeMap::new());
+    let ask = |b: &mut DatabaseSync| {
+        b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
+        next(b);
+        let mut out = Vec::new();
+        b.on_snapshot(Some(header(&world, b, 'C', SNAPSHOT).encode()), 0, &mut out);
+        out.iter()
+            .any(|action| matches!(action, Action::LoadSnapshot { .. }))
+    };
+    assert!(ask(&mut b));
+    // The host found that no key opens it, so it is not refused.
+    b.snapshot_not_loaded(SNAPSHOT, false, 0);
+    b.keys.insert(1, cairndb_crypto::Key::from_bytes([9; 32]));
+    assert!(ask(&mut b), "asked for again, with the key that came");
+    assert!(
+        !b.notices
+            .iter()
+            .any(|notice| matches!(notice, Notice::SnapshotNotTaken { .. }))
+    );
 }

@@ -2,8 +2,9 @@
  * Runs the storage vectors of `spec/vectors/storage/` (described in `spec/vectors/README.md`)
  * through the JavaScript API: local transactions whose log entries must be the vector's bytes,
  * received entries taken in or refused as the vector says, and exports that must be the vector's
- * lines. The checks that read the database file itself (`forms`, `ids` and `column` steps) are
- * counted as skipped: the Rust core's runner makes them. The same code runs in Node
+ * lines. The checks that read the database file itself (`forms`, `ids` and `column` steps), and
+ * the snapshot steps (`compact`, `snapshot` and `load`), which the JavaScript API does not offer,
+ * are counted as skipped: the Rust core's runner makes them. The same code runs in Node
  * (`test/storage-vectors.test.ts`) and in browsers (`browser-test/storage-vectors.spec.ts`), so
  * it imports nothing: the caller passes the API.
  */
@@ -233,7 +234,7 @@ async function runVector(api: StorageApi, vector: Obj): Promise<number> {
       if ("transaction" in step) await localStep(api, db, own, step, at);
       else if ("receive" in step) await receiveStep(api, db, step, at);
       else if ("export" in step) await exportStep(db, step, at);
-      else if ("column" in step) fileChecks += 1;
+      else if (["column", "compact", "snapshot", "load"].some((k) => k in step)) fileChecks += 1;
       else fail(`${at}: unknown step`);
       await api.checkDerivedTables(db);
     }

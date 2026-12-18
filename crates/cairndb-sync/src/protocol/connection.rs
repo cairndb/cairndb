@@ -1186,9 +1186,10 @@ impl Connection {
             Event::SnapshotNotLoaded {
                 sync_id,
                 snapshot_id,
+                refused,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.snapshot_not_loaded(snapshot_id, now);
+                    db.snapshot_not_loaded(snapshot_id, refused, now);
                 }
             }
             Event::OwnTransactionLate { sync_id } => {

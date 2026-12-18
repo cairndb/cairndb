@@ -304,6 +304,35 @@ impl Database {
         Ok(report)
     }
 
+    /// Takes in one received transaction as [`Database::apply`] would, for a caller that needs
+    /// it taken in now: any other outcome is an error, `invalidValue` unless a check of
+    /// `spec/storage.md` section 5.5 refused it. On success, gives the records it touched.
+    pub(super) fn take_in_now(
+        &mut self,
+        received: &Received,
+        rules: &Rules,
+        walls: &mut WallCache,
+    ) -> Result<TouchedRecords> {
+        let not_now = |why: &str| Err(Error::new(ErrorKind::InvalidValue, why.to_owned()));
+        match self.apply_one(received, rules, walls)? {
+            Outcome::Applied(touched) => {
+                walls.taken_in(
+                    received.device,
+                    received.first,
+                    received.writes.iter().map(|w| w.wall),
+                );
+                Ok(touched)
+            }
+            Outcome::AlreadyHeld => not_now("a transaction given twice"),
+            Outcome::HeldBack => not_now(
+                "a transaction before the writes it follows: the transactions are out of order or \
+                 one is missing",
+            ),
+            Outcome::Excluded => not_now("a transaction the cut-offs or late frontiers exclude"),
+            Outcome::Refused(error) => Err(error),
+        }
+    }
+
     fn apply_one(
         &mut self,
         received: &Received,
