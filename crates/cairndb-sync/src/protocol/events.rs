@@ -406,7 +406,7 @@ pub enum Action {
     /// Download the blob at `address` (`GET /v1/blobs/{syncId}/{address}`), check that it has
     /// `size` bytes and that its SHA-256 is `address`, open it with the first of `keys` that
     /// opens it, and take its content in as the database's starting log (8.4, "Using one"),
-    /// with the core's `load_snapshot` given `ids` and `compacted`. Then give
+    /// with the core's `load_snapshot` given `ids`, `compacted` and `restart`. Then give
     /// [`Event::SnapshotLoaded`], or [`Event::SnapshotNotLoaded`] with `refused` set when the
     /// core refuses the content: that snapshot is then never asked for again, and the app gets
     /// a notice. When no key opens it, `refused` is not set: a key may still come. Batches are not fetched
@@ -431,6 +431,12 @@ pub enum Action {
         /// Whether to take in a content made by a device that compacted (`SnapshotLoad::
         /// compacted`): the `compaction` option. While it is off, such a content is refused.
         compacted: bool,
+        /// Whether this device holds a log and starts again from the content
+        /// (`SnapshotLoad::restart`), keeping its own writes above the frontier: it is not
+        /// joining.
+        /// After [`Event::SnapshotLoaded`], hand the machine those writes again: what it was
+        /// handed and had not sealed is dropped, since they were made again on top.
+        restart: bool,
     },
     /// Delete the blob at `address` (`DELETE /v1/blobs/{syncId}/{address}`): the content of a
     /// snapshot this device made that will not be put, because the relay refused its header or

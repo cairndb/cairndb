@@ -4,8 +4,8 @@
 //! The content is a header, then one item per transaction at or below the frontier, in an
 //! order in which they can be taken in. A transaction whose writes compaction removed is given
 //! as its row only. Making one reads the log in one read transaction; loading one takes it into
-//! an empty database in one SQLite transaction, every check passed or nothing kept. Both hold
-//! at most one item in memory.
+//! an empty database, or into one that starts again from it (`restart`), in one SQLite
+//! transaction, every check passed or nothing kept. Both hold at most one item in memory.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -54,6 +54,15 @@ pub struct SnapshotLoad {
     /// The device ids the content's frontier must name, exactly: those of the signed header
     /// sync judged (`spec/sync.md` section 8.4). `None` checks nothing.
     pub ids: Option<BTreeSet<DeviceId>>,
+    /// Whether this device starts again from the content while it holds a log
+    /// (`spec/storage.md` section 5.9, "Starting again"): it takes in what it lacks, checks
+    /// what it holds, and makes its own writes above the frontier again on top. Off, only a
+    /// database that holds nothing but its local id's transactions takes a content in.
+    pub restart: bool,
+    /// For a start that moves transactions to a new device id, the random offset the record of
+    /// each id they leave moves by, as a take's (`spec/storage.md` section 15.1): in `1..2^39`,
+    /// drawn from a secure source for each load. Not read otherwise.
+    pub offset: u64,
 }
 
 /// The most writes one transaction can hold: a write takes at least 8 bytes of the largest
@@ -302,17 +311,23 @@ impl Database {
     }
 
     /// Takes in the content of a snapshot, read from `input`, as the starting log of this
-    /// database, which must be empty (`spec/storage.md` section 5.9). Every transaction is
+    /// database, which must be empty but for its local-only collections (`spec/storage.md`
+    /// section 5.9); or, with [`SnapshotLoad::restart`], on top of the log it holds ("Starting
+    /// again": a transaction it holds must be the same and is skipped, and its own writes that
+    /// did not see the frontier are made again on top, in place or under a new device id).
+    /// Every transaction is
     /// checked as a received one is (`spec/storage.md` section 5.5), and the content as a
     /// whole: its form, that its transactions are exactly those up to its frontier, and that
     /// its schema versions are this device's. If any check fails, nothing is kept and the
-    /// database stays empty. The content is read one transaction at a time; a size it
+    /// database stays as it was. The content is read one transaction at a time; a size it
     /// declares is never set aside before its bytes come.
     ///
     /// `options` says whether a content made by a device that compacted is taken in, and
     /// which device ids its frontier must name ([`SnapshotLoad`]).
     ///
-    /// Afterwards the version vector ([`Database::version_vector`]) is the content's frontier.
+    /// Afterwards the version vector ([`Database::version_vector`]) is the content's frontier,
+    /// with a restart also the own writes above it, and the writes of other ids it held beyond
+    /// the frontier, which stay.
     /// If `options` takes a compacted content, `compacted` ([`Database::compacted`]) is the
     /// header's: the limit the content's device compacted to, which covers the writes that
     /// replaced the removed ones as well, so a later cut-off pins them here as it does there.
@@ -321,9 +336,13 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Nothing is kept on any error.
+    /// The database is kept as it was on any error. Outside it, a start that moves transactions
+    /// to a new id (`restart`) may leave: an id whose record another copy moved first, capped,
+    /// since it is that copy's (this fails safe: the id was left already); the records it
+    /// moved, if they could not be put back, until the next opening puts them back; and the
+    /// record of a new id that was never taken.
     ///
-    /// - `invalidValue` if the database is not empty or was opened with
+    /// - `invalidValue` if the database is not empty (without `restart`) or was opened with
     ///   [`Durability::Normal`], the content was made by a device that compacted and
     ///   `options` does not accept that, its frontier names other ids than `options` gives, or
     ///   its transactions do not reach its frontier, go beyond it, come out of order, or fail
@@ -333,7 +352,8 @@ impl Database {
     /// - `formatTooNew` if it was written in a newer form;
     /// - `schemaMismatch` if a schema version it names has another hash here, or a transaction
     ///   whose writes were compacted was made under a version this device does not hold;
-    /// - `writeIdReused` if it holds a transaction under this device's own or local id;
+    /// - `writeIdReused` if it holds a transaction under this device's local id, or under its
+    ///   own id that it does not hold as the same transaction;
     /// - `storage` or `storageFull` if SQLite fails or `input` cannot be read.
     pub fn load_snapshot(
         &mut self,
@@ -347,42 +367,14 @@ impl Database {
                  transactions: open it with durability full",
             );
         }
-        // The database was empty, so every live query may change: they are told so once, and
-        // no list of the records taken in is kept.
-        let report = self.in_received_transaction(Partly::Undone, |db, _| {
-            db.load_in_transaction(input, options)
-        });
-        if report.is_ok() {
-            self.notify_live(&crate::live::Touched::everything());
-        }
-        report
-    }
-
-    fn load_in_transaction(
-        &mut self,
-        input: &mut dyn Read,
-        options: &SnapshotLoad,
-    ) -> Result<SnapshotReport> {
-        let used: bool = self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM cairn_transactions)
-                 OR EXISTS (SELECT 1 FROM cairn_quarantine)",
-            [],
-            |r| r.get(0),
-        )?;
-        if used {
-            return Err(invalid("a snapshot is taken in only by an empty database"));
-        }
         let header =
             read_item(input, MAX_HEADER_BYTES)?.ok_or_else(|| encoding("the snapshot is empty"))?;
         let header = self.read_snapshot_header(&header)?;
-        let compacted_refused = || {
-            invalid(
+        if !options.compacted && !header.compacted.is_empty() {
+            return Err(invalid(
                 "a snapshot made by a device that compacted, which this device does not take in \
                  while compaction is off",
-            )
-        };
-        if !options.compacted && !header.compacted.is_empty() {
-            return Err(compacted_refused());
+            ));
         }
         if options
             .ids
@@ -393,6 +385,57 @@ impl Database {
                 "the snapshot's frontier names other device ids than its signed header",
             ));
         }
+        // A start decides what it makes again, and moves the records of ids it leaves, first.
+        let plan = if options.restart {
+            self.plan_restart(&header.frontier, options.offset)?
+        } else {
+            restart::RestartPlan::default()
+        };
+        // Every live query may change: they are told so once, and no list of the records taken
+        // in is kept.
+        let loaded = self.in_received_transaction(Partly::Undone, |db, _| {
+            db.load_in_transaction(input, &header, options, &plan)
+        });
+        #[cfg(feature = "sync")]
+        if loaded.is_err() && !matches!(self.back_out_take(&plan.moved), Ok(true)) {
+            // The mark stays, and the next opening puts the records back.
+            self.take_unsettled = true;
+        }
+        let (report, moved) = loaded?;
+        if let Some((device, dev, held)) = moved {
+            self.device = device;
+            self.device_row = dev;
+            self.held = held;
+        }
+        self.notify_live(&crate::live::Touched::everything());
+        Ok(report)
+    }
+
+    fn load_in_transaction(
+        &mut self,
+        input: &mut dyn Read,
+        header: &Header,
+        options: &SnapshotLoad,
+        plan: &restart::RestartPlan,
+    ) -> Result<(SnapshotReport, Option<restart::Moved>)> {
+        // Local-only collections' writes stay: no content holds the local id's (section 4.7).
+        let used: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM cairn_transactions WHERE dev != ?1)
+                 OR EXISTS (SELECT 1 FROM cairn_quarantine WHERE dev != ?1)",
+            [self.local.dev],
+            |r| r.get(0),
+        )?;
+        if used && !options.restart {
+            return Err(invalid(
+                "a snapshot is taken in only by an empty database, or to start again",
+            ));
+        }
+        let compacted_refused = || {
+            invalid(
+                "a snapshot made by a device that compacted, which this device does not take in \
+                 while compaction is off",
+            )
+        };
         let rules = Rules::read(&self.conn, Replaces::Nothing, &std::cell::Cell::new(false))?;
         let mut walls = WallCache::default();
         let mut report = SnapshotReport::default();
@@ -415,14 +458,23 @@ impl Database {
                         received.schema,
                         &received.hash,
                     )?;
-                    self.take_in_now(&received, &rules, &mut walls)?;
+                    if options.restart {
+                        self.settle_quarantined(
+                            &received.device,
+                            received.first,
+                            &received.digest,
+                        )?;
+                    }
+                    self.take_in_now(&received, &rules, &mut walls, options.restart)?;
                 }
                 // An array of seven: a transaction whose writes were compacted.
                 Some(0x87) => {
                     if !options.compacted {
                         return Err(compacted_refused());
                     }
-                    self.take_in_compacted(&bytes, &header, &rules)?;
+                    if !(options.restart && self.holds_compacted(&bytes)?) {
+                        self.take_in_compacted(&bytes, header, &rules)?;
+                    }
                     report.compacted += 1;
                 }
                 _ => {
@@ -436,21 +488,39 @@ impl Database {
         if !at_end(input)? {
             return Err(encoding("bytes after the snapshot's last transaction"));
         }
-        let held = self.version_vector()?;
-        if held != header.frontier {
+        let mut moved = None;
+        if options.restart {
+            self.quarantine_given(&header.frontier)?;
+            moved = self.finish_restart(header, plan)?;
+        } else if self.version_vector()? != header.frontier {
             return Err(invalid(
                 "the snapshot's transactions do not reach its frontier",
             ));
         }
-        // The header's `compacted`, within the frontier: what this device lacks cannot tell which
-        // writes replaced the removed ones, and those must stay pinned too (`spec/storage.md`
-        // sections 5.8 and 5.9). It is empty unless `options` takes a compacted content.
-        if !header.compacted.is_empty() {
-            let mut e = Encoder::new();
-            write_map(&mut e, &header.compacted);
-            set_meta(&self.conn, "compacted", e.into_bytes())?;
+        self.keep_compacted(&header.compacted, options.restart)?;
+        Ok((report, moved))
+    }
+
+    /// Keeps the header's `compacted`, within the frontier: what this device lacks cannot tell
+    /// which writes replaced the removed ones, and those must stay pinned too (`spec/storage.md`
+    /// sections 5.8 and 5.9). It is empty unless the caller takes a compacted content. A
+    /// device that starts again keeps what it compacted itself as well.
+    fn keep_compacted(&self, header: &BTreeMap<DeviceId, u64>, restart: bool) -> Result<()> {
+        if header.is_empty() {
+            return Ok(());
         }
-        Ok(report)
+        let mut compacted = if restart {
+            self.compacted()?
+        } else {
+            BTreeMap::new()
+        };
+        for (id, &n) in header {
+            let at = compacted.entry(*id).or_insert(0);
+            *at = (*at).max(n);
+        }
+        let mut e = Encoder::new();
+        write_map(&mut e, &compacted);
+        set_meta(&self.conn, "compacted", e.into_bytes())
     }
 
     fn read_snapshot_header(&self, bytes: &[u8]) -> Result<Header> {
@@ -795,5 +865,9 @@ fn read_item(input: &mut dyn Read, max: usize) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+mod restart;
+
+#[cfg(test)]
+mod restart_tests;
 #[cfg(test)]
 mod tests;

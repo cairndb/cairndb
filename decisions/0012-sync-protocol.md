@@ -141,7 +141,7 @@ Not options: sealing and signing (ADR 0011); every check on receipt; the order a
 - Every check that matters is on the devices, so the developer's own storage works with the same safety for content; it loses only refusals, pushes and quotas, which the documentation states.
 - Moving a database to another relay or store needs no re-numbering: a device uploads what it holds, with the same bytes.
 - A thief with an unlocked device can remove the person's devices and set their writes aside until the person resets with the words; the reset brings them back and removes the thief's devices, and nothing the thief does afterwards counts: no device, removal or snapshot of its own survives the reset. With an honest relay, a thief cannot win a removal race outright either: both sides are removed. The documentation explains when an app should prompt for the words, from the `needsReset`, `resetAdvised` and `deviceRemoved` notices.
-- A device joins only with an empty database: data made on a device before it is linked is not merged automatically. The app can copy it in after joining.
+- A device joins only with an empty database (writes to local-only collections aside, which never leave it): data made on a device before it is linked is not merged automatically. The app can copy it in after joining.
 - Compaction is now possible, at the cost of every device sending reports, and of snapshots that are as large as the compacted log.
 - The relay can link the databases of one identity, and those that share a connection. The threat model says so.
 - Storage, encryption, data model and threat model carry the additions sync needs; [spec/sync.md section 17](../spec/sync.md#17-where-the-other-specs-cover-sync) says where.

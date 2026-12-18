@@ -1020,7 +1020,7 @@ fn random(bytes: &mut [u8]) -> Result<()> {
 }
 
 /// A take's random offset, in `1..2^39`, from the operating system's generator.
-fn take_offset() -> Result<u64> {
+pub(super) fn take_offset() -> Result<u64> {
     let mut bytes = [0; 8];
     random(&mut bytes)?;
     Ok(u64::from_be_bytes(bytes) % ((1 << 39) - 1) + 1)

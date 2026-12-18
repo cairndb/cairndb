@@ -160,6 +160,7 @@ fn a_snapshot_carries_attachment_changes() {
         &crate::SnapshotLoad {
             compacted: false,
             ids: None,
+            ..Default::default()
         },
     )
     .unwrap();

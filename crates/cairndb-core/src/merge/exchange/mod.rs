@@ -15,7 +15,8 @@
 //! - [`queue`]: the order entries are tried in, each once it holds what it needs.
 //! - [`set_aside`]: quarantine and take-back for sync's cut-offs and late transactions.
 //! - [`compact`]: removing the writes that stable writes replaced, for sync's compaction.
-//! - [`snapshot`]: a snapshot's content, made from the log and taken in by an empty database.
+//! - [`snapshot`]: a snapshot's content, made from the log and taken in by an empty database,
+//!   or by one that starts again from it.
 //! - [`checks`]: the checks a received entry's writes must pass (`spec/storage.md` section 5.5).
 
 mod apply;

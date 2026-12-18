@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cairndb_crypto::RandomSource;
 
 use super::{DatabaseSync, Requested};
-use crate::batch::{HeldBatches, Link, OwnChain};
+use crate::batch::{Gatherer, HeldBatches, Link, OwnChain};
 use crate::device_list::{DeviceId, Fingerprint, Hash};
 use crate::protocol::codes::{ErrorCode, Handling};
 use crate::protocol::events::{Action, ContentKey, FrontierBatch, KeptHeader, NewKeysReason};
@@ -62,7 +62,8 @@ pub(super) struct Snapshots {
     /// `snapshotRequired` came for batches asked for.
     required: Option<Required>,
     /// A snapshot's content asked for with [`Action::LoadSnapshot`].
-    loading: Option<(SnapshotId, Hash)>,
+    /// With its header's key, and whether it starts this device again.
+    loading: Option<(SnapshotId, Hash, bool)>,
     /// The relay has no current snapshot and has deleted batches: a current device must make
     /// one (8.4, "When").
     null_required: bool,
@@ -643,8 +644,9 @@ impl DatabaseSync {
 
     /// Judges the snapshot `snapshotRequired` named, once its header is read (8.4, "Using
     /// one"): its signer must be current; a device that is not joining takes it only if its
-    /// frontier is at or above its batch vector for every other device's id, and at or below
-    /// what it sealed for its own ids. Taken, its content is asked for.
+    /// frontier is at or below what it sealed for its own ids and every batch the frontier
+    /// names that it holds has the frontier's hash (batches of other ids it holds beyond the
+    /// frontier stay), and then starts again from it. Taken, its content is asked for.
     fn judge_required(&mut self, header_key: Hash, now: u64, out: &mut Vec<Action>) {
         let Some(header) = self.header(&header_key).cloned() else {
             return;
@@ -662,11 +664,9 @@ impl DatabaseSync {
         if self.target.is_none() {
             let number = |id: &DeviceId| body.frontier.get(id).map_or(0, |(n, _)| *n);
             let sealed = |id: &DeviceId| self.chains.get(id).map_or(0, |chain| chain.number);
-            let behind = self
-                .processed
-                .iter()
-                .any(|(id, &held)| !self.own_ids.contains(id) && number(id) < held)
-                || self.own_ids.iter().any(|id| number(id) > sealed(id))
+            // Batches of other ids it holds beyond the frontier stay: they are checked
+            // against the content's, and kept (`spec/storage.md` section 5.9).
+            let behind = self.own_ids.iter().any(|id| number(id) > sealed(id))
                 // A batch it holds, or sealed, under another hash: another history.
                 || frontier_held(&body.frontier, &self.holding()) == FrontierHeld::Differs;
             if behind {
@@ -677,12 +677,6 @@ impl DatabaseSync {
                 self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
                 return;
             }
-            // The core loads a content only into an empty database (`spec/storage.md` section
-            // 5.9): starting again from a snapshot is not built yet.
-            self.not_taken(id, "notJoining");
-            self.snapshots.required = None;
-            self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
-            return;
         }
         // Its content is opened in memory: one larger than the app allows is not taken.
         if body.size > self.options.max_snapshot_bytes {
@@ -706,7 +700,8 @@ impl DatabaseSync {
             return;
         }
         self.snapshots.required = Some(Required::Loading);
-        self.snapshots.loading = Some((id, header_key));
+        let restart = self.target.is_none();
+        self.snapshots.loading = Some((id, header_key, restart));
         out.push(Action::LoadSnapshot {
             sync_id: self.sync_id,
             snapshot_id: id,
@@ -715,23 +710,35 @@ impl DatabaseSync {
             keys,
             ids: body.frontier.keys().copied().collect(),
             compacted: self.options.compaction,
+            restart,
         });
     }
 
     /// The caller took the snapshot's content in (8.4, "Using one"): the batch vector starts
     /// at its frontier, and the batches after it are fetched, each checked against the
-    /// frontier's hash.
+    /// frontier's hash. A device that started again drops what it was handed and not sealed.
     pub(crate) fn snapshot_loaded(
         &mut self,
         id: SnapshotId,
         version_vector: &BTreeMap<DeviceId, u64>,
         out: &mut Vec<Action>,
     ) {
-        let Some((_, key)) = self.snapshots.loading.filter(|(loading, _)| *loading == id) else {
+        let Some((_, key, restart)) = self
+            .snapshots
+            .loading
+            .filter(|(loading, ..)| *loading == id)
+        else {
             return;
         };
         self.snapshots.loading = None;
         self.snapshots.required = None;
+        if restart {
+            // Started again: the own transactions handed and not sealed were made again on
+            // top of the content, so the caller hands them anew.
+            self.gatherer =
+                Gatherer::new(self.options.gather()).expect("checked by `Connection::new`");
+            self.unsealed.clear();
+        }
         // Other headers of this id are not the one taken in, and are forgotten with the caller
         // too, so that at a restart the id names this header alone.
         self.snapshots
@@ -783,7 +790,7 @@ impl DatabaseSync {
         if self
             .snapshots
             .loading
-            .is_some_and(|(loading, _)| loading == id)
+            .is_some_and(|(loading, ..)| loading == id)
         {
             self.snapshots.loading = None;
             self.snapshots.required = None;

@@ -1314,6 +1314,56 @@ fn a_new_device_joins_from_a_snapshot() {
     assert_same_records(&world, &[a, b, c]);
 }
 
+/// B's file is put back from a backup taken before A's later batches; meanwhile a snapshot
+/// covered them and the relay deleted them. B writes, and seals and sends the write before it
+/// learns of the snapshot: A sets it aside as late. B, not joining, starts again from the
+/// snapshot (8.4, "Using one"): the write is made again on top under a new id, with new keys,
+/// and every device ends with the same records.
+#[test]
+fn a_device_behind_deleted_batches_starts_again_from_a_snapshot() {
+    let mut opts = options();
+    opts.snapshot_transactions = 1;
+    let mut world = World::new(opts);
+    let (a, b) = (world.add('A'), world.add('B'));
+    world.write(a, 2);
+    world.create(a);
+    world.settle();
+    world.pair(a, b, CodeKind::Scanned, false);
+    world.settle();
+    let backup = world.backup(b);
+    let (id, keys) = (world.devices[b].db().device_id(), fingerprint(&world, b));
+    let now = world.now;
+    host!(world, b, |h, db| h.start(db, now)).unwrap();
+    world.write(a, 3);
+    world.settle();
+    world.report();
+    world.report();
+    let sync_id = world.devices[a].host.as_ref().unwrap().sync_id().unwrap();
+    let header = world.relay.store().inner.snapshot(&sync_id).unwrap();
+    let header = SnapshotHeader::decode(&header.expect("a snapshot is current")).unwrap();
+    let frontier = header
+        .body()
+        .frontier
+        .iter()
+        .map(|(id, (n, _))| (*id, *n))
+        .collect();
+    *world.pruned.borrow_mut() = Some(frontier);
+    world.restore(b, &backup);
+    world.write(b, 1);
+    let now = world.now;
+    host!(world, b, |h, db| h.start(db, now)).unwrap();
+    world.settle();
+    let kept = world.devices[b].db().read_sync().unwrap();
+    let state = cairndb_sync::protocol::SyncState::decode(kept.meta(SyncMeta::State).unwrap());
+    assert!(state.unwrap().started_from.is_some(), "B started again");
+    assert_ne!(world.devices[b].db().device_id(), id, "B took a new id");
+    assert_ne!(fingerprint(&world, b), keys, "B has new keys");
+    world.write(a, 1);
+    world.settle();
+    assert_same_records(&world, &[a, b]);
+    assert_no_fork(&world, &[a, b]);
+}
+
 /// The keys, sync id and epoch key come from the operating system, never from the app's
 /// platform: two databases on platforms whose random bytes are all zeros get different ones.
 #[test]

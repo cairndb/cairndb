@@ -50,6 +50,7 @@ fn load(db: &mut Database, content: &[u8]) -> crate::Result<super::SnapshotRepor
         &super::SnapshotLoad {
             compacted: true,
             ids: None,
+            ..Default::default()
         },
     )
 }
@@ -425,6 +426,7 @@ fn the_frontier_must_name_the_ids_sync_gives() {
     let only_b = super::SnapshotLoad {
         compacted: false,
         ids: Some([b.device_id()].into()),
+        ..Default::default()
     };
     let error = c
         .load_snapshot(&mut content.as_slice(), &only_b)
@@ -434,6 +436,7 @@ fn the_frontier_must_name_the_ids_sync_gives() {
     let both = super::SnapshotLoad {
         compacted: false,
         ids: Some(frontier.keys().copied().collect()),
+        ..Default::default()
     };
     c.load_snapshot(&mut content.as_slice(), &both).unwrap();
 }

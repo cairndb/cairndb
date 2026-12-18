@@ -9,7 +9,7 @@ use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use super::meta::{set_meta, to_u64, write_number_to_i64};
-use super::{Database, SqlTransaction};
+use super::{Database, SqlTransaction, WRITE_TABLES};
 use crate::encoding::cbor::{self, Encoder, Item};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::log::LogLevel;
@@ -17,16 +17,6 @@ use crate::merge::exchange::encode_transaction;
 use crate::platform::DeviceId;
 use crate::schema::chain::CollectionId;
 use crate::storage::derived;
-
-/// The tables that hold a write's rows by its device and write number.
-const WRITE_TABLES: [&str; 6] = [
-    "cairn_writes",
-    "cairn_changes",
-    "cairn_attachment_changes",
-    "cairn_migrated",
-    "cairn_migrated_changes",
-    "cairn_migration_failures",
-];
 
 /// What taking an id leaves for the database to switch to once the SQLite transaction commits.
 pub(super) struct Taken {
@@ -47,6 +37,9 @@ pub(super) const JUMP: u64 = 1 << 40;
 
 /// The bound of a take's random offset: it is in `1..OFFSETS`.
 pub(super) const OFFSETS: u64 = 1 << 39;
+
+/// A record a take moved: the id, the value it moved from and the one it moved to.
+pub(crate) type MovedRecord = (DeviceId, u64, u64);
 
 /// A take checked, and its records moved, before its SQLite transaction.
 pub(super) struct TakePlan {
@@ -174,6 +167,56 @@ impl Database {
         Ok(Some(TakePlan { id, sources, moved }))
     }
 
+    /// For a start from a snapshot that moves the transactions of `sources` (each `dev` and
+    /// id) under the new id `new` (`spec/storage.md` section 5.9): marks the take of `new` and
+    /// moves the record of each id [`JUMP`] + `offset` past what the file holds of it, as
+    /// [`Database::prepare_take`] does, so that another copy that holds the same transactions
+    /// under the id never makes them again or seals them. Returns the records moved (id, from,
+    /// to) and the `dev` of each id another copy moved first: that id is left and capped, and
+    /// its transactions stay as they are.
+    pub(crate) fn move_records_for_restart(
+        &mut self,
+        new: DeviceId,
+        sources: &[(i64, DeviceId)],
+        offset: u64,
+    ) -> Result<(Vec<MovedRecord>, Vec<i64>)> {
+        if !(1..OFFSETS).contains(&offset) {
+            return err(ErrorKind::InvalidValue, "a take's offset is not in 1..2^39");
+        }
+        let mut versions = Vec::new();
+        for &(dev, old) in sources {
+            let version = self.version_of(dev)?;
+            if version > i64::MAX.unsigned_abs() - JUMP - OFFSETS {
+                return err(
+                    ErrorKind::InvalidValue,
+                    "an id's write number is too high for its transactions to move",
+                );
+            }
+            versions.push((dev, old, version, version + JUMP + offset));
+        }
+        let tx = SqlTransaction::begin(&self.conn)?;
+        let marked: Vec<_> = versions.iter().map(|&(_, old, v, t)| (old, v, t)).collect();
+        self.keep_take_mark(new, &marked)?;
+        tx.commit()?;
+        let mut moved = Vec::new();
+        let mut lost = Vec::new();
+        if let Err(error) = self.move_records(new, versions, &mut moved, &mut lost) {
+            if !matches!(self.back_out_take(&moved), Ok(true)) {
+                self.take_unsettled = true;
+            }
+            return Err(error);
+        }
+        Ok((moved, lost))
+    }
+
+    /// Clears the mark of a take, inside the caller's SQLite transaction: the take reached the
+    /// file.
+    pub(crate) fn clear_take_mark(&self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM cairn_meta WHERE name = ?1", [TAKING])?;
+        Ok(())
+    }
+
     /// Moves each record of `versions` (`dev`, id, value, target) to its target, into `moved`;
     /// the `dev` of each another copy moved first goes into `lost`, and once all are tried the
     /// mark is written again without them, and they are capped, in a SQLite transaction of
@@ -253,7 +296,7 @@ impl Database {
     /// write or claim reaches the target, no other take draws it, and none moves the record
     /// from there while this file holds the id where it was. Returns whether every record went
     /// back; when one did not, the mark stays for the next opening.
-    pub(super) fn back_out_take(&self, moved: &[(DeviceId, u64, u64)]) -> Result<bool> {
+    pub(crate) fn back_out_take(&self, moved: &[(DeviceId, u64, u64)]) -> Result<bool> {
         let mut back = true;
         for &(id, version, target) in moved {
             back &= self

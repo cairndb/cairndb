@@ -284,9 +284,10 @@ fn snapshot_required_loads_the_snapshot_and_checks_what_follows() {
     assert_eq!(b.session, super::super::Session::Stopped);
 }
 
-/// A device that is not joining does not take a snapshot below what it holds.
+/// A device that is not joining and holds more of another id than the frontier takes the
+/// snapshot all the same (it is behind on some other id), and keeps what it holds beyond.
 #[test]
-fn a_snapshot_below_the_batch_vector_is_not_taken() {
+fn a_snapshot_below_the_batch_vector_of_another_id_is_taken() {
     let (world, _a, mut b) = two();
     b.processed.insert(A_ID, 2);
     b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
@@ -298,12 +299,15 @@ fn a_snapshot_below_the_batch_vector_is_not_taken() {
         &mut out,
     );
     assert!(
-        !out.iter()
-            .any(|action| matches!(action, Action::LoadSnapshot { .. }))
+        out.iter()
+            .any(|action| matches!(action, Action::LoadSnapshot { restart: true, .. }))
     );
-    assert!(b.notices.contains(&Notice::ForkSuspected {
-        device: world.fingerprint('C')
-    }));
+    b.snapshot_loaded(SNAPSHOT, &BTreeMap::from([(A_ID, 4)]), &mut Vec::new());
+    assert_eq!(
+        b.processed.get(&A_ID),
+        Some(&2),
+        "what it held beyond stays"
+    );
 }
 
 /// `snapshotRequired` with null: a current device makes a snapshot at what is stable, signs
@@ -990,11 +994,38 @@ fn a_conflict_naming_its_own_snapshot_is_a_put_whose_reply_was_lost() {
     assert_eq!(b.snapshots.current, Some(id));
 }
 
-/// A device that is not joining does not load a snapshot, since the core loads one only into
-/// an empty database: the app is told, and the snapshot is not fetched again.
+/// A device that is not joining starts again from the snapshot: it asks for the content with
+/// `restart`, and once it is taken in drops what it was handed and not sealed, to be handed it
+/// again (8.4, "Using one").
 #[test]
-fn a_device_not_joining_does_not_load_a_snapshot() {
+fn a_device_not_joining_starts_again_from_a_snapshot() {
     let (world, _a, mut b) = two();
+    b.unsealed.push_back(vec![vec![1, 2, 3]]);
+    b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
+    next(&mut b);
+    let mut out = Vec::new();
+    b.on_snapshot(
+        Some(header(&world, &b, 'C', SNAPSHOT).encode()),
+        0,
+        &mut out,
+    );
+    let restart = out.iter().find_map(|action| match action {
+        Action::LoadSnapshot { restart, .. } => Some(*restart),
+        _ => None,
+    });
+    assert_eq!(restart, Some(true));
+    b.snapshot_loaded(SNAPSHOT, &BTreeMap::from([(A_ID, 4)]), &mut Vec::new());
+    assert!(b.unsealed.is_empty(), "handed again");
+    assert_eq!(b.processed.get(&A_ID), Some(&1));
+    assert!(b.batches_allowed(0));
+}
+
+/// A joining device that ends joining while its content loads still loaded it as a joiner:
+/// what it was handed stays.
+#[test]
+fn a_load_asked_for_while_joining_is_not_a_start_again() {
+    let (world, _a, mut b) = two();
+    b.target = Some(BTreeMap::new());
     b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
     next(&mut b);
     let mut out = Vec::new();
@@ -1004,15 +1035,41 @@ fn a_device_not_joining_does_not_load_a_snapshot() {
         &mut out,
     );
     assert!(
-        !out.iter()
-            .any(|action| matches!(action, Action::LoadSnapshot { .. }))
+        out.iter()
+            .any(|action| matches!(action, Action::LoadSnapshot { restart, .. } if !*restart))
     );
-    assert!(b.notices.contains(&Notice::SnapshotNotTaken {
-        snapshot_id: SNAPSHOT,
-        reason: "notJoining",
-    }));
+    b.target = None;
+    b.unsealed.push_back(vec![vec![1, 2, 3]]);
+    b.snapshot_loaded(SNAPSHOT, &BTreeMap::from([(A_ID, 4)]), &mut Vec::new());
+    assert!(!b.unsealed.is_empty());
+}
+
+/// A device that sealed batches beyond the snapshot's frontier starts again from it too: the
+/// core makes those writes again under a new id (8.4, "Using one").
+#[test]
+fn a_device_that_sealed_beyond_the_frontier_starts_again() {
+    let (world, _a, mut b) = two();
+    let own = b.own_ids[0];
+    b.chains.insert(
+        own,
+        crate::batch::OwnChain {
+            number: 2,
+            last_write: 5,
+            ..crate::batch::OwnChain::new(own)
+        },
+    );
     b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
-    assert!(!b.snapshots.fetch_due, "not fetched again");
+    next(&mut b);
+    let mut out = Vec::new();
+    b.on_snapshot(
+        Some(header(&world, &b, 'C', SNAPSHOT).encode()),
+        0,
+        &mut out,
+    );
+    assert!(
+        out.iter()
+            .any(|action| matches!(action, Action::LoadSnapshot { restart, .. } if *restart))
+    );
 }
 
 /// A joining device gives the header's ids and the compaction option with the content to

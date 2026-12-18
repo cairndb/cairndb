@@ -2,7 +2,7 @@
 //! store or record is written to the database file before the next action, so before any
 //! message that depends on it is sent.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use cairndb_core::{
     Database, Entry, ErrorKind, Result, SnapshotLoad, SyncBatch, SyncChange, SyncMeta, SyncSent,
@@ -87,8 +87,7 @@ pub(super) enum Pending {
         address: [u8; 32],
         size: u64,
         keys: Vec<ContentKey>,
-        ids: BTreeSet<DeviceId>,
-        compacted: bool,
+        load: SnapshotLoad,
     },
     /// A blob deleted: nothing follows.
     Drop,
@@ -209,14 +208,21 @@ impl SyncHost {
                 keys,
                 ids,
                 compacted,
+                restart,
             } => {
+                let mut load = SnapshotLoad::default();
+                load.compacted = compacted;
+                load.ids = Some(ids);
+                load.restart = restart;
+                if restart {
+                    load.offset = super::host::take_offset()?;
+                }
                 let pending = Pending::Load {
                     snapshot_id,
                     address,
                     size,
                     keys,
-                    ids,
-                    compacted,
+                    load,
                 };
                 if !self.request_blob(sync_id, address, Blob::Get { size }, pending) {
                     events.push(not_loaded(sync_id, snapshot_id, false));
@@ -529,24 +535,13 @@ impl SyncHost {
                 address,
                 size,
                 keys,
-                ids,
-                compacted,
+                load,
             } => {
                 let bytes = match answer {
                     BlobAnswer::Bytes(bytes) => Some(bytes),
                     _ => None,
                 };
-                self.load_snapshot(
-                    db,
-                    sync_id,
-                    snapshot_id,
-                    bytes,
-                    address,
-                    size,
-                    &keys,
-                    ids,
-                    compacted,
-                )?
+                self.load_snapshot(db, sync_id, snapshot_id, bytes, address, size, &keys, &load)?
             }
         };
         self.handle(db, event, now)
@@ -554,7 +549,9 @@ impl SyncHost {
 
     /// Takes a snapshot's content in as the database's starting log (8.4, "Using one"): its
     /// size and address checked, opened with the first key that opens it, and given to the core
-    /// with the ids and the compaction setting the machine gave, exactly.
+    /// with the ids, the compaction setting and the restart the machine gave, exactly. After a
+    /// restart, the own writes not sealed are handed to the machine again: they were made
+    /// again on top of the content.
     #[allow(clippy::too_many_arguments)]
     fn load_snapshot(
         &mut self,
@@ -565,8 +562,7 @@ impl SyncHost {
         address: [u8; 32],
         size: u64,
         keys: &[ContentKey],
-        ids: BTreeSet<DeviceId>,
-        compacted: bool,
+        load: &SnapshotLoad,
     ) -> Result<Event<'static>> {
         let not_loaded = |refused| not_loaded(sync_id, snapshot_id, refused);
         let Some(bytes) = bytes else {
@@ -582,11 +578,13 @@ impl SyncHost {
         else {
             return Ok(not_loaded(false));
         };
-        let mut load = SnapshotLoad::default();
-        load.compacted = compacted;
-        load.ids = Some(ids);
-        match db.load_snapshot(&mut content.as_slice(), &load) {
+        match db.load_snapshot(&mut content.as_slice(), load) {
             Ok(_) => {
+                if load.restart {
+                    let core = db.device_id();
+                    let sealed = self.chains.get(&core).map_or(0, |chain| chain.last_write);
+                    self.handed.insert(core, sealed);
+                }
                 let version_vector = db.version_vector()?;
                 self.state.started_from = Some((snapshot_id, version_vector.clone()));
                 keep_state(db, &self.state)?;
