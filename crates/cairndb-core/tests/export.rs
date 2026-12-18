@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::io::Cursor as Bytes;
 use std::sync::Arc;
 
-use cairndb_core::{Database, ErrorKind, Location, Query, Schema, TestPlatform, Value};
+use cairndb_core::{
+    Database, ErrorKind, ExportOptions, Location, Query, Schema, TestPlatform, Value,
+};
 use serde_json::{Value as JsonValue, json};
 
 mod support;
@@ -166,6 +168,52 @@ fn export_then_import_gives_an_equal_database() {
     copy.check_derived_tables().unwrap();
     // Imported records are ordinary writes; local-only ones stay local.
     assert_eq!(copy.entries_since(&BTreeMap::new()).unwrap().len(), 1);
+}
+
+#[test]
+fn conflicts_are_exported_when_asked_and_ignored_by_an_import() {
+    let mut db = filled();
+    // A delete conflict on `r1` too: deleted here, updated on another device.
+    let mut other = open(4);
+    other
+        .apply(&db.entries_since(&BTreeMap::new()).unwrap())
+        .unwrap();
+    other
+        .update("items", "r1", &record(&json!({ "name": "Black tea" })))
+        .unwrap();
+    db.delete("items", "r1").unwrap();
+    db.apply(&other.entries_since(&db.version_vector().unwrap()).unwrap())
+        .unwrap();
+    let mut out = Vec::new();
+    let options = ExportOptions::default()
+        .with_collections(["items"])
+        .with_conflicts(true);
+    db.export_with(&options, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    // Same header and format: only the lines of records in conflict change.
+    assert!(text.starts_with(r#"{"cairndbExport":1,"collections":["items"]"#));
+    let line = |key: &str| -> JsonValue {
+        let found = text
+            .lines()
+            .skip(1)
+            .find(|l| l.contains(&format!(r#""key":"{key}""#)));
+        serde_json::from_str(found.unwrap()).unwrap()
+    };
+    // Values in their field's form, as `values` writes them (-0.0 as 0).
+    assert!(
+        text.contains(
+            r#""conflicts":{"delete":false,"fields":{"price":{"base":0,"versions":[4,5]}}},"key":"r2""#
+        ),
+        "{text}"
+    );
+    assert_eq!(line("r1")["conflicts"]["delete"], json!(true));
+    assert!(line("r3").get("conflicts").is_none());
+    // Without the option, no line has them; an import reads either alike.
+    let plain = export(&db, Some(&["items"]));
+    assert!(!plain.contains("conflicts"));
+    let mut copy = open(3);
+    import(&mut copy, &text).unwrap();
+    assert_eq!(export(&copy, Some(&["items"])), plain);
 }
 
 #[test]

@@ -1,0 +1,76 @@
+{
+  "id": "export-002",
+  "description": "An export with conflicts asked for: a field conflict with a base, one whose base is absent (null), a delete conflict, and a record not in conflict, which has no `conflicts`. Versions in write order; the header and format stay as without conflicts.",
+  "spec": [
+    "data-model.md#12-export-and-import",
+    "merge-rules.md#6-conflicts"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "items": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "n": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "receive": [
+        "86509da16df0c40e64ea762a601d4b43417801a00158206f3354219483a27412250f1d6d465f49e361cace6a4c0895f7e100cedb1fcef681871903e80001016272310182840201686b656570426f7468f93c00840301686b656570426f74686548656c6c6f",
+        "86509da16df0c40e64ea762a601d4b43417802a00158206f3354219483a27412250f1d6d465f49e361cace6a4c0895f7e100cedb1fcef681871903e80101016272320182840201686b656570426f7468f6840301686b656570426f74686443616c6d",
+        "86509da16df0c40e64ea762a601d4b43417803a00158206f3354219483a27412250f1d6d465f49e361cace6a4c0895f7e100cedb1fcef681871903e80201016272330182840201686b656570426f7468f6840301686b656570426f746864476f6e65",
+        "86509da16df0c40e64ea762a601d4b43417804a00158206f3354219483a27412250f1d6d465f49e361cace6a4c0895f7e100cedb1fcef681871903e80301016272340182840201686b656570426f7468f6840301686b656570426f7468655175696574",
+        "86500357eec96e9c319f1228144c5bf316bb01a1509da16df0c40e64ea762a601d4b434178040158206f3354219483a27412250f1d6d465f49e361cace6a4c0895f7e100cedb1fcef681871903e80402016272310181840301686b656570426f7468624869",
+        "86500357eec96e9c319f1228144c5bf316bb02a1509da16df0c40e64ea762a601d4b434178040158206f3354219483a27412250f1d6d465f49e361cace6a4c0895f7e100cedb1fcef681871903e80502016272320181840201686b656570426f7468f94000",
+        "86500357eec96e9c319f1228144c5bf316bb03a1509da16df0c40e64ea762a601d4b434178040158206f3354219483a27412250f1d6d465f49e361cace6a4c0895f7e100cedb1fcef681871903e80603016272330180",
+        "8650ff71c87363249754410f49cc12d588ba01a1509da16df0c40e64ea762a601d4b434178040158206f3354219483a27412250f1d6d465f49e361cace6a4c0895f7e100cedb1fcef681871903e80402016272310181840301686b656570426f746863486579",
+        "8650ff71c87363249754410f49cc12d588ba02a1509da16df0c40e64ea762a601d4b434178040158206f3354219483a27412250f1d6d465f49e361cace6a4c0895f7e100cedb1fcef681871903e80502016272320181840201686b656570426f7468f94200",
+        "8650ff71c87363249754410f49cc12d588ba03a1509da16df0c40e64ea762a601d4b434178040158206f3354219483a27412250f1d6d465f49e361cace6a4c0895f7e100cedb1fcef681871903e80602016272330181840301686b656570426f7468644b657074"
+      ],
+      "note": "device 9d.. inserts r1 to r4; devices 03.. and ff.. each change r1 and r2 without seeing the other; 03.. deletes r3, which ff.. changes",
+      "expect": {
+        "applied": 10,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "export": {
+        "conflicts": true
+      },
+      "expect": [
+        "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+        "{\"collection\":\"items\",\"conflicts\":{\"delete\":false,\"fields\":{\"name\":{\"base\":\"Hello\",\"versions\":[\"Hi\",\"Hey\"]}}},\"key\":\"r1\",\"values\":{\"n\":1,\"name\":\"Hey\"}}",
+        "{\"collection\":\"items\",\"conflicts\":{\"delete\":false,\"fields\":{\"n\":{\"base\":null,\"versions\":[2,3]}}},\"key\":\"r2\",\"values\":{\"n\":3,\"name\":\"Calm\"}}",
+        "{\"collection\":\"items\",\"conflicts\":{\"delete\":true,\"fields\":{}},\"key\":\"r3\",\"values\":{\"name\":\"Kept\"}}",
+        "{\"collection\":\"items\",\"key\":\"r4\",\"values\":{\"name\":\"Quiet\"}}"
+      ]
+    },
+    {
+      "export": {},
+      "note": "without conflicts: the same records, no `conflicts`",
+      "expect": [
+        "{\"cairndbExport\":1,\"collections\":[\"items\"],\"database\":\"test\",\"schemaVersion\":1}",
+        "{\"collection\":\"items\",\"key\":\"r1\",\"values\":{\"n\":1,\"name\":\"Hey\"}}",
+        "{\"collection\":\"items\",\"key\":\"r2\",\"values\":{\"n\":3,\"name\":\"Calm\"}}",
+        "{\"collection\":\"items\",\"key\":\"r3\",\"values\":{\"name\":\"Kept\"}}",
+        "{\"collection\":\"items\",\"key\":\"r4\",\"values\":{\"name\":\"Quiet\"}}"
+      ]
+    }
+  ]
+}

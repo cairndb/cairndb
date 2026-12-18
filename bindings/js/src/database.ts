@@ -337,7 +337,8 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   /**
    * Writes the records of the database, or of the chosen collections, as JSON Lines
    * (`spec/data-model.md` section 12): UTF-8 text, a header line, then one line per record with
-   * its current values. Local-only collections are included. In browsers the text comes in
+   * its current values (and, with `conflicts: true`, its open conflicts). Local-only collections
+   * are included. In browsers the text comes in
    * chunks as the database writes it; in Node the export is made in full first, then read from
    * the stream, so it needs memory for the whole text.
    *
@@ -349,7 +350,10 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
    */
   export(options: ExportOptions = {}): ReadableStream<Uint8Array> {
     const collections = options.collections ? [...options.collections] : undefined;
-    return this.#exports.start((stream) => this.#request({ op: "export", collections, stream }));
+    const conflicts = options.conflicts === true;
+    return this.#exports.start((stream) =>
+      this.#request({ op: "export", collections, conflicts, stream }),
+    );
   }
 
   /**

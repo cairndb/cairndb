@@ -32,7 +32,11 @@ export interface WasmDb {
   setTestTime(time: number): void;
   checkDerivedTables(): void;
   retryMigrations(): void;
-  export(collections: string[] | undefined, sink: (chunk: Uint8Array) => void): number;
+  export(
+    collections: string[] | undefined,
+    conflicts: boolean,
+    sink: (chunk: Uint8Array) => void,
+  ): number;
   import(chunks: Uint8Array[]): number;
   deleteDatabase(): void;
   close(): void;
@@ -49,6 +53,8 @@ export interface WasmOpenConfig {
   migrations?: Record<string, MigrationFunction> | undefined;
   /** The custom merge rules, in place before the database computes anything while it opens. */
   rules?: Record<string, RuleFunction> | undefined;
+  /** Gives the key of a record inserted without one, in place of a new UUIDv7. */
+  keyGenerator?: ((collection: string) => string) | undefined;
   functionsBuild?: string | undefined;
   development?: boolean | undefined;
   batchWrites?: number | undefined;
@@ -98,6 +104,15 @@ interface Owner {
   subscription: number;
 }
 
+/** A request or a close made while a request runs: from a key generator or a merge rule. */
+function reentered(): ErrorData {
+  return {
+    code: "notSupported",
+    message:
+      "the database was used from inside a function it runs (a key generator or a merge rule); those functions must not use the database",
+  };
+}
+
 function noDatabase(): ErrorData {
   return {
     code: "invalidValue",
@@ -118,6 +133,8 @@ export class Engine {
   readonly #sessions = new Set<string>();
   /** Set once the database was deleted, or deleting it failed: every later request fails. */
   #gone: ErrorData | undefined;
+  /** Set while a request runs: the functions it calls (key generators, rules) may not re-enter. */
+  #busy = false;
   /** The query options the database has now: those of the last read. */
   #queryOptions: QueryOptions = { requireIndex: false, development: false };
 
@@ -147,10 +164,13 @@ export class Engine {
    * emitted before it returns. Throws an {@link ErrorData} on failure.
    */
   handle(session: string, request: Request): unknown {
+    if (this.#busy) throw reentered();
+    this.#busy = true;
     this.#sessions.add(session);
     try {
       return this.#run(session, request);
     } finally {
+      this.#busy = false;
       this.#deliver(session);
     }
   }
@@ -166,8 +186,12 @@ export class Engine {
     }
   }
 
-  /** Closes the database. */
+  /**
+   * Closes the database. Refused, changing nothing, while a request runs: the wasm database it
+   * would free is in use.
+   */
   close(): void {
+    if (this.#busy) throw reentered();
     const db = this.#db;
     this.#db = undefined;
     this.#owners.clear();
@@ -257,7 +281,7 @@ export class Engine {
         db.retryMigrations();
         return undefined;
       case "export":
-        return db.export(request.collections, (chunk) =>
+        return db.export(request.collections, request.conflicts ?? false, (chunk) =>
           this.#emit(session, { type: "exportChunk", stream: request.stream, chunk }),
         );
       case "import":

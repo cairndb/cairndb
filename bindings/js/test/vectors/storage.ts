@@ -203,7 +203,8 @@ async function receiveStep(api: StorageApi, db: object, step: Obj, at: string) {
 async function exportStep(db: object, step: Obj, at: string) {
   const collections = (step.export as Obj).collections as string[] | undefined;
   // biome-ignore lint/suspicious/noExplicitAny: the database's collections are dynamic here
-  const stream = (db as any).export(collections ? { collections } : {});
+  const conflicts = (step.export as Obj).conflicts === true;
+  const stream = (db as any).export({ ...(collections ? { collections } : {}), conflicts });
   const text = await new Response(stream).text();
   const want = (step.expect as string[]).map((line) => `${line}\n`).join("");
   if (text !== want) fail(`${at}: the export differs\n got: ${text}\nwant: ${want}`);

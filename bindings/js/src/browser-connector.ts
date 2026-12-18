@@ -4,7 +4,7 @@
  * forward to it. With `thread: "main"`, a database in memory runs in the page itself instead.
  */
 
-import { functionsAsUrls, loadFunctions } from "./app-functions.ts";
+import { functionsAsUrls, loadFunctions, loadKeyGenerator } from "./app-functions.ts";
 import { openTimedOut, withDeadline } from "./deadline.ts";
 import { answerWay, type EncryptionParts, type WayRequest } from "./encryption-data.ts";
 import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
@@ -25,11 +25,15 @@ import type { FromWorker, WorkerLocation } from "./worker-messages.ts";
 /** Opens databases in a dedicated Worker per database, or in the page (`thread: "main"`). */
 export const browserConnector: Connector = {
   async connect(options: ConnectOptions): Promise<Connection> {
-    const { rules, migrations, encryption, ...rest } = options;
+    const { rules, migrations, keyGenerator, encryption, ...rest } = options;
     refuseFileStorage(rest.storage);
     if (options.thread === "main") return openInPage(options);
     // A relative URL is the page's, not the Worker's.
-    const addresses = functionsAsUrls({ rules, migrations }, "In a Worker", location.href);
+    const addresses = functionsAsUrls(
+      { rules, migrations, keyGenerator },
+      "In a Worker",
+      location.href,
+    );
     return connectWorker(
       workerPort(options.workerUrl, `cairndb:${String(options.name)}`),
       {
@@ -155,6 +159,7 @@ async function openInPage(options: ConnectOptions): Promise<Connection> {
       relative(options.migrations),
       "migrations",
     );
+    const keyGenerator = await loadKeyGenerator(relative(options.keyGenerator));
     return localConnection(
       (emit) =>
         new Engine(
@@ -165,6 +170,7 @@ async function openInPage(options: ConnectOptions): Promise<Connection> {
             development: options.development,
             rules,
             migrations,
+            keyGenerator,
             functionsBuild: options.functionsBuild,
             batchWrites: options.batchWrites,
             statementCache: options.statementCache,

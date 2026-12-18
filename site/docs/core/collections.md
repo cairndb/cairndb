@@ -16,7 +16,7 @@ The examples on this page use this database:
 ```ts file=samples/run/writes.ts region=insert
 ```
 
-`insert` stores a new record and returns its **key**. Give the key yourself when your app has a natural one, or leave it out and CairnDB makes a unique one (a UUIDv7, which starts with the time, so records made close together sort close together).
+`insert` stores a new record and returns its **key**. Give the key yourself when your app has a natural one, or leave it out and CairnDB makes a unique one (a UUIDv7, which starts with the time, so records made close together sort close together). To make keys your own way, give `keyGenerator` when you open the database (see [Database options](database.md#options)).
 
 A field you leave out gets the `default` of its [schema](schema.md), if it has one. So does a field you give as `null`, except a counter or a set: `null` for those fails with [`invalidValue`](../generated/errors.md#invalid-value). Inserting a key that already exists fails with [`exists`](../generated/errors.md#exists). Leaving out a `required` field that has no `default` fails with [`required`](../generated/errors.md#required).
 

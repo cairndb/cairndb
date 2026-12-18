@@ -49,7 +49,7 @@
  * (`kind: "changeFiles"`), for a database no tab has open.
  */
 
-import { loadFunctions } from "./app-functions.ts";
+import { type KeyGenerator, loadFunctions, loadKeyGenerator } from "./app-functions.ts";
 import { DEFAULT_LEADER_WAIT, requestTimedOut } from "./deadline.ts";
 import type { EncryptionData, EncryptionWire } from "./encryption-data.ts";
 import { type Ask, unlockExisting, waysForNew, waysForOpen } from "./encryption-unlock.ts";
@@ -105,6 +105,8 @@ function installOpfs(place: PlaceOptions, name: string): Promise<number> {
 let options: (ToWorker & { kind: "init" })["options"];
 let wasm: WasmModule;
 let rules: Record<string, RuleFunction> | undefined;
+/** The app's `keyGenerator`, imported from its module. */
+let keyGenerator: KeyGenerator | undefined;
 let migrations: Record<string, MigrationFunction> | undefined;
 let channel: BroadcastChannel | undefined;
 let engine: Engine | undefined;
@@ -689,6 +691,7 @@ async function lead(): Promise<void> {
       development: options.development,
       rules,
       migrations,
+      keyGenerator,
       functionsBuild: options.functionsBuild,
       batchWrites: options.batchWrites,
       statementCache: options.statementCache,
@@ -751,6 +754,7 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
   wasm.checkDatabaseName(options.name);
   rules = await loadFunctions<RuleFunction>(options.rules, "rules");
   migrations = await loadFunctions<MigrationFunction>(options.migrations, "migrations");
+  keyGenerator = await loadKeyGenerator(options.keyGenerator);
   if (options.storage === "memory") {
     await lead();
     return;

@@ -57,8 +57,8 @@ impl FileChange {
     }
 
     /// The lock file of the database file at `path`: `<name>-lock`, which
-    /// [`Platform::lock_file`] locks while the database's files are created, repaired or
-    /// swapped.
+    /// [`Platform::lock_file`] locks while the database is open, deleted, or its files are
+    /// created, repaired or swapped.
     #[must_use]
     pub fn lock_file(path: &Path) -> PathBuf {
         suffixed(path, "-lock")
@@ -114,29 +114,14 @@ impl FileChange {
 }
 
 /// Takes the database's [lock](FileChange::lock_file) for an open of the database file at
-/// `path`, when the open needs it: always through a file layer (encryption creates and repairs
-/// its key file under it), and otherwise only when a change of the files left a marker or a
-/// copy beside it, so a plain database with none gets no lock file. `None` on a platform that
-/// keeps no encrypted database, or when no lock is needed.
+/// `path`, which the open keeps for as long as the database is open (`spec/encryption.md`
+/// section 5.6). `None` on a platform that has no such lock, unless the open goes through a
+/// file layer (encryption creates and repairs its key file under the lock), which then fails.
 pub(super) fn lock_for_open(
     path: &Path,
     platform: &dyn Platform,
     layer: bool,
 ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
-    let pending = || -> Result<bool> {
-        for suffix in [".swap", ".next", ".next-key"] {
-            match platform.file_exists(&suffixed(path, suffix)) {
-                Ok(true) => return Ok(true),
-                Ok(false) => {}
-                Err(e) if e.kind() == ErrorKind::NotSupported => return Ok(false),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(false)
-    };
-    if !layer && !pending()? {
-        return Ok(None);
-    }
     match platform.lock_file(&FileChange::lock_file(path)) {
         Ok(guard) => Ok(Some(guard)),
         Err(e) if e.kind() == ErrorKind::NotSupported && !layer => Ok(None),

@@ -18,12 +18,41 @@ use crate::encoding::json::{Json, base64, base64_decode};
 use crate::encoding::typed::column_to_value;
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::log::LogLevel;
+use crate::merge::conflicts::Conflicts;
 use crate::schema::{FieldType, ItemType};
 use crate::storage;
 use crate::value::Value;
 
 /// The version of the export format this core writes and the newest it reads.
 pub const EXPORT_FORMAT: i64 = 1;
+
+/// How an export is written ([`Database::export_with`]). Build it with
+/// [`ExportOptions::default`] and the `with_*` methods.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExportOptions {
+    /// The collections to export, or every collection if `None`.
+    pub collections: Option<Vec<String>>,
+    /// Adds each record's open conflicts to its line: every field in conflict with its base and
+    /// its versions' values, and whether the record has a delete conflict. Off by default.
+    pub conflicts: bool,
+}
+
+impl ExportOptions {
+    /// Sets the collections to export.
+    #[must_use]
+    pub fn with_collections<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+        self.collections = Some(names.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Sets whether each record's open conflicts are written.
+    #[must_use]
+    pub fn with_conflicts(mut self, on: bool) -> Self {
+        self.conflicts = on;
+        self
+    }
+}
 
 /// What an import stored.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -62,6 +91,28 @@ fn to_json(value: &Value) -> Json {
     }
 }
 
+/// A record's open conflicts as an export writes them: `fields`, each field in conflict by its
+/// path with its `base` and its `versions`' values in write order (an absent value as `null`),
+/// and `delete`, `true` when the record has a delete conflict.
+fn conflicts_json(conflicts: &Conflicts) -> Json {
+    let fields = conflicts
+        .fields
+        .iter()
+        .map(|(path, conflict)| {
+            let versions = conflict.versions.iter().map(|v| to_json(&v.value));
+            let field = BTreeMap::from([
+                ("base".to_owned(), to_json(&conflict.base)),
+                ("versions".to_owned(), Json::Array(versions.collect())),
+            ]);
+            (path.clone(), Json::Object(field))
+        })
+        .collect();
+    Json::Object(BTreeMap::from([
+        ("fields".to_owned(), Json::Object(fields)),
+        ("delete".to_owned(), Json::Bool(conflicts.delete.is_some())),
+    ]))
+}
+
 /// Puts `value` at a dotted `path` in nested JSON objects.
 fn place(values: &mut BTreeMap<String, Json>, path: &str, value: Json) {
     match path.split_once('.') {
@@ -84,13 +135,35 @@ impl Database {
     /// lines (`spec/data-model.md` section 12). Returns how many records it wrote.
     ///
     /// The export holds each record's current values: a field in conflict gives the value it
-    /// shows. It does not hold history, conflicts or the change log.
+    /// shows. It does not hold history, conflicts or the change log; [`Database::export_with`]
+    /// adds conflicts.
     ///
     /// # Errors
     ///
     /// `invalidValue` if a collection does not exist; `storage` if SQLite fails or `out`
     /// cannot be written.
     pub fn export(&self, collections: Option<&[&str]>, out: &mut dyn Write) -> Result<u64> {
+        let options = ExportOptions {
+            collections: collections.map(|list| list.iter().map(|&n| n.to_owned()).collect()),
+            ..ExportOptions::default()
+        };
+        self.export_with(&options, out)
+    }
+
+    /// Writes an export as [`Database::export`] does, as `options` say: with
+    /// [`ExportOptions::conflicts`], each record in conflict gets its conflicts too. The format
+    /// is the same, so any version that reads exports reads it, and an import ignores the
+    /// conflicts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::export`].
+    pub fn export_with(&self, options: &ExportOptions, out: &mut dyn Write) -> Result<u64> {
+        let collections: Option<Vec<&str>> = options
+            .collections
+            .as_ref()
+            .map(|list| list.iter().map(String::as_str).collect());
+        let collections = collections.as_deref();
         let schema = self.chain.schema(self.version);
         let mut names: Vec<&str> = match collections {
             None => schema.collections.keys().map(String::as_str).collect(),
@@ -120,7 +193,7 @@ impl Database {
         writeln!(out, "{}", header.to_canonical()).map_err(|e| write_error(&e))?;
         let mut count = 0;
         for view in &views {
-            count += self.export_collection(view, out)?;
+            count += self.export_collection(view, options.conflicts, out)?;
         }
         out.flush().map_err(|e| write_error(&e))?;
         self.log(LogLevel::Info, "exported", |_| {
@@ -129,9 +202,14 @@ impl Database {
         Ok(count)
     }
 
-    fn export_collection(&self, view: &View<'_>, out: &mut dyn Write) -> Result<u64> {
+    fn export_collection(
+        &self,
+        view: &View<'_>,
+        conflicts: bool,
+        out: &mut dyn Write,
+    ) -> Result<u64> {
         let fields: Vec<_> = view.value_fields().collect();
-        let mut sql = String::from("SELECT key");
+        let mut sql = String::from("SELECT key, conflict");
         for (_, id, _) in &fields {
             sql.push_str(", ");
             sql.push_str(&storage::column(*id));
@@ -144,18 +222,26 @@ impl Database {
         let mut count = 0;
         while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;
+            let in_conflict: bool = row.get(1)?;
             let mut values = BTreeMap::new();
             for (i, (path, _, def)) in fields.iter().enumerate() {
-                let column: SqlValue = row.get(i + 1)?;
+                let column: SqlValue = row.get(i + 2)?;
                 if let Some(value) = column_to_value(&column, def) {
                     place(&mut values, path, to_json(&value));
                 }
             }
-            let line = Json::Object(BTreeMap::from([
+            let mut line = BTreeMap::from([
                 ("collection".to_owned(), Json::Str(view.name.to_owned())),
-                ("key".to_owned(), Json::Str(key)),
                 ("values".to_owned(), Json::Object(values)),
-            ]));
+            ]);
+            if conflicts
+                && in_conflict
+                && let Some(conflicts) = self.conflicts(view.name, &key)?
+            {
+                line.insert("conflicts".to_owned(), conflicts_json(&conflicts));
+            }
+            line.insert("key".to_owned(), Json::Str(key));
+            let line = Json::Object(line);
             writeln!(out, "{}", line.to_canonical()).map_err(|e| write_error(&e))?;
             count += 1;
         }

@@ -668,8 +668,8 @@ fn a_change_of_files_stopped_after_its_marker_is_finished_at_the_next_open() {
     std::fs::write(dir.file("b.db.old"), b"the app's backup").unwrap();
     open(&dir, "b.db", None, &log).unwrap().close().unwrap();
     assert!(dir.file("b.db.old").exists());
-    // A plain database with nothing to finish gets no lock file.
-    assert!(!dir.file("b.db-lock").exists());
+    // A plain database has its lock file too (ADR 0013).
+    assert!(dir.file("b.db-lock").exists());
     // A change would rename over it: refused, nothing changed.
     let platform = platform(&dir, &log);
     let e = encrypt_database_file(&dir.file("b.db"), &platform, &app_key(1)).unwrap_err();

@@ -8,7 +8,7 @@ use rusqlite::{OptionalExtension, params};
 use super::Transaction;
 use super::append::Change;
 use super::flatten::{Flat, flatten, flatten_one};
-use super::keys::uuid_v7;
+use super::keys::new_key;
 use crate::database::{Database, View};
 use crate::encoding::cbor::Encoder;
 use crate::encoding::typed::{
@@ -211,14 +211,15 @@ impl Transaction<'_> {
     /// Inserts a record and returns its key.
     ///
     /// `record` holds values in the record's shape, nested objects as [`Value::Object`]. If it
-    /// leaves out the primary key, the key is a new `UUIDv7`. Fields left out get their default;
+    /// leaves out the primary key, the key is the app's key generator's, or a new `UUIDv7`,
+    /// checked as a key given. Fields left out get their default;
     /// counters start at their value (an addition from zero); sets hold their values.
     ///
     /// # Errors
     ///
     /// - `invalidValue` if a value does not fit its field (a counter's starting amount that
-    ///   does not fit 64 bits included), a field is unknown, the key is not a valid key, or
-    ///   there is no such collection;
+    ///   does not fit 64 bits included), a field is unknown, the key is not a valid key, the
+    ///   key generator fails, or there is no such collection;
     /// - `exists` if a live record has the key;
     /// - `required` if a required field gets no value.
     pub(crate) fn insert_unguarded(
@@ -231,7 +232,7 @@ impl Transaction<'_> {
         let mut flat = Flat::new();
         flatten(&view, "", record, &mut flat)?;
         let key = match flat.remove(&view.def.primary_key) {
-            None | Some(Value::Null) => uuid_v7(db)?,
+            None | Some(Value::Null) => new_key(db, collection)?,
             Some(Value::String(key)) => key.clone(),
             Some(_) => return err(ErrorKind::InvalidValue, "the primary key must be a string"),
         };

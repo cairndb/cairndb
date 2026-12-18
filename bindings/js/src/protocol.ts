@@ -65,7 +65,12 @@ export type Request =
   | { op: "explain"; collection: string; query: string; read: ReadKind }
   | { op: "retryMigrations" }
   /** Sends the export's text as `exportChunk` events of stream `stream`; answers the count. */
-  | { op: "export"; collections?: string[] | undefined; stream: number }
+  | {
+      op: "export";
+      collections?: string[] | undefined;
+      conflicts?: boolean | undefined;
+      stream: number;
+    }
   /** Reads an export's UTF-8 text, given in order; answers the number of records. */
   | { op: "import"; chunks: Uint8Array[] }
   /**
@@ -260,6 +265,8 @@ export interface ConnectOptions extends PlaceOptions {
   rules?: unknown;
   /** Custom migration functions: an object of functions (Node), or a module URL. */
   migrations?: unknown;
+  /** The function giving new keys: a function (Node), or a module URL. */
+  keyGenerator?: unknown;
   functionsBuild?: string | undefined;
   /** The engine's log entries, up to `level`; without it, none are made. */
   log?: { level: LogLevel; recordData: boolean } | undefined;

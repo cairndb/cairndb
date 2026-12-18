@@ -23,7 +23,8 @@ use serde_json::Value as JsonValue;
 use wasm_bindgen::prelude::*;
 
 use crate::callbacks::{
-    CallLog, MIGRATIONS, NOTIFY, RULES, call_migration, call_rule, logger, notify, progress_event,
+    CallLog, KEY_GENERATORS, MIGRATIONS, NOTIFY, RULES, call_key_generator, call_migration,
+    call_rule, logger, notify, progress_event,
 };
 use crate::convert::string;
 use crate::convert::whole;
@@ -58,12 +59,14 @@ pub(crate) enum DatabasePlatform {
 pub(crate) fn forget(id: u32) {
     RULES.with(|rules| rules.borrow_mut().retain(|(db, _), _| *db != id));
     MIGRATIONS.with(|m| m.borrow_mut().retain(|(db, _), _| *db != id));
+    KEY_GENERATORS.with(|k| k.borrow_mut().remove(&id));
     NOTIFY.with(|n| n.borrow_mut().remove(&id));
     SLOW.with(|s| s.borrow_mut().retain(|(db, _)| *db != id));
 }
 
 /// The options of opening: the custom migration functions and merge rules (`migrations` and
-/// `rules`, objects of functions by name), `functionsBuild`, `development`, `batchWrites`,
+/// `rules`, objects of functions by name), `keyGenerator` (a function), `functionsBuild`,
+/// `development`, `batchWrites`,
 /// `statementCache`, the SQLite settings (`durability`, `checkpoint`, `cacheSize`,
 /// `pageSize`), and progress through `notify`.
 pub(crate) fn open_options(id: u32, config: &JsValue) -> Result<OpenOptions, Error> {
@@ -109,6 +112,14 @@ pub(crate) fn open_options(id: u32, config: &JsValue) -> Result<OpenOptions, Err
         .with_progress_handler(Box::new(move |progress: &MigrationProgress| {
             notify(id, &progress_event(progress));
         }));
+    let given = get(config, "keyGenerator");
+    if !given.is_undefined() && !given.is_null() {
+        let function: Function = given
+            .dyn_into()
+            .map_err(|_| invalid("`keyGenerator` is not a function"))?;
+        KEY_GENERATORS.with(|k| k.borrow_mut().insert(id, function));
+        options = options.with_key_generator(move |collection| call_key_generator(id, collection));
+    }
     // Left out, the core's own defaults stay.
     if let Some(writes) = whole_number(config, "batchWrites", 1)? {
         options = options.with_batch_writes(writes);
@@ -251,7 +262,7 @@ impl WasmDatabase {
     /// Opens or creates a database.
     ///
     /// `config` is `{ name, schemas, path?, recordPath?, test?, migrations?, rules?,
-    /// functionsBuild?, development?, log?, notify? }`:
+    /// keyGenerator?, functionsBuild?, development?, log?, notify? }`:
     ///
     /// - `name`: the database name;
     /// - `schemas`: the app's schema versions, oldest first, as JSON text;
@@ -263,6 +274,8 @@ impl WasmDatabase {
     ///   section 3.4). Their examples run while opening;
     /// - `rules`: the custom merge rules by name, synchronous (`spec/merge-rules.md` section
     ///   5.6), in place before the database computes anything while it opens;
+    /// - `keyGenerator`: a synchronous function given a collection's name, returning the key of
+    ///   a record inserted there without one (`spec/data-model.md` section 5);
     /// - `functionsBuild`: the app's functions build (section 4.4);
     /// - `development`: development mode, in which a failed migration fails the move;
     /// - `encryption`: encryption at rest, in the encryption build (the `encryption` module);

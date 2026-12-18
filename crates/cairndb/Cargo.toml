@@ -31,6 +31,9 @@ zeroize = { workspace = true, optional = true }
 # from the app's platform.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 getrandom.workspace = true
+# The core's SQLite again, for the lock `SystemPlatform` takes on a database's lock file
+# (ADR 0013).
+rusqlite.workspace = true
 
 # The benchmarks: CairnDB beside plain SQLite doing the same work, and the slow spots
 # (benches/README.md). Plain SQLite is the same bundled build the core uses.

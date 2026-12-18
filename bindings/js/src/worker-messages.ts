@@ -28,9 +28,10 @@ export type WorkerLocation = Omit<DeleteOptions, "log"> & { log?: LogSettings | 
 export type ToWorker =
   | {
       kind: "init";
-      options: Omit<ConnectOptions, "rules" | "migrations" | "encryption"> & {
+      options: Omit<ConnectOptions, "rules" | "migrations" | "keyGenerator" | "encryption"> & {
         rules?: string | undefined;
         migrations?: string | undefined;
+        keyGenerator?: string | undefined;
         encryption?: EncryptionData | undefined;
       };
     }

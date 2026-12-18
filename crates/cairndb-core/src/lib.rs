@@ -53,7 +53,7 @@ pub use database::{
     Checkpoint, Database, Durability, FileChange, FileLayer, LayerSettings, Location, OpenOptions,
 };
 pub use error::{Error, ErrorKind, Result};
-pub use export::{EXPORT_FORMAT, ImportReport};
+pub use export::{EXPORT_FORMAT, ExportOptions, ImportReport};
 pub use live::{LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate};
 pub use log::{LogCallback, LogEntry, LogLevel, Logger};
 pub use merge::WriteId;
@@ -88,7 +88,7 @@ pub use serde_json;
 #[cfg(any(test, feature = "test-platform"))]
 pub use test_platform::TestPlatform;
 pub use value::{Decimal, Record, Value};
-pub use write::Transaction;
+pub use write::{KeyGenerator, Transaction};
 
 /// The version of this crate, shared by every CairnDB crate and package.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

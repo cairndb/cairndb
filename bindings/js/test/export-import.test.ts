@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createDatabase, ExistsError, FormatTooNewError, InvalidValueError } from "../src/node.ts";
+import { createTestDatabase, sync } from "../src/testing-node.ts";
 import { exportText, shop } from "./shop.ts";
 import { wasmMissing } from "./wasm-available.ts";
 
@@ -80,6 +81,35 @@ describe("export and import", { skip }, () => {
     assert.deepEqual(await fromIterable.import(pieces()), { records: 3000 });
     assert.equal(await exportText(fromIterable.export()), exported);
     for (const d of [db, fromStream, fromIterable]) await d.close();
+  });
+
+  test("`conflicts: true` adds each record's conflicts, which an import ignores", async () => {
+    const notes = {
+      notes: {
+        schema: { primaryKey: "id", fields: { id: { type: "string" }, text: { type: "string" } } },
+      },
+    } as const;
+    const a = await createTestDatabase({ device: "A", collections: notes });
+    const b = await createTestDatabase({ device: "B", collections: notes });
+    await a.collections.notes.insert({ id: "n1", text: "Hello" });
+    await a.collections.notes.insert({ id: "n2", text: "Calm" });
+    await sync(a, b);
+    await a.collections.notes.update("n1", { text: "Hi" });
+    await b.collections.notes.update("n1", { text: "Hey" });
+    await sync(a, b);
+    const text = await exportText(a.export({ conflicts: true }));
+    const [header, first, second] = text.split("\n").map((line) => line && JSON.parse(line));
+    assert.equal(header.cairndbExport, 1);
+    assert.equal(first.key, "n1");
+    assert.equal(first.conflicts.delete, false);
+    assert.equal(first.conflicts.fields.text.base, "Hello");
+    assert.deepEqual([...first.conflicts.fields.text.versions].sort(), ["Hey", "Hi"]);
+    assert.equal(second.conflicts, undefined);
+    assert.doesNotMatch(await exportText(a.export()), /conflicts/);
+    const copy = await createTestDatabase({ device: "C", collections: notes });
+    assert.deepEqual(await copy.import(text), { records: 2 });
+    assert.equal((await copy.collections.notes.get("n1"))?.inConflict, false);
+    for (const db of [a, b, copy]) await db.close();
   });
 
   test("a failing import names the line and stores nothing", async () => {

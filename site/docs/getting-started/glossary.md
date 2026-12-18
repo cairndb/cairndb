@@ -108,6 +108,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Upsert.** A write that inserts a record, or changes the fields it gives if a record with that key exists.
 
+**UUIDv7.** The key CairnDB makes for a record inserted without one: 36 characters, starting with the time, the rest random, so records made close together sort close together.
+
 **Version.** In a conflict, one of the competing values, with the device that wrote it and when. In a schema, see *schema version*.
 
 **Worker.** A browser thread apart from the page, where CairnDB runs the database so the page stays responsive.

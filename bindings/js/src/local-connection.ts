@@ -5,6 +5,7 @@
  */
 
 import type { Engine } from "./engine.ts";
+import { isErrorData } from "./errors.ts";
 import type { Connection, EngineEvent, Request } from "./protocol.ts";
 
 /** What a connection in this thread does besides running requests. */
@@ -55,11 +56,19 @@ export function localConnection(
     async close() {
       if (closed) return;
       closed = true;
+      // A later microtask, as requests: a key generator or a rule that closes the database
+      // closes it once the request that called it is done.
+      await Promise.resolve();
+      // Released only once the wasm database is gone: while it lives, it holds the files. The
+      // core's own error comes after it was dropped; any other (the wasm database still in use)
+      // leaves it holding them.
       try {
         engine.close();
-      } finally {
-        hooks.release();
+      } catch (error) {
+        if (isErrorData(error)) hooks.release();
+        throw error;
       }
+      hooks.release();
     },
   };
 }

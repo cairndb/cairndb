@@ -39,3 +39,16 @@ What the platforms offer:
 - **`node:sqlite` now.** It works on Node 22.18 (tested: a second connection's `BEGIN EXCLUSIVE` fails with "database is locked", and no journal file is made), but every app would print an experimental warning, and the API may still change. Not chosen until it is stable.
 - **A native add-on for Node.** One more binary per system and architecture to build, sign and test, for one lock. Not chosen.
 - **Native programs keep `flock` and Node takes SQLite's lock.** They would exclude each other on Windows only. Not chosen.
+
+## Amendments
+
+### 2026-12-17: no exclusive locking mode for the lock file, and a short wait
+
+Native programs now take this lock. Two details of decision 1 changed when they did:
+
+- **No exclusive locking mode.** In exclusive locking mode, a connection whose `BEGIN EXCLUSIVE` fails keeps the shared lock it took on the way, so two connections that try at the same moment can both fail. Without it, the transaction alone holds SQLite's exclusive lock for as long as it is not ended, which is the same lock. The lock file is opened with no journal (`PRAGMA journal_mode = OFF`), so nothing is made beside it.
+- **A wait of at most 50 milliseconds.** With no wait, two connections that take the lock at once can still both fail. With a short wait, SQLite fails at once the one that would otherwise wait for the other forever; it lets go, and the other gets the lock. A lock held elsewhere fails the open after the wait.
+
+A program that takes the lock as decision 1 first said (exclusive locking mode, then `BEGIN EXCLUSIVE`) still excludes and is excluded by one that takes it this way: both hold SQLite's exclusive lock on the same file.
+
+Earlier native versions locked `<path>-lock` with the standard library's file lock, and only for an encrypted database or while files of an interrupted change of encryption (`.swap`, `.next`, `.next-key`) were there. On Linux, and possibly other Unix systems, that lock and SQLite's do not exclude each other; on macOS and the BSDs, which keep both kinds in one list of locks, they do. Where they do not, while one machine runs an earlier and a later version of an app at once, both may create or repair a key file, or finish or clean up an interrupted change of encryption, at the same time. Once a database is open, SQLite's lock on its main file still excludes the other. The release that brings this change says so in its changelog.

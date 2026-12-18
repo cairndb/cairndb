@@ -95,15 +95,20 @@ pub struct Database {
     pub(crate) local: LocalDevice,
     /// How durable a commit is, as the app opened it.
     pub(crate) durability: Durability,
+    /// The app's function giving the key of a record inserted without one.
+    pub(crate) key_generator: Option<Box<crate::write::KeyGenerator>>,
     /// How many local edits took the shortcut of `spec/storage.md` section 9.1, for tests.
     #[cfg(test)]
     pub(crate) local_edits: std::cell::Cell<u64>,
     /// How many times `apply` tried an entry, for tests.
     #[cfg(test)]
     pub(crate) apply_tries: std::cell::Cell<usize>,
-    /// The layer the database's files go through, if any. It is the last field, so that it is
-    /// dropped after the connection that uses it.
+    /// The layer the database's files go through, if any. It comes after the connection, so
+    /// that it is dropped after the connection that uses it.
     pub(crate) layer: Option<Box<dyn FileLayer>>,
+    /// The database's [lock](crate::FileChange::lock_file), on a platform that has one. It is
+    /// the last field, so that it is released once the connection is closed.
+    pub(crate) files_lock: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl std::fmt::Debug for Database {

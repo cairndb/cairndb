@@ -23,6 +23,8 @@ thread_local! {
     pub(crate) static RULES: RefCell<BTreeMap<(u32, String), Function>> = const { RefCell::new(BTreeMap::new()) };
     /// Custom migration functions by database and name, looked up as custom rules are.
     pub(crate) static MIGRATIONS: RefCell<BTreeMap<(u32, String), Function>> = const { RefCell::new(BTreeMap::new()) };
+    /// Each database's `keyGenerator`, by database, looked up as custom rules are.
+    pub(crate) static KEY_GENERATORS: RefCell<BTreeMap<u32, Function>> = const { RefCell::new(BTreeMap::new()) };
     /// The function each database tells its log entries and migration progress at once, by
     /// database: they happen while the database opens, before any request returns.
     pub(crate) static NOTIFY: RefCell<BTreeMap<u32, Function>> = const { RefCell::new(BTreeMap::new()) };
@@ -191,6 +193,18 @@ pub(crate) fn thrown(error: &JsValue) -> String {
 fn error_message(error: &JsValue) -> Option<String> {
     error.dyn_ref::<js_sys::Error>()?;
     Some(get(error, "message").as_string().unwrap_or_default())
+}
+
+/// Calls the `keyGenerator` of database `id` with the name of the collection a record without a
+/// key is inserted into. It must return a string; the core checks it as any key.
+pub(crate) fn call_key_generator(id: u32, collection: &str) -> Result<String, String> {
+    let function = KEY_GENERATORS.with(|k| k.borrow().get(&id).cloned());
+    let function = function.ok_or_else(|| "keyGenerator is not registered".to_owned())?;
+    let key = function
+        .call1(&JsValue::UNDEFINED, &JsValue::from_str(collection))
+        .map_err(|e| thrown(&e))?;
+    key.as_string()
+        .ok_or_else(|| "it returned something that is not a string".to_owned())
 }
 
 /// The input a custom rule's function receives.

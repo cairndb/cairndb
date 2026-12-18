@@ -17,6 +17,12 @@ export type ImportInput =
 export interface ExportOptions {
   /** The collections to export; every collection when left out. */
   collections?: readonly string[];
+  /**
+   * Adds each record's open conflicts to its line: every field in conflict with its base and its
+   * versions' values, and whether the record has a delete conflict. Default `false`. The format
+   * stays the same, and an import ignores them.
+   */
+  conflicts?: boolean;
 }
 
 /** What an import stored. */

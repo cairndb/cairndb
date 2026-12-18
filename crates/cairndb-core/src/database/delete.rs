@@ -91,22 +91,35 @@ fn has_key_file(platform: &dyn Platform, path: &Path) -> Result<bool> {
 }
 
 /// Takes the lock of the database's files for a delete, where the platform has one, so that no
-/// open creates a key file or a change swaps files meanwhile (`spec/encryption.md` section 5.6).
-/// Only when a key file or a change's file is beside `path`: a plain database gets no lock file.
+/// open takes the database, creates a key file or swaps files meanwhile (`spec/encryption.md`
+/// section 5.6). An open database holds it, so its delete fails here with `databaseLocked`.
+/// It is taken whatever is at `path`, even nothing, since an open may create a database there
+/// while the delete runs; the empty lock file stays. Only where the lock file cannot be made
+/// and nothing of a database is there (its folder is missing, say) does the delete go on
+/// without it: there is nothing to remove.
 fn lock_for_delete(
     platform: &dyn Platform,
     path: &Path,
 ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
-    let mut beside = false;
-    for suffix in ["-key", ".next", ".next-key", ".swap"] {
-        beside = beside || platform.file_exists(&suffixed(path, suffix))?;
-    }
-    if !beside {
-        return Ok(None);
-    }
     match platform.lock_file(&FileChange::lock_file(path)) {
         Ok(guard) => Ok(Some(guard)),
         Err(e) if e.kind() == ErrorKind::NotSupported => Ok(None),
+        Err(e) if e.kind() == ErrorKind::Storage => {
+            for suffix in [
+                "",
+                "-wal",
+                "-journal",
+                "-key",
+                ".next",
+                ".next-key",
+                ".swap",
+            ] {
+                if platform.file_exists(&suffixed(path, suffix))? {
+                    return Err(e);
+                }
+            }
+            Ok(None)
+        }
         Err(e) => Err(e),
     }
 }
@@ -163,16 +176,11 @@ impl Database {
             device,
             name,
             layer,
+            files_lock,
             ..
         } = self;
-        // An encrypted database's files are removed under its lock, as they are created
-        // (`spec/encryption.md` section 5.6), so no open creates a key file meanwhile.
-        let files_lock = match (&layer, &path) {
-            (Some(_), Some(path)) => {
-                Some(platform.lock_file(&super::swap::FileChange::lock_file(path))?)
-            }
-            _ => None,
-        };
+        // The files are removed under the lock the database holds while open (`spec/encryption.md`
+        // section 5.6), so no open creates a key file or takes the database meanwhile.
         conn.close().map_err(|(_, e)| Error::from(e))?;
         if let Some(path) = &path {
             remove_files(platform.as_ref(), path)?;

@@ -80,8 +80,9 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput>
   /**
    * Custom merge rules by name (the schema names them `custom:<name>`). In Node, an object of
    * functions or the URL of a module exporting `rules`; in browsers, the URL of such a module,
-   * which the database's Worker imports. Rules are synchronous, deterministic functions. In
-   * browsers every tab must give the same rules: the tab that holds the database uses its own.
+   * which the database's Worker imports. Rules are synchronous, deterministic functions that must
+   * not use the database. In browsers every tab must give the same rules: the tab that holds the
+   * database uses its own.
    */
   rules?: Record<string, (input: never) => unknown> | URL | string;
   /**
@@ -96,6 +97,18 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput>
    * same functions: the tab that holds the database uses its own.
    */
   migrations?: Record<string, (input: Record<string, unknown>) => unknown> | URL | string;
+  /**
+   * Gives the key of a record inserted without one, in place of a new UUIDv7: a synchronous
+   * function that gets the collection's name and returns a string, and must not use the
+   * database. Its keys are checked as keys
+   * the app gives: an invalid one fails the insert with `invalidValue`, one in use with
+   * `exists`. A function that throws, or returns something that is not a string, fails the
+   * insert with `invalidValue`. In Node or with `thread: "main"`, a function or the URL of a
+   * module exporting `keyGenerator` (or as its default export); in a Worker or worker thread,
+   * the URL of such a module, which the Worker imports. In browsers the tab that holds the
+   * database uses its own, so every tab must give the same one.
+   */
+  keyGenerator?: ((collection: string) => string) | URL | string;
   /**
    * The app's **functions build**: change it whenever the custom migration functions or merge
    * rules change. Opening with another build tries the failed translations again
@@ -289,6 +302,7 @@ export async function openDatabase<const C extends CollectionsInput>(
       deviceFolder: options.deviceFolder,
       rules: options.rules,
       migrations: options.migrations,
+      keyGenerator: options.keyGenerator,
       functionsBuild: options.functionsBuild,
       log: logSettings(log),
       development: options.development ?? false,

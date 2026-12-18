@@ -36,6 +36,8 @@ export interface TestDatabaseOptions<C extends CollectionsInput> {
   rules?: Record<string, (input: never) => unknown> | URL | string;
   /** Custom migration functions, as `createDatabase` takes them. */
   migrations?: DatabaseOptions["migrations"];
+  /** Gives the keys of records inserted without one, as `createDatabase` takes it. */
+  keyGenerator?: DatabaseOptions["keyGenerator"];
   /** As `createDatabase` takes it. */
   functionsBuild?: string;
   /** Development mode, as `createDatabase` takes it. */
@@ -72,6 +74,7 @@ export function openTestDatabase<const C extends CollectionsInput>(
       ...(options.schemas ? { schemas: options.schemas } : {}),
       ...(options.rules ? { rules: options.rules } : {}),
       ...(options.migrations ? { migrations: options.migrations } : {}),
+      ...(options.keyGenerator ? { keyGenerator: options.keyGenerator } : {}),
       ...(options.functionsBuild !== undefined ? { functionsBuild: options.functionsBuild } : {}),
       ...(options.development !== undefined ? { development: options.development } : {}),
       ...(options.batchWrites !== undefined ? { batchWrites: options.batchWrites } : {}),

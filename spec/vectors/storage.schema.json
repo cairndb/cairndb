@@ -221,7 +221,10 @@
           "properties": {
             "export": {
               "type": "object",
-              "properties": { "collections": { "type": "array", "items": { "type": "string" } } },
+              "properties": {
+                "collections": { "type": "array", "items": { "type": "string" } },
+                "conflicts": { "type": "boolean" }
+              },
               "additionalProperties": false
             },
             "note": { "type": "string" },

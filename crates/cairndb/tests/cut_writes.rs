@@ -298,7 +298,12 @@ fn a_create_cut_off_while_it_commits_opens_and_deletes() {
             } else if delete {
                 Database::delete_database_file(&path, &SystemPlatform::new(&devices).unwrap())
                     .unwrap_or_else(|e| panic!("cut after {cut} pages: deleting: {e}"));
-                assert_eq!(torn.names(), ["devices"], "cut after {cut} pages");
+                // The lock file stays (`spec/encryption.md` section 5.6).
+                assert_eq!(
+                    torn.names(),
+                    ["db.sqlite-lock", "devices"],
+                    "cut after {cut} pages"
+                );
             } else {
                 // Nothing was committed: a new, empty database.
                 let db = open(&path, &devices, 4)
@@ -312,11 +317,14 @@ fn a_create_cut_off_while_it_commits_opens_and_deletes() {
 }
 
 /// The bytes of every file in the folder, by name (folders left out).
+/// The files in `dir` and their bytes, but for lock files: opening or deleting a database file
+/// takes its lock first, which makes an empty `<name>-lock` beside it (ADR 0013).
 fn contents(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_dir(dir)
         .unwrap()
         .map(Result::unwrap)
         .filter(|e| e.file_type().unwrap().is_file())
+        .filter(|e| !e.file_name().to_string_lossy().ends_with("-lock"))
         .map(|e| {
             (
                 e.file_name().into_string().unwrap(),

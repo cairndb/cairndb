@@ -164,16 +164,19 @@ pub trait Platform: Send {
     }
 
     /// Takes an exclusive lock on the file at `path`, made empty if there is none, and keeps it
-    /// until the returned guard is dropped. It does not wait: a lock another process or
-    /// connection holds fails at once. The core and the facade hold the lock of an encrypted
-    /// database's files while they create, repair or swap them, until SQLite's own lock is held
+    /// until the returned guard is dropped. It does not wait for a lock another process or
+    /// connection holds: that fails with `databaseLocked`, after at most a short settling wait
+    /// (50 ms on native platforms) that lets one of two lockers starting at once win. The core holds a database's lock while the database is
+    /// open or deleted, and the facade while it creates a key file or changes the files
     /// (`spec/encryption.md` sections 5.6 and 5.8). The file is never deleted, so every locker
-    /// locks the same file.
+    /// locks the same file. A lock the system releases when the process ends, however it ends,
+    /// is best: native programs take SQLite's own lock on the file (ADR 0013).
     ///
     /// # Errors
     ///
     /// `databaseLocked` when another holds the lock; `storage` when the file cannot be made or
-    /// locked; `notSupported` (the default) on a platform that keeps no encrypted database.
+    /// locked; `notSupported` (the default) on a platform that keeps no encrypted database (a
+    /// plain database then opens with no lock but SQLite's own on its file).
     #[must_use = "the lock is released when the guard is dropped"]
     fn lock_file(&self, path: &std::path::Path) -> Result<Box<dyn std::any::Any + Send>> {
         let _ = path;

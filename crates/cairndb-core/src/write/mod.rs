@@ -12,7 +12,7 @@
 //! - [`ops`]: the writes a transaction makes, and the one-write shortcuts.
 //! - [`append`]: adding a checked write to the change log.
 //! - [`flatten`]: a record's nested objects as field paths.
-//! - [`keys`]: new record keys.
+//! - [`keys`]: new record keys, the app's or `UUIDv7`s.
 //! - [`bulk`]: upserts and bulk writes.
 
 mod append;
@@ -23,4 +23,5 @@ mod ops;
 mod transaction;
 
 pub(crate) use append::Change;
+pub use keys::KeyGenerator;
 pub use transaction::Transaction;

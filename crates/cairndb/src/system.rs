@@ -23,6 +23,23 @@ pub struct SystemPlatform {
     lock_wait: Option<Duration>,
 }
 
+/// How long taking a database's lock waits for another connection: long enough for two that
+/// take it at once to settle which one has it, short enough that a database open elsewhere is
+/// refused at once to a person's eye.
+const LOCK_FILE_WAIT: Duration = Duration::from_millis(50);
+
+/// SQLite's busy handler for the lock file: tries again every [`LOCK_RETRY`] until about
+/// [`LOCK_FILE_WAIT`] has passed. Counted in tries, not with SQLite's own busy timeout, whose
+/// sleeps last far longer than asked where the system's timer is coarse.
+fn wait_for_lock_file(tries: i32) -> bool {
+    let limit = LOCK_FILE_WAIT.as_millis() / LOCK_RETRY.as_millis();
+    if u128::try_from(tries).unwrap_or(u128::MAX) >= limit {
+        return false;
+    }
+    std::thread::sleep(LOCK_RETRY);
+    true
+}
+
 /// How long a wait for a record's lock sleeps between tries: far below any useful lock wait, and
 /// a try costs one system call, so it is not worth an option.
 const LOCK_RETRY: Duration = Duration::from_millis(5);
@@ -274,29 +291,66 @@ impl Platform for SystemPlatform {
         sync_folder(to)
     }
 
+    /// SQLite's own lock on the lock file, an empty file opened as a SQLite database (ADR 0013):
+    /// an exclusive transaction (`BEGIN EXCLUSIVE`), never ended, holds SQLite's exclusive lock
+    /// until the guard is dropped. The system releases it when the process ends, however it
+    /// ends, and it is the same lock on every system, so a program with its own SQLite that
+    /// locks the file the same way is excluded too. The transaction writes nothing and has no
+    /// journal, so the file stays empty and nothing is made beside it.
     fn lock_file(&self, path: &Path) -> Result<Box<dyn std::any::Any + Send>> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)
-            .map_err(|e| storage(path, &e))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
+        use rusqlite::{Connection, ErrorCode, OpenFlags};
+        let lock = |e: rusqlite::Error| match e.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy) => Error::new(
+                ErrorKind::DatabaseLocked,
+                format!(
+                    "{}: the database is open, or its files are being changed, in another \
+                     connection",
+                    path.display()
+                ),
+            ),
+            _ => Error::new(
+                ErrorKind::Storage,
+                format!("{}: cannot take the database's lock: {e}", path.display()),
+            ),
+        };
+        // Only an empty file is taken as the lock file: one with something in it (a WAL
+        // database, say) would be changed by the settings below. Nothing CairnDB does writes
+        // to it, so anything else was put there.
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_file() || meta.len() > 0 => {
                 return Err(Error::new(
-                    ErrorKind::DatabaseLocked,
+                    ErrorKind::Storage,
                     format!(
-                        "{}: the database's files are being opened or changed by another \
-                         connection",
+                        "{} is not the empty file the database's lock is taken on: if nothing \
+                         else uses it, delete it and open the database again",
                         path.display()
                     ),
                 ));
             }
-            Err(std::fs::TryLockError::Error(e)) => return Err(storage(path, &e)),
+            _ => {}
         }
-        // Dropping the file closes it, which releases the lock.
-        Ok(Box::new(file))
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(lock)?;
+        // Two connections taking the lock at once can each hold SQLite's shared lock on the way
+        // to the exclusive one, and with no wait both would fail. With a short wait, SQLite
+        // fails the one that would deadlock at once, which lets go of its shared lock, and the
+        // other waits for it and wins. A lock held elsewhere fails after this wait. (Exclusive
+        // locking mode is not used: in it, a connection whose transaction failed keeps its
+        // shared lock, and both would fail.)
+        conn.busy_handler(Some(wait_for_lock_file)).map_err(lock)?;
+        // No journal: nothing is ever written, and an exclusive transaction would otherwise
+        // create one beside the lock file.
+        conn.query_row("PRAGMA journal_mode = OFF", [], |_| Ok(()))
+            .map_err(lock)?;
+        conn.execute_batch("BEGIN EXCLUSIVE").map_err(lock)?;
+        // Dropping the connection closes it, which releases the lock.
+        Ok(Box::new(conn))
     }
 
     fn sync_file(&self, path: &Path) -> Result<()> {

@@ -39,10 +39,17 @@ An import is all or nothing: if any line fails, nothing is stored, and the error
 | Name | Type | Default | What it does |
 |---|---|---|---|
 | `collections` (of `export`) | list of names | every collection | The collections to export. |
+| `conflicts` (of `export`) | boolean | `false` | Adds the open [conflicts](conflicts.md) of each record in conflict to its line, under `conflicts`, with two members: `fields`, each field in conflict by its path (`address.city` for a field in a nested object) with its `base` and its `versions` (their values, oldest write first), and `delete`, `true` when the record has a delete conflict. A value that is absent, such as a `base` when there was none, is written as `null`. Lines of records not in conflict have no `conflicts`. Use it to show or check conflicts in another program. The format stays the same, and an import ignores them: the imported records have no conflicts. |
+
+With `conflicts: true`, a record whose `title` two devices changed at once is written as:
+
+```
+{"collection":"notes","conflicts":{"delete":false,"fields":{"title":{"base":"Hello","versions":["Hi","Hey"]}}},"key":"n2","values":{"title":"Hey"}}
+```
 
 ## Limits
 
-- An export is **not a backup**. It holds each record's current values, not its history, conflicts or changes, so a database imported from it is a new start. A field in conflict is exported with the value it shows. Backup is planned (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
+- An export is **not a backup**. It holds each record's current values, not its history or changes, so a database imported from it is a new start. A field in conflict is exported with the value it shows; with `conflicts: true` its conflict is written too, but an import does not bring it back. Backup is planned (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
 - Imported records are new records of the importing device. A key the database already holds fails the import with [`exists`](../generated/errors.md#exists).
 - An input that is not an export of collections the schema has fails with [`invalidValue`](../generated/errors.md#invalid-value); an export in a newer format fails with [`formatTooNew`](../generated/errors.md#format-too-new).
 - In the alpha, an import reads its whole input into memory before it writes, so very large imports need the memory to hold them. In Node, an export is also made in memory in full.

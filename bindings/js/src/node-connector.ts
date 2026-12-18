@@ -22,7 +22,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
-import { functionsAsUrls, loadFunctions } from "./app-functions.ts";
+import { functionsAsUrls, loadFunctions, loadKeyGenerator } from "./app-functions.ts";
 import { openTimedOut, withDeadline } from "./deadline.ts";
 import {
   answerWay,
@@ -229,6 +229,7 @@ export async function openHere(
   module.checkDatabaseName(options.name);
   const rules = await loadFunctions<RuleFunction>(options.rules, "rules");
   const migrations = await loadFunctions<MigrationFunction>(options.migrations, "migrations");
+  const keyGenerator = await loadKeyGenerator(options.keyGenerator);
   const path = filePath(module, options.storage, options.path);
   let recordPath: string | undefined;
   let lock: HeldLock | undefined;
@@ -278,6 +279,7 @@ export async function openHere(
             development: options.development,
             rules,
             migrations,
+            keyGenerator,
             functionsBuild: options.functionsBuild,
             batchWrites: options.batchWrites,
             statementCache: options.statementCache,
@@ -319,8 +321,8 @@ export async function openHere(
 
 /** Opens a database in a worker thread of its own (`thread: "worker"`). */
 async function openInWorker(options: ConnectOptions): Promise<Connection> {
-  const { rules, migrations, encryption, ...rest } = options;
-  const addresses = functionsAsUrls({ rules, migrations }, 'With `thread: "worker"`');
+  const { rules, migrations, keyGenerator, encryption, ...rest } = options;
+  const addresses = functionsAsUrls({ rules, migrations, keyGenerator }, 'With `thread: "worker"`');
   const url =
     options.workerUrl !== undefined
       ? new URL(options.workerUrl)

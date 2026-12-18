@@ -3,7 +3,7 @@
 
 use std::io::{BufReader, Write};
 
-use cairndb::{Error, ErrorKind};
+use cairndb::{Error, ErrorKind, ExportOptions};
 use js_sys::{Array, Function, Uint8Array};
 use wasm_bindgen::prelude::*;
 
@@ -77,13 +77,14 @@ impl std::io::Read for Chunks {
 #[wasm_bindgen(js_class = Db)]
 impl WasmDatabase {
     /// Writes the records of `collections` (a list of names), or of every collection when it is
-    /// `undefined`, as JSON lines (`spec/data-model.md` section 12). The text goes to `sink` in
-    /// chunks of UTF-8 bytes (`Uint8Array`) as it is written. Returns how many records it wrote.
+    /// `undefined`, as JSON lines (`spec/data-model.md` section 12), with each record's open
+    /// conflicts when `conflicts` is true. The text goes to `sink` in chunks of UTF-8 bytes
+    /// (`Uint8Array`) as it is written. Returns how many records it wrote.
     ///
     /// # Errors
     ///
     /// `invalidValue` for an unknown collection, `storage` if SQLite fails or `sink` throws.
-    pub fn export(&self, collections: &JsValue, sink: &Function) -> JsResult<f64> {
+    pub fn export(&self, collections: &JsValue, conflicts: bool, sink: &Function) -> JsResult<f64> {
         let names: Option<Vec<String>> = if collections.is_undefined() || collections.is_null() {
             None
         } else if Array::is_array(collections) {
@@ -99,16 +100,19 @@ impl WasmDatabase {
         } else {
             return Err(js(&invalid("`collections` must be a list of names")));
         };
-        let names: Option<Vec<&str>> = names
-            .as_ref()
-            .map(|n| n.iter().map(String::as_str).collect());
         let mut out = Sink {
             function: sink,
             buffer: Vec::with_capacity(CHUNK),
         };
         let count = self
             .db()
-            .and_then(|db| db.export(names.as_deref(), &mut out))
+            .and_then(|db| {
+                let mut options = ExportOptions::default().with_conflicts(conflicts);
+                if let Some(names) = names {
+                    options = options.with_collections(names);
+                }
+                db.export_with(&options, &mut out)
+            })
             .map_err(|e| js(&e))?;
         out.flush().map_err(|e| {
             js(&Error::new(

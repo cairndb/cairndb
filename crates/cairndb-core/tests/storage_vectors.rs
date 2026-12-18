@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cairndb_core::{
-    Database, DeviceId, Entry, Location, Schema, SnapshotLoad, TestPlatform, Transaction, Value,
+    Database, DeviceId, Entry, ExportOptions, Location, Schema, SnapshotLoad, TestPlatform,
+    Transaction, Value,
 };
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
@@ -343,13 +344,15 @@ fn held(device: &mut Device) -> BTreeSet<Vec<u8>> {
 }
 
 fn export_step(id: &str, device: &mut Device, step: &JsonValue) {
-    let names: Option<Vec<&str>> = step["export"]["collections"]
-        .as_array()
-        .map(|list| list.iter().map(|n| n.as_str().unwrap()).collect());
+    let mut options = ExportOptions::default()
+        .with_conflicts(step["export"]["conflicts"].as_bool().unwrap_or(false));
+    if let Some(list) = step["export"]["collections"].as_array() {
+        options = options.with_collections(list.iter().map(|n| n.as_str().unwrap()));
+    }
     let mut out = Vec::new();
     device
         .db()
-        .export(names.as_deref(), &mut out)
+        .export_with(&options, &mut out)
         .unwrap_or_else(|e| panic!("{id}: export: {e}"));
     let text = String::from_utf8(out).expect("UTF-8");
     let expected: String = step["expect"]

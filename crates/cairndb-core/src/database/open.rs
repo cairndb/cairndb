@@ -24,6 +24,7 @@ use crate::platform::{DeviceId, Platform};
 use crate::schema::Schema;
 use crate::schema::chain::Chain;
 use crate::storage::{self, CREATE_TABLES};
+use crate::write::KeyGenerator;
 
 /// How many prepared statements a connection keeps for reuse by default: every statement of a
 /// write and of the common reads, for a few collections. A write uses more statements than
@@ -75,6 +76,9 @@ pub struct OpenOptions {
     /// 65,536 (1,024 or more when encrypted), 4096 by default. An existing file keeps the page
     /// size it was made with, whatever this says.
     pub page_size: u32,
+    /// The function giving the key of a record inserted without one. None by default: such a
+    /// record gets a new `UUIDv7` (`spec/data-model.md` section 5).
+    pub key_generator: Option<Box<KeyGenerator>>,
 }
 
 impl Default for OpenOptions {
@@ -92,6 +96,7 @@ impl Default for OpenOptions {
             checkpoint: Checkpoint::DEFAULT,
             cache_size: DEFAULT_CACHE_SIZE,
             page_size: DEFAULT_PAGE_SIZE,
+            key_generator: None,
         }
     }
 }
@@ -174,6 +179,19 @@ impl OpenOptions {
         self
     }
 
+    /// Sets the function giving the key of a record inserted without one, in place of a new
+    /// `UUIDv7`. It gets the collection's name; the key it returns is checked as a key given
+    /// (`invalidValue` if it is not a valid key, `exists` if a live record has it), and an
+    /// `Err` fails the insert with `invalidValue`, its message included.
+    #[must_use]
+    pub fn with_key_generator(
+        mut self,
+        generate: impl Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.key_generator = Some(Box::new(generate));
+        self
+    }
+
     /// Sets the page size of a new database file. An existing file keeps its own.
     #[must_use]
     pub fn with_page_size(mut self, bytes: u32) -> Self {
@@ -206,6 +224,7 @@ impl std::fmt::Debug for OpenOptions {
             .field("checkpoint", &self.checkpoint)
             .field("cache_size", &self.cache_size)
             .field("page_size", &self.page_size)
+            .field("key_generator", &self.key_generator.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -290,21 +309,24 @@ impl Database {
         }
         let chain = Chain::build(schemas)?;
         let mut layer = options.file_layer.take();
-        // Held until SQLite's own exclusive lock is, after the layer's `opened`.
-        let (conn, files_lock) = connect_with(
+        let key_generator = options.key_generator.take();
+        // Held for as long as the database is open (`spec/encryption.md` section 5.6). Bound
+        // before the connection, so that an open that fails below closes the connection first.
+        let connected = connect_with(
             location,
             platform.as_ref(),
             layer.as_deref_mut(),
             &settings,
             options.statement_cache,
         )?;
+        let files_lock = connected.1;
+        let conn = connected.0;
         let exists = check_is_cairndb(&conn)?;
         // The file is CairnDB's, or becomes it: closing may copy its log into it again.
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         if let Some(layer) = &mut layer {
             layer.opened(platform.as_ref())?;
         }
-        drop(files_lock);
         if !exists {
             create(&conn, name, platform.as_ref())?;
         }
@@ -345,11 +367,13 @@ impl Database {
             },
             local,
             durability: settings.durability,
+            key_generator,
             #[cfg(test)]
             local_edits: std::cell::Cell::new(0),
             #[cfg(test)]
             apply_tries: std::cell::Cell::new(0),
             layer,
+            files_lock,
         };
         db.migrations.check(&db.chain)?;
         db.version = u32::try_from(meta_i64(&db.conn, "schemaVersion")?)
@@ -384,11 +408,12 @@ impl Database {
     }
 }
 
-/// The lock on the files beside a database file while it opens, if it needs one.
+/// The lock of a database file, held while it is open, on a platform that has one.
 type FilesLock = Option<Box<dyn std::any::Any + Send>>;
 
 /// Opens the connection of [`Database::open_with`]: through `layer` if there is one, after
-/// finishing or cleaning up a change of the files under their lock, which it returns.
+/// taking the database's lock, which it returns, and finishing or cleaning up a change of the
+/// files under it.
 fn connect_with(
     location: Location<'_>,
     platform: &dyn Platform,
@@ -407,7 +432,7 @@ fn connect_with(
     };
     check_path(path)?;
     let files_lock = super::swap::lock_for_open(path, platform, layer.is_some())?;
-    // Only under the lock: with nothing left to finish or clean up, there is none.
+    // Only under the lock; a platform with none keeps no encrypted database, so made no change.
     if files_lock.is_some() {
         super::swap::finish(path, platform)?;
     }

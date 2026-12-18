@@ -8,12 +8,14 @@
 
 use std::collections::BTreeMap;
 
-use cairndb_core::{Decimal, ErrorKind, Query, Value};
+use cairndb_core::{
+    Database, Decimal, ErrorKind, Location, OpenOptions, Query, TestPlatform, Value,
+};
 use serde_json::{Value as JsonValue, json};
 
 mod support;
 
-use support::every_type::{items_schema, open, open_full, values};
+use support::every_type::{full_fields, items_schema, open, open_full, values};
 use support::shop::open_shop;
 use support::{kind, record};
 
@@ -124,6 +126,42 @@ fn generated_keys_are_uuid_v7() {
         .unwrap();
     assert_ne!(key, other);
     assert_eq!(values(&db, &key).unwrap()["id"], Value::String(key.clone()));
+}
+
+#[test]
+fn a_key_generator_gives_the_keys_of_records_inserted_without_one() {
+    let counter = std::sync::atomic::AtomicU32::new(0);
+    let options = OpenOptions::default().with_key_generator(move |collection| {
+        let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match n {
+            0 | 1 => Ok(format!("{collection}-{n}")),
+            2 => Ok("items-0".to_owned()),
+            3 => Ok(String::new()),
+            _ => Err("no more keys".to_owned()),
+        }
+    });
+    let mut db = Database::open_with(
+        Location::Memory,
+        "test",
+        &[items_schema(1, &full_fields())],
+        Box::new(TestPlatform::new(1_000, 1)),
+        options,
+    )
+    .unwrap();
+    let tea = record(&json!({ "name": "Tea" }));
+    assert_eq!(db.insert("items", &tea).unwrap(), "items-0");
+    assert_eq!(db.insert("items", &tea).unwrap(), "items-1");
+    // A key given is used as it is; the generator is not called.
+    let given = record(&json!({ "id": "mine", "name": "Tea" }));
+    assert_eq!(db.insert("items", &given).unwrap(), "mine");
+    // Its keys are checked as any key: one in use, one that is not a valid key.
+    assert_eq!(kind(db.insert("items", &tea)), ErrorKind::Exists);
+    assert_eq!(kind(db.insert("items", &tea)), ErrorKind::InvalidValue);
+    // A generator that fails fails the insert, saying why.
+    let e = db.insert("items", &tea).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue);
+    assert!(e.message().contains("no more keys"), "{e}");
+    assert_eq!(db.count("items", &Query::parse("{}").unwrap()).unwrap(), 3);
 }
 
 #[test]
