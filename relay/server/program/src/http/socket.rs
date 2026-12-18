@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use cairndb_sync::protocol::{Body as MessageBody, ErrorCode, MAX_MESSAGE_BYTES, Message, Value};
 use tokio::sync::{
@@ -17,7 +17,7 @@ use tokio::sync::{
 };
 
 use super::limits::{ADDRESS_FULL_WAIT, AddressSlot};
-use super::{Client, Held, Places, Shared, refusal, refusal_with};
+use super::{Client, Held, Places, Shared, app_token, refusal, refusal_with};
 use crate::actor::{Command, Outbox, Outgoing, ToConnection};
 
 /// Requests on one WebSocket that may wait for their replies (section 14).
@@ -43,9 +43,14 @@ pub(super) async fn sync_socket(
     State(shared): State<Arc<Shared>>,
     Extension(client): Extension<Client>,
     Extension(places): Extension<Places>,
+    headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let address = client.address;
+    let app_token = match app_token(&shared, &headers) {
+        Ok(app_token) => app_token,
+        Err(code) => return refusal(code),
+    };
     // Through a proxy, the WebSocket counts against the client's address; a direct connection
     // already counts from when it was accepted.
     let slot = if client.proxied {
@@ -67,6 +72,7 @@ pub(super) async fn sync_socket(
     let connect = Command::Connect {
         id,
         address,
+        app_token,
         to,
         reply,
     };

@@ -17,11 +17,13 @@
 //! - `deletion`: the deletion pass: covered batches, old snapshots, removed devices' batches
 //!   above their cut-offs, and unfinished blobs (6.7, 8.4, 10.3).
 //! - `limits`: rate limits per address and per device (14).
-//! - `access`: the app's access hook and admission policy, open by default.
+//! - `access`: the app's access hook and admission policy, open by default; `admission`:
+//!   admission by a token the app's server signs (10.3).
 //! - `settings`: the operator's settings.
 //! - `store` and `memory`: [`RelayStore`], what the relay keeps (10.1), and [`MemoryStore`].
 
 mod access;
+mod admission;
 mod batches;
 mod blobs;
 mod database;
@@ -36,7 +38,11 @@ mod settings;
 mod snapshots;
 mod store;
 
-pub use access::{Access, Closed, Open};
+pub use access::{Access, AdmissionRequest, Admit, Closed, Open};
+pub use admission::{
+    ADMISSION_TOKEN_LONGEST_LIFE, ADMISSION_TOKEN_VERSION, MAX_ADMISSION_SUBJECT, TokenAdmission,
+    admission_token,
+};
 pub use blobs::{BlobUpload, MAX_BLOB_READ};
 pub use limits::address_key;
 pub use memory::MemoryStore;

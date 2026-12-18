@@ -1,16 +1,17 @@
 //! The program's configuration, read from environment variables: where to listen, where the
 //! store is, the relay's public origin, and the operator's settings (`spec/sync.md` section 16,
-//! "Relay operator settings"). The origin and the admission policy are required; every other value has a default.
-//! The limits of section 14 may be lowered, never raised ([`Settings::check`]). The program's
-//! own limits on connections and memory, and the proxies it trusts, are read here too. Not read
-//! yet: admission by a token the operator checks (10.3), the access hook and browser origins
-//! (CORS).
+//! "Relay operator settings"). The origin and the admission policy are required; every other
+//! value has a default. The limits of section 14 may be lowered, never raised
+//! ([`Settings::check`]). The program's own limits on connections and memory, and the proxies
+//! it trusts, are read here too. Not read yet: browser origins (CORS).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use cairndb_relay::{MAX_BLOB_READ, Settings};
+use cairndb_crypto::Key;
+use cairndb_relay::{MAX_BLOB_READ, Settings, TokenAdmission};
 use cairndb_sync::protocol::MAX_MESSAGE_BYTES;
+use zeroize::Zeroizing;
 
 use crate::network::{LOOPBACK, Network};
 
@@ -23,8 +24,14 @@ pub struct Config {
     pub store: PathBuf,
     /// The relay's settings, its public origin from `CAIRNDB_RELAY_ORIGIN`.
     pub settings: Settings,
-    /// Whether new databases may be created (`CAIRNDB_RELAY_ADMISSION`, `open` or `closed`).
-    pub admission_open: bool,
+    /// Who may create a database (`CAIRNDB_RELAY_ADMISSION`).
+    pub admission: Admission,
+    /// The request header that carries the app's token to the app's access hook
+    /// ([`run_with`](crate::run_with)): `cairndb-app-token` by default. With `cookie`, the
+    /// hook gets the request's cookies, as a browser sends them, to read its own.
+    pub app_token_header: String,
+    /// A warning about the admission key file, such as other users being able to read it.
+    pub(crate) key_file_warning: Option<String>,
     /// The request header that a proxy in front of the relay sets to the client's address
     /// (`CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER`, for example `X-Forwarded-For`): the limits per
     /// address count by that address, its last value, the one the proxy added. It is read only
@@ -56,6 +63,25 @@ pub struct Config {
     /// requests wait.
     pub buffer_bytes: usize,
 }
+
+/// Who may create a database (`spec/sync.md` section 10.3).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Admission {
+    /// Anyone who reaches the relay (`open`): from one address, at most
+    /// `CAIRNDB_RELAY_DATABASES_PER_ADDRESS` a day (10 by default).
+    Open,
+    /// No one (`closed`); the databases already on the relay keep working.
+    Closed,
+    /// A device whose admission value is a valid token that the app's server signed with one
+    /// of the keys of `CAIRNDB_RELAY_ADMISSION_KEYS` or of the file
+    /// `CAIRNDB_RELAY_ADMISSION_KEYS_FILE` (`token`).
+    Token(TokenAdmission),
+}
+
+/// Databases one address may create in a day on an open relay, unless the operator sets
+/// another number.
+const DEFAULT_DATABASES_PER_ADDRESS: u32 = 10;
 
 /// Connections open at once unless the operator sets another number.
 const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
@@ -99,6 +125,128 @@ const VARIABLES: &[(&str, &str)] = &[
     ),
 ];
 
+/// `CAIRNDB_RELAY_ADMISSION`, and with `token` its keys. No default: whether anyone may
+/// create databases is the operator's choice to make.
+fn admission(
+    variable: impl Fn(&str) -> Option<String>,
+) -> Result<(Admission, Option<String>), String> {
+    const KEYS: &str = "CAIRNDB_RELAY_ADMISSION_KEYS";
+    const KEYS_FILE: &str = "CAIRNDB_RELAY_ADMISSION_KEYS_FILE";
+    const TOKEN_MINUTES: &str = "CAIRNDB_RELAY_ADMISSION_TOKEN_MINUTES";
+    let mut shared = None;
+    // The keys' text is wiped from memory once read.
+    let (keys, name) = match (variable(KEYS).map(Zeroizing::new), variable(KEYS_FILE)) {
+        (None, None) => (None, KEYS),
+        (Some(keys), None) => (Some(keys), KEYS),
+        (None, Some(path)) => {
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{KEYS_FILE}: {path}: {e}"))?;
+            shared = shared_with_others(&path).then(|| {
+                format!(
+                    "{KEYS_FILE}: {path} can be read by users other than its owner; \
+                     make it readable by the relay's user only (chmod 600)"
+                )
+            });
+            (Some(Zeroizing::new(text)), KEYS_FILE)
+        }
+        (Some(_), Some(_)) => return Err(format!("{KEYS} and {KEYS_FILE}: set only one")),
+    };
+    let admission = match variable("CAIRNDB_RELAY_ADMISSION").as_deref() {
+        Some("open") => Admission::Open,
+        Some("closed") => Admission::Closed,
+        Some("token") => {
+            let keys = keys.as_deref().ok_or(format!(
+                "CAIRNDB_RELAY_ADMISSION=token needs {KEYS} or {KEYS_FILE}"
+            ))?;
+            let minutes = number(&variable, TOKEN_MINUTES, 60, 1)?;
+            let longest = u64::try_from(minutes)
+                .ok()
+                .and_then(|m| m.checked_mul(60_000))
+                .ok_or(format!("{TOKEN_MINUTES}: too large"))?;
+            let tokens = admission_keys(name, keys)?.with_longest_life(longest);
+            return Ok((Admission::Token(tokens), shared));
+        }
+        other => {
+            return Err(format!(
+                "CAIRNDB_RELAY_ADMISSION is required: `open` (anyone may create databases), \
+                 `token` (a device with a token your app's server signed) or `closed`, not {}",
+                other.unwrap_or("unset")
+            ));
+        }
+    };
+    if keys.is_some() || variable(TOKEN_MINUTES).is_some() {
+        return Err(format!(
+            "{KEYS}, {KEYS_FILE} and {TOKEN_MINUTES}: only with CAIRNDB_RELAY_ADMISSION=token"
+        ));
+    }
+    Ok((admission, None))
+}
+
+/// Whether the file at `path` can be read by its group or by others (Unix only).
+#[cfg(unix)]
+fn shared_with_others(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o044 != 0)
+}
+
+/// Other systems have no mode bits to look at.
+#[cfg(not(unix))]
+fn shared_with_others(_: &str) -> bool {
+    false
+}
+
+/// The admission keys in `text`: each 64 hexadecimal digits, separated by commas, spaces or
+/// lines. The message never shows a key.
+fn admission_keys(name: &str, text: &str) -> Result<TokenAdmission, String> {
+    let keys = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let digits = part.as_bytes();
+            if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let mut key = Zeroizing::new([0; 32]);
+            for (byte, pair) in key.iter_mut().zip(digits.chunks(2)) {
+                let pair = std::str::from_utf8(pair).ok()?;
+                *byte = u8::from_str_radix(pair, 16).ok()?;
+            }
+            Some(Key::from_bytes(*key))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(format!(
+            "{name}: each key is 64 hexadecimal digits (32 bytes, as `openssl rand -hex 32` gives)"
+        ))?;
+    TokenAdmission::new(keys).ok_or_else(|| format!("{name}: no key"))
+}
+
+/// The limits on creating databases: per address a day (10 by default on an open relay) and,
+/// with token admission, per subject.
+fn database_limits(
+    variable: &impl Fn(&str) -> Option<String>,
+    admission: &Admission,
+    settings: &mut Settings,
+) -> Result<(), String> {
+    settings.databases_per_address = match variable("CAIRNDB_RELAY_DATABASES_PER_ADDRESS") {
+        Some(text) => Some(text.parse().ok().filter(|n| *n > 0).ok_or(format!(
+            "CAIRNDB_RELAY_DATABASES_PER_ADDRESS: a whole number from 1, not {text}"
+        ))?),
+        None => matches!(admission, Admission::Open).then_some(DEFAULT_DATABASES_PER_ADDRESS),
+    };
+    if let Some(text) = variable("CAIRNDB_RELAY_DATABASES_PER_SUBJECT") {
+        if !matches!(admission, Admission::Token(_)) {
+            return Err(
+                "CAIRNDB_RELAY_DATABASES_PER_SUBJECT: only with CAIRNDB_RELAY_ADMISSION=token"
+                    .to_owned(),
+            );
+        }
+        settings.databases_per_admission = Some(text.parse().ok().filter(|n| *n > 0).ok_or(
+            format!("CAIRNDB_RELAY_DATABASES_PER_SUBJECT: a whole number from 1, not {text}"),
+        )?);
+    }
+    Ok(())
+}
+
 /// `CAIRNDB_RELAY_ACCEPT_CLOCK`: whether the first deletion pass accepts the clock.
 fn accept_clock(variable: impl Fn(&str) -> Option<String>) -> Result<bool, String> {
     match variable("CAIRNDB_RELAY_ACCEPT_CLOCK").as_deref() {
@@ -130,19 +278,10 @@ impl Config {
         };
         let store = variable("CAIRNDB_RELAY_STORE")
             .map_or_else(|| PathBuf::from("cairndb-relay.sqlite3"), PathBuf::from);
-        // No default: whether anyone may create databases is the operator's choice to make.
-        let admission_open = match variable("CAIRNDB_RELAY_ADMISSION").as_deref() {
-            Some("open") => true,
-            Some("closed") => false,
-            other => {
-                return Err(format!(
-                    "CAIRNDB_RELAY_ADMISSION is required: `open` (anyone may create databases) or `closed`, not {}",
-                    other.unwrap_or("unset")
-                ));
-            }
-        };
+        let (admission, key_file_warning) = admission(&variable)?;
         let mut settings = Settings::new(&origin);
         settings.quota_bytes = Some(DEFAULT_QUOTA);
+        database_limits(&variable, &admission, &mut settings)?;
         settings.accept_clock = accept_clock(&variable)?;
         for (name, field) in VARIABLES {
             let Some(text) = variable(name) else {
@@ -212,7 +351,9 @@ impl Config {
             listen,
             store,
             settings,
-            admission_open,
+            admission,
+            key_file_warning,
+            app_token_header: "cairndb-app-token".to_owned(),
             client_address_header,
             trusted_proxies,
             max_connections,
@@ -226,7 +367,7 @@ impl Config {
     /// start.
     #[must_use]
     pub fn warnings(&self) -> Vec<String> {
-        let mut warnings = Vec::new();
+        let mut warnings: Vec<String> = self.key_file_warning.iter().cloned().collect();
         if self.settings.accept_clock {
             warnings.push(
                 "CAIRNDB_RELAY_ACCEPT_CLOCK=1: the first deletion pass takes the clock as right \
@@ -342,7 +483,116 @@ mod tests {
         );
         assert!(config(&[ORIGIN, ("CAIRNDB_RELAY_ADMISSION", "maybe")]).is_err());
         let closed = config(&[ORIGIN, ("CAIRNDB_RELAY_ADMISSION", "closed")]).unwrap();
-        assert!(!closed.admission_open);
+        assert!(matches!(closed.admission, Admission::Closed));
+        assert_eq!(closed.settings.databases_per_address, None);
+    }
+
+    const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    #[test]
+    fn token_admission_needs_keys_and_never_shows_them() {
+        let token = ("CAIRNDB_RELAY_ADMISSION", "token");
+        assert!(
+            config(&[ORIGIN, token])
+                .unwrap_err()
+                .contains("CAIRNDB_RELAY_ADMISSION_KEYS")
+        );
+        let keys = format!("{KEY},\n {}", KEY.to_uppercase());
+        let two = config(&[ORIGIN, token, ("CAIRNDB_RELAY_ADMISSION_KEYS", &keys)]).unwrap();
+        assert!(
+            matches!(&two.admission, Admission::Token(t) if format!("{t:?}") == "TokenAdmission(2 keys)")
+        );
+        assert_eq!(
+            two.settings.databases_per_address, None,
+            "the app's server decides"
+        );
+        assert_eq!(two.settings.databases_per_admission, None);
+        for bad in [
+            &KEY[..62],
+            &format!("{}g", &KEY[..63]),
+            &format!("{KEY}00"),
+            "é".repeat(32).as_str(),
+            " , ",
+        ] {
+            let error =
+                config(&[ORIGIN, token, ("CAIRNDB_RELAY_ADMISSION_KEYS", bad)]).unwrap_err();
+            assert!(error.starts_with("CAIRNDB_RELAY_ADMISSION_KEYS"), "{error}");
+            assert!(
+                bad.trim().is_empty() || !error.contains(bad),
+                "the key is not shown"
+            );
+        }
+        let file = std::env::temp_dir().join(format!("cairndb-admission-{}", std::process::id()));
+        std::fs::write(&file, format!("{KEY}\n")).unwrap();
+        let path = file.to_str().unwrap();
+        let from_file = config(&[ORIGIN, token, ("CAIRNDB_RELAY_ADMISSION_KEYS_FILE", path)]);
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(from_file.unwrap().admission, Admission::Token(_)));
+        let both = [
+            ORIGIN,
+            token,
+            ("CAIRNDB_RELAY_ADMISSION_KEYS", KEY),
+            ("CAIRNDB_RELAY_ADMISSION_KEYS_FILE", path),
+        ];
+        assert!(config(&both).is_err());
+        assert!(config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_ADMISSION_KEYS", KEY)]).is_err());
+        let subject = ("CAIRNDB_RELAY_DATABASES_PER_SUBJECT", "3");
+        let counted = config(&[
+            ORIGIN,
+            token,
+            ("CAIRNDB_RELAY_ADMISSION_KEYS", KEY),
+            subject,
+        ]);
+        assert_eq!(counted.unwrap().settings.databases_per_admission, Some(3));
+        assert!(config(&[ORIGIN, OPEN, subject]).is_err());
+        let minutes = ("CAIRNDB_RELAY_ADMISSION_TOKEN_MINUTES", "5");
+        assert!(
+            config(&[
+                ORIGIN,
+                token,
+                ("CAIRNDB_RELAY_ADMISSION_KEYS", KEY),
+                minutes
+            ])
+            .is_ok()
+        );
+        assert!(config(&[ORIGIN, OPEN, minutes]).is_err());
+        let zero = ("CAIRNDB_RELAY_ADMISSION_TOKEN_MINUTES", "0");
+        assert!(config(&[ORIGIN, token, ("CAIRNDB_RELAY_ADMISSION_KEYS", KEY), zero]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_others_can_read_is_warned_of() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::env::temp_dir().join(format!("cairndb-keys-{}", std::process::id()));
+        std::fs::write(&file, KEY).unwrap();
+        let path = file.to_str().unwrap();
+        let token = ("CAIRNDB_RELAY_ADMISSION", "token");
+        let keys = ("CAIRNDB_RELAY_ADMISSION_KEYS_FILE", path);
+        let mode = |bits| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits));
+        mode(0o644).unwrap();
+        let shared = config(&[ORIGIN, token, keys]).unwrap().warnings();
+        mode(0o600).unwrap();
+        let private = config(&[ORIGIN, token, keys]).unwrap().warnings();
+        std::fs::remove_file(&file).unwrap();
+        assert!(shared[0].contains("chmod 600"), "{shared:?}");
+        assert!(private.is_empty(), "{private:?}");
+    }
+
+    #[test]
+    fn an_open_relay_limits_databases_per_address() {
+        let open = config(&[ORIGIN, OPEN]).unwrap();
+        assert_eq!(open.settings.databases_per_address, Some(10));
+        let per = ("CAIRNDB_RELAY_DATABASES_PER_ADDRESS", "100");
+        assert_eq!(
+            config(&[ORIGIN, OPEN, per])
+                .unwrap()
+                .settings
+                .databases_per_address,
+            Some(100)
+        );
+        let none = ("CAIRNDB_RELAY_DATABASES_PER_ADDRESS", "0");
+        assert!(config(&[ORIGIN, OPEN, none]).is_err());
     }
 
     #[test]
@@ -351,8 +601,10 @@ mod tests {
         let config = config(&[ORIGIN, OPEN]).unwrap();
         let mut settings = Settings::new("https://relay.example.org");
         settings.quota_bytes = Some(1 << 30);
+        settings.databases_per_address = Some(10);
         assert_eq!(config.settings, settings);
-        assert!(config.admission_open);
+        assert!(matches!(config.admission, Admission::Open));
+        assert_eq!(config.app_token_header, "cairndb-app-token");
         assert_eq!(config.client_address_header, None);
         assert_eq!(config.trusted_proxies, LOOPBACK);
         assert_eq!(config.max_connections, 10_000);

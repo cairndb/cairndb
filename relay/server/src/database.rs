@@ -10,7 +10,7 @@ use cairndb_sync::Error;
 use cairndb_sync::device_list::{DeviceId, DeviceList, Entry, Fingerprint, Hash, Kind, SyncId};
 use cairndb_sync::protocol::{Body, ErrorCode, Outcome, Value};
 
-use crate::access::Access;
+use crate::access::{Access, AdmissionRequest, Admit};
 use crate::relay::{Answer, ConnectionId, Refusal, Relay, internal, sha256};
 use crate::settings::{BEYOND_CUTOFF_KEPT, DAY, MAX_REPLY_OBJECTS};
 use crate::store::{DatabaseRecord, RelayStore, StoredEntry};
@@ -279,11 +279,11 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if body.sync_id != sync_id || !matches!(body.kind, Kind::Create { .. }) {
             return Err(ErrorCode::InvalidEntry.into());
         }
-        let record = DatabaseRecord {
+        let mut record = DatabaseRecord {
             sync_id,
             identity: body.signer,
             created: now,
-            admission: admission.map(sha256),
+            admission: None,
         };
         let mut db = Database::load(record.clone(), Vec::new());
         // The cheap checks first: the signature's is not.
@@ -299,20 +299,34 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if let Err(wait) = self.limits.login(address, per_minute, now) {
             return Err(Refusal::with(ErrorCode::RateLimited, Value::Uint(wait)));
         }
+        if let Some(per_day) = self.settings.databases_per_address
+            && let Err(wait) = self.limits.may_create(address, per_day, now)
+        {
+            return Err(Refusal::with(ErrorCode::RateLimited, Value::Uint(wait)));
+        }
         db.list.receive(entry).map_err(entry_refusal)?;
         let app_token = self
             .connections
             .get(&connection)
             .and_then(|c| c.app_token.clone());
-        if !self.access.admit(app_token.as_deref(), admission) {
-            return Err(ErrorCode::AdmissionRefused.into());
-        }
-        if let (Some(limit), Some(admission)) =
-            (self.settings.databases_per_admission, &record.admission)
-            && self.store.admitted(admission).map_err(internal)? >= limit
+        let request = AdmissionRequest {
+            app_token: app_token.as_deref(),
+            admission,
+            sync_id: &sync_id,
+            now,
+        };
+        let counted_as = match self.access.admit(&request) {
+            Admit::Refused => return Err(ErrorCode::AdmissionRefused.into()),
+            Admit::Admitted { counted_as } => counted_as.as_deref().map(sha256),
+        };
+        if let (Some(limit), Some(counted_as)) =
+            (self.settings.databases_per_admission, &counted_as)
+            && self.store.admitted(counted_as).map_err(internal)? >= limit
         {
             return Err(ErrorCode::QuotaExceeded.into());
         }
+        record.admission = counted_as;
+        db.record.admission = counted_as;
         let recipients = grants
             .iter()
             .map(|grant| db.check_grant(grant))
@@ -335,6 +349,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         }
         db.keep(&create, entry.to_vec(), now);
         self.cache(db);
+        if self.settings.databases_per_address.is_some() {
+            self.limits.created(address, now);
+        }
         Ok(Body::Ok)
     }
 

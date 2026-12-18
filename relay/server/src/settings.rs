@@ -49,8 +49,13 @@ pub struct Settings {
     pub max_blob_bytes: u64,
     /// The bytes a database may use (10.3); `None` for no quota.
     pub quota_bytes: Option<u64>,
-    /// The databases one admission value may create (10.3); `None` for no limit.
+    /// The databases one admission value may create (10.3), counted under what the admission
+    /// policy says ([`Admit`](crate::Admit)); `None` for no limit.
     pub databases_per_admission: Option<u64>,
+    /// The databases one address may create in a day, an IPv6 address counting by its /64;
+    /// `None` for no limit. A floor for a relay whose admission is open: it is counted in
+    /// memory, so a restart forgets it, and it does not stop someone with many addresses.
+    pub databases_per_address: Option<u32>,
     /// Device list entries a device may add in a day (6.7). 100 by default.
     pub entries_per_device_per_day: u64,
     /// Device list entries a database may hold (6.7). 10,000 by default.
@@ -96,6 +101,7 @@ impl Settings {
             max_blob_bytes: 1 << 30,
             quota_bytes: None,
             databases_per_admission: None,
+            databases_per_address: None,
             entries_per_device_per_day: 100,
             entries_per_database: 10_000,
             logins_per_minute: 10,
@@ -122,7 +128,7 @@ impl Settings {
     pub fn check(&self) -> Result<(), InvalidSetting> {
         let spec = Self::new(&self.origin);
         let one = |field, value: u64, most: u64| (field, value, 1, most);
-        let ranges: [(&'static str, u64, u64, u64); 13] = [
+        let ranges: [(&'static str, u64, u64, u64); 15] = [
             one(
                 "max_batch_bytes",
                 self.max_batch_bytes as u64,
@@ -174,6 +180,18 @@ impl Settings {
                 "unfinished_blob_lifetime",
                 self.unfinished_blob_lifetime,
                 DAY,
+                u64::MAX,
+            ),
+            (
+                "databases_per_admission",
+                self.databases_per_admission.unwrap_or(1),
+                1,
+                u64::MAX,
+            ),
+            (
+                "databases_per_address",
+                self.databases_per_address.map_or(1, u64::from),
+                1,
                 u64::MAX,
             ),
             (

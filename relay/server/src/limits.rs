@@ -1,5 +1,6 @@
 //! The rate limits of `spec/sync.md` section 14 that the relay keeps in memory: logins and
-//! mailbox requests a minute per address, and batches a second per device. Addresses are kept
+//! mailbox requests a minute per address, and batches a second per device; and the relay's
+//! own limit of databases created a day per address. Addresses are kept
 //! in memory only, never stored (10.1). An IPv6 address counts by its /64, the block one
 //! network is usually given, so that a client cannot pass the limit by changing the address's
 //! last 64 bits. [`Limits::prune`], run from the relay's tick, forgets what no longer counts.
@@ -9,7 +10,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use cairndb_sync::device_list::Fingerprint;
 
-use crate::settings::MINUTE;
+use crate::settings::{DAY, MINUTE};
 
 /// The relay's counters.
 #[derive(Debug, Default)]
@@ -17,6 +18,8 @@ pub(crate) struct Limits {
     logins: HashMap<IpAddr, VecDeque<u64>>,
     mailbox: HashMap<IpAddr, VecDeque<u64>>,
     batches: HashMap<Fingerprint, Bucket>,
+    /// When each address created its databases in the last day.
+    created: HashMap<IpAddr, VecDeque<u64>>,
 }
 
 /// A token bucket: `tokens` left at `at`, in thousandths of a batch.
@@ -41,6 +44,30 @@ impl Limits {
         now: u64,
     ) -> Result<(), u64> {
         count(&mut self.mailbox, address_key(address), per_minute, now)
+    }
+
+    /// Whether `address` may create another database: `Err` with the milliseconds to wait
+    /// when it created `per_day` in the day up to `now`. Only a database created counts
+    /// ([`Limits::created`]).
+    pub(crate) fn may_create(&self, address: IpAddr, per_day: u32, now: u64) -> Result<(), u64> {
+        let Some(times) = self.created.get(&address_key(address)) else {
+            return Ok(());
+        };
+        let recent = || times.iter().filter(|at| *at + DAY > now);
+        if recent().count() < per_day as usize {
+            return Ok(());
+        }
+        let first = recent().min().copied().unwrap_or(now);
+        Err((first + DAY).saturating_sub(now).max(1))
+    }
+
+    /// Counts a database that `address` created at `now`.
+    pub(crate) fn created(&mut self, address: IpAddr, now: u64) {
+        let times = self.created.entry(address_key(address)).or_default();
+        while times.front().is_some_and(|first| first + DAY <= now) {
+            times.pop_front();
+        }
+        times.push_back(now);
     }
 
     /// Takes one batch from `device`'s bucket of `burst`, refilled at `per_second`; `Err` with
@@ -77,6 +104,8 @@ impl Limits {
             |times: &mut VecDeque<u64>| times.back().is_some_and(|last| last + MINUTE > now);
         self.logins.retain(|_, times| recent(times));
         self.mailbox.retain(|_, times| recent(times));
+        self.created
+            .retain(|_, times| times.back().is_some_and(|last| last + DAY > now));
         let full = u64::from(burst) * ONE;
         self.batches.retain(|_, bucket| {
             let refill = now
@@ -138,6 +167,21 @@ mod tests {
         let other = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1));
         limits.login(other, 10, 1_500).unwrap();
         limits.login(HOME, 10, 61_000).unwrap();
+    }
+
+    #[test]
+    fn databases_a_day_per_address() {
+        let mut limits = Limits::default();
+        for at in 0..3 {
+            limits.may_create(HOME, 3, at).unwrap();
+            limits.created(HOME, at);
+        }
+        assert_eq!(limits.may_create(HOME, 3, 10), Err(DAY - 10));
+        let other = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1));
+        limits.may_create(other, 3, 10).unwrap();
+        limits.may_create(HOME, 3, DAY).unwrap();
+        limits.prune(50, 500, DAY + 2);
+        assert!(limits.created.is_empty());
     }
 
     #[test]

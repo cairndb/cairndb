@@ -18,9 +18,10 @@ mod sqlite;
 
 use std::sync::Arc;
 
-use cairndb_relay::{Access, Closed, Open, Relay};
+use cairndb_relay::{Access, AdmissionRequest, Admit, Open, Relay};
+use cairndb_sync::device_list::{Fingerprint, SyncId};
 
-pub use config::Config;
+pub use config::{Admission, Config};
 use sqlite::SqliteStore;
 
 /// Runs the relay that `config` describes until the process is asked to stop (SIGTERM or
@@ -31,25 +32,77 @@ use sqlite::SqliteStore;
 ///
 /// A message when the store cannot be opened or the address cannot be listened on.
 pub async fn run(config: Config) -> Result<(), String> {
-    if config.admission_open {
-        serve(config, Open).await
-    } else {
-        serve(config, Closed).await
-    }
+    run_with(config, Open).await
 }
 
-async fn serve<A: Access + Send + 'static>(config: Config, access: A) -> Result<(), String> {
+/// As [`run`], with the app's access hook (`spec/sync.md` section 4.1, "app token"): `access`
+/// is asked on every connection, login and blob request with the app's token, which a request
+/// carries in the header [`Config::app_token_header`]. It is also asked on each
+/// `createDatabase` that the operator's admission policy ([`Config::admission`]) lets through,
+/// and may refuse it. With `token` admission, the quota counts the token's subject, and what
+/// the hook's [`Admit::Admitted`] says it counts under is not used.
+///
+/// # Errors
+///
+/// As [`run`].
+pub async fn run_with<A: Access + Send + 'static>(config: Config, access: A) -> Result<(), String> {
+    if axum::http::HeaderName::from_bytes(config.app_token_header.as_bytes()).is_err() {
+        return Err(format!(
+            "the app token header is not a header name: {}",
+            config.app_token_header
+        ));
+    }
+    let policy = Policy {
+        admission: config.admission.clone(),
+        app: access,
+    };
     let store = SqliteStore::open(&config.store)
         .map_err(|e| format!("the store {}: {e}", config.store.display()))?;
     // The memory for bytes in flight, shared by the requests read and the large replies.
     let memory = Arc::new(tokio::sync::Semaphore::new(config.buffer_bytes));
-    let relay = Relay::with_access(config.settings.clone(), store, access);
+    let relay = Relay::with_access(config.settings.clone(), store, policy);
     let commands = actor::start(relay, memory.clone());
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| format!("listening on {}: {e}", config.listen))?;
     http::serve(listener, commands, memory, &config, stop_signal()).await;
     Ok(())
+}
+
+/// The operator's admission policy, then the app's hook: a database is created only if both
+/// let it, and a token's subject is what the quota counts.
+struct Policy<A> {
+    admission: Admission,
+    app: A,
+}
+
+impl<A: Access> Access for Policy<A> {
+    fn connect(&self, app_token: Option<&[u8]>) -> bool {
+        self.app.connect(app_token)
+    }
+
+    fn login(&self, app_token: Option<&[u8]>, signer: &Fingerprint, sync_ids: &[SyncId]) -> bool {
+        self.app.login(app_token, signer, sync_ids)
+    }
+
+    fn blob(&self, app_token: Option<&[u8]>, signer: &Fingerprint, sync_id: &SyncId) -> bool {
+        self.app.blob(app_token, signer, sync_id)
+    }
+
+    fn admit(&self, request: &AdmissionRequest<'_>) -> Admit {
+        match &self.admission {
+            Admission::Closed => Admit::Refused,
+            Admission::Open => self.app.admit(request),
+            Admission::Token(tokens) => {
+                let admitted = tokens.admit(request);
+                if admitted == Admit::Refused || self.app.admit(request) == Admit::Refused {
+                    Admit::Refused
+                } else {
+                    admitted
+                }
+            }
+        }
+    }
 }
 
 /// Waits until the process is asked to stop: SIGTERM (as a container runtime or a service
@@ -71,5 +124,56 @@ async fn stop_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cairndb_crypto::Key;
+    use cairndb_relay::{TokenAdmission, admission_token};
+
+    use super::*;
+
+    /// Refuses every database, or counts each under `other`.
+    struct App(bool);
+
+    impl Access for App {
+        fn admit(&self, _: &AdmissionRequest<'_>) -> Admit {
+            if self.0 {
+                Admit::Admitted {
+                    counted_as: Some(b"other".to_vec()),
+                }
+            } else {
+                Admit::Refused
+            }
+        }
+    }
+
+    #[test]
+    fn with_tokens_the_app_may_refuse_and_the_subject_counts() {
+        let key = Key::from_bytes([1; 32]);
+        let tokens = TokenAdmission::new(vec![key.clone()]).unwrap();
+        let sync_id = [7; 16];
+        let token = admission_token(&key, &sync_id, 2_000, b"alice").unwrap();
+        let mut request = cairndb_relay::AdmissionRequest::new(&sync_id, 1_000);
+        request.admission = Some(&token);
+        let policy = |app| Policy {
+            admission: Admission::Token(tokens.clone()),
+            app: App(app),
+        };
+        assert_eq!(policy(false).admit(&request), Admit::Refused);
+        assert_eq!(
+            policy(true).admit(&request),
+            Admit::Admitted {
+                counted_as: Some(b"alice".to_vec())
+            }
+        );
+        request.admission = None;
+        assert_eq!(policy(true).admit(&request), Admit::Refused);
+        let closed = Policy {
+            admission: Admission::Closed,
+            app: App(true),
+        };
+        assert_eq!(closed.admit(&request), Admit::Refused);
     }
 }

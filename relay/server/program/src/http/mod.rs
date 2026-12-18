@@ -64,6 +64,8 @@ struct Shared {
     rates: Rates,
     /// The relay's largest blob, given with `tooLarge`.
     max_blob_bytes: u64,
+    /// The request header that carries the app's token, for the app's access hook.
+    app_token_header: String,
 }
 
 /// A connection's places in the connection limits, overall and for its address. When it
@@ -111,6 +113,7 @@ pub async fn serve(
         token_transfers: Arc::new(Addresses::keys(limits::TRANSFERS_PER_TOKEN)),
         rates: Rates::new(),
         max_blob_bytes: config.settings.max_blob_bytes,
+        app_token_header: config.app_token_header.clone(),
     });
     let router = Router::new()
         .route("/v1/health", get(health))
@@ -275,6 +278,23 @@ fn client_address(
         .parse()
         .ok()
         .or_else(|| value.parse::<SocketAddr>().ok().map(|a| a.ip()))
+}
+
+/// The largest app token read from a request.
+const MAX_APP_TOKEN: usize = 8 << 10;
+
+/// The app's token in `headers`, for the app's access hook: the app token header's value as
+/// it came, `None` without one. `malformed` when the header comes more than once or its value
+/// is over 8 KiB, so that a hook never sees a token cut short or one of two chosen for it.
+fn app_token(shared: &Shared, headers: &HeaderMap) -> Result<Option<Vec<u8>>, ErrorCode> {
+    let mut values = headers.get_all(shared.app_token_header.as_str()).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() || value.len() > MAX_APP_TOKEN {
+        return Err(ErrorCode::Malformed);
+    }
+    Ok(Some(value.as_bytes().to_vec()))
 }
 
 /// Sends `command` to the relay's thread and waits for its answer.

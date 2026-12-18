@@ -8,9 +8,9 @@ A preview for operators: the relay program can be built and run, but no CairnDB 
 
 A **relay** is the server that devices sync through. Each device sends its changes to the relay, sealed so that only the database's devices can read them, and fetches the changes of the others. You run the relay yourself, as one program, `cairndb-relay`, with its data in one SQLite file. This page shows how to run it with Docker behind a proxy that handles TLS, how to set it, back it up and upgrade it, and what it can and cannot see.
 
-:::warning Not ready to face the internet with open admission
+:::warning Use token admission on the internet
 
-With `CAIRNDB_RELAY_ADMISSION=open`, anyone who reaches the relay can create databases, and there is no limit on how many yet, so its disk can fill. Until admission by a token you check is built, let only your own apps reach a relay with open admission: a private network, or a proxy that lets through only them. Never open the relay's own port to the public.
+With `CAIRNDB_RELAY_ADMISSION=open`, anyone who reaches the relay can create databases. Each address may create only 10 a day by default, but someone with many addresses can still fill its disk. For a relay that faces the internet, use `token`, so that only devices your app's server lets in can create databases ([Admission and quotas](#admission-and-quotas)). Keep `open` for a relay that only your own apps reach, such as one on a private network. In every case, never open the relay's own port to the public: put a proxy with TLS in front of it.
 
 :::
 
@@ -29,7 +29,7 @@ docker run -d --name relay -e CAIRNDB_RELAY_ORIGIN=https://relay.example.org -e 
 ```
 
 - **Origin** is the address devices are configured with, such as `https://relay.example.org`. Devices sign it when they log in, so it must be the address they use, not the relay's own port.
-- **Admission** says who may create a database: `open` (anyone) or `closed` (no one; the databases already there keep working). There is no default: the relay does not start without one. A relay that starts `closed` holds no database and can serve none: to try it, run it `open` where only your own devices reach it, and switch to `closed` (and start it again) once your databases are on it.
+- **Admission** says who may create a database: `token` (a device with a token your app's server signed, see [Admission and quotas](#admission-and-quotas)), `open` (anyone) or `closed` (no one; the databases already there keep working). There is no default: the relay does not start without one. For a relay on the internet, choose `token`. A relay that starts `closed` holds no database and can serve none: to try it, run it `open` where only your own devices reach it, and switch to `closed` (and start it again) once your databases are on it.
 - **The volume** `/data` holds the store, `cairndb-relay.sqlite3`. The image runs as a user other than root, and has no shell.
 - **The port** is 8080, plain HTTP. Publish it on `127.0.0.1` only, for a proxy on the same host, as above.
 
@@ -78,9 +78,34 @@ These examples are not run by the site's tests: they were checked with `caddy va
 
 ## Admission and quotas
 
-- **Admission**: with `closed`, no new database can be created. With `open`, any device that reaches the relay can create one. A third choice, admission by a token that your app's server signs and the relay checks, is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+- **Admission**: with `closed`, no new database can be created. With `open`, any device that reaches the relay can create one, up to 10 a day from one address (`CAIRNDB_RELAY_DATABASES_PER_ADDRESS`; an IPv6 address counts by its /64 network). The relay counts this in memory, so a restart forgets it. With `token`, a device creates a database only with a token that your app's server made for that database, as below.
+- **Databases per account**: with `token`, `CAIRNDB_RELAY_DATABASES_PER_SUBJECT` limits the databases made with tokens of one subject, your own id for the account, as below. Unset, there is no limit.
 - **Quota**: each database may use 1 GiB by default (`CAIRNDB_RELAY_QUOTA_BYTES`): its changes, the keys granted to its devices, reports, snapshots and files together (its list of devices has limits of its own). A file counts at its full size from its first part. Past the quota, the relay refuses new data for that database with `quotaExceeded` (see [the protocol's errors](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#13-errors)); what is stored stays readable.
 - **What the relay deletes**, once an hour: changes that a snapshot covers, once the snapshot has been current for the grace period (30 days); snapshots no longer current, after the same period; the changes a removed device had sent past its cut-off (the last change of it that the other devices keep), 90 days after the cut-off was last set or changed; and uploads left unfinished for 7 days. Each pass deletes a limited amount, and the next goes on a minute later. If the clock is more than a day past the last time the relay deleted, the relay deletes nothing and prints a warning every hour, so that a clock set wrong deletes nothing early. This also happens after the relay was stopped for more than a day. Check the host's clock; if it is right, restart the relay once with `CAIRNDB_RELAY_ACCEPT_CLOCK=1`, then remove that setting. A snapshot is one device's packed copy of the database, which a new device downloads instead of every change since the start. SQLite reuses the space freed; the file does not shrink by itself.
+
+### Admission by token
+
+Your app's server decides who may create a database on the relay, and the relay checks its decision. They share a secret key. The relay's side works today; the device's side, which asks your server for a token and sends it, comes with sync in apps ([planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
+
+1. Make a key of 32 random bytes, written as 64 hexadecimal digits, for example with `openssl rand -hex 32`.
+2. Give it to the relay with `CAIRNDB_RELAY_ADMISSION=token`, in a file (one key per line) named by `CAIRNDB_RELAY_ADMISSION_KEYS_FILE`, or in `CAIRNDB_RELAY_ADMISSION_KEYS`. A file keeps the key out of the container's settings, where `docker inspect` would show it; on Linux, make it readable by the relay's user only (`chmod 600`), or the relay warns at start. The relay removes `CAIRNDB_RELAY_ADMISSION_KEYS` from its environment once it has read it. With the Docker image, mount it read-only and let the image's user read it (the image runs as user 65532), for example `-v /etc/cairndb/admission-keys:/run/admission-keys:ro -e CAIRNDB_RELAY_ADMISSION_KEYS_FILE=/run/admission-keys`. The relay never prints a key.
+3. Give the same key to your app's server. When a signed-in user's device is about to create a database, it sends your server the database's **sync id** (16 random bytes the device chooses for it), and your server makes a token for that sync id.
+
+A token is a few bytes: the sync id, when the token expires, and your own id for the account (the **subject**), sealed with an HMAC (a keyed SHA-256 hash) of the key. In Node.js:
+
+```ts file=samples/run/admission-token.ts region=token
+```
+
+Read the key from its hexadecimal form, and keep the token short-lived:
+
+```ts file=samples/run/admission-token.ts region=use
+```
+
+The relay refuses with `admissionRefused` a `createDatabase` with no token, a token of another form, one not made with one of its keys, one for another database, one that has expired by the relay's clock, and one that expires more than an hour ahead (`CAIRNDB_RELAY_ADMISSION_TOKEN_MINUTES`). Keep your server's clock and the relay's close. A token creates only the database it names: sent again, it finds that database already there (`databaseExists`). Make a new token when a device is refused. Treat a token like a session token: send it only over HTTPS and never log it. Anyone who holds a valid one can create that one database first, so the device's own attempt fails and it must start again with a new sync id; it gives no access to any other database.
+
+The subject is what `CAIRNDB_RELAY_DATABASES_PER_SUBJECT` counts: past that many databases for one subject, ever, the relay answers `quotaExceeded`. A token with an empty subject is not counted. The relay keeps a SHA-256 of each subject, so use an opaque id, never an email address or a name. The exact layout is in [the protocol, section 10.3](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#103-other-requests), with test values to check another language's code against.
+
+All the relay's keys belong to your one app's server: more than one is only for changing the key, and `CAIRNDB_RELAY_DATABASES_PER_SUBJECT` counts a subject the same whichever key made its tokens. To change the key: give the relay both keys (one per line in the file, or separated by commas in `CAIRNDB_RELAY_ADMISSION_KEYS`) and restart it, move your server to the new key, wait until the tokens made with the old one have expired, then remove the old key from the relay and restart it again.
 
 ## Back up the store
 
@@ -119,12 +144,17 @@ A relay that misbehaves can refuse service, lose or delete data, or hold back ch
 
 ## Options
 
-Set them as environment variables. The origin and admission are required; sizes are in bytes.
+Set them as environment variables. The origin and admission are required; sizes are in bytes. The admission keys, `CAIRNDB_RELAY_ADMISSION_TOKEN_MINUTES` and `CAIRNDB_RELAY_DATABASES_PER_SUBJECT` are for `token` only: with another admission, the relay does not start.
 
 | Name | Type | Default | What it does |
 |---|---|---|---|
 | `CAIRNDB_RELAY_ORIGIN` | URL | required | The relay's public origin, as devices are configured with it |
-| `CAIRNDB_RELAY_ADMISSION` | `open` or `closed` | required | Whether anyone may create a database |
+| `CAIRNDB_RELAY_ADMISSION` | `token`, `open` or `closed` | required | Who may create a database |
+| `CAIRNDB_RELAY_ADMISSION_KEYS_FILE` | path | none | With `token`: a file of admission keys, each 64 hexadecimal digits, one per line |
+| `CAIRNDB_RELAY_ADMISSION_KEYS` | keys, separated by commas | none | With `token`: the admission keys, if not in a file (set only one of the two) |
+| `CAIRNDB_RELAY_ADMISSION_TOKEN_MINUTES` | number, at least 1 | 60 | With `token`: how far ahead a token's expiry may be |
+| `CAIRNDB_RELAY_DATABASES_PER_SUBJECT` | number, at least 1 | no limit | With `token`: the databases one subject's tokens may create, in all; past it, `quotaExceeded` |
+| `CAIRNDB_RELAY_DATABASES_PER_ADDRESS` | number, at least 1 | 10 with `open`, otherwise no limit | The databases one client address may create in a day; past it, `rateLimited` with the wait |
 | `CAIRNDB_RELAY_LISTEN` | address and port | `127.0.0.1:8080` (`0.0.0.0:8080` in the image) | Where the relay listens |
 | `CAIRNDB_RELAY_STORE` | path | `cairndb-relay.sqlite3` (`/data/cairndb-relay.sqlite3` in the image) | The store's file |
 | `CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER` | header name | none | The header the proxy sets to the client's address, such as `X-Forwarded-For` |
@@ -144,7 +174,7 @@ The relay's other limits (logins and pairing requests a minute, changes a second
 ## Limits
 
 - No CairnDB package syncs through the relay yet: sync in apps is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
-- With open admission, the number of databases has no limit (see the warning at the top).
+- With open admission, the limit of databases per address is kept in memory: a restart forgets it, and someone with many addresses passes it (see the warning at the top).
 - Browsers on another origin cannot upload or download files from the relay yet: allowed origins (CORS) are not built. WebSocket connections are not affected.
 - Plain HTTPS requests at `POST /v1/sync`, for devices that cannot keep a WebSocket open, answer 501 for now.
 - One relay process serves one store. To serve more devices than one machine can, run more relays, each with its own databases.

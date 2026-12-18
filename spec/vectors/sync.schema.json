@@ -26,7 +26,8 @@
         "pairingScan",
         "pairingTyped",
         "storageKeys",
-        "syncState"
+        "syncState",
+        "admissionToken"
       ]
     }
   },
@@ -287,6 +288,36 @@
                 "late": { "type": "boolean" }
               },
               "additionalProperties": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "admissionToken" } } },
+      "then": {
+        "required": ["key", "syncId", "now", "cases"],
+        "properties": {
+          "key": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "syncId": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "now": { "type": "integer", "minimum": 0 },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["name", "token", "expect"],
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string" },
+                "token": { "type": "string", "pattern": "^([0-9a-f]{2})*$" },
+                "expect": { "enum": ["admitted", "refused"] },
+                "subject": { "type": "string", "pattern": "^([0-9a-f]{2})*$" },
+                "why": { "type": "string" }
+              },
+              "if": { "properties": { "expect": { "const": "admitted" } } },
+              "then": { "required": ["subject"] },
+              "else": { "required": ["why"] }
             }
           }
         }

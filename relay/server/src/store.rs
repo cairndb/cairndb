@@ -28,8 +28,9 @@ pub struct DatabaseRecord {
     pub identity: Fingerprint,
     /// When it was created.
     pub created: u64,
-    /// The SHA-256 of the admission value it was created with, if any: the operator's quota of
-    /// databases per admission value counts by it (10.3).
+    /// The SHA-256 of what the admission policy counted it under, if anything (by default
+    /// the admission value it was created with; with a token, the token's subject): the
+    /// operator's quota of databases per admission value counts by it (10.3).
     pub admission: Option<Hash>,
 }
 
@@ -132,7 +133,7 @@ pub trait RelayStore {
     /// The store's error.
     fn databases_of(&self, identity: &Fingerprint) -> Result<Vec<SyncId>, Self::Error>;
 
-    /// How many databases were created with the admission value whose SHA-256 is `admission`.
+    /// How many databases were counted under what has the SHA-256 `admission`.
     ///
     /// # Errors
     ///

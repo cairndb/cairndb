@@ -26,6 +26,7 @@ Test cases for [sync.md](../../sync.md). Each file is one JSON object with `id` 
 | `pairingTyped` | `pairing-002` | Read each text in `readings` (to the 8-byte secret, or the error), and compute the mailbox id, the slots and the comparison code. |
 | `storageKeys` | `storage-001` | Give each object's key in the developer's storage. |
 | `syncState` | `syncstate-001` | For each case, encode `state` as the `syncState` row of [storage.md section 15.1](../../storage.md#151-tables-for-sync-and-encryption-phase-2) and get exactly `cbor`, and decode `cbor` and get `state`. A part not given is at its default. |
+| `admissionToken` | `admission-001` | With the operator's `key`, the database `syncId` and the relay's time `now`, check each `token` as sync.md 10.3 says ("Admission by token"): admit it and give its `subject`, or refuse it. `why` says what is wrong. |
 
 ## Device list vectors
 

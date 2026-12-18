@@ -10,8 +10,7 @@ use std::time::Duration;
 /// How long `health` waits for the relay.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("health") {
         return health();
     }
@@ -23,6 +22,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    forget_admission_keys();
     eprintln!(
         "cairndb-relay: {} on {}, store {}",
         config.settings.origin,
@@ -32,7 +32,17 @@ async fn main() -> ExitCode {
     for warning in config.warnings() {
         eprintln!("cairndb-relay: warning: {warning}");
     }
-    match cairndb_relay_server::run(config).await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("cairndb-relay: starting the runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(cairndb_relay_server::run(config)) {
         Ok(()) => {
             eprintln!("cairndb-relay: stopped");
             ExitCode::SUCCESS
@@ -41,6 +51,20 @@ async fn main() -> ExitCode {
             eprintln!("cairndb-relay: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Removes `CAIRNDB_RELAY_ADMISSION_KEYS` from the process's environment once it is read, so
+/// that the keys are not left there for the rest of the process's life.
+#[allow(
+    unsafe_code,
+    reason = "removing a variable from the environment, before any other thread runs"
+)]
+fn forget_admission_keys() {
+    if std::env::var_os("CAIRNDB_RELAY_ADMISSION_KEYS").is_some() {
+        // SAFETY: called from `main` before the runtime or any other thread is started, so no
+        // other thread can be reading or writing the environment at the same time.
+        unsafe { std::env::remove_var("CAIRNDB_RELAY_ADMISSION_KEYS") };
     }
 }
 

@@ -63,12 +63,20 @@ pub(crate) struct Outgoing {
     pub(crate) logged_in: AtomicBool,
 }
 
-/// A blob request's token, and the blob it names.
-#[derive(Clone, Copy)]
+/// A blob request's token, the app's token if it carried one, and the blob it names.
+#[derive(Clone)]
 pub(crate) struct BlobKey {
     pub(crate) token: [u8; 32],
+    pub(crate) app_token: Option<Arc<[u8]>>,
     pub(crate) sync_id: SyncId,
     pub(crate) address: Hash,
+}
+
+impl BlobKey {
+    /// The app's token, if the request carried one.
+    fn app(&self) -> Option<&[u8]> {
+        self.app_token.as_deref()
+    }
 }
 
 /// What the server asks of the relay.
@@ -77,6 +85,7 @@ pub(crate) enum Command {
     Connect {
         id: ConnectionId,
         address: IpAddr,
+        app_token: Option<Vec<u8>>,
         to: Outbox,
         reply: oneshot::Sender<Result<(), ErrorCode>>,
     },
@@ -209,9 +218,10 @@ fn handle<S: RelayStore, A: Access>(
         Command::Connect {
             id,
             address,
+            app_token,
             to,
             reply,
-        } => match relay.connect(id, address, None, time, &OsRandom) {
+        } => match relay.connect(id, address, app_token.as_deref(), time, &OsRandom) {
             Ok(out) => {
                 connections.insert(id, to);
                 let _ = reply.send(Ok(()));
@@ -258,12 +268,19 @@ fn handle<S: RelayStore, A: Access>(
                 bytes: &bytes,
                 snapshot,
             };
-            let result = relay.put_blob(&key.token, None, &key.sync_id, &key.address, upload, time);
+            let result = relay.put_blob(
+                &key.token,
+                key.app(),
+                &key.sync_id,
+                &key.address,
+                upload,
+                time,
+            );
             drop((bytes, budget));
             let _ = reply.send(result);
         }
         Command::BlobLength { key, reply } => {
-            let result = relay.blob_length(&key.token, None, &key.sync_id, &key.address, time);
+            let result = relay.blob_length(&key.token, key.app(), &key.sync_id, &key.address, time);
             let _ = reply.send(result);
         }
         Command::GetBlob {
@@ -273,11 +290,18 @@ fn handle<S: RelayStore, A: Access>(
             reply,
         } => {
             let range = (start, end);
-            let result = relay.get_blob(&key.token, None, &key.sync_id, &key.address, range, time);
+            let result = relay.get_blob(
+                &key.token,
+                key.app(),
+                &key.sync_id,
+                &key.address,
+                range,
+                time,
+            );
             let _ = reply.send(result);
         }
         Command::DeleteBlob { key, reply } => {
-            let result = relay.delete_blob(&key.token, None, &key.sync_id, &key.address, time);
+            let result = relay.delete_blob(&key.token, key.app(), &key.sync_id, &key.address, time);
             let _ = reply.send(result);
         }
         Command::Stop { .. } => unreachable!("handled by the loop"),

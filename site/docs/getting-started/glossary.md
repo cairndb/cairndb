@@ -6,6 +6,8 @@ title: Glossary
 
 The words these pages use, each in one sentence. Every page uses them in these senses only.
 
+**Admission.** Whether a relay lets a device create a new database on it: for anyone (`open`), for no one (`closed`), or only with a short-lived token that the app's own server signs (`token`). See [Run a relay](../relay.md#admission-and-quotas).
+
 **Base.** The value a field had before two devices changed it at the same time.
 
 **Change.** One thing a device does to the data: an insert, an update, a delete, an addition to a counter or a set, or resolving a conflict.
@@ -100,7 +102,11 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Set.** A list field whose items each appear at most once, changed by adding and removing single items, so that changes from several devices combine.
 
+**Subject.** In a relay's admission token: the app's own opaque id for the account a database is created for. See [Run a relay](../relay.md#admission-by-token).
+
 **Sync.** Devices exchanging the changes the other lacks. Planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+
+**Sync id.** The random 16-byte id of a database that syncs, the same on each of its devices and on the relay.
 
 **Transaction.** Several changes stored together: all of them, or none.
 

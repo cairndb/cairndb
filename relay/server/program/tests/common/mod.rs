@@ -179,6 +179,41 @@ pub fn request(
     }
 }
 
+/// A `createDatabase` for `sync_id` from a new identity, with no admission value.
+pub fn create_body(sync_id: [u8; 16]) -> cairndb_sync::protocol::Body {
+    new_database(sync_id).0
+}
+
+/// As [`create_body`], with the keys of the device the `create` names.
+pub fn new_database(sync_id: [u8; 16]) -> (cairndb_sync::protocol::Body, PrivateKeys) {
+    let identity = PrivateKeys::from_seeds(&Seeds::generate(&OsRandom).unwrap());
+    let seeds = Seeds::generate(&OsRandom).unwrap();
+    let sync = DatabaseSync::create(
+        NewDatabase {
+            sync_id,
+            identity: &identity,
+            device: PrivateKeys::from_seeds(&seeds),
+            device_ids: vec![[1; 16]],
+            epoch_key: Key::from_bytes([1; 32]),
+            admission: None,
+        },
+        &OsRandom,
+    )
+    .unwrap();
+    let list = sync.device_list();
+    let entry = list
+        .entry(list.state().heads().first().unwrap())
+        .unwrap()
+        .encode();
+    let created = cairndb_sync::protocol::Body::CreateDatabase {
+        sync_id,
+        entry,
+        grants: Vec::new(),
+        admission: None,
+    };
+    (created, PrivateKeys::from_seeds(&seeds))
+}
+
 /// A WebSocket on which A created the database and logged in, and A's session token.
 pub fn logged_in(port: u16) -> (WebSocket<MaybeTlsStream<TcpStream>>, [u8; 32]) {
     use cairndb_sync::protocol::{Body as Wire, login};

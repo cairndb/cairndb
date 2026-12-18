@@ -26,12 +26,14 @@ hyper-util = { workspace = true, features = ["tokio"] }
 tower-service.workspace = true
 tungstenite.workspace = true
 base64.workspace = true
+zeroize = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
 cairndb-core = { workspace = true, features = ["test-platform"] }
 serde_json.workspace = true
 tungstenite = { workspace = true, features = ["handshake"] }
 base64.workspace = true
+zeroize = { workspace = true, features = ["alloc"] }
 sha2.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

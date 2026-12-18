@@ -23,7 +23,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 
 use super::limits::{AddressSlot, TRANSFERS_FULL_WAIT};
-use super::{Client, Shared, ask, refusal_with, refused};
+use super::{Client, Shared, app_token, ask, refusal_with, refused};
 use crate::actor::{BlobKey, Command};
 
 /// How long an upload may send nothing before it ends.
@@ -66,8 +66,13 @@ pub(super) async fn blob(
     let Some(token) = bearer(&headers) else {
         return refuse(ErrorCode::Unauthenticated);
     };
+    let app_token = match app_token(&shared, &headers) {
+        Ok(app_token) => app_token.map(Arc::from),
+        Err(code) => return refuse(code),
+    };
     let key = BlobKey {
         token,
+        app_token,
         sync_id,
         address,
     };
@@ -106,7 +111,11 @@ async fn put_blob(
     };
     // The token and the access hook first, so that a refused client sends no bytes in.
     let (reply, answer) = oneshot::channel();
-    ask(shared, Command::BlobLength { key, reply }, answer).await?;
+    let asked = Command::BlobLength {
+        key: key.clone(),
+        reply,
+    };
+    ask(shared, asked, answer).await?;
     let _transfer = transfer(shared, address, key.token)?;
     let mut upload = Upload {
         body,
@@ -122,7 +131,7 @@ async fn put_blob(
         let received = bytes.len() as u64;
         let (reply, answer) = oneshot::channel();
         let command = Command::PutBlob {
-            key,
+            key: key.clone(),
             offset,
             size,
             bytes,
@@ -344,7 +353,11 @@ async fn get_blob(
     };
     // The token and the access hook first, so that a refused client takes no memory.
     let (reply, answer) = oneshot::channel();
-    ask(shared, Command::BlobLength { key, reply }, answer).await?;
+    let asked = Command::BlobLength {
+        key: key.clone(),
+        reply,
+    };
+    ask(shared, asked, answer).await?;
     let transfer = transfer(shared, address, key.token)?;
     // The most an answer holds, until the answer says how much it is.
     let mut budget = take(&shared.budget, MAX_BLOB_READ).await?;

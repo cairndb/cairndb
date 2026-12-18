@@ -1,0 +1,73 @@
+{
+  "id": "admission-001",
+  "description": "Admission tokens a relay checks before it creates a database: two it admits, with the subject its quota counts, and tokens it refuses. The relay's longest token life is its default, an hour.",
+  "spec": [
+    "sync.md#103-other-requests"
+  ],
+  "kind": "admissionToken",
+  "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "syncId": "4d89bf2a8f32d8fc04f59706cdd2e24c",
+  "now": 1798758000000,
+  "cases": [
+    {
+      "name": "valid",
+      "token": "014d89bf2a8f32d8fc04f59706cdd2e24c000001a2ce8bd4000a6163636f756e742d3432e5cf6aece981dbd78fc5c154982c90d9377c930de0d82f081bf5b63f5c79845f",
+      "expect": "admitted",
+      "subject": "6163636f756e742d3432"
+    },
+    {
+      "name": "emptySubject",
+      "token": "014d89bf2a8f32d8fc04f59706cdd2e24c000001a2ce8bd400000f4471210d41a76a5063b9e2088df4e3de44b8302e67b4126e351d406c5ab853",
+      "expect": "admitted",
+      "subject": ""
+    },
+    {
+      "name": "expired",
+      "token": "014d89bf2a8f32d8fc04f59706cdd2e24c000001a2ce54e5800a6163636f756e742d3432046b8a5aa1e6c7da26d6326c065df3b8cf8bb365fbcd79289c83b8cf7c1d38c9",
+      "expect": "refused",
+      "why": "expires at now: a token is valid only before its expiry"
+    },
+    {
+      "name": "tooFarAhead",
+      "token": "014d89bf2a8f32d8fc04f59706cdd2e24c000001a2ce8bd4010a6163636f756e742d3432b727c215672b2a992da10d3b113d4cb17296f937bcebcb12a92295c9aa390a52",
+      "expect": "refused",
+      "why": "expires more than an hour after now, the open-source relay's longest life by default"
+    },
+    {
+      "name": "otherDatabase",
+      "token": "0100000000000000000000000000000000000001a2ce8bd4000a6163636f756e742d3432fff40db6512c76863a7302259d53bf28b8dcf96b85109ec794eb79426dca3715",
+      "expect": "refused",
+      "why": "names another sync id"
+    },
+    {
+      "name": "otherKey",
+      "token": "014d89bf2a8f32d8fc04f59706cdd2e24c000001a2ce8bd4000a6163636f756e742d34320cddcca7f220d34875653e68c11abd9d174946ce7d38c4ac7d7d4d5a1f70a054",
+      "expect": "refused",
+      "why": "the MAC of another key"
+    },
+    {
+      "name": "version2",
+      "token": "024d89bf2a8f32d8fc04f59706cdd2e24c000001a2ce8bd4000a6163636f756e742d3432357ed0546cbb706628fce43b8cbd12d72a6f800b4300af58978d67c277933f5b",
+      "expect": "refused",
+      "why": "version 2, with a MAC that checks"
+    },
+    {
+      "name": "trailingByte",
+      "token": "014d89bf2a8f32d8fc04f59706cdd2e24c000001a2ce8bd4000a6163636f756e742d3432e5cf6aece981dbd78fc5c154982c90d9377c930de0d82f081bf5b63f5c79845f00",
+      "expect": "refused",
+      "why": "one byte after the MAC"
+    },
+    {
+      "name": "subjectTooLong",
+      "token": "014d89bf2a8f32d8fc04f59706cdd2e24c000001a2ce8bd400416161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161b6339de6cfc1882105fab6e879a3de09ce909e8b4043e969900d30a3bbee710d",
+      "expect": "refused",
+      "why": "a subject of 65 bytes, with a MAC that checks"
+    },
+    {
+      "name": "noLabel",
+      "token": "014d89bf2a8f32d8fc04f59706cdd2e24c000001a2ce8bd4000a6163636f756e742d343268bef3ade062b748fcbbe9cf0e63934f38307e7ab263e102ca3cc5d22f06b893",
+      "expect": "refused",
+      "why": "a MAC made without the label"
+    }
+  ]
+}

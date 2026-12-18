@@ -36,12 +36,71 @@ pub trait Access {
         self.login(app_token, signer, std::slice::from_ref(sync_id))
     }
 
-    /// Whether a database may be created with this `admission` value (7.2 step 3). A refusal is
-    /// answered `admissionRefused`.
-    fn admit(&self, app_token: Option<&[u8]>, admission: Option<&[u8]>) -> bool {
-        let _ = (app_token, admission);
-        true
+    /// Whether a database may be created (7.2 step 3), and what the databases-per-admission
+    /// quota ([`Settings::databases_per_admission`](crate::Settings::databases_per_admission))
+    /// counts it under. A refusal is answered `admissionRefused`. By default every database
+    /// is admitted and counted under its whole admission value.
+    fn admit(&self, request: &AdmissionRequest<'_>) -> Admit {
+        Admit::Admitted {
+            counted_as: request.admission.map(<[u8]>::to_vec),
+        }
     }
+}
+
+/// A `createDatabase` the admission policy is asked about. Its `Debug` leaves both tokens
+/// out, so that a hook that logs it logs neither.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct AdmissionRequest<'a> {
+    /// The app's token of the connection, if it carried one.
+    pub app_token: Option<&'a [u8]>,
+    /// The admission value the device sent.
+    pub admission: Option<&'a [u8]>,
+    /// The database to create.
+    pub sync_id: &'a SyncId,
+    /// The relay's time, in milliseconds since the Unix epoch.
+    pub now: u64,
+}
+
+impl<'a> AdmissionRequest<'a> {
+    /// A request to create `sync_id` at `now`, with no app token and no admission value: for
+    /// an app's tests of its own policy.
+    #[must_use]
+    pub fn new(sync_id: &'a SyncId, now: u64) -> Self {
+        Self {
+            app_token: None,
+            admission: None,
+            sync_id,
+            now,
+        }
+    }
+}
+
+impl std::fmt::Debug for AdmissionRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let given = |token: Option<&[u8]>| token.map(|t| format!("{} bytes", t.len()));
+        f.debug_struct("AdmissionRequest")
+            .field("app_token", &given(self.app_token))
+            .field("admission", &given(self.admission))
+            .field("sync_id", &self.sync_id)
+            .field("now", &self.now)
+            .finish()
+    }
+}
+
+/// What an admission policy decides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Admit {
+    /// The database is not created: `admissionRefused`.
+    Refused,
+    /// The database may be created. The databases-per-admission quota counts it under
+    /// `counted_as`, such as the app's account that the token names; with `None` it does not
+    /// count it.
+    Admitted {
+        /// What the quota counts the database under. The relay stores only its SHA-256.
+        counted_as: Option<Vec<u8>>,
+    },
 }
 
 /// Lets everything through: the default.
@@ -55,7 +114,7 @@ impl Access for Open {}
 pub struct Closed;
 
 impl Access for Closed {
-    fn admit(&self, _: Option<&[u8]>, _: Option<&[u8]>) -> bool {
-        false
+    fn admit(&self, _: &AdmissionRequest<'_>) -> Admit {
+        Admit::Refused
     }
 }
