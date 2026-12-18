@@ -81,6 +81,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                         uploader,
                         snapshot: upload.snapshot,
                         hash_state: Sha256::new().serialize().to_vec(),
+                        touched: now,
                     };
                     relay
                         .store
@@ -104,7 +105,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             hasher.update(upload.bytes);
             relay
                 .store
-                .append_blob(sync_id, address, upload.bytes, &hasher.serialize())
+                .append_blob(sync_id, address, upload.bytes, &hasher.serialize(), now)
                 .map_err(store)?;
             let stored = info.stored + upload.bytes.len() as u64;
             if stored == info.size && Hash::from(hasher.finalize()) != *address {
@@ -200,10 +201,10 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 .ok_or(ErrorCode::BlobNotFound)?;
             let named = relay
                 .store
-                .snapshot_headers(sync_id)
+                .snapshots(sync_id)
                 .map_err(store)?
                 .iter()
-                .filter_map(|h| SnapshotHeader::decode(h).ok())
+                .filter_map(|s| SnapshotHeader::decode(&s.header).ok())
                 .any(|h| h.body().address == *address);
             if !blob.snapshot || blob.uploader != device || named {
                 return Err(ErrorCode::Conflict);

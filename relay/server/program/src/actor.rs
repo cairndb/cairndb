@@ -26,6 +26,9 @@ const MOST_BETWEEN_TICKS: u64 = 60_000;
 pub(crate) const UNCOUNTED_MESSAGE: usize = 4 << 10;
 /// The wait told with `rateLimited` when there is no memory for a reply.
 const NO_MEMORY_WAIT: u64 = 1_000;
+/// The least wait told with `goodbye` `unavailable` when the relay stops: about as long as a
+/// restart takes.
+const STOP_RETRY: u64 = 5_000;
 
 /// What a connection's task gets from the relay.
 #[derive(Debug)]
@@ -118,6 +121,9 @@ pub(crate) enum Command {
         key: BlobKey,
         reply: oneshot::Sender<Result<(), ErrorCode>>,
     },
+    /// The program is stopping: `goodbye` to every WebSocket, then the relay and its store are
+    /// closed and the thread ends. The reply comes once the store is closed.
+    Stop { reply: oneshot::Sender<()> },
 }
 
 /// Starts the relay's thread; returns where to send it commands. The thread ends when every
@@ -161,6 +167,13 @@ fn run<S: RelayStore, A: Access>(
             .map_or(most, |at| Duration::from_millis(at.saturating_sub(now())));
         let wait = until_wake.min(most.saturating_sub(last_tick.elapsed()));
         match inbox.recv_timeout(wait) {
+            Ok(Command::Stop { reply }) => {
+                let out = relay.stop(now(), STOP_RETRY);
+                deliver(&mut connections, memory, out, None);
+                drop(relay);
+                let _ = reply.send(());
+                return;
+            }
             Ok(command) => {
                 let (out, place) = handle(&mut relay, &mut connections, command);
                 deliver(&mut connections, memory, out, place);
@@ -173,6 +186,15 @@ fn run<S: RelayStore, A: Access>(
             let out = relay.tick(time);
             deliver(&mut connections, memory, out, None);
             last_tick = Instant::now();
+            if let Some(ahead) = relay.take_held_deletions() {
+                eprintln!(
+                    "cairndb-relay: warning: the clock is {} hours past the last deletion pass, \
+                     so nothing is deleted (asked again every hour). Check the clock. If it is \
+                     right, or the relay was stopped that long, start the relay once with \
+                     CAIRNDB_RELAY_ACCEPT_CLOCK=1",
+                    ahead / 3_600_000
+                );
+            }
         }
     }
 }
@@ -258,6 +280,7 @@ fn handle<S: RelayStore, A: Access>(
             let result = relay.delete_blob(&key.token, None, &key.sync_id, &key.address, time);
             let _ = reply.send(result);
         }
+        Command::Stop { .. } => unreachable!("handled by the loop"),
     }
     (Vec::new(), None)
 }

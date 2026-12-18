@@ -6,7 +6,9 @@ use std::convert::Infallible;
 
 use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 
-use crate::store::{BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry};
+use crate::store::{
+    BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry, StoredSnapshot,
+};
 
 /// A relay store in memory. [`RelayStore::begin`] copies everything it holds, and
 /// [`RelayStore::rollback`] puts the copy back: simple and exact, and fine for the sizes of
@@ -16,6 +18,7 @@ pub struct MemoryStore {
     databases: BTreeMap<SyncId, Database>,
     sessions: BTreeMap<Hash, SessionRecord>,
     mailboxes: BTreeMap<[u8; 16], Mailbox>,
+    last_sweep: Option<u64>,
     /// What it held at `begin`, while a transaction is open.
     saved: Option<Box<MemoryStore>>,
 }
@@ -32,10 +35,10 @@ struct Database {
     deleted: BTreeMap<DeviceId, u64>,
     reports: BTreeMap<Fingerprint, (u64, Vec<u8>)>,
     report_count: u64,
-    snapshot: Option<Vec<u8>>,
-    /// Headers replaced, with when.
-    replaced: Vec<(u64, Vec<u8>)>,
+    /// The headers stored, the current one (if any) last.
+    snapshots: Vec<StoredSnapshot>,
     blobs: BTreeMap<Hash, (BlobInfo, Vec<u8>)>,
+    sweep_at: Option<u64>,
 }
 
 impl MemoryStore {
@@ -109,9 +112,9 @@ impl RelayStore for MemoryStore {
                 deleted: BTreeMap::new(),
                 reports: BTreeMap::new(),
                 report_count: 0,
-                snapshot: None,
-                replaced: Vec::new(),
+                snapshots: Vec::new(),
                 blobs: BTreeMap::new(),
+                sweep_at: None,
             },
         );
         Ok(())
@@ -220,12 +223,61 @@ impl RelayStore for MemoryStore {
         Ok(())
     }
 
+    fn delete_batches_through(
+        &mut self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+        limit: usize,
+    ) -> Result<usize, Infallible> {
+        let db = self.db_mut(sync_id);
+        let doomed: Vec<_> = db
+            .batches
+            .range((*device_id, 0)..=(*device_id, number))
+            .map(|(key, _)| *key)
+            .take(limit)
+            .collect();
+        for key in &doomed {
+            db.batches.remove(key);
+        }
+        let gone = if doomed.len() < limit {
+            Some(number)
+        } else {
+            doomed.last().map(|(_, n)| *n)
+        };
+        if let Some(gone) = gone {
+            let deleted = db.deleted.entry(*device_id).or_default();
+            *deleted = (*deleted).max(gone);
+        }
+        Ok(doomed.len())
+    }
+
+    fn delete_batches_above(
+        &mut self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+        limit: usize,
+    ) -> Result<usize, Infallible> {
+        let db = self.db_mut(sync_id);
+        let doomed: Vec<_> = db
+            .batches
+            .range((*device_id, number.saturating_add(1))..=(*device_id, u64::MAX))
+            .filter(|((_, n), _)| *n > number)
+            .map(|(key, _)| *key)
+            .take(limit)
+            .collect();
+        for key in &doomed {
+            db.batches.remove(key);
+        }
+        Ok(doomed.len())
+    }
+
     fn used(&self, sync_id: &SyncId) -> Result<u64, Infallible> {
         Ok(self.db(sync_id).map_or(0, |db| {
             let batches: usize = db.batches.values().map(Vec::len).sum();
             let reports: usize = db.reports.values().map(|(_, r)| r.len()).sum();
-            let headers: usize = db.snapshot.iter().map(Vec::len).sum::<usize>()
-                + db.replaced.iter().map(|(_, h)| h.len()).sum::<usize>();
+            let headers: usize = db.snapshots.iter().map(|s| s.header.len()).sum();
             // A blob counts at its full size from its first part, so parts cannot pass the quota.
             let blobs: u64 = db.blobs.values().map(|(info, _)| info.size).sum();
             let grants: usize = db.grants.iter().map(|(_, g)| g.len()).sum();
@@ -258,19 +310,18 @@ impl RelayStore for MemoryStore {
     }
 
     fn snapshot(&self, sync_id: &SyncId) -> Result<Option<Vec<u8>>, Infallible> {
-        Ok(self.db(sync_id).and_then(|db| db.snapshot.clone()))
+        Ok(self.db(sync_id).and_then(|db| {
+            db.snapshots
+                .iter()
+                .find(|s| s.replaced.is_none())
+                .map(|s| s.header.clone())
+        }))
     }
 
-    fn snapshot_headers(&self, sync_id: &SyncId) -> Result<Vec<Vec<u8>>, Infallible> {
+    fn snapshots(&self, sync_id: &SyncId) -> Result<Vec<StoredSnapshot>, Infallible> {
         Ok(self
             .db(sync_id)
-            .map(|db| {
-                db.snapshot
-                    .iter()
-                    .cloned()
-                    .chain(db.replaced.iter().map(|(_, h)| h.clone()))
-                    .collect()
-            })
+            .map(|db| db.snapshots.clone())
             .unwrap_or_default())
     }
 
@@ -281,10 +332,23 @@ impl RelayStore for MemoryStore {
         now: u64,
     ) -> Result<(), Infallible> {
         let db = self.db_mut(sync_id);
-        if let Some(old) = db.snapshot.take() {
-            db.replaced.push((now, old));
+        for old in db.snapshots.iter_mut().filter(|s| s.replaced.is_none()) {
+            old.replaced = Some(now);
         }
-        db.snapshot = header.map(<[u8]>::to_vec);
+        if let Some(header) = header {
+            db.snapshots.push(StoredSnapshot {
+                header: header.to_vec(),
+                made: now,
+                replaced: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn delete_snapshot(&mut self, sync_id: &SyncId, header: &[u8]) -> Result<(), Infallible> {
+        self.db_mut(sync_id)
+            .snapshots
+            .retain(|s| s.replaced.is_none() || s.header != header);
         Ok(())
     }
 
@@ -312,11 +376,13 @@ impl RelayStore for MemoryStore {
         address: &Hash,
         bytes: &[u8],
         hash_state: &[u8],
+        now: u64,
     ) -> Result<(), Infallible> {
         if let Some((info, held)) = self.db_mut(sync_id).blobs.get_mut(address) {
             held.extend_from_slice(bytes);
             info.stored = held.len() as u64;
             info.hash_state = hash_state.to_vec();
+            info.touched = now;
         }
         Ok(())
     }
@@ -344,6 +410,63 @@ impl RelayStore for MemoryStore {
     fn delete_blob(&mut self, sync_id: &SyncId, address: &Hash) -> Result<(), Infallible> {
         self.db_mut(sync_id).blobs.remove(address);
         Ok(())
+    }
+
+    fn delete_unfinished_blobs_until(
+        &mut self,
+        time: u64,
+        limit: usize,
+    ) -> Result<usize, Infallible> {
+        let mut count = 0;
+        for db in self.databases.values_mut() {
+            let doomed: Vec<_> = db
+                .blobs
+                .iter()
+                .filter(|(_, (info, _))| !info.is_complete() && info.touched <= time)
+                .map(|(address, _)| *address)
+                .take(limit - count)
+                .collect();
+            for address in &doomed {
+                db.blobs.remove(address);
+            }
+            count += doomed.len();
+            if count == limit {
+                break;
+            }
+        }
+        Ok(count)
+    }
+
+    fn last_sweep(&self) -> Result<Option<u64>, Infallible> {
+        Ok(self.last_sweep)
+    }
+
+    fn set_last_sweep(&mut self, time: u64) -> Result<(), Infallible> {
+        self.last_sweep = Some(time);
+        Ok(())
+    }
+
+    fn sweep_at(&self, sync_id: &SyncId) -> Result<Option<u64>, Infallible> {
+        Ok(self.db(sync_id).and_then(|db| db.sweep_at))
+    }
+
+    fn set_sweep_at(&mut self, sync_id: &SyncId, at: Option<u64>) -> Result<(), Infallible> {
+        self.db_mut(sync_id).sweep_at = at;
+        Ok(())
+    }
+
+    fn sweeps_due(&self, time: u64, count: usize) -> Result<Vec<SyncId>, Infallible> {
+        let mut due: Vec<(u64, SyncId)> = self
+            .databases
+            .values()
+            .filter_map(|db| {
+                db.sweep_at
+                    .filter(|at| *at <= time)
+                    .map(|at| (at, db.record.sync_id))
+            })
+            .collect();
+        due.sort_unstable();
+        Ok(due.into_iter().take(count).map(|(_, id)| id).collect())
     }
 
     fn session(&self, token_hash: &Hash) -> Result<Option<SessionRecord>, Infallible> {

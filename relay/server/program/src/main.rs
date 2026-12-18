@@ -1,14 +1,26 @@
 //! `cairndb-relay`: runs the relay that the environment variables describe (see the crate's
-//! README).
+//! README). `cairndb-relay health` instead asks the relay running on this host whether it
+//! answers, for a container's health check.
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::process::ExitCode;
+use std::time::Duration;
+
+/// How long `health` waits for the relay.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::main]
-async fn main() -> std::process::ExitCode {
+async fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("health") {
+        return health();
+    }
     let config = match cairndb_relay_server::Config::from_variables(|name| std::env::var(name).ok())
     {
         Ok(config) => config,
         Err(error) => {
             eprintln!("cairndb-relay: {error}");
-            return std::process::ExitCode::from(2);
+            return ExitCode::from(2);
         }
     };
     eprintln!(
@@ -21,10 +33,51 @@ async fn main() -> std::process::ExitCode {
         eprintln!("cairndb-relay: warning: {warning}");
     }
     match cairndb_relay_server::run(config).await {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(()) => {
+            eprintln!("cairndb-relay: stopped");
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("cairndb-relay: {error}");
-            std::process::ExitCode::FAILURE
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `GET /v1/health` on the address in `CAIRNDB_RELAY_LISTEN` (this host's own when it listens
+/// on every address): success when the relay answers `ok`.
+fn health() -> ExitCode {
+    let listen = std::env::var("CAIRNDB_RELAY_LISTEN").ok();
+    let mut address: SocketAddr = listen
+        .as_deref()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8080)));
+    if address.ip().is_unspecified() {
+        address.set_ip(match address.ip() {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        });
+    }
+    let answered = || -> std::io::Result<bool> {
+        let mut stream = TcpStream::connect_timeout(&address, HEALTH_TIMEOUT)?;
+        stream.set_read_timeout(Some(HEALTH_TIMEOUT))?;
+        stream.set_write_timeout(Some(HEALTH_TIMEOUT))?;
+        stream.write_all(
+            b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )?;
+        let mut response = Vec::new();
+        stream.take(4096).read_to_end(&mut response)?;
+        Ok(response.starts_with(b"HTTP/1.1 200") && response.ends_with(b"ok"))
+    };
+    match answered() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => {
+            eprintln!("cairndb-relay health: {address} did not answer ok");
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("cairndb-relay health: {address}: {error}");
+            ExitCode::FAILURE
         }
     }
 }

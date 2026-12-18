@@ -1,0 +1,10 @@
+# What the relay image's build leaves out of the repository: everything but the Rust
+# workspace it compiles. Build output and dependencies of other languages would make the
+# build's context gigabytes.
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!relay/
+**/target/
+**/node_modules/

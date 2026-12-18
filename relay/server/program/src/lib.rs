@@ -23,7 +23,9 @@ use cairndb_relay::{Access, Closed, Open, Relay};
 pub use config::Config;
 use sqlite::SqliteStore;
 
-/// Runs the relay that `config` describes until the process ends.
+/// Runs the relay that `config` describes until the process is asked to stop (SIGTERM or
+/// SIGINT, Ctrl+C on Windows): then it says `goodbye` to every WebSocket, closes the store and
+/// returns.
 ///
 /// # Errors
 ///
@@ -46,6 +48,28 @@ async fn serve<A: Access + Send + 'static>(config: Config, access: A) -> Result<
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| format!("listening on {}: {e}", config.listen))?;
-    http::serve(listener, commands, memory, &config).await;
+    http::serve(listener, commands, memory, &config, stop_signal()).await;
     Ok(())
+}
+
+/// Waits until the process is asked to stop: SIGTERM (as a container runtime or a service
+/// manager sends) or SIGINT.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+            // Without SIGTERM, Ctrl+C still stops it, and SIGTERM ends it as before.
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

@@ -1,10 +1,10 @@
 //! The program's configuration, read from environment variables: where to listen, where the
 //! store is, the relay's public origin, and the operator's settings (`spec/sync.md` section 16,
-//! "Relay operator settings"). Only the origin is required; every other value has a default.
+//! "Relay operator settings"). The origin and the admission policy are required; every other value has a default.
 //! The limits of section 14 may be lowered, never raised ([`Settings::check`]). The program's
-//! own limits on connections and memory, and the proxies it trusts, are read here too. Not read yet:
-//! admission by a token the operator checks (10.3), the access hook, browser origins (CORS) and
-//! the snapshot grace period.
+//! own limits on connections and memory, and the proxies it trusts, are read here too. Not read
+//! yet: admission by a token the operator checks (10.3), the access hook and browser origins
+//! (CORS).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -51,7 +51,7 @@ pub struct Config {
     pub transfers_per_address: usize,
     /// The memory for request bytes in flight (`CAIRNDB_RELAY_BUFFER_BYTES`, 256 MiB by
     /// default, at least 20 MiB): upload parts, WebSocket messages, download answers and
-    /// WebSocket replies over 64 KiB, from when they are read or made until the relay has
+    /// WebSocket replies over 4 KiB, from when they are read or made until the relay has
     /// handled them or they are written. Past it,
     /// requests wait.
     pub buffer_bytes: usize,
@@ -92,7 +92,26 @@ const VARIABLES: &[(&str, &str)] = &[
         "CAIRNDB_RELAY_DEVICE_LIST_CACHE_BYTES",
         "device_list_cache_bytes",
     ),
+    ("CAIRNDB_RELAY_SNAPSHOT_GRACE_DAYS", "snapshot_grace"),
+    (
+        "CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS",
+        "unfinished_blob_lifetime",
+    ),
 ];
+
+/// `CAIRNDB_RELAY_ACCEPT_CLOCK`: whether the first deletion pass accepts the clock.
+fn accept_clock(variable: impl Fn(&str) -> Option<String>) -> Result<bool, String> {
+    match variable("CAIRNDB_RELAY_ACCEPT_CLOCK").as_deref() {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!("CAIRNDB_RELAY_ACCEPT_CLOCK: 1 or 0, not {other}")),
+    }
+}
+
+/// The settings given in days, kept in milliseconds.
+const IN_DAYS: &[&str] = &["snapshot_grace", "unfinished_blob_lifetime"];
+/// A day, in milliseconds.
+const DAY: u64 = 24 * 60 * 60_000;
 
 impl Config {
     /// The configuration that `variable` gives, for example `std::env::var`.
@@ -124,6 +143,7 @@ impl Config {
         };
         let mut settings = Settings::new(&origin);
         settings.quota_bytes = Some(DEFAULT_QUOTA);
+        settings.accept_clock = accept_clock(&variable)?;
         for (name, field) in VARIABLES {
             let Some(text) = variable(name) else {
                 continue;
@@ -138,7 +158,11 @@ impl Config {
                 .iter()
                 .find(|(_, field)| *field == invalid.field)
                 .map_or(invalid.field, |(name, _)| name);
-            format!("{name}: from {} to {}", invalid.least, invalid.most)
+            if IN_DAYS.contains(&invalid.field) {
+                format!("{name}: a number of days, at least {}", invalid.least / DAY)
+            } else {
+                format!("{name}: from {} to {}", invalid.least, invalid.most)
+            }
         })?;
         let client_address_header = header_name(&variable)?;
         let trusted_proxies = match variable("CAIRNDB_RELAY_TRUSTED_PROXIES") {
@@ -203,6 +227,13 @@ impl Config {
     #[must_use]
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
+        if self.settings.accept_clock {
+            warnings.push(
+                "CAIRNDB_RELAY_ACCEPT_CLOCK=1: the first deletion pass takes the clock as right \
+                 however far it is past the last one; unset it once the relay has started"
+                    .to_owned(),
+            );
+        }
         let named = self.trusted_proxies != LOOPBACK;
         match &self.client_address_header {
             None if named => warnings.push(
@@ -276,6 +307,10 @@ fn set(settings: &mut Settings, field: &str, value: u64) -> Result<(), ()> {
         "batches_per_second" => settings.batches_per_second = small(value)?,
         "batch_burst" => settings.batch_burst = small(value)?,
         "device_list_cache_bytes" => settings.device_list_cache_bytes = size(value)?,
+        "snapshot_grace" => settings.snapshot_grace = value.checked_mul(DAY).ok_or(())?,
+        "unfinished_blob_lifetime" => {
+            settings.unfinished_blob_lifetime = value.checked_mul(DAY).ok_or(())?;
+        }
         _ => unreachable!("every field of VARIABLES is set here"),
     }
     Ok(())
@@ -390,5 +425,16 @@ mod tests {
         assert!(config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_QUOTA_BYTES", "lots")]).is_err());
         let quota = config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_QUOTA_BYTES", "1000")]).unwrap();
         assert_eq!(quota.settings.quota_bytes, Some(1000));
+        let accept = config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_ACCEPT_CLOCK", "1")]).unwrap();
+        assert!(accept.settings.accept_clock);
+        assert!(accept.warnings()[0].contains("CAIRNDB_RELAY_ACCEPT_CLOCK"));
+        assert!(config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_ACCEPT_CLOCK", "yes")]).is_err());
+        let grace = config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_SNAPSHOT_GRACE_DAYS", "60")]).unwrap();
+        assert_eq!(grace.settings.snapshot_grace, 60 * DAY);
+        let short = config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS", "0")]);
+        assert_eq!(
+            short.unwrap_err(),
+            "CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS: a number of days, at least 1"
+        );
     }
 }

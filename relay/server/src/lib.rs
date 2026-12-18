@@ -14,6 +14,8 @@
 //!   `fetchSnapshot` (8.4).
 //! - `blobs`: blob uploads, downloads and `DELETE` (4.1).
 //! - `mailbox`: the pairing mailbox (9.4).
+//! - `deletion`: the deletion pass: covered batches, old snapshots, removed devices' batches
+//!   above their cut-offs, and unfinished blobs (6.7, 8.4, 10.3).
 //! - `limits`: rate limits per address and per device (14).
 //! - `access`: the app's access hook and admission policy, open by default.
 //! - `settings`: the operator's settings.
@@ -23,6 +25,7 @@ mod access;
 mod batches;
 mod blobs;
 mod database;
+mod deletion;
 mod limits;
 mod login;
 mod mailbox;
@@ -39,4 +42,6 @@ pub use limits::address_key;
 pub use memory::MemoryStore;
 pub use relay::{ConnectionId, Output, Relay};
 pub use settings::{InvalidSetting, Settings};
-pub use store::{BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry};
+pub use store::{
+    BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry, StoredSnapshot,
+};

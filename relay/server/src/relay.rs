@@ -37,8 +37,8 @@ pub enum Output {
         /// The connection.
         connection: ConnectionId,
         /// 1000 after `goodbye` or a refused login, 1002 after a message it could not read,
-        /// 1009 after one over 6 MiB, 1001 after 90 seconds of silence (4.2) or a minute with no
-        /// login and no mailbox request (12.2).
+        /// 1009 after one over 6 MiB, 1001 after 90 seconds of silence (4.2), a minute with no
+        /// login and no mailbox request (12.2), or `goodbye` `unavailable` when the relay stops.
         code: u16,
     },
 }
@@ -64,6 +64,11 @@ pub struct Relay<S, A = Open> {
     /// Counts reads of `databases`, to tell which list was used least recently.
     pub(crate) database_reads: u64,
     pub(crate) limits: Limits,
+    /// When [`Relay::tick`] next runs the deletion pass.
+    pub(crate) next_sweep: u64,
+    /// How far past the last deletion pass the clock was when a pass was last held back, until
+    /// [`Relay::take_held_deletions`] reads it.
+    pub(crate) held: Option<u64>,
 }
 
 /// One connection's state (12.2).
@@ -190,6 +195,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             databases: HashMap::new(),
             database_reads: 0,
             limits: Limits::default(),
+            next_sweep: 0,
+            held: None,
         }
     }
 
@@ -344,7 +351,10 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     /// connections silent for 90 seconds, those with no login that sent no mailbox request for a
     /// minute (nor opened in it), and those whose sessions expired (with `goodbye` `sessionExpired`),
     /// deletes expired sessions and mailboxes older than 10 minutes, and forgets rate counts
-    /// that no longer count. Only the connections due are looked at. The server calls it at
+    /// that no longer count. Only the connections due are looked at. Once an hour, it also runs
+    /// the deletion pass: batches covered by a snapshot current for the grace period,
+    /// snapshots no longer current after it, removed devices' batches above their cut-offs
+    /// after 90 days, and blobs left unfinished (10.3). The server calls it at
     /// [`Relay::wakes_at`], and at least once a minute.
     pub fn tick(&mut self, now: u64) -> Vec<Output> {
         let mut out = Vec::new();
@@ -364,6 +374,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             self.schedule(id);
         }
         self.sweep_mailboxes(now);
+        self.sweep(now);
         // A failure leaves them for the next tick: an expired session is refused when read.
         let _ = self.store.delete_sessions_until(now);
         let settings = &self.settings;
@@ -401,6 +412,13 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             });
         }
         out
+    }
+
+    /// Whether the last [`Relay::tick`]s held the deletion pass back because the clock was
+    /// more than a day past the last pass, and by how much it was then, in milliseconds; read
+    /// once. It comes at most once an hour, for the server to warn: the clock may be wrong.
+    pub fn take_held_deletions(&mut self) -> Option<u64> {
+        self.held.take()
     }
 
     /// When [`Relay::tick`] next has something to do for a connection: a push held back, its 90
@@ -653,6 +671,34 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if let Some(gone) = self.connections.remove(&connection) {
             self.end_tokens(&gone.tokens, now);
         }
+    }
+
+    /// Says `goodbye` `unavailable` to every open connection, with `retry_after` milliseconds
+    /// as the least wait before connecting again, and closes them with 1001, as the server
+    /// stops (4.2). Their tokens end 10 minutes from `now`, as after any close, so that a
+    /// device's blob transfers can go on once the relay is back.
+    pub fn stop(&mut self, now: u64, retry_after: u64) -> Vec<Output> {
+        let open: Vec<ConnectionId> = self.connections.keys().copied().collect();
+        let mut out = Vec::new();
+        // The tokens' new ends are written together: one commit, not one per connection. If
+        // it fails, each token keeps its own expiry, at most a day.
+        let together = self.store.begin().is_ok();
+        for connection in open {
+            self.close(connection, now);
+            let body = Body::Goodbye {
+                code: ErrorCode::Unavailable.code(),
+                retry_after,
+            };
+            out.push(send(connection, 0, body));
+            out.push(Output::Close {
+                connection,
+                code: 1001,
+            });
+        }
+        if together && self.store.commit().is_err() {
+            self.store.rollback();
+        }
+        out
     }
 
     /// Ends at once every open connection with a session of `signer` and its tokens, as the app

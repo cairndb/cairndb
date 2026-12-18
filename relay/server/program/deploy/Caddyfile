@@ -1,0 +1,9 @@
+# Caddy in front of the relay: it gets and renews the TLS certificate for the relay's name, and
+# passes HTTP and WebSocket requests on, streamed both ways. It sets X-Forwarded-For to the
+# client's address.
+relay.example.org {
+	reverse_proxy relay:8080 {
+		# Blob downloads go out as the relay writes them
+		flush_interval -1
+	}
+}

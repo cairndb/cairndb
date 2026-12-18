@@ -107,13 +107,17 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             let next = highest.get(id).copied().unwrap_or(0) + 1;
             return Err(Refusal::with(ErrorCode::Gap, Value::Uint(next)));
         }
+        // Only a whole blob uploaded as snapshot content: a header that named an attachment
+        // would have the deletion pass delete it once the header is gone.
         let blob = self.store.blob(&sync_id, &body.address).map_err(internal)?;
-        if !blob.is_some_and(|b| b.is_complete()) {
+        if !blob.is_some_and(|b| b.snapshot && b.is_complete()) {
             return Err(ErrorCode::BlobNotFound.into());
         }
         self.store
             .set_snapshot(&sync_id, Some(bytes), now)
-            .map_err(internal)
+            .map_err(internal)?;
+        // The batches it covers, and the snapshot it replaces, go after the grace period.
+        self.sweep_by(&sync_id, now.saturating_add(self.settings.snapshot_grace))
     }
 
     /// `fetchSnapshot`: the current header, if any.

@@ -279,7 +279,7 @@ pub struct Outcome {
 pub struct DatabaseHeads {
     /// The database.
     pub sync_id: SyncId,
-    /// The highest batch number stored per device id.
+    /// The highest batch number stored or deleted per device id.
     pub batch_heads: BTreeMap<DeviceId, u64>,
     /// The heads of the device list.
     pub entry_heads: Vec<Hash>,

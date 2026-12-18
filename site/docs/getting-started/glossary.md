@@ -86,7 +86,7 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Record.** One entry in a collection: a key and a value for each field that has one.
 
-**Relay.** A server that carries changes between devices. Planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+**Relay.** A server that carries changes between devices. Sync through it is planned: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md). The relay program itself can already be run: see [Run a relay](../relay.md).
 
 **Restore.** Writing a field's old value again, taken from the record's history, as a new write. Of a database file: putting it back from a backup (see [Database](../core/database.md#copy-or-restore-a-database-file)).
 

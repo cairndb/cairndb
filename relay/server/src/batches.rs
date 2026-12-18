@@ -251,12 +251,19 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         Ok(Body::Heads { databases })
     }
 
-    /// What the relay holds of a database, as `heads` carries it.
+    /// What the relay holds of a database, as `heads` carries it: per device id, the highest
+    /// batch number stored or deleted, so that devices do not send again what a snapshot
+    /// covers.
     pub(crate) fn heads(&mut self, sync_id: &SyncId) -> Result<DatabaseHeads, Refusal> {
         let entry_heads = self.database(sync_id)?.heads();
+        let mut batch_heads = self.store.batch_heads(sync_id).map_err(internal)?;
+        for (id, gone) in self.store.deleted(sync_id).map_err(internal)? {
+            let head = batch_heads.entry(id).or_default();
+            *head = (*head).max(gone);
+        }
         Ok(DatabaseHeads {
             sync_id: *sync_id,
-            batch_heads: self.store.batch_heads(sync_id).map_err(internal)?,
+            batch_heads,
             entry_heads,
             reports: self.store.report_count(sync_id).map_err(internal)?,
             snapshot: self.snapshot_id(sync_id)?,

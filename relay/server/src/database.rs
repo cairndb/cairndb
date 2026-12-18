@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cairndb_crypto::GrantHeader;
 use cairndb_sync::Error;
-use cairndb_sync::device_list::{DeviceList, Entry, Fingerprint, Hash, Kind, SyncId};
+use cairndb_sync::device_list::{DeviceId, DeviceList, Entry, Fingerprint, Hash, Kind, SyncId};
 use cairndb_sync::protocol::{Body, ErrorCode, Outcome, Value};
 
 use crate::access::Access;
 use crate::relay::{Answer, ConnectionId, Refusal, Relay, internal, sha256};
-use crate::settings::{DAY, MAX_REPLY_OBJECTS};
+use crate::settings::{BEYOND_CUTOFF_KEPT, DAY, MAX_REPLY_OBJECTS};
 use crate::store::{DatabaseRecord, RelayStore, StoredEntry};
 
 /// What the relay reads of a database's device list, built from the store's entries.
@@ -23,6 +23,10 @@ pub(crate) struct Database {
     entries: Vec<Stored>,
     /// When the relay stored the entry that removed each removed device (6.7).
     removed_at: BTreeMap<Fingerprint, u64>,
+    /// Each cut-off of the list, by device id, with when the relay stored the entry that last
+    /// set or moved it: the batches above it are deleted 90 days after (6.7, 10.3). Worked out
+    /// again from the stored entries' times when the list is read, so it survives a restart.
+    cutoffs: BTreeMap<DeviceId, (u64, u64)>,
     /// The bytes of its entries: what it counts for in the relay's cache.
     pub(crate) bytes: usize,
     /// The relay's count of reads when it was last read.
@@ -45,6 +49,7 @@ impl Database {
             record,
             entries: Vec::new(),
             removed_at: BTreeMap::new(),
+            cutoffs: BTreeMap::new(),
             bytes: 0,
             read_at: 0,
         };
@@ -62,8 +67,8 @@ impl Database {
         db
     }
 
-    /// Records an entry the list just kept, and when each device it removed was removed. Returns
-    /// the devices it removed.
+    /// Records an entry the list just kept, when each device it removed was removed, and when
+    /// each cut-off it set or moved changed. Returns the devices it removed.
     fn keep(&mut self, entry: &Entry, bytes: Vec<u8>, time: u64) -> Vec<Fingerprint> {
         self.bytes += bytes.len();
         self.entries.push(Stored {
@@ -83,7 +88,28 @@ impl Database {
                 time
             });
         }
+        let now: BTreeMap<DeviceId, u64> = self
+            .list
+            .state()
+            .cutoffs()
+            .iter()
+            .map(|(id, cutoff)| (*id, cutoff.number))
+            .collect();
+        let before = std::mem::take(&mut self.cutoffs);
+        for (id, number) in now {
+            let since = match before.get(&id) {
+                Some(&(held, since)) if held == number => since,
+                _ => time,
+            };
+            self.cutoffs.insert(id, (number, since));
+        }
         newly
+    }
+
+    /// Each cut-off by device id: its batch number, and when the relay stored the entry that
+    /// last set or moved it.
+    pub(crate) fn cutoffs(&self) -> &BTreeMap<DeviceId, (u64, u64)> {
+        &self.cutoffs
     }
 
     /// Whether `device`'s removal was stored less than `window` before `now`.
@@ -329,6 +355,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if let Err(refusal) = self.session(connection, &sync_id, true, true) {
             return Answer::reply(Err(refusal));
         }
+        let cutoffs_before = self.databases[&sync_id].list.state().cutoffs().clone();
         let mut results = Vec::new();
         let mut removed = Vec::new();
         let mut changed = false;
@@ -397,6 +424,16 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if !removed.is_empty() && self.drop_removed_snapshot(&sync_id, now).is_err() {
             return Answer::reply(Err(Refusal::new(ErrorCode::Internal)));
         }
+        // Batches stored above a cut-off are deleted 90 days after it is set or moved: by a new
+        // removal, a racing one that lowers it, or a reset that restates it.
+        let cutoffs_moved = self.databases[&sync_id].list.state().cutoffs() != &cutoffs_before;
+        if cutoffs_moved
+            && self
+                .sweep_by(&sync_id, now.saturating_add(BEYOND_CUTOFF_KEPT))
+                .is_err()
+        {
+            return Answer::reply(Err(Refusal::new(ErrorCode::Internal)));
+        }
         Answer {
             reply: Ok(Body::Results { results }),
             changed: changed.then_some(sync_id),
@@ -453,6 +490,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             self.store
                 .set_snapshot(sync_id, None, now)
                 .map_err(internal)?;
+            self.sweep_by(sync_id, now.saturating_add(self.settings.snapshot_grace))?;
         }
         Ok(())
     }

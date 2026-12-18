@@ -1,0 +1,450 @@
+//! The relay's deletion pass (`spec/sync.md` sections 6.7, 8.4 and 10.3): batches a snapshot
+//! covers and snapshots no longer current go after the grace period, a removed device's
+//! batches above its cut-off after 90 days, and blobs left unfinished after their lifetime.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
+
+use cairndb_crypto::{Key, PrivateKeys, make_grant};
+use cairndb_relay::{BlobUpload, MemoryStore, Relay, RelayStore, Settings};
+use cairndb_sync::device_list::{Body as EntryBody, Entry, EpochStart, Kind, LastBatch, device_id};
+use cairndb_sync::protocol::{Body, ErrorCode, Value};
+use cairndb_sync::snapshot::{HeaderBody, SnapshotHeader};
+use common::*;
+use sha2::{Digest, Sha256};
+
+const MINUTE: u64 = 60_000;
+const HOUR: u64 = 60 * MINUTE;
+const DAY: u64 = 24 * HOUR;
+
+impl World {
+    /// Moves time to `now`, ticking the relay every 12 hours as a running relay's clock moves:
+    /// a jump of more than a day holds the deletion pass back.
+    fn tick_until(&mut self, now: u64) {
+        while self.now.saturating_add(12 * HOUR) < now {
+            self.now += 12 * HOUR;
+            self.relay.tick(self.now);
+        }
+        self.now = now;
+        self.relay.tick(now);
+    }
+
+    /// Moves time to `now` as [`World::tick_until`] does, which closes the connections gone
+    /// silent; then opens A's and B's again and logs them in.
+    fn wait_until(&mut self, now: u64) {
+        self.tick_until(now);
+        self.reconnect(&[A, B]);
+    }
+
+    /// Opens `connections` again, of A and B, and logs them in.
+    fn reconnect(&mut self, connections: &[u64]) {
+        let now = self.now;
+        for &connection in connections {
+            let last = u8::try_from(connection).unwrap();
+            self.relay.close(connection, now);
+            let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, last));
+            self.relay
+                .connect(connection, address, None, now, &SEEDED)
+                .unwrap();
+            let keys = if connection == A {
+                self.a.clone()
+            } else {
+                self.b.clone()
+            };
+            self.log_in(connection, &keys);
+        }
+    }
+
+    /// `connection`'s device uploads `content`, as snapshot content or not; returns its
+    /// address.
+    fn upload(&mut self, connection: u64, content: &[u8], snapshot: bool) -> [u8; 32] {
+        let token = self.token(connection);
+        let address: [u8; 32] = Sha256::digest(content).into();
+        let upload = BlobUpload {
+            offset: 0,
+            size: content.len() as u64,
+            bytes: content,
+            snapshot,
+        };
+        let now = self.now;
+        self.relay
+            .put_blob(&token, None, &SYNC_ID, &address, upload, now)
+            .unwrap();
+        address
+    }
+
+    /// A uploads `content` as snapshot content and puts a snapshot of it that covers A's
+    /// batches up to `through`; returns its id.
+    fn put_snapshot(
+        &mut self,
+        content: &[u8],
+        through: u64,
+        previous: Option<[u8; 16]>,
+    ) -> [u8; 16] {
+        self.upload(A, content, true);
+        let header = self.snapshot_header(content, through, previous);
+        let reply = self.request(
+            A,
+            Body::PutSnapshot {
+                sync_id: SYNC_ID,
+                header,
+            },
+        );
+        assert_eq!(reply, Body::Ok);
+        [content[0]; 16]
+    }
+
+    /// A's header of a snapshot whose blob is `content`, its id the first byte of `content`.
+    fn snapshot_header(&self, content: &[u8], through: u64, previous: Option<[u8; 16]>) -> Vec<u8> {
+        let a = self.a.public_keys().fingerprint();
+        let body = HeaderBody {
+            sync_id: SYNC_ID,
+            snapshot_id: [content[0]; 16],
+            previous,
+            heads: vec![Entry::decode(&self.add_b).unwrap().hash()],
+            frontier: BTreeMap::from([(device_id(&SYNC_ID, &a), (through, [0; 32]))]),
+            epoch: 1,
+            address: Sha256::digest(content).into(),
+            size: content.len() as u64,
+            signer: a,
+        };
+        SnapshotHeader::sign(body, &self.a, &SEEDED)
+            .unwrap()
+            .encode()
+    }
+
+    /// The highest batch the relay holds for `id`.
+    fn head(&self, id: &[u8; 16]) -> u64 {
+        self.relay.store().batch_heads(&SYNC_ID).unwrap()[id]
+    }
+
+    /// Appends `entry`, signed by `keys`, from A.
+    fn append(&mut self, entry: EntryBody, keys: &PrivateKeys) {
+        let entry = Entry::sign(entry, keys, &SEEDED).unwrap().encode();
+        let reply = self.request(
+            A,
+            Body::AppendEntries {
+                sync_id: SYNC_ID,
+                entries: vec![entry],
+                grants: Vec::new(),
+            },
+        );
+        let stored = Body::Results {
+            results: vec![stored(0)],
+        };
+        assert_eq!(reply, stored);
+    }
+
+    /// `fetchBatches` from A with `since`: the batches' numbers, or the error.
+    fn fetch(&mut self, since: BTreeMap<[u8; 16], u64>) -> Result<Vec<u64>, Body> {
+        match self.request(
+            A,
+            Body::FetchBatches {
+                sync_id: SYNC_ID,
+                since,
+                max_bytes: 1 << 20,
+            },
+        ) {
+            Body::Batches { batches, .. } => Ok(batches
+                .iter()
+                .map(|b| cairndb_sync::batch::Header::read(b).unwrap().number)
+                .collect()),
+            other => Err(other),
+        }
+    }
+}
+
+#[test]
+fn covered_batches_and_old_snapshots_go_after_the_grace_period() {
+    // A grace period other than the default, as an operator sets it.
+    let grace = 3 * DAY;
+    let mut world = World::with(Settings {
+        snapshot_grace: grace,
+        ..Settings::new(ORIGIN)
+    });
+    let a_id = device_id(&SYNC_ID, &world.a.public_keys().fingerprint());
+    let batches = (1..=3).map(|n| batch(a_id, n, 1, 0)).collect();
+    let reply = world.request(
+        A,
+        Body::PutBatches {
+            sync_id: SYNC_ID,
+            batches,
+        },
+    );
+    assert!(matches!(reply, Body::Results { .. }), "{reply:?}");
+    let first = world.put_snapshot(b"\x01 first snapshot", 2, None);
+    let made = world.now;
+
+    // Kept until the snapshot has been current for the grace period.
+    world.wait_until(made + grace - 2 * HOUR);
+    assert_eq!(world.fetch(BTreeMap::new()), Ok(vec![1, 2, 3]));
+    world.wait_until(made + grace);
+    let required = Body::Error {
+        code: ErrorCode::SnapshotRequired.code(),
+        value: Value::Bytes(first.to_vec()),
+    };
+    assert_eq!(world.fetch(BTreeMap::new()), Err(required));
+    assert_eq!(world.fetch(BTreeMap::from([(a_id, 2)])), Ok(vec![3]));
+
+    // A second snapshot replaces it: the first, and its blob, go a grace period later.
+    let first_address: [u8; 32] = Sha256::digest(b"\x01 first snapshot").into();
+    world.put_snapshot(b"\x02 second snapshot", 3, Some(first));
+    let replaced = world.now;
+    world.wait_until(replaced + grace - 2 * HOUR);
+    let store = world.relay.store();
+    assert_eq!(store.snapshots(&SYNC_ID).unwrap().len(), 2);
+    assert!(store.blob(&SYNC_ID, &first_address).unwrap().is_some());
+    world.wait_until(replaced + grace);
+    let store = world.relay.store();
+    assert_eq!(store.snapshots(&SYNC_ID).unwrap().len(), 1);
+    assert_eq!(store.blob(&SYNC_ID, &first_address).unwrap(), None);
+    assert_eq!(store.batch_heads(&SYNC_ID).unwrap().get(&a_id), None);
+    assert_eq!(store.deleted(&SYNC_ID).unwrap()[&a_id], 3);
+    // `heads` still gives 3 for A's id, so no device sends those batches again.
+    let Body::Heads { databases } = world.request(
+        A,
+        Body::GetHeads {
+            sync_ids: vec![SYNC_ID],
+        },
+    ) else {
+        panic!("heads");
+    };
+    assert_eq!(databases[0].batch_heads[&a_id], 3);
+}
+
+/// B's removal of itself, with the cut-off of its id at `cutoff`, or A's racing one, which
+/// starts epoch 2.
+fn removal(world: &World, signer: &PrivateKeys, cutoff: u64) -> EntryBody {
+    let b = world.b.public_keys().fingerprint();
+    let leaving = signer.public_keys().fingerprint() == b;
+    let epoch = (!leaving).then(|| EpochStart {
+        epoch: 2,
+        key_check: [0; 32],
+        identity_grant: make_grant(
+            &SYNC_ID,
+            2,
+            &Key::from_bytes([2; 32]),
+            world.identity.public_keys(),
+            signer,
+            &SEEDED,
+        )
+        .unwrap(),
+    });
+    EntryBody {
+        sync_id: SYNC_ID,
+        number: 3,
+        parents: vec![Entry::decode(&world.add_b).unwrap().hash()],
+        signer: signer.public_keys().fingerprint(),
+        kind: Kind::RemoveDevice {
+            device: b,
+            cutoffs: BTreeMap::from([(
+                device_id(&SYNC_ID, &b),
+                LastBatch {
+                    number: cutoff,
+                    hash: Some([u8::try_from(cutoff).unwrap(); 32]),
+                },
+            )]),
+            epoch,
+        },
+    }
+}
+
+/// B stores batches 1 to `count`.
+fn b_stores(world: &mut World, count: u64) -> [u8; 16] {
+    let b_id = device_id(&SYNC_ID, &world.b.public_keys().fingerprint());
+    let batches = (1..=count).map(|n| batch(b_id, n, 1, 0)).collect();
+    let reply = world.request(
+        B,
+        Body::PutBatches {
+            sync_id: SYNC_ID,
+            batches,
+        },
+    );
+    assert!(matches!(reply, Body::Results { .. }), "{reply:?}");
+    b_id
+}
+
+#[test]
+fn a_removed_devices_batches_above_its_cutoff_go_after_90_days() {
+    let mut world = World::new();
+    let b_id = b_stores(&mut world, 3);
+    // B leaves, its cut-off at batch 1: batches 2 and 3 stay for 90 days.
+    let b = world.b.clone();
+    world.append(removal(&world, &b, 1), &b);
+    let removed = world.now;
+    world.tick_until(removed + 90 * DAY - 2 * HOUR);
+    assert_eq!(world.head(&b_id), 3);
+    world.tick_until(removed + 90 * DAY);
+    assert_eq!(world.head(&b_id), 1);
+    // Batches above a cut-off are not covered by a snapshot: no number is noted as deleted.
+    assert!(world.relay.store().deleted(&SYNC_ID).unwrap().is_empty());
+}
+
+#[test]
+fn a_cutoff_moved_later_counts_its_90_days_from_the_move() {
+    let mut world = World::new();
+    let b_id = b_stores(&mut world, 4);
+    let b = world.b.clone();
+    world.append(removal(&world, &b, 2), &b);
+    let removed = world.now;
+    // On day 80, A's racing removal lowers the cut-off to 1.
+    world.tick_until(removed + 80 * DAY);
+    world.reconnect(&[A]);
+    let a = world.a.clone();
+    world.append(removal(&world, &a, 1), &a);
+    let moved = world.now;
+    world.tick_until(removed + 90 * DAY);
+    assert_eq!(world.head(&b_id), 4, "the cut-off moved 10 days ago");
+    // The relay restarts on the same store: the time of the move is read from the entries.
+    let store = world.relay.store().clone();
+    world.relay = Relay::new(Settings::new(ORIGIN), store);
+    world.tick_until(moved + 90 * DAY - 2 * HOUR);
+    assert_eq!(world.head(&b_id), 4);
+    world.tick_until(moved + 90 * DAY);
+    assert_eq!(world.head(&b_id), 1);
+}
+
+#[test]
+fn a_snapshot_never_names_an_attachment() {
+    let grace = 3 * DAY;
+    let settings = Settings {
+        snapshot_grace: grace,
+        ..Settings::new(ORIGIN)
+    };
+    let mut world = World::with(settings.clone());
+    let a_id = device_id(&SYNC_ID, &world.a.public_keys().fingerprint());
+    let reply = world.request(
+        A,
+        Body::PutBatches {
+            sync_id: SYNC_ID,
+            batches: vec![batch(a_id, 1, 1, 0)],
+        },
+    );
+    assert!(matches!(reply, Body::Results { .. }), "{reply:?}");
+    // B's attachment: a header that names it is refused.
+    let attachment = b"\x05 an attachment";
+    let address = world.upload(B, attachment, false);
+    let header = world.snapshot_header(attachment, 1, None);
+    let reply = world.request(
+        A,
+        Body::PutSnapshot {
+            sync_id: SYNC_ID,
+            header: header.clone(),
+        },
+    );
+    assert_eq!(reply, error(ErrorCode::BlobNotFound));
+
+    // A store that holds such a header from before (written here straight into the store):
+    // once it is replaced, the deletion pass drops the header but not the attachment.
+    let mut store: MemoryStore = world.relay.store().clone();
+    store
+        .set_snapshot(&SYNC_ID, Some(&header), world.now)
+        .unwrap();
+    world.relay = Relay::new(settings, store);
+    world.wait_until(world.now + HOUR);
+    world.put_snapshot(b"\x06 a snapshot", 1, Some([5; 16]));
+    let replaced = world.now;
+    world.wait_until(replaced + grace);
+    let store = world.relay.store();
+    assert_eq!(store.snapshots(&SYNC_ID).unwrap().len(), 1);
+    assert!(store.blob(&SYNC_ID, &address).unwrap().is_some());
+}
+
+#[test]
+fn an_unfinished_blob_goes_after_its_lifetime() {
+    let lifetime = 2 * DAY;
+    let settings = Settings {
+        unfinished_blob_lifetime: lifetime,
+        ..Settings::new(ORIGIN)
+    };
+    let mut world = World::with(settings.clone());
+    let token = world.token(A);
+    let content = b"0123456789".to_vec();
+    let address: [u8; 32] = Sha256::digest(&content).into();
+    let part = BlobUpload {
+        offset: 0,
+        size: 10,
+        bytes: &content[..4],
+        snapshot: false,
+    };
+    let started = world.now;
+    world
+        .relay
+        .put_blob(&token, None, &SYNC_ID, &address, part, started)
+        .unwrap();
+    let whole = b"whole".to_vec();
+    let whole_address: [u8; 32] = Sha256::digest(&whole).into();
+    let upload = BlobUpload {
+        offset: 0,
+        size: whole.len() as u64,
+        bytes: &whole,
+        snapshot: false,
+    };
+    world
+        .relay
+        .put_blob(&token, None, &SYNC_ID, &whole_address, upload, started)
+        .unwrap();
+    let blob = |world: &World, address| world.relay.store().blob(&SYNC_ID, address).unwrap();
+    world.tick_until(started + lifetime - 2 * HOUR);
+    assert!(blob(&world, &address).is_some());
+    assert_eq!(world.relay.take_held_deletions(), None);
+    // The clock jumps three days and stays there: nothing is deleted, and each hour the relay
+    // says so.
+    world.now += 3 * DAY;
+    world.relay.tick(world.now);
+    assert!(world.relay.take_held_deletions().is_some());
+    world.tick_until(world.now + HOUR);
+    assert!(blob(&world, &address).is_some(), "the pass is held back");
+    assert!(world.relay.take_held_deletions().is_some());
+    // Started again with the clock accepted, the relay deletes.
+    let store = world.relay.store().clone();
+    let accept = Settings {
+        accept_clock: true,
+        ..settings
+    };
+    world.relay = Relay::new(accept, store);
+    world.relay.tick(world.now);
+    assert_eq!(world.relay.take_held_deletions(), None);
+    assert_eq!(blob(&world, &address), None);
+    assert!(blob(&world, &whole_address).is_some(), "a whole blob stays");
+}
+
+#[test]
+fn covered_batches_go_in_parts_each_noted_as_deleted() {
+    let grace = 3 * DAY;
+    let mut world = World::with(Settings {
+        snapshot_grace: grace,
+        deletion_batches: 2,
+        ..Settings::new(ORIGIN)
+    });
+    let a_id = device_id(&SYNC_ID, &world.a.public_keys().fingerprint());
+    let batches = (1..=5).map(|n| batch(a_id, n, 1, 0)).collect();
+    let reply = world.request(
+        A,
+        Body::PutBatches {
+            sync_id: SYNC_ID,
+            batches,
+        },
+    );
+    assert!(matches!(reply, Body::Results { .. }), "{reply:?}");
+    let snapshot = world.put_snapshot(b"\x01 a snapshot", 4, None);
+    let made = world.now;
+
+    // The first pass deletes batches 1 and 2 only, and notes 2 as deleted: a device that
+    // asks from the start is sent to the snapshot, not given batch 3 onward.
+    world.wait_until(made + grace);
+    assert_eq!(world.relay.store().deleted(&SYNC_ID).unwrap()[&a_id], 2);
+    let required = Body::Error {
+        code: ErrorCode::SnapshotRequired.code(),
+        value: Value::Bytes(snapshot.to_vec()),
+    };
+    assert_eq!(world.fetch(BTreeMap::new()), Err(required));
+    assert_eq!(world.fetch(BTreeMap::from([(a_id, 2)])), Ok(vec![3, 4, 5]));
+
+    // The next tick goes on.
+    world.wait_until(world.now + MINUTE);
+    assert_eq!(world.relay.store().deleted(&SYNC_ID).unwrap()[&a_id], 4);
+    assert_eq!(world.fetch(BTreeMap::from([(a_id, 4)])), Ok(vec![5]));
+}

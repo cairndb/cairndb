@@ -42,6 +42,7 @@ Every sample is a file that a test compiles or runs, so a sample cannot rot. Pag
 - Keep each region small and complete enough to copy: imports and the database it uses, unless the page showed them just above.
 - Comments in samples say what a line does or prints (`// 7n: both sales count`), in lower case, without a full stop.
 - Same code style as the repository (Biome formats it).
+- Configuration for other programs (a proxy, Docker Compose) cannot run in the site's tests. It lives as files beside the code it serves (the relay's are in `relay/server/program/deploy/`), is included the same way, and the page says how it was checked.
 
 ## Pages from elsewhere
 

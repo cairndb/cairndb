@@ -4,8 +4,10 @@
 //!   holds it, and a second one fails to open it, since the relay keeps each database's device
 //!   list in memory and assumes no one else writes the store.
 //! - **Transactions.** [`RelayStore::begin`] starts an immediate transaction, so each request's
-//!   reads and writes are serialisable. The few writes the relay makes outside a request
-//!   (ending tokens, sweeping sessions and mailboxes) are each their own transaction.
+//!   reads and writes are serialisable. Outside a request, the relay groups its writes too: the
+//!   deletion pass one transaction per database (and one for unfinished blobs), and the ends of
+//!   the tokens when it stops; ending one connection's tokens and sweeping sessions and
+//!   mailboxes are each their own transaction.
 //! - **Durability.** Write-ahead log with `synchronous = FULL`: once a request's transaction
 //!   is committed, its writes survive a crash or a power loss, so a device never learns that a
 //!   batch was stored that the relay then loses.
@@ -18,7 +20,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use cairndb_relay::{BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry};
+use cairndb_relay::{
+    BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry, StoredSnapshot,
+};
 use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -31,8 +35,9 @@ pub(crate) struct SqliteStore {
 /// What SQLite's `application_id` holds in a relay store: "CDBR".
 const APPLICATION_ID: i64 = 0x4344_4252;
 /// The store's format, in `user_version`. A later format comes with its upgrade from this one.
-/// Format 1 (before each blob kept its hash state) was never released, and is refused.
-const FORMAT: i64 = 2;
+/// Formats 1 (before each blob kept its hash state) and 2 (before the deletion pass kept its
+/// times) were never released, and are refused.
+const FORMAT: i64 = 3;
 
 /// The tables. Ids, fingerprints and hashes are blobs of their bytes; times are milliseconds
 /// since the Unix epoch.
@@ -42,9 +47,11 @@ CREATE TABLE IF NOT EXISTS databases (
     identity BLOB NOT NULL,
     created INTEGER NOT NULL,
     admission BLOB,
-    report_count INTEGER NOT NULL DEFAULT 0
+    report_count INTEGER NOT NULL DEFAULT 0,
+    sweep_at INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS databases_by_identity ON databases (identity);
+CREATE INDEX IF NOT EXISTS databases_by_sweep ON databases (sweep_at) WHERE sweep_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS databases_by_admission ON databases (admission);
 CREATE TABLE IF NOT EXISTS entries (
     sync_id BLOB NOT NULL,
@@ -86,6 +93,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     sync_id BLOB NOT NULL,
     seq INTEGER NOT NULL,
     header BLOB NOT NULL,
+    made INTEGER NOT NULL,
     replaced INTEGER,
     PRIMARY KEY (sync_id, seq)
 );
@@ -97,8 +105,10 @@ CREATE TABLE IF NOT EXISTS blobs (
     uploader BLOB NOT NULL,
     snapshot INTEGER NOT NULL,
     hash_state BLOB NOT NULL,
+    touched INTEGER NOT NULL,
     PRIMARY KEY (sync_id, address)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS unfinished_blobs ON blobs (touched) WHERE stored < size;
 CREATE TABLE IF NOT EXISTS blob_parts (
     sync_id BLOB NOT NULL,
     address BLOB NOT NULL,
@@ -118,6 +128,10 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     created INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS mailboxes_by_creation ON mailboxes (created);
+CREATE TABLE IF NOT EXISTS last_sweep (
+    one INTEGER PRIMARY KEY CHECK (one = 1),
+    time INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS mailbox_slots (
     mailbox BLOB NOT NULL,
     slot INTEGER NOT NULL,
@@ -183,6 +197,24 @@ impl SqliteStore {
                 "not a relay store of format {FORMAT} (application id {application}, version {version})"
             )));
         }
+        Ok(())
+    }
+}
+
+impl SqliteStore {
+    /// Keeps `number` as the highest batch deleted for `device_id`, if above the one kept.
+    fn keep_deleted(
+        &self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: i64,
+    ) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO deleted (sync_id, device_id, number) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (sync_id, device_id) DO UPDATE SET number = MAX(number, ?3)",
+            )?
+            .execute(params![sync_id, device_id, number])?;
         Ok(())
     }
 }
@@ -365,6 +397,66 @@ impl RelayStore for SqliteStore {
         Ok(())
     }
 
+    fn delete_batches_through(
+        &mut self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+        limit: usize,
+    ) -> rusqlite::Result<usize> {
+        // The relay deletes only batches a snapshot names, and no batch is numbered above
+        // `i64::MAX`.
+        debug_assert!(
+            i64::try_from(number).is_ok(),
+            "batch {number} is out of range"
+        );
+        let number = bits(number);
+        // The lowest first, so that every batch at or below the highest deleted is gone.
+        let doomed: Vec<i64> = self
+            .db
+            .prepare_cached(
+                "SELECT number FROM batches WHERE sync_id = ?1 AND device_id = ?2
+                 AND number <= ?3 ORDER BY number LIMIT ?4",
+            )?
+            .query_map(params![sync_id, device_id, number, limit], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some(&highest) = doomed.last() else {
+            return self.keep_deleted(sync_id, device_id, number).map(|()| 0);
+        };
+        self.db
+            .prepare_cached(
+                "DELETE FROM batches WHERE sync_id = ?1 AND device_id = ?2 AND number <= ?3",
+            )?
+            .execute(params![sync_id, device_id, highest])?;
+        let gone = if doomed.len() < limit {
+            number
+        } else {
+            highest
+        };
+        self.keep_deleted(sync_id, device_id, gone)?;
+        Ok(doomed.len())
+    }
+
+    fn delete_batches_above(
+        &mut self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+        limit: usize,
+    ) -> rusqlite::Result<usize> {
+        // No batch is stored above `i64::MAX`.
+        let Ok(number) = i64::try_from(number) else {
+            return Ok(0);
+        };
+        self.db
+            .prepare_cached(
+                "DELETE FROM batches WHERE sync_id = ?1 AND device_id = ?2 AND number IN
+                   (SELECT number FROM batches WHERE sync_id = ?1 AND device_id = ?2
+                    AND number > ?3 ORDER BY number LIMIT ?4)",
+            )?
+            .execute(params![sync_id, device_id, number, limit])
+    }
+
     fn used(&self, sync_id: &SyncId) -> rusqlite::Result<u64> {
         // `length` of a blob column reads its size, not its bytes.
         self.db
@@ -425,12 +517,17 @@ impl RelayStore for SqliteStore {
             .optional()
     }
 
-    fn snapshot_headers(&self, sync_id: &SyncId) -> rusqlite::Result<Vec<Vec<u8>>> {
+    fn snapshots(&self, sync_id: &SyncId) -> rusqlite::Result<Vec<StoredSnapshot>> {
         let mut query = self.db.prepare_cached(
-            "SELECT header FROM snapshots WHERE sync_id = ?1
-             ORDER BY replaced IS NOT NULL, seq",
+            "SELECT header, made, replaced FROM snapshots WHERE sync_id = ?1 ORDER BY seq",
         )?;
-        let rows = query.query_map([sync_id], |row| row.get(0))?;
+        let rows = query.query_map([sync_id], |row| {
+            Ok(StoredSnapshot {
+                header: row.get(0)?,
+                made: row.get(1)?,
+                replaced: row.get(2)?,
+            })
+        })?;
         rows.collect()
     }
 
@@ -448,19 +545,29 @@ impl RelayStore for SqliteStore {
         if let Some(header) = header {
             self.db
                 .prepare_cached(
-                    "INSERT INTO snapshots (sync_id, seq, header, replaced)
-                     SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, NULL
+                    "INSERT INTO snapshots (sync_id, seq, header, made, replaced)
+                     SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, NULL
                      FROM snapshots WHERE sync_id = ?1",
                 )?
-                .execute(params![sync_id, header])?;
+                .execute(params![sync_id, header, now])?;
         }
+        Ok(())
+    }
+
+    fn delete_snapshot(&mut self, sync_id: &SyncId, header: &[u8]) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "DELETE FROM snapshots
+                 WHERE sync_id = ?1 AND header = ?2 AND replaced IS NOT NULL",
+            )?
+            .execute(params![sync_id, header])?;
         Ok(())
     }
 
     fn blob(&self, sync_id: &SyncId, address: &Hash) -> rusqlite::Result<Option<BlobInfo>> {
         self.db
             .prepare_cached(
-                "SELECT stored, size, uploader, snapshot, hash_state FROM blobs
+                "SELECT stored, size, uploader, snapshot, hash_state, touched FROM blobs
                  WHERE sync_id = ?1 AND address = ?2",
             )?
             .query_row(params![sync_id, address], |row| {
@@ -470,6 +577,7 @@ impl RelayStore for SqliteStore {
                     uploader: row.get(2)?,
                     snapshot: row.get(3)?,
                     hash_state: row.get(4)?,
+                    touched: row.get(5)?,
                 })
             })
             .optional()
@@ -484,8 +592,8 @@ impl RelayStore for SqliteStore {
         self.db
             .prepare_cached(
                 "INSERT OR REPLACE INTO blobs
-                 (sync_id, address, size, stored, uploader, snapshot, hash_state)
-                 VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
+                 (sync_id, address, size, stored, uploader, snapshot, hash_state, touched)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7)",
             )?
             .execute(params![
                 sync_id,
@@ -493,7 +601,8 @@ impl RelayStore for SqliteStore {
                 info.size,
                 info.uploader,
                 info.snapshot,
-                info.hash_state
+                info.hash_state,
+                info.touched
             ])?;
         Ok(())
     }
@@ -504,6 +613,7 @@ impl RelayStore for SqliteStore {
         address: &Hash,
         bytes: &[u8],
         hash_state: &[u8],
+        now: u64,
     ) -> rusqlite::Result<()> {
         let Some(info) = self.blob(sync_id, address)? else {
             return Ok(());
@@ -518,13 +628,15 @@ impl RelayStore for SqliteStore {
             .execute(params![sync_id, address, info.stored, bytes])?;
         self.db
             .prepare_cached(
-                "UPDATE blobs SET stored = ?3, hash_state = ?4 WHERE sync_id = ?1 AND address = ?2",
+                "UPDATE blobs SET stored = ?3, hash_state = ?4, touched = ?5
+                 WHERE sync_id = ?1 AND address = ?2",
             )?
             .execute(params![
                 sync_id,
                 address,
                 info.stored + bytes.len() as u64,
-                hash_state
+                hash_state,
+                now
             ])?;
         Ok(())
     }
@@ -568,6 +680,67 @@ impl RelayStore for SqliteStore {
             .prepare_cached("DELETE FROM blobs WHERE sync_id = ?1 AND address = ?2")?
             .execute(params![sync_id, address])?;
         Ok(())
+    }
+
+    fn delete_unfinished_blobs_until(
+        &mut self,
+        time: u64,
+        limit: usize,
+    ) -> rusqlite::Result<usize> {
+        let doomed: Vec<(SyncId, Hash)> = self
+            .db
+            .prepare_cached(
+                "SELECT sync_id, address FROM blobs WHERE stored < size AND touched <= ?1
+                 ORDER BY touched LIMIT ?2",
+            )?
+            .query_map(params![time, limit], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (sync_id, address) in &doomed {
+            self.delete_blob(sync_id, address)?;
+        }
+        Ok(doomed.len())
+    }
+
+    fn last_sweep(&self) -> rusqlite::Result<Option<u64>> {
+        self.db
+            .prepare_cached("SELECT time FROM last_sweep")?
+            .query_row([], |row| row.get(0))
+            .optional()
+    }
+
+    fn set_last_sweep(&mut self, time: u64) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO last_sweep (one, time) VALUES (1, ?1)
+                 ON CONFLICT (one) DO UPDATE SET time = ?1",
+            )?
+            .execute([time])?;
+        Ok(())
+    }
+
+    fn sweep_at(&self, sync_id: &SyncId) -> rusqlite::Result<Option<u64>> {
+        self.db
+            .prepare_cached("SELECT sweep_at FROM databases WHERE sync_id = ?1")?
+            .query_row([sync_id], |row| row.get(0))
+            .optional()
+            .map(Option::flatten)
+    }
+
+    fn set_sweep_at(&mut self, sync_id: &SyncId, at: Option<u64>) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached("UPDATE databases SET sweep_at = ?2 WHERE sync_id = ?1")?
+            .execute(params![sync_id, at])?;
+        Ok(())
+    }
+
+    fn sweeps_due(&self, time: u64, count: usize) -> rusqlite::Result<Vec<SyncId>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT sync_id FROM databases WHERE sweep_at IS NOT NULL AND sweep_at <= ?1
+             ORDER BY sweep_at LIMIT ?2",
+        )?;
+        let count = i64::try_from(count).unwrap_or(i64::MAX);
+        let rows = query.query_map(params![time, count], |row| row.get(0))?;
+        rows.collect()
     }
 
     fn session(&self, token_hash: &Hash) -> rusqlite::Result<Option<SessionRecord>> {
@@ -762,17 +935,18 @@ mod tests {
             uploader: [9; 32],
             snapshot: true,
             hash_state: vec![1],
+            touched: 1,
         };
         store.create_blob(&SYNC_ID, &[5; 32], info).unwrap();
         store
-            .append_blob(&SYNC_ID, &[5; 32], b"0123", &[2])
+            .append_blob(&SYNC_ID, &[5; 32], b"0123", &[2], 2)
             .unwrap();
         store
-            .append_blob(&SYNC_ID, &[5; 32], b"456789", &[3, 3])
+            .append_blob(&SYNC_ID, &[5; 32], b"456789", &[3, 3], 3)
             .unwrap();
         let blob = store.blob(&SYNC_ID, &[5; 32]).unwrap().unwrap();
         assert!(blob.is_complete());
-        assert_eq!(blob.hash_state, [3, 3]);
+        assert_eq!((blob.hash_state, blob.touched), (vec![3, 3], 3));
         assert_eq!(store.read_blob(&SYNC_ID, &[5; 32], 2, 5).unwrap(), b"23456");
         assert_eq!(store.read_blob(&SYNC_ID, &[5; 32], 8, 100).unwrap(), b"89");
         assert_eq!(store.used(&SYNC_ID).unwrap(), 10);
@@ -786,9 +960,26 @@ mod tests {
         store.set_snapshot(&SYNC_ID, Some(b"h1"), 1).unwrap();
         store.set_snapshot(&SYNC_ID, Some(b"h2"), 2).unwrap();
         assert_eq!(store.snapshot(&SYNC_ID).unwrap(), Some(b"h2".to_vec()));
+        let replaced = StoredSnapshot {
+            header: b"h1".to_vec(),
+            made: 1,
+            replaced: Some(2),
+        };
+        let current = StoredSnapshot {
+            header: b"h2".to_vec(),
+            made: 2,
+            replaced: None,
+        };
         assert_eq!(
-            store.snapshot_headers(&SYNC_ID).unwrap(),
-            [b"h2".to_vec(), b"h1".to_vec()]
+            store.snapshots(&SYNC_ID).unwrap(),
+            [replaced, current.clone()]
+        );
+        store.delete_snapshot(&SYNC_ID, b"h2").unwrap();
+        store.delete_snapshot(&SYNC_ID, b"h1").unwrap();
+        assert_eq!(
+            store.snapshots(&SYNC_ID).unwrap(),
+            [current],
+            "only replaced ones go"
         );
         let session = SessionRecord {
             signers: BTreeMap::from([(SYNC_ID, [6; 32])]),
@@ -812,6 +1003,91 @@ mod tests {
         assert_eq!(store.mailbox_created(&[1; 16]).unwrap(), Some(50));
         store.delete_mailboxes_until(50).unwrap();
         assert_eq!(store.mailbox_slot(&[1; 16], 1).unwrap(), None);
+    }
+
+    #[test]
+    fn the_deletion_pass_deletes_batches_and_unfinished_blobs() {
+        let mut store = store();
+        assert_eq!(store.last_sweep().unwrap(), None);
+        store.set_last_sweep(5).unwrap();
+        store.set_last_sweep(7).unwrap();
+        assert_eq!(store.last_sweep().unwrap(), Some(7));
+        for number in 1..=5 {
+            store.put_batch(&SYNC_ID, &[4; 16], number, b"bb").unwrap();
+        }
+        // A limit reached leaves the rest; the highest deleted is kept after each part.
+        assert_eq!(
+            store
+                .delete_batches_through(&SYNC_ID, &[4; 16], 2, 1)
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.deleted(&SYNC_ID).unwrap()[&[4; 16]], 1);
+        assert_eq!(
+            store
+                .delete_batches_through(&SYNC_ID, &[4; 16], 2, 1)
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.deleted(&SYNC_ID).unwrap()[&[4; 16]], 2);
+        assert_eq!(
+            store
+                .delete_batches_through(&SYNC_ID, &[4; 16], 2, 1)
+                .unwrap(),
+            0
+        );
+        store
+            .delete_batches_through(&SYNC_ID, &[4; 16], 1, 10)
+            .unwrap();
+        assert_eq!(
+            store.deleted(&SYNC_ID).unwrap()[&[4; 16]],
+            2,
+            "never lowered"
+        );
+        assert_eq!(
+            store
+                .delete_batches_above(&SYNC_ID, &[4; 16], 4, 10)
+                .unwrap(),
+            1
+        );
+        let left = store.batches_from(&SYNC_ID, &[4; 16], 0, 10).unwrap();
+        assert_eq!(left.len(), 2, "batches 3 and 4");
+        assert_eq!(store.batch_heads(&SYNC_ID).unwrap()[&[4; 16]], 4);
+        for (address, size, touched) in [([5; 32], 10, 100), ([6; 32], 10, 101), ([7; 32], 2, 0)] {
+            let info = BlobInfo {
+                stored: 0,
+                size,
+                uploader: [9; 32],
+                snapshot: false,
+                hash_state: Vec::new(),
+                touched,
+            };
+            store.create_blob(&SYNC_ID, &address, info).unwrap();
+            store
+                .append_blob(&SYNC_ID, &address, b"01", &[], touched)
+                .unwrap();
+        }
+        assert_eq!(store.delete_unfinished_blobs_until(100, 10).unwrap(), 1);
+        assert_eq!(store.blob(&SYNC_ID, &[5; 32]).unwrap(), None);
+        assert!(
+            store.blob(&SYNC_ID, &[6; 32]).unwrap().is_some(),
+            "touched later"
+        );
+        assert!(store.blob(&SYNC_ID, &[7; 32]).unwrap().is_some(), "whole");
+        let parts: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM blob_parts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(parts, 2, "the deleted blob's part went with it");
+        assert_eq!(store.sweep_at(&SYNC_ID).unwrap(), None);
+        store.set_sweep_at(&SYNC_ID, Some(50)).unwrap();
+        assert_eq!(store.sweeps_due(49, 10).unwrap(), Vec::<SyncId>::new());
+        assert_eq!(store.sweeps_due(50, 10).unwrap(), [SYNC_ID]);
+        store.set_sweep_at(&SYNC_ID, None).unwrap();
+        assert_eq!(
+            store.sweeps_due(u64::MAX >> 1, 10).unwrap(),
+            Vec::<SyncId>::new()
+        );
     }
 
     #[test]

@@ -101,8 +101,9 @@ impl Addresses {
         };
         let slot = self.take_key(key);
         if slot.is_none() && !self.warned.swap(true, Ordering::Relaxed) {
+            // No address is written to the logs (spec/sync.md 10.1).
             eprintln!(
-                "cairndb-relay: warning: {address} holds {} connections, as many as one \
+                "cairndb-relay: warning: an address holds {} connections, as many as one \
                  address may; further ones are refused. Behind a proxy, set \
                  CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER (told once)",
                 self.most

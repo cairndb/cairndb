@@ -57,6 +57,9 @@ pub struct BlobInfo {
     /// The SHA-256 state after the bytes stored, as the relay serialised it: each part
     /// carries it on, so the last part only finishes the hash. The store keeps it as given.
     pub hash_state: Vec<u8>,
+    /// When it was started or its last part was stored: a blob left unfinished is deleted a
+    /// while after (10.3).
+    pub touched: u64,
 }
 
 impl BlobInfo {
@@ -65,6 +68,17 @@ impl BlobInfo {
     pub fn is_complete(&self) -> bool {
         self.stored == self.size
     }
+}
+
+/// A snapshot header as stored: the current one, or one it replaced (8.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredSnapshot {
+    /// The header's bytes.
+    pub header: Vec<u8>,
+    /// When it was made current.
+    pub made: u64,
+    /// When it stopped being current, replaced by another or by none; `None` while it is.
+    pub replaced: Option<u64>,
 }
 
 /// A login's session: who opened which database, until when (7.1 step 4).
@@ -226,6 +240,37 @@ pub trait RelayStore {
         batch: &[u8],
     ) -> Result<(), Self::Error>;
 
+    /// Deletes up to `limit` of the batches of `device_id` numbered `number` or less, the lowest
+    /// first, and returns how many it deleted. It keeps as the highest deleted for the device,
+    /// if above the one kept (8.4), the highest it deleted, or `number` when fewer than `limit`
+    /// were left, so that none is left now: no batch at or below the number kept is stored.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn delete_batches_through(
+        &mut self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+        limit: usize,
+    ) -> Result<usize, Self::Error>;
+
+    /// Deletes up to `limit` of the batches of `device_id` numbered above `number`, those of a
+    /// removed device above its cut-off (6.7), and returns how many it deleted. The highest
+    /// deleted is not changed.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn delete_batches_above(
+        &mut self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+        limit: usize,
+    ) -> Result<usize, Self::Error>;
+
     /// The bytes the database uses: its batches, grants, reports, snapshot headers and blobs
     /// (10.3), a blob at its full size from its first part.
     ///
@@ -277,9 +322,10 @@ pub trait RelayStore {
     /// # Errors
     ///
     /// The store's error.
-    fn snapshot_headers(&self, sync_id: &SyncId) -> Result<Vec<Vec<u8>>, Self::Error>;
+    fn snapshots(&self, sync_id: &SyncId) -> Result<Vec<StoredSnapshot>, Self::Error>;
 
-    /// Makes `header` current, or none; the one it replaces stays stored until deleted (8.4).
+    /// Makes `header` current from `now`, or none; the one it replaces stays stored until
+    /// deleted, with `now` as when it was replaced (8.4).
     ///
     /// # Errors
     ///
@@ -290,6 +336,13 @@ pub trait RelayStore {
         header: Option<&[u8]>,
         now: u64,
     ) -> Result<(), Self::Error>;
+
+    /// Deletes a header that is no longer current, named by its bytes.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn delete_snapshot(&mut self, sync_id: &SyncId, header: &[u8]) -> Result<(), Self::Error>;
 
     /// What the relay knows of the blob at `address`.
     ///
@@ -311,7 +364,7 @@ pub trait RelayStore {
     ) -> Result<(), Self::Error>;
 
     /// Adds `bytes` after the bytes stored of the blob at `address`, and keeps `hash_state` as
-    /// its [`BlobInfo::hash_state`].
+    /// its [`BlobInfo::hash_state`] and `now` as its [`BlobInfo::touched`].
     ///
     /// # Errors
     ///
@@ -322,6 +375,7 @@ pub trait RelayStore {
         address: &Hash,
         bytes: &[u8],
         hash_state: &[u8],
+        now: u64,
     ) -> Result<(), Self::Error>;
 
     /// Up to `length` bytes of the blob at `address`, from `start`.
@@ -343,6 +397,55 @@ pub trait RelayStore {
     ///
     /// The store's error.
     fn delete_blob(&mut self, sync_id: &SyncId, address: &Hash) -> Result<(), Self::Error>;
+
+    /// Deletes, in any database, up to `limit` blobs not whole whose [`BlobInfo::touched`] is
+    /// at or before `time` (10.3), and returns how many it deleted.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn delete_unfinished_blobs_until(
+        &mut self,
+        time: u64,
+        limit: usize,
+    ) -> Result<usize, Self::Error>;
+
+    // The deletion pass.
+
+    /// When the last deletion pass ran, if one did.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn last_sweep(&self) -> Result<Option<u64>, Self::Error>;
+
+    /// Keeps when the last deletion pass ran.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn set_last_sweep(&mut self, time: u64) -> Result<(), Self::Error>;
+
+    /// When the relay next has something to delete in the database, if it said.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn sweep_at(&self, sync_id: &SyncId) -> Result<Option<u64>, Self::Error>;
+
+    /// Keeps when the relay next has something to delete in the database, or none.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn set_sweep_at(&mut self, sync_id: &SyncId, at: Option<u64>) -> Result<(), Self::Error>;
+
+    /// Up to `count` databases whose next deletion is at or before `time`, the soonest first.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn sweeps_due(&self, time: u64, count: usize) -> Result<Vec<SyncId>, Self::Error>;
 
     // Sessions and mailboxes, outside databases.
 

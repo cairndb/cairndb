@@ -1,0 +1,42 @@
+# The relay behind Caddy, which gets a TLS certificate for the relay's name and passes HTTP and
+# WebSocket requests on. Replace relay.example.org with your relay's name, here and in the
+# Caddyfile. Build the image first (the operator guide says how), then run
+# `docker compose up -d` in this folder.
+services:
+  relay:
+    image: cairndb-relay
+    restart: unless-stopped
+    environment:
+      CAIRNDB_RELAY_ORIGIN: https://relay.example.org
+      # `open` lets anyone who reaches the relay create databases: see "Admission"
+      CAIRNDB_RELAY_ADMISSION: closed
+      # Clients count by the address Caddy gives, and only Caddy is trusted to give one
+      CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER: X-Forwarded-For
+      CAIRNDB_RELAY_TRUSTED_PROXIES: 172.30.0.10
+    volumes:
+      - relay-data:/data
+    networks:
+      relay:
+  caddy:
+    # caddy:2, pinned by digest (`docker buildx imagetools inspect caddy:2` gives a new one).
+    image: caddy@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    networks:
+      relay:
+        ipv4_address: 172.30.0.10
+
+volumes:
+  relay-data:
+  caddy-data:
+
+networks:
+  relay:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

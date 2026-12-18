@@ -1,0 +1,158 @@
+---
+title: Run a relay
+---
+
+# Run a relay
+
+A preview for operators: the relay program can be built and run, but no CairnDB package syncs through it yet. Sync is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+
+A **relay** is the server that devices sync through. Each device sends its changes to the relay, sealed so that only the database's devices can read them, and fetches the changes of the others. You run the relay yourself, as one program, `cairndb-relay`, with its data in one SQLite file. This page shows how to run it with Docker behind a proxy that handles TLS, how to set it, back it up and upgrade it, and what it can and cannot see.
+
+:::warning Not ready to face the internet with open admission
+
+With `CAIRNDB_RELAY_ADMISSION=open`, anyone who reaches the relay can create databases, and there is no limit on how many yet, so its disk can fill. Until admission by a token you check is built, let only your own apps reach a relay with open admission: a private network, or a proxy that lets through only them. Never open the relay's own port to the public.
+
+:::
+
+## Run it with Docker
+
+There is no published image yet: build it from a copy of the repository, in its root folder.
+
+```sh
+docker build -f relay/server/program/Dockerfile -t cairndb-relay .
+```
+
+Then run it with its public origin, its admission policy and a volume for its data:
+
+```sh
+docker run -d --name relay -e CAIRNDB_RELAY_ORIGIN=https://relay.example.org -e CAIRNDB_RELAY_ADMISSION=closed -v relay-data:/data -p 127.0.0.1:8080:8080 cairndb-relay
+```
+
+- **Origin** is the address devices are configured with, such as `https://relay.example.org`. Devices sign it when they log in, so it must be the address they use, not the relay's own port.
+- **Admission** says who may create a database: `open` (anyone) or `closed` (no one; the databases already there keep working). There is no default: the relay does not start without one. A relay that starts `closed` holds no database and can serve none: to try it, run it `open` where only your own devices reach it, and switch to `closed` (and start it again) once your databases are on it.
+- **The volume** `/data` holds the store, `cairndb-relay.sqlite3`. The image runs as a user other than root, and has no shell.
+- **The port** is 8080, plain HTTP. Publish it on `127.0.0.1` only, for a proxy on the same host, as above.
+
+The image checks its own health every 30 seconds: `docker ps` shows `healthy` once the relay answers. A proxy or a load balancer can ask too: `GET /v1/health` answers `ok`.
+
+To run it without Docker, build the program with `cargo build --release -p cairndb-relay-server` and run `target/release/cairndb-relay` with the same variables; it listens on `127.0.0.1:8080` and keeps its store in the working folder unless you set otherwise.
+
+## Put it behind a proxy with TLS
+
+Devices reach a relay over HTTPS only. The relay itself speaks plain HTTP, so a reverse proxy in front of it holds the certificate and passes requests on: WebSocket connections at `/v1/sync`, and plain HTTP requests for files at `/v1/blobs/...`.
+
+The proxy must:
+
+- pass WebSocket upgrades on, and keep a quiet WebSocket open for at least 90 seconds;
+- pass request bodies of any size on as they arrive, and the relay's answers as it writes them, without holding them whole;
+- set a header to the client's address, which you name in `CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER`. The relay counts its limits per client address. Without the header, every client counts as the proxy.
+
+The relay reads that header only from the proxies in `CAIRNDB_RELAY_TRUSTED_PROXIES` (this host's own address by default), so that a client that reaches the relay another way cannot choose its address. It warns at start when these two settings look wrong.
+
+### With Caddy
+
+Caddy gets and renews the certificate by itself. This Compose file runs the relay and Caddy together; only Caddy is reachable from outside, on ports 80 and 443:
+
+```yaml file=../relay/server/program/deploy/compose.yaml
+```
+
+With this `Caddyfile` beside it:
+
+```text file=../relay/server/program/deploy/Caddyfile
+```
+
+Caddy has a fixed address on the Compose network, `172.30.0.10`, which the relay trusts. Replace `relay.example.org` with your relay's name in both files, and point that name at your server.
+
+### With nginx
+
+For nginx on the same host as the relay, which listens on `127.0.0.1:8080`, with `CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER=X-Forwarded-For`:
+
+```nginx file=../relay/server/program/deploy/nginx.conf
+```
+
+The certificate's files come from your ACME client, such as Certbot.
+
+This fits the program run directly on the host, where nginx connects from `127.0.0.1`, which the relay trusts by default. With the Docker image published on `127.0.0.1:8080` as above, nginx's connections reach the container from Docker's bridge gateway instead (`172.17.0.1` with Docker's default network), so also set `CAIRNDB_RELAY_TRUSTED_PROXIES=172.17.0.1` on the container. Otherwise the relay ignores the header, warns at start, and counts every device as that one address.
+
+These examples are not run by the site's tests: they were checked with `caddy validate`, `nginx -t` and `docker compose config` when they were written. Check them again with your own versions.
+
+## Admission and quotas
+
+- **Admission**: with `closed`, no new database can be created. With `open`, any device that reaches the relay can create one. A third choice, admission by a token that your app's server signs and the relay checks, is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+- **Quota**: each database may use 1 GiB by default (`CAIRNDB_RELAY_QUOTA_BYTES`): its changes, the keys granted to its devices, reports, snapshots and files together (its list of devices has limits of its own). A file counts at its full size from its first part. Past the quota, the relay refuses new data for that database with `quotaExceeded` (see [the protocol's errors](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#13-errors)); what is stored stays readable.
+- **What the relay deletes**, once an hour: changes that a snapshot covers, once the snapshot has been current for the grace period (30 days); snapshots no longer current, after the same period; the changes a removed device had sent past its cut-off (the last change of it that the other devices keep), 90 days after the cut-off was last set or changed; and uploads left unfinished for 7 days. Each pass deletes a limited amount, and the next goes on a minute later. If the clock is more than a day past the last time the relay deleted, the relay deletes nothing and prints a warning every hour, so that a clock set wrong deletes nothing early. This also happens after the relay was stopped for more than a day. Check the host's clock; if it is right, restart the relay once with `CAIRNDB_RELAY_ACCEPT_CLOCK=1`, then remove that setting. A snapshot is one device's packed copy of the database, which a new device downloads instead of every change since the start. SQLite reuses the space freed; the file does not shrink by itself.
+
+## Back up the store
+
+The store is one SQLite file in the volume, `cairndb-relay.sqlite3`, with a write-ahead file beside it, `cairndb-relay.sqlite3-wal`, while the relay runs. The relay holds the file locked, so no other program can read it while it runs. Back it up in one of two ways:
+
+- **Stop, copy, start.** `docker stop relay` stops it cleanly (see [Upgrade](#upgrade)), and leaves the whole store in the one file. Copy it, then `docker start relay`. Devices reconnect by themselves.
+- **A snapshot of the disk** taken at one instant, such as a cloud volume snapshot or a file system snapshot, while the relay runs. Keep both files from the same snapshot: SQLite finishes the last write from the write-ahead file when the relay opens the copy.
+
+To restore, put the copy back in the volume while the relay is stopped. Devices keep full copies of their databases: once the relay is back, they are meant to send it again what it lost since the backup, as far as they still hold it, and to log in again where their sessions ended. (No CairnDB package syncs yet, so this is how the protocol is designed, not something you can try today.)
+
+## Upgrade
+
+1. Back up the store.
+2. Build the new image.
+3. Stop the relay: `docker stop relay`. On SIGTERM, the relay tells every connected device to come back in 5 seconds or more, closes its store, and exits within about 5 seconds.
+4. Start the new image on the same volume.
+
+The project's rule for releases is that a new version reads the store of the version before it, upgrading it if its format changed. Before the first release that rule does not hold yet: a development store of an older format is refused, and you start again from empty. An older version always refuses a store that a newer one has written: back up before you upgrade, so that you can go back.
+
+## What the relay sees
+
+Devices seal what they send with keys the relay never has, so the relay cannot read your records, their fields, the names of your collections or the content of files. It cannot change them either: each change is signed by a device of the database, and devices refuse what does not check.
+
+The relay still sees:
+
+- each database's random id, its devices' public keys, and the list of devices (who added whom, and when it stored each entry);
+- which devices were given which keys (the database's key changes each time a device is removed), and the reports devices write about what they hold;
+- for each change sent: which device sent it, its number, its padded size, and when it arrived;
+- the sizes of files and snapshots, and which changes each snapshot covers;
+- when each device connects, and pairing messages (sealed) while a new device is added;
+- the databases of one person: each database's list of devices starts with the keys of the person who created it, and one device syncs all its databases over one connection unless the app asks for one per database, so the relay can link them.
+
+Its store keeps the ids, keys, lists, grants, reports, changes, snapshots and files, the sessions of logged-in devices and the sealed pairing messages, with the times it needs for its rules, not the time of each change. It sees the client's IP address and keeps it in memory for its limits, never in its store. Its logs never show an IP address: the two warnings about addresses, each printed once (a client that reaches the limit of connections per address, and a connection that sends the client address header without being a trusted proxy), leave the address out. From all this it can tell how many devices a database has, when each is used, and roughly how much each writes.
+
+A relay that misbehaves can refuse service, lose or delete data, or hold back changes. Devices notice missing and replayed changes, and a relay that shows different devices different histories, when they compare their state. The full list is in the [threat model](https://github.com/cairndb/cairndb/blob/main/spec/threat-model.md).
+
+## Options
+
+Set them as environment variables. The origin and admission are required; sizes are in bytes.
+
+| Name | Type | Default | What it does |
+|---|---|---|---|
+| `CAIRNDB_RELAY_ORIGIN` | URL | required | The relay's public origin, as devices are configured with it |
+| `CAIRNDB_RELAY_ADMISSION` | `open` or `closed` | required | Whether anyone may create a database |
+| `CAIRNDB_RELAY_LISTEN` | address and port | `127.0.0.1:8080` (`0.0.0.0:8080` in the image) | Where the relay listens |
+| `CAIRNDB_RELAY_STORE` | path | `cairndb-relay.sqlite3` (`/data/cairndb-relay.sqlite3` in the image) | The store's file |
+| `CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER` | header name | none | The header the proxy sets to the client's address, such as `X-Forwarded-For` |
+| `CAIRNDB_RELAY_TRUSTED_PROXIES` | addresses or networks, separated by commas | `127.0.0.0/8, ::1` | The proxies whose header is read |
+| `CAIRNDB_RELAY_QUOTA_BYTES` | number | 1 GiB | The space one database may use |
+| `CAIRNDB_RELAY_MAX_BLOB_BYTES` | number | 1 GiB | The largest file |
+| `CAIRNDB_RELAY_SNAPSHOT_GRACE_DAYS` | number, at least 1 | 30 | How long a snapshot is current before the changes it covers are deleted, and how long one no longer current is kept |
+| `CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS` | number, at least 1 | 7 | How long an unfinished upload is kept after its last part |
+| `CAIRNDB_RELAY_ACCEPT_CLOCK` | `1` or `0` | `0` | Set to `1` for one start to let the relay delete again after the clock warning (see what the relay deletes); remove it afterwards |
+| `CAIRNDB_RELAY_MAX_CONNECTIONS` | number | 10000 | Connections open at once; keep it well under the process's limit of open files |
+| `CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS` | number | 32 | Connections one client address may hold; raise it when many devices share an address, such as an office |
+| `CAIRNDB_RELAY_TRANSFERS_PER_ADDRESS` | number | 8 | File uploads and downloads one client address may have in flight |
+| `CAIRNDB_RELAY_BUFFER_BYTES` | number, at least 20 MiB | 256 MiB | Memory for requests and answers in flight; past it, requests wait |
+
+The relay's other limits (logins and pairing requests a minute, changes a second per device, entries in a database's list of devices, the race window, its cache of device lists) are in the [program's README](https://github.com/cairndb/cairndb/blob/main/relay/server/program/README.md#configuration). Those of the protocol's own limits may be lowered, never raised; the race window may be set up to an hour, and the cache as large as you like. A value out of range stops the relay at start with a message that names it.
+
+## Limits
+
+- No CairnDB package syncs through the relay yet: sync in apps is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+- With open admission, the number of databases has no limit (see the warning at the top).
+- Browsers on another origin cannot upload or download files from the relay yet: allowed origins (CORS) are not built. WebSocket connections are not affected.
+- Plain HTTPS requests at `POST /v1/sync`, for devices that cannot keep a WebSocket open, answer 501 for now.
+- One relay process serves one store. To serve more devices than one machine can, run more relays, each with its own databases.
+
+## Learn more
+
+- [Glossary](getting-started/glossary.md): the terms these pages use.
+- [Security](security.md): what CairnDB protects and what it does not.
+- [The relay program's README](https://github.com/cairndb/cairndb/blob/main/relay/server/program/README.md): every setting and every limit, exactly.
+- [Sync](https://github.com/cairndb/cairndb/blob/main/spec/sync.md): sections 4 (what the relay serves), [10](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#10-the-relay) (what it stores) and 14 (its limits).
+- [Threat model](https://github.com/cairndb/cairndb/blob/main/spec/threat-model.md): what the relay can and cannot do.

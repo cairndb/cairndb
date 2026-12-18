@@ -47,6 +47,7 @@ const sidebars: SidebarsConfig = {
     },
     "security",
     "encryption-at-rest",
+    "relay",
     {
       type: "category",
       label: "Reference",

@@ -40,6 +40,9 @@ use limits::{AddressSlot, Addresses, Rates};
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to wait after a failed accept before the next.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+/// How long, once the relay has stopped, each WebSocket has to write its `goodbye` and
+/// close, and other connections to end, before the program ends anyway.
+const STOP_DRAIN: Duration = Duration::from_secs(5);
 
 /// What every request handler shares.
 struct Shared {
@@ -86,12 +89,15 @@ struct Client {
     proxied: bool,
 }
 
-/// Serves the relay on `listener` until the process ends.
+/// Serves the relay on `listener` until `stop` is ready; then stops the relay's thread, which
+/// says `goodbye` to every WebSocket and closes the store, and gives the connections a few
+/// seconds to end.
 pub async fn serve(
     listener: TcpListener,
     commands: mpsc::Sender<Command>,
     budget: Arc<Semaphore>,
     config: &Config,
+    stop: impl Future<Output = ()>,
 ) {
     let shared = Arc::new(Shared {
         commands,
@@ -118,6 +124,28 @@ pub async fn serve(
         )
         .with_state(shared.clone());
     let open = Arc::new(Semaphore::new(config.max_connections));
+    tokio::select! {
+        () = accept(&listener, &router, &shared, &open) => {}
+        () = stop => {}
+    }
+    drop(listener);
+    eprintln!("cairndb-relay: stopping");
+    let (reply, stopped) = oneshot::channel();
+    if shared.commands.send(Command::Stop { reply }).is_ok() {
+        let _ = stopped.await;
+    }
+    // Each connection gives its places back when it ends: wait for all of them, a while.
+    let all = u32::try_from(config.max_connections).unwrap_or(u32::MAX);
+    let _ = tokio::time::timeout(STOP_DRAIN, open.acquire_many(all)).await;
+}
+
+/// Accepts connections and serves each on a task of its own, for ever.
+async fn accept(
+    listener: &TcpListener,
+    router: &Router,
+    shared: &Arc<Shared>,
+    open: &Arc<Semaphore>,
+) {
     loop {
         // At most `max_connections` at once: the next is accepted when one closes.
         let Ok(place) = open.clone().acquire_owned().await else {
@@ -134,7 +162,7 @@ pub async fn serve(
             }
         };
         // A connection from a proxy carries many clients: they count by the address it gives.
-        let from_proxy = is_trusted(&shared, peer);
+        let from_proxy = is_trusted(shared, peer);
         let slot = if from_proxy {
             None
         } else {
@@ -234,9 +262,10 @@ fn client_address(
     };
     if !from_proxy {
         if !shared.warned_untrusted.swap(true, Ordering::Relaxed) {
+            // No address is written to the logs (spec/sync.md 10.1).
             eprintln!(
-                "cairndb-relay: warning: {peer} sent {name} but is not in \
-                 CAIRNDB_RELAY_TRUSTED_PROXIES: its own address counts (told once)"
+                "cairndb-relay: warning: a connection from an address not in \
+                 CAIRNDB_RELAY_TRUSTED_PROXIES sent {name}: its own address counts (told once)"
             );
         }
         return Some(peer.ip());

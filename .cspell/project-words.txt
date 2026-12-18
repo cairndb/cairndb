@@ -6,6 +6,7 @@ bindgen
 cairndb
 CAIRNKEY
 CBOR
+Certbot
 cfrg
 chacha
 clippy

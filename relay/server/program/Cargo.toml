@@ -18,7 +18,7 @@ cairndb-relay.workspace = true
 cairndb-sync.workspace = true
 rusqlite = { workspace = true, features = ["bundled", "fallible_uint"] }
 sha2.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "time", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "time", "sync", "signal"] }
 axum = { workspace = true, features = ["http1", "tokio", "ws"] }
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
