@@ -4,7 +4,7 @@
 - **Covers:** what CairnDB's encryption protects, from whom, and what it does not protect: the assets, the attackers, and the claims made for each.
 - **Related:** [ADR 0011](../decisions/0011-encryption.md), [ADR 0012](../decisions/0012-sync-protocol.md), [encryption.md](encryption.md), [sync.md](sync.md), [storage.md](storage.md), [SECURITY.md](../SECURITY.md).
 
-This document states claims, not mechanisms. How each claim is met is in [ADR 0011](../decisions/0011-encryption.md), [ADR 0012](../decisions/0012-sync-protocol.md), [encryption.md](encryption.md) and [sync.md](sync.md). The documentation's Security section will repeat these claims and limits, in the same words where it can, before the first release that syncs.
+This document states claims, not mechanisms. How each claim is met is in [ADR 0011](../decisions/0011-encryption.md), [ADR 0012](../decisions/0012-sync-protocol.md), [encryption.md](encryption.md) and [sync.md](sync.md). The documentation's Security page ([site/docs/security.md](../site/docs/security.md)) repeats these claims and limits, in the same words where it can; a change here changes it too.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
 
@@ -94,6 +94,8 @@ While the device is current, such an attacker can also:
 If the app keeps the recovery root on the device (encryption.md section 11), a thief who takes the device holds the identity: it can reset the device list whenever it likes, as the person can. Nothing in phase 2 takes an identity back; the person's way out is to sync a new database under new words.
 
 ### 5.4 Other programs and the operating system
+
+On Linux and macOS, where the file system has owner, group and other permissions and the files are the user's own, CairnDB makes the database's files and the device folder readable by their owner only ([`storage.md`](storage.md) section 3). The folder that holds the database is left as the app made it. On Windows, and on a file system without such permissions, the files keep the permissions of the folder they are in.
 
 On Windows and Linux desktops, the key store protects the file key from other users of the computer, not from other programs run by the same user (A5). On macOS and iOS, the Keychain limits an item to the app that made it. CairnDB does not protect against an operating system, or an administrator, that is hostile.
 

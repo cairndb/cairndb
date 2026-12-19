@@ -4,7 +4,7 @@ title: Encryption at rest
 
 # Encryption at rest
 
-Available from the alpha after `0.1.0-alpha.1`, in browsers and Node.
+Available from `0.1.0-alpha.1`, in browsers and Node.
 
 **Encryption at rest** keeps a database's file unreadable to anyone who copies it without its secret: a stolen laptop's disk, a backup, or another program that reads the browser profile. Use it when your records hold data that must not be read from the disk.
 
@@ -90,6 +90,7 @@ An encrypted database runs on the package's encryption build, a WebAssembly file
 - **A lost secret is lost data.** CairnDB keeps no copy of your key or passphrase, and nothing can open the database without one. Keep a second way to unlock, or an [export](core/export-import.md), somewhere safe.
 - A wrong secret fails with [`wrongKey`](generated/errors.md#wrong-key). An encrypted database opened without the `encryption` option, or without its key file, fails with [`invalidValue`](generated/errors.md#invalid-value).
 - Giving `encryption` to a database that already exists unencrypted fails with `invalidValue`: encrypt it first with `encryptDatabase`.
+- A database file that [syncs](sync.md) must be encrypted: `createDatabase` with `sync` and no `encryption` fails with [`invalidValue`](generated/errors.md#invalid-value). Give `encryption: false` to keep such a file plain on purpose.
 - In a browser, each tab checks its own `encryption` when it opens the database, even while another tab holds it: a wrong secret fails that tab's open with [`wrongKey`](generated/errors.md#wrong-key), and a tab without `encryption` (or with it, for a database that is not encrypted) fails with [`invalidValue`](generated/errors.md#invalid-value). A tab that takes over later asks for nothing again. A tab in the background calls its challenge's `answer` only once it is shown, so its open waits until then; if that tab is the one that holds the database, the other tabs' reads and writes wait too. Give `answerWhenHidden: true` with a challenge whose `answer` shows no prompt, such as one made with a browser key your app cannot read.
 - The `encryption` option without the import (an object you wrote yourself) fails with `invalidValue`, naming `cairndb/encryption`.
 - `encryption` with `storage: "memory"` fails with `invalidValue`: a database in memory has no file to protect. Browsers without the private file system (OPFS) that CairnDB stores files in keep databases in memory only, so they cannot open an encrypted one.

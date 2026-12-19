@@ -39,6 +39,7 @@ test("a database that syncs keeps its device keys across opens, sealed by the br
       const options = {
         name: "synced",
         collections: NOTES,
+        encryption: false,
         sync: sync({ relay: "http://127.0.0.1:9", start: false }),
       };
       const first = await createDatabase(options);
@@ -165,6 +166,7 @@ async function open(page: Page, relay: string, opfs: boolean): Promise<void> {
             },
           },
         },
+        encryption: false,
         sync: sync({ relay, batchWindow: 0 }),
       });
     },

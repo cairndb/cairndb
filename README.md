@@ -1,6 +1,6 @@
 <p align="center">
   <h1 align="center">CairnDB</h1>
-  <h3 align="center">A local-first database with end-to-end encrypted sync: your server never sees your users' data.<br />For apps where people create and share notes, documents and boards. Sync, collaboration, iOS and Android are planned.</h3>
+  <h3 align="center">A local-first database with end-to-end encrypted sync: your relay carries your users' data without being able to read it, and sees only metadata such as sizes and times.<br />For apps where people create and share notes, documents and boards. Sharing, collaboration, iOS and Android are planned.</h3>
 </p>
 
 <p align="center">
@@ -9,40 +9,40 @@
   <img alt="licence: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue?style=flat-square" />
 </p>
 
-> **CairnDB is in alpha.** The first alpha, `0.1.0-alpha.1`, is the local database for JavaScript and TypeScript, with React hooks. It is **not published on npm yet**: until it is, build the packages from this repository ([scripts/README.md](scripts/README.md)). A test runs the [quickstart](#quickstart) as written. Sync, encryption, sharing and the other platforms below are **planned**. Expect breaking changes between alphas. Follow the [roadmap](ROADMAP.md) and the [decisions](decisions/).
+> **CairnDB is in alpha.** The first alpha, `0.1.0-alpha.1`, is the local database for JavaScript and TypeScript, with React hooks, encryption at rest, and end-to-end encrypted sync between the devices of one person through a relay. It is **not published on npm yet**: until it is, build the packages from this repository ([scripts/README.md](scripts/README.md)). A test runs the [quickstart](#quickstart) as written. The encryption has **not been reviewed** by an outside security expert. Sharing, direct sync and the other platforms below are **planned**. Expect breaking changes between alphas. Follow the [roadmap](ROADMAP.md) and the [decisions](decisions/).
 
 <br />
 
 ## What is CairnDB?
 
-CairnDB is a database that lives **on the device**. Apps read and write locally, so they are instant and keep working with no connection. CairnDB keeps every change, so that once sync comes, devices **merge their changes by themselves**, field by field, with no server deciding.
+CairnDB is a database that lives **on the device**. Apps read and write locally, so they are instant and keep working with no connection. CairnDB keeps every change, so devices that sync **merge their changes by themselves**, field by field, with no server deciding.
 
-**Planned:** sync between devices, with everything that leaves the device **encrypted first**. A relay will carry changes between devices and only ever see locked bytes, and devices that can reach each other will sync **directly**, without it.
+Sync between the devices of one person **encrypts everything first**: a relay carries the changes between devices and cannot read them. It still sees some details, such as how many devices a database has, when they sync and roughly how much they write ([Security](site/docs/security.md)). Direct sync between devices, without a relay, is planned.
 
-Start with storage alone. Encryption, sync, shared spaces, live cursors and collaborative text are planned as add-ons, so an app will add only what it needs.
+Start with storage alone. Encryption and sync are add-ons an app imports only if it needs them; shared spaces, live cursors and collaborative text are planned the same way.
 
 <br />
 
-## Private by design (planned)
+## Private by design
 
-Encryption at rest is built for the next alpha, opt-in through `cairndb/encryption`; the first alpha stores data unencrypted. End-to-end encryption is planned with sync ([roadmap](ROADMAP.md)). The encryption has not been reviewed by an outside security expert; its [specification](spec/encryption.md) and [test vectors](spec/vectors/encryption/) are public, for anyone to check.
+The encryption has not been reviewed by an outside security expert; its [specification](spec/encryption.md), [threat model](spec/threat-model.md) and [test vectors](spec/vectors/encryption/) are public, for anyone to check. [Security](site/docs/security.md) lists what it protects and what it does not.
 
-- **End-to-end encrypted.** Data will be locked on the device before it is sent. The relay will not be able to read it, and neither will whoever runs the relay.
-- **Encrypted on disk:** built for the next alpha in browsers, Node and native Rust programs; mobile is planned.
-- **Your relay or none.** You will be able to run the relay yourself, or let devices sync directly without one.
+- **End-to-end encrypted sync.** Changes are sealed and signed on the device before they are sent. The relay cannot read or change them, and neither can whoever runs it; it sees metadata such as the number of devices, sizes and times.
+- **Encrypted on disk**, opt-in through `cairndb/encryption`, in browsers, Node and native Rust programs; a database file that syncs must be encrypted, or plain only when the app says so. Mobile is planned.
+- **Your relay.** You run the relay yourself, or let someone run it for you. Direct sync without a relay is planned.
 
 ## Works offline, merges field by field
 
-Two people can change the same record while apart. Changes to different fields simply combine. When the **same field** changes on both sides, a field with the default rule keeps **both values**: the record is marked as in conflict until your app picks one. Nothing is lost silently. In the alpha, you can see this between databases in a test ([`cairndb/testing`](#resolve-a-conflict)); sync between devices is planned.
+Two people can change the same record while apart. Changes to different fields simply combine. When the **same field** changes on both sides, a field with the default rule keeps **both values**: the record is marked as in conflict until your app picks one. Nothing is lost silently. You can see this between databases in a test ([`cairndb/testing`](#resolve-a-conflict)), or between devices that sync.
 
 Each field picks its own rule: keep both, last change wins, counter, set, or your own function ([ADR 0005](decisions/0005-field-merge-rules.md)). Collaborative text is planned.
 
-## Sync your way (planned)
+## Sync your way
 
 | Path | When |
 |---|---|
-| **Direct** | Devices that can reach each other will sync straight to each other: on the same network, or across the internet. |
-| **Relay** | Devices that are offline will get their changes later from the relay, which holds them encrypted. Browsers will always use the relay. |
+| **Relay** | Devices send their changes to the relay, which holds them encrypted, and get the others' changes from it, also after being offline. Available in the alpha. |
+| **Direct** (planned) | Devices that can reach each other will sync straight to each other: on the same network, or across the internet. Browsers will always use the relay. |
 
 ## Share with other people (planned)
 
@@ -64,7 +64,7 @@ One Rust core, the same concepts on every platform.
 
 ## Quickstart
 
-The first alpha is the local database for JavaScript and TypeScript, in browsers and Node 22.18 or later. Sync and sharing come in the next phases.
+The first alpha is the local database for JavaScript and TypeScript, in browsers and Node 22.18 or later, with encryption at rest and sync. Sharing comes in a later phase.
 
 #### Install
 
@@ -199,16 +199,23 @@ More in the package guides: [`cairndb`](bindings/js/README.md) and [`@cairndb/re
 
 <br />
 
-## Sync, and sharing next (planned API)
+## Sync, and sharing next
 
-Sync through a relay comes with the alpha after `0.1.0-alpha.1` ([Sync](site/docs/sync.md)); sharing is planned:
+Sync through a relay is in `0.1.0-alpha.1` ([Sync](site/docs/sync.md)); a database that syncs is encrypted on disk too. Sharing is planned:
 
 ```ts
+import { encryption } from "cairndb/encryption";
 import { sync } from "cairndb/sync";
 
-const db = await createDatabase({ name: "shop", collections, sync: sync({ relay: "https://relay.example.com" }) });
+const db = await createDatabase({
+  name: "shop",
+  collections,
+  encryption: encryption({ passphrase: await askPassphrase() }),
+  sync: sync({ relay: "https://relay.example.com" }),
+});
 const { recoveryWords } = await db.sync.create();
 
+// planned, not available yet:
 const space = await db.createSpace({ name: "Shop team", collections: ["products"] });
 const link  = await space.invite({ role: "editor", expiresIn: "7d" });
 ```

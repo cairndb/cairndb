@@ -322,6 +322,10 @@ impl Database {
         let files_lock = connected.1;
         let conn = connected.0;
         let exists = check_is_cairndb(&conn)?;
+        // Only once the file is CairnDB's: another app's file is left as it was.
+        if let Location::File(path) = location {
+            platform.protect_files(path)?;
+        }
         // The file is CairnDB's, or becomes it: closing may copy its log into it again.
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         if let Some(layer) = &mut layer {
@@ -462,13 +466,17 @@ fn connect_with(
     if files_lock.is_some() {
         super::swap::finish(path, platform)?;
     }
+    // The new database file is made only once the layer or the check has accepted the open,
+    // so an open refused before SQLite opens the file leaves nothing behind.
     let conn = if let Some(layer) = layer {
         // An encrypted file is not SQLite to anyone without its key: the layer checks it, page
         // by page.
         let layer_settings = layer.prepare(path, platform, settings.page_size)?;
+        platform.make_private_file(path)?;
         layer::connect(path, &layer_settings, statements)?
     } else {
         check_file_is_cairndb(path, platform)?;
+        platform.make_private_file(path)?;
         connect(location, statements, settings.page_size)?
     };
     Ok((conn, files_lock))

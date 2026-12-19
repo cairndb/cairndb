@@ -46,13 +46,24 @@ const LOCK_RETRY: Duration = Duration::from_millis(5);
 
 impl SystemPlatform {
     /// A platform keeping its write-number records in `folder`, which is created if missing.
+    /// On Unix the folder is its owner's only (0o700), and so are the records in it (0o600):
+    /// a folder or record that others may read is made so here, where the file system lets the
+    /// mode change, and the records made later are.
     ///
     /// # Errors
     ///
-    /// `storage` if the folder cannot be created.
+    /// `storage` if the folder cannot be created, or its permissions changed.
     pub fn new(folder: impl Into<PathBuf>) -> Result<Self> {
         let folder = folder.into();
         std::fs::create_dir_all(&folder).map_err(|e| storage(&folder, &e))?;
+        keep_private(&folder, Entry::Folder)?;
+        #[cfg(unix)]
+        for entry in std::fs::read_dir(&folder).map_err(|e| storage(&folder, &e))? {
+            let entry = entry.map_err(|e| storage(&folder, &e))?;
+            if entry.file_type().is_ok_and(|t| t.is_file()) && is_record_file(&entry.file_name()) {
+                keep_private(&entry.path(), Entry::File)?;
+            }
+        }
         Ok(Self {
             folder,
             logger: None,
@@ -95,6 +106,98 @@ fn storage(path: &Path, error: &std::io::Error) -> Error {
         ErrorKind::Storage
     };
     Error::new(kind, format!("{}: {error}", path.display()))
+}
+
+/// Whether `name` is one of this platform's files in its folder: a record (32 hex digits, the
+/// device id), its lock (`.lock`) or a new record being written (`.new`). Other files in a
+/// folder the app chose are left as they are. The JavaScript package's records are named
+/// otherwise (`node-connector.ts`), each after its own format.
+#[cfg(unix)]
+fn is_record_file(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let id = name
+        .strip_suffix(".lock")
+        .or_else(|| name.strip_suffix(".new"))
+        .unwrap_or(name);
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `path` with `suffix` added to its last part, as SQLite names a database's files.
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// What [`keep_private`] tightens at a path: a regular file, or a folder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    File,
+    Folder,
+}
+
+/// Makes the file or folder at `path`, if there is one, its owner's only on Unix: no
+/// permission for the group or others, keeping the owner's. Only `entry` is tightened: a link
+/// in place of a file is not followed (a link the app gave as the folder is), and anything else
+/// at the path is left as it is. A mode the
+/// file system or the owner does not let change (a FAT or network mount, a file of another
+/// user's) is left as it is. Does nothing elsewhere.
+#[cfg_attr(
+    not(unix),
+    allow(clippy::unnecessary_wraps, reason = "it fails only on Unix")
+)]
+fn keep_private(path: &Path, entry: Entry) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // The folder is the app's choice, so a link to it is followed; a file is not.
+        let metadata = match entry {
+            Entry::File => std::fs::symlink_metadata(path),
+            Entry::Folder => std::fs::metadata(path),
+        };
+        let metadata = match metadata {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(storage(path, &e)),
+        };
+        let kind = metadata.file_type();
+        let expected = match entry {
+            Entry::File => kind.is_file(),
+            Entry::Folder => kind.is_dir(),
+        };
+        let mode = metadata.permissions().mode();
+        if expected && mode & 0o077 != 0 {
+            // Any failure leaves the mode as it is (`spec/storage.md` section 3).
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7700));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, entry);
+    Ok(())
+}
+
+/// Options that create a file its owner's only on Unix (0o600), whatever the process's umask
+/// would let others read.
+fn private_file_options() -> std::fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        let mut options = std::fs::OpenOptions::new();
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+    }
+    #[cfg(not(unix))]
+    std::fs::OpenOptions::new()
+}
+
+/// A new file at `path`, empty, its owner's only on Unix.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    private_file_options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
 }
 
 /// Removes a file; one that does not exist is not an error.
@@ -170,7 +273,7 @@ impl Platform for SystemPlatform {
         let path = self.file(device);
         let temporary = path.with_extension("new");
         // Both are synced to disk, so a power loss cannot leave an empty record behind a commit.
-        let mut file = std::fs::File::create(&temporary).map_err(|e| storage(&temporary, &e))?;
+        let mut file = create_private(&temporary).map_err(|e| storage(&temporary, &e))?;
         std::io::Write::write_all(&mut file, number.to_string().as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|e| storage(&temporary, &e))?;
@@ -192,7 +295,7 @@ impl Platform for SystemPlatform {
         // An exclusive lock on a file beside the record, held until `lock` is dropped, makes
         // the read and the write one step for every process on this machine.
         let path = self.file(device).with_extension("lock");
-        let lock = std::fs::OpenOptions::new()
+        let lock = private_file_options()
             .create(true)
             .truncate(false)
             .write(true)
@@ -263,7 +366,7 @@ impl Platform for SystemPlatform {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let temporary = PathBuf::from(temporary);
-        let mut file = std::fs::File::create(&temporary).map_err(|e| storage(&temporary, &e))?;
+        let mut file = create_private(&temporary).map_err(|e| storage(&temporary, &e))?;
         let written = std::io::Write::write_all(&mut file, bytes)
             .and_then(|()| file.sync_all())
             .map_err(|e| storage(&temporary, &e));
@@ -327,6 +430,18 @@ impl Platform for SystemPlatform {
                     ),
                 ));
             }
+            // Made here, its owner's only, rather than by SQLite with the umask's mode.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match private_file_options()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(storage(path, &e)),
+                }
+            }
             _ => {}
         }
         let mut conn = Connection::open_with_flags(
@@ -351,6 +466,38 @@ impl Platform for SystemPlatform {
         conn.execute_batch("BEGIN EXCLUSIVE").map_err(lock)?;
         // Dropping the connection closes it, which releases the lock.
         Ok(Box::new(conn))
+    }
+
+    /// On Unix, a new database file is made empty and its owner's only, unless something is at
+    /// its path or a log or journal is beside it (another app's, or a cut create).
+    fn make_private_file(&self, path: &Path) -> Result<()> {
+        if !cfg!(unix) {
+            return Ok(());
+        }
+        for suffix in ["", "-wal", "-journal"] {
+            if self.file_exists(&suffixed(path, suffix))? {
+                return Ok(());
+            }
+        }
+        match private_file_options()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(storage(path, &e)),
+        }
+    }
+
+    /// On Unix: the database file, its write-ahead log and shared memory, its key file and its
+    /// lock file become their owner's only, where the file system lets their mode change.
+    /// SQLite gives the log and shared memory it makes later the database file's permissions.
+    fn protect_files(&self, path: &Path) -> Result<()> {
+        for suffix in ["", "-wal", "-shm", "-key", "-lock"] {
+            keep_private(&suffixed(path, suffix), Entry::File)?;
+        }
+        Ok(())
     }
 
     fn sync_file(&self, path: &Path) -> Result<()> {
@@ -412,6 +559,106 @@ mod tests {
             std::os::unix::fs::symlink(folder.join("nowhere"), folder.join("link")).unwrap();
             assert!(platform.file_exists(&folder.join("link")).unwrap());
         }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// On Unix, the device folder and the database's files are their owner's only, when they
+    /// are made and, if something made them looser, at the next open.
+    #[cfg(unix)]
+    #[test]
+    fn the_device_folder_and_the_database_files_are_the_owners_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let set_mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // Files readable by all, and a folder anyone may list, as a umask of 022 makes them.
+        let loosen = |path: &Path| set_mode(path, 0o644);
+        let folder =
+            std::env::temp_dir().join(format!("cairndb-system-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let devices = folder.join("devices");
+        let db_path = folder.join("db.cairn");
+        let schema = crate::Schema::parse(
+            r#"{"version": 1, "collections": {"notes": {
+                "primaryKey": "id", "fields": {"id": {"type": "string"}}}}}"#,
+        )
+        .unwrap();
+        let open = || {
+            let platform = SystemPlatform::new(&devices).unwrap();
+            let location = crate::Location::File(&db_path);
+            crate::Database::open(
+                location,
+                "test",
+                std::slice::from_ref(&schema),
+                Box::new(platform),
+            )
+            .unwrap()
+        };
+        let app_file = devices.join("app-notes.txt");
+        let outside = folder.join("outside.txt");
+        // A link in place of the database's key file: not followed.
+        let link = PathBuf::from(format!("{}-key", db_path.display()));
+        let check = || {
+            assert_eq!(mode(&devices), 0o700);
+            for entry in std::fs::read_dir(&devices).unwrap() {
+                let path = entry.unwrap().path();
+                if path != app_file {
+                    assert_eq!(mode(&path), 0o600, "{}", path.display());
+                }
+            }
+            for suffix in ["", "-wal", "-lock"] {
+                let file = PathBuf::from(format!("{}{suffix}", db_path.display()));
+                assert_eq!(mode(&file), 0o600, "{}", file.display());
+            }
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        let db = open();
+        check();
+        drop(db);
+        set_mode(&devices, 0o755);
+        for entry in std::fs::read_dir(&devices).unwrap() {
+            loosen(&entry.unwrap().path());
+        }
+        loosen(&db_path);
+        // A new record a crash left behind is tightened like the others.
+        let leftover = devices.join(format!("{}.new", "a".repeat(32)));
+        std::fs::write(&leftover, b"1").unwrap();
+        loosen(&leftover);
+        // A file of the app's own in the folder is left as it is.
+        std::fs::write(&app_file, b"mine").unwrap();
+        loosen(&app_file);
+        // So is a link in it, and the file it points to.
+        std::fs::write(&outside, b"elsewhere").unwrap();
+        loosen(&outside);
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let db = open();
+        check();
+        assert_eq!(mode(&app_file), 0o644);
+        assert_eq!(mode(&outside), 0o644);
+        std::fs::remove_file(&link).unwrap();
+        drop(db);
+        let platform = SystemPlatform::new(&devices).unwrap();
+        // A new database file is its owner's only before SQLite opens it, whatever the umask.
+        let new_db = folder.join("new.cairn");
+        platform.make_private_file(&new_db).unwrap();
+        assert_eq!(mode(&new_db), 0o600);
+        assert_eq!(std::fs::metadata(&new_db).unwrap().len(), 0);
+        // Another app's file is refused, and its mode is left as it was.
+        let foreign = folder.join("foreign.db");
+        std::fs::write(&foreign, b"not a database, not empty either").unwrap();
+        loosen(&foreign);
+        let refused = crate::Database::open(
+            crate::Location::File(&foreign),
+            "test",
+            std::slice::from_ref(&schema),
+            Box::new(SystemPlatform::new(&devices).unwrap()),
+        );
+        assert!(refused.is_err());
+        assert_eq!(mode(&foreign), 0o644);
+        let key_file = folder.join("other-key");
+        platform.create_file(&key_file, b"k").unwrap();
+        assert_eq!(mode(&key_file), 0o600);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

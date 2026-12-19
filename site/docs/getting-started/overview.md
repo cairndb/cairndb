@@ -5,10 +5,10 @@ slug: /
 
 # CairnDB
 
-CairnDB is a database that lives **on the device**. Your app reads and writes records locally, so it is fast and keeps working with no network. CairnDB is built so that devices can later exchange their changes and **merge them by themselves**, field by field, with no server deciding.
+CairnDB is a database that lives **on the device**. Your app reads and writes records locally, so it is fast and keeps working with no network. Devices exchange their changes through a relay and **merge them by themselves**, field by field, with no server deciding.
 
 :::info CairnDB is in alpha
-The first alpha, `0.1.0-alpha.1` (not yet published on npm), is the **local database** for JavaScript and TypeScript, in browsers and Node, with React hooks. [Encryption at rest](../encryption-at-rest.md) is built for the next alpha. [Sync](../sync.md) between the devices of one person, through a relay, is built for the alpha after `0.1.0-alpha.1`. Sharing and the other platforms are **planned**: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md). Expect breaking changes between alphas.
+The first alpha, `0.1.0-alpha.1` (not yet published on npm), is the **local database** for JavaScript and TypeScript, in browsers and Node, with React hooks, [encryption at rest](../encryption-at-rest.md), and [sync](../sync.md) between the devices of one person through a relay, encrypted on the device. The encryption has not been reviewed by an outside security expert: see [Security](../security.md). Sharing and the other platforms are **planned**: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md). Expect breaking changes between alphas.
 :::
 
 ## What you get today
@@ -19,13 +19,15 @@ The first alpha, `0.1.0-alpha.1` (not yet published on npm), is the **local data
 - **Schema changes and migrations.** Add, remove and rename fields, and transform old records. Devices that run an older version of your app keep working with newer ones when they [sync](../sync.md). See [Schema changes](../core/schema-changes.md).
 - **Transactions, export and import, events and logs, several databases, typed errors with hints.**
 - **React hooks** that render again only when a result changes. See [React](../integrations/react.md).
+- **Encryption at rest**, so a copied database file cannot be read without its secret. See [Encryption at rest](../encryption-at-rest.md), and [Security](../security.md#the-web) for why, in a browser, a key kept in the same profile protects little.
+- **Sync** between the devices of one person, through a relay you run: changes are encrypted and signed on the device, and the relay cannot read them. See [Sync](../sync.md) and [Security](../security.md).
 
 ## What is planned
 
 These are designed or being designed, and not available yet:
 
 - **Sync** directly between devices, with no relay.
-- **Encryption** on disk and end-to-end encryption of everything that leaves the device.
+- **Recovery** of a database on a new device from the recovery words alone, after every device is lost.
 - **Attachments**: files kept with records.
 - **Shared spaces**: invites, roles, presence and collaborative text.
 - **Other platforms**: Swift for iOS and macOS, Kotlin for Android, React Native.

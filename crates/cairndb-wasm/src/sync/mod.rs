@@ -202,8 +202,15 @@ impl WasmSync {
             &get(config, "transport"),
             self.failed.clone(),
         )?);
-        let resumed = SyncHost::resume(db.db_mut().map_err(|e| js(&e))?, options, store, transport)
-            .map_err(|e| js(&e))?;
+        let plain = get(config, "plainOnDisk").as_bool() == Some(true);
+        let resumed = SyncHost::resume(
+            db.db_mut().map_err(|e| js(&e))?,
+            options,
+            store,
+            transport,
+            plain,
+        )
+        .map_err(|e| js(&e))?;
         let synced = resumed.is_some();
         self.host = resumed;
         Ok(synced)
@@ -547,6 +554,7 @@ fn new_sync<'a>(
         options: options(&get(config, "options")).map_err(|e| js(&e))?,
         key_store,
         transport: Box::new(JsTransport::new(&get(config, "transport"), failed)?),
+        allow_plain_on_disk: get(config, "plainOnDisk").as_bool() == Some(true),
     })
 }
 

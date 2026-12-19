@@ -475,7 +475,7 @@ CairnDB is a library: it returns keys, words, codes and lists, and the app decid
 
 | Option | Values | Default | Section |
 |---|---|---|---|
-| `encryptionAtRest` | `on`, `off`, `auto` | `auto`: on when the database syncs, off when it never syncs. Turning sync on for an `auto` database encrypts it (5.8). | 5 |
+| `encryptionAtRest` | `on`, `off`, `auto` | `auto`: off for a database that never syncs; a database that syncs must be on. Starting to sync (creating a sync database, or joining one) a database file that is not encrypted fails with `invalidValue`, unless the app chose `off`; the app turns encryption on first (5.8). A database in memory is never on disk, and syncs either way. Syncing, resuming included, a plain database file fails the same way. Rust spells `off` as the sync host's `allow_plain_on_disk`, checked when sync is created, joined or resumed; JavaScript as `encryption: false`, checked when a database is opened with `sync`. | 5 |
 | `unlock` | one or more of `platform` (the platform's key store; on the web the non-extractable WebCrypto key), `passphrase`, `passkey`, `appKey` (a wrapping key the app gives); each is a key slot. Separately, an app MAY open a database by giving the file key itself, with no slot. Opening tries them in the order the app gives them (5.2). | `platform` | 5.1 |
 | `passphraseCost` | Argon2id memory, passes and lanes for new passphrase slots, within 64 MiB to 1 GiB, 3 to 64 passes and 1 to 16 lanes; outside them, opening fails with `invalidValue` | 64 MiB, 3 passes, 1 lane | 5.1 |
 | `recoveryWords` | `24` (32-byte root) or `12` (16-byte root) | `24` | 6 |

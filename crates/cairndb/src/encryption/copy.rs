@@ -120,6 +120,9 @@ fn copy(
             .close()
             .map_err(|(_, e)| Error::from(e))
             .and_then(|()| platform.sync_file(&next))
+            // Its owner's only before it takes the database's place: a plain copy holds the
+            // records in the clear.
+            .and_then(|()| platform.protect_files(&next))
     });
     drop(source_registration);
     if let Err(e) = made {
@@ -191,6 +194,9 @@ fn make_copy(
     to: Option<&Encryption>,
     page_size: u32,
 ) -> Result<()> {
+    // Its owner's only from the first byte: a plain copy holds the records in the clear.
+    // `VACUUM INTO` writes into an empty file.
+    platform.make_private_file(next)?;
     let Some(to) = to else {
         let uri = format!("{}?reserve=0&vfs={}", file_uri(next)?, vfs::base_name()?);
         source.execute("VACUUM INTO ?1", [uri])?;

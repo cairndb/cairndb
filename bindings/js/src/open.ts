@@ -182,9 +182,10 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput>
    * Encryption at rest: the database file is sealed page by page, with a key kept in a key file
    * beside it that the ways given unlock. Make it with the `encryption` function of
    * `cairndb/encryption`, whose import loads the build of CairnDB that encrypts. A database in
-   * memory is never encrypted.
+   * memory is never encrypted. A database file that syncs must be encrypted: give `false` to
+   * keep it plain on disk on purpose.
    */
-  encryption?: Encryption;
+  encryption?: Encryption | false;
   /**
    * Sync with a relay: make it with the `sync` function of `cairndb/sync`, whose import loads
    * the build of CairnDB that syncs. Then `db.sync` turns it on. A database that syncs needs
@@ -265,7 +266,9 @@ export async function openDatabase<const C extends CollectionsInput>(
   }
   const storage = options.storage ?? (options.path !== undefined ? "file" : defaultStorage);
   const encryption =
-    options.encryption === undefined ? undefined : encryptionParts(options.encryption);
+    options.encryption === undefined || options.encryption === false
+      ? undefined
+      : encryptionParts(options.encryption);
   if (encryption && storage === "memory") {
     throw new InvalidValueError(
       "invalidValue",
@@ -278,7 +281,16 @@ export async function openDatabase<const C extends CollectionsInput>(
       : typeof options.rules === "string"
         ? options.rules
         : undefined;
-  const sync = options.sync === undefined ? undefined : syncParts(options.sync);
+  const sync =
+    options.sync === undefined
+      ? undefined
+      : { ...syncParts(options.sync), plainOnDisk: options.encryption === false };
+  if (sync && options.encryption === undefined && storage !== "memory") {
+    throw new InvalidValueError(
+      "invalidValue",
+      "a database that syncs is encrypted on disk: give `encryption`, or `encryption: false` to keep its file plain on purpose",
+    );
+  }
   if (sync && options.durability === "normal") {
     throw new InvalidValueError(
       "invalidValue",

@@ -17,6 +17,7 @@ use tokio::sync::{
 };
 
 use super::limits::{ADDRESS_FULL_WAIT, AddressSlot};
+use super::read_limit::ReadMeter;
 use super::{Client, Held, Places, Shared, app_token, refusal, refusal_with};
 use crate::actor::{Command, Outbox, Outgoing, ToConnection};
 
@@ -37,12 +38,18 @@ const REPLY_BACKLOG: usize = 8 << 20;
 /// `createDatabase`, holds an entry of at most 64 KiB and grants of a few hundred bytes each;
 /// the mailbox (16 KiB) and `login` are smaller.
 const BEFORE_LOGIN: usize = 256 << 10;
+/// The most bytes read from the network for one message before a login: [`BEFORE_LOGIN`], and
+/// room for its frame headers and a few control frames. The WebSocket may have read up to
+/// [`READ_BUFFER`] of the next message with the last, which this does not count, so a message
+/// of at most `BEFORE_LOGIN` always fits.
+const READ_BEFORE_LOGIN: usize = BEFORE_LOGIN + (4 << 10);
 
 /// `GET /v1/sync`: a WebSocket to the relay (4.2).
 pub(super) async fn sync_socket(
     State(shared): State<Arc<Shared>>,
     Extension(client): Extension<Client>,
     Extension(places): Extension<Places>,
+    Extension(meter): Extension<Arc<ReadMeter>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -96,7 +103,7 @@ pub(super) async fn sync_socket(
         })
         .on_upgrade(move |socket| {
             let places = (slot, connection_places);
-            connection(socket, id, from_relay, outgoing, shared, places)
+            connection(socket, id, from_relay, outgoing, shared, meter, places)
         })
 }
 
@@ -107,8 +114,17 @@ async fn connection(
     mut from_relay: tokio::sync::mpsc::UnboundedReceiver<ToConnection>,
     outgoing: Arc<Outgoing>,
     shared: Arc<Shared>,
+    meter: Arc<ReadMeter>,
     _places: (Option<AddressSlot>, Option<Held>),
 ) {
+    // Before a login, the socket reads at most a little over 256 KiB for each message, so a
+    // client with no login cannot make the relay hold a large one (it would otherwise read up
+    // to 6 MiB before the size is checked below). The count starts again after each data
+    // message; the limit ends with the login, also when it comes while a message is read.
+    let logged_in = outgoing.clone();
+    meter.on(READ_BEFORE_LOGIN, move || {
+        logged_in.logged_in.load(Ordering::Relaxed)
+    });
     // At most 32 requests wait for their replies (section 14): a place is taken before a
     // message is read, and given back once its reply is written, so a client that sends
     // requests and does not read the replies is not read either. Each message's bytes also
@@ -149,6 +165,13 @@ async fn connection(
                     break;
                 }
                 Some(Ok(WsMessage::Binary(bytes))) => {
+                    // Only a whole data message starts the count again: a ping or pong may
+                    // come between the frames of one, which must not reset its count.
+                    if outgoing.logged_in.load(Ordering::Relaxed) {
+                        meter.off();
+                    } else {
+                        meter.restart();
+                    }
                     // At most 6 MiB, so the count fits.
                     let need = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
                     memory = Some(Box::pin(shared.budget.clone().acquire_many_owned(need)));
@@ -161,6 +184,11 @@ async fn connection(
                 }
                 Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
                 Some(Ok(WsMessage::Close(_))) | None => break,
+                Some(Err(_)) if meter.passed() => {
+                    let limit = Value::Uint(BEFORE_LOGIN as u64);
+                    refuse(&mut socket, ErrorCode::TooLarge, limit, 1009).await;
+                    break;
+                }
                 Some(Err(error)) => {
                     if is_too_large(error) {
                         let limit = Value::Uint(MAX_MESSAGE_BYTES as u64);

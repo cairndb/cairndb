@@ -228,6 +228,15 @@ impl Database {
         self.durability
     }
 
+    /// Whether the database's file is plain on disk: it is a file, and no file layer goes
+    /// between it and the disk (encryption at rest is the only one). Sync refuses such a
+    /// database unless the app says it keeps it plain on purpose (`spec/encryption.md`
+    /// section 11).
+    #[must_use]
+    pub fn plain_on_disk(&self) -> bool {
+        self.path.is_some() && self.layer.is_none()
+    }
+
     /// The schema version the database runs.
     #[must_use]
     pub fn schema_version(&self) -> u32 {

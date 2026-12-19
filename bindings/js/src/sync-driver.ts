@@ -88,6 +88,17 @@ const RANGE_BYTES = 4 * 1024 * 1024;
 /** The most `PUT`s of one upload: each must store more, and a relay cannot keep it going. */
 const MAX_UPLOAD_TRIES = 16;
 
+/**
+ * A download may take one request for each 64 KiB of the blob, and 16 more: a relay may send
+ * less than a range asks (`spec/sync.md` section 4.1), but one that sends a few bytes at a time
+ * cannot make a download take millions of requests.
+ */
+const MIN_ANSWER_BYTES = 64 * 1024;
+const EXTRA_REQUESTS = 16;
+
+/** The largest message the relay sends (`spec/sync.md` section 14): 6 MiB. */
+const MAX_MESSAGE_BYTES = 6 * 1024 * 1024;
+
 /** The error of a sync call that the driver cannot make. */
 function syncError(code: string, message: string): ErrorData {
   return { code, message };
@@ -255,6 +266,7 @@ export class SyncDriver {
       origin: this.#wire.relay,
       options: this.#wire.options,
       keyWrap: this.#wire.keyWrap,
+      plainOnDisk: this.#wire.plainOnDisk === true,
       transport: {
         connect: () => {
           const ticket = ++this.#connectTicket;
@@ -384,15 +396,22 @@ export class SyncDriver {
     socket.onopen = () => {
       if (current()) this.#safely((db, now) => this.#sync.connected(db, now));
     };
-    socket.onmessage = (event: MessageEvent) => {
-      if (!current() || !(event.data instanceof ArrayBuffer)) return;
-      const message = new Uint8Array(event.data);
-      this.#safely((db, now) => this.#sync.received(db, message, now));
-    };
     const closed = () => {
       if (!current()) return;
       this.#socket = undefined;
       this.#safely((db, now) => this.#sync.closed(db, now));
+    };
+    socket.onmessage = (event: MessageEvent) => {
+      if (!current() || !(event.data instanceof ArrayBuffer)) return;
+      // A message over the limit is the relay's fault: the connection is dropped before the
+      // message is copied into the engine, and sync connects again later.
+      if (event.data.byteLength > MAX_MESSAGE_BYTES) {
+        this.#dropSocket();
+        this.#safely((db, now) => this.#sync.closed(db, now));
+        return;
+      }
+      const message = new Uint8Array(event.data);
+      this.#safely((db, now) => this.#sync.received(db, message, now));
     };
     socket.onclose = closed;
     socket.onerror = closed;
@@ -522,14 +541,17 @@ export class SyncDriver {
   }
 
   /**
-   * Downloads a blob of `size` bytes in ranges. Each answer must say which bytes it holds and
+   * Downloads a blob of `size` bytes in ranges, into one array of `size` bytes, so the driver
+   * does not hold its parts and the whole at once. Each answer must say which bytes it holds and
    * hold no more: a relay that sends more, or other bytes, fails it, and its body is read only
-   * as far as the range.
+   * as far as the range. The requests are bounded (`MIN_ANSWER_BYTES`, `EXTRA_REQUESTS`).
    */
   async #download(url: URL, headers: Record<string, string>, size: number): Promise<BlobAnswer> {
-    const parts: Uint8Array[] = [];
+    const bytes = new Uint8Array(size);
     let have = 0;
+    let requests = Math.ceil(size / MIN_ANSWER_BYTES) + EXTRA_REQUESTS;
     do {
+      if (requests-- === 0) return { ok: false };
       const last = Math.min(size, have + RANGE_BYTES) - 1;
       const response = await fetch(url, {
         headers: size === 0 ? headers : { ...headers, range: `bytes=${have}-${last}` },
@@ -541,12 +563,10 @@ export class SyncDriver {
         await response.body?.cancel();
         return { ok: false };
       }
-      const part = await readExactly(response, length);
-      if (part === undefined) return { ok: false };
-      parts.push(part);
+      if (!(await readInto(response, bytes.subarray(have, have + length)))) return { ok: false };
       have += length;
     } while (have < size);
-    return { ok: true, bytes: joined(parts, size) };
+    return { ok: true, bytes };
   }
 }
 
@@ -570,33 +590,23 @@ function rangeLength(
   return end - start + 1;
 }
 
-/** The body of `response` if it holds exactly `length` bytes; reading stops past them. */
-async function readExactly(response: Response, length: number): Promise<Uint8Array | undefined> {
-  if (!response.body) return length === 0 ? new Uint8Array(0) : undefined;
+/**
+ * Reads the body of `response` into `target`: whether it held exactly `target.length` bytes.
+ * Reading stops past them.
+ */
+async function readInto(response: Response, target: Uint8Array): Promise<boolean> {
+  if (!response.body) return target.length === 0;
   const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
   let got = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    got += value.length;
-    if (got > length) {
+    if (got + value.length > target.length) {
       await reader.cancel();
-      return undefined;
+      return false;
     }
-    chunks.push(value);
+    target.set(value, got);
+    got += value.length;
   }
-  return got === length ? joined(chunks, length) : undefined;
-}
-
-/** `parts` in one array of `length` bytes. */
-function joined(parts: Uint8Array[], length: number): Uint8Array {
-  if (parts.length === 1 && parts[0]?.length === length) return parts[0];
-  const bytes = new Uint8Array(length);
-  let at = 0;
-  for (const part of parts) {
-    bytes.set(part, at);
-    at += part.length;
-  }
-  return bytes;
+  return got === target.length;
 }

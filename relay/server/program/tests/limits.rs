@@ -1,5 +1,6 @@
 //! The program's own limits: connections overall and per client address, requests per
-//! address with and without a trusted proxy, and requests waiting on a WebSocket.
+//! address with and without a trusted proxy, requests waiting on a WebSocket, and a large
+//! message before a login.
 
 mod common;
 
@@ -199,4 +200,103 @@ fn many_requests_sent_at_once_are_all_answered_in_order() {
         let reply = WireMessage::decode(&bytes).unwrap();
         assert_eq!((reply.request_id, reply.body), (id, Wire::Pong));
     }
+}
+
+/// Before a login, a message over 256 KiB is refused with `tooLarge` and that limit, then code
+/// 1009, once the relay has read a little over 256 KiB of it, not the whole: a 6 MiB message
+/// sent in pieces is refused long before it has all been sent. After a login, a message of
+/// 1 MiB is read whole.
+#[test]
+fn a_large_message_before_a_login_is_refused_before_it_is_all_read() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use cairndb_sync::protocol::{Body as Wire, ErrorCode, Message as WireMessage, Value};
+
+    /// The message's length.
+    const LENGTH: usize = 6 << 20;
+
+    let folder = Folder::new("before-login");
+    let port = free_port();
+    let _relay = RelayProcess::start(port, &folder.0.join("relay.sqlite3"));
+    let mut socket = connect(port).unwrap();
+    let MaybeTlsStream::Plain(stream) = socket.get_ref() else {
+        panic!("a plain connection");
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let _challenge = socket.read().unwrap();
+
+    // One binary frame of 6 MiB, masked with a zero key as a client must, its bytes sent 16 KiB
+    // at a time.
+    let sent = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writing = {
+        let (sent, stop) = (sent.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut head = vec![0x82, 0x80 | 127];
+            head.extend_from_slice(&(LENGTH as u64).to_be_bytes());
+            head.extend_from_slice(&[0; 4]);
+            writer.write_all(&head).unwrap();
+            let piece = [0; 16 << 10];
+            while sent.load(Ordering::Relaxed) < LENGTH && !stop.load(Ordering::Relaxed) {
+                if writer.write_all(&piece).is_err() {
+                    break;
+                }
+                sent.fetch_add(piece.len(), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+    let reply = loop {
+        match socket.read() {
+            Ok(Message::Binary(bytes)) => break bytes,
+            Ok(_) => {}
+            Err(error) => panic!("no refusal: {error}"),
+        }
+    };
+    let sent_by_then = sent.load(Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
+    let refusal = Wire::Error {
+        code: ErrorCode::TooLarge.code(),
+        value: Value::Uint(256 << 10),
+    };
+    assert_eq!(WireMessage::decode(&reply).unwrap().body, refusal);
+    // Without the limit on reading, the relay would answer only once all 6 MiB had come.
+    assert!(
+        sent_by_then < 2 << 20,
+        "refused only after {sent_by_then} bytes were sent"
+    );
+    let code = loop {
+        match socket.read() {
+            Ok(Message::Close(frame)) => break frame.map(|f| u16::from(f.code)),
+            Ok(_) => {}
+            // The relay closes while the client may still be sending: a reset instead.
+            Err(_) => break Some(1009),
+        }
+    };
+    assert_eq!(code, Some(1009));
+    writing.join().unwrap();
+
+    // After a login, the limit is gone: a message of 1 MiB is read and answered as any other,
+    // not refused for its size.
+    let (mut socket, _token) = logged_in(port);
+    socket
+        .send(Message::Binary(vec![0; 1 << 20].into()))
+        .unwrap();
+    let reply = loop {
+        match socket.read().unwrap() {
+            Message::Binary(bytes) => break bytes,
+            Message::Close(frame) => panic!("closed: {frame:?}"),
+            _ => {}
+        }
+    };
+    let body = WireMessage::decode(&reply).unwrap().body;
+    assert!(
+        !matches!(body, Wire::Error { code, .. } if code == ErrorCode::TooLarge.code()),
+        "{body:?}"
+    );
 }

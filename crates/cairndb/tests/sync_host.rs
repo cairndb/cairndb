@@ -111,6 +111,27 @@ impl KeyStore for MemoryKeys {
     }
 }
 
+/// A key store that fails every call, for a step that must not use one.
+struct Untouched;
+
+impl KeyStore for Untouched {
+    fn get(&self, _: &[u8]) -> cairndb::Result<Option<Key>> {
+        Err(untouched())
+    }
+
+    fn put(&self, _: &[u8], _: &Key) -> cairndb::Result<()> {
+        Err(untouched())
+    }
+
+    fn remove(&self, _: &[u8]) -> cairndb::Result<()> {
+        Err(untouched())
+    }
+}
+
+fn untouched() -> cairndb::Error {
+    cairndb::Error::new(ErrorKind::Storage, "the key store was used")
+}
+
 /// A device's side of the network, as its transport leaves it.
 #[derive(Default)]
 struct Wire {
@@ -354,6 +375,7 @@ impl Device {
             options,
             key_store: self.keys.clone(),
             transport: Box::new(Pipe(self.wire.clone())),
+            allow_plain_on_disk: true,
         }
     }
 
@@ -504,7 +526,7 @@ impl World {
             device.db = Some(open(&device.dir, &device.record, device.zeros));
             let transport = Box::new(Pipe(device.wire.clone()));
             let keys = device.keys.clone();
-            let host = SyncHost::resume(device.db(), options, keys, transport).unwrap();
+            let host = SyncHost::resume(device.db(), options, keys, transport, true).unwrap();
             device.host = Some(host.expect("the database synced before"));
         }
         to
@@ -565,7 +587,7 @@ impl World {
         device.db = Some(open(&device.dir, &device.record, device.zeros));
         let transport = Box::new(Pipe(device.wire.clone()));
         let keys = device.keys.clone();
-        let host = SyncHost::resume(device.db(), options, keys, transport).unwrap();
+        let host = SyncHost::resume(device.db(), options, keys, transport, true).unwrap();
         device.host = Some(host.expect("the database synced before"));
         host!(self, at, |h, db| h.start(db, now)).unwrap();
     }
@@ -603,7 +625,7 @@ impl World {
         device.db = Some(open(&device.dir, &device.record, device.zeros));
         let transport = Box::new(Pipe(device.wire.clone()));
         let keys = device.keys.clone();
-        let host = SyncHost::resume(device.db(), options, keys, transport).unwrap();
+        let host = SyncHost::resume(device.db(), options, keys, transport, true).unwrap();
         device.host = Some(host.expect("the database synced before"));
         to
     }
@@ -620,7 +642,7 @@ impl World {
         device.db = Some(open(&device.dir, &device.record, device.zeros));
         let transport = Box::new(Pipe(device.wire.clone()));
         let keys = device.keys.clone();
-        let host = SyncHost::resume(device.db(), options, keys, transport).unwrap();
+        let host = SyncHost::resume(device.db(), options, keys, transport, true).unwrap();
         device.host = Some(host.expect("the database synced before"));
     }
 
@@ -1380,6 +1402,7 @@ fn sync_draws_no_random_byte_from_the_platform() {
             options: options(),
             key_store: keys.clone(),
             transport: Box::new(Pipe(Rc::default())),
+            allow_plain_on_disk: true,
         };
         let identity = PrivateKeys::from_seeds(&Seeds::generate(&OsRandom).unwrap());
         let host = SyncHost::create(&mut db, new, &identity, None).unwrap();
@@ -1420,6 +1443,7 @@ fn a_database_opened_with_durability_normal_cannot_sync() {
         options: options(),
         key_store: keys.clone(),
         transport: Box::new(Pipe(Rc::default())),
+        allow_plain_on_disk: true,
     };
     let identity = PrivateKeys::from_seeds(&Seeds::generate(&OsRandom).unwrap());
     let refused = SyncHost::create(&mut db, new(&keys), &identity, None)
@@ -1429,6 +1453,66 @@ fn a_database_opened_with_durability_normal_cannot_sync() {
     let refused = SyncHost::for_pairing(&mut db, new(&keys)).err().unwrap();
     assert_eq!(refused.kind(), ErrorKind::InvalidValue);
     assert!(keys.0.lock().unwrap().is_empty(), "no keys were made");
+}
+
+/// A database file syncs only encrypted on disk, or plain when the app says so; a
+/// database in memory is never on disk (`spec/encryption.md` section 11).
+#[test]
+fn a_plain_database_file_syncs_only_when_the_app_says_so() {
+    let identity = PrivateKeys::from_seeds(&Seeds::generate(&OsRandom).unwrap());
+    let new = |keys: &Arc<MemoryKeys>, allow_plain_on_disk| NewSync {
+        origin: ORIGIN,
+        options: options(),
+        key_store: keys.clone(),
+        transport: Box::new(Pipe(Rc::default())),
+        allow_plain_on_disk,
+    };
+    let open = |dir: &TempDir, encrypted: bool| {
+        let platform = SystemPlatform::new(dir.0.join("device")).unwrap();
+        let mut options = OpenOptions::default();
+        if encrypted {
+            let encryption = cairndb::encryption::Encryption::new(
+                cairndb::encryption::Unlock::app_key("k", Key::from_bytes([7; 32])),
+            );
+            options = options.with_file_layer(Box::new(encryption));
+        }
+        let location = Location::File(&dir.0.join("db.cairn"));
+        Database::open_with(location, "test", &[schema()], Box::new(platform), options).unwrap()
+    };
+
+    let dir = TempDir::new("plain");
+    let mut db = open(&dir, false);
+    let keys = Arc::new(MemoryKeys::default());
+    let refused = SyncHost::create(&mut db, new(&keys, false), &identity, None);
+    assert_eq!(refused.err().unwrap().kind(), ErrorKind::InvalidValue);
+    let refused = SyncHost::for_pairing(&mut db, new(&keys, false));
+    assert_eq!(refused.err().unwrap().kind(), ErrorKind::InvalidValue);
+    assert!(keys.0.lock().unwrap().is_empty(), "no keys were made");
+    drop(SyncHost::create(&mut db, new(&keys, true), &identity, None).unwrap());
+    // A database that syncs plain resumes only when the app still says so.
+    let resume = |db: &mut Database, allow| {
+        let transport = Box::new(Pipe(Rc::default()));
+        SyncHost::resume(db, options(), keys.clone(), transport, allow)
+    };
+    let refused = resume(&mut db, false).err().unwrap();
+    assert_eq!(refused.kind(), ErrorKind::InvalidValue);
+    // Refused before the key store is used: a store that fails every call is never reached.
+    let transport = Box::new(Pipe(Rc::default()));
+    let refused = SyncHost::resume(&mut db, options(), Arc::new(Untouched), transport, false)
+        .err()
+        .unwrap();
+    assert_eq!(refused.kind(), ErrorKind::InvalidValue, "{refused}");
+    assert!(resume(&mut db, true).unwrap().is_some());
+
+    let dir = TempDir::new("encrypted");
+    let mut db = open(&dir, true);
+    let keys = Arc::new(MemoryKeys::default());
+    SyncHost::create(&mut db, new(&keys, false), &identity, None).unwrap();
+
+    let platform = cairndb::TestPlatform::new(1, 1);
+    let mut db = Database::open(Location::Memory, "test", &[schema()], Box::new(platform)).unwrap();
+    let keys = Arc::new(MemoryKeys::default());
+    SyncHost::create(&mut db, new(&keys, false), &identity, None).unwrap();
 }
 
 /// The relay is reached over TLS; plain `http:` only on this machine (`spec/sync.md` 4.1).
@@ -1450,6 +1534,7 @@ fn a_relay_without_tls_is_refused_unless_on_this_machine() {
             options: options(),
             key_store: device.keys.clone(),
             transport: Box::new(Pipe(device.wire.clone())),
+            allow_plain_on_disk: true,
         };
         let made = SyncHost::create(device.db.as_mut().unwrap(), new, &identity, None);
         match made {
@@ -1481,7 +1566,7 @@ fn a_database_closed_before_it_started_resumes() {
     device.db = Some(open(&device.dir, &device.record, device.zeros));
     let transport = Box::new(Pipe(device.wire.clone()));
     let keys = device.keys.clone();
-    let host = SyncHost::resume(device.db(), options, keys, transport)
+    let host = SyncHost::resume(device.db(), options, keys, transport, true)
         .unwrap()
         .expect("the database syncs");
     device.host = Some(host);

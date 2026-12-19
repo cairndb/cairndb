@@ -141,6 +141,10 @@ export interface SyncWire {
   build: { glue: string; wasm: string };
   /** The key the device keys' seeds are sealed with in the write-number record, if any. */
   keyWrap?: Uint8Array | undefined;
+  /** Node: the device keys are kept unsealed on purpose (`deviceKeysKey: false`). */
+  unsealed?: boolean | undefined;
+  /** The app keeps the database file plain on disk on purpose (`encryption: false`). */
+  plainOnDisk?: boolean | undefined;
 }
 
 /** The result of one item of a bulk write: its key, or the error that left it out. */

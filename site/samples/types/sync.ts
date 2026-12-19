@@ -9,13 +9,17 @@ declare function scanQrCode(): Promise<Uint8Array>;
 declare function askPerson(question: string): Promise<boolean>;
 declare function signInToken(): Promise<string>;
 declare function saveDevice(fingerprint: string): void;
+declare function keyFromYourServer(): Promise<Uint8Array>;
 
 // #region open
+import { encryption } from "cairndb/encryption";
 import { sync } from "cairndb/sync";
 
 const db = await createDatabase({
   name: "shop",
   collections,
+  // a database that syncs is encrypted on disk: here with a key your server keeps
+  encryption: encryption({ key: await keyFromYourServer() }),
   sync: sync({ relay: "https://relay.example.org" }),
 });
 // #endregion open
@@ -45,6 +49,7 @@ if (code.kind === "scanned") showQrCode(code.code);
 const phone = await createDatabase({
   name: "shop",
   collections,
+  encryption: encryption({ key: await keyFromYourServer() }),
   sync: sync({ relay: "https://relay.example.org" }),
 });
 const { fingerprint } = await phone.sync.pairWithCode(await scanQrCode());
@@ -74,6 +79,7 @@ if (mine) saveDevice(mine);
 const signed = await createDatabase({
   name: "shop",
   collections,
+  encryption: encryption({ key: await keyFromYourServer() }),
   sync: sync({ relay: "https://relay.example.org", appToken: await signInToken() }),
 });
 // when your sign-in is refreshed, give the new token: the next connection carries it

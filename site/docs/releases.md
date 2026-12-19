@@ -4,7 +4,7 @@ title: Releases
 
 # Releases
 
-CairnDB is in **alpha**. The first alpha, `0.1.0-alpha.1`, not yet published, is the local database for JavaScript and TypeScript, with React hooks. Expect breaking changes between alphas.
+CairnDB is in **alpha**. The first alpha, `0.1.0-alpha.1`, not yet published, is the local database for JavaScript and TypeScript, with React hooks, encryption at rest, and sync between the devices of one person through a relay. Expect breaking changes between alphas.
 
 All crates and packages share one version number, and versions follow [Semantic Versioning](https://semver.org/). The `cairndb` package exports its version as `VERSION`, a string such as `"0.1.0-alpha.1"`.
 

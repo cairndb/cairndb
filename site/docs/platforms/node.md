@@ -25,6 +25,14 @@ Each database file has a small companion record of this device's **write numbers
 
 Give `deviceFolder` to choose another, for example inside your app's own data folder. Do not copy or back it up with the database file.
 
+On Linux and macOS, CairnDB keeps the folder for your user only: it makes the folder readable by its owner only (mode `700`) and its own files in it too (`600`), and takes away the group's and others' permissions from them each time a database opens. It does the same for the database file and the files beside it (its write-ahead log, key file and lock file). A mode that cannot be changed, on a file system that has no such permissions or for a file owned by another user, is left as it is, and a link in place of one of these files is not followed. Other files you keep in the folder, and the folder that holds the database, are left as they are. On Windows, the database file and a folder you choose keep the permissions they get from the folder they are in. On Windows, the default folder is in your user's own profile; a folder you choose keeps the permissions it has. A database that syncs keeps this device's sync keys in the folder as well: see [Sync, Limits](../sync.md#limits).
+
+:::warning Snapshots of a machine
+
+Never bring the device folder and the database file back from a snapshot of a server or virtual machine, as restoring the whole machine does. The device would give new changes the numbers it had already given changes made after the snapshot was taken. A database that syncs then sends changes that other devices may take for old ones. Restore such a machine as a new device: delete the database and pair it again.
+
+:::
+
 ## Run in a worker thread
 
 ```ts file=samples/run/node.ts region=worker

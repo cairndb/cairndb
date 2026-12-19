@@ -11,6 +11,7 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { encryption } from "../src/encryption-node.ts";
 import { createDatabase, InvalidValueError } from "../src/node.ts";
 import { type PairingEvent, type SyncStatus, sync } from "../src/sync-setup.ts";
 import { tempDir } from "./temp-dir.ts";
@@ -96,6 +97,56 @@ describe("sync options", { skip }, () => {
     );
   });
 
+  test("a database file that syncs is encrypted, or plain only when the app says so", async () => {
+    const dir = tempDir();
+    const options = {
+      name: "notes",
+      path: join(dir, "plain.cairndb"),
+      deviceFolder: join(dir, "devices"),
+      sync: sync({ relay: "https://relay.example.org", start: false, deviceKeysKey: false }),
+    };
+    await assert.rejects(
+      createDatabase(options),
+      (error: unknown) => error instanceof InvalidValueError && /encryption/.test(error.message),
+    );
+    const plain = await createDatabase({ ...options, encryption: false });
+    await plain.close();
+  });
+
+  test("Node warns once when the device keys are unsealed, unless the app says so", async () => {
+    const warned: string[] = [];
+    const listen = (warning: Error & { code?: string }) => {
+      if (warning.code === "CAIRNDB_UNSEALED_DEVICE_KEYS") warned.push(warning.message);
+    };
+    process.on("warning", listen);
+    try {
+      const dir = tempDir();
+      const open = async (name: string, quiet = false) => {
+        const db = await createDatabase({
+          name: "notes",
+          path: join(dir, `${name}.cairndb`),
+          deviceFolder: join(dir, "devices"),
+          encryption: false,
+          sync: sync({
+            relay: "https://relay.example.org",
+            start: false,
+            ...(quiet ? { deviceKeysKey: false } : {}),
+          }),
+        });
+        await db.close();
+        await new Promise((resolve) => setImmediate(resolve));
+      };
+      await open("quiet", true);
+      assert.equal(warned.length, 0);
+      await open("first");
+      await open("second");
+      assert.equal(warned.length, 1);
+      assert.match(warned[0] ?? "", /deviceKeysKey/);
+    } finally {
+      process.off("warning", listen);
+    }
+  });
+
   test("`sync` must come from the `sync` function", async () => {
     await assert.rejects(
       createDatabase({ name: "notes", storage: "memory", sync: {} as never }),
@@ -162,7 +213,7 @@ describe("two devices through the relay program", { skip: noRelay }, () => {
     }
   });
 
-  /** A device's database in a file, with sync to the relay. */
+  /** A device's database in a file, encrypted, with sync to the relay. */
   function device(name: string) {
     const dir = tempDir();
     return createDatabase({
@@ -170,6 +221,7 @@ describe("two devices through the relay program", { skip: noRelay }, () => {
       path: join(dir, `${name}.cairndb`),
       deviceFolder: join(dir, "devices"),
       collections: notes,
+      encryption: encryption({ key: new Uint8Array(32).fill(name.charCodeAt(0)) }),
       sync: sync({ relay: origin, batchWindow: 0 }),
     });
   }
@@ -243,6 +295,7 @@ describe("two devices through the relay program", { skip: noRelay }, () => {
       path: join(dir, "a.cairndb"),
       deviceFolder: join(dir, "devices"),
       collections: notes,
+      encryption: false as const,
       sync: sync({ relay: origin, batchWindow: 0, deviceKeysKey: new Uint8Array(32).fill(7) }),
     };
     const first = await createDatabase(options);

@@ -1,6 +1,18 @@
-/** The SQLite settings of `createDatabase` in Node: durability, checkpoints, cache and page size. */
+/**
+ * The SQLite settings of `createDatabase` in Node: durability, checkpoints, cache and page size;
+ * and the device folder's modes.
+ */
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { CairnDBError, createDatabase, type SchemaVersion } from "../src/node.ts";
@@ -101,5 +113,50 @@ describe("SQLite settings", { skip }, () => {
         JSON.stringify(options),
       );
     }
+  });
+});
+
+describe("the device folder", { skip: skip || process.platform === "win32" }, () => {
+  test("and the database's files are their owner's only, made or tightened", async () => {
+    const dir = tempDir();
+    const deviceFolder = join(dir, "devices");
+    const path = join(dir, "notes.cairndb");
+    const mode = (file: string) => statSync(file).mode & 0o777;
+    const check = () => {
+      assert.equal(mode(deviceFolder), 0o700);
+      const records = readdirSync(deviceFolder).filter((file) => file.endsWith(".sqlite"));
+      assert.ok(records.length > 0);
+      for (const file of records) assert.equal(mode(join(deviceFolder, file)), 0o600, file);
+      for (const file of [path, `${path}-wal`, `${path}.lock`]) {
+        assert.equal(mode(file), 0o600, file);
+      }
+    };
+    const options = { name: "notes", path, deviceFolder, schemas: [v1] };
+    const db = await createDatabase(options);
+    check();
+    await db.close();
+
+    // Made looser by something else: tightened at the next open. A file of the app's own in
+    // the folder is left as it is.
+    chmodSync(deviceFolder, 0o755);
+    for (const file of readdirSync(deviceFolder)) chmodSync(join(deviceFolder, file), 0o644);
+    chmodSync(path, 0o644);
+    writeFileSync(join(deviceFolder, "app-notes.txt"), "mine", { mode: 0o644 });
+    // A link in place of the key file is not followed.
+    const outside = join(dir, "outside.txt");
+    writeFileSync(outside, "elsewhere", { mode: 0o644 });
+    chmodSync(outside, 0o644);
+    symlinkSync(outside, `${path}-key`);
+    const again = await createDatabase(options);
+    check();
+    assert.equal(mode(join(deviceFolder, "app-notes.txt")), 0o644);
+    assert.equal(mode(outside), 0o644);
+    await again.close();
+
+    const loose = join(dir, "loose");
+    mkdirSync(loose, { mode: 0o755 });
+    const other = await createDatabase({ ...options, deviceFolder: loose });
+    assert.equal(mode(loose), 0o700);
+    await other.close();
   });
 });

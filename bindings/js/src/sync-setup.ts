@@ -83,9 +83,10 @@ export interface SyncOptions extends SyncTuning {
   /**
    * 32 bytes that seal this device's sync keys where CairnDB keeps them, for example a key your
    * app's key management gives. Give the same bytes at every open. In Node the keys are kept
-   * unsealed without it; in browsers the default is a key the browser keeps for your site.
+   * unsealed without it, and Node warns once; `false` keeps them unsealed on purpose, with no
+   * warning. In browsers the default, and `false`, is a key the browser keeps for your site.
    */
-  deviceKeysKey?: Uint8Array;
+  deviceKeysKey?: Uint8Array | false;
   /** The address of the build's wasm file, if the app serves it elsewhere. */
   wasmUrl?: URL | string;
 }
@@ -128,9 +129,12 @@ export function sync(options: SyncOptions): Sync {
   if (options.appToken !== undefined && typeof options.appToken !== "string") {
     throw new InvalidValueError("invalidValue", "`appToken` must be a string");
   }
-  const key = options.deviceKeysKey;
+  const key = options.deviceKeysKey === false ? undefined : options.deviceKeysKey;
   if (key !== undefined && (!(key instanceof Uint8Array) || key.length !== 32)) {
-    throw new InvalidValueError("invalidValue", "`deviceKeysKey` must be a Uint8Array of 32 bytes");
+    throw new InvalidValueError(
+      "invalidValue",
+      "`deviceKeysKey` must be a Uint8Array of 32 bytes, or `false`",
+    );
   }
   const tuning: Record<string, unknown> = {};
   for (const name of TUNING) {
@@ -143,6 +147,7 @@ export function sync(options: SyncOptions): Sync {
       start: options.start ?? true,
       appToken: options.appToken,
       keyWrap: key && new Uint8Array(key),
+      unsealed: options.deviceKeysKey === false,
       build: { glue: BUILD.glue, wasm: address("wasmUrl", options.wasmUrl) ?? BUILD.wasm },
     },
   };

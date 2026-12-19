@@ -14,6 +14,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Base.** The value a field had before two devices changed it at the same time.
 
+**Batch.** In sync: a group of one device's changes, sealed and signed together before they go to the relay.
+
 **Change.** One thing a device does to the data: an insert, an update, a delete, an addition to a counter or a set, or resolving a conflict.
 
 **Challenge.** 32 bytes that CairnDB gives a key that stays on the device, such as a passkey; the key's answer unlocks an encrypted database.
@@ -36,7 +38,9 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Device id.** A random number that a database gets when it is created on a device, which tells that copy's changes apart from other devices'.
 
-**Device folder.** In Node, the folder outside the database file where CairnDB keeps a device's write numbers: one per user, unless `deviceFolder` names another.
+**Device folder.** In Node, the folder outside the database file where CairnDB keeps a device's write numbers, and the sync keys of a database that syncs: one per user, unless `deviceFolder` names another.
+
+**Device list.** In sync: the signed list of a database's devices, current and removed, that every device keeps.
 
 **Encryption at rest.** Keeping a database's file encrypted on the disk, so that it cannot be read without its secret: a key, a passphrase, a key that stays on the device or one a key store keeps.
 
@@ -49,6 +53,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 **File key.** The key an encrypted database's file is encrypted with. Its key file keeps it, locked under each secret; an app that keeps it safely itself can give it as `fileKey`.
 
 **Fingerprint.** 64 hexadecimal digits that name one device's keys for one database that syncs; pairing shows its start on both screens. See [Sync](../sync.md#store-device-details).
+
+**Forward secrecy.** A property CairnDB does not have: that a key taken today cannot read what was sealed under it before.
 
 **Functions build.** A name you give the current version of your custom rules and migration functions; changing it makes failed migrations run again.
 
@@ -98,13 +104,17 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Record.** One entry in a collection: a key and a value for each field that has one.
 
-**Recovery words.** 24 (or 12) words that the person writes down when a database starts syncing; the only way to reset the database if every device is lost. See [Sync](../sync.md#turn-sync-on).
+**Recovery words.** 24 (or 12) words that the person writes down when a database starts syncing. A device that still syncs resets the database's device list with them; getting a database back from them alone, after every device is lost, is planned. See [Sync](../sync.md#turn-sync-on).
 
 **Relay.** A server that carries changes between devices, encrypted so that it cannot read them. See [Sync](../sync.md) and [Run a relay](../relay.md).
+
+**Removal.** In sync: taking a device out of a database's device list. The database's key changes, so the removed device cannot read what the others write after they learn of it.
 
 **Restore.** Writing a field's old value again, taken from the record's history, as a new write. Of a database file: putting it back from a backup (see [Database](../core/database.md#copy-or-restore-a-database-file)).
 
 **Scale.** The number of decimal places of a counter: with `scale: 2`, `"12.50"` is kept exactly as 1250 hundredths.
+
+**Seal.** To encrypt and sign data so that only the devices that hold its key can read it, and a change to it is noticed. What the relay keeps is sealed.
 
 **Schema.** The description of a collection: its fields, their types and merge rules, its primary key and its indexes.
 
@@ -113,6 +123,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 **Secret.** What unlocks an encrypted database: a key, a passphrase, a challenge's answer, a key store's key or the file key.
 
 **Set.** A list field whose items each appear at most once, changed by adding and removing single items, so that changes from several devices combine.
+
+**Snapshot.** In sync: a sealed copy of a database that a device puts on the relay, for devices that join or fall far behind to start from. Not a snapshot of a virtual machine.
 
 **Subject.** In a relay's admission token: the app's own opaque id for the account a database is created for. See [Run a relay](../relay.md#admission-by-token).
 

@@ -6,12 +6,15 @@
 //! (the crate's README). Before a request reaches the relay's thread, the program's own limits
 //! apply: connections open at once, overall and per client address (`limits`), requests a
 //! second per address, the memory for bytes in flight, and time limits on reading a request's
-//! headers (10 seconds) and on writing an answer (`write_deadline`, a minute). Requests from
-//! web pages on other origins are let through for the origins the operator lists (`cors`).
+//! headers (10 seconds) and on writing an answer (`write_deadline`, a minute), and the bytes a
+//! WebSocket reads before a login (`read_limit`). Requests from web pages on other origins are
+//! let through for the origins the operator lists, or with no list from the relay's own
+//! origin only (`cors`).
 
 mod blobs;
 pub(crate) mod cors;
 mod limits;
+mod read_limit;
 mod socket;
 mod write_deadline;
 
@@ -71,7 +74,8 @@ struct Shared {
     /// The relay's own origin, as a browser writes it: without a list, the one page origin
     /// let in (`cors`).
     own_origin: Option<String>,
-    /// The web origins whose pages may make requests (`cors`); none: no CORS, no check.
+    /// The web origins whose pages may make requests (`cors`). None: no CORS headers, and a
+    /// request with an `Origin` other than [`Shared::own_origin`] is refused.
     allowed_origins: Vec<String>,
 }
 
@@ -186,12 +190,17 @@ async fn accept(
         let router = router.clone();
         let shared = shared.clone();
         let places = Places(Arc::new(Mutex::new(Some((place, slot)))));
+        // Off for HTTP; a WebSocket turns it on until its login.
+        let meter = Arc::new(read_limit::ReadMeter::default());
+        let socket =
+            read_limit::ReadLimit::new(write_deadline::WriteDeadline::new(stream), meter.clone());
         tokio::spawn(async move {
             let held = places.clone();
             let service = hyper::service::service_fn(move |mut request| {
                 let router = router.clone();
                 let shared = shared.clone();
                 request.extensions_mut().insert(held.clone());
+                request.extensions_mut().insert(meter.clone());
                 async move { admit(&shared, router, request, peer, from_proxy).await }
             });
             let mut http = hyper::server::conn::http1::Builder::new();
@@ -199,10 +208,7 @@ async fn accept(
                 .header_read_timeout(HEADER_TIMEOUT);
             // A connection that fails or times out just ends.
             let _ = http
-                .serve_connection(
-                    TokioIo::new(write_deadline::WriteDeadline::new(stream)),
-                    service,
-                )
+                .serve_connection(TokioIo::new(socket), service)
                 .with_upgrades()
                 .await;
             // Unless a WebSocket took them, the connection's places are given back here.

@@ -2,8 +2,8 @@
 //! store is, the relay's public origin, and the operator's settings (`spec/sync.md` section 16,
 //! "Relay operator settings"). The origin and the admission policy are required; every other
 //! value has a default. The limits of section 14 may be lowered, never raised
-//! ([`Settings::check`]). The program's own limits on connections and memory, and the proxies
-//! it trusts, are read here too. Not read yet: browser origins (CORS).
+//! ([`Settings::check`]). The program's own limits on connections and memory, the proxies it
+//! trusts, and the web origins it lets in (CORS) are read here too.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -44,7 +44,8 @@ pub struct Config {
     pub(crate) trusted_proxies: Vec<Network>,
     /// The most connections open at once (`CAIRNDB_RELAY_MAX_CONNECTIONS`, 10,000 by
     /// default): past it, the relay accepts no more until one closes. Keep it well under the
-    /// process's limit of open files.
+    /// process's limit of open files. Each WebSocket may hold about 0.5 MiB outside
+    /// [`Config::buffer_bytes`] before a login, and about 12 MiB after one.
     pub max_connections: usize,
     /// The most connections one client address may hold open
     /// (`CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS`, 32 by default), an IPv6 address counting by
@@ -65,7 +66,9 @@ pub struct Config {
     /// The origins of the web pages that may make requests (`CAIRNDB_RELAY_ALLOWED_ORIGINS`,
     /// exact origins such as `https://app.example.org`, separated by commas): each gets CORS
     /// headers for the blob requests, and a WebSocket or request from a page on any other
-    /// origin is refused. None by default: no CORS headers, and no `Origin` is checked.
+    /// origin is refused. None by default: no CORS headers, and only pages on the relay's own
+    /// origin (`CAIRNDB_RELAY_ORIGIN`) are let in; a request with no `Origin`, not from a page,
+    /// is not checked.
     pub allowed_origins: Vec<String>,
 }
 

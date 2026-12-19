@@ -231,7 +231,8 @@ const RACING = true;
 function createFile(path: string, text: string, racing = false): boolean {
   let fd: number;
   try {
-    fd = openSync(path, "wx");
+    // Its owner's only, as every file beside the database (`spec/storage.md` section 3).
+    fd = openSync(path, "wx", 0o600);
   } catch (error) {
     if (code(error) === "EEXIST" || (racing && isBeingRemoved(error, path))) return false;
     throw cannotCreate(path, error);

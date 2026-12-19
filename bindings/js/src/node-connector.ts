@@ -18,7 +18,17 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  type Stats,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
@@ -141,6 +151,79 @@ function defaultDeviceFolder(): string {
   return join(base, "cairndb", "devices");
 }
 
+/**
+ * Takes away the group's and others' permissions on `path`, keeping the owner's: on a regular
+ * file, or on a folder when `folder` is true. A link in place of a file is not followed (a link
+ * the app gave as the folder is), and anything else at the path is left as it is. A mode that cannot change (a file that is gone, not the
+ * process's own, or on a file system without modes) is left as it is.
+ */
+function keepPrivate(path: string, folder = false): void {
+  if (process.platform === "win32") return;
+  let stats: Stats;
+  try {
+    stats = folder ? statSync(path) : lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (!(folder ? stats.isDirectory() : stats.isFile())) return;
+  const mode = stats.mode & 0o7777;
+  if (!(mode & 0o077)) return;
+  try {
+    chmodSync(path, mode & 0o7700);
+  } catch {
+    // Any failure leaves the mode as it is (`spec/storage.md` section 3).
+  }
+}
+
+/**
+ * A write-number record's files, as `recordFile` names them, with SQLite's files beside. The
+ * native platform's records are named otherwise (`crates/cairndb/src/system.rs`).
+ */
+const RECORD_FILE = /^[0-9a-f]{32}\.sqlite(-wal|-shm|-journal)?$/;
+
+/**
+ * Makes the device folder `folder` if it is not there, and keeps it for its owner only: the
+ * folder, and the records in it, lose the group's and others' permissions (new files are made
+ * 0o600 by `node-fs.ts`). The records, and the sync device keys when `deviceKeysKey` is not
+ * given, must not be read by other users of the computer. Other files in a folder the app chose
+ * are left as they are. Windows has no such modes: there the folder's place (a per-user folder
+ * by default) decides who may read it.
+ */
+function privateDeviceFolder(folder: string): void {
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  if (process.platform === "win32") return;
+  keepPrivate(folder, true);
+  for (const entry of readdirSync(folder, { withFileTypes: true })) {
+    if (entry.isFile() && RECORD_FILE.test(entry.name)) keepPrivate(join(folder, entry.name));
+  }
+}
+
+/**
+ * Makes an open database's files at `path` (absolute) its owner's only: the file, its log and
+ * shared memory, its key file and lock file. Called once the open found CairnDB's database.
+ */
+function privateDatabaseFiles(path: string): void {
+  for (const suffix of ["", "-wal", "-shm", "-key", ".lock"]) keepPrivate(`${path}${suffix}`);
+}
+
+/** Warned once per thread: sync device keys kept unsealed in the device folder. */
+let warnedUnsealed = false;
+
+/**
+ * Tells the app once, through Node's warnings, that a database syncs without `deviceKeysKey`:
+ * its device's sync keys are then kept unsealed in the device folder. `deviceKeysKey: false`
+ * says so on purpose, and is not warned about.
+ */
+function warnUnsealedKeys(): void {
+  if (warnedUnsealed) return;
+  warnedUnsealed = true;
+  process.emitWarning(
+    "a database syncs without `deviceKeysKey`: this device's sync keys are kept unsealed in the device folder, readable by anyone who can read that folder. Give `deviceKeysKey` to `sync` to seal them, or `deviceKeysKey: false` to keep them unsealed on purpose.",
+    { code: "CAIRNDB_UNSEALED_DEVICE_KEYS" },
+  );
+}
+
 /** The write-number record of the database file at `path` (absolute), in `folder`. */
 function recordFile(path: string, folder: string): string {
   const id = createHash("sha256").update(path).digest("hex").slice(0, 32);
@@ -247,8 +330,9 @@ export async function openHere(
   let lock: HeldLock | undefined;
   if (path !== undefined) {
     const folder = resolve(options.deviceFolder ?? defaultDeviceFolder());
-    mkdirSync(folder, { recursive: true });
+    privateDeviceFolder(folder);
     recordPath = recordFile(path, folder);
+    if (options.sync && !options.sync.keyWrap && !options.sync.unsealed) warnUnsealedKeys();
     lock = await takeLock(path);
     hooks.locked?.(lock);
   }
@@ -276,7 +360,10 @@ export async function openHere(
             // this process holds it: a file that is not CairnDB's is left with whatever is
             // beside it.
             try {
-              if (path !== undefined) module.removeTemporaryFiles(path);
+              if (path !== undefined) {
+                module.removeTemporaryFiles(path);
+                privateDatabaseFiles(path);
+              }
             } catch (error) {
               db.close();
               throw error;

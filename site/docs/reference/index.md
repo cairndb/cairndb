@@ -23,7 +23,7 @@ The specification is written with MUST, SHOULD and MAY, and each rule that can b
 | [Storage](../generated/spec/storage.md) | how a database is laid out in SQLite: the change log, value encoding, record tables, writing |
 | [Migrations](../generated/spec/migrations.md) | transforming records when the schema changes |
 
-The specification of the planned features (encryption, the wire format, the relay protocol, shared spaces) is being written in the repository's [`spec/`](https://github.com/cairndb/cairndb/tree/main/spec) folder. The test cases are in [`spec/vectors/`](https://github.com/cairndb/cairndb/tree/main/spec/vectors).
+The specification of encryption, the wire format and the relay protocol, and of the planned features such as shared spaces, is in the repository's [`spec/`](https://github.com/cairndb/cairndb/tree/main/spec) folder. The test cases are in [`spec/vectors/`](https://github.com/cairndb/cairndb/tree/main/spec/vectors).
 
 ## API
 

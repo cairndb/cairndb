@@ -1,7 +1,7 @@
 /**
  * The sync driver against a stand-in host and relay: the recovery words of a `create` whose
- * start fails, and blob transfers from a relay that sends too much, other bytes, redirects or
- * keeps an upload going.
+ * start fails, blob transfers from a relay that sends too much, other bytes, redirects or
+ * keeps an upload or a download going, and a message over the limit.
  */
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
@@ -24,8 +24,9 @@ type Answer = { ok: boolean; bytes?: Uint8Array };
 function driver(startFails = false) {
   const answers: Answer[] = [];
   const events: EngineEvent[] = [];
-  let transport: { blob(request: Request): void } | undefined;
+  let transport: { blob(request: Request): void; connect(): void } | undefined;
   let running = false;
+  const calls: string[] = [];
   const sync = {
     get running() {
       return running;
@@ -46,6 +47,9 @@ function driver(startFails = false) {
     blobAnswer(_db: unknown, _id: number, answer: Answer) {
       answers.push(answer);
     },
+    connected: () => calls.push("connected"),
+    received: () => calls.push("received"),
+    closed: () => calls.push("closed"),
     free() {},
   } as unknown as WasmSync;
   const made = new SyncDriver(
@@ -61,6 +65,8 @@ function driver(startFails = false) {
   return {
     words,
     events,
+    calls,
+    connect: () => transport?.connect(),
     /** Sends `request` through the transport and waits for its answer. */
     async blob(request: Partial<Request>): Promise<Answer> {
       const before = answers.length;
@@ -178,4 +184,73 @@ test("an upload that a relay keeps going ends after a few tries", async () => {
   assert.ok(puts <= 16, `${puts} tries`);
   assert.ok(asked.every((init) => init.redirect === "error"));
   d.close();
+});
+
+test("a download ends when the relay sends a few bytes at a time", async () => {
+  const d = driver();
+  const size = 1000;
+  let have = 0;
+  const asked = relay(() => {
+    const range = `bytes ${have}-${have}/${size}`;
+    have++;
+    return new Response(new Uint8Array(1), { status: 206, headers: { "content-range": range } });
+  });
+  assert.deepEqual(await d.blob({ size }), { ok: false });
+  assert.ok(asked.length <= 17, `${asked.length} requests`);
+  d.close();
+});
+
+test("a download goes on while the relay sends less than asked, as it may", async () => {
+  const d = driver();
+  const size = 5 * 1024 * 1024;
+  const part = 256 * 1024;
+  let have = 0;
+  relay(() => {
+    const range = `bytes ${have}-${have + part - 1}/${size}`;
+    const body = new Uint8Array(part).fill((have / part) % 256);
+    have += part;
+    return new Response(body, { status: 206, headers: { "content-range": range } });
+  });
+  const answer = await d.blob({ size });
+  assert.equal(answer.ok, true);
+  assert.equal(answer.bytes?.length, size);
+  assert.equal(answer.bytes?.[size - 1], 19);
+  d.close();
+});
+
+test("a message over 6 MiB drops the connection before the engine gets it", async () => {
+  const realSocket = globalThis.WebSocket;
+  const sockets: FakeSocket[] = [];
+  class FakeSocket {
+    binaryType = "";
+    readyState = 1;
+    closed = false;
+    onopen: (() => void) | null = null;
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor() {
+      sockets.push(this);
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+  globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+  try {
+    const d = driver();
+    d.connect();
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    const socket = sockets[0];
+    assert.ok(socket);
+    socket.onopen?.();
+    socket.onmessage?.({ data: new ArrayBuffer(6 * 1024 * 1024) });
+    assert.deepEqual(d.calls, ["connected", "received"]);
+    socket.onmessage?.({ data: new ArrayBuffer(6 * 1024 * 1024 + 1) });
+    assert.deepEqual(d.calls, ["connected", "received", "closed"]);
+    assert.ok(socket.closed);
+    d.close();
+  } finally {
+    globalThis.WebSocket = realSocket;
+  }
 });

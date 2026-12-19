@@ -4,7 +4,7 @@ title: Sync
 
 # Sync
 
-Available from the alpha after `0.1.0-alpha.1`, in Node and browsers.
+Available from `0.1.0-alpha.1`, in Node and browsers.
 
 **Sync** keeps a database the same on several devices of one person: each device sends the changes it made, through a **relay**, and takes in the others'. Every change is encrypted on the device, with keys the relay never sees, so the relay cannot read your records; it does see some details, such as how many devices a database has and when they sync (see [What the relay sees](relay.md#what-the-relay-sees)). Use it when the same person uses your app on a laptop and a phone.
 
@@ -19,12 +19,12 @@ The encryption has **not been reviewed by an outside security expert**. See [Enc
 ```ts file=samples/types/sync.ts region=open
 ```
 
-Import `sync` from `cairndb/sync` and give its result as the `sync` option of `createDatabase`. `relay` is the relay's origin: its scheme, host and port, with no path; `https:`, or `http:` only for a relay on this machine. Every device of a database gives the same one. A database stays with the relay it started syncing with: given another `relay` later, its logins fail until the first one is given back. Moving to another relay is not supported. Sync is a separate part of the package: an app that never imports `cairndb/sync` (or `cairndb/encryption`, which comes in the same build) does not download it; it adds about 500 KB (gzipped) to what a browser loads.
+Import `sync` from `cairndb/sync` and give its result as the `sync` option of `createDatabase`. A database that syncs is also encrypted on disk: give `encryption` too (see [Encryption at rest](encryption-at-rest.md)). The relay never sees your records, so they should not sit in the clear in the database file either. If you keep the file plain on purpose, for example on a server whose disk is encrypted already, give `encryption: false`. With neither, `createDatabase` fails with [`invalidValue`](generated/errors.md#invalid-value). A database in memory needs neither, and takes no `encryption`. `relay` is the relay's origin: its scheme, host and port, with no path; `https:`, or `http:` only for a relay on this machine. Every device of a database gives the same one. A database stays with the relay it started syncing with: given another `relay` later, its logins fail until the first one is given back. Moving to another relay is not supported. Sync is a separate part of the package: an app that never imports `cairndb/sync` (or `cairndb/encryption`, which comes in the same build) does not download it; it adds about 500 KB (gzipped) to what a browser loads.
 
 ```ts file=samples/types/sync.ts region=create
 ```
 
-On the first device, `create` starts syncing the database, with the records it already holds. It returns the **recovery words**: 24 words that only the person keeps. Show them once, for the person to write down. They are the only way to reset the database if every device is lost; CairnDB keeps no copy. If syncing cannot start, `create` still returns the words, and a `syncStartFailed` event gives the error; call `start()` to try again.
+On the first device, `create` starts syncing the database, with the records it already holds. It returns the **recovery words**: 24 words that only the person keeps. Show them once, for the person to write down. They let a device that still syncs reset the database's device list when another device is lost and no device can remove it; CairnDB keeps no copy. Getting the database back from the words alone, after every device is lost, is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md): until then, keep a second device or an [export](core/export-import.md). If syncing cannot start, `create` still returns the words, and a `syncStartFailed` event gives the error; call `start()` to try again.
 
 A database that synced before starts syncing again when it opens. Give `start: false` to `sync` to keep it off until you call `db.sync.start()`.
 
@@ -85,6 +85,16 @@ A relay's operator can add a check of your app's own sign-in, in a program that 
 
 `removeDevices` removes devices by their fingerprints: they stop syncing. Writes of a removed device that this device has not taken in yet are set aside, so call `syncNow()` first and remove once the status is `upToDate`. `leave()` removes this device, once what it wrote is sent. `reset(recoveryWords, keep)` removes every device but those in `keep`, for when a device is lost and no other can remove it.
 
+Removing a device protects what is written after the other devices learn of the removal, and nothing before:
+
+- **The removed device keeps what it read** before the removal, and the keys it had. With the relay's help it can still get old changes, and read them. Removal does not take back what was already shared.
+- **A relay working with the removed device can let it go on.** It can hold back the removal from other devices, so that they keep encrypting under the old keys, which the removed device can read. The devices notice only when they compare their device lists. Such a device, or a thief with a device, can also remove the person's other devices, until the person resets with the recovery words.
+- **A relay can refuse a removal for good.** This device then seals nothing more, so the removed device reads none of its writes, but they wait to be sent, with no other sign, until you remove that device again or reset.
+- **A device that is offline when the removal is made** goes on encrypting under the old keys until it learns of it, and what it writes meanwhile can be read by the removed device.
+- **There is no forward secrecy**: a key taken today also reads what was sealed under it before. Whoever gets one of the database's keys, from a device or from the relay together with a device's key, can read every change made under it, before and after, until the key is changed (at a removal, a reset, or after a `batchConflict`).
+
+See [Security](security.md) for the full list.
+
 ## Run a relay
 
 Devices sync through a relay you run, or one someone runs for you. See [Run a relay](relay.md). For a web app on another origin than the relay's, the relay must list your app's origin: see [Let web apps in](relay.md#let-web-apps-in).
@@ -98,7 +108,7 @@ Give them to `sync` with `relay`.
 | `relay` | string or URL | required | The relay's origin |
 | `start` | boolean | `true` | Whether a database that synced before starts syncing when it opens |
 | `appToken` | string | none | Your app's sign-in token, for a relay that checks it |
-| `deviceKeysKey` | `Uint8Array` of 32 bytes | Node: none; browsers: a key the browser keeps | Seals this device's sync keys where CairnDB keeps them; give the same bytes at every open |
+| `deviceKeysKey` | `Uint8Array` of 32 bytes, or `false` | Node: none; browsers: a key the browser keeps | Seals this device's sync keys where CairnDB keeps them; give the same bytes at every open. In Node, `false` keeps them unsealed on purpose, with no warning; browsers treat `false` as no value |
 | `when` | `"live"`, `"interval"` or `"manual"` | `"live"` | When exchanges run: as soon as the relay has changes, on a timer, or only when you call `syncNow` |
 | `batchWindow` | number (ms) | 2,000 | How long writes gather before they are sent together; 0 sends each at once |
 | `interval` | number (ms) | 30,000 | Time between exchanges with `when: "interval"` |
@@ -111,7 +121,10 @@ Give them to `sync` with `relay`.
 ## Limits
 
 - A database that syncs needs `durability: "full"`, the default; `"normal"` fails with [`invalidValue`](generated/errors.md#invalid-value).
-- The device's keys are kept beside the database's write numbers, never in the database file. In Node that is the [device folder](getting-started/glossary.md), unsealed unless you give `deviceKeysKey`: whoever can read that folder can read and change this database's synced data, from anywhere, as this device. Give `deviceKeysKey` from the system's keychain, or another secret store, to prevent that. A database file moved or copied to another path finds no keys there, and its sync calls fail with [`keyUnavailable`](generated/errors.md#key-unavailable); pair it again as a new device. In browsers, unless you give `deviceKeysKey`, they are encrypted under a key the browser keeps for your site, which page script cannot read but can use; see [Encryption at rest](encryption-at-rest.md) for what that protects against.
+- A database file that syncs needs `encryption`, or `encryption: false`; with neither, `createDatabase` fails with [`invalidValue`](generated/errors.md#invalid-value).
+- On a server or in a virtual machine, never bring the device folder and the database file back from a snapshot of the machine: the device would give new changes the numbers it had already given changes made after the snapshot was taken, and other devices may take a new change for an old one, or report `batchConflict`. Restore a machine from a snapshot as a new device: delete the database and pair again.
+- The device's keys are kept beside the database's write numbers, never in the database file. In Node that is the [device folder](platforms/node.md#the-device-folder), unsealed unless you give `deviceKeysKey`: whoever can read that folder can read and change this database's synced data, from anywhere, as this device. Give `deviceKeysKey` from the system's keychain, or another secret store, to prevent that; without it, Node prints a warning once (`CAIRNDB_UNSEALED_DEVICE_KEYS`), which `deviceKeysKey: false` turns off. A database file moved or copied to another path finds no keys there, and its sync calls fail with [`keyUnavailable`](generated/errors.md#key-unavailable); pair it again as a new device. In browsers, unless you give `deviceKeysKey`, they are encrypted under a key the browser keeps for your site, which page script cannot read but can use; see [Encryption at rest](encryption-at-rest.md) for what that protects against.
+- A device that was behind changes the relay already deleted starts again from a snapshot and makes its unsent writes again; if the device that signed that snapshot is removed later, those writes count twice (a counter addition, an insert). Apps that use counters should expect this until it is fixed, planned after the alpha.
 - A relay that admits new databases by token is not supported from the package yet.
 - Each database opens its own connection to the relay.
 - A device that was removed gets [`deviceRemoved`](generated/errors.md#device-removed) from the calls that need a current device.

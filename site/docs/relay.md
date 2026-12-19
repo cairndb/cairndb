@@ -4,7 +4,7 @@ title: Run a relay
 
 # Run a relay
 
-Devices sync through a relay from the alpha after `0.1.0-alpha.1`: see [Sync](sync.md). Some parts do not work from the package yet, such as token admission: see [Limits](#limits).
+Devices sync through a relay from `0.1.0-alpha.1`: see [Sync](sync.md). Some parts do not work from the package yet, such as token admission: see [Limits](#limits).
 
 A **relay** is the server that devices sync through. Each device sends its changes to the relay, sealed so that only the database's devices can read them, and fetches the changes of the others. You run the relay yourself, as one program, `cairndb-relay`, with its data in one SQLite file. This page shows how to run it with Docker behind a proxy that handles TLS, how to set it, back it up and upgrade it, and what it can and cannot see.
 
@@ -165,10 +165,10 @@ Set them as environment variables. The origin and admission are required; sizes 
 | `CAIRNDB_RELAY_SNAPSHOT_GRACE_DAYS` | number, at least 1 | 30 | How long a snapshot is current before the changes it covers are deleted, and how long one no longer current is kept |
 | `CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS` | number, at least 1 | 7 | How long an unfinished upload is kept after its last part |
 | `CAIRNDB_RELAY_ACCEPT_CLOCK` | `1` or `0` | `0` | Set to `1` for one start to let the relay delete again after the clock warning (see what the relay deletes); remove it afterwards |
-| `CAIRNDB_RELAY_MAX_CONNECTIONS` | number | 10000 | Connections open at once; keep it well under the process's limit of open files |
+| `CAIRNDB_RELAY_MAX_CONNECTIONS` | number | 10000 | Connections open at once; keep it well under the process's limit of open files. Each connection can use memory beyond `CAIRNDB_RELAY_BUFFER_BYTES`: about 0.5 MiB before its device logs in, so about 5 GiB for 10,000, and up to about 12 MiB once it has logged in. Lower it on a host with less memory |
 | `CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS` | number | 32 | Connections one client address may hold; raise it when many devices share an address, such as an office |
 | `CAIRNDB_RELAY_TRANSFERS_PER_ADDRESS` | number | 8 | File uploads and downloads one client address may have in flight |
-| `CAIRNDB_RELAY_BUFFER_BYTES` | number, at least 20 MiB | 256 MiB | Memory for requests and answers in flight; past it, requests wait |
+| `CAIRNDB_RELAY_BUFFER_BYTES` | number, at least 20 MiB | 256 MiB | Memory for requests and answers in flight; past it, requests wait. A message is counted once it has been read, so each connection also uses some memory of its own (see `CAIRNDB_RELAY_MAX_CONNECTIONS`) |
 
 The relay's other limits (logins and pairing requests a minute, changes a second per device, entries in a database's list of devices, the race window, its cache of device lists) are in the [program's README](https://github.com/cairndb/cairndb/blob/main/relay/server/program/README.md#configuration). Those of the protocol's own limits may be lowered, never raised; the race window may be set up to an hour, and the cache as large as you like. A value out of range stops the relay at start with a message that names it.
 

@@ -6,11 +6,13 @@
  * Both devices run in this one process here, each with its own database file and device
  * folder, as they would on two machines. Run: node src/two-devices.ts http://127.0.0.1:8080
  */
+import { randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createDatabase } from "cairndb";
+import { encryption } from "cairndb/encryption";
 import { type PairingEvent, sync } from "cairndb/sync";
 
 const collections = {
@@ -22,7 +24,11 @@ const collections = {
   },
 } as const;
 
-/** One device: its own database file and device folder. */
+/**
+ * One device: its own database file, encrypted, and device folder. A real app keeps the two
+ * keys in the system's keychain, and gives the same ones at every open; this example opens
+ * each database once.
+ */
 function device(relay: string, name: string) {
   const folder = mkdtempSync(join(tmpdir(), `notes-${name}-`));
   return createDatabase({
@@ -30,7 +36,8 @@ function device(relay: string, name: string) {
     path: join(folder, "notes.cairndb"),
     deviceFolder: join(folder, "device"),
     collections,
-    sync: sync({ relay, batchWindow: 0 }),
+    encryption: encryption({ key: randomBytes(32) }),
+    sync: sync({ relay, batchWindow: 0, deviceKeysKey: randomBytes(32) }),
   });
 }
 

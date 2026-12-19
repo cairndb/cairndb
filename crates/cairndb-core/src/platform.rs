@@ -187,6 +187,35 @@ pub trait Platform: Send {
         let _ = path;
         Err(no_file_access())
     }
+
+    /// Called before SQLite opens the database file at `path`, once the open's options and any
+    /// file layer have accepted it, so a refused open makes no file: when nothing is at `path`,
+    /// nor a write-ahead log or journal beside it, a platform that has file permissions makes an
+    /// empty file there that only its owner may read and write, so the database is never
+    /// readable by others, not even for a moment.
+    /// SQLite takes an empty file for a new database, and gives the write-ahead log and shared
+    /// memory it makes the database file's permissions. Does nothing by default.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the file cannot be made.
+    fn make_private_file(&self, path: &std::path::Path) -> Result<()> {
+        let _ = path;
+        Ok(())
+    }
+
+    /// Called at every open once the file at `path` is known to be a CairnDB database, before
+    /// anything is written to it: a platform that has file permissions makes the database's
+    /// files readable by their owner only (the file, its write-ahead log and shared memory, its
+    /// key file and lock file, those that exist), where it can. Does nothing by default.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the permissions cannot be read.
+    fn protect_files(&self, path: &std::path::Path) -> Result<()> {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// The error of the file methods a platform does not give.

@@ -21,6 +21,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 /**
+ * The mode of every file the wasm file makes (a database, its log, its key file, a
+ * write-number record, a temporary file): its owner's only. Ignored on Windows.
+ */
+const NEW_FILE_MODE = 0o600;
+
+/**
  * What `write`, `truncate`, `sync` and `unlink` return: done, failed, or failed because the disk
  * is full.
  */
@@ -43,12 +49,12 @@ export const nodeFs = {
   open(path: string, create: boolean, exclusive: boolean, readOnly: boolean): number {
     try {
       if (readOnly) return openSync(path, "r");
-      if (create && exclusive) return openSync(path, "wx+");
+      if (create && exclusive) return openSync(path, "wx+", NEW_FILE_MODE);
       try {
         return openSync(path, "r+");
       } catch (error) {
         if (create && (error as NodeJS.ErrnoException).code === "ENOENT") {
-          return openSync(path, "w+");
+          return openSync(path, "w+", NEW_FILE_MODE);
         }
         throw error;
       }

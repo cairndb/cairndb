@@ -30,6 +30,10 @@ pub struct NewSync<'a> {
     pub key_store: Arc<dyn KeyStore>,
     /// What moves the host's bytes.
     pub transport: Box<dyn Transport>,
+    /// The app may keep the database file plain on disk, on purpose: the `off` of
+    /// `encryptionAtRest`. Without it, a database file with no encryption at rest does not
+    /// sync (`spec/encryption.md` section 11). It changes nothing for an encrypted file.
+    pub allow_plain_on_disk: bool,
 }
 
 /// Something for the app to show or decide, from [`SyncHost::take_updates`].
@@ -109,7 +113,8 @@ impl SyncHost {
     ///
     /// # Errors
     ///
-    /// `invalidValue` when the database was opened with [`Durability::Normal`], already syncs,
+    /// `invalidValue` when the database was opened with [`Durability::Normal`], is a file with
+    /// no encryption at rest and `new` does not say it is plain on purpose, already syncs,
     /// or `new` holds an origin or options that are not valid; `storage` or the key store's
     /// error when keeping what sync needs fails.
     pub fn create(
@@ -119,6 +124,7 @@ impl SyncHost {
         admission: Option<Vec<u8>>,
     ) -> Result<Self> {
         check_can_sync(db)?;
+        check_encrypted(db, new.allow_plain_on_disk)?;
         if db.read_sync()?.meta(SyncMeta::SyncId).is_some() {
             return Err(invalid("the database already syncs"));
         }
@@ -181,9 +187,11 @@ impl SyncHost {
     /// # Errors
     ///
     /// `databaseNotEmpty` when the database holds data; `invalidValue` when it was opened with
-    /// [`Durability::Normal`], already syncs, or `new` is not valid.
+    /// [`Durability::Normal`], is a file with no encryption at rest and `new` does not say it
+    /// is plain on purpose, already syncs, or `new` is not valid.
     pub fn for_pairing(db: &mut Database, new: NewSync<'_>) -> Result<Self> {
         check_can_sync(db)?;
+        check_encrypted(db, new.allow_plain_on_disk)?;
         if db.read_sync()?.meta(SyncMeta::SyncId).is_some() {
             return Err(invalid("the database already syncs"));
         }
@@ -199,7 +207,8 @@ impl SyncHost {
     ///
     /// # Errors
     ///
-    /// `invalidValue` when the database was opened with [`Durability::Normal`] or `options`
+    /// `invalidValue` when the database was opened with [`Durability::Normal`], syncs and is a
+    /// file with no encryption at rest while `allow_plain_on_disk` is false, or `options`
     /// are not valid; `keyUnavailable` when the key store lacks the device's keys; `storage`
     /// when what was kept does not read.
     pub fn resume(
@@ -207,19 +216,27 @@ impl SyncHost {
         options: SyncOptions,
         key_store: Arc<dyn KeyStore>,
         transport: Box<dyn Transport>,
+        allow_plain_on_disk: bool,
     ) -> Result<Option<Self>> {
         check_can_sync(db)?;
+        // A database that synced encrypted and was decrypted since syncs only if the app says,
+        // checked before anything is changed or a key read.
+        if db.read_sync()?.meta(SyncMeta::SyncId).is_some() {
+            check_encrypted(db, allow_plain_on_disk)?;
+        }
         // Keys a step made and did not take before it failed or the process died.
         keys::forget_pending(db, key_store.as_ref())?;
         let Some(resumed) = record::resume(db, key_store.as_ref())? else {
             return Ok(None);
         };
-        let mut host = Self::new(NewSync {
+        let new = NewSync {
             origin: &resumed.origin,
             options,
             key_store,
             transport,
-        })?;
+            allow_plain_on_disk,
+        };
+        let mut host = Self::new(new)?;
         host.take_resumed(resumed)?;
         Ok(Some(host))
     }
@@ -1013,6 +1030,19 @@ fn check_can_sync(db: &Database) -> Result<()> {
     if db.durability() != Durability::Full {
         return Err(invalid(
             "a database that syncs must be opened with durability full",
+        ));
+    }
+    Ok(())
+}
+
+/// A database file syncs only with encryption at rest, or when the app keeps it plain
+/// on purpose (`spec/encryption.md` section 11): its copies and backups would otherwise hold
+/// the synced data in the clear. A database in memory is never on disk.
+fn check_encrypted(db: &Database, allow_plain_on_disk: bool) -> Result<()> {
+    if db.plain_on_disk() && !allow_plain_on_disk {
+        return Err(invalid(
+            "a database that syncs is encrypted on disk: open it with encryption at rest, or say \
+             that it is plain on purpose",
         ));
     }
     Ok(())
