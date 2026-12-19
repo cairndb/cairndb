@@ -8,6 +8,8 @@ use cairndb_crypto::{Key, OsRandom, PrivateKeys};
 use cairndb_sync::SendError;
 use cairndb_sync::batch::OwnChain;
 use cairndb_sync::device_list::{DeviceId, Fingerprint, SyncId, device_id};
+#[cfg(feature = "attachments")]
+use cairndb_sync::protocol::ErrorCode;
 use cairndb_sync::protocol::{
     Action, CodeInput, CodeKind, Connection, DatabaseSync, Event, Failed, NewDatabase, PairingCode,
     PairingError, PairingId, PairingUpdate, State, Status, SyncOptions, SyncState,
@@ -36,6 +38,18 @@ pub struct NewSync<'a> {
     pub allow_plain_on_disk: bool,
 }
 
+/// An attachment a record shows, as a [`HostUpdate`] names it.
+#[cfg(feature = "attachments")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentRef {
+    /// The collection.
+    pub collection: String,
+    /// The record's key.
+    pub key: String,
+    /// The attachment id.
+    pub id: String,
+}
+
 /// Something for the app to show or decide, from [`SyncHost::take_updates`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -52,6 +66,36 @@ pub enum HostUpdate {
     IdentityNeeded,
     /// The database joined after a pairing but was not added in time: it no longer syncs.
     JoinFailed(PairingError),
+    /// Content a read asked for is downloaded and checked: read these attachments again.
+    #[cfg(feature = "attachments")]
+    AttachmentDownloaded {
+        /// The attachments that show it.
+        attachments: Vec<AttachmentRef>,
+    },
+    /// The relay refused content this device put (`attachmentNotUploaded`,
+    /// `spec/sync.md` section 7.10). The content stays on the device. The reason is
+    /// `tooLarge` (tried again when sync starts again or at [`SyncHost::sync_now`]),
+    /// `quotaExceeded`, or, when another device started a blob of other bytes at its address
+    /// that could not be replaced, `addressMismatch` or the error the relay refused the
+    /// delete with (`conflict` also when the relay only marked it for later): tried again
+    /// after `retryLater`.
+    #[cfg(feature = "attachments")]
+    AttachmentNotUploaded {
+        /// The attachments that show it.
+        attachments: Vec<AttachmentRef>,
+        /// The relay's error.
+        reason: ErrorCode,
+    },
+    /// Downloaded content was not the attachment's (`attachmentNotDownloaded`): the relay's
+    /// bytes were wrong (`addressMismatch`). It shows as `notFound`, and a later read tries
+    /// again.
+    #[cfg(feature = "attachments")]
+    AttachmentNotDownloaded {
+        /// The attachments that show it.
+        attachments: Vec<AttachmentRef>,
+        /// Why: `addressMismatch`.
+        reason: ErrorCode,
+    },
 }
 
 /// One database's sync on one device (`spec/sync.md` section 12.1), run against the core.
@@ -102,6 +146,9 @@ pub struct SyncHost {
     /// A step failed part way: the file may be behind the machine, so the host takes no more
     /// calls; the app resumes it from the database ([`SyncHost::resume`]).
     pub(super) broken: bool,
+    /// Attachment content on its way to or from the relay.
+    #[cfg(feature = "attachments")]
+    pub(super) transfers: super::attachments::Transfers,
 }
 
 impl SyncHost {
@@ -218,6 +265,9 @@ impl SyncHost {
         transport: Box<dyn Transport>,
         allow_plain_on_disk: bool,
     ) -> Result<Option<Self>> {
+        // Until this host has a session, a read of content not held says `offline`.
+        #[cfg(feature = "attachments")]
+        cairndb_core::attachments::set_reachable(db, false);
         check_can_sync(db)?;
         // A database that synced encrypted and was decrypted since syncs only if the app says,
         // checked before anything is changed or a key read.
@@ -277,6 +327,11 @@ impl SyncHost {
         self.generation += 1;
         self.transport.close();
         self.blobs.clear();
+        #[cfg(feature = "attachments")]
+        {
+            self.transfers.forget_requests();
+            cairndb_core::attachments::set_reachable(db, false);
+        }
         let Some(resumed) = record::resume(db, self.store.as_ref())? else {
             self.broken = true;
             return Err(Error::new(ErrorKind::Storage, "the sync record is gone"));
@@ -325,6 +380,8 @@ impl SyncHost {
             generation: 0,
             forgotten: std::collections::BTreeSet::new(),
             broken: false,
+            #[cfg(feature = "attachments")]
+            transfers: super::attachments::Transfers::default(),
         })
     }
 
@@ -343,7 +400,12 @@ impl SyncHost {
     /// When to call [`SyncHost::tick`] next, in milliseconds since the Unix epoch.
     #[must_use]
     pub fn wakes_at(&self) -> Option<u64> {
-        self.machine.wakes_at()
+        let machine = self.machine.wakes_at();
+        #[cfg(feature = "attachments")]
+        if let Some(at) = self.transfers.wakes_at() {
+            return Some(machine.map_or(at, |m| m.min(at)));
+        }
+        machine
     }
 
     /// The updates for the app since the last call.
@@ -360,6 +422,8 @@ impl SyncHost {
     pub fn start(&mut self, db: &mut Database, now: u64) -> Result<()> {
         self.usable()?;
         self.started = true;
+        #[cfg(feature = "attachments")]
+        self.transfers.try_again();
         self.give_core_state(db, now)?;
         self.handle(db, Event::Start, now)?;
         self.after(db, now)
@@ -371,8 +435,13 @@ impl SyncHost {
     ///
     /// As [`SyncHost::start`].
     pub fn stop(&mut self, db: &mut Database, now: u64) -> Result<()> {
+        // Even a broken host stops downloading: reads say `offline` from now on.
+        #[cfg(feature = "attachments")]
+        cairndb_core::attachments::set_reachable(db, false);
         self.usable()?;
         self.started = false;
+        #[cfg(feature = "attachments")]
+        self.transfers.forget_requests();
         self.handle(db, Event::Stop, now)
     }
 
@@ -451,8 +520,26 @@ impl SyncHost {
     /// As [`SyncHost::start`].
     pub fn sync_now(&mut self, db: &mut Database, now: u64) -> Result<()> {
         self.usable()?;
+        #[cfg(feature = "attachments")]
+        self.transfers.try_again();
         self.handle(db, Event::SyncNow, now)?;
         self.after(db, now)
+    }
+
+    /// Starts the transfers of attachment content that wait (`spec/sync.md` section 7.10):
+    /// a download a read asked for, or the next upload. The host also starts them after each
+    /// of its calls; the app calls this after a read failed with `attachmentUnavailable`
+    /// (`downloading`), so the download starts without waiting for sync's next call, and reads
+    /// again at [`HostUpdate::AttachmentDownloaded`].
+    ///
+    /// # Errors
+    ///
+    /// As [`SyncHost::start`].
+    #[cfg(feature = "attachments")]
+    pub fn transfer(&mut self, db: &mut Database, now: u64) -> Result<()> {
+        self.usable()?;
+        self.transfers.read_asks();
+        self.next_transfer(db, now)
     }
 
     /// A blob request's outcome, by the id the [`Transport`] was given.
@@ -468,8 +555,14 @@ impl SyncHost {
         now: u64,
     ) -> Result<()> {
         self.usable()?;
-        self.answered(db, id, answer, now)?;
-        self.after(db, now)
+        let answered = self.answered(db, id, answer, now);
+        if answered.is_err() && self.broken {
+            return answered;
+        }
+        // Even when an answer's step failed without breaking the host (a transfer's core
+        // step, a snapshot that did not load), what each host call does next still runs.
+        self.after(db, now)?;
+        answered
     }
 
     /// Makes a pairing code for a new device to read (`spec/sync.md` section 9).
@@ -734,6 +827,8 @@ impl SyncHost {
         }
         self.forget_removed_keys()?;
         self.check_owned(db, now)?;
+        #[cfg(feature = "attachments")]
+        self.next_transfer(db, now)?;
         // Only a current device adds new keys; a removed one waits for a reset to keep it.
         let current = self
             .status()
@@ -881,6 +976,8 @@ impl SyncHost {
         if let Err(error) = db.write_sync(&changes) {
             // The machine holds the new keys; the file does not: resume from the file.
             self.broken = true;
+            #[cfg(feature = "attachments")]
+            cairndb_core::attachments::set_reachable(db, false);
             // The write's error is the one the app hears; a failure to forget is logged, and the
             // keys stay pending in the file, to be forgotten at the next resume.
             if let Err(also) = keys::forget(self.store.as_ref(), &new) {

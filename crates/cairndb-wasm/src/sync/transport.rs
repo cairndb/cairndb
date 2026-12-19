@@ -96,6 +96,11 @@ impl Transport for JsTransport {
                 set(&object, "size", &JsValue::from_f64(id_number(*size)));
             }
             Blob::Delete => set(&object, "method", &"DELETE".into()),
+            // Attachment content: this build has no attachments, so the host never asks.
+            Blob::Head | Blob::PutPart { .. } | Blob::GetPart { .. } => {
+                self.failed.borrow_mut().push(request.id);
+                return;
+            }
         }
         if !self.call(&self.blob, Some(&object.into())) {
             self.failed.borrow_mut().push(request.id);

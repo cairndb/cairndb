@@ -20,8 +20,12 @@
 //! - `record`: what sync keeps in the database file, and reading it back to resume.
 //! - `keys`: the device's keys in the key store.
 //! - `transport`: [`Transport`], what the app gives the host to move bytes.
+//! - `attachments`: attachment content uploaded to and downloaded from the relay, with the
+//!   `attachments` feature.
 
 mod actions;
+#[cfg(feature = "attachments")]
+mod attachments;
 mod host;
 mod keys;
 mod record;
@@ -31,9 +35,11 @@ mod transport;
 pub use cairndb_core::{SyncMeta, SyncRecord};
 pub use cairndb_sync::device_list::{Fingerprint, SyncId};
 pub use cairndb_sync::protocol::{
-    CodeInput, CodeKind, Notice, PairingCode, PairingError, PairingId, PairingUpdate, SessionToken,
-    State, Status, SyncOptions,
+    CodeInput, CodeKind, ErrorCode, Notice, PairingCode, PairingError, PairingId, PairingUpdate,
+    SessionToken, State, Status, SyncOptions,
 };
+#[cfg(feature = "attachments")]
+pub use host::AttachmentRef;
 pub use host::{HostUpdate, NewSync, SyncHost};
 pub use keys::forget_device_keys;
 pub use transport::{Blob, BlobAnswer, BlobRequest, Transport};

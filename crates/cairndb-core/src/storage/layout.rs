@@ -247,6 +247,7 @@ CREATE TABLE IF NOT EXISTS cairn_attachment_changes (
   id     TEXT NOT NULL,
   rule   INTEGER NOT NULL,
   value  BLOB NOT NULL,
+  address BLOB,
   PRIMARY KEY (dev, number, id)
 ) STRICT, WITHOUT ROWID;
 
@@ -257,6 +258,7 @@ CREATE TABLE IF NOT EXISTS cairn_attachments (
   role       INTEGER NOT NULL,
   dev        INTEGER NOT NULL,
   number     INTEGER NOT NULL,
+  address    BLOB,
   PRIMARY KEY (collection, key, id, role, dev, number)
 ) STRICT, WITHOUT ROWID;
 
@@ -279,6 +281,15 @@ CREATE TABLE IF NOT EXISTS cairn_content_parts (
 CREATE TABLE IF NOT EXISTS cairn_unused (
   address BLOB PRIMARY KEY
 ) STRICT, WITHOUT ROWID;
+";
+
+/// The indexes of the addresses the attachment tables keep (`spec/storage.md` section 15.2),
+/// made once the tables have their `address` columns.
+pub const CREATE_ATTACHMENT_ADDRESS_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS cairn_attachment_changes_address
+  ON cairn_attachment_changes (address) WHERE address IS NOT NULL;
+CREATE INDEX IF NOT EXISTS cairn_attachments_address
+  ON cairn_attachments (address) WHERE address IS NOT NULL;
 ";
 
 /// Write kinds (`spec/storage.md` section 5.2).

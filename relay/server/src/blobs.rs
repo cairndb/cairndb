@@ -175,10 +175,11 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         Ok((bytes, info.size))
     }
 
-    /// `DELETE /v1/blobs/{syncId}/{address}`: deletes snapshot content that the session's
-    /// device uploaded first, while that device is current, and that no snapshot header the
-    /// relay stores names (4.1). The checks and the deletion are one transaction, as
-    /// `putSnapshot`'s check that the blob is stored is.
+    /// `DELETE /v1/blobs/{syncId}/{address}`: deletes a blob not yet whole, for any current
+    /// device, and snapshot content that the session's device uploaded first, while that
+    /// device is current, and that no snapshot header the relay stores names (4.1). The checks
+    /// and the deletion are one transaction, as `putSnapshot`'s check that the blob is stored
+    /// is.
     ///
     /// # Errors
     ///
@@ -206,7 +207,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 .iter()
                 .filter_map(|s| SnapshotHeader::decode(&s.header).ok())
                 .any(|h| h.body().address == *address);
-            if !blob.snapshot || blob.uploader != device || named {
+            // A blob not yet whole may be deleted by any current device: that cancels an
+            // upload another device started with other bytes at the address (7.10).
+            if blob.is_complete() && (!blob.snapshot || blob.uploader != device || named) {
                 return Err(ErrorCode::Conflict);
             }
             relay.store.delete_blob(sync_id, address).map_err(store)

@@ -371,6 +371,8 @@ impl Database {
             created: !exists,
             #[cfg(feature = "attachments")]
             tampered: std::cell::RefCell::default(),
+            #[cfg(feature = "attachments")]
+            transfers: std::cell::RefCell::default(),
             #[cfg(test)]
             local_edits: std::cell::Cell::new(0),
             #[cfg(test)]

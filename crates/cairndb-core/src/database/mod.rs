@@ -126,6 +126,10 @@ pub struct Database {
     /// 15.2).
     #[cfg(feature = "attachments")]
     pub(crate) tampered: std::cell::RefCell<std::collections::BTreeSet<[u8; 32]>>,
+    /// The downloads of attachment content reads asked for, and what a download found
+    /// missing. Kept in memory (`spec/sync.md` section 7.10).
+    #[cfg(feature = "attachments")]
+    pub(crate) transfers: std::cell::RefCell<crate::attachment::transfers::Transfers>,
     /// How many local edits took the shortcut of `spec/storage.md` section 9.1, for tests.
     #[cfg(test)]
     pub(crate) local_edits: std::cell::Cell<u64>,

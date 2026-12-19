@@ -412,3 +412,312 @@ fn a_received_put_no_record_ever_showed_is_out_of_use_from_the_start() {
     assert_eq!(unused(&b), BTreeSet::from([m.address]));
     assert_eq!(unused(&a), BTreeSet::from([m.address]));
 }
+
+/// An attachment of `content` at a made-up address, with no content prepared: the core's
+/// accounting needs only the address.
+fn made_up(n: u32) -> AttachmentManifest {
+    let mut address = [0; 32];
+    address[..4].copy_from_slice(&n.to_be_bytes());
+    AttachmentManifest {
+        media_type: "image/png".to_owned(),
+        size: 1,
+        hash: [1; 32],
+        key: AttachmentKey::new([2; 32]),
+        address,
+        length: stream_length(1, 4_096).unwrap(),
+    }
+}
+
+#[test]
+fn many_attachments_and_many_changes_are_counted_by_lookup_not_by_scan() {
+    // 4,000 records each with an attachment, put by one transaction, then one transaction
+    // removing them all; another device takes both in. Each address taken in or removed is
+    // asked whether it is still in use. Scanning every row for that, as the accounting once
+    // did, grows with the square of the attachments: the rest took some 16 times as long as
+    // the puts here (and minutes at a few times this size). A lookup per address keeps it to
+    // about 3 times.
+    const RECORDS: u32 = 4_000;
+    let mut a = open(b'A', false);
+    let mut b = open(b'B', false);
+    let started = std::time::Instant::now();
+    a.write(|tx| {
+        for n in 0..RECORDS {
+            let attachments = BTreeMap::from([("a".to_owned(), made_up(n))]);
+            api::insert(tx, "notes", &note(&format!("n{n}")), &attachments)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let puts = started.elapsed();
+    let started = std::time::Instant::now();
+    b.apply(&all(&a)).unwrap();
+    a.write(|tx| {
+        for n in 0..RECORDS {
+            api::remove(tx, "notes", &format!("n{n}"), "a")?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let removals = a.entries_since(&b.version_vector().unwrap()).unwrap();
+    b.apply(&removals).unwrap();
+    let took = started.elapsed();
+    assert_eq!(unused(&a).len(), RECORDS as usize);
+    assert_eq!(unused(&b).len(), RECORDS as usize);
+    assert!(
+        took < puts * 8,
+        "the puts took {puts:?}; taking them in and the removals took {took:?}"
+    );
+}
+
+#[test]
+fn a_put_only_a_quarantined_transaction_names_is_named() {
+    let mut db = open(b'A', false);
+    db.insert("notes", &note("n1")).unwrap();
+    let (_, m) = prepare(&db, 1, "one");
+    let (_, other) = prepare(&db, 2, "two");
+    put(&mut db, "n1", "a", &m);
+    // The put's transaction goes into quarantine: its attachment changes leave the log, and
+    // only its body, which holds the attachment value, names the address.
+    let mut body = vec![0x86, 0x69];
+    body.extend_from_slice(b"image/png");
+    body.extend_from_slice(&[0x58, 0x20]);
+    body.extend_from_slice(&m.address);
+    db.conn
+        .execute("DELETE FROM cairn_attachment_changes", [])
+        .unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO cairn_quarantine (dev, first, reason, version, body)
+             VALUES (1, 1, 'schemaTooNew', 2, ?1)",
+            [&body],
+        )
+        .unwrap();
+    db.write(|tx| {
+        assert!(api::is_named(tx, &m.address)?);
+        assert!(!api::is_named(tx, &other.address)?);
+        Ok(())
+    })
+    .unwrap();
+    // Once the quarantine is empty, the address is named by the log or by nothing.
+    db.conn.execute("DELETE FROM cairn_quarantine", []).unwrap();
+    db.write(|tx| {
+        assert!(!api::is_named(tx, &m.address)?);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Device `b` takes in `a`'s put of `m` (content `a` prepared): `b` shows the attachment and
+/// holds none of its content.
+fn received(m_fill: u8) -> (Database, Vec<u8>, AttachmentManifest) {
+    let mut a = open(b'A', false);
+    let mut b = open(b'B', false);
+    a.insert("notes", &note("n1")).unwrap();
+    let (_, m) = prepare(&a, m_fill, "one");
+    put(&mut a, "n1", "a", &m);
+    b.apply(&all(&a)).unwrap();
+    let stream = vec![m_fill; usize::try_from(m.length).unwrap()];
+    (b, stream, m)
+}
+
+#[test]
+fn a_download_is_whole_only_once_its_bytes_match_its_address() {
+    let (b, stream, m) = received(5);
+    assert!(api::content(&b, &m.address).unwrap().is_none());
+    assert_eq!(api::download_begin(&b, &m.address, m.length).unwrap(), 0);
+    let (first, rest) = stream.split_at(1_000);
+    assert_eq!(
+        api::download_part(&b, &m.address, 0, first).unwrap(),
+        api::Downloaded::More(1_000)
+    );
+    let held = api::content(&b, &m.address).unwrap().unwrap();
+    assert!(!held.whole() && !held.own && held.remote);
+    // A broken download goes on from the bytes held.
+    assert_eq!(
+        api::download_begin(&b, &m.address, m.length).unwrap(),
+        1_000
+    );
+    // Bytes that do not start where the held ones end, or go past the length, are refused.
+    for (offset, bytes) in [(0, rest), (1_001, &rest[1..]), (1_000, &stream[..])] {
+        assert_eq!(
+            api::download_part(&b, &m.address, offset, bytes)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidValue
+        );
+    }
+    assert_eq!(
+        api::download_part(&b, &m.address, 1_000, rest).unwrap(),
+        api::Downloaded::Whole
+    );
+    assert!(api::content(&b, &m.address).unwrap().unwrap().whole());
+    let mut out = Vec::new();
+    while (out.len() as u64) < m.length {
+        api::read(&b, &m.address, out.len() as u64, &mut out).unwrap();
+    }
+    assert_eq!(out, stream);
+}
+
+#[test]
+fn a_download_of_wrong_bytes_is_never_whole_and_leaves_nothing() {
+    let (b, mut stream, m) = received(5);
+    let last = stream.len() - 1;
+    stream[last] ^= 1;
+    api::download_begin(&b, &m.address, m.length).unwrap();
+    assert_eq!(
+        api::download_part(&b, &m.address, 0, &stream).unwrap(),
+        api::Downloaded::Mismatch
+    );
+    assert!(api::content(&b, &m.address).unwrap().is_none());
+    let parts: i64 = b
+        .conn
+        .query_row("SELECT COUNT(*) FROM cairn_content_parts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(parts, 0);
+    // A download of content no record shows is refused, and so is one at another length.
+    assert_eq!(
+        api::download_begin(&b, &[9; 32], 4_096).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    api::download_drop(&b, &m.address).unwrap();
+    assert!(api::content(&b, &m.address).unwrap().is_none());
+}
+
+#[test]
+fn a_download_at_another_length_is_begun_again_until_a_checked_stream_is_held() {
+    let (b, stream, m) = received(6);
+    let (first, rest) = stream.split_at(1_000);
+    // Another attachment names the address with another length: its unchecked download,
+    // parts and all, is dropped and begun again at the length asked, in either order.
+    for (before, after) in [(m.length + 16, m.length), (m.length, m.length + 16)] {
+        api::download_begin(&b, &m.address, before).unwrap();
+        api::download_part(&b, &m.address, 0, first).unwrap();
+        assert!(!api::content(&b, &m.address).unwrap().unwrap().checked());
+        assert_eq!(api::download_begin(&b, &m.address, after).unwrap(), 0);
+        assert_eq!(api::content(&b, &m.address).unwrap().unwrap().length, after);
+        let parts: i64 = b
+            .conn
+            .query_row("SELECT COUNT(*) FROM cairn_content_parts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(parts, 0);
+    }
+    api::download_begin(&b, &m.address, m.length).unwrap();
+    api::download_part(&b, &m.address, 0, first).unwrap();
+    assert_eq!(
+        api::download_begin(&b, &m.address, m.length).unwrap(),
+        1_000
+    );
+    assert_eq!(
+        api::download_part(&b, &m.address, 1_000, rest).unwrap(),
+        api::Downloaded::Whole
+    );
+    // A checked stream is kept: an attachment at another length does not replace it.
+    assert_eq!(
+        api::download_begin(&b, &m.address, m.length + 16)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidValue
+    );
+    assert!(api::content(&b, &m.address).unwrap().unwrap().whole());
+}
+
+#[test]
+fn only_own_content_that_syncs_and_is_not_uploaded_is_to_upload() {
+    let mut db = open(b'A', false);
+    db.insert("notes", &note("n1")).unwrap();
+    let (_, first) = prepare(&db, 1, "one");
+    let (_, second) = prepare(&db, 2, "two");
+    let (_, unput) = prepare(&db, 3, "three");
+    put(&mut db, "n1", "b", &second);
+    put(&mut db, "n1", "a", &first);
+    // Oldest prepared first; content no write names is not uploaded.
+    assert_eq!(
+        api::to_upload(&db, 10).unwrap(),
+        vec![
+            (first.address, first.length),
+            (second.address, second.length)
+        ]
+    );
+    api::uploaded(&db, &first.address).unwrap();
+    assert_eq!(
+        api::to_upload(&db, 10).unwrap(),
+        vec![(second.address, second.length)]
+    );
+    let _ = unput;
+    // Content of a local-only collection never leaves the device.
+    let mut local = open(b'L', true);
+    local.insert("notes", &note("n1")).unwrap();
+    let (_, m) = prepare(&local, 1, "one");
+    put(&mut local, "n1", "a", &m);
+    assert_eq!(api::to_upload(&local, 10).unwrap().len(), 0);
+}
+
+#[test]
+fn a_released_stream_downloaded_again_is_read_only_once_whole() {
+    let mut db = open(b'A', false);
+    db.insert("notes", &note("n1")).unwrap();
+    let (_, m) = prepare(&db, 4, "four");
+    put(&mut db, "n1", "a", &m);
+    set_remote(&db, &m.address);
+    assert!(api::release(&db, &m.address).unwrap());
+    let stream = vec![4; usize::try_from(m.length).unwrap()];
+    assert_eq!(api::download_begin(&db, &m.address, m.length).unwrap(), 0);
+    api::download_part(&db, &m.address, 0, &stream[..100]).unwrap();
+    // Its own content, but not checked: nothing is read of it.
+    let mut out = Vec::new();
+    api::read(&db, &m.address, 0, &mut out).unwrap();
+    assert_eq!(out.len(), 0);
+    assert_eq!(
+        api::download_part(&db, &m.address, 100, &stream[100..]).unwrap(),
+        api::Downloaded::Whole
+    );
+    api::read(&db, &m.address, 0, &mut out).unwrap();
+    assert_ne!(out.len(), 0);
+}
+
+#[test]
+fn a_file_whose_attachment_tables_lack_addresses_gains_them_when_opened() {
+    let dir = std::env::temp_dir().join(format!("cairndb-addresses-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("notes.db");
+    let platform = Arc::new(TestPlatform::new(1_000, 5));
+    let mut db = open_at(Location::File(&path), &platform, false);
+    db.insert("notes", &note("n1")).unwrap();
+    let (_, m) = prepare(&db, 1, "one");
+    put(&mut db, "n1", "a", &m);
+    db.close().unwrap();
+    // The tables as files made before the addresses were kept hold them.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DROP INDEX cairn_attachment_changes_address;
+         DROP INDEX cairn_attachments_address;
+         ALTER TABLE cairn_attachment_changes DROP COLUMN address;
+         ALTER TABLE cairn_attachments DROP COLUMN address;",
+    )
+    .unwrap();
+    drop(conn);
+    let db = open_at(Location::File(&path), &platform, false);
+    let filled: (i64, i64) = db
+        .conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM cairn_attachment_changes WHERE address = ?1),
+                    (SELECT COUNT(*) FROM cairn_attachments WHERE address = ?1)",
+            [&m.address[..]],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(filled, (1, 1));
+    let indexes: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN
+               ('cairn_attachment_changes_address', 'cairn_attachments_address')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexes, 2);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

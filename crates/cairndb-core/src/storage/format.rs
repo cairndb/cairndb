@@ -12,8 +12,8 @@ use crate::error::{ErrorKind, Result, err};
 use crate::log::{LogLevel, log_to};
 use crate::platform::Platform;
 use crate::storage::{
-    CREATE_ATTACHMENT_TABLES, CREATE_SYNC_TABLES, CREATE_WRITES_DELETES_INDEX,
-    CREATE_WRITES_TXN_INDEX, FORMAT,
+    CREATE_ATTACHMENT_ADDRESS_INDEXES, CREATE_ATTACHMENT_TABLES, CREATE_SYNC_TABLES,
+    CREATE_WRITES_DELETES_INDEX, CREATE_WRITES_TXN_INDEX, FORMAT,
 };
 
 /// Checks the format of an open database file and upgrades it to [`FORMAT`] if it is older.
@@ -46,6 +46,7 @@ pub(crate) fn check_and_upgrade(
         let tx = SqlTransaction::begin(conn)?;
         add_sync_layout(conn)?;
         conn.execute_batch(CREATE_ATTACHMENT_TABLES)?;
+        add_attachment_addresses(conn)?;
         return tx.commit();
     }
     let tx = SqlTransaction::begin(conn)?;
@@ -57,6 +58,7 @@ pub(crate) fn check_and_upgrade(
     conn.execute_batch(CREATE_WRITES_DELETES_INDEX)?;
     add_sync_layout(conn)?;
     conn.execute_batch(CREATE_ATTACHMENT_TABLES)?;
+    add_attachment_addresses(conn)?;
     set_meta(conn, "format", FORMAT)?;
     tx.commit()?;
     log_to(platform, database, LogLevel::Info, "formatUpgraded", |_| {
@@ -171,4 +173,58 @@ fn upgrade_from(conn: &Connection, platform: &dyn Platform, from: i64) -> Result
             format!("no upgrade from storage format {from}"),
         ),
     }
+}
+
+/// Gives the attachment tables of a format 2 file made before they kept addresses their
+/// `address` columns, filled from each row's attachment, then makes their indexes
+/// (`spec/storage.md` section 4.6). Files that have the columns only gain missing indexes.
+fn add_attachment_addresses(conn: &Connection) -> Result<()> {
+    let mut added = false;
+    for table in ["cairn_attachment_changes", "cairn_attachments"] {
+        let has: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'address')"
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN address BLOB"))?;
+            added = true;
+        }
+    }
+    if !added {
+        conn.execute_batch(CREATE_ATTACHMENT_ADDRESS_INDEXES)?;
+        return Ok(());
+    }
+    let mut statement = conn.prepare(
+        "SELECT dev, number, id, value FROM cairn_attachment_changes WHERE address IS NULL",
+    )?;
+    let rows = statement
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (dev, number, id, value) in rows {
+        if let Some(address) = crate::attachment::address_of(&value)? {
+            conn.execute(
+                "UPDATE cairn_attachment_changes SET address = ?1 WHERE dev = ?2 AND number = ?3 AND id = ?4",
+                rusqlite::params![&address[..], dev, number, id],
+            )?;
+        }
+    }
+    conn.execute(
+        "UPDATE cairn_attachments SET address = (SELECT c.address FROM cairn_attachment_changes c
+           WHERE c.dev = cairn_attachments.dev AND c.number = cairn_attachments.number
+             AND c.id = cairn_attachments.id)
+         WHERE address IS NULL",
+        [],
+    )?;
+    conn.execute_batch(CREATE_ATTACHMENT_ADDRESS_INDEXES)?;
+    Ok(())
 }

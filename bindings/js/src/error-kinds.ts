@@ -83,7 +83,7 @@ export const hints: Record<ErrorCode, string> = {
   tampered:
     "The content does not match the attachment: it was damaged or changed on this device, or the device that put it made it wrong. Put the attachment again from a good copy.",
   attachmentUnavailable:
-    "With `noStore`, read it on the device that put it, or put it again from there; with `notFound`, put it again from a good copy; with `offline`, try again once the store can be reached.",
+    "With `downloading`, read it again once sync has downloaded it; with `noStore`, read it on the device that put it, or put it again from there; with `notFound`, put it again from a good copy, or read it again later if the device that put it has not uploaded it yet; with `offline`, start sync if it is stopped, and read again once the store can be reached.",
 };
 
 /** The section of each error on the documentation's error page. */

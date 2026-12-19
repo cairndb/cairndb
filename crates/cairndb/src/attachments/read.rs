@@ -9,6 +9,7 @@ use cairndb_core::attachments::{self as core, AttachmentManifest, StoredContent}
 use cairndb_crypto::{Key, STREAM_CHUNK_LENGTH, STREAM_HEADER_LENGTH, StreamOpener};
 use zeroize::Zeroizing;
 
+use super::{ContentState, Unavailable};
 use crate::{Database, Error, ErrorKind, Result};
 
 /// The content of an attachment, read from the device store as it is checked
@@ -71,24 +72,43 @@ pub(super) fn length_fits(held: &StoredContent, manifest: &AttachmentManifest) -
 impl<'db> AttachmentReader<'db> {
     /// A reader of the first of `manifests` (the attachment shown, then the versions equal to
     /// it) whose content the device holds whole, has not found tampered, and starts to open.
-    /// There is no remote store yet, so content not on the device is `noStore`.
+    /// A stream is whole only when this device prepared it, or downloaded it and found it
+    /// matches its address (the core makes a download whole only then), so a read never opens
+    /// bytes that were not checked.
+    ///
+    /// When no content is held whole and fitting, and the database syncs, the first version
+    /// not held is asked for, before a version found tampered is reported, since it may fit:
+    /// sync downloads it ([`SyncHost::transfer`](crate::sync::SyncHost::transfer)), and the read
+    /// fails with `attachmentUnavailable` (`downloading`) until it is held, (`offline`) while
+    /// sync does not run or cannot reach the relay, or (`notFound`) once a download found the
+    /// remote store does not hold it. A version the store may hold is asked for before one a
+    /// download found missing.
     pub(super) fn open(db: &'db Database, manifests: Vec<AttachmentManifest>) -> Result<Self> {
         let mut found_tampered = false;
         let mut missing = None;
+        let mut not_held = Vec::new();
         for manifest in manifests {
             if core::is_tampered(db, &manifest) {
                 found_tampered = true;
                 continue;
             }
             let Some(held) = core::content(db, &manifest.address)? else {
+                not_held.push(manifest);
                 continue;
             };
+            if !held.checked() {
+                // A download not yet whole: its length is the one some attachment asked for,
+                // unchecked, so it says nothing about this one.
+                not_held.push(manifest);
+                continue;
+            }
             if !length_fits(&held, &manifest) {
                 core::mark_tampered(db, &manifest);
                 found_tampered = true;
                 continue;
             }
             if !held.whole() {
+                not_held.push(manifest);
                 continue;
             }
             match Self::header(db, &manifest) {
@@ -115,11 +135,39 @@ impl<'db> AttachmentReader<'db> {
                 },
             }
         }
-        Err(if found_tampered {
-            tampered()
-        } else {
-            missing.unwrap_or_else(|| unavailable("noStore"))
-        })
+        // The first version not held that the remote store may hold, else the first.
+        let mut wanted = None;
+        for manifest in &not_held {
+            let state = super::not_held(db, manifest)?;
+            if state == ContentState::Remote {
+                wanted = Some((manifest, state));
+                break;
+            }
+            wanted.get_or_insert((manifest, state));
+        }
+        if let Some((manifest, ContentState::Remote)) = wanted {
+            core::want_download(db, manifest);
+            let reason = if core::is_reachable(db) {
+                "downloading"
+            } else {
+                "offline"
+            };
+            return Err(unavailable(reason));
+        }
+        if found_tampered {
+            return Err(tampered());
+        }
+        if let Some(error) = missing {
+            return Err(error);
+        }
+        if let Some((_, ContentState::Unavailable(Unavailable::NotFound))) = wanted {
+            // Each is asked for again: a device that put one may have uploaded it since.
+            for manifest in &not_held {
+                core::want_download(db, manifest);
+            }
+            return Err(unavailable("notFound"));
+        }
+        Err(unavailable("noStore"))
     }
 
     /// Reads the stream's header and checks it against `manifest`: the opener, and the bytes

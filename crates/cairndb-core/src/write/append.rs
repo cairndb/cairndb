@@ -177,10 +177,17 @@ impl Transaction<'_> {
             let rule = db.rule_number_by_name(&attachment.rule.name())?;
             db.conn
                 .prepare_cached(
-                    "INSERT INTO cairn_attachment_changes (dev, number, id, rule, value)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO cairn_attachment_changes (dev, number, id, rule, value, address)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?
-                .execute(params![dev, number, attachment.id, rule, attachment.value])?;
+                .execute(params![
+                    dev,
+                    number,
+                    attachment.id,
+                    rule,
+                    attachment.value,
+                    crate::attachment::address_of(&attachment.value)?.map(|a| a.to_vec())
+                ])?;
         }
         if attachments.is_empty() && derived::local_edit(db, view, key, write_kind, &changes, dev)?
         {

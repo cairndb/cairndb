@@ -15,10 +15,10 @@
 //! content on disk is as protected as the file: turn on the `encryption` feature to encrypt
 //! the file at rest.
 //!
-//! Content stays on the device that prepared it, for now: moving it between devices through a
-//! remote store comes with sync's attachment content. Until then, another device that syncs
-//! the record sees its attachments with content [`Unavailable::NoStore`], and
-//! [`Attachments::release_attachment`] has nothing to release.
+//! In a database that does not sync, content stays on the device that prepared it. With
+//! sync, the sync host ([`SyncHost`](crate::sync::SyncHost)) uploads it to the remote store
+//! and downloads it on another device when a read asks for it, checked against its address
+//! before any read opens it (`spec/sync.md` section 7.10).
 //!
 //! ```no_run
 //! use cairndb::attachments::{AttachmentWrites, Attachments};
@@ -100,14 +100,18 @@ impl fmt::Debug for PreparedAttachment {
     }
 }
 
-/// Where an attachment's content is (`spec/data-model.md` section 4.1). The spec's
-/// `uploading` and `remote` come with a remote store, which sync's attachment content adds
-/// later: until then content is on the device that prepared it only.
+/// Where an attachment's content is (`spec/data-model.md` section 4.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ContentState {
     /// On this device.
     Local,
+    /// On this device, which put it in a collection that syncs; the remote store does not
+    /// hold it yet.
+    Uploading,
+    /// Not on this device, in a database that syncs: in the remote store, or to be uploaded
+    /// there by the device that put it. A read asks sync to download it.
+    Remote,
     /// Not to be had; the reason says why.
     Unavailable(Unavailable),
 }
@@ -116,10 +120,11 @@ pub enum ContentState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unavailable {
-    /// The store does not have it: bytes of it are missing from the device store.
+    /// The remote store does not have it (the device that put it has not uploaded it yet, or
+    /// it was lost), or bytes of it are missing from the device store.
     NotFound,
-    /// The content is not on this device, and the database keeps attachment content on each
-    /// device only: there is no remote store (yet).
+    /// The content is not on this device, and the database has no remote store: it does not
+    /// sync.
     NoStore,
     /// The content does not fit the attachment (`spec/encryption.md` section 10).
     Tampered,
@@ -244,8 +249,11 @@ pub trait Attachments: sealed::Sealed {
     /// # Errors
     ///
     /// - `notFound` if the record does not exist or shows no attachment `id`;
-    /// - `attachmentUnavailable` if the content is not on the device (`noStore`), or bytes of
-    ///   it are missing from the device store (`notFound`);
+    /// - `attachmentUnavailable` if the content is not on the device: `noStore` when the
+    ///   database does not sync; `downloading` when it does, until sync has downloaded it (the
+    ///   read asks for it, [`SyncHost::transfer`](crate::sync::SyncHost::transfer)
+    ///   starts the download, and `HostUpdate::AttachmentDownloaded` says it is held); `notFound` when a download found the remote store does not
+    ///   hold it, or bytes of it are missing from the device store;
     /// - `tampered` if every content to be had was found not to fit;
     /// - `invalidValue` if there is no such collection.
     fn read_attachment(
@@ -257,8 +265,7 @@ pub trait Attachments: sealed::Sealed {
 
     /// Removes the device's copy of the content of the attachment a record shows under `id`
     /// if the remote store is known to hold it. It does nothing to other content, so the only
-    /// copy is never released. Returns whether it removed any content. There is no remote
-    /// store yet (see the module's docs), so for now it releases nothing and returns `false`.
+    /// copy is never released. Returns whether it removed any content.
     ///
     /// # Errors
     ///
@@ -389,11 +396,20 @@ impl Attachments for Database {
     }
 }
 
+/// Where content the device does not hold is: `noStore` in a database that does not sync,
+/// `notFound` once a download found the remote store does not hold it, `remote` otherwise.
+pub(super) fn not_held(db: &Database, manifest: &AttachmentManifest) -> Result<ContentState> {
+    Ok(if !core::syncs(db)? {
+        ContentState::Unavailable(Unavailable::NoStore)
+    } else if core::is_missing(db, &manifest.address, manifest.length) {
+        ContentState::Unavailable(Unavailable::NotFound)
+    } else {
+        ContentState::Remote
+    })
+}
+
 /// Where the content of an attachment is, given the attachment it shows and its equal
 /// versions: the first one whose content is on the device, else the first one's state.
-///
-/// There is no remote store yet (it comes with sync's attachment content), so content not on
-/// the device is `noStore`; `uploading` and `remote` come with it.
 fn content_state(db: &Database, manifests: &[AttachmentManifest]) -> Result<ContentState> {
     let mut first = None;
     for manifest in manifests {
@@ -401,11 +417,19 @@ fn content_state(db: &Database, manifests: &[AttachmentManifest]) -> Result<Cont
             ContentState::Unavailable(Unavailable::Tampered)
         } else {
             match core::content(db, &manifest.address)? {
-                Some(held) if !read::length_fits(&held, manifest) => {
+                // Only a checked stream's length is compared: a download not yet whole has
+                // the length some attachment asked for, which may be another's.
+                Some(held) if held.checked() && !read::length_fits(&held, manifest) => {
                     ContentState::Unavailable(Unavailable::Tampered)
                 }
-                Some(held) if held.whole() => return Ok(ContentState::Local),
-                _ => ContentState::Unavailable(Unavailable::NoStore),
+                Some(held) if held.whole() => {
+                    return Ok(if core::uploading(db, &manifest.address)? {
+                        ContentState::Uploading
+                    } else {
+                        ContentState::Local
+                    });
+                }
+                _ => not_held(db, manifest)?,
             }
         };
         first.get_or_insert(state);

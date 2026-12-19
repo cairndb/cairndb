@@ -164,9 +164,9 @@ An **attachment** is a file, such as a photo, kept with a record. For now only t
 
 ### Attachment unavailable
 
-`attachmentUnavailable` (`AttachmentUnavailableError`). An attachment's content is not on this device and cannot be had. The message starts with the reason: `noStore` (the content is on another device only, and the database keeps content on each device only), `notFound` (bytes of it are missing from this device's store), or `offline` (the store could not be reached; planned, with moving content between devices).
+`attachmentUnavailable` (`AttachmentUnavailableError`). An attachment's content is not on this device and cannot be had. The message starts with the reason: `noStore` (the content is on another device only, and the database keeps content on each device only), `notFound` (the remote store does not have it, or bytes of it are missing from this device's store), `downloading` (Rust only, whose reads cannot wait: sync is downloading it; read it again once it is held), or `offline` (sync is stopped, or the store could not be reached; the content stays asked for).
 
-**Fix:** With `noStore`, read it on the device that put it, or put it again from there; with `notFound`, put it again from a good copy; with `offline`, try again once the store can be reached.
+**Fix:** With `downloading`, read it again once sync has downloaded it; with `noStore`, read it on the device that put it, or put it again from there; with `notFound`, put it again from a good copy, or read it again later if the device that put it has not uploaded it yet; with `offline`, start sync if it is stopped, and read again once the store can be reached.
 
 ## Queries
 

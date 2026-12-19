@@ -218,8 +218,10 @@ fn held(db: &Database, view: &View<'_>, key: &str) -> Result<Derived> {
 }
 
 /// Writes a record's `cairn_attachments` rows: those it gains, then those it loses, so that an
-/// address a row keeps never looks out of use. The addresses of the rows it loses and gains go
-/// to the device store's accounting of what is in use (`spec/storage.md` section 15.2).
+/// address a row keeps never looks out of use. Each row keeps the address its attachment
+/// names, so what is in use is one indexed lookup. The addresses of the rows it loses and
+/// gains go to the device store's accounting of what is in use (`spec/storage.md` section
+/// 15.2).
 fn write_attachments(
     db: &Database,
     view: &View<'_>,
@@ -227,10 +229,8 @@ fn write_attachments(
     rows: &[AttachmentRow],
 ) -> Result<()> {
     let mut statement = db.conn.prepare_cached(
-        "SELECT a.id, a.role, a.dev, a.number, c.value FROM cairn_attachments a
-         LEFT JOIN cairn_attachment_changes c
-           ON c.dev = a.dev AND c.number = a.number AND c.id = a.id
-         WHERE a.collection = ?1 AND a.key = ?2",
+        "SELECT id, role, dev, number, address FROM cairn_attachments
+         WHERE collection = ?1 AND key = ?2",
     )?;
     let old = statement
         .query_map(params![view.id, key], |r| {
@@ -250,8 +250,8 @@ fn write_attachments(
     }
     let mut came = BTreeSet::new();
     let mut insert = db.conn.prepare_cached(
-        "INSERT INTO cairn_attachments (collection, key, id, role, dev, number)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO cairn_attachments (collection, key, id, role, dev, number, address)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
     let mut value = db.conn.prepare_cached(
         "SELECT value FROM cairn_attachment_changes WHERE dev = ?1 AND number = ?2 AND id = ?3",
@@ -260,9 +260,18 @@ fn write_attachments(
         if old.contains_key(a) {
             continue;
         }
-        insert.execute(params![view.id, key, a.id, a.role, a.dev, a.number])?;
         let bytes: Vec<u8> = value.query_row(params![a.dev, a.number, a.id], |r| r.get(0))?;
-        came.extend(crate::attachment::address_of(&bytes)?);
+        let address = crate::attachment::address_of(&bytes)?;
+        insert.execute(params![
+            view.id,
+            key,
+            a.id,
+            a.role,
+            a.dev,
+            a.number,
+            address.map(|a| a.to_vec())
+        ])?;
+        came.extend(address);
     }
     let new: BTreeSet<&AttachmentRow> = rows.iter().collect();
     let mut gone = BTreeSet::new();
@@ -270,15 +279,18 @@ fn write_attachments(
         "DELETE FROM cairn_attachments
          WHERE collection = ?1 AND key = ?2 AND id = ?3 AND role = ?4 AND dev = ?5 AND number = ?6",
     )?;
-    for (a, bytes) in &old {
+    for (a, address) in &old {
         if new.contains(a) {
             continue;
         }
         delete.execute(params![view.id, key, a.id, a.role, a.dev, a.number])?;
-        // A row whose change moved to another write names no value here; the row that
-        // takes its place names the same address.
-        if let Some(bytes) = bytes {
-            gone.extend(crate::attachment::address_of(bytes)?);
+        if let Some(address) = address {
+            gone.insert(<[u8; 32]>::try_from(address.as_slice()).map_err(|_| {
+                Error::new(
+                    ErrorKind::Storage,
+                    "an attachment row holds an address that is not 32 bytes",
+                )
+            })?);
         }
     }
     crate::attachment::left_use(db, &gone, &came, view.def.local)

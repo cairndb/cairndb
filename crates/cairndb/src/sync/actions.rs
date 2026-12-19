@@ -91,6 +91,9 @@ pub(super) enum Pending {
     },
     /// A blob deleted: nothing follows.
     Drop,
+    /// A request of an attachment's transfer: the transfers know which.
+    #[cfg(feature = "attachments")]
+    Transfer,
 }
 
 impl SyncHost {
@@ -108,9 +111,11 @@ impl SyncHost {
         while let Some(action) = queue.pop_front() {
             // The machine counts every action as done: one that fails leaves the file behind
             // it, so the host takes no more calls until it is resumed from the file.
-            let events = self
-                .carry_one(db, action, now)
-                .inspect_err(|_| self.broken = true)?;
+            let events = self.carry_one(db, action, now).inspect_err(|_| {
+                self.broken = true;
+                #[cfg(feature = "attachments")]
+                cairndb_core::attachments::set_reachable(db, false);
+            })?;
             if self.claim_refused {
                 // A claim was refused: what the old machine asked for next is dropped.
                 return self.reload(db, now);
@@ -514,6 +519,8 @@ impl SyncHost {
         };
         let event = match pending {
             Pending::Drop => return Ok(()),
+            #[cfg(feature = "attachments")]
+            Pending::Transfer => return self.transfer_answered(db, id, answer, now),
             Pending::Made {
                 snapshot_id,
                 address,

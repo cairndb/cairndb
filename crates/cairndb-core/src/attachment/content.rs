@@ -37,6 +37,25 @@ impl StoredContent {
     pub fn whole(&self) -> bool {
         self.stored == self.length
     }
+
+    /// Whether its length can be trusted against an attachment's: the device prepared it, or
+    /// holds it whole and checked against its address. A download not yet whole has the
+    /// length the attachment that asked for it gave, which nothing has checked.
+    #[must_use]
+    pub fn checked(&self) -> bool {
+        self.own || self.whole()
+    }
+}
+
+/// What a downloaded part did ([`Database::content_download_part`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Downloaded {
+    /// The part is kept; the device holds this many bytes from the start.
+    More(u64),
+    /// The stream is whole, and its SHA-256 is its address.
+    Whole,
+    /// The stream's SHA-256 is not its address: every part of it was removed.
+    Mismatch,
 }
 
 fn corrupt(what: &str) -> Error {
@@ -82,23 +101,13 @@ pub(crate) fn address_of(value: &[u8]) -> Result<Option<[u8; 32]>> {
     }
 }
 
-/// Whether a row of `cairn_attachments` names `address`.
+/// Whether a row of `cairn_attachments` names `address`: one lookup in the rows' address
+/// index.
 fn in_use(db: &Database, address: &[u8; 32]) -> Result<bool> {
-    let mut statement = db.conn.prepare_cached(
-        "SELECT c.value FROM cairn_attachments a
-         JOIN cairn_attachment_changes c ON c.dev = a.dev AND c.number = a.number AND c.id = a.id",
-    )?;
-    let mut rows = statement.query([])?;
-    while let Some(r) = rows.next()? {
-        let value = r.get_ref(0)?;
-        let bytes = value
-            .as_blob()
-            .map_err(|_| corrupt("an attachment value that is not bytes"))?;
-        if address_of(bytes)?.as_ref() == Some(address) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(db
+        .conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM cairn_attachments WHERE address = ?1)")?
+        .query_row([&address[..]], |r| r.get(0))?)
 }
 
 /// Whether a transaction is quarantined (`spec/storage.md` section 5.7).
@@ -281,7 +290,7 @@ impl Database {
         }
         let named = match address {
             None => false,
-            Some(address) => any_quarantined(self)? || self.named_addresses()?.contains(address),
+            Some(address) => any_quarantined(self)? || self.is_named(address)?,
         };
         if !named {
             remove(self, content)?;
@@ -300,26 +309,29 @@ impl Database {
             .query_row(params![content, &address[..]], |r| r.get(0))?)
     }
 
-    /// Whether an attachment change of the log names `address`.
+    /// Whether an attachment change of the log names `address` (one lookup in the changes'
+    /// address index), or a quarantined transaction may: one whose body holds the address
+    /// as the byte string an attachment value writes it as. A quarantined body is the
+    /// transaction's canonical encoding, which holds each attachment value as it is.
     pub(crate) fn is_named(&self, address: &[u8; 32]) -> Result<bool> {
-        Ok(self.named_addresses()?.contains(address))
-    }
-
-    /// Every address the log's attachment changes name.
-    fn named_addresses(&self) -> Result<BTreeSet<[u8; 32]>> {
-        let mut statement = self
+        let named: bool = self
             .conn
-            .prepare_cached("SELECT value FROM cairn_attachment_changes")?;
-        let mut rows = statement.query([])?;
-        let mut out = BTreeSet::new();
-        while let Some(r) = rows.next()? {
-            let value = r.get_ref(0)?;
-            let bytes = value
-                .as_blob()
-                .map_err(|_| corrupt("an attachment value that is not bytes"))?;
-            out.extend(address_of(bytes)?);
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM cairn_attachment_changes WHERE address = ?1)",
+            )?
+            .query_row([&address[..]], |r| r.get(0))?;
+        if named {
+            return Ok(true);
         }
-        Ok(out)
+        let mut item = Vec::with_capacity(34);
+        item.extend_from_slice(&[0x58, 0x20]);
+        item.extend_from_slice(address);
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM cairn_quarantine WHERE instr(body, ?1) > 0)",
+            )?
+            .query_row([&item], |r| r.get(0))?)
     }
 
     /// At open: removes prepared content that no committed write names
@@ -339,7 +351,6 @@ impl Database {
             return Ok(());
         }
         let tx = SqlTransaction::begin(&self.conn)?;
-        let named = self.named_addresses()?;
         // A quarantined transaction's writes may name ended content: keep it all until the
         // quarantine is empty.
         let quarantined = any_quarantined(self)?;
@@ -356,9 +367,10 @@ impl Database {
             )?;
         }
         for (content, address) in own {
-            let kept = address
-                .and_then(|a| <[u8; 32]>::try_from(a).ok())
-                .is_some_and(|a| quarantined || named.contains(&a));
+            let kept = match address.and_then(|a| <[u8; 32]>::try_from(a).ok()) {
+                Some(address) => quarantined || self.is_named(&address)?,
+                None => false,
+            };
             if !kept {
                 remove(self, content)?;
             }
@@ -389,7 +401,11 @@ impl Database {
     }
 
     /// Appends to `out` the bytes of the stream at `address` from `offset`, up to the end of
-    /// the part that holds `offset`. Appends nothing past what the device holds. A part of
+    /// the part that holds `offset`. Appends nothing past what the device holds, and nothing
+    /// of a stream that is not whole: content this device prepared is whole once it ended
+    /// (only then does it have an address), and a download only once
+    /// [`Database::content_download_part`] found it matches its address. So nothing gives
+    /// bytes of a download not checked. A part of
     /// another size than 1 byte to [`MAX_PART_BYTES`] is damage (`storage`), refused before
     /// its bytes are loaded, so a changed file cannot make a read hold more than one part.
     pub(crate) fn content_read(
@@ -406,7 +422,7 @@ impl Database {
                 "SELECT p.offset, CASE WHEN length(p.bytes) BETWEEN 1 AND ?3 THEN p.bytes END
                  FROM cairn_content_parts p
                  JOIN cairn_contents c ON c.content = p.content
-                 WHERE c.address = ?1 AND p.offset <= ?2
+                 WHERE c.address = ?1 AND p.offset <= ?2 AND c.stored = c.length
                  ORDER BY p.offset DESC LIMIT 1",
             )?
             .query_row(
@@ -427,6 +443,243 @@ impl Database {
         if let Some(rest) = bytes.get(skip..) {
             out.extend_from_slice(rest);
         }
+        Ok(())
+    }
+
+    /// Starts, or goes on with, downloading the stream at `address` of `length` bytes into
+    /// the device store (`spec/sync.md` section 7.10, "Downloading"), and returns how many of
+    /// its bytes, from the start, the device holds. A new row has `own` 0 and `remote` 1: only
+    /// what the remote store gave is downloaded, so content that leaves use while it downloads
+    /// leaves the store at once. Only content in use is downloaded.
+    ///
+    /// The stream counts as whole only once [`Database::content_download_part`] has checked
+    /// its bytes against its address, so a read never gives bytes of a stream not checked.
+    pub(crate) fn content_download_begin(&self, address: &[u8; 32], length: u64) -> Result<u64> {
+        let tx = SqlTransaction::begin(&self.conn)?;
+        if let Some(held) = self.content_state(address)? {
+            if held.length == length {
+                return Ok(held.stored);
+            }
+            if held.checked() {
+                return err(
+                    ErrorKind::InvalidValue,
+                    "the device store holds the stream at another length",
+                );
+            }
+            // A download begun for an attachment that gave another length, not checked yet:
+            // dropped, and begun again at this one.
+            self.conn
+                .prepare_cached(
+                    "DELETE FROM cairn_content_parts WHERE content =
+                       (SELECT content FROM cairn_contents WHERE address = ?1)",
+                )?
+                .execute([&address[..]])?;
+            self.conn
+                .prepare_cached("DELETE FROM cairn_contents WHERE address = ?1")?
+                .execute([&address[..]])?;
+        }
+        if !in_use(self, address)? {
+            return err(
+                ErrorKind::NotFound,
+                "no record shows content at this address",
+            );
+        }
+        self.conn
+            .prepare_cached(
+                "INSERT INTO cairn_contents (address, length, stored, own, remote)
+                 VALUES (?1, ?2, 0, 0, 1)",
+            )?
+            .execute(params![&address[..], to_i64(length)?])?;
+        tx.commit()?;
+        Ok(0)
+    }
+
+    /// Adds downloaded bytes at `offset`, where the bytes held end, to the stream at
+    /// `address`, in a SQLite transaction of its own. The bytes that end the stream are kept
+    /// only if the SHA-256 of the whole stream is its address: the parts are read back and
+    /// hashed one at a time, then the stream is whole. Otherwise every part is removed, so the
+    /// device store never holds a whole stream of wrong bytes (`spec/storage.md` section 15.2,
+    /// "Tampered content").
+    pub(crate) fn content_download_part(
+        &self,
+        address: &[u8; 32],
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<Downloaded> {
+        use sha2::{Digest, Sha256};
+        if bytes.is_empty() || bytes.len() > MAX_PART_BYTES {
+            return err(ErrorKind::InvalidValue, "a part is 1 byte to 1 MiB");
+        }
+        let tx = SqlTransaction::begin(&self.conn)?;
+        let row: Option<(i64, i64, i64, bool)> = self
+            .conn
+            .prepare_cached(
+                "SELECT content, length, stored, own FROM cairn_contents WHERE address = ?1",
+            )?
+            .query_row([&address[..]], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let (content, length, stored, own) =
+            row.ok_or_else(|| Error::new(ErrorKind::NotFound, "no download of this content"))?;
+        let (length, stored) = (to_u64(length)?, to_u64(stored)?);
+        let end = offset.checked_add(bytes.len() as u64);
+        if offset != stored || stored == length || end.is_none_or(|end| end > length) {
+            return err(
+                ErrorKind::InvalidValue,
+                "downloaded bytes that do not follow the bytes held, or go past the stream's length",
+            );
+        }
+        let end = end.unwrap_or(length);
+        self.conn
+            .prepare_cached(
+                "INSERT INTO cairn_content_parts (content, offset, bytes) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![content, to_i64(offset)?, bytes])?;
+        if end < length {
+            self.conn
+                .prepare_cached("UPDATE cairn_contents SET stored = ?1 WHERE content = ?2")?
+                .execute(params![to_i64(end)?, content])?;
+            tx.commit()?;
+            return Ok(Downloaded::More(end));
+        }
+        let mut hasher = Sha256::new();
+        let mut next = 0;
+        {
+            let mut statement = self.conn.prepare_cached(
+                "SELECT offset, CASE WHEN length(bytes) BETWEEN 1 AND ?2 THEN bytes END
+                 FROM cairn_content_parts WHERE content = ?1 ORDER BY offset",
+            )?;
+            let mut rows = statement.query(params![content, to_i64(MAX_PART_BYTES as u64)?])?;
+            while let Some(r) = rows.next()? {
+                let start: i64 = r.get(0)?;
+                // A part of another size is not loaded: it is not one this device wrote.
+                let part = r
+                    .get_ref(1)?
+                    .as_blob()
+                    .map_err(|_| corrupt("a part that is not bytes of an allowed size"))?;
+                if to_u64(start)? != next {
+                    return Err(corrupt("parts with a gap or an overlap"));
+                }
+                hasher.update(part);
+                next += part.len() as u64;
+            }
+        }
+        if next != length || <[u8; 32]>::from(hasher.finalize()) != *address {
+            self.conn
+                .prepare_cached("DELETE FROM cairn_content_parts WHERE content = ?1")?
+                .execute([content])?;
+            if own {
+                self.conn
+                    .prepare_cached("UPDATE cairn_contents SET stored = 0 WHERE content = ?1")?
+                    .execute([content])?;
+            } else {
+                self.conn
+                    .prepare_cached("DELETE FROM cairn_contents WHERE content = ?1")?
+                    .execute([content])?;
+            }
+            tx.commit()?;
+            return Ok(Downloaded::Mismatch);
+        }
+        self.conn
+            .prepare_cached(
+                "UPDATE cairn_contents SET stored = length, remote = 1 WHERE content = ?1",
+            )?
+            .execute([content])?;
+        tx.commit()?;
+        Ok(Downloaded::Whole)
+    }
+
+    /// Removes what a download holds of the stream at `address`: content this device did not
+    /// prepare, and not yet whole. Does nothing to other content.
+    pub(crate) fn content_download_drop(&self, address: &[u8; 32]) -> Result<()> {
+        let tx = SqlTransaction::begin(&self.conn)?;
+        let content: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT content FROM cairn_contents WHERE address = ?1 AND own = 0 AND stored < length",
+            )?
+            .query_row([&address[..]], |r| r.get(0))
+            .optional()?;
+        if let Some(content) = content {
+            remove(self, content)?;
+        }
+        tx.commit()
+    }
+
+    /// The content this device prepared that a committed write of a collection that syncs
+    /// names and that the remote store does not hold yet (`own` 1, `remote` 0), oldest first:
+    /// what sync uploads (`spec/storage.md` section 15.2, "Uploading"). Writes to local-only
+    /// collections are under the local id, so a write under another id is one that syncs.
+    pub(crate) fn content_to_upload(&self, limit: usize) -> Result<Vec<([u8; 32], u64)>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT c.address, c.length FROM cairn_contents c
+             WHERE c.own = 1 AND c.remote = 0 AND c.address IS NOT NULL AND c.stored = c.length
+               AND EXISTS (SELECT 1 FROM cairn_attachment_changes a
+                           WHERE a.address = c.address AND a.dev != ?1)
+             ORDER BY c.content LIMIT ?2",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = statement
+            .query_map(params![self.local.dev, limit], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(address, length)| {
+                let address = <[u8; 32]>::try_from(address.as_slice())
+                    .map_err(|_| corrupt("an address that is not 32 bytes"))?;
+                Ok((address, to_u64(length)?))
+            })
+            .collect()
+    }
+
+    /// Whether the stream at `address` is one [`Database::content_to_upload`] gives.
+    pub(crate) fn content_uploading(&self, address: &[u8; 32]) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM cairn_contents c
+                 WHERE c.address = ?1 AND c.own = 1 AND c.remote = 0 AND c.stored = c.length
+                   AND EXISTS (SELECT 1 FROM cairn_attachment_changes a
+                               WHERE a.address = c.address AND a.dev != ?2))",
+            )?
+            .query_row(params![&address[..], self.local.dev], |r| r.get(0))?)
+    }
+
+    /// The attachments records show with content at `address`: (collection, key, id), each
+    /// once, in a collection the running schema has.
+    pub(crate) fn content_shown_at(
+        &self,
+        address: &[u8; 32],
+    ) -> Result<Vec<(String, String, String)>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT DISTINCT collection, key, id FROM cairn_attachments WHERE address = ?1
+             ORDER BY collection, key, id",
+        )?;
+        let rows = statement
+            .query_map([&address[..]], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(collection, key, id)| {
+                let view = self.view_by_id(collection)?;
+                Some((view.name.to_owned(), key, id))
+            })
+            .collect())
+    }
+
+    /// The remote store holds the stream at `address` whole: `remote` becomes 1.
+    pub(crate) fn content_uploaded(&self, address: &[u8; 32]) -> Result<()> {
+        self.conn
+            .prepare_cached("UPDATE cairn_contents SET remote = 1 WHERE address = ?1")?
+            .execute([&address[..]])?;
         Ok(())
     }
 

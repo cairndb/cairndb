@@ -627,10 +627,17 @@ impl Database {
             let rule = self.rule_number_by_name(&attachment.rule)?;
             self.conn
                 .prepare_cached(
-                    "INSERT INTO cairn_attachment_changes (dev, number, id, rule, value)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO cairn_attachment_changes (dev, number, id, rule, value, address)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?
-                .execute(params![dev, number, attachment.id, rule, attachment.value])?;
+                .execute(params![
+                    dev,
+                    number,
+                    attachment.id,
+                    rule,
+                    attachment.value,
+                    crate::attachment::address_of(&attachment.value)?.map(|a| a.to_vec())
+                ])?;
         }
         Ok(())
     }

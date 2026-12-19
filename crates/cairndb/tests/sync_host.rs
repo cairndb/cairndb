@@ -32,7 +32,7 @@ use cairndb_relay::{
     SessionRecord, Settings, StoredEntry, StoredSnapshot,
 };
 use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
-use cairndb_sync::protocol::{Body, Message};
+use cairndb_sync::protocol::{Body, ErrorCode, Message};
 use cairndb_sync::report::ReportHeader;
 use cairndb_sync::snapshot::SnapshotHeader;
 use serde_json::json;
@@ -266,6 +266,7 @@ fn schema() -> Schema {
         "version": 1,
         "collections": { "items": {
             "primaryKey": "id",
+            "attachments": true,
             "fields": {
                 "id": { "type": "string" },
                 "name": { "type": "string" },
@@ -407,6 +408,35 @@ struct World {
     step: u64,
     /// Logins and reports each device sent, in order.
     signed: Vec<Signed>,
+    /// How the relay's blob answers go wrong, for the hostile store tests.
+    hostile: Hostile,
+    /// Where each attachment upload's part started, in order.
+    put_offsets: Vec<u64>,
+    /// How many `HEAD`s a [`Hostile::PastEnd`] relay answered, and the size it gives.
+    heads: u64,
+    past_end_size: u64,
+    /// How many parts a [`Hostile::PastEnd`] relay was sent.
+    past_end_puts: u64,
+}
+
+/// How the relay's answers to attachment requests go wrong.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Hostile {
+    /// They do not.
+    #[default]
+    No,
+    /// A download's bytes have one bit changed.
+    WrongBytes,
+    /// A download says the blob is one byte longer.
+    WrongSize,
+    /// A download's second answer skips 1,000 bytes of the blob.
+    MissingPart,
+    /// A download's answer holds one byte more than asked.
+    TooMany,
+    /// Every attachment request fails, as a network that is down.
+    Down,
+    /// A `HEAD` says the relay holds more bytes than the blob's size; a part fails.
+    PastEnd,
 }
 
 /// A login or a report a device sent, with the keys it was under.
@@ -450,6 +480,11 @@ impl World {
             identity: Seeds::generate(&OsRandom).unwrap(),
             step: 0,
             signed: Vec::new(),
+            hostile: Hostile::No,
+            put_offsets: Vec::new(),
+            heads: 0,
+            past_end_size: 0,
+            past_end_puts: 0,
         }
     }
 
@@ -774,9 +809,88 @@ impl World {
                     .delete_blob(token.as_bytes(), None, &sync_id, &address, now)
                 {
                     Ok(()) => BlobAnswer::Done,
-                    Err(_) => BlobAnswer::Failed,
+                    Err(code) => BlobAnswer::Refused(code),
                 }
             }
+            attachment => self.attachment_blob(token.as_bytes(), sync_id, address, attachment),
+        }
+    }
+
+    /// An attachment's blob request, as the relay's program answers it, gone wrong as
+    /// [`World::hostile`] says.
+    fn attachment_blob(
+        &mut self,
+        token: &[u8; 32],
+        sync_id: SyncId,
+        address: [u8; 32],
+        blob: Blob,
+    ) -> BlobAnswer {
+        let now = self.now;
+        match blob {
+            _ if self.hostile == Hostile::Down => BlobAnswer::Failed,
+            Blob::Head if self.hostile == Hostile::PastEnd && self.past_end_size > 0 => {
+                self.heads += 1;
+                let size = self.past_end_size;
+                BlobAnswer::Length {
+                    stored: size + 1,
+                    size,
+                }
+            }
+            Blob::Head => match self.relay.blob_length(token, None, &sync_id, &address, now) {
+                Ok(Some((stored, size))) => BlobAnswer::Length { stored, size },
+                Ok(None) => BlobAnswer::Refused(ErrorCode::BlobNotFound),
+                Err(code) => BlobAnswer::Refused(code),
+            },
+            // The relay learns the stream's size from the first part, and fails it.
+            Blob::PutPart { size, .. } if self.hostile == Hostile::PastEnd => {
+                self.past_end_puts += 1;
+                self.past_end_size = size;
+                BlobAnswer::Failed
+            }
+            Blob::PutPart {
+                offset,
+                size,
+                bytes,
+            } => {
+                self.put_offsets.push(offset);
+                let upload = BlobUpload {
+                    offset,
+                    size,
+                    bytes: &bytes,
+                    snapshot: false,
+                };
+                match self
+                    .relay
+                    .put_blob(token, None, &sync_id, &address, upload, now)
+                {
+                    Ok(stored) => BlobAnswer::Stored(stored),
+                    Err(code) => BlobAnswer::Refused(code),
+                }
+            }
+            Blob::GetPart { offset, length } => {
+                let skip = if self.hostile == Hostile::MissingPart && offset == 1 << 20 {
+                    1_000
+                } else {
+                    0
+                };
+                let range = (offset + skip, Some(offset + skip + length));
+                match self
+                    .relay
+                    .get_blob(token, None, &sync_id, &address, range, now)
+                {
+                    Ok((mut bytes, mut size)) => {
+                        match self.hostile {
+                            Hostile::WrongBytes => bytes[0] ^= 1,
+                            Hostile::WrongSize => size += 1,
+                            Hostile::TooMany => bytes.push(0),
+                            _ => {}
+                        }
+                        BlobAnswer::Part { bytes, size }
+                    }
+                    Err(code) => BlobAnswer::Refused(code),
+                }
+            }
+            Blob::Put { .. } | Blob::Get { .. } | Blob::Delete => unreachable!("snapshot requests"),
         }
     }
 
@@ -2251,4 +2365,407 @@ fn keys_left_by_a_failed_change_are_forgotten_on_resume() {
     assert_same_records(&world, &[a, b]);
     // B's first keys and its new ones: the seed of the failed keys is gone.
     assert_eq!(stored(&world), before + 3);
+}
+
+// Attachment content through the relay (`spec/sync.md` section 7.10).
+
+use cairndb::attachments::{AttachmentWrites, Attachments, ContentState, Unavailable};
+use cairndb::sync::AttachmentRef;
+
+/// The photo of record `k1`, as a host's update names it.
+fn photo_ref() -> Vec<AttachmentRef> {
+    vec![AttachmentRef {
+        collection: "items".to_owned(),
+        key: "k1".to_owned(),
+        id: "photo".to_owned(),
+    }]
+}
+
+/// Content of `size` bytes, different for each `seed`.
+fn content(seed: u8, size: usize) -> Vec<u8> {
+    (0..size)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+impl World {
+    /// Device `at` puts `bytes` on record `key` (made if missing) under attachment id
+    /// `photo`, and hands the write to its host.
+    fn put_photo(&mut self, at: usize, key: &str, bytes: &[u8]) {
+        let db = self.devices[at].db();
+        let prepared = db
+            .prepare_attachment("items", "image/png", bytes.len() as u64, bytes)
+            .unwrap();
+        let exists = db.get("items", key).unwrap().is_some();
+        db.write(|tx| {
+            if !exists {
+                let record = BTreeMap::from([("id".to_owned(), Value::from(key))]);
+                tx.insert("items", &record)?;
+            }
+            tx.put_attachment("items", key, Some("photo"), &prepared)
+        })
+        .unwrap();
+        let now = self.now;
+        host!(self, at, |h, db| h.local_writes(db, now)).unwrap();
+    }
+
+    /// The content state of the photo on record `key` of device `at`.
+    fn photo_state(&mut self, at: usize, key: &str) -> ContentState {
+        self.devices[at].db().attachments("items", key).unwrap()[0].content
+    }
+
+    /// Device `at` reads the photo on record `key`: the content, or the error's kind and
+    /// message.
+    fn read_photo(&mut self, at: usize, key: &str) -> Result<Vec<u8>, (ErrorKind, String)> {
+        let db = self.devices[at].db();
+        let mut reader = db
+            .read_attachment("items", key, "photo")
+            .map_err(|e| (e.kind(), e.to_string()))?;
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut out).map_err(|e| {
+            let inner = e
+                .into_inner()
+                .and_then(|e| e.downcast::<cairndb::Error>().ok())
+                .expect("a CairnDB error");
+            (inner.kind(), inner.to_string())
+        })?;
+        Ok(out)
+    }
+
+    /// Device `at` asks its host to start the transfers that wait, then the network runs
+    /// until nothing moves.
+    fn transfer(&mut self, at: usize) {
+        let now = self.now;
+        host!(self, at, |h, db| h.transfer(db, now)).unwrap();
+        self.turn();
+    }
+
+    /// As [`World::transfer`], but the request the host sends is never answered.
+    fn transfer_unanswered(&mut self, at: usize) -> BlobRequest {
+        let now = self.now;
+        host!(self, at, |h, db| h.transfer(db, now)).unwrap();
+        let request = self.devices[at]
+            .wire
+            .borrow_mut()
+            .blobs
+            .pop_front()
+            .unwrap();
+        assert!(matches!(request.blob, Blob::GetPart { .. }), "{request:?}");
+        request
+    }
+
+    /// Whether device `at` was told, since the last call, that `update` came; forgets it.
+    fn heard(&mut self, at: usize, update: &HostUpdate) -> bool {
+        let updates = &mut self.devices[at].updates;
+        let found = updates.iter().any(|u| u == update);
+        updates.retain(|u| u != update);
+        found
+    }
+}
+
+/// Two devices that sync, A holding a record without an attachment yet.
+fn two_devices() -> (World, usize, usize) {
+    let mut world = World::new(options());
+    let (a, b) = (world.add('A'), world.add('B'));
+    world.create(a);
+    world.settle();
+    world.pair(a, b, CodeKind::Scanned, false);
+    world.settle();
+    (world, a, b)
+}
+
+/// A puts a photo of more than one part; it uploads beside the record, and B, which syncs the
+/// record at once, downloads the content when a read asks for it, checked before it is read.
+#[test]
+fn attachment_content_uploads_and_downloads_between_two_devices() {
+    let (mut world, a, b) = two_devices();
+    let photo = content(1, 1_500_000);
+    world.put_photo(a, "k1", &photo);
+    assert_eq!(world.photo_state(a, "k1"), ContentState::Uploading);
+    world.settle();
+    assert_eq!(world.photo_state(a, "k1"), ContentState::Local);
+    // B holds the record and its attachment, not its content.
+    assert_eq!(world.photo_state(b, "k1"), ContentState::Remote);
+    let (kind, message) = world.read_photo(b, "k1").unwrap_err();
+    assert_eq!(kind, ErrorKind::AttachmentUnavailable);
+    assert!(message.contains("downloading"), "{message}");
+    world.transfer(b);
+    assert!(world.heard(
+        b,
+        &HostUpdate::AttachmentDownloaded {
+            attachments: photo_ref()
+        }
+    ));
+    assert_eq!(world.photo_state(b, "k1"), ContentState::Local);
+    assert_eq!(world.read_photo(b, "k1").unwrap(), photo);
+    // B may let its copy go: the relay holds it, and the next read downloads it again.
+    assert!(
+        world.devices[b]
+            .db()
+            .release_attachment("items", "k1", "photo")
+            .unwrap()
+    );
+    assert_eq!(world.photo_state(b, "k1"), ContentState::Remote);
+    assert!(world.read_photo(b, "k1").is_err());
+    world.transfer(b);
+    assert_eq!(world.read_photo(b, "k1").unwrap(), photo);
+}
+
+/// An upload cut off by the network goes on, after A restarts, from the bytes the relay
+/// holds; a download asked for before the content is uploaded finds it missing, and the next
+/// read finds it.
+#[test]
+fn an_upload_goes_on_after_a_restart_and_a_download_waits_for_it() {
+    let (mut world, a, b) = two_devices();
+    let photo = content(2, 2_500_000);
+    world.hostile = Hostile::Down;
+    world.put_photo(a, "k1", &photo);
+    world.settle();
+    // The record synced; the content did not.
+    assert_eq!(world.photo_state(a, "k1"), ContentState::Uploading);
+    assert!(world.read_photo(b, "k1").is_err());
+    world.hostile = Hostile::No;
+    world.transfer(b);
+    let (kind, message) = world.read_photo(b, "k1").unwrap_err();
+    assert_eq!(kind, ErrorKind::AttachmentUnavailable);
+    assert!(message.contains("notFound"), "{message}");
+    assert_eq!(
+        world.photo_state(b, "k1"),
+        ContentState::Unavailable(Unavailable::NotFound)
+    );
+    // Part of the upload, then the network fails again and A restarts.
+    let now = world.now;
+    host!(world, a, |h, db| h.sync_now(db, now)).unwrap();
+    let request = world.devices[a]
+        .wire
+        .borrow_mut()
+        .blobs
+        .pop_front()
+        .unwrap();
+    assert!(matches!(request.blob, Blob::Head), "{request:?}");
+    let id = request.id;
+    let answer = world.blob(request);
+    host!(world, a, |h, db| h.blob_answer(db, id, answer, now)).unwrap();
+    let request = world.devices[a]
+        .wire
+        .borrow_mut()
+        .blobs
+        .pop_front()
+        .unwrap();
+    assert!(
+        matches!(request.blob, Blob::PutPart { offset: 0, .. }),
+        "{request:?}"
+    );
+    let id = request.id;
+    let answer = world.blob(request);
+    assert_eq!(answer, BlobAnswer::Stored(1 << 20));
+    host!(world, a, |h, db| h.blob_answer(db, id, answer, now)).unwrap();
+    world.restart(a);
+    world.put_offsets.clear();
+    world.settle();
+    // After the restart A asked what the relay holds, and went on from there.
+    assert_eq!(world.put_offsets.first(), Some(&(1 << 20)));
+    assert_eq!(world.photo_state(a, "k1"), ContentState::Local);
+    world.transfer(b);
+    assert_eq!(world.read_photo(b, "k1").unwrap(), photo);
+}
+
+/// A store of the app's that gives wrong bytes, another size, a stream with a part missing,
+/// or more bytes than asked: the download is dropped and counts as missing, never as
+/// tampered, and a read once the store is right gets the content. Only another size raises
+/// no `addressMismatch`, since it may be another attachment's stream.
+#[test]
+fn a_hostile_store_never_makes_content_readable_or_tampered() {
+    let (mut world, a, b) = two_devices();
+    let photo = content(3, 1_500_000);
+    world.put_photo(a, "k1", &photo);
+    world.settle();
+    for hostile in [
+        Hostile::WrongBytes,
+        Hostile::WrongSize,
+        Hostile::MissingPart,
+        Hostile::TooMany,
+    ] {
+        world.hostile = hostile;
+        assert!(world.read_photo(b, "k1").is_err());
+        world.transfer(b);
+        // Another size may be another attachment's stream: the store is not blamed.
+        let blamed = world.heard(
+            b,
+            &HostUpdate::AttachmentNotDownloaded {
+                attachments: photo_ref(),
+                reason: ErrorCode::AddressMismatch,
+            },
+        );
+        assert_eq!(blamed, hostile != Hostile::WrongSize, "{hostile:?}");
+        assert_eq!(
+            world.photo_state(b, "k1"),
+            ContentState::Unavailable(Unavailable::NotFound),
+            "{hostile:?}"
+        );
+        let (kind, _) = world.read_photo(b, "k1").unwrap_err();
+        assert_eq!(kind, ErrorKind::AttachmentUnavailable, "{hostile:?}");
+    }
+    world.hostile = Hostile::No;
+    world.transfer(b);
+    assert_eq!(world.read_photo(b, "k1").unwrap(), photo);
+}
+
+/// A read while sync is stopped says `offline`; once sync runs it says `downloading`; a read
+/// waits for no upload, and the host's wake-up time never stays in the past.
+#[test]
+fn a_read_says_offline_while_sync_cannot_run_and_its_download_goes_before_an_upload() {
+    let (mut world, a, b) = two_devices();
+    let photo = content(4, 3_000);
+    world.put_photo(a, "k1", &photo);
+    world.settle();
+    // B stops: its read cannot be downloaded now.
+    let now = world.now;
+    host!(world, b, |h, db| h.stop(db, now)).unwrap();
+    let (_, message) = world.read_photo(b, "k1").unwrap_err();
+    assert!(message.contains("offline"), "{message}");
+    host!(world, b, |h, db| h.start(db, now)).unwrap();
+    world.settle();
+    assert_eq!(world.read_photo(b, "k1").unwrap(), photo);
+
+    // B starts a large upload; a read of A's other content goes first, between its parts.
+    let other = content(5, 2_000);
+    world.put_photo(a, "k2", &other);
+    world.settle();
+    let big = content(6, 3 << 20);
+    world.put_photo(b, "k3", &big);
+    world.turn();
+    let (_, message) = world.read_photo(b, "k2").unwrap_err();
+    assert!(message.contains("downloading"), "{message}");
+    world.transfer(b);
+    world.settle();
+    assert_eq!(world.read_photo(b, "k2").unwrap(), other);
+    assert_eq!(world.photo_state(b, "k3"), ContentState::Local);
+    let wakes = host!(world, b, |h, _db| Ok::<_, cairndb::Error>(h.wakes_at())).unwrap();
+    assert!(
+        wakes.is_none_or(|at| at > world.now),
+        "{wakes:?} {}",
+        world.now
+    );
+}
+
+/// A read says `offline` once a download could not reach the relay, and again
+/// `downloading` once the relay answers; a broken or resumed host makes reads say `offline`.
+#[test]
+fn a_read_says_offline_after_a_download_could_not_reach_the_relay() {
+    let (mut world, a, b) = two_devices();
+    let photo = content(7, 3_000);
+    world.put_photo(a, "k1", &photo);
+    world.settle();
+    world.hostile = Hostile::Down;
+    assert!(world.read_photo(b, "k1").is_err());
+    world.settle();
+    let (_, message) = world.read_photo(b, "k1").unwrap_err();
+    assert!(message.contains("offline"), "{message}");
+    world.hostile = Hostile::No;
+    world.transfer(b);
+    world.settle();
+    assert_eq!(world.read_photo(b, "k1").unwrap(), photo);
+    assert!(
+        world.devices[b]
+            .db()
+            .release_attachment("items", "k1", "photo")
+            .unwrap()
+    );
+    world.restart(b);
+    let (_, message) = world.read_photo(b, "k1").unwrap_err();
+    assert!(message.contains("offline"), "{message}");
+}
+
+/// A download begun, and never checked, for an attachment that names the same address with
+/// another length (as a device that writes a false length would cause) never makes an honest
+/// attachment tampered: not while the relay is down, not after a restart, and its download
+/// starts again at the honest length.
+#[test]
+fn an_unchecked_download_at_another_length_never_makes_an_attachment_tampered() {
+    let (mut world, a, b) = two_devices();
+    let photo = content(8, 5_000);
+    world.put_photo(a, "k1", &photo);
+    world.settle();
+    world.reopen(b, |dir| {
+        let conn = rusqlite::Connection::open(dir.join("db.cairn")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cairn_contents (address, length, stored, own, remote)
+             SELECT address, 1048630, 0, 0, 1 FROM cairn_attachments LIMIT 1",
+        )
+        .unwrap();
+    });
+    let now = world.now;
+    host!(world, b, |h, db| h.start(db, now)).unwrap();
+    world.hostile = Hostile::Down;
+    world.settle();
+    assert_ne!(
+        world.photo_state(b, "k1"),
+        ContentState::Unavailable(Unavailable::Tampered)
+    );
+    let (kind, message) = world.read_photo(b, "k1").unwrap_err();
+    assert_eq!(kind, ErrorKind::AttachmentUnavailable, "{message}");
+    world.settle();
+    world.restart(b);
+    assert_ne!(
+        world.photo_state(b, "k1"),
+        ContentState::Unavailable(Unavailable::Tampered)
+    );
+    world.hostile = Hostile::No;
+    world.settle();
+    assert!(world.read_photo(b, "k1").is_err());
+    world.transfer(b);
+    world.settle();
+    assert_eq!(world.read_photo(b, "k1").unwrap(), photo);
+}
+
+/// A relay whose `HEAD` says it holds more bytes than the blob's size is not asked again at
+/// once, so it cannot keep the device busy; a request never answered is forgotten after its
+/// deadline, reads say `offline` meanwhile, and a late answer is ignored.
+#[test]
+fn a_relay_that_answers_wrong_or_never_cannot_keep_transfers_busy_or_stuck() {
+    let (mut world, a, b) = two_devices();
+    let photo = content(9, 4_000);
+    world.hostile = Hostile::PastEnd;
+    world.put_photo(a, "k1", &photo);
+    world.settle();
+    // Past `retryLater`, A asks again, and waits again: a few `HEAD`s, not one per call.
+    for _ in 0..130 {
+        world.second();
+    }
+    world.settle();
+    assert!(world.past_end_size > 0);
+    assert!((1..=4).contains(&world.heads), "{}", world.heads);
+    // A `HEAD` past the blob's end is not believed: no part is sent after it.
+    assert_eq!(world.past_end_puts, 1);
+    assert_eq!(world.photo_state(a, "k1"), ContentState::Uploading);
+    world.hostile = Hostile::No;
+    world.settle();
+    assert_eq!(world.photo_state(a, "k1"), ContentState::Local);
+
+    // B's download request goes unanswered.
+    assert!(world.read_photo(b, "k1").is_err());
+    let late = world.transfer_unanswered(b);
+    let now = world.now + cairndb_deadline() + 1;
+    world.now = now;
+    host!(world, b, |h, db| h.tick(db, now)).unwrap();
+    let (_, message) = world.read_photo(b, "k1").unwrap_err();
+    assert!(message.contains("offline"), "{message}");
+    // The answer that comes after the deadline is ignored.
+    let id = late.id;
+    let answer = world.blob(late);
+    host!(world, b, |h, db| h.blob_answer(db, id, answer, now)).unwrap();
+    assert_ne!(world.photo_state(b, "k1"), ContentState::Local);
+    let (_, message) = world.read_photo(b, "k1").unwrap_err();
+    assert!(message.contains("offline"), "{message}");
+    let wakes = host!(world, b, |h, _db| Ok::<_, cairndb::Error>(h.wakes_at())).unwrap();
+    assert!(wakes.is_some_and(|at| at > now), "{wakes:?}");
+    world.transfer(b);
+    world.settle();
+    assert_eq!(world.read_photo(b, "k1").unwrap(), photo);
+}
+
+/// The host's deadline for a transfer's request, from `Transport::blob`'s docs.
+fn cairndb_deadline() -> u64 {
+    300_000
 }

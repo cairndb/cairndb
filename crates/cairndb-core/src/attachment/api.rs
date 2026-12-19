@@ -13,7 +13,7 @@ use crate::error::Result;
 use crate::value::Value;
 use crate::{Database, Transaction};
 
-pub use super::content::{MAX_PART_BYTES, StoredContent};
+pub use super::content::{Downloaded, MAX_PART_BYTES, StoredContent};
 pub use super::read::{AttachmentConflict, AttachmentInfo, AttachmentVersion};
 pub use super::stream_length::stream_length;
 pub use super::write::AttachmentChoice;
@@ -219,6 +219,148 @@ pub fn read(db: &Database, address: &[u8; 32], offset: u64, out: &mut Vec<u8>) -
 /// `storage` if SQLite fails.
 pub fn release(db: &Database, address: &[u8; 32]) -> Result<bool> {
     db.content_release(address)
+}
+
+/// Starts, or goes on with, downloading the stream at `address` of `length` bytes, and
+/// returns how many of its bytes, from the start, the device holds (`spec/sync.md` section
+/// 7.10). The stream counts as whole only once [`download_part`] has checked it against its
+/// address.
+///
+/// # Errors
+///
+/// `notFound` if no record shows content at `address`; `invalidValue` if the device store
+/// holds it at another length; `storage` if SQLite fails.
+pub fn download_begin(db: &Database, address: &[u8; 32], length: u64) -> Result<u64> {
+    db.content_download_begin(address, length)
+}
+
+/// Adds 1 byte to [`MAX_PART_BYTES`] downloaded at `offset`, where the bytes held end. The
+/// part that ends the stream checks the whole stream's SHA-256 against `address` first: on a
+/// mismatch every part is removed.
+///
+/// # Errors
+///
+/// `invalidValue` for a part of another size, or bytes that do not start where the bytes
+/// held end or go past the stream's length; `notFound` if no download of it was begun;
+/// `storage` if SQLite fails.
+pub fn download_part(
+    db: &Database,
+    address: &[u8; 32],
+    offset: u64,
+    bytes: &[u8],
+) -> Result<Downloaded> {
+    db.content_download_part(address, offset, bytes)
+}
+
+/// Removes what an unfinished download holds of the stream at `address`; does nothing to
+/// other content.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn download_drop(db: &Database, address: &[u8; 32]) -> Result<()> {
+    db.content_download_drop(address)
+}
+
+/// The addresses and stream lengths of the content to upload, oldest first: content this
+/// device prepared, that a committed write of a collection that syncs names, and that the
+/// remote store is not known to hold; at most `limit` of them.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn to_upload(db: &Database, limit: usize) -> Result<Vec<([u8; 32], u64)>> {
+    db.content_to_upload(limit)
+}
+
+/// The remote store holds the stream at `address` whole.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn uploaded(db: &Database, address: &[u8; 32]) -> Result<()> {
+    db.content_uploaded(address)
+}
+
+/// Asks sync to download the stream of `attachment` (`spec/sync.md` section 7.10): a read
+/// found its content is not on the device. Sync takes the request with [`take_wanted`].
+pub fn want_download(db: &Database, attachment: &AttachmentManifest) {
+    db.transfers
+        .borrow_mut()
+        .wanted
+        .insert(attachment.address, attachment.length);
+}
+
+/// The downloads reads asked for since the last call, by address with the stream's length.
+pub fn take_wanted(db: &Database) -> Vec<([u8; 32], u64)> {
+    std::mem::take(&mut db.transfers.borrow_mut().wanted)
+        .into_iter()
+        .collect()
+}
+
+/// The attachments records show with content at `address`, as (collection, key, attachment
+/// id): one lookup in the address index of `cairn_attachments`, for telling the app which
+/// attachments a transfer was about.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn shown_at(db: &Database, address: &[u8; 32]) -> Result<Vec<(String, String, String)>> {
+    db.content_shown_at(address)
+}
+
+/// Marks the stream at `address` of `length` bytes as missing from the remote store
+/// (`missing`), or found again: a download found the store does not hold it, holds it at
+/// another size, or holds wrong bytes. The mark is per length, since two attachments may
+/// name one address with two lengths, and only one can be right. It lasts until the
+/// database closes or a download of it ends.
+pub fn mark_missing(db: &Database, address: &[u8; 32], length: u64, missing: bool) {
+    let mut transfers = db.transfers.borrow_mut();
+    if missing {
+        transfers.missing.insert((*address, length));
+    } else {
+        transfers.missing.remove(&(*address, length));
+    }
+}
+
+/// Sets whether sync can download now (its host runs, has a session, and its last download
+/// reached the relay); while it cannot, a read of content not held fails with `offline`.
+pub fn set_reachable(db: &Database, reachable: bool) {
+    db.transfers.borrow_mut().reachable = reachable;
+}
+
+/// Whether sync can download now, as its host last said.
+#[must_use]
+pub fn is_reachable(db: &Database) -> bool {
+    db.transfers.borrow().reachable
+}
+
+/// Whether a download found the stream at `address` of `length` bytes missing from the
+/// remote store.
+#[must_use]
+pub fn is_missing(db: &Database, address: &[u8; 32], length: u64) -> bool {
+    db.transfers.borrow().missing.contains(&(*address, length))
+}
+
+/// Whether the database syncs: it has a sync id, so content not on the device may be in the
+/// remote store.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn syncs(db: &Database) -> Result<bool> {
+    super::content::syncs(db)
+}
+
+/// Whether the stream at `address` waits to be uploaded: the database syncs, this device
+/// prepared it, a committed write of a collection that syncs names it, and the remote store
+/// is not known to hold it.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn uploading(db: &Database, address: &[u8; 32]) -> Result<bool> {
+    Ok(super::content::syncs(db)? && db.content_uploading(address)?)
 }
 
 /// Marks `attachment` as not fitting the stream at its address, until the database closes.

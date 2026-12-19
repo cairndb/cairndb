@@ -659,3 +659,55 @@ fn a_device_list_cache_of_no_bytes_still_answers() {
     };
     assert_eq!(databases.len(), 1);
 }
+
+/// A blob not yet whole may be deleted by any current device, whoever started it: so a device
+/// whose content another device started with other bytes at the address can start it again
+/// (`spec/sync.md` section 7.10). Once whole, attachment content is not deleted this way.
+#[test]
+fn any_device_deletes_a_blob_not_yet_whole() {
+    let mut world = World::new();
+    let (a_token, b_token) = (world.token(A), world.token(B));
+    let now = world.now;
+    let content = vec![7u8; 100];
+    let address: [u8; 32] = Sha256::digest(&content).into();
+    let first = BlobUpload {
+        offset: 0,
+        size: 100,
+        bytes: &content[..40],
+        snapshot: false,
+    };
+    assert_eq!(
+        world
+            .relay
+            .put_blob(&a_token, None, &SYNC_ID, &address, first, now),
+        Ok(40)
+    );
+    assert_eq!(
+        world
+            .relay
+            .delete_blob(&b_token, None, &SYNC_ID, &address, now),
+        Ok(())
+    );
+    assert_eq!(
+        world
+            .relay
+            .blob_length(&b_token, None, &SYNC_ID, &address, now),
+        Ok(None)
+    );
+    let whole = BlobUpload {
+        offset: 0,
+        size: 100,
+        bytes: &content,
+        snapshot: false,
+    };
+    world
+        .relay
+        .put_blob(&b_token, None, &SYNC_ID, &address, whole, now)
+        .unwrap();
+    assert_eq!(
+        world
+            .relay
+            .delete_blob(&a_token, None, &SYNC_ID, &address, now),
+        Err(ErrorCode::Conflict)
+    );
+}

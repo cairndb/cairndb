@@ -6,7 +6,7 @@
 //! browser's WebSocket and `fetch` are.
 
 use cairndb_sync::device_list::SyncId;
-use cairndb_sync::protocol::SessionToken;
+use cairndb_sync::protocol::{ErrorCode, SessionToken};
 
 /// Moves the host's bytes. It holds no state the host needs: the host tells it what to do and
 /// learns the outcome from the app.
@@ -25,6 +25,9 @@ pub trait Transport {
 
     /// Starts a blob request (`/v1/blobs/...`). The app answers with
     /// [`SyncHost::blob_answer`](super::SyncHost::blob_answer), giving the request's `id`.
+    /// It should time the request out and answer [`BlobAnswer::Failed`] before five minutes
+    /// pass: an attachment transfer's request with no answer by then is forgotten, and a
+    /// late answer is ignored.
     fn blob(&mut self, request: BlobRequest);
 }
 
@@ -72,8 +75,36 @@ pub enum Blob {
         /// Its size.
         size: u64,
     },
-    /// Delete it (`DELETE`): snapshot content this device uploaded and will not put.
+    /// Delete it (`DELETE`): snapshot content this device uploaded and will not put, or an
+    /// attachment's blob that another device started with other bytes. Answer
+    /// [`BlobAnswer::Done`] (200, or 404: none to delete), [`BlobAnswer::Marked`] (202) or
+    /// [`BlobAnswer::Refused`].
     Delete,
+    /// Ask how many bytes of the blob the relay stores, and its size (`HEAD`). Answer
+    /// [`BlobAnswer::Length`], or [`BlobAnswer::Refused`] with `blobNotFound` for a 404.
+    Head,
+    /// Upload part of an attachment's stream: `bytes` from `offset` of a blob of `size` bytes
+    /// (`PUT` with `Content-Range: bytes {offset}-{last}/{size}`). Answer
+    /// [`BlobAnswer::Stored`] with the bytes the relay holds after it (from `HEAD` after a
+    /// 202), or [`BlobAnswer::Refused`].
+    PutPart {
+        /// Where the bytes start in the blob.
+        offset: u64,
+        /// The blob's size.
+        size: u64,
+        /// The bytes: at most 1 MiB.
+        bytes: Vec<u8>,
+    },
+    /// Download at most `length` bytes of the blob from `offset` (`GET` with
+    /// `Range: bytes={offset}-{offset + length - 1}`). Answer [`BlobAnswer::Part`] with the
+    /// bytes the relay sent and the blob's size from `Content-Range`, or
+    /// [`BlobAnswer::Refused`]. Read at most `length` bytes, whatever the relay sends.
+    GetPart {
+        /// Where the bytes start.
+        offset: u64,
+        /// The most bytes to read: at most 1 MiB.
+        length: u64,
+    },
 }
 
 impl std::fmt::Debug for Blob {
@@ -84,6 +115,13 @@ impl std::fmt::Debug for Blob {
             }
             Self::Get { size } => write!(f, "Get({size} bytes)"),
             Self::Delete => f.write_str("Delete"),
+            Self::Head => f.write_str("Head"),
+            Self::PutPart {
+                offset,
+                size,
+                bytes,
+            } => write!(f, "PutPart({} bytes at {offset} of {size})", bytes.len()),
+            Self::GetPart { offset, length } => write!(f, "GetPart({length} bytes at {offset})"),
         }
     }
 }
@@ -97,6 +135,26 @@ pub enum BlobAnswer {
     Bytes(Vec<u8>),
     /// The request failed: the network, or the relay refused it. Sync tries again later.
     Failed,
+    /// `Head`: the bytes the relay stores of the blob, from the start, and its size.
+    Length {
+        /// The bytes stored.
+        stored: u64,
+        /// The blob's size.
+        size: u64,
+    },
+    /// `PutPart`: the bytes the relay stores of the blob, from the start.
+    Stored(u64),
+    /// `GetPart`: the bytes the relay sent, and the blob's size.
+    Part {
+        /// The bytes, at most as many as asked for.
+        bytes: Vec<u8>,
+        /// The blob's size, from `Content-Range`.
+        size: u64,
+    },
+    /// `Delete`: the relay marked the blob, to delete it after its grace period (202).
+    Marked,
+    /// The relay refused the request with this error (`spec/sync.md` section 4.1).
+    Refused(ErrorCode),
 }
 
 impl std::fmt::Debug for BlobAnswer {
@@ -105,6 +163,11 @@ impl std::fmt::Debug for BlobAnswer {
             Self::Done => f.write_str("Done"),
             Self::Bytes(bytes) => write!(f, "Bytes({})", bytes.len()),
             Self::Failed => f.write_str("Failed"),
+            Self::Length { stored, size } => write!(f, "Length({stored} of {size})"),
+            Self::Stored(stored) => write!(f, "Stored({stored})"),
+            Self::Part { bytes, size } => write!(f, "Part({} bytes of {size})", bytes.len()),
+            Self::Marked => f.write_str("Marked"),
+            Self::Refused(code) => write!(f, "Refused({code:?})"),
         }
     }
 }

@@ -22,6 +22,8 @@ mod read;
 mod stream_length;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "attachments")]
+pub(crate) mod transfers;
 #[cfg_attr(
     not(feature = "attachments"),
     allow(dead_code, reason = "only the add-on's calls use it")

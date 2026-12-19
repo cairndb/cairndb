@@ -77,7 +77,7 @@ pub enum ErrorKind {
     /// (`spec/encryption.md` section 10). Every later read of it fails the same way.
     Tampered,
     /// An attachment's content is not on the device and cannot be had; the message gives the
-    /// reason: `notFound`, `noStore` or `offline` (`spec/data-model.md` section 4.1).
+    /// reason: `downloading`, `notFound`, `noStore` or `offline` (`spec/data-model.md` section 4.1).
     AttachmentUnavailable,
 }
 
@@ -236,7 +236,7 @@ impl ErrorKind {
                 "The content does not match the attachment: it was damaged or changed on this device, or the device that put it made it wrong. Put the attachment again from a good copy."
             }
             Self::AttachmentUnavailable => {
-                "With `noStore`, read it on the device that put it, or put it again from there; with `notFound`, put it again from a good copy; with `offline`, try again once the store can be reached."
+                "With `downloading`, read it again once sync has downloaded it; with `noStore`, read it on the device that put it, or put it again from there; with `notFound`, put it again from a good copy, or read it again later if the device that put it has not uploaded it yet; with `offline`, start sync if it is stopped, and read again once the store can be reached."
             }
         }
     }

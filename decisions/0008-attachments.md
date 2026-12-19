@@ -69,3 +69,9 @@ The rest of the decision stands.
 - **Status of this amendment:** accepted 2026-12-18. It changes where the add-on's code lives, not what it does.
 
 The attachments add-on is the facade's `attachments` module, behind its `attachments` feature, as encryption at rest is ([ADR 0011](0011-encryption.md)), not a crate of its own. It needs only the core's device store and the cryptography crate's stream cipher; a crate of its own would hold the same code behind one more boundary, and the facade, which apps depend on, would re-export it whole. The core keeps the device store and what is in use, never decrypting content; the module seals and opens it, and its calls take and give only what the app may see.
+
+### 2026-12-19: attachment transfers in the sync host
+
+Attachment content moves between devices through the relay's blob requests, which the sync host sends through its `Transport`. The rules of those transfers (`HEAD` before an upload, a blob of other bytes deleted once and sent again, what each relay error means, when a transfer waits `retryLater`, one part of at most 1 MiB per request) are in the host's `attachments` module, not in the sync crate's state machine. Every step reads or writes the device store, which only the host reaches, and none changes the protocol's state: batches never wait for transfers, nor transfers for batches. The machine still owns the session whose token the requests carry. Moving them into the machine would need new actions for each step, for no change in behaviour. A later change may do so if a binding needs them without the facade. The app's own remote store (decision 3, amended) is not built yet: until it is, the relay is the only remote store, and these rules are written for its blob requests.
+
+- **Status of this amendment:** accepted 2026-12-19. It changes where the transfer rules live, not what they do.
