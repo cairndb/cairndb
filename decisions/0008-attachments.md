@@ -63,3 +63,9 @@ Decision 4 left the merging, encryption, sync, limits and store interface of att
 Considered and not chosen: deleting attachment content at the relay as soon as a current device asks (simpler, but a thief or a device about to be removed could destroy every attachment before its removal lands, with no signed trace); uploading content before the batch that names it (simpler for receivers, but one large file would hold back every later write of its device); content in files beside the database (better for very large files, but a second place to keep consistent, copy, encrypt and delete, and a new file interface on the web); a fixed `lastWins` rule (no conflicts to show, but a photo replaced on two devices would silently lose one); deleting remote content by its uploader only (an uploader that is gone would leave content for ever).
 
 The rest of the decision stands.
+
+### 2026-12-18: the add-on is a module of the facade
+
+- **Status of this amendment:** accepted 2026-12-18. It changes where the add-on's code lives, not what it does.
+
+The attachments add-on is the facade's `attachments` module, behind its `attachments` feature, as encryption at rest is ([ADR 0011](0011-encryption.md)), not a crate of its own. It needs only the core's device store and the cryptography crate's stream cipher; a crate of its own would hold the same code behind one more boundary, and the facade, which apps depend on, would re-export it whole. The core keeps the device store and what is in use, never decrypting content; the module seals and opens it, and its calls take and give only what the app may see.

@@ -11,6 +11,13 @@ pub mod api;
     not(feature = "attachments"),
     allow(dead_code, reason = "only the add-on's calls use it")
 )]
+mod content;
+#[cfg(test)]
+mod content_tests;
+#[cfg_attr(
+    not(feature = "attachments"),
+    allow(dead_code, reason = "only the add-on's calls use it")
+)]
 mod read;
 mod stream_length;
 #[cfg(test)]
@@ -25,7 +32,10 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
+pub(crate) use content::{address_of, left_use, named_out_of_use};
 pub(crate) use read::any_conflict;
+#[cfg(feature = "attachments")]
+pub(crate) use read::info;
 pub(crate) use stream_length::length_allowed;
 
 use crate::encoding::cbor::{Encoder, Item};

@@ -4,10 +4,12 @@
 //! This crate is the public facade: it re-exports the core's API and adds a platform for
 //! native programs, [`SystemPlatform`]. Queries run once ([`Database::find`]) or live
 //! ([`Database::subscribe`]). With the `sync` feature, the `sync` module syncs a database with
-//! other devices through a relay. With the `raw-entries` feature, `Database::entries_since` and
-//! `Database::apply` exchange change log entries between databases directly, for tests; their
-//! entries hold attachment keys, which no call an app is meant to use gives. The `sync` feature
-//! turns them on for its host: they are not for apps then either. They are **unstable**, as are [`Database::version_vector`],
+//! other devices through a relay. With the `attachments` feature, the `attachments` module
+//! keeps files with records. With the `raw-entries` feature,
+//! `Database::entries_since` and `Database::apply` exchange change log entries between
+//! databases directly, for tests; their entries hold attachment keys, which no call an app is
+//! meant to use gives. The `sync` feature turns them on for its host: they are not for apps
+//! then either. They are **unstable**, as are [`Database::version_vector`],
 //! [`Database::check_derived_tables`] and [`Database::explain`]: each may change or go in any
 //! version, without notice.
 //!
@@ -57,6 +59,8 @@ mod system;
 #[cfg(not(target_family = "wasm"))]
 pub use system::SystemPlatform;
 
+#[cfg(feature = "attachments")]
+pub mod attachments;
 #[cfg(feature = "encryption")]
 pub mod encryption;
 #[cfg(feature = "sync")]

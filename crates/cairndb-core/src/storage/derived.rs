@@ -8,7 +8,7 @@
 //! result.
 
 use crate::migrate::Reuse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, params, params_from_iter};
@@ -217,6 +217,73 @@ fn held(db: &Database, view: &View<'_>, key: &str) -> Result<Derived> {
     })
 }
 
+/// Writes a record's `cairn_attachments` rows: those it gains, then those it loses, so that an
+/// address a row keeps never looks out of use. The addresses of the rows it loses and gains go
+/// to the device store's accounting of what is in use (`spec/storage.md` section 15.2).
+fn write_attachments(
+    db: &Database,
+    view: &View<'_>,
+    key: &str,
+    rows: &[AttachmentRow],
+) -> Result<()> {
+    let mut statement = db.conn.prepare_cached(
+        "SELECT a.id, a.role, a.dev, a.number, c.value FROM cairn_attachments a
+         LEFT JOIN cairn_attachment_changes c
+           ON c.dev = a.dev AND c.number = a.number AND c.id = a.id
+         WHERE a.collection = ?1 AND a.key = ?2",
+    )?;
+    let old = statement
+        .query_map(params![view.id, key], |r| {
+            Ok((
+                AttachmentRow {
+                    id: r.get(0)?,
+                    role: r.get(1)?,
+                    dev: r.get(2)?,
+                    number: r.get(3)?,
+                },
+                r.get::<_, Option<Vec<u8>>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    if old.is_empty() && rows.is_empty() {
+        return Ok(());
+    }
+    let mut came = BTreeSet::new();
+    let mut insert = db.conn.prepare_cached(
+        "INSERT INTO cairn_attachments (collection, key, id, role, dev, number)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut value = db.conn.prepare_cached(
+        "SELECT value FROM cairn_attachment_changes WHERE dev = ?1 AND number = ?2 AND id = ?3",
+    )?;
+    for a in rows {
+        if old.contains_key(a) {
+            continue;
+        }
+        insert.execute(params![view.id, key, a.id, a.role, a.dev, a.number])?;
+        let bytes: Vec<u8> = value.query_row(params![a.dev, a.number, a.id], |r| r.get(0))?;
+        came.extend(crate::attachment::address_of(&bytes)?);
+    }
+    let new: BTreeSet<&AttachmentRow> = rows.iter().collect();
+    let mut gone = BTreeSet::new();
+    let mut delete = db.conn.prepare_cached(
+        "DELETE FROM cairn_attachments
+         WHERE collection = ?1 AND key = ?2 AND id = ?3 AND role = ?4 AND dev = ?5 AND number = ?6",
+    )?;
+    for (a, bytes) in &old {
+        if new.contains(a) {
+            continue;
+        }
+        delete.execute(params![view.id, key, a.id, a.role, a.dev, a.number])?;
+        // A row whose change moved to another write names no value here; the row that
+        // takes its place names the same address.
+        if let Some(bytes) = bytes {
+            gone.extend(crate::attachment::address_of(bytes)?);
+        }
+    }
+    crate::attachment::left_use(db, &gone, &came, view.def.local)
+}
+
 /// Writes a record's derived rows: counter totals, conflicts, delete conflicts, then the record
 /// row (`spec/storage.md` section 9.3, step 5). A row that exists is updated in place, so the
 /// columns of removed fields keep their last values.
@@ -259,16 +326,7 @@ pub(crate) fn write(db: &Database, view: &View<'_>, key: &str, derived: &Derived
     for (dev, number) in &derived.delete_conflicts {
         insert_delete.execute(params![view.id, key, dev, number])?;
     }
-    db.conn
-        .prepare_cached("DELETE FROM cairn_attachments WHERE collection = ?1 AND key = ?2")?
-        .execute(params![view.id, key])?;
-    let mut insert_attachment = db.conn.prepare_cached(
-        "INSERT INTO cairn_attachments (collection, key, id, role, dev, number)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )?;
-    for a in &derived.attachments {
-        insert_attachment.execute(params![view.id, key, a.id, a.role, a.dev, a.number])?;
-    }
+    write_attachments(db, view, key, &derived.attachments)?;
     crate::migrate::write_rows(db, view, key, derived)?;
     let Some(columns) = &derived.row else {
         db.conn

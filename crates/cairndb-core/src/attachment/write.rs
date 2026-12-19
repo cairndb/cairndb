@@ -4,6 +4,7 @@
 //! The core takes a put's attachment as the attachments add-on prepared it, with its key,
 //! address and stream length; the add-on keeps those from the app.
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
 use super::read::rows;
@@ -30,7 +31,7 @@ pub enum AttachmentChoice<'a> {
 }
 
 /// The collection's attachment settings, or `invalidValue` if it does not turn attachments on.
-fn settings<'v>(view: &'v View<'_>) -> Result<&'v AttachmentSettings> {
+pub(crate) fn settings<'v>(view: &'v View<'_>) -> Result<&'v AttachmentSettings> {
     view.def.attachments.as_ref().map_or_else(
         || {
             err(
@@ -42,23 +43,34 @@ fn settings<'v>(view: &'v View<'_>) -> Result<&'v AttachmentSettings> {
     )
 }
 
-/// Checks an attachment this device puts, against its collection's settings.
-fn check_put(settings: &AttachmentSettings, manifest: &AttachmentManifest) -> Result<()> {
-    if !media_type_fits(&manifest.media_type) {
+/// Checks the media type and size of content this device prepares or puts, against its
+/// collection's settings.
+pub(crate) fn check_content(
+    settings: &AttachmentSettings,
+    media_type: &str,
+    size: u64,
+) -> Result<()> {
+    if !media_type_fits(media_type) {
         return err(
             ErrorKind::InvalidValue,
             "a media type is 3 to 255 characters from U+0020 to U+007E, with a `/`",
         );
     }
-    if manifest.size > settings.max_size {
+    if size > settings.max_size {
         return err(
             ErrorKind::InvalidValue,
             format!(
-                "an attachment of {} bytes is larger than the collection's maxSize ({} bytes)",
-                manifest.size, settings.max_size
+                "an attachment of {size} bytes is larger than the collection's maxSize ({} bytes)",
+                settings.max_size
             ),
         );
     }
+    Ok(())
+}
+
+/// Checks an attachment this device puts, against its collection's settings.
+fn check_put(settings: &AttachmentSettings, manifest: &AttachmentManifest) -> Result<()> {
+    check_content(settings, &manifest.media_type, manifest.size)?;
     if !length_allowed(manifest.size, manifest.length) {
         return err(
             ErrorKind::InvalidValue,
@@ -76,21 +88,21 @@ impl Transaction<'_> {
     ///
     /// As [`Transaction::insert`], and `invalidValue` if the collection does not turn
     /// attachments on, or an id or attachment does not fit (`spec/data-model.md` section 4.1).
-    pub(crate) fn insert_with_attachments(
+    pub(crate) fn insert_with_attachments<M: Borrow<AttachmentManifest>>(
         &mut self,
         collection: &str,
         record: &BTreeMap<String, Value>,
-        attachments: &BTreeMap<String, AttachmentManifest>,
+        attachments: &BTreeMap<String, M>,
     ) -> Result<String> {
         let result = self.insert_with_attachments_unguarded(collection, record, attachments);
         self.guard(result)
     }
 
-    fn insert_with_attachments_unguarded(
+    fn insert_with_attachments_unguarded<M: Borrow<AttachmentManifest>>(
         &mut self,
         collection: &str,
         record: &BTreeMap<String, Value>,
-        attachments: &BTreeMap<String, AttachmentManifest>,
+        attachments: &BTreeMap<String, M>,
     ) -> Result<String> {
         let view = self.db.view(collection)?;
         let changes = if attachments.is_empty() {
@@ -99,6 +111,7 @@ impl Transaction<'_> {
             let settings = settings(&view)?;
             let mut changes = Vec::with_capacity(attachments.len());
             for (id, manifest) in attachments {
+                let manifest = manifest.borrow();
                 check_id(id)?;
                 check_put(settings, manifest)?;
                 changes.push(AttachmentChange {

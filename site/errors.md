@@ -152,6 +152,22 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 **Fix:** Read the record's conflicts again: another write may have resolved this one.
 
+## Attachments
+
+An **attachment** is a file, such as a photo, kept with a record. For now only the Rust crate's `attachments` feature has attachments; they are **planned** for JavaScript, and so is moving their content between devices (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
+
+### Tampered
+
+`tampered` (`TamperedError`). An attachment's content does not match the attachment: it was damaged or changed on this device, or the device that put the attachment made it wrong. CairnDB does not say which. A read fails before it gives the end of the content, and every later read of that attachment fails the same way until the database is opened again.
+
+**Fix:** The content does not match the attachment: it was damaged or changed on this device, or the device that put it made it wrong. Put the attachment again from a good copy.
+
+### Attachment unavailable
+
+`attachmentUnavailable` (`AttachmentUnavailableError`). An attachment's content is not on this device and cannot be had. The message starts with the reason: `noStore` (the content is on another device only, and the database keeps content on each device only), `notFound` (bytes of it are missing from this device's store), or `offline` (the store could not be reached; planned, with moving content between devices).
+
+**Fix:** With `noStore`, read it on the device that put it, or put it again from there; with `notFound`, put it again from a good copy; with `offline`, try again once the store can be reached.
+
 ## Queries
 
 ### Invalid query

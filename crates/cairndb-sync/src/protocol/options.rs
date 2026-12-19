@@ -2,7 +2,7 @@
 //! trade-off is an option; the safety floors (sealing, signing, every check on receipt, the
 //! order of sending, the longest retry time a relay may set) are not.
 
-use cairndb_crypto::DEFAULT_PADDING_MINIMUM;
+use cairndb_crypto::{DEFAULT_PADDING_MINIMUM, padding_minimum_allowed};
 
 use crate::batch::{GatherOptions, MAX_TRANSACTION_BYTES, MIN_BATCH_BYTES};
 use crate::error::Error;
@@ -250,8 +250,7 @@ impl SyncOptions {
             ),
             (
                 "paddingMinimum",
-                self.padding_minimum.is_power_of_two()
-                    && (4_096..=1_048_576).contains(&self.padding_minimum),
+                padding_minimum_allowed(self.padding_minimum),
             ),
             (
                 "waitingBatchAge",

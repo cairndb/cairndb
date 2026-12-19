@@ -31,7 +31,9 @@ export type ErrorCode =
   | "unsupportedSuite"
   | "databaseNotEmpty"
   | "deviceRemoved"
-  | "pairingFailed";
+  | "pairingFailed"
+  | "tampered"
+  | "attachmentUnavailable";
 
 /** The hint of each error, as the core gives it. */
 export const hints: Record<ErrorCode, string> = {
@@ -78,6 +80,10 @@ export const hints: Record<ErrorCode, string> = {
   deviceRemoved:
     "This device was removed from the database: reset with the recovery words to keep it, or pair it again with a new, empty database.",
   pairingFailed: "Start the pairing again with a new code; the message says why this one failed.",
+  tampered:
+    "The content does not match the attachment: it was damaged or changed on this device, or the device that put it made it wrong. Put the attachment again from a good copy.",
+  attachmentUnavailable:
+    "With `noStore`, read it on the device that put it, or put it again from there; with `notFound`, put it again from a good copy; with `offline`, try again once the store can be reached.",
 };
 
 /** The section of each error on the documentation's error page. */
@@ -109,4 +115,6 @@ export const docsAnchors: Record<ErrorCode, string> = {
   databaseNotEmpty: "errors#database-not-empty",
   deviceRemoved: "errors#device-removed",
   pairingFailed: "errors#pairing-failed",
+  tampered: "errors#tampered",
+  attachmentUnavailable: "errors#attachment-unavailable",
 };

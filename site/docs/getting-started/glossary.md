@@ -10,6 +10,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **App token.** Your app's own sign-in token, which CairnDB passes to a relay for an access check its operator adds, without reading it. See [Sync](../sync.md#add-your-own-sign-in).
 
+**Attachment.** A file, such as a photo, kept with a record under an id of its own; the record holds its media type, size and hash, and its content is kept apart from it. Planned for JavaScript (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)); see [Errors](../generated/errors.md#attachments).
+
 **Base.** The value a field had before two devices changed it at the same time.
 
 **Change.** One thing a device does to the data: an insert, an update, a delete, an addition to a counter or a set, or resolving a conflict.

@@ -75,8 +75,8 @@ impl StreamSize {
 
 /// Seals content of a size known in advance as a stream (section 10, steps 1 to 5), a chunk
 /// at a time: [`StreamSealer::header`] first, then what [`StreamSealer::update`] and
-/// [`StreamSealer::finish`] give, in order. It holds at most one chunk of plaintext, wiped when
-/// it is sealed or the sealer is dropped.
+/// [`StreamSealer::finish`] (or each [`StreamSealer::finish_chunk`]) give, in order. It holds
+/// at most one chunk of plaintext, wiped when it is sealed or the sealer is dropped.
 pub struct StreamSealer {
     cipher: XChaCha20Poly1305,
     header: [u8; STREAM_HEADER_LENGTH],
@@ -141,7 +141,7 @@ impl StreamSealer {
     }
 
     /// Takes the next bytes of the content, and appends to `out` the chunks they fill, sealed.
-    /// The last chunk is sealed by [`StreamSealer::finish`].
+    /// The last chunk is sealed by [`StreamSealer::finish`] or [`StreamSealer::finish_chunk`].
     ///
     /// # Errors
     ///
@@ -161,7 +161,20 @@ impl StreamSealer {
     }
 
     /// Ends the stream: appends the padding's zeros and the chunks left, sealed, the last marked
-    /// as such.
+    /// as such. The padding can be many chunks (up to 1 MiB, more for large content): a caller
+    /// that writes the stream out as it goes calls [`StreamSealer::finish_chunk`] instead.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ContentSize`], with nothing appended, for less content than the size given.
+    pub fn finish(mut self, out: &mut Vec<u8>) -> Result<(), Error> {
+        while !self.finish_chunk(out)? {}
+        Ok(())
+    }
+
+    /// Ends the stream one chunk at a time: appends to `out` the next chunk of the padding's
+    /// zeros, sealed, and returns whether that was the last chunk. Once it was, it appends
+    /// nothing and returns `true`.
     ///
     /// # Errors
     ///
@@ -170,23 +183,27 @@ impl StreamSealer {
     /// # Panics
     ///
     /// Never: what it converts is at most a chunk.
-    pub fn finish(mut self, out: &mut Vec<u8>) -> Result<(), Error> {
+    pub fn finish_chunk(&mut self, out: &mut Vec<u8>) -> Result<bool, Error> {
         if self.content_left != 0 {
             return Err(Error::ContentSize);
         }
-        while self.padding > 0 {
-            let room = (STREAM_CHUNK_LENGTH - self.buffer.len()) as u64;
-            let take = usize::try_from(self.padding.min(room)).expect("at most a chunk");
-            let filled = self.buffer.len() + take;
-            self.buffer.resize(filled, 0);
-            self.padding -= take as u64;
-            self.seal_if_full(out);
+        if self.index == self.chunks {
+            return Ok(true);
         }
-        if !self.buffer.is_empty() {
+        let room = (STREAM_CHUNK_LENGTH - self.buffer.len()) as u64;
+        let take = usize::try_from(self.padding.min(room)).expect("at most a chunk");
+        let filled = self.buffer.len() + take;
+        self.buffer.resize(filled, 0);
+        self.padding -= take as u64;
+        if self.buffer.len() == STREAM_CHUNK_LENGTH && self.index + 1 < self.chunks {
             self.seal(out);
+            return Ok(false);
         }
-        debug_assert_eq!(self.index, self.chunks);
-        Ok(())
+        // The buffer holds the rest of the padding, so this is the last chunk.
+        debug_assert_eq!(self.padding, 0);
+        debug_assert_eq!(self.index + 1, self.chunks);
+        self.seal(out);
+        Ok(true)
     }
 
     /// Seals the buffer if it holds a whole chunk that is not the last.

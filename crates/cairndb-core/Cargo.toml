@@ -22,8 +22,8 @@ sync = ["raw-entries"]
 raw-entries = []
 # Schemas that turn attachments on (`spec/data-model.md` section 4.1). Without it such a schema
 # is refused with `notSupported`; the log keeps and merges attachment changes either way. It
-# also builds the `attachments` module, the calls the attachments add-on builds on. The facade
-# has no such feature yet: the add-on will turn it on.
+# also builds the `attachments` module, the calls the attachments add-on builds on. The
+# facade's `attachments` feature turns it on.
 attachments = []
 
 [dependencies]

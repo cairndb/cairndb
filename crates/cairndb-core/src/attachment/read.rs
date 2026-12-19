@@ -36,6 +36,9 @@ pub struct AttachmentConflict {
     /// The competing versions, one per distinct value, in write order, latest last. The record
     /// shows the latest.
     pub versions: Vec<AttachmentVersion>,
+    /// The attachment the record shows meanwhile: the latest version's; `None` when that is a
+    /// removal (`spec/merge-rules.md` section 5.7).
+    pub provisional: Option<AttachmentInfo>,
 }
 
 /// One version of an attachment conflict.
@@ -104,7 +107,7 @@ fn corrupt(what: &str) -> Error {
     Error::new(ErrorKind::Storage, format!("the change log holds {what}"))
 }
 
-fn info(id: &str, manifest: &AttachmentManifest) -> AttachmentInfo {
+pub(crate) fn info(id: &str, manifest: &AttachmentManifest) -> AttachmentInfo {
     AttachmentInfo {
         id: id.to_owned(),
         media_type: manifest.media_type.clone(),
@@ -261,7 +264,7 @@ impl Database {
                 }
             }
             versions.reverse();
-            let versions = versions
+            let versions: Vec<AttachmentVersion> = versions
                 .into_iter()
                 .map(|v| AttachmentVersion {
                     value: v.value.as_ref().map(|m| info(&id, m)),
@@ -276,7 +279,15 @@ impl Database {
                 .as_ref()
                 .and_then(|b| b.value.as_ref())
                 .map(|m| info(&id, m));
-            out.insert(id, AttachmentConflict { base, versions });
+            let provisional = versions.last().and_then(|v| v.value.clone());
+            out.insert(
+                id,
+                AttachmentConflict {
+                    base,
+                    versions,
+                    provisional,
+                },
+            );
         }
         Ok(out)
     }

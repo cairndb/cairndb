@@ -11,7 +11,7 @@ Architecture decision records: one decision per file, numbered. A proposed decis
 | [0005](0005-field-merge-rules.md) | Merge rules per field; keep both values by default | accepted |
 | [0006](0006-records-and-queries-foundation.md) | Our own engine on SQLite: a change log plus tables | accepted; amended 2026-12-10: history removal replaced by [0009](0009-format-1-keeps-the-whole-log.md); amended 2026-12-16: a database in memory may run in the page; amendment proposed 2026-12-16: the engine's host and platform in JavaScript |
 | [0007](0007-keys-counters-history-rule-changes.md) | Keys, counters, history and changing a merge rule | accepted; amended 2026-12-10: history removal replaced by [0009](0009-format-1-keeps-the-whole-log.md), `set` bound to storage |
-| [0008](0008-attachments.md) | Attachments: files belong to records, in an optional add-on | accepted; amended 2026-12-18: what decision 4 left to phase 2 |
+| [0008](0008-attachments.md) | Attachments: files belong to records, in an optional add-on | accepted; amended 2026-12-18: what decision 4 left to phase 2; the add-on is a module of the facade |
 | [0009](0009-format-1-keeps-the-whole-log.md) | Format 1 keeps the whole change log; history settings only hide entries | accepted; amended 2026-12-10: when entries become removable, by [0012](0012-sync-protocol.md) |
 | [0010](0010-migrations-translate-writes.md) | Migrations translate old writes on read; they never write | accepted |
 | [0011](0011-encryption.md) | Encryption: on the wire, at rest, keys and algorithms | accepted; amended 2026-12-10: no paid outside review planned for now; the crates for signatures, grants, passphrases and words |

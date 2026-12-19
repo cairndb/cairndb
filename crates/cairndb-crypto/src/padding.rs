@@ -3,6 +3,13 @@
 /// The default padding minimum, in bytes. An app may raise it (option `paddingMinimum`).
 pub const DEFAULT_PADDING_MINIMUM: u64 = 4096;
 
+/// Whether an app's padding minimum is allowed (`spec/encryption.md` section 11): a power of
+/// two from 4,096 to 1,048,576 bytes.
+#[must_use]
+pub fn padding_minimum_allowed(minimum: u64) -> bool {
+    minimum.is_power_of_two() && (4_096..=1 << 20).contains(&minimum)
+}
+
 /// The Padmé length of `length`: `length` rounded up so that its size shows less, by at most
 /// about 12 %. For 0 and 1 it is `length` itself. `None` when the result does not fit in a
 /// `u64` (only for lengths within 2^57 of `u64::MAX`).

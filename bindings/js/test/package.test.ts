@@ -12,6 +12,7 @@ import { wasmMissing } from "./wasm-available.ts";
 
 /** The values `cairndb` exports, on every platform. */
 const API = [
+  "AttachmentUnavailableError",
   "CairnDBError",
   "Collection",
   "CounterOverflowError",
@@ -44,6 +45,7 @@ const API = [
   "SchemaTooOldError",
   "StorageError",
   "StorageFullError",
+  "TamperedError",
   "UnsupportedSuiteError",
   "VERSION",
   "WriteIdReusedError",

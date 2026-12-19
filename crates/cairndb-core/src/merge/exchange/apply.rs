@@ -586,6 +586,15 @@ impl Database {
                 derived::recompute(self, std::iter::once((collection, key.to_owned())))?;
             }
         }
+        // A put no record shows once the transaction is in, such as one a later write of it
+        // removed, never came into use: its address is out of use from the start.
+        let named = received
+            .writes
+            .iter()
+            .flat_map(|w| &w.attachments)
+            .map(|a| crate::attachment::address_of(&a.value))
+            .collect::<Result<Vec<_>>>()?;
+        crate::attachment::named_out_of_use(self, named.into_iter().flatten())?;
         savepoint.release()?;
         self.clock = clock;
         Ok(touched)

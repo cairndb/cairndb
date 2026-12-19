@@ -92,6 +92,10 @@ export class DatabaseNotEmptyError extends CairnDBError {}
 export class DeviceRemovedError extends CairnDBError {}
 /** A pairing did not finish; the message says why. */
 export class PairingFailedError extends CairnDBError {}
+/** An attachment's content does not fit the attachment; every later read of it fails too. */
+export class TamperedError extends CairnDBError {}
+/** An attachment's content is not on the device and cannot be had; the message says why. */
+export class AttachmentUnavailableError extends CairnDBError {}
 
 const classes: Record<ErrorCode, new (code: ErrorCode, message: string) => CairnDBError> = {
   formatTooNew: FormatTooNewError,
@@ -121,6 +125,8 @@ const classes: Record<ErrorCode, new (code: ErrorCode, message: string) => Cairn
   databaseNotEmpty: DatabaseNotEmptyError,
   deviceRemoved: DeviceRemovedError,
   pairingFailed: PairingFailedError,
+  tampered: TamperedError,
+  attachmentUnavailable: AttachmentUnavailableError,
 };
 
 /** An error as it crosses from the wasm core or a Worker: the spec name and a message. */

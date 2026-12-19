@@ -215,6 +215,45 @@ fn streamed_sealing_and_opening_match_the_vectors() {
     }
 }
 
+/// Ending a stream a chunk at a time appends at most one sealed chunk per call, even when
+/// the padding is many chunks, and gives the same stream as `finish`.
+#[test]
+fn finishing_a_chunk_at_a_time_holds_at_most_one_chunk() {
+    let key = Key::from_bytes([7; 32]);
+    let random = || Fixed(RefCell::new(vec![1; 19]));
+    // A few bytes padded to 1 MiB: 16 chunks, all but the first of padding only.
+    let content = b"a few bytes";
+    let size = StreamSize::new(content.len() as u64, 1 << 20).unwrap();
+    let mut whole = StreamSealer::new(&key, size, &random()).unwrap();
+    let mut expected = whole.header().to_vec();
+    whole.update(content, &mut expected).unwrap();
+    whole.finish(&mut expected).unwrap();
+    assert_eq!(expected.len() as u64, size.stream_length());
+
+    let mut sealer = StreamSealer::new(&key, size, &random()).unwrap();
+    let mut stream = sealer.header().to_vec();
+    sealer.update(content, &mut stream).unwrap();
+    let mut out = Vec::new();
+    let mut calls = 0;
+    loop {
+        let last = sealer.finish_chunk(&mut out).unwrap();
+        assert!(
+            out.len() <= SEALED_CHUNK,
+            "call {calls} held {} bytes",
+            out.len()
+        );
+        stream.append(&mut out);
+        calls += 1;
+        if last {
+            break;
+        }
+    }
+    assert_eq!(calls, 16);
+    assert!(sealer.finish_chunk(&mut out).unwrap());
+    assert_eq!(out, b"");
+    assert_eq!(stream, expected);
+}
+
 /// A size no stream can hold is refused before anything is sealed; a sealer refuses content
 /// of another length than its size.
 #[test]

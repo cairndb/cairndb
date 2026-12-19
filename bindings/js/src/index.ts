@@ -16,6 +16,7 @@ export { type Collections, Database, type DatabaseEvents } from "./database.ts";
 export type { Encryption } from "./encryption-data.ts";
 export type { MigrationFunction, RuleFunction, RuleInput } from "./engine.ts";
 export {
+  AttachmentUnavailableError,
   CairnDBError,
   CounterOverflowError,
   DatabaseClosedError,
@@ -43,6 +44,7 @@ export {
   SchemaTooOldError,
   StorageError,
   StorageFullError,
+  TamperedError,
   UnsupportedSuiteError,
   WriteIdReusedError,
   WrongKeyError,

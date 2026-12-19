@@ -73,7 +73,7 @@ pub use key_file::{
 pub use keys::{PrivateKeys, PublicKeys, Seeds};
 pub use kind::{AtRestKind, ObjectKind};
 pub use labels::{HashLabel, SignatureLabel, labelled_hash, slot_challenge};
-pub use padding::{DEFAULT_PADDING_MINIMUM, padded_length, padme};
+pub use padding::{DEFAULT_PADDING_MINIMUM, padded_length, padding_minimum_allowed, padme};
 pub use pairing::{pairing_mac, verify_pairing_mac};
 pub use passphrase::{PassphraseCost, passphrase_secret};
 #[cfg(feature = "os-random")]

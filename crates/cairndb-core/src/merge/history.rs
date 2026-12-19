@@ -93,7 +93,9 @@ impl HistoryChange {
 }
 
 /// One history entry: one write with its changes to the fields this device's schema knows.
+/// Non-exhaustive: features add fields, such as `attachments`.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct HistoryEntry {
     /// The write's id.
     pub write: WriteId,
@@ -107,6 +109,11 @@ pub struct HistoryEntry {
     pub time: i64,
     /// Its changes, by field path. Inserts and deletes concern the whole record.
     pub changes: BTreeMap<String, HistoryChange>,
+    /// Its attachment puts and removals, by attachment id: the attachment it put, or `None`
+    /// for a removal (`spec/data-model.md` section 4.1). History keeps their metadata, never
+    /// their content.
+    #[cfg(feature = "attachments")]
+    pub attachments: BTreeMap<String, Option<crate::attachments::AttachmentInfo>>,
 }
 
 fn corrupt(what: &str) -> Error {
@@ -219,6 +226,18 @@ impl Database {
                 device: write.device,
                 time: write.wall,
                 changes,
+                #[cfg(feature = "attachments")]
+                attachments: write
+                    .attachments
+                    .iter()
+                    .map(|(id, change)| {
+                        let info = change
+                            .value
+                            .as_deref()
+                            .map(|m| crate::attachment::info(id, m));
+                        (id.clone(), info)
+                    })
+                    .collect(),
             });
         }
         Ok(out)

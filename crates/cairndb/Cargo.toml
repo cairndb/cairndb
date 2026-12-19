@@ -22,6 +22,15 @@ encryption = [
 # `load_snapshot`, for tests (unstable). Their entries hold attachment keys and addresses, which
 # no app-facing call gives (`spec/data-model.md` section 4.1). `sync` turns it on for its host.
 raw-entries = ["cairndb-core/raw-entries"]
+# Attachments (`attachments` module, `spec/data-model.md` section 4.1): files kept with records,
+# encrypted as streams in the database's device store.
+attachments = [
+    "dep:cairndb-crypto",
+    "cairndb-crypto/os-random",
+    "dep:sha2",
+    "dep:zeroize",
+    "cairndb-core/attachments",
+]
 # Sync (`sync` module, `spec/sync.md`): the host that runs one database's sync against the core,
 # over a transport the app gives. It keeps device keys in the encryption module's key store.
 sync = ["encryption", "raw-entries", "dep:cairndb-sync", "dep:sha2", "cairndb-core/sync"]
@@ -48,7 +57,7 @@ rusqlite.workspace = true
 # (benches/README.md). Plain SQLite is the same bundled build the core uses.
 [dev-dependencies]
 # The benchmarks use the facade's TestPlatform.
-cairndb = { path = ".", features = ["test-platform", "encryption", "sync"] }
+cairndb = { path = ".", features = ["test-platform", "encryption", "sync", "attachments"] }
 # The core's attachment calls, for the test that its stream lengths are the cryptography
 # crate's (`tests/attachment_streams.rs`). It is on for every facade test, so no facade test
 # can see the `notSupported` of an attachment schema: test that in the core.

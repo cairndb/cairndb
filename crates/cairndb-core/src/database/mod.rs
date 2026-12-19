@@ -121,6 +121,11 @@ pub struct Database {
     /// Whether this open made the database: its file held no CairnDB database before.
     #[cfg(feature = "raw-entries")]
     pub(crate) created: bool,
+    /// A mark of each attachment a read found does not fit the stream at its address: every
+    /// later read of it fails with `tampered`. Kept in memory, not in the file (`spec/storage.md` section
+    /// 15.2).
+    #[cfg(feature = "attachments")]
+    pub(crate) tampered: std::cell::RefCell<std::collections::BTreeSet<[u8; 32]>>,
     /// How many local edits took the shortcut of `spec/storage.md` section 9.1, for tests.
     #[cfg(test)]
     pub(crate) local_edits: std::cell::Cell<u64>,

@@ -365,6 +365,8 @@ impl Database {
             take_unsettled: false,
             #[cfg(feature = "raw-entries")]
             created: !exists,
+            #[cfg(feature = "attachments")]
+            tampered: std::cell::RefCell::default(),
             #[cfg(test)]
             local_edits: std::cell::Cell::new(0),
             #[cfg(test)]
@@ -383,13 +385,7 @@ impl Database {
         );
         db.check_copied()?;
         db.check_pending()?;
-        // Best effort: text that belongs to no import must not stop an open (on a full disk,
-        // say); the next staged import drops it.
-        if let Err(error) = crate::import::drop_staged_text(&db.conn) {
-            db.log(LogLevel::Warn, "importCleanup", |_| {
-                format!("staged import text left in the file was not dropped: {error}")
-            });
-        }
+        db.clean_up_leftovers();
         for version in db.version + 1..=db.chain.newest() {
             db.move_to(version)?;
         }
@@ -402,6 +398,23 @@ impl Database {
             format!("opened at schema version {}", db.version)
         });
         Ok(db)
+    }
+
+    /// Drops what an earlier open left that belongs to nothing. Best effort: it only takes
+    /// space, so it must not stop an open (on a full disk, say).
+    fn clean_up_leftovers(&self) {
+        // Text of no import: the next staged import drops it.
+        if let Err(error) = crate::import::drop_staged_text(&self.conn) {
+            self.log(LogLevel::Warn, "importCleanup", |_| {
+                format!("staged import text left in the file was not dropped: {error}")
+            });
+        }
+        // Content prepared that no committed write named (`spec/storage.md` section 15.2).
+        if let Err(error) = self.content_clean_up() {
+            self.log(LogLevel::Warn, "attachmentCleanup", |_| {
+                format!("prepared attachment content left in the file was not removed: {error}")
+            });
+        }
     }
 
     /// Closes the database.

@@ -73,6 +73,12 @@ pub enum ErrorKind {
     DeviceRemoved,
     /// A pairing did not finish (`spec/sync.md` section 9.3); the message says why.
     PairingFailed,
+    /// An attachment's content does not fit the attachment: its key, size or hash
+    /// (`spec/encryption.md` section 10). Every later read of it fails the same way.
+    Tampered,
+    /// An attachment's content is not on the device and cannot be had; the message gives the
+    /// reason: `notFound`, `noStore` or `offline` (`spec/data-model.md` section 4.1).
+    AttachmentUnavailable,
 }
 
 impl ErrorKind {
@@ -107,6 +113,8 @@ impl ErrorKind {
         Self::DatabaseNotEmpty,
         Self::DeviceRemoved,
         Self::PairingFailed,
+        Self::Tampered,
+        Self::AttachmentUnavailable,
     ];
 
     /// The error's name as the spec writes it, such as `invalidValue`.
@@ -140,6 +148,8 @@ impl ErrorKind {
             Self::DatabaseNotEmpty => "databaseNotEmpty",
             Self::DeviceRemoved => "deviceRemoved",
             Self::PairingFailed => "pairingFailed",
+            Self::Tampered => "tampered",
+            Self::AttachmentUnavailable => "attachmentUnavailable",
         }
     }
 
@@ -221,6 +231,12 @@ impl ErrorKind {
             }
             Self::PairingFailed => {
                 "Start the pairing again with a new code; the message says why this one failed."
+            }
+            Self::Tampered => {
+                "The content does not match the attachment: it was damaged or changed on this device, or the device that put it made it wrong. Put the attachment again from a good copy."
+            }
+            Self::AttachmentUnavailable => {
+                "With `noStore`, read it on the device that put it, or put it again from there; with `notFound`, put it again from a good copy; with `offline`, try again once the store can be reached."
             }
         }
     }
@@ -360,9 +376,11 @@ mod tests {
             ErrorKind::DatabaseNotEmpty => 24,
             ErrorKind::DeviceRemoved => 25,
             ErrorKind::PairingFailed => 26,
+            ErrorKind::Tampered => 27,
+            ErrorKind::AttachmentUnavailable => 28,
         };
         let places: Vec<usize> = ErrorKind::ALL.iter().map(|k| place(*k)).collect();
-        assert_eq!(places, (0..27).collect::<Vec<_>>());
+        assert_eq!(places, (0..29).collect::<Vec<_>>());
     }
 
     #[test]
