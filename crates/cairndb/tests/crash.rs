@@ -40,6 +40,10 @@ use cairndb::{
 /// The newest schema version the test moves to.
 const NEWEST: u32 = 6;
 
+/// The bound of a take's offset: a start from a snapshot under a new device id needs one in
+/// `1..2^39` (`spec/storage.md` section 15.1).
+const TAKE_OFFSETS: u64 = 1 << 39;
+
 /// Version `version` of the schema. From version 2 on, each version adds a field to `items`
 /// that a migration step fills from `name`, so each move translates every write.
 fn schema(version: u32) -> Schema {
@@ -168,8 +172,16 @@ fn crash_child() {
         let key = format!("k{}", random.below(40));
         let name = format!("item {}", random.below(1000));
         if let Some(content) = content.as_ref().filter(|_| random.below(4) == 0) {
+            // A start under a new device id moves the records of the ids it leaves by a
+            // take's offset: one in `1..2^39`, drawn for each load (`spec/storage.md` section
+            // 15.1). That start comes once a stop between a transaction's record and its
+            // commit had the database take a new id when it opened.
+            restart.offset = 1 + random.below(TAKE_OFFSETS - 1);
             db.load_snapshot(&mut content.as_slice(), &restart)
                 .expect("starts again from the snapshot");
+            writeln!(out, "started again")
+                .and_then(|()| out.flush())
+                .expect("prints");
         }
         if compact && random.below(8) == 0 {
             // A device alone holds every write it made: its whole log is a stable frontier.
@@ -323,8 +335,8 @@ enum Kill {
     /// line, not from the start of the process, keeps where the kills land the same on a busy
     /// machine, where starting a process can take longer than the delay.
     AfterOpening(Duration),
-    /// Once it printed that it compacted.
-    Compacted,
+    /// Once it printed a line that ends with this.
+    AtLine(&'static str),
 }
 
 /// How long the parent waits for a line of the child before it gives up: far more than the
@@ -392,8 +404,8 @@ fn run_child(dir: &Path, newest: u32, seed: u64, kill: &Kill, mode: Mode) -> Run
                 std::thread::sleep(*delay);
             }
         }
-        Kill::Compacted => {
-            wait_for_line(&received, &mut lines, "compacted");
+        Kill::AtLine(end) => {
+            wait_for_line(&received, &mut lines, end);
         }
     }
     let _ = child.kill();
@@ -636,7 +648,7 @@ fn kill_runs(kills: u64, mode: Mode) {
     if compact {
         // One child runs until it compacted, so the database has something compacted whatever
         // the kills below land on; each later child compacts again as it starts.
-        let run = run_child(&dir, 1, 1, &Kill::Compacted, mode);
+        let run = run_child(&dir, 1, 1, &Kill::AtLine("compacted"), mode);
         assert!(run.opened, "the first child never opened");
         check(&dir, 1, run.last.as_deref(), None);
     }
@@ -678,6 +690,17 @@ fn kill_runs(kills: u64, mode: Mode) {
         }
         run_number += 1;
     }
+    if let Some(other) = other.filter(|_| !started_again) {
+        // On a busy machine every kill may land before the child started again: one more
+        // child runs until it did, so the run checks at least one start whatever the timing.
+        let run = run_child(&dir, 1, random.next(), &Kill::AtLine("started again"), mode);
+        assert!(run.opened, "the last child never opened");
+        writing += 1;
+        commits += run.commits;
+        check(&dir, 1, run.last.as_deref(), None);
+        started_again = check_restart(&dir, other);
+        run_number += 1;
+    }
     eprintln!(
         "{run_number} kills: {before_open} before opening, {while_opening} while opening or moving, {writing} while writing; {commits} batches committed"
     );
@@ -696,5 +719,63 @@ fn kill_runs(kills: u64, mode: Mode) {
         );
         db.close().expect("closes");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A database stopped after it recorded a transaction's write number and before the
+/// transaction committed takes a new device id when it opens again (`spec/storage.md` section
+/// 4.5), so its earlier writes are under an id that is no longer the current one. A start
+/// again from a snapshot then cannot make them again in place: it needs a take's offset
+/// (section 15.1), and with one it holds the snapshot's writes whole.
+#[test]
+fn a_database_that_took_a_new_id_after_a_stop_starts_again_from_a_snapshot() {
+    if std::env::var_os("CAIRNDB_CRASH_CHILD").is_some() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("cairndb-crash-{}-new-id", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let other = make_snapshot(&dir);
+    let (path, devices) = (dir.join("db.sqlite"), dir.join("devices"));
+    let mut db = open(&path, &devices, 1).expect("opens");
+    for n in 0..3 {
+        let item = record(&json!({ "id": format!("k{n}"), "name": "before the stop" }));
+        db.insert("items", &item).expect("inserts");
+    }
+    let first = db.device_id();
+    let held = db.version_vector().expect("reads")[&first];
+    db.close().expect("closes");
+    // The stop: the record holds the next transaction's write number, the file does not.
+    SystemPlatform::new(&devices)
+        .expect("a folder")
+        .store_write_number(&first, held + 1)
+        .expect("writes");
+    let mut db = open(&path, &devices, 1).expect("opens");
+    assert_ne!(
+        db.device_id(),
+        first,
+        "the database kept its id after the stop"
+    );
+    let mut load = SnapshotLoad::default();
+    load.restart = true;
+    let content = std::fs::read(dir.join(SNAPSHOT_FILE)).expect("reads");
+    // Without an offset the start is refused before it changes anything.
+    let refused = db
+        .load_snapshot(&mut content.as_slice(), &load)
+        .expect_err("a start under a new id without an offset");
+    assert_eq!(refused.kind(), cairndb::ErrorKind::InvalidValue);
+    db.close().expect("closes");
+    assert!(
+        !check_restart(&dir, other),
+        "a refused start took writes in"
+    );
+    check(&dir, 1, None, None);
+    let mut db = open(&path, &devices, 1).expect("opens");
+    load.offset = TAKE_OFFSETS - 1;
+    db.load_snapshot(&mut content.as_slice(), &load)
+        .expect("starts again from the snapshot");
+    db.close().expect("closes");
+    assert!(check_restart(&dir, other), "the snapshot is not held");
+    check(&dir, 1, None, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
