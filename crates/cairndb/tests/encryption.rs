@@ -539,11 +539,43 @@ fn a_creation_that_did_not_finish_is_made_again() {
         .unwrap()
         .close()
         .unwrap();
-    // A key file with no database: the next open, with any key, makes a new database.
+    // A key file with no database: the next open, with any key, makes a new database. With
+    // another key, the key file it replaces is logged.
     std::fs::remove_file(dir.file("a.db")).unwrap();
+    open(&dir, "a.db", Some(app_key(1)), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    assert_eq!(events(&log), Vec::<String>::new());
+    let mut db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
+    db.insert("notes", &note("m", "moved", 1)).unwrap();
+    db.close().unwrap();
+    // The database moves away from its key file: an open with another key keeps that key file
+    // aside, under a new name, and makes a new one.
+    let old_key = std::fs::read(dir.file("a.db-key")).unwrap();
+    std::fs::rename(dir.file("a.db"), dir.file("moved.db")).unwrap();
     let mut db = open(&dir, "a.db", Some(app_key(2)), &log).unwrap();
     db.insert("notes", &note("x", "y", 1)).unwrap();
     db.close().unwrap();
+    assert_eq!(events(&log), ["keyFileReplaced"]);
+    assert_eq!(
+        std::fs::read(dir.file("a.db-key.replaced-1")).unwrap(),
+        old_key
+    );
+    log.lock().unwrap().clear();
+    // Put back beside the moved database, it opens it.
+    std::fs::rename(dir.file("a.db-key.replaced-1"), dir.file("moved.db-key")).unwrap();
+    let db = open(&dir, "moved.db", Some(app_key(1)), &log).unwrap();
+    assert_eq!(title(&db, "m").unwrap(), "moved");
+    db.close().unwrap();
+    // A key file that cannot be read fails the open, and stays as it is.
+    std::fs::write(dir.file("d.db-key"), b"not a key file").unwrap();
+    assert!(open(&dir, "d.db", Some(app_key(1)), &log).is_err());
+    assert_eq!(
+        std::fs::read(dir.file("d.db-key")).unwrap(),
+        b"not a key file"
+    );
+    assert!(!dir.file("d.db-key.replaced-1").exists());
     assert_eq!(events(&log), Vec::<String>::new());
 
     // A first page that never opened, with no WAL frame, beside a key file never changed.

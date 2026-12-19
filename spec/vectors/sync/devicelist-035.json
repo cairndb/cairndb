@@ -1,0 +1,291 @@
+{
+  "id": "devicelist-035",
+  "description": "P adds Q; the identity resets, keeping P only. On the parents before the reset, Q adds Y: the add is void, since the reset did not see it and does not keep Q. Y is neither current nor removed. Then the identity resets again, after both, keeping P and Y: a reset that keeps a device counts as an add of it that stands, so Y is current, and its entries after that reset count; Y adds Z on top of it, and Z is current too.",
+  "spec": [
+    "sync.md#64-the-state-of-a-set-of-entries",
+    "sync.md#65-epochs"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "6446e23487fc10f1c7384eab082c5fec6c46fa4d1958fe9d830a3be68a487a3e",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "P",
+      "ids": [
+        "p1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "d48374b77e37712d614024023b4fc728f5cabe4f85a8cd44bdb5c873817b6a46",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "Q",
+      "ids": [
+        "q1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "ef6de2e06ceb721b57049c799092158ff7d2f0d8cb71dac73615326f10930fb7",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "identity",
+      "kind": "reset",
+      "keep": [
+        "P"
+      ],
+      "cutoffs": {
+        "q1": [
+          3,
+          "q1#3"
+        ]
+      },
+      "epoch": 2
+    },
+    {
+      "name": "e4",
+      "hash": "76f44b6c15c202f7136ebda2aa4c3f4211cae498ea4117354637539c29b6684a",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "Q",
+      "kind": "addDevice",
+      "device": "Y",
+      "ids": [
+        "y1"
+      ]
+    },
+    {
+      "name": "e5",
+      "hash": "9c05c5092c0893035dfbd97e7370be18e8f9a543be05fbf9294598935b5ca5c7",
+      "number": 4,
+      "parents": [
+        "e3",
+        "e4"
+      ],
+      "signer": "identity",
+      "kind": "reset",
+      "keep": [
+        "P",
+        "Y"
+      ],
+      "cutoffs": {
+        "q1": [
+          3,
+          "q1#3"
+        ]
+      },
+      "epoch": 3
+    },
+    {
+      "name": "e6",
+      "hash": "4186a90c6ddebde680e8a6c264749d5cace5af3ab62296738267abdf6a516c25",
+      "number": 5,
+      "parents": [
+        "e5"
+      ],
+      "signer": "Y",
+      "kind": "addDevice",
+      "device": "Z",
+      "ids": [
+        "z1"
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2",
+        "e3"
+      ],
+      "expect": {
+        "current": [
+          "P"
+        ],
+        "removed": [
+          "Q"
+        ],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ]
+        },
+        "cutoffs": {
+          "q1": [
+            3,
+            "q1#3"
+          ]
+        },
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "entry": "e3",
+          "number": 2
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e3"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e4"
+      ],
+      "expect": {
+        "current": [
+          "P"
+        ],
+        "removed": [
+          "Q"
+        ],
+        "void": [
+          "e4"
+        ],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ]
+        },
+        "cutoffs": {
+          "q1": [
+            3,
+            "q1#3"
+          ]
+        },
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "entry": "e3",
+          "number": 2
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e4",
+          "e3"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e5"
+      ],
+      "expect": {
+        "current": [
+          "P",
+          "Y"
+        ],
+        "removed": [
+          "Q"
+        ],
+        "void": [
+          "e4"
+        ],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ],
+          "Y": [
+            "y1"
+          ]
+        },
+        "cutoffs": {
+          "q1": [
+            3,
+            "q1#3"
+          ]
+        },
+        "superseded": [
+          "e3"
+        ],
+        "untrusted": [],
+        "epoch": {
+          "entry": "e5",
+          "number": 3
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e5"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e6"
+      ],
+      "expect": {
+        "current": [
+          "P",
+          "Y",
+          "Z"
+        ],
+        "removed": [
+          "Q"
+        ],
+        "void": [
+          "e4"
+        ],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ],
+          "Y": [
+            "y1"
+          ],
+          "Z": [
+            "z1"
+          ]
+        },
+        "cutoffs": {
+          "q1": [
+            3,
+            "q1#3"
+          ]
+        },
+        "superseded": [
+          "e3"
+        ],
+        "untrusted": [],
+        "epoch": {
+          "entry": "e5",
+          "number": 3
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e6"
+        ]
+      }
+    }
+  ]
+}

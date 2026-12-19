@@ -25,7 +25,7 @@ mod step;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::mem;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::entry::{DeviceId, Fingerprint, Hash, LastBatch};
 use super::state::{Members, State};
@@ -99,7 +99,7 @@ impl Action {
     }
 
     /// The device a `create` or `addDevice` adds.
-    fn added(&self) -> Option<&Fingerprint> {
+    pub(crate) fn added(&self) -> Option<&Fingerprint> {
         match self {
             Self::Create { device, .. } | Self::AddDevice { device, .. } => Some(device),
             _ => None,
@@ -107,7 +107,7 @@ impl Action {
     }
 
     /// Whether this is a `reset` that keeps `device`.
-    fn keeps(&self, device: &Fingerprint) -> bool {
+    pub(crate) fn keeps(&self, device: &Fingerprint) -> bool {
         matches!(self, Self::Reset { keep, .. } if keep.contains(device))
     }
 }
@@ -142,6 +142,17 @@ pub(crate) struct Graph {
     kept: Vec<Kept>,
     marks: Marks,
     other_marks: Marks,
+    /// For entries [`Graph::may_grant`] asked about, the current devices and the highest epoch
+    /// of the state of the entry and its ancestors: a held entry's ancestors never change, so
+    /// neither does that state.
+    at_entry: Mutex<HashMap<usize, Arc<AtEntry>>>,
+}
+
+/// What [`Graph::may_grant`] reads of the state of an entry and its ancestors.
+#[derive(Debug)]
+struct AtEntry {
+    current: BTreeSet<Fingerprint>,
+    highest_epoch: u32,
 }
 
 #[derive(Debug)]
@@ -218,7 +229,7 @@ impl Graph {
         epoch: u32,
         missing: bool,
     ) -> Option<bool> {
-        let at = |i: usize| self.compute(&self.closure(&[i]));
+        let at = |i: usize| self.at_entry(i);
         let starts: Vec<usize> = (0..self.held.len())
             .filter(|&i| self.held[i].node.action.epoch() == Some(epoch))
             .collect();
@@ -231,7 +242,7 @@ impl Graph {
             return Some(false);
         }
         if (missing && self.state().is_current(maker))
-            || starts.iter().any(|&i| at(i).is_current(maker))
+            || starts.iter().any(|&i| at(i).current.contains(maker))
         {
             return Some(true);
         }
@@ -244,8 +255,22 @@ impl Graph {
         }
         Some(adds.into_iter().any(|i| {
             let state = at(i);
-            epoch <= state.highest_epoch() && state.is_current(maker)
+            epoch <= state.highest_epoch && state.current.contains(maker)
         }))
+    }
+
+    /// The current devices and highest epoch of the state of the entry at `i` and its
+    /// ancestors, computed once.
+    fn at_entry(&self, i: usize) -> Arc<AtEntry> {
+        let mut cache = self.at_entry.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = cache.entry(i).or_insert_with(|| {
+            let state = self.compute(&self.closure(&[i]));
+            Arc::new(AtEntry {
+                current: state.current,
+                highest_epoch: state.highest_epoch,
+            })
+        });
+        Arc::clone(at)
     }
 
     /// Whether a held entry starts `epoch`.
@@ -778,10 +803,10 @@ impl Marks {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::{Action, Graph, Node, Signer};
-    use crate::device_list::entry::LastBatch;
+    use crate::device_list::entry::{Fingerprint, Hash, LastBatch};
 
     fn node(n: u8, parent: Option<u8>, signer: Signer, action: Action) -> Node {
         Node {
@@ -861,5 +886,556 @@ mod tests {
         assert_eq!(graph.may_grant(&two, &[8; 32], 2, false), None);
         // No entry starts epoch 3 yet: the grant waits.
         assert_eq!(graph.may_grant(&one, &three, 3, true), None);
+    }
+
+    fn none() -> LastBatch {
+        LastBatch {
+            number: 0,
+            hash: None,
+        }
+    }
+
+    /// The identity creates P, P adds L, a reset drops L and a later reset brings it back: L
+    /// acts again, in entries that saw the second reset (`spec/sync.md` 6.4 step 2).
+    #[test]
+    fn a_device_dropped_by_a_reset_and_kept_by_a_later_one_acts_again() {
+        let (p, l, n) = ([1; 32], [2; 32], [3; 32]);
+        let mut graph = Graph::default();
+        let reset = |keep: &[[u8; 32]], cutoffs, epoch| Action::Reset {
+            keep: keep.iter().copied().collect(),
+            cutoffs,
+            epoch,
+        };
+        let nodes = [
+            node(
+                1,
+                None,
+                Signer::Identity,
+                Action::Create {
+                    device: p,
+                    ids: vec![[1; 16]],
+                },
+            ),
+            node(
+                2,
+                Some(1),
+                Signer::Device(p),
+                Action::AddDevice {
+                    device: l,
+                    ids: vec![[2; 16]],
+                },
+            ),
+            node(
+                3,
+                Some(2),
+                Signer::Identity,
+                reset(&[p], BTreeMap::from([([2; 16], none())]), 2),
+            ),
+            node(
+                4,
+                Some(3),
+                Signer::Identity,
+                reset(&[p, l], BTreeMap::new(), 3),
+            ),
+            node(5, Some(4), Signer::Device(l), Action::Rotate { epoch: 4 }),
+            node(
+                6,
+                Some(5),
+                Signer::Device(l),
+                Action::RemoveDevice {
+                    device: p,
+                    cutoffs: BTreeMap::from([([1; 16], none())]),
+                    epoch: Some(5),
+                },
+            ),
+            node(
+                7,
+                Some(6),
+                Signer::Device(l),
+                Action::AddDevice {
+                    device: n,
+                    ids: vec![[3; 16]],
+                },
+            ),
+        ];
+        for node in nodes {
+            graph.insert(node, true).expect("authorised");
+        }
+        let state = graph.state();
+        assert!(state.void.is_empty(), "void: {:?}", state.void);
+        assert_eq!(state.current, [l, n].into_iter().collect());
+        assert_eq!(state.removed, [p].into_iter().collect());
+        assert_eq!(state.epoch.map(|epoch| epoch.number), Some(5));
+        assert_eq!(&graph.computed(), state);
+    }
+
+    /// P removes X naming batch 9; X, already removed, signs on older parents its own removal
+    /// naming no batch. Its removal of itself did not see P's, so it does not stand: it is
+    /// untrusted and a reset is advised. It still names the lowest number, so x's cut-off is
+    /// `[0, null]` until a reset (a stated limit, `spec/sync.md` 6.4 step 8).
+    #[test]
+    fn a_removed_devices_leaving_on_old_parents_is_untrusted() {
+        let (p, x) = ([1; 32], [2; 32]);
+        let batch_nine = LastBatch {
+            number: 9,
+            hash: Some([9; 32]),
+        };
+        let mut graph = Graph::default();
+        let nodes = [
+            node(
+                1,
+                None,
+                Signer::Identity,
+                Action::Create {
+                    device: p,
+                    ids: vec![[1; 16]],
+                },
+            ),
+            node(
+                2,
+                Some(1),
+                Signer::Device(p),
+                Action::AddDevice {
+                    device: x,
+                    ids: vec![[2; 16]],
+                },
+            ),
+            node(
+                3,
+                Some(2),
+                Signer::Device(p),
+                Action::RemoveDevice {
+                    device: x,
+                    cutoffs: BTreeMap::from([([2; 16], batch_nine)]),
+                    epoch: Some(2),
+                },
+            ),
+        ];
+        for node in nodes {
+            graph.insert(node, true).expect("authorised");
+        }
+        let mut late = node(
+            4,
+            Some(2),
+            Signer::Device(x),
+            Action::RemoveDevice {
+                device: x,
+                cutoffs: BTreeMap::from([([2; 16], none())]),
+                epoch: None,
+            },
+        );
+        late.number = 3;
+        graph
+            .insert(late, true)
+            .expect("authorised in its own state");
+        let state = graph.state();
+        assert_eq!(state.cutoffs[&[2; 16]].number, 0);
+        assert_eq!(state.untrusted, [[4; 32]].into_iter().collect());
+        assert!(state.reset_advised);
+        assert_eq!(&graph.computed(), state);
+    }
+
+    /// The identity creates P, P adds X and Y and removes Y. X then leaves, naming batch 10,
+    /// while Y, already removed, removes X naming batch 50 on a branch that did not see Y's
+    /// removal. Neither removal of X stands: X's leaving did not see Y's removal, which no
+    /// removal that stands saw. The lowest number named, 10, is named by no trusted removal,
+    /// so X's cut-off is `[0, null]` until a reset (a stated limit, `spec/sync.md` 6.4 step 8).
+    #[test]
+    fn a_leaving_that_missed_a_removal_by_a_removed_device_is_untrusted() {
+        let (p, x, y) = ([1; 32], [2; 32], [3; 32]);
+        let batch = |number: u64, hash: u8| LastBatch {
+            number,
+            hash: Some([hash; 32]),
+        };
+        let mut graph = Graph::default();
+        let nodes = [
+            node(
+                1,
+                None,
+                Signer::Identity,
+                Action::Create {
+                    device: p,
+                    ids: vec![[1; 16]],
+                },
+            ),
+            node(
+                2,
+                Some(1),
+                Signer::Device(p),
+                Action::AddDevice {
+                    device: x,
+                    ids: vec![[2; 16]],
+                },
+            ),
+            node(
+                3,
+                Some(2),
+                Signer::Device(p),
+                Action::AddDevice {
+                    device: y,
+                    ids: vec![[3; 16]],
+                },
+            ),
+            node(
+                4,
+                Some(3),
+                Signer::Device(p),
+                Action::RemoveDevice {
+                    device: y,
+                    cutoffs: BTreeMap::from([([3; 16], none())]),
+                    epoch: Some(2),
+                },
+            ),
+            node(
+                5,
+                Some(4),
+                Signer::Device(x),
+                Action::RemoveDevice {
+                    device: x,
+                    cutoffs: BTreeMap::from([([2; 16], batch(10, 10))]),
+                    epoch: None,
+                },
+            ),
+        ];
+        for node in nodes {
+            graph.insert(node, true).expect("authorised");
+        }
+        let mut late = node(
+            6,
+            Some(3),
+            Signer::Device(y),
+            Action::RemoveDevice {
+                device: x,
+                cutoffs: BTreeMap::from([([2; 16], batch(50, 50))]),
+                epoch: Some(2),
+            },
+        );
+        late.number = 4;
+        graph
+            .insert(late, true)
+            .expect("authorised in its own state");
+        let state = graph.state();
+        assert_eq!(state.cutoffs[&[2; 16]].number, 0);
+        assert_eq!(state.cutoffs[&[2; 16]].hashes, Vec::<Hash>::new());
+        assert_eq!(state.untrusted, [[5; 32], [6; 32]].into_iter().collect());
+        assert!(state.reset_advised);
+        assert_eq!(&graph.computed(), state);
+    }
+
+    /// P adds X and removes it, naming batch 9. X, already removed, signs on the parents before
+    /// that removal a removal of P naming no batch, then on top of it a removal of itself naming
+    /// batch 50. X's removal of P does not make P's removal of X untrusted, so X's removal of
+    /// itself, which missed it, is not trusted: the three are untrusted, as two devices that
+    /// remove each other are, and a reset is advised (`spec/sync.md` 6.4 step 8).
+    #[test]
+    fn a_removed_device_cannot_trust_its_leaving_by_removing_its_remover() {
+        let (p, x) = ([1; 32], [2; 32]);
+        let batch = |number: u64, hash: u8| LastBatch {
+            number,
+            hash: Some([hash; 32]),
+        };
+        let mut graph = Graph::default();
+        let nodes = [
+            node(
+                1,
+                None,
+                Signer::Identity,
+                Action::Create {
+                    device: p,
+                    ids: vec![[1; 16]],
+                },
+            ),
+            node(
+                2,
+                Some(1),
+                Signer::Device(p),
+                Action::AddDevice {
+                    device: x,
+                    ids: vec![[2; 16]],
+                },
+            ),
+            node(
+                3,
+                Some(2),
+                Signer::Device(p),
+                Action::RemoveDevice {
+                    device: x,
+                    cutoffs: BTreeMap::from([([2; 16], batch(9, 9))]),
+                    epoch: Some(2),
+                },
+            ),
+        ];
+        for node in nodes {
+            graph.insert(node, true).expect("authorised");
+        }
+        let mut remover = node(
+            4,
+            Some(2),
+            Signer::Device(x),
+            Action::RemoveDevice {
+                device: p,
+                cutoffs: BTreeMap::from([([1; 16], none())]),
+                epoch: Some(2),
+            },
+        );
+        remover.number = 3;
+        let mut leaving = node(
+            5,
+            Some(4),
+            Signer::Device(x),
+            Action::RemoveDevice {
+                device: x,
+                cutoffs: BTreeMap::from([([2; 16], batch(50, 50))]),
+                epoch: None,
+            },
+        );
+        leaving.number = 4;
+        graph
+            .insert(remover, true)
+            .expect("authorised in its own state");
+        graph
+            .insert(leaving, true)
+            .expect("authorised in its own state");
+        let state = graph.state();
+        assert_eq!(state.cutoffs[&[2; 16]].number, 0);
+        assert_eq!(state.cutoffs[&[1; 16]].number, 0);
+        assert_eq!(
+            state.untrusted,
+            [[3; 32], [4; 32], [5; 32]].into_iter().collect()
+        );
+        assert!(state.reset_advised);
+        assert_eq!(&graph.computed(), state);
+    }
+
+    /// A removal naming `device`, with `cutoff` for `id`.
+    fn removal(device: Fingerprint, id: u8, cutoff: LastBatch, epoch: Option<u32>) -> Action {
+        Action::RemoveDevice {
+            device,
+            cutoffs: BTreeMap::from([([id; 16], cutoff)]),
+            epoch,
+        }
+    }
+
+    /// Inserts `nodes` in order, each numbered one above its highest parent.
+    fn insert_all(graph: &mut Graph, nodes: Vec<Node>) {
+        let mut numbers: BTreeMap<Hash, u64> = BTreeMap::new();
+        for mut node in nodes {
+            node.number = 1 + node.parents.iter().map(|p| numbers[p]).max().unwrap_or(0);
+            numbers.insert(node.hash, node.number);
+            graph
+                .insert(node, true)
+                .expect("authorised in its own state");
+        }
+    }
+
+    /// P adds X, X adds Y, and P removes X (naming batch 9) and Y. On the parents before those
+    /// removals, X removes P, Y removes X naming batch 50, and Y removes itself naming batch 999.
+    /// No removal by the removed devices is trusted through another one's: all removals are
+    /// untrusted, and no cut-off they name counts.
+    #[test]
+    fn two_removed_devices_cannot_vouch_for_each_other() {
+        let (p, x, y) = ([1; 32], [2; 32], [3; 32]);
+        let batch = |number: u64, hash: u8| LastBatch {
+            number,
+            hash: Some([hash; 32]),
+        };
+        let create = Action::Create {
+            device: p,
+            ids: vec![[1; 16]],
+        };
+        let add = |device, id| Action::AddDevice {
+            device,
+            ids: vec![[id; 16]],
+        };
+        let mut graph = Graph::default();
+        insert_all(
+            &mut graph,
+            vec![
+                node(1, None, Signer::Identity, create),
+                node(2, Some(1), Signer::Device(p), add(x, 2)),
+                node(3, Some(2), Signer::Device(x), add(y, 3)),
+                node(
+                    4,
+                    Some(3),
+                    Signer::Device(p),
+                    removal(x, 2, batch(9, 9), Some(2)),
+                ),
+                node(
+                    5,
+                    Some(4),
+                    Signer::Device(p),
+                    removal(y, 3, none(), Some(3)),
+                ),
+                node(
+                    6,
+                    Some(3),
+                    Signer::Device(x),
+                    removal(p, 1, none(), Some(2)),
+                ),
+                node(
+                    7,
+                    Some(6),
+                    Signer::Device(y),
+                    removal(x, 2, batch(50, 50), Some(3)),
+                ),
+                node(
+                    8,
+                    Some(7),
+                    Signer::Device(y),
+                    removal(y, 3, batch(99, 99), None),
+                ),
+            ],
+        );
+        let state = graph.state();
+        for id in [[1; 16], [2; 16], [3; 16]] {
+            assert_eq!(state.cutoffs[&id].number, 0, "{id:?}");
+        }
+        assert_eq!(
+            state.untrusted,
+            (4..=8).map(|n| [n; 32]).collect::<BTreeSet<_>>()
+        );
+        assert!(state.reset_advised);
+        assert_eq!(&graph.computed(), state);
+    }
+
+    /// D removes A, A (removed) removes B naming no batch, and B leaves naming batch 50, each
+    /// on its own branch; then D leaves, having seen all three. A's removal of B and B's
+    /// leaving do not stand, so b's cut-off is `[0, null]`, before and after D's leaving, and
+    /// the state moved on by one entry is the state computed in full.
+    #[test]
+    fn a_leaving_racing_a_removal_by_a_removed_device_sets_no_cutoff() {
+        let (p, a, b, d) = ([1; 32], [2; 32], [3; 32], [4; 32]);
+        let add = |device, id| Action::AddDevice {
+            device,
+            ids: vec![[id; 16]],
+        };
+        let create = Action::Create {
+            device: p,
+            ids: vec![[1; 16]],
+        };
+        let fifty = LastBatch {
+            number: 50,
+            hash: Some([50; 32]),
+        };
+        let mut graph = Graph::default();
+        let mut leave = node(8, None, Signer::Device(d), removal(d, 4, none(), None));
+        leave.parents = vec![[5; 32], [6; 32], [7; 32]];
+        insert_all(
+            &mut graph,
+            vec![
+                node(1, None, Signer::Identity, create),
+                node(2, Some(1), Signer::Device(p), add(a, 2)),
+                node(3, Some(2), Signer::Device(p), add(b, 3)),
+                node(4, Some(3), Signer::Device(p), add(d, 4)),
+                node(
+                    5,
+                    Some(4),
+                    Signer::Device(d),
+                    removal(a, 2, none(), Some(2)),
+                ),
+                node(
+                    6,
+                    Some(4),
+                    Signer::Device(a),
+                    removal(b, 3, none(), Some(2)),
+                ),
+                node(7, Some(4), Signer::Device(b), removal(b, 3, fifty, None)),
+            ],
+        );
+        assert_eq!(graph.state().cutoffs[&[3; 16]].number, 0);
+        leave.number = 6;
+        graph
+            .insert(leave, true)
+            .expect("authorised in its own state");
+        let state = graph.state();
+        assert_eq!(state.cutoffs[&[3; 16]].number, 0);
+        assert_eq!(state.untrusted, [[6; 32], [7; 32]].into_iter().collect());
+        assert_eq!(&graph.computed(), state);
+    }
+
+    /// Gives `nodes` to a feed, which checks the state moved on against the state computed in
+    /// full and against the reference model at each step, and returns the untrusted entries,
+    /// by their first hash byte.
+    fn fed(nodes: Vec<Node>) -> Vec<u8> {
+        let mut feed = crate::device_list::testing::Feed::default();
+        for node in nodes {
+            feed.give(node, true);
+        }
+        assert!(feed.refused.is_empty(), "{:?}", feed.refused);
+        feed.graph.state().untrusted.iter().map(|h| h[0]).collect()
+    }
+
+    fn add_device(device: Fingerprint) -> Action {
+        Action::AddDevice {
+            device,
+            ids: vec![[device[0]; 16]],
+        }
+    }
+
+    fn removal_naming(device: Fingerprint, batch: u8, epoch: u32) -> Action {
+        let cutoff = LastBatch {
+            number: u64::from(batch),
+            hash: Some([batch; 32]),
+        };
+        removal(device, device[0], cutoff, Some(epoch))
+    }
+
+    /// H removes X having seen X's removal of V but not X's add of W. X's removal of V stands;
+    /// X's add of W does not, so W has no add that stands and its removal of Z is untrusted,
+    /// whichever of X and W is looked at first (fingerprints set the order).
+    #[test]
+    fn a_removal_vouches_for_what_it_saw_of_its_device() {
+        for (x, w) in [([2; 32], [5; 32]), ([6; 32], [5; 32])] {
+            let (h, v, z) = ([1; 32], [3; 32], [4; 32]);
+            let create = Action::Create {
+                device: h,
+                ids: vec![[1; 16]],
+            };
+            let mut nodes = vec![
+                node(1, None, Signer::Identity, create),
+                node(2, Some(1), Signer::Device(h), add_device(v)),
+                node(3, Some(2), Signer::Device(h), add_device(z)),
+                node(4, Some(3), Signer::Device(h), add_device(x)),
+                node(5, Some(4), Signer::Device(x), removal_naming(v, 7, 2)),
+                node(6, Some(5), Signer::Device(x), add_device(w)),
+                node(7, Some(6), Signer::Device(w), removal_naming(z, 8, 3)),
+                node(8, Some(5), Signer::Device(h), removal_naming(x, 9, 3)),
+            ];
+            nodes[7].number = 6;
+            assert_eq!(fed(nodes), [7], "x {x:?}");
+        }
+    }
+
+    /// W, added by X and by Q, has no add that stands: B's removal of X did not see X's add,
+    /// nor H's removal of Q Q's. So W's removal of S does not stand, though B's removal of X,
+    /// which stands through H's later removal of B, saw it: a removal vouches only for entries
+    /// of the device it removes. The same whichever of B and W comes first by fingerprint.
+    #[test]
+    #[allow(clippy::many_single_char_names)] // the devices of the scenario, by letter
+    fn a_removal_vouches_only_for_its_devices_entries() {
+        for b in [[4; 32], [8; 32]] {
+            let (h, x, q, s, w) = ([1; 32], [2; 32], [3; 32], [6; 32], [7; 32]);
+            let create = Action::Create {
+                device: h,
+                ids: vec![[1; 16]],
+            };
+            let mut nodes = vec![
+                node(1, None, Signer::Identity, create),
+                node(2, Some(1), Signer::Device(h), add_device(x)),
+                node(3, Some(2), Signer::Device(h), add_device(q)),
+                node(4, Some(3), Signer::Device(h), add_device(b)),
+                node(5, Some(4), Signer::Device(h), add_device(s)),
+                node(6, Some(5), Signer::Device(x), add_device(w)),
+                node(7, Some(5), Signer::Device(q), add_device(w)),
+                node(8, Some(7), Signer::Device(w), removal_naming(s, 8, 2)),
+                node(9, Some(8), Signer::Device(b), removal_naming(x, 9, 3)),
+                node(10, Some(5), Signer::Device(h), removal_naming(q, 10, 2)),
+                node(11, Some(9), Signer::Device(h), removal_naming(b, 11, 4)),
+            ];
+            for (at, number) in [(6, 6), (7, 7), (8, 8), (9, 6), (10, 9)] {
+                nodes[at].number = number;
+            }
+            assert_eq!(fed(nodes), [8], "b {b:?}");
+        }
     }
 }

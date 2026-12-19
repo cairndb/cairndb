@@ -29,6 +29,16 @@ fn record_id(label: &[u8], of: &[u8]) -> DeviceId {
     id
 }
 
+/// Why a claimed id is left.
+#[derive(Clone, Copy)]
+enum Left {
+    /// Another copy moved the record.
+    Copied,
+    /// The record is at the claim, which this claim's failed compare-and-set or another
+    /// copy's claim of the same number may have made.
+    Unconfirmed,
+}
+
 impl Database {
     /// Claims batch `number` of this device's own id `device`, which must be the number after
     /// the last claimed, and keeps `changes` (the batch's rows) with it (`spec/storage.md`
@@ -54,6 +64,7 @@ impl Database {
         changes: &[SyncChange<'_>],
     ) -> Result<bool> {
         self.settle_take()?;
+        self.refuse_pending_claims()?;
         let row: Option<(i64, i64, i64)> = self
             .conn
             .query_row(
@@ -88,14 +99,83 @@ impl Database {
             rusqlite::params![claimed + 1, dev],
         )?;
         tx.commit()?;
-        if self
+        let moved = match self
             .platform
-            .compare_and_set_write_number(&device, before, before + 1)?
+            .compare_and_set_write_number(&device, before, before + 1)
         {
+            Ok(moved) => moved,
+            Err(error) => return self.settle_claim(device, dev, number, before, error),
+        };
+        if moved {
             self.conn
                 .execute("UPDATE cairn_devices SET pending = 0 WHERE dev = ?1", [dev])?;
             return Ok(true);
         }
+        self.leave_claimed_id(dev, number, Left::Copied)?;
+        Ok(false)
+    }
+
+    /// Settles, in this process, a claim whose compare-and-set failed with `error`
+    /// (`spec/storage.md` section 15.1): the record is read again.
+    ///
+    /// - Still at `before`: the compare-and-set is tried once more. If it lands, the claim is
+    ///   finished; if the record moved meanwhile, another copy moved it and the id is left, as
+    ///   after a copy, returning `false`.
+    /// - At the claim (`before + 1`): this compare-and-set may have landed before it failed, or
+    ///   another copy's claim of the same number moved it; the two cannot be told apart, so
+    ///   the id is left and `claimUnconfirmed` logged, returning `false`.
+    /// - At any other value: another copy moved it; the id is left, returning `false`.
+    ///
+    /// When the record cannot be read again, or the second compare-and-set fails with an
+    /// error too, the claim is undone, so its batch is never sent with the record unmoved, and
+    /// `error` is returned. A record that moved anyway is then found at the next write or
+    /// claim, whose compare-and-set from `before` fails, and the id is left there.
+    fn settle_claim(
+        &mut self,
+        device: DeviceId,
+        dev: i64,
+        number: u64,
+        before: u64,
+        error: crate::error::Error,
+    ) -> Result<bool> {
+        let retried = match self.platform.load_write_number(&device) {
+            Ok(Some(recorded)) if recorded == before + 1 => {
+                self.leave_claimed_id(dev, number, Left::Unconfirmed)?;
+                return Ok(false);
+            }
+            Ok(recorded) if recorded != Some(before) => {
+                self.leave_claimed_id(dev, number, Left::Copied)?;
+                return Ok(false);
+            }
+            Ok(_) => self
+                .platform
+                .compare_and_set_write_number(&device, before, before + 1)
+                .map_err(drop),
+            Err(_) => Err(()),
+        };
+        match retried {
+            Ok(true) => {
+                self.conn
+                    .execute("UPDATE cairn_devices SET pending = 0 WHERE dev = ?1", [dev])?;
+                Ok(true)
+            }
+            Ok(false) => {
+                self.leave_claimed_id(dev, number, Left::Copied)?;
+                Ok(false)
+            }
+            Err(()) => {
+                let tx = SqlTransaction::begin(&self.conn)?;
+                self.undo_claim(dev, number)?;
+                tx.commit()?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Forgets the claim of batch `number` of the id `dev`, whose record another copy moved
+    /// (or, for [`Left::Unconfirmed`], may have), and takes a new device id at once
+    /// (`spec/storage.md` section 4.5).
+    fn leave_claimed_id(&mut self, dev: i64, number: u64, why: Left) -> Result<()> {
         let tx = SqlTransaction::begin(&self.conn)?;
         self.undo_claim(dev, number)?;
         self.cap_saw_of(dev)?;
@@ -104,11 +184,37 @@ impl Database {
         self.device = new;
         self.device_row = new_dev;
         self.held = 0;
-        self.log(LogLevel::Warn, "copied", |_| {
-            "another copy of the database wrote or sealed under its device id: it took a new one"
-                .to_owned()
-        });
-        Ok(false)
+        match why {
+            Left::Copied => self.log(LogLevel::Warn, "copied", |_| {
+                "another copy of the database wrote or sealed under its device id: it took a \
+                 new one"
+                    .to_owned()
+            }),
+            Left::Unconfirmed => self.log(LogLevel::Warn, "claimUnconfirmed", |_| {
+                "a batch claim was not confirmed: the batch is forgotten, its writes stay on \
+                 this device, and the device id is left"
+                    .to_owned()
+            }),
+        }
+        Ok(())
+    }
+
+    /// Fails while a claim the file keeps as pending did not settle (its compare-and-set and
+    /// the undo after it both failed): opening the database settles it (`check_copied`), and
+    /// until then its batch must be neither sent nor followed by another claim.
+    pub(crate) fn refuse_pending_claims(&self) -> Result<()> {
+        let pending: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM cairn_devices WHERE pending = 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        if pending {
+            return err(
+                ErrorKind::Storage,
+                "a batch claim did not settle; reopen the database",
+            );
+        }
+        Ok(())
     }
 
     /// The last report sequence recorded outside the file for the database `sync_id`, 0 if
@@ -732,7 +838,7 @@ mod tests {
     fn a_take_whose_record_fails_part_way_puts_back_what_it_moved() {
         use crate::{SyncChange, SyncMeta};
         let platform = Arc::new(TestPlatform::new(1, 7));
-        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failing = Arc::new(std::sync::atomic::AtomicU8::new(OFF));
         let mut db = Database::open(
             Location::Memory,
             "t",
@@ -740,7 +846,7 @@ mod tests {
             Box::new(Failing {
                 inner: Arc::clone(&platform),
                 id: [0x0c; 16],
-                on: Arc::clone(&failing),
+                mode: Arc::clone(&failing),
             }),
         )
         .unwrap();
@@ -752,7 +858,7 @@ mod tests {
         db.take_device_id(w).unwrap();
         insert_key(&mut db, "b");
         // The second record cannot be written: the platform fails on it.
-        failing.store(true, AtomicOrdering::Relaxed);
+        failing.store(ALWAYS, AtomicOrdering::Relaxed);
         let failed = db.write_sync(&[SyncChange::TakeDeviceId {
             id: [0x0d; 16],
             from: &[(y, 0), (w, 0)],
@@ -767,6 +873,177 @@ mod tests {
         );
     }
 
+    /// A claim whose compare-and-set fails with an error is settled at once: undone while the
+    /// record has not moved, so its batch is never sent with the record behind it, and the id
+    /// left when the record moved.
+    #[test]
+    fn a_claim_whose_record_fails_is_settled_at_once() {
+        use crate::{SyncChange, SyncMeta};
+        let platform = Arc::new(TestPlatform::new(1, 7));
+        let failing = Arc::new(std::sync::atomic::AtomicU8::new(OFF));
+        let w = [0x0c; 16];
+        let mut db = Database::open(
+            Location::Memory,
+            "t",
+            &[items_schema()],
+            Box::new(Failing {
+                inner: Arc::clone(&platform),
+                id: w,
+                mode: Arc::clone(&failing),
+            }),
+        )
+        .unwrap();
+        db.write_sync(&[SyncChange::Meta(SyncMeta::SyncId, Some(&[3; 16]))])
+            .unwrap();
+        db.take_device_id(w).unwrap();
+        insert_key(&mut db, "a");
+        let claimed = |db: &Database| -> (i64, i64) {
+            db.conn
+                .query_row(
+                    "SELECT claimed, pending FROM cairn_devices WHERE id = ?1",
+                    [w.to_vec()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        failing.store(ALWAYS, AtomicOrdering::Relaxed);
+        let failed = db.claim_batch(w, 1, &[]);
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::Storage);
+        assert_eq!(claimed(&db), (0, 0), "undone");
+        assert_eq!(platform.load_write_number(&w).unwrap(), Some(1));
+        assert_eq!(db.read_sync().unwrap().sent.len(), 0);
+        // Claimed again once the record can be written.
+        failing.store(OFF, AtomicOrdering::Relaxed);
+        assert!(db.claim_batch(w, 1, &[]).unwrap());
+        assert_eq!(claimed(&db), (1, 0));
+        assert_eq!(platform.load_write_number(&w).unwrap(), Some(2));
+        // Another copy moved the record, and the compare-and-set fails: the id is left.
+        platform.store_write_number(&w, 9).unwrap();
+        failing.store(ALWAYS, AtomicOrdering::Relaxed);
+        assert!(!db.claim_batch(w, 2, &[]).unwrap());
+        assert_eq!(claimed(&db), (1, 0));
+        assert_ne!(db.device_id(), w);
+        // A claim left pending (here set by hand: its undo failed too) is refused until the
+        // database is opened again.
+        db.conn
+            .execute(
+                "UPDATE cairn_devices SET pending = 1 WHERE id = ?1",
+                [w.to_vec()],
+            )
+            .unwrap();
+        assert_eq!(db.read_sync().unwrap_err().kind(), ErrorKind::Storage);
+        let device = db.device_id();
+        assert_eq!(
+            db.claim_batch(device, 1, &[]).unwrap_err().kind(),
+            ErrorKind::Storage
+        );
+    }
+
+    /// A database under the own id `w` that wrote one transaction, on a platform whose record
+    /// of `w` fails as `mode` says, and whose logger counts `event`.
+    fn failing_claimer(
+        event: &'static str,
+    ) -> (
+        Database,
+        Arc<TestPlatform>,
+        Arc<std::sync::atomic::AtomicU8>,
+        Arc<AtomicUsize>,
+    ) {
+        use crate::{SyncChange, SyncMeta};
+        let (platform, seen) = logged(TestPlatform::new(1, 7), event);
+        let platform = Arc::new(platform);
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(OFF));
+        let w = [0x0c; 16];
+        let mut db = Database::open(
+            Location::Memory,
+            "t",
+            &[items_schema()],
+            Box::new(Failing {
+                inner: Arc::clone(&platform),
+                id: w,
+                mode: Arc::clone(&mode),
+            }),
+        )
+        .unwrap();
+        db.write_sync(&[SyncChange::Meta(SyncMeta::SyncId, Some(&[3; 16]))])
+            .unwrap();
+        db.take_device_id(w).unwrap();
+        insert_key(&mut db, "a");
+        (db, platform, mode, seen)
+    }
+
+    fn claimed_and_pending(db: &Database, id: DeviceId) -> (i64, i64) {
+        db.conn
+            .query_row(
+                "SELECT claimed, pending FROM cairn_devices WHERE id = ?1",
+                [id.to_vec()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// A compare-and-set that fails once: the record has not moved, the retry lands, and the
+    /// claim is finished.
+    #[test]
+    fn a_claim_whose_record_fails_once_lands_on_the_retry() {
+        let (mut db, platform, mode, copied) = failing_claimer("copied");
+        let w = [0x0c; 16];
+        mode.store(ONCE, AtomicOrdering::Relaxed);
+        assert!(db.claim_batch(w, 1, &[]).unwrap());
+        assert_eq!(claimed_and_pending(&db, w), (1, 0));
+        assert_eq!(platform.load_write_number(&w).unwrap(), Some(2));
+        assert_eq!(db.device_id(), w);
+        assert_eq!(copied.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    /// A compare-and-set that fails, a record read again still behind, and another copy that
+    /// moves it before the retry: the retry does not land, so the id is left, as after a copy.
+    #[test]
+    fn a_claim_whose_retry_loses_to_another_copy_leaves_the_id() {
+        let (mut db, platform, mode, copied) = failing_claimer("copied");
+        let w = [0x0c; 16];
+        mode.store(RACED, AtomicOrdering::Relaxed);
+        assert!(!db.claim_batch(w, 1, &[]).unwrap());
+        assert_eq!(claimed_and_pending(&db, w), (0, 0));
+        assert_eq!(platform.load_write_number(&w).unwrap(), Some(9));
+        assert_ne!(db.device_id(), w);
+        assert_eq!(copied.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    /// A compare-and-set that lands and then fails: the record is at the claim, which another
+    /// copy's claim could also have made. The id is left, `claimUnconfirmed` is logged, not
+    /// `copied`, and the record stays where it is.
+    #[test]
+    fn a_claim_that_lands_then_fails_leaves_the_id_unconfirmed() {
+        let (mut db, platform, mode, unconfirmed) = failing_claimer("claimUnconfirmed");
+        let w = [0x0c; 16];
+        mode.store(LANDS_THEN_FAILS, AtomicOrdering::Relaxed);
+        assert!(!db.claim_batch(w, 1, &[]).unwrap());
+        assert_eq!(claimed_and_pending(&db, w), (0, 0));
+        assert_eq!(platform.load_write_number(&w).unwrap(), Some(2));
+        assert_ne!(db.device_id(), w);
+        assert_eq!(unconfirmed.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(db.read_sync().unwrap().sent.len(), 0);
+    }
+
+    /// A compare-and-set that fails, and a record that cannot be read again: the claim is
+    /// undone, the error returned, and the id kept; the batch can be claimed again later.
+    #[test]
+    fn a_claim_whose_record_cannot_be_read_again_is_undone() {
+        let (mut db, platform, mode, copied) = failing_claimer("copied");
+        let w = [0x0c; 16];
+        mode.store(UNREADABLE, AtomicOrdering::Relaxed);
+        let failed = db.claim_batch(w, 1, &[]);
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::Storage);
+        assert_eq!(claimed_and_pending(&db, w), (0, 0));
+        assert_eq!(db.device_id(), w);
+        assert_eq!(copied.load(AtomicOrdering::Relaxed), 0);
+        mode.store(OFF, AtomicOrdering::Relaxed);
+        assert_eq!(platform.load_write_number(&w).unwrap(), Some(1));
+        assert!(db.claim_batch(w, 1, &[]).unwrap());
+        assert_eq!(claimed_and_pending(&db, w), (1, 0));
+    }
+
     fn items_schema() -> Schema {
         Schema::from_json(&serde_json::json!({
             "version": 1,
@@ -775,11 +1052,28 @@ mod tests {
         .unwrap()
     }
 
-    /// A platform whose compare-and-set fails with an error for `id` while `on` is set.
+    /// How [`Failing`] fails for its id.
+    const OFF: u8 = 0;
+    /// Every compare-and-set fails with an error.
+    const ALWAYS: u8 = 1;
+    /// The next compare-and-set fails with an error; the ones after it work.
+    const ONCE: u8 = 2;
+    /// The next compare-and-set lands, then fails with an error; the ones after it work.
+    const LANDS_THEN_FAILS: u8 = 3;
+    /// Every compare-and-set and every read of the record fails with an error.
+    const UNREADABLE: u8 = 4;
+    /// The next compare-and-set fails with an error, and another copy moves the record to 9
+    /// right after the next read of it.
+    const RACED: u8 = 5;
+    /// [`RACED`], once its compare-and-set failed.
+    const RACED_READ: u8 = 6;
+
+    /// A platform whose record fails for `id` as `mode` says ([`OFF`], [`ALWAYS`], [`ONCE`],
+    /// [`LANDS_THEN_FAILS`], [`UNREADABLE`] or [`RACED`]).
     struct Failing {
         inner: Arc<TestPlatform>,
         id: DeviceId,
-        on: Arc<std::sync::atomic::AtomicBool>,
+        mode: Arc<std::sync::atomic::AtomicU8>,
     }
 
     impl Platform for Failing {
@@ -790,6 +1084,18 @@ mod tests {
             self.inner.fill_random(bytes)
         }
         fn load_write_number(&self, device: &DeviceId) -> Result<Option<u64>> {
+            if *device == self.id {
+                match self.mode.load(AtomicOrdering::Relaxed) {
+                    UNREADABLE => return err(ErrorKind::Storage, "the record cannot be read"),
+                    RACED_READ => {
+                        self.mode.store(OFF, AtomicOrdering::Relaxed);
+                        let read = self.inner.load_write_number(device);
+                        self.inner.store_write_number(device, 9)?;
+                        return read;
+                    }
+                    _ => {}
+                }
+            }
             self.inner.load_write_number(device)
         }
         fn store_write_number(&self, device: &DeviceId, number: u64) -> Result<()> {
@@ -801,8 +1107,27 @@ mod tests {
             expected: u64,
             number: u64,
         ) -> Result<bool> {
-            if *device == self.id && self.on.load(AtomicOrdering::Relaxed) {
-                return err(ErrorKind::Storage, "the record cannot be written");
+            if *device == self.id {
+                match self.mode.load(AtomicOrdering::Relaxed) {
+                    ALWAYS | UNREADABLE => {
+                        return err(ErrorKind::Storage, "the record cannot be written");
+                    }
+                    ONCE => {
+                        self.mode.store(OFF, AtomicOrdering::Relaxed);
+                        return err(ErrorKind::Storage, "the record cannot be written");
+                    }
+                    RACED => {
+                        self.mode.store(RACED_READ, AtomicOrdering::Relaxed);
+                        return err(ErrorKind::Storage, "the record cannot be written");
+                    }
+                    LANDS_THEN_FAILS => {
+                        self.mode.store(OFF, AtomicOrdering::Relaxed);
+                        self.inner
+                            .compare_and_set_write_number(device, expected, number)?;
+                        return err(ErrorKind::Storage, "the answer was lost");
+                    }
+                    _ => {}
+                }
             }
             self.inner
                 .compare_and_set_write_number(device, expected, number)
@@ -812,6 +1137,9 @@ mod tests {
         }
         fn file_exists(&self, path: &std::path::Path) -> Result<bool> {
             self.inner.file_exists(path)
+        }
+        fn logger(&self) -> Option<&crate::log::Logger> {
+            self.inner.logger()
         }
     }
 }

@@ -618,9 +618,8 @@ impl DatabaseSync {
             return Err(SendError::Refused(Error::InvalidValue));
         }
         let mut cutoffs = BTreeMap::new();
-        let by_cascade = self.removed_by_trusted_cascade();
         for device in known.keys().filter(|d| !kept.contains(d)) {
-            let existing = |id: &DeviceId| self.trusted_cutoff(id, &by_cascade);
+            let existing = |id: &DeviceId| self.reset_cutoff(device, id, &kept);
             cutoffs.extend(self.cutoffs_of(device, Some(&existing)));
         }
         let epoch = state.highest_epoch() + 1;
@@ -1533,144 +1532,68 @@ impl DatabaseSync {
             .map_err(SendError::Random)
     }
 
-    /// The cut-off of `id` that a reset keeps (6.4 steps 8 and 9). A `[0, null]` named only by
-    /// removals that are not trusted (void, superseded or untrusted) is no cut-off: those
-    /// removals could not set the id's work aside, so a reset names what this device holds
-    /// instead, as for a device no removal named. A `[0, null]` no removal names, or of a
-    /// device in `by_cascade` (the cascade removes it when only trusted removal points count,
-    /// [`DatabaseSync::removed_by_trusted_cascade`]), is kept, so a removal signed by a
-    /// removed device cannot bring back what the cascade set aside.
-    fn trusted_cutoff(&self, id: &DeviceId, by_cascade: &BTreeSet<Fingerprint>) -> Option<Cutoff> {
+    /// The cut-off of `id`, an id of `device`, that a reset keeping `kept` names (7.8 step 3),
+    /// or `None` to name what this device holds. A cut-off above 0 is kept: trusted removal
+    /// points name it, and none names less. A `[0, null]` may come from a removal that names
+    /// 0, or from removals that are not trusted naming the lowest number. So the reset reads
+    /// the removal points that name `id` and that it vouches for: those trusted, and those
+    /// signed by a device it keeps, as the person resetting vouches for those devices. It
+    /// names the lowest number they name (several hashes there: disputed). If it vouches for
+    /// none, a device none of whose adds stands, and that no reset keeps, keeps `[0, null]`,
+    /// since nothing it wrote was ever taken in, and another names what this device holds.
+    fn reset_cutoff(
+        &self,
+        device: &Fingerprint,
+        id: &DeviceId,
+        kept: &[Fingerprint],
+    ) -> Option<Cutoff> {
         let state = self.list.state();
         let cutoff = state.cutoffs().get(id)?;
         if cutoff.number > 0 {
             return Some(cutoff.clone());
         }
-        let mut named_at_all = false;
+        let mut vouched: Vec<LastBatch> = Vec::new();
+        let mut never_stood = true;
         for entry in self.list.entries() {
-            let names = match &entry.body().kind {
-                Kind::RemoveDevice { cutoffs, .. } | Kind::Reset { cutoffs, .. } => {
-                    cutoffs.contains_key(id)
+            let hash = entry.hash();
+            let named = match &entry.body().kind {
+                Kind::RemoveDevice { cutoffs, .. } => cutoffs.get(id),
+                Kind::Reset { keep, cutoffs, .. } => {
+                    // A reset that keeps the device founds it as an add does (6.4 step 4).
+                    if keep.contains(device) {
+                        never_stood = false;
+                    }
+                    cutoffs.get(id)
                 }
-                _ => false,
+                Kind::Create { device_keys, .. } | Kind::AddDevice { device_keys } => {
+                    if device_keys.fingerprint() == *device && !state.void().contains(&hash) {
+                        never_stood = false;
+                    }
+                    None
+                }
+                Kind::Rotate(_) => None,
             };
-            if !names {
+            let Some(named) = named else {
                 continue;
-            }
-            let hash = entry.hash();
-            named_at_all = true;
-            if !state.void().contains(&hash)
-                && !state.superseded().contains(&hash)
-                && !state.untrusted().contains(&hash)
-            {
-                return Some(cutoff.clone());
+            };
+            let counts = !state.void().contains(&hash) && !state.superseded().contains(&hash);
+            let trusted = !state.untrusted().contains(&hash) || kept.contains(&entry.body().signer);
+            if counts && trusted {
+                vouched.push(*named);
             }
         }
-        let device = state
-            .known_device_ids()
+        let Some(lowest) = vouched.iter().map(|batch| batch.number).min() else {
+            return never_stood.then(|| cutoff.clone());
+        };
+        let hashes: BTreeSet<Hash> = vouched
             .iter()
-            .find(|(_, ids)| ids.contains(id))
-            .map(|(device, _)| *device);
-        let by_cascade = device.is_some_and(|device| by_cascade.contains(&device));
-        (!named_at_all || by_cascade).then(|| cutoff.clone())
-    }
-
-    /// The devices the cascade (6.4 step 4) removes when only trusted removal points count, as
-    /// a fixed point computed once: a device with no trusted removal point of its own, whose
-    /// every `create` or `addDevice` that counts is an add signed by a device with trusted
-    /// removal points (its own or, by the cascade, its adders') none of which saw that add.
-    /// A `create`, or an add by the identity or by a device not removed, stands.
-    fn removed_by_trusted_cascade(&self) -> BTreeSet<Fingerprint> {
-        let state = self.list.state();
-        let mut points: BTreeMap<Fingerprint, BTreeSet<Hash>> = BTreeMap::new();
-        for entry in self.list.entries() {
-            let hash = entry.hash();
-            if state.void().contains(&hash)
-                || state.superseded().contains(&hash)
-                || state.untrusted().contains(&hash)
-            {
-                continue;
-            }
-            match &entry.body().kind {
-                Kind::RemoveDevice { device, .. } => {
-                    points.entry(*device).or_default().insert(hash);
-                }
-                Kind::Reset { keep, .. } => {
-                    // A point of every device known in what it saw and not kept (6.4 step 3).
-                    let seen = self.ancestors(&[hash]);
-                    let known: BTreeSet<Fingerprint> = seen
-                        .iter()
-                        .filter_map(|seen| self.list.entry(seen))
-                        .filter_map(|entry| match &entry.body().kind {
-                            Kind::Create { device_keys, .. } | Kind::AddDevice { device_keys } => {
-                                Some(device_keys.fingerprint())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    for device in known.iter().filter(|d| !keep.contains(d)) {
-                        points.entry(*device).or_default().insert(hash);
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Each device's adds that count: (hash, signer), or none when a `create` adds it.
-        let mut adds: BTreeMap<Fingerprint, Option<Vec<(Hash, Fingerprint)>>> = BTreeMap::new();
-        for entry in self.list.entries() {
-            let hash = entry.hash();
-            let signer = entry.body().signer;
-            // An add void by a reset (step 2) does not count; one void because its signer is
-            // removed (step 6) still does, since step 4 reads the adds before that step.
-            if state.void().contains(&hash) && !state.removed().contains(&signer) {
-                continue;
-            }
-            match &entry.body().kind {
-                Kind::Create { device_keys, .. } => {
-                    adds.insert(device_keys.fingerprint(), None);
-                }
-                Kind::AddDevice { device_keys } => {
-                    if let Some(list) = adds
-                        .entry(device_keys.fingerprint())
-                        .or_insert(Some(Vec::new()))
-                    {
-                        list.push((hash, signer));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut saw = Saw::new(&self.list);
-        let mut cascaded = BTreeSet::new();
-        loop {
-            let mut grew = false;
-            for (device, device_adds) in &adds {
-                let Some(device_adds) = device_adds else {
-                    continue;
-                };
-                if device_adds.is_empty() || points.contains_key(device) {
-                    continue;
-                }
-                let removes = device_adds.iter().all(|(add, signer)| {
-                    points.get(signer).is_some_and(|signer_points| {
-                        !signer_points.is_empty()
-                            && !signer_points.iter().any(|point| saw.saw(point, add))
-                    })
-                });
-                if removes {
-                    let inherited: BTreeSet<Hash> = device_adds
-                        .iter()
-                        .flat_map(|(_, signer)| points[signer].iter().copied())
-                        .collect();
-                    points.insert(*device, inherited);
-                    cascaded.insert(*device);
-                    grew = true;
-                }
-            }
-            if !grew {
-                return cascaded;
-            }
-        }
+            .filter(|batch| batch.number == lowest)
+            .filter_map(|batch| batch.hash)
+            .collect();
+        Some(Cutoff {
+            number: if hashes.is_empty() { 0 } else { lowest },
+            hashes: hashes.into_iter().collect(),
+        })
     }
 
     /// The device ids of `device` in the list.
@@ -1760,58 +1683,5 @@ impl DatabaseSync {
             number: 0,
             hash: None,
         }
-    }
-}
-
-/// What entries saw (6.4), worked out from the side of the earlier entry: once per entry
-/// asked about (an add), its descendants as one bit per entry held. Adds asked about are few
-/// next to removal points, so a list a thief made long with removals costs one walk per add.
-struct Saw {
-    index: BTreeMap<Hash, usize>,
-    children: Vec<Vec<usize>>,
-    descendants: BTreeMap<usize, Vec<u64>>,
-}
-
-impl Saw {
-    fn new(list: &crate::device_list::DeviceList) -> Self {
-        let index: BTreeMap<Hash, usize> = list
-            .entries()
-            .enumerate()
-            .map(|(at, entry)| (entry.hash(), at))
-            .collect();
-        let mut children = vec![Vec::new(); index.len()];
-        for (at, entry) in list.entries().enumerate() {
-            for parent in &entry.body().parents {
-                if let Some(&p) = index.get(parent) {
-                    children[p].push(at);
-                }
-            }
-        }
-        Self {
-            index,
-            children,
-            descendants: BTreeMap::new(),
-        }
-    }
-
-    /// Whether `later` saw `earlier`: it is `earlier`, or has it as an ancestor.
-    fn saw(&mut self, later: &Hash, earlier: &Hash) -> bool {
-        let (Some(&from), Some(&to)) = (self.index.get(earlier), self.index.get(later)) else {
-            return false;
-        };
-        let children = &self.children;
-        let bits = self.descendants.entry(from).or_insert_with(|| {
-            let mut bits = vec![0u64; children.len().div_ceil(64)];
-            let mut stack = vec![from];
-            while let Some(i) = stack.pop() {
-                if bits[i / 64] & (1 << (i % 64)) != 0 {
-                    continue;
-                }
-                bits[i / 64] |= 1 << (i % 64);
-                stack.extend(children[i].iter().copied());
-            }
-            bits
-        });
-        bits[to / 64] & (1 << (to % 64)) != 0
     }
 }

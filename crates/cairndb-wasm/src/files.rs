@@ -103,6 +103,10 @@ pub(crate) fn sync(path: &Path) -> Result<()> {
 }
 
 /// Renames `from` to `to`, replacing a file at `to`.
+///
+/// **Not atomic in the OPFS pool** (see [`rename_in_pool`]): a stop part way can leave no file
+/// at `to`, with the bytes still at `from`. A caller that needs `to` to hold the old or the new
+/// bytes after a crash must look for `from` when `to` is missing.
 pub(crate) fn rename(from: &Path, to: &Path) -> Result<()> {
     if let Some(renamed) = crate::nodefs::rename(&text(from)?, &text(to)?) {
         return renamed.map_err(|()| {
@@ -118,6 +122,8 @@ pub(crate) fn rename(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// A rename in the OPFS pool: `to` removed, `from`'s bytes imported as `to`, then `from` removed.
+/// The pool has no rename, and an import cannot replace a file, so `to` is gone from its removal
+/// until the import commits.
 fn rename_in_pool(
     pool: &sqlite_wasm_vfs::sahpool::OpfsSAHPoolUtil,
     from: &Path,

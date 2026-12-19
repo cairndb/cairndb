@@ -1,6 +1,6 @@
-//! The first, plain implementation of the device list's rules (`spec/sync.md` 6.3 to 6.5), kept
-//! for the tests as a reference: it computes the state of an entry's ancestors in full for every
-//! entry, and keeps a set of ancestors per entry. The tests check that [`Graph`](super::graph::Graph),
+//! The first, plain implementation of the device list's rules (`spec/sync.md` 6.3 to 6.5), kept for
+//! the tests as a reference: it computes the state of an entry's ancestors in full for every entry,
+//! and keeps a set of ancestors per entry. The tests check that [`Graph`](super::graph::Graph),
 //! which keeps state per entry instead, gives the same refusals and the same state.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -41,9 +41,26 @@ impl Reference {
         self.state = self.compute(&self.all);
     }
 
-    /// Adds `node` if it is authorised in the state of its ancestors (6.3). The state of
-    /// everything held is computed again by [`Reference::refresh`]. Every parent must be held. `identity_grant_passes` says whether its identity
-    /// grant passed the checks of 6.3, for an entry that starts an epoch.
+    /// The state of the held entries at `members`, which must hold every ancestor of each.
+    pub(crate) fn state_of(&self, members: &[usize]) -> State {
+        let mut bits = Bits::default();
+        for &i in members {
+            bits.insert(i);
+        }
+        self.compute(&bits)
+    }
+
+    /// Takes back the entry held last.
+    pub(crate) fn pop(&mut self) {
+        let held = self.held.pop().expect("an entry is held");
+        self.index.remove(&held.node.hash);
+        self.all.remove(self.held.len());
+    }
+
+    /// Adds `node` if it is authorised in the state of its ancestors (6.3). The state of everything
+    /// held is computed again by [`Reference::refresh`]. Every parent must be held.
+    /// `identity_grant_passes` says whether its identity grant passed the checks of 6.3, for an
+    /// entry that starts an epoch.
     pub(crate) fn insert(
         &mut self,
         node: Node,
@@ -218,24 +235,32 @@ impl Reference {
             })
             .collect();
 
-        // 2. Void by a reset that did not see the entry, knows its signer and does not keep
-        // it, unless a reset that saw both keeps it.
+        // 2. Void by a reset: an entry that a reset did not see, of a device the reset knows
+        // and does not keep, unless a reset that saw that one and keeps the device saw the
+        // entry or was seen by it; and an entry of a device whose every add it saw is void by a
+        // reset, unless a reset it saw keeps the device. Ancestors come first, so one pass.
         let mut void = BTreeSet::new();
         for &n in &nodes {
             let Signer::Device(signer) = node(n).signer else {
                 continue;
             };
-            let voided = resets.iter().any(|&z| {
+            let dropped = resets.iter().any(|&z| {
                 !saw(n, z)
                     && self.held[z].known_before.contains(&signer)
                     && !keeps(z, &signer)
                     && !resets.iter().any(|&later| {
                         self.held[later].ancestors.contains(z)
-                            && saw(n, later)
+                            && (saw(n, later) || saw(later, n))
                             && keeps(later, &signer)
                     })
             });
-            if voided {
+            let unfounded = !resets.is_empty()
+                && !nodes.iter().any(|&a| {
+                    self.held[n].ancestors.contains(a)
+                        && (node(a).action.added() == Some(&signer) && !void.contains(&a)
+                            || keeps(a, &signer))
+                });
+            if dropped || unfounded {
                 void.insert(n);
             }
         }
@@ -258,77 +283,84 @@ impl Reference {
             }
         }
 
-        // 4. Cascade: a device whose every add that is not void was signed by a removed device
-        // unseen by its removals is removed with them.
-        let mut adds: BTreeMap<Fingerprint, Vec<usize>> = BTreeMap::new();
-        for &n in nodes.iter().filter(|n| !void.contains(n)) {
-            if let Action::Create { device, .. } | Action::AddDevice { device, .. } = node(n).action
-            {
-                adds.entry(device).or_default().push(n);
-            }
-        }
+        // 4. Standing: the least set of entries that holds every entry of the identity, and
+        // each other entry `e` not void by a reset whose signer `D` has an add that stands, or a
+        // reset that keeps it, among `e`'s ancestors, if every removal point of `D` but `e` saw
+        // `e`, or one that stands did.
+        let no_points = BTreeSet::new();
+        let mut stands: BTreeSet<usize> = nodes
+            .iter()
+            .copied()
+            .filter(|&n| node(n).signer == Signer::Identity)
+            .collect();
         loop {
-            let mut gained = Vec::new();
-            for (device, its) in &adds {
-                if points.contains_key(device) {
-                    continue;
-                }
-                let unseen_by_removal = |n: usize| match (&node(n).action, node(n).signer) {
-                    (Action::AddDevice { .. }, Signer::Device(signer)) => points
-                        .get(&signer)
-                        .is_some_and(|ps| !ps.iter().any(|&p| saw(n, p))),
-                    _ => false,
-                };
-                if its.iter().all(|&n| unseen_by_removal(n)) {
-                    let inherited: BTreeSet<usize> = its
-                        .iter()
-                        .filter_map(|&n| match node(n).signer {
-                            Signer::Device(signer) => points.get(&signer),
-                            Signer::Identity => None,
-                        })
-                        .flatten()
-                        .copied()
-                        .collect();
-                    gained.push((*device, inherited));
-                }
-            }
-            if gained.is_empty() {
+            let more: Vec<usize> = nodes
+                .iter()
+                .copied()
+                .filter(|n| !stands.contains(n) && !void.contains(n))
+                .filter(|&n| {
+                    let Signer::Device(signer) = node(n).signer else {
+                        return false;
+                    };
+                    let founded = nodes.iter().any(|&a| {
+                        stands.contains(&a)
+                            && (node(a).action.added() == Some(&signer) || keeps(a, &signer))
+                            && self.held[n].ancestors.contains(a)
+                    });
+                    let others = points.get(&signer).unwrap_or(&no_points);
+                    let mut others = others.iter().copied().filter(|&r| r != n);
+                    let before = others.clone().all(|r| saw(n, r))
+                        || others.any(|r| stands.contains(&r) && saw(n, r));
+                    founded && before
+                })
+                .collect();
+            if more.is_empty() {
                 break;
             }
-            points.extend(gained);
+            stands.extend(more);
         }
 
-        // 5. Removed devices.
-        let removed: BTreeSet<Fingerprint> = points.keys().copied().collect();
-
-        // 6. Void by a removal: a removed device's entries, but its removals, that none of its
-        // removal points saw.
+        // 5. Removed devices: those with a removal point, and those that an add not void by a
+        // reset adds but no add that stands does, and no reset keeps. (A device whose every add
+        // is void by a reset, and that no reset keeps, is neither current nor removed.)
+        let mut ever_added = BTreeSet::new();
+        let mut known_ids: BTreeMap<Fingerprint, BTreeSet<DeviceId>> = BTreeMap::new();
+        let mut added = BTreeSet::new();
+        let mut claimed = BTreeSet::new();
         for &n in &nodes {
-            if let Signer::Device(signer) = node(n).signer
-                && !matches!(node(n).action, Action::RemoveDevice { .. })
-                && let Some(ps) = points.get(&signer)
-                && !ps.iter().any(|&p| saw(n, p))
+            if let Action::Reset { keep, .. } = &node(n).action {
+                added.extend(keep.iter().copied());
+            }
+            if let Action::Create { device, ids } | Action::AddDevice { device, ids } =
+                &node(n).action
             {
+                ever_added.insert(*device);
+                known_ids.entry(*device).or_default().extend(ids);
+                if stands.contains(&n) {
+                    added.insert(*device);
+                }
+                if !void.contains(&n) {
+                    claimed.insert(*device);
+                }
+            }
+        }
+        let removed: BTreeSet<Fingerprint> = ever_added
+            .iter()
+            .copied()
+            .filter(|device| {
+                points.contains_key(device) || (claimed.contains(device) && !added.contains(device))
+            })
+            .collect();
+
+        // 6. Void: an entry that does not stand, but a removal void only if by a reset.
+        for &n in &nodes {
+            if !stands.contains(&n) && !matches!(node(n).action, Action::RemoveDevice { .. }) {
                 void.insert(n);
             }
         }
         let live = |n: &usize| !void.contains(n);
 
         // 7. Current devices and their device ids.
-        let mut ever_added = BTreeSet::new();
-        let mut known_ids: BTreeMap<Fingerprint, BTreeSet<DeviceId>> = BTreeMap::new();
-        let mut added = BTreeSet::new();
-        for &n in &nodes {
-            if let Action::Create { device, ids } | Action::AddDevice { device, ids } =
-                &node(n).action
-            {
-                ever_added.insert(*device);
-                known_ids.entry(*device).or_default().extend(ids);
-                if live(&n) {
-                    added.insert(*device);
-                }
-            }
-        }
         let current: BTreeSet<Fingerprint> = added.difference(&removed).copied().collect();
         let ids = current
             .iter()
@@ -338,14 +370,11 @@ impl Reference {
             })
             .collect();
 
-        // 8. Cut-offs, from trusted removal points, the lowest number counting.
-        let trusted = |p: usize| match node(p).signer {
-            _ if matches!(node(p).action, Action::Reset { .. }) => true,
-            Signer::Identity => true,
-            Signer::Device(signer) => points
-                .get(&signer)
-                .is_none_or(|ps| ps.iter().any(|&q| saw(p, q))),
-        };
+        // 8. Cut-offs: the lowest number any removal point of the device names, with the
+        // hashes that trusted points (resets and removals that stand) name at that number;
+        // `[0, null]` if none does.
+        let trusted =
+            |p: usize| matches!(node(p).action, Action::Reset { .. }) || stands.contains(&p);
         let untrusted: BTreeSet<Hash> = points
             .values()
             .flatten()
@@ -355,17 +384,23 @@ impl Reference {
         let mut cutoffs = BTreeMap::new();
         for device in &removed {
             for id in known_ids.get(device).into_iter().flatten() {
-                let named: Vec<LastBatch> = points[device]
+                let named: Vec<(usize, LastBatch)> = points
+                    .get(device)
+                    .unwrap_or(&no_points)
                     .iter()
-                    .filter(|&&p| trusted(p))
-                    .filter_map(|&p| cutoffs_named(&node(p).action)?.get(id).copied())
+                    .filter_map(|&p| Some((p, *cutoffs_named(&node(p).action)?.get(id)?)))
                     .collect();
-                let number = named.iter().map(|batch| batch.number).min().unwrap_or(0);
+                let lowest = named
+                    .iter()
+                    .map(|(_, batch)| batch.number)
+                    .min()
+                    .unwrap_or(0);
                 let hashes: BTreeSet<Hash> = named
                     .iter()
-                    .filter(|batch| batch.number == number)
-                    .filter_map(|batch| batch.hash)
+                    .filter(|(p, batch)| batch.number == lowest && trusted(*p))
+                    .filter_map(|(_, batch)| batch.hash)
                     .collect();
+                let number = if hashes.is_empty() { 0 } else { lowest };
                 cutoffs.insert(
                     *id,
                     Cutoff {
@@ -489,6 +524,12 @@ impl Bits {
             self.0.resize(i / 64 + 1, 0);
         }
         self.0[i / 64] |= 1 << (i % 64);
+    }
+
+    fn remove(&mut self, i: usize) {
+        if let Some(word) = self.0.get_mut(i / 64) {
+            *word &= !(1 << (i % 64));
+        }
     }
 
     fn union_with(&mut self, other: &Self) {

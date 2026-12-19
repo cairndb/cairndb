@@ -240,20 +240,32 @@ pub(crate) fn move_out(db: &Database, version: u32, moved: &[Moved]) -> Result<O
                 |r| r.get(0),
             )
             .optional()?;
-        if held.is_some_and(|held| held != body) {
-            // Never lose a quarantined transaction: two under the same write ids are proof of
-            // reused ids, which `apply` refuses.
-            return Err(Error::new(
-                ErrorKind::Storage,
-                "a transaction to quarantine uses the write ids of a different quarantined one",
-            ));
+        if held.as_ref().is_some_and(|held| *held != body) {
+            // Two transactions under the same write ids: proof of reused ids. The quarantined
+            // one stays, as the evidence, and the device is marked as one that reused write
+            // ids (never this device's own row, as `apply` does); the one in the log still
+            // leaves it, so the rule that excludes it applies.
+            if row.dev == db.device_row {
+                db.log(crate::log::LogLevel::Warn, "ownIdReused", |_| {
+                    "a transaction of this device left the log for one kept under the same \
+                     write ids, which only a copy of this database can have made: the kept one \
+                     stays, and this device's own transaction is dropped"
+                        .to_owned()
+                });
+            } else {
+                conn.execute(
+                    "UPDATE cairn_devices SET refused = 1 WHERE dev = ?1",
+                    [row.dev],
+                )?;
+            }
+        } else {
+            conn.execute(
+                "INSERT INTO cairn_quarantine (dev, first, reason, version, body) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (dev, first) DO UPDATE SET reason = excluded.reason,
+                   version = excluded.version",
+                params![row.dev, row.first, row.reason, version, body],
+            )?;
         }
-        conn.execute(
-            "INSERT INTO cairn_quarantine (dev, first, reason, version, body) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (dev, first) DO UPDATE SET reason = excluded.reason,
-               version = excluded.version, body = excluded.body",
-            params![row.dev, row.first, row.reason, version, body],
-        )?;
         let mut statement =
             conn.prepare_cached("SELECT collection, key FROM cairn_writes WHERE txn = ?1")?;
         for record in statement.query_map([row.txn], |r| Ok((r.get(0)?, r.get(1)?)))? {

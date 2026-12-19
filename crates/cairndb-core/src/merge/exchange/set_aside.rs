@@ -177,10 +177,12 @@ impl Database {
     /// (`late` true, reason `late`) excludes. They go to `cairn_quarantine` as they are, and
     /// [`Database::cutoff`] or [`Database::late`] takes them back in once nothing excludes
     /// them. One the log holds already is left out, and so is one that does not decode,
-    /// counted in [`SetAsideReport::unreadable`]. One that uses write ids a different
-    /// quarantined transaction of its device uses (the same first write, or ranges that
-    /// overlap) is counted in [`SetAsideReport::refused`], and its device marked as one that
-    /// reused write ids. Returns how many were kept, in [`SetAsideReport::quarantined`].
+    /// counted in [`SetAsideReport::unreadable`]. One that uses write ids the log holds for
+    /// other transactions (checked by digest, as [`Database::apply`] checks them), or that a
+    /// different quarantined transaction of its device uses (the same first write, or ranges
+    /// that overlap), is counted in [`SetAsideReport::refused`], and its device marked as one
+    /// that reused write ids; so is one under this device's own id or its local id, but for
+    /// the mark. Returns how many were kept, in [`SetAsideReport::quarantined`].
     ///
     /// **Unstable**, as [`Database::cutoff`] is.
     ///
@@ -204,6 +206,12 @@ impl Database {
                     report.unreadable += 1;
                     continue;
                 };
+                if received.device == db.local.id {
+                    // The local id never leaves this device (`spec/storage.md` section 4.7):
+                    // refused, as `apply` refuses it, and no device row is made for it.
+                    report.refused += 1;
+                    continue;
+                }
                 db.conn.execute(
                     "INSERT OR IGNORE INTO cairn_devices (id, held) VALUES (?1, 0)",
                     [received.device.as_slice()],
@@ -213,7 +221,40 @@ impl Database {
                     [received.device.as_slice()],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                if received.last <= held {
+                if received.first <= held {
+                    // As `apply`: the same transaction the log holds is left out; any other
+                    // reuses write ids the log holds (`spec/storage.md` section 5.5). Kept, it
+                    // would stop the move out of the log of the one it overlaps when a cut-off
+                    // or a late frontier excludes it.
+                    let same = db
+                        .conn
+                        .query_row(
+                            "SELECT last, digest FROM cairn_transactions
+                             WHERE dev = ?1 AND first = ?2",
+                            params![dev, received.first],
+                            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                        )
+                        .optional()?
+                        .is_some_and(|(last, digest)| {
+                            last == received.last && digest == received.digest.as_slice()
+                        });
+                    if same {
+                        continue;
+                    }
+                    // This device's own row is never marked: its writes are its own log.
+                    if dev != db.device_row {
+                        db.conn.execute(
+                            "UPDATE cairn_devices SET refused = 1 WHERE dev = ?1",
+                            [dev],
+                        )?;
+                    }
+                    report.refused += 1;
+                    continue;
+                }
+                if received.device == db.device {
+                    // Only a copy of this database can have made it (`spec/storage.md` section
+                    // 5.5): refused, and this device's own row is never marked.
+                    report.refused += 1;
                     continue;
                 }
                 let kept: Option<Vec<u8>> = db
@@ -1155,6 +1196,136 @@ mod tests {
             .quarantine_received(&[Entry::from_bytes(vec![1, 2, 3])], false)
             .unwrap();
         assert_eq!((report.quarantined, report.unreadable), (0, 1));
+    }
+
+    /// B's b1 is in A's log. A copy of B's database writes c1 and c2 in one transaction, over
+    /// b1's write id and past it: sync must not keep it, or the cut-off that then moves b1 out
+    /// would meet a different transaction under b1's write ids.
+    #[cfg(feature = "sync")]
+    #[test]
+    fn a_set_aside_transaction_over_write_ids_the_log_holds_is_refused() {
+        let mut b = open(b'B');
+        b.insert("notes", &note("b1")).unwrap();
+        let mut copy = open(b'B');
+        copy.write(|tx| {
+            tx.insert("notes", &note("c1"))?;
+            tx.insert("notes", &note("c2")).map(|_| ())
+        })
+        .unwrap();
+        let mut a = open(b'A');
+        a.apply(&own_entries(&b)).unwrap();
+        a.cutoff(b.device_id(), Some(1)).unwrap();
+        let report = a.quarantine_received(&own_entries(&copy), false).unwrap();
+        assert_eq!((report.quarantined, report.refused), (0, 1));
+        assert_eq!(a.quarantine_counts().unwrap().2, [b.device_id()]);
+        // The cut-off moves b1 out.
+        let report = a.cutoff(b.device_id(), Some(0)).unwrap();
+        assert_eq!(report.quarantined, 1);
+        assert!(!has(&a, "b1"));
+        // One under A's own id, which only a copy of A can have made, is refused too.
+        let mut own_copy = open(b'A');
+        own_copy.insert("notes", &note("a1")).unwrap();
+        let report = a
+            .quarantine_received(&own_entries(&own_copy), false)
+            .unwrap();
+        assert_eq!((report.quarantined, report.refused), (0, 1));
+        a.check_derived_tables().unwrap();
+    }
+
+    /// B's b1 (write 1 alone) is in A's log, and a copy of B's database writes c1, also write 1
+    /// alone. Its range is no higher than what A holds, but it is a different transaction: sync
+    /// refuses it, as `apply` does, and marks B. B's own b1 given again is left out.
+    #[cfg(feature = "sync")]
+    #[test]
+    fn a_set_aside_single_write_over_a_held_one_is_refused_by_digest() {
+        let mut b = open(b'B');
+        b.insert("notes", &note("b1")).unwrap();
+        let mut copy = open(b'B');
+        copy.insert("notes", &note("c1")).unwrap();
+        let mut a = open(b'A');
+        a.apply(&own_entries(&b)).unwrap();
+        a.cutoff(b.device_id(), Some(1)).unwrap();
+        let report = a.quarantine_received(&own_entries(&b), false).unwrap();
+        assert_eq!((report.quarantined, report.refused), (0, 0));
+        assert_eq!(
+            a.quarantine_counts().unwrap().2,
+            Vec::<crate::DeviceId>::new()
+        );
+        let report = a.quarantine_received(&own_entries(&copy), false).unwrap();
+        assert_eq!((report.quarantined, report.refused), (0, 1));
+        assert_eq!(a.quarantine_counts().unwrap().2, [b.device_id()]);
+        assert!(has(&a, "b1") && !has(&a, "c1"));
+        a.check_derived_tables().unwrap();
+    }
+
+    /// A transaction under A's local id, which never leaves A: refused, as `apply` refuses it,
+    /// and no device row is made for the id.
+    #[cfg(feature = "sync")]
+    #[test]
+    fn a_set_aside_transaction_under_the_local_id_is_refused() {
+        let mut b = open(b'B');
+        b.insert("notes", &note("b1")).unwrap();
+        let mut a = open(b'A');
+        // Stands for a transaction made under A's local id: B's id is taken as A's local one.
+        a.local.id = b.device_id();
+        let report = a.quarantine_received(&own_entries(&b), false).unwrap();
+        assert_eq!((report.quarantined, report.refused), (0, 1));
+        let rows: i64 = a
+            .conn
+            .query_row(
+                "SELECT count(*) FROM cairn_devices WHERE id = ?1",
+                [b.device_id().to_vec()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert_eq!(
+            a.quarantine_counts().unwrap().2,
+            Vec::<crate::DeviceId>::new()
+        );
+    }
+
+    /// A different transaction already quarantined under the write ids of one the cut-off moves
+    /// out of the log (kept before sync refused such ones): both are evidence of reused ids.
+    /// The quarantined one stays, the device is marked, and the cut-off still applies.
+    #[test]
+    fn a_cutoff_meeting_a_different_quarantined_transaction_still_applies() {
+        let mut b = open(b'B');
+        b.insert("notes", &note("b1")).unwrap();
+        let mut copy = open(b'B');
+        copy.insert("notes", &note("c1")).unwrap();
+        let mut a = open(b'A');
+        a.apply(&own_entries(&b)).unwrap();
+        let dev: i64 = a
+            .conn
+            .query_row(
+                "SELECT dev FROM cairn_devices WHERE id = ?1",
+                [b.device_id().to_vec()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let other = own_entries(&copy)[0].as_bytes().to_vec();
+        a.conn
+            .execute(
+                "INSERT INTO cairn_quarantine (dev, first, reason, version, body)
+                 VALUES (?1, 1, 'removed', 1, ?2)",
+                rusqlite::params![dev, other],
+            )
+            .unwrap();
+        let report = a.cutoff(b.device_id(), Some(0)).unwrap();
+        assert_eq!(report.quarantined, 1);
+        assert!(!has(&a, "b1"));
+        let kept: Vec<u8> = a
+            .conn
+            .query_row(
+                "SELECT body FROM cairn_quarantine WHERE dev = ?1 AND first = 1",
+                [dev],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, other);
+        assert_eq!(a.quarantine_counts().unwrap().2, [b.device_id()]);
+        a.check_derived_tables().unwrap();
     }
 
     #[test]

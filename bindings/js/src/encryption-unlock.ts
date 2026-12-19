@@ -57,13 +57,19 @@ export async function waysForOpen(
       return { unlocked: await unlockExisting(data, at.keyFile, ask, wasm) };
     } catch (error) {
       // A failure of the app's own functions (a cancelled prompt, a key store that throws) ends
-      // the open, so the key file other tabs may have checked against stays. Otherwise none of
-      // the ways opens it, it is damaged, or a key store has no key for it: a new key file
-      // replaces it, as the open's does.
-      if (appFailures.has(error as object)) throw error;
+      // the open, so the key file other tabs may have checked against stays, and so does a
+      // damaged key file. Otherwise none of the ways opens it, or a key store has no key for
+      // it: the open keeps it aside under a new name and makes a new one.
+      if (appFailures.has(error as object) || !replaceable(error)) throw error;
     }
   }
   return waysForNew(data, ask, wasm);
+}
+
+/** Whether a key file that failed with `error` is one the open keeps aside and replaces. */
+function replaceable(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === "wrongKey" || code === "keyUnavailable";
 }
 
 /** Errors that the app's own functions gave (`ask` failed), not the key file. */

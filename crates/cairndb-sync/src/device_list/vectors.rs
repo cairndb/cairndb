@@ -1,4 +1,4 @@
-//! The device list vectors `devicelist-001` to `devicelist-020` (`spec/vectors/sync/README.md`,
+//! The device list vectors `devicelist-001` to `devicelist-035` (`spec/vectors/sync/README.md`,
 //! kind `deviceList`). Their entries are abstract: names stand for fingerprints, device ids and
 //! batch hashes, signatures are placeholders, and each entry's hash is given, so they run on the
 //! rules directly ([`Graph`](super::graph::Graph)). Each step's entries are given in several
@@ -21,7 +21,7 @@ use crate::error::Error;
 /// The orders each step is tried in.
 const ORDERS: u64 = 8;
 
-const VECTORS: [(&str, &str); 20] = [
+const VECTORS: [(&str, &str); 35] = [
     (
         "devicelist-001",
         include_str!("../../../../spec/vectors/sync/devicelist-001.json"),
@@ -101,6 +101,66 @@ const VECTORS: [(&str, &str); 20] = [
     (
         "devicelist-020",
         include_str!("../../../../spec/vectors/sync/devicelist-020.json"),
+    ),
+    (
+        "devicelist-021",
+        include_str!("../../../../spec/vectors/sync/devicelist-021.json"),
+    ),
+    (
+        "devicelist-022",
+        include_str!("../../../../spec/vectors/sync/devicelist-022.json"),
+    ),
+    (
+        "devicelist-023",
+        include_str!("../../../../spec/vectors/sync/devicelist-023.json"),
+    ),
+    (
+        "devicelist-024",
+        include_str!("../../../../spec/vectors/sync/devicelist-024.json"),
+    ),
+    (
+        "devicelist-025",
+        include_str!("../../../../spec/vectors/sync/devicelist-025.json"),
+    ),
+    (
+        "devicelist-026",
+        include_str!("../../../../spec/vectors/sync/devicelist-026.json"),
+    ),
+    (
+        "devicelist-027",
+        include_str!("../../../../spec/vectors/sync/devicelist-027.json"),
+    ),
+    (
+        "devicelist-028",
+        include_str!("../../../../spec/vectors/sync/devicelist-028.json"),
+    ),
+    (
+        "devicelist-029",
+        include_str!("../../../../spec/vectors/sync/devicelist-029.json"),
+    ),
+    (
+        "devicelist-030",
+        include_str!("../../../../spec/vectors/sync/devicelist-030.json"),
+    ),
+    (
+        "devicelist-031",
+        include_str!("../../../../spec/vectors/sync/devicelist-031.json"),
+    ),
+    (
+        "devicelist-032",
+        include_str!("../../../../spec/vectors/sync/devicelist-032.json"),
+    ),
+    (
+        "devicelist-033",
+        include_str!("../../../../spec/vectors/sync/devicelist-033.json"),
+    ),
+    (
+        "devicelist-034",
+        include_str!("../../../../spec/vectors/sync/devicelist-034.json"),
+    ),
+    (
+        "devicelist-035",
+        include_str!("../../../../spec/vectors/sync/devicelist-035.json"),
     ),
 ];
 

@@ -1,0 +1,176 @@
+{
+  "id": "devicelist-023",
+  "description": "P removes X, naming batch 9. X, already removed, signs on the parents before that removal a removal of P naming no batch, then on top of it a removal of itself naming batch 50. P's removal of X does not stand, since X's removal of P did not see it; X's removals do not stand either, since P's removal of X saw neither. The two devices removed each other: all three removals are untrusted, both cut-offs are [0, null] and a reset is advised.",
+  "spec": [
+    "sync.md#64-the-state-of-a-set-of-entries",
+    "sync.md#65-epochs"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "fa863624cd92b668c8bd8c501660776910d3d1d57eec23a6222f71c9f9f39a4c",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "P",
+      "ids": [
+        "p1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "913bb6662489a0151933128d502ca64401ad3578244240805cd9ea6be3c51cc9",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "X",
+      "ids": [
+        "x1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "14cbc62033903d373d5284d6c2f319773bed277fb8da4f4c447c8016286b2c73",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "P",
+      "kind": "removeDevice",
+      "device": "X",
+      "cutoffs": {
+        "x1": [
+          9,
+          "hash x1#9"
+        ]
+      },
+      "epoch": 2
+    },
+    {
+      "name": "e4",
+      "hash": "489e021c12627004190731b698d95ad884fab669988166c9d867b54a9854d449",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "X",
+      "kind": "removeDevice",
+      "device": "P",
+      "cutoffs": {
+        "p1": [
+          0,
+          null
+        ]
+      },
+      "epoch": 2
+    },
+    {
+      "name": "e5",
+      "hash": "3da7d58355193f2d355d829da5ed33772092c7957a9f452ca2f20eb20c805516",
+      "number": 4,
+      "parents": [
+        "e4"
+      ],
+      "signer": "X",
+      "kind": "removeDevice",
+      "device": "X",
+      "cutoffs": {
+        "x1": [
+          50,
+          "hash x1#50"
+        ]
+      },
+      "epoch": null
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2",
+        "e3"
+      ],
+      "expect": {
+        "current": [
+          "P"
+        ],
+        "removed": [
+          "X"
+        ],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ]
+        },
+        "cutoffs": {
+          "x1": [
+            9,
+            "hash x1#9"
+          ]
+        },
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "entry": "e3",
+          "number": 2
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e3"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e4",
+        "e5"
+      ],
+      "expect": {
+        "current": [],
+        "removed": [
+          "P",
+          "X"
+        ],
+        "void": [],
+        "refused": {},
+        "ids": {},
+        "cutoffs": {
+          "p1": [
+            0,
+            null
+          ],
+          "x1": [
+            0,
+            null
+          ]
+        },
+        "superseded": [],
+        "untrusted": [
+          "e3",
+          "e4",
+          "e5"
+        ],
+        "epoch": null,
+        "needsRotation": true,
+        "needsReset": true,
+        "resetAdvised": true,
+        "addedByRemoved": {},
+        "heads": [
+          "e3",
+          "e5"
+        ]
+      }
+    }
+  ]
+}

@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
@@ -378,6 +378,32 @@ describe("encryption at rest in Node", { skip }, () => {
     await write(path, encryption({ key }));
     assert.deepEqual(readFileSync(`${path}-key`), bytes);
     assert.equal(await read(path, encryption({ key })), SECRET);
+  });
+
+  test("a key file that does not unlock is kept aside, and a damaged one fails the open", async () => {
+    const dir = tempDir();
+    const path = join(dir, "notes.cairndb");
+    await write(path, encryption({ key }));
+    // The database moves away, and its key file stays behind.
+    const moved = join(dir, "moved.cairndb");
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith("notes.cairndb") && !name.endsWith("-key") && !name.endsWith(".lock")) {
+        renameSync(join(dir, name), join(dir, name.replace("notes", "moved")));
+      }
+    }
+    // An open with another key makes a new database, and keeps the old key file aside.
+    const other = new Uint8Array(32).fill(9);
+    await write(path, encryption({ key: other }), "another title");
+    assert.equal(await read(path, encryption({ key: other })), "another title");
+    // Put back beside the moved database, the old key file opens it.
+    renameSync(`${path}-key.replaced-1`, `${moved}-key`);
+    assert.equal(await read(moved, encryption({ key })), SECRET);
+    // A key file that cannot be read is not replaced.
+    const damaged = join(dir, "damaged.cairndb");
+    writeFileSync(`${damaged}-key`, "not a key file");
+    await assert.rejects(write(damaged, encryption({ key })));
+    assert.equal(readFileSync(`${damaged}-key`, "utf8"), "not a key file");
+    assert.equal(existsSync(`${damaged}-key.replaced-1`), false);
   });
 
   test("a copy of an open database is refused", async () => {

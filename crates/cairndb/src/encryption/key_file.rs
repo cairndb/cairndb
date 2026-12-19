@@ -306,6 +306,36 @@ pub(super) fn no_database(platform: &dyn Platform, path: &Path) -> Result<bool> 
     Ok(true)
 }
 
+/// How many key files kept aside one key file's name can have: past it, a key file that does
+/// not unlock is not replaced.
+const MOST_KEPT_ASIDE: u32 = 1000;
+
+/// Renames the key file at `key_path`, which did not unlock and has no database beside it, to
+/// `<key file>.replaced-<n>`, with the lowest `n` from 1 that names no file, and returns that
+/// name (section 5.7). A database file moved away from it still opens with it, once it is
+/// renamed back beside that file.
+///
+/// # Errors
+///
+/// `storage` when a file cannot be checked or renamed, or every name up to
+/// `.replaced-1000` is taken.
+pub(super) fn keep_aside(platform: &dyn Platform, key_path: &Path) -> Result<std::path::PathBuf> {
+    for n in 1..=MOST_KEPT_ASIDE {
+        let mut name = key_path.as_os_str().to_owned();
+        name.push(format!(".replaced-{n}"));
+        let aside = std::path::PathBuf::from(name);
+        if !platform.file_exists(&aside)? {
+            platform.rename_file(key_path, &aside)?;
+            return Ok(aside);
+        }
+    }
+    Err(Error::new(
+        ErrorKind::Storage,
+        "a key file that does not unlock was not replaced: too many key files are already kept \
+         aside beside it",
+    ))
+}
+
 /// The WAL file beside the database file at `path`.
 pub(super) fn wal_path(path: &Path) -> std::path::PathBuf {
     let mut name = path.as_os_str().to_owned();

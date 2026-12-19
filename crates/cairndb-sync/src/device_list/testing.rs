@@ -40,9 +40,9 @@ impl Random {
 
 /// Gives nodes to a graph in the order they come, holding back those with a missing parent, and
 /// refusing with `badSignature` an entry whose signer no ancestor adds (as `checks.rs` does, for
-/// lack of keys to check its signature with). It gives them to the plain [`Reference`] too, and checks that both refuse the same entries and
-/// compute the same state, and that the state the graph moved on entry by entry is the one it
-/// computes in full.
+/// lack of keys to check its signature with). It gives them to the plain [`Reference`] too, and
+/// checks that both refuse the same entries and compute the same state, and that the state the
+/// graph moved on entry by entry is the one it computes in full.
 #[derive(Default)]
 pub(super) struct Feed {
     pub(super) graph: Graph,

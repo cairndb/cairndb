@@ -1,6 +1,6 @@
 {
   "id": "devicelist-014",
-  "description": "A removed device signs, on old parents, its own removal naming a later batch: its removal is not trusted, so the cut-off stays at P's; a reset is advised.",
+  "description": "A removed device signs, on old parents, its own removal: once naming a later batch, once naming no batch. Its removal of itself did not see P's removal of it, so it does not stand and is not trusted, and a reset is advised. A cut-off is the lowest number any removal point names, so the later batch is never accepted; once the removal naming no batch arrives, that is the lowest, and x1's cut-off is [0, null] until a reset (a removed device can set its own writes aside, never get more accepted).",
   "spec": [
     "sync.md#64-the-state-of-a-set-of-entries",
     "sync.md#65-epochs"
@@ -69,6 +69,24 @@
         ]
       },
       "epoch": null
+    },
+    {
+      "name": "e5",
+      "hash": "0048d07cea2ead49a13fe1efb34a447048da7a318b88ca1706ece50f54ef3b4e",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "X",
+      "kind": "removeDevice",
+      "device": "X",
+      "cutoffs": {
+        "x1": [
+          0,
+          null
+        ]
+      },
+      "epoch": null
     }
   ],
   "steps": [
@@ -101,8 +119,8 @@
         "superseded": [],
         "untrusted": [],
         "epoch": {
-          "number": 2,
-          "entry": "e3"
+          "entry": "e3",
+          "number": 2
         },
         "needsRotation": false,
         "needsReset": false,
@@ -138,13 +156,56 @@
           ]
         },
         "superseded": [],
-        "untrusted": [],
+        "untrusted": [
+          "e4"
+        ],
         "epoch": null,
         "needsRotation": true,
         "needsReset": false,
-        "resetAdvised": false,
+        "resetAdvised": true,
         "addedByRemoved": {},
         "heads": [
+          "e4",
+          "e3"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e5"
+      ],
+      "expect": {
+        "current": [
+          "P"
+        ],
+        "removed": [
+          "X"
+        ],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ]
+        },
+        "cutoffs": {
+          "x1": [
+            0,
+            null
+          ]
+        },
+        "superseded": [],
+        "untrusted": [
+          "e4",
+          "e5"
+        ],
+        "epoch": null,
+        "needsRotation": true,
+        "needsReset": false,
+        "resetAdvised": true,
+        "addedByRemoved": {},
+        "heads": [
+          "e5",
           "e4",
           "e3"
         ]

@@ -389,8 +389,12 @@ impl Encryption {
 
     /// Reads the key file of the database file at `path` and unlocks it, creating both when
     /// there is no database yet (sections 5.2 and 5.7), a new one for pages of `page_size`.
+    /// A key file that is there, with no database beside it, and that none of the ways unlocks
+    /// (`wrongKey` or `keyUnavailable`) is kept aside under a new name, a new one is made, and
+    /// this is logged (`keyFileReplaced`): a database moved away from it still opens with it.
+    /// A key file that cannot be read, or is damaged, fails the open instead.
     fn unlock_or_create(
-        &self,
+        &mut self,
         path: &Path,
         platform: &dyn Platform,
         key_path: &Path,
@@ -407,20 +411,56 @@ impl Encryption {
                 page_size,
             )
         };
-        let unlocked = match key_file::read(platform, key_path) {
-            Ok(Some(read)) => key_file::unlock(&read, &self.ways),
-            Ok(None) => Err(key_file::no_key_file()),
-            Err(e) => Err(e),
+        if no_database && !self.may_create {
+            // Unlocked ahead of the open (`only_existing_key_file`): the key file must still
+            // be the one that was unlocked.
+            return key_file::read(platform, key_path)
+                .ok()
+                .flatten()
+                .and_then(|read| key_file::unlock(&read, &self.ways).ok())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Storage,
+                        "the key file is gone or changed since it was unlocked ahead of the \
+                         open; open the database again",
+                    )
+                });
+        }
+        let Some(read) = key_file::read(platform, key_path)? else {
+            // With no database, there is nothing a key file could open: this is the first open,
+            // or a creation that did not finish before its key file was written.
+            return if no_database {
+                create()
+            } else {
+                Err(key_file::no_key_file())
+            };
         };
-        match unlocked {
-            // With no database, there is nothing the key file could open: a creation did not
-            // finish, or this is the first open. A new key file replaces any there.
-            Err(_) if no_database && self.may_create => create(),
-            Err(_) if no_database => Err(Error::new(
-                ErrorKind::Storage,
-                "the key file is gone or changed since it was unlocked ahead of the open; open \
-                 the database again",
-            )),
+        match key_file::unlock(&read, &self.ways) {
+            // With no database beside it, the key file is a creation that did not finish, or
+            // one a database was moved away from: kept aside, so the moved one still opens.
+            Err(error)
+                if no_database
+                    && matches!(
+                        error.kind(),
+                        ErrorKind::WrongKey | ErrorKind::KeyUnavailable
+                    ) =>
+            {
+                let aside = key_file::keep_aside(platform, key_path)?;
+                let aside = aside
+                    .file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+                // Logged before the new key file is made, so the rename is logged even when
+                // that fails.
+                self.log.push((
+                    "keyFileReplaced",
+                    format!(
+                        "a key file with no database beside it did not unlock ({}): it was kept \
+                         aside as {aside}, and a new one made",
+                        error.kind().name()
+                    ),
+                ));
+                create()
+            }
             result => result,
         }
     }

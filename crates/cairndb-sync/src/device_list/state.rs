@@ -26,10 +26,10 @@ pub struct State {
     pub(crate) ever_added: BTreeSet<Fingerprint>,
     pub(crate) known_ids: BTreeMap<Fingerprint, BTreeSet<DeviceId>>,
     pub(crate) highest_epoch: u32,
-    // What moving the state on by one entry reads (`graph/step.rs`): the devices
-    // that some reset knows and does not keep, whose entries no reset saw are void (6.4 step
-    // 2); and, over the adds that are not void, the devices each device added, and the devices
-    // that added each device.
+    // What moving the state on by one entry reads (`graph/step.rs`): the devices that some
+    // reset knows and does not keep and no reset that saw it keeps, whose entries that saw every
+    // reset are void (6.4 step 2); and, over the adds that are not void, the devices each
+    // device added, and the devices that added each device.
     pub(crate) doomed: BTreeSet<Fingerprint>,
     pub(crate) added_live_by: BTreeMap<Fingerprint, BTreeSet<Fingerprint>>,
     pub(crate) adders: BTreeMap<Fingerprint, BTreeSet<Fingerprint>>,

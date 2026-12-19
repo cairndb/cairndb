@@ -1,0 +1,178 @@
+{
+  "id": "devicelist-028",
+  "description": "P removes X, naming batch 9. On the parents before that removal, X adds Y, and Y removes itself naming batch 77. Y's add does not stand, so neither does its removal of itself: it is untrusted, Y's cut-off is [0, null], and a reset is advised.",
+  "spec": [
+    "sync.md#64-the-state-of-a-set-of-entries",
+    "sync.md#65-epochs"
+  ],
+  "kind": "deviceList",
+  "entries": [
+    {
+      "name": "e1",
+      "hash": "ff45903d3aba4662af8b9d17d0559cc9aa391c1e974ef0d2293686b78b829a77",
+      "number": 1,
+      "parents": [],
+      "signer": "identity",
+      "kind": "create",
+      "device": "P",
+      "ids": [
+        "p1"
+      ],
+      "epoch": 1
+    },
+    {
+      "name": "e2",
+      "hash": "51cad415500e553b61656a523a2cf577c6c6d4229b58af4ddb6025eb2640adbd",
+      "number": 2,
+      "parents": [
+        "e1"
+      ],
+      "signer": "P",
+      "kind": "addDevice",
+      "device": "X",
+      "ids": [
+        "x1"
+      ]
+    },
+    {
+      "name": "e3",
+      "hash": "194905e700239a3058b03ca14f653ebd34710d625525e7e961af7e0f657ffba2",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "P",
+      "kind": "removeDevice",
+      "device": "X",
+      "cutoffs": {
+        "x1": [
+          9,
+          "x1#9"
+        ]
+      },
+      "epoch": 2
+    },
+    {
+      "name": "e4",
+      "hash": "1cf9409e173066d066d6299e04a551cf7455804823f4c2c42c5e45afb07441d2",
+      "number": 3,
+      "parents": [
+        "e2"
+      ],
+      "signer": "X",
+      "kind": "addDevice",
+      "device": "Y",
+      "ids": [
+        "y1"
+      ]
+    },
+    {
+      "name": "e5",
+      "hash": "b760219af767edb23d941a6522c13580c758ffdc302fed72d5747a272e92d8a3",
+      "number": 4,
+      "parents": [
+        "e4"
+      ],
+      "signer": "Y",
+      "kind": "removeDevice",
+      "device": "Y",
+      "cutoffs": {
+        "y1": [
+          77,
+          "y1#77"
+        ]
+      },
+      "epoch": null
+    }
+  ],
+  "steps": [
+    {
+      "add": [
+        "e1",
+        "e2",
+        "e3"
+      ],
+      "expect": {
+        "current": [
+          "P"
+        ],
+        "removed": [
+          "X"
+        ],
+        "void": [],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ]
+        },
+        "cutoffs": {
+          "x1": [
+            9,
+            "x1#9"
+          ]
+        },
+        "superseded": [],
+        "untrusted": [],
+        "epoch": {
+          "entry": "e3",
+          "number": 2
+        },
+        "needsRotation": false,
+        "needsReset": false,
+        "resetAdvised": false,
+        "addedByRemoved": {},
+        "heads": [
+          "e3"
+        ]
+      }
+    },
+    {
+      "add": [
+        "e4",
+        "e5"
+      ],
+      "expect": {
+        "current": [
+          "P"
+        ],
+        "removed": [
+          "X",
+          "Y"
+        ],
+        "void": [
+          "e4"
+        ],
+        "refused": {},
+        "ids": {
+          "P": [
+            "p1"
+          ]
+        },
+        "cutoffs": {
+          "x1": [
+            9,
+            "x1#9"
+          ],
+          "y1": [
+            0,
+            null
+          ]
+        },
+        "superseded": [],
+        "untrusted": [
+          "e5"
+        ],
+        "epoch": null,
+        "needsRotation": true,
+        "needsReset": false,
+        "resetAdvised": true,
+        "addedByRemoved": {},
+        "heads": [
+          "e3",
+          "e5"
+        ]
+      }
+    }
+  ]
+}

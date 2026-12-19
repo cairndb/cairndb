@@ -3,20 +3,24 @@
 //! A state can be moved on by an entry `e`, not a reset, whose ancestors are all in its set,
 //! in two cases where each step of 6.4 changes only through `e`:
 //!
-//! - `e` saw every entry of the set (the list grows at its end). No reset saw `e`, so it is void
-//!   by a reset (step 2) exactly when its signer is known in some reset's state and not kept
-//!   (`doomed`). Its signer is current, so it has no removal point and `e` is not void by a
-//!   removal (step 6). An `addDevice` adds a device that is neither current nor removed: its
-//!   one add that counts is `e`, by a current signer, so the cascade (step 4) does not reach it.
-//!   A `removeDevice` that is not void is the first removal point of a current device and saw
-//!   every entry of that device: none becomes void, no cascade starts from it, and its signer's
-//!   removal points stay trusted (step 8).
+//! - `e` saw every entry of the set (the list grows at its end). No reset saw `e`, and `e` saw
+//!   every reset, so it is void by a reset (step 2) exactly when some reset knows its signer and
+//!   does not keep it, and no reset that saw that one keeps it (`doomed`). Its signer is
+//!   current, so it has an add that stands among `e`'s ancestors and no removal point: `e`
+//!   stands (step 4). An `addDevice` adds a device that is neither current nor removed, so no
+//!   entry of that device stands or is a removal point yet, and it becomes current. A
+//!   `removeDevice` that is not void is the first and only removal point of a current device,
+//!   and saw every entry of that device: they all still stand. It stands, so it is trusted,
+//!   and its cut-off is the device's. Nothing else changes: standing never depends on entries
+//!   that did not see it but through removal points, and `e` is the only new one.
 //! - `e` is neither a removal nor a reset, and saw every removal and reset of the set (the other
-//!   entries it did not see are adds and rotations, on other branches). Then no removal point
-//!   or reset is new or unseen by `e`, so the same holds, but that `e` may add a device that an
-//!   entry it did not see added too (then the device is current either way; it is not done if
-//!   that device is removed, as the cascade could then end), and that its epoch may tie with or
-//!   be below others.
+//!   entries it did not see are adds and rotations, on other branches). Then every removal
+//!   point and reset is among `e`'s ancestors, so whether an entry of `e`'s ancestors stands is
+//!   the same in the set as in `e`'s own state, and `e` stands as its signer is current there.
+//!   No removal point changes, so neither do the cut-offs, trusted points or untrusted ones.
+//!   It may add a device that an entry it did not see added too (then the device is current
+//!   either way; it is not done if that device is removed), and its epoch may tie with or be
+//!   below others.
 //!
 //! In both cases an epoch entry that is not void saw every removal point, so it is safe (6.5).
 

@@ -10,6 +10,8 @@
 
 mod checks;
 mod entry;
+#[cfg(test)]
+mod exhaustive;
 mod graph;
 mod list;
 #[cfg(test)]

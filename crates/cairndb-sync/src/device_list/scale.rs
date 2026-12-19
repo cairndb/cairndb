@@ -35,9 +35,75 @@ fn scale() {
     }
 }
 
+/// Every shape at 2,000 entries, computed in full in a debug build: each must take well under
+/// the limit, which a rule whose cost grows with the square of the removal points would not.
+#[test]
+fn every_shape_is_computed_quickly() {
+    const SIZE: usize = 2_000;
+    const LIMIT: f64 = 2.0;
+    for (shape, build) in SHAPES {
+        let mut graph = Graph::default();
+        for node in build(SIZE) {
+            graph.insert(node, true).expect("authorised");
+        }
+        let start = Instant::now();
+        let computed = graph.computed();
+        let elapsed = start.elapsed().as_secs_f64();
+        assert_eq!(graph.state(), &computed, "{shape}: moved on, not computed");
+        println!("{shape:>26}: {elapsed:.3} s");
+        assert!(
+            elapsed < LIMIT,
+            "{shape}: {elapsed:.3} s for {SIZE} entries"
+        );
+    }
+}
+
+/// The shapes a relay meets entry by entry, taken in one at a time with the state asked for after
+/// each, as the relay does (`check_entry`), in a debug build. A removal on a fork, or an entry on
+/// far-back parents, costs a full computation over every removal point it saw: each shape must
+/// take well under its limit. For the first two, a full computation costing the removal points
+/// times the entries would not (it took about 21 s for each, with nothing else running; this
+/// takes about 4 s and 2.5 s). The third, many devices each removed once, costs the devices
+/// times the entries for each computation, as it always has (about 2 s); it guards that cost.
+#[test]
+fn relay_shapes_are_taken_in_with_their_state_quickly() {
+    let shapes: [(Shape, usize, f64); 3] = [
+        (
+            ("removals on rotation forks", removals_on_rotation_forks),
+            2_000,
+            15.0,
+        ),
+        (
+            ("removal forks, far back", removal_forks_far_back),
+            3_000,
+            12.0,
+        ),
+        (
+            ("many devices removed on forks", many_removed_on_forks),
+            1_000,
+            10.0,
+        ),
+    ];
+    for ((shape, build), size, limit) in shapes {
+        let nodes = build(size);
+        let start = Instant::now();
+        let mut graph = Graph::default();
+        for node in nodes {
+            graph.insert(node, true).expect("authorised");
+            graph.state();
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        println!("{shape:>26}: {elapsed:.3} s for {size} entries");
+        assert!(
+            elapsed < limit,
+            "{shape}: {elapsed:.3} s for {size} entries"
+        );
+    }
+}
+
 type Shape = (&'static str, fn(usize) -> Vec<Node>);
 
-const SHAPES: [Shape; 10] = [
+const SHAPES: [Shape; 17] = [
     ("chain of adds", chain_of_adds),
     ("one device, churn", churn),
     ("two branches, merged", two_branches),
@@ -48,6 +114,13 @@ const SHAPES: [Shape; 10] = [
     ("low forks merged in turn", low_forks),
     ("branches from far back", far_back),
     ("a removed device merged", removed_merged),
+    ("removals of itself", removals_of_itself),
+    ("removals of one device", removals_of_one_device),
+    ("removed device's helpers", removed_devices_helpers),
+    ("one device added on forks", added_on_forks),
+    ("removals on rotation forks", removals_on_rotation_forks),
+    ("removal forks, far back", removal_forks_far_back),
+    ("many devices removed on forks", many_removed_on_forks),
 ];
 
 /// Each device adds the next: the state grows by one device per entry.
@@ -198,6 +271,213 @@ fn removed_merged(size: usize) -> Vec<Node> {
         let epoch = history.next_epoch();
         history.push(parents, honest, Action::Rotate { epoch });
         k += 1;
+    }
+    history.nodes
+}
+
+/// A device removed early keeps adding devices on its own branch, and signs a removal of itself
+/// beside each: half the entries are one device's removals of itself, none seeing another.
+fn removals_of_itself(size: usize) -> Vec<Node> {
+    let mut history = History::new();
+    let honest = Signer::Device(device(0));
+    history.extend(honest, add(1));
+    let mut removed_tip = history.nodes.last().unwrap().hash;
+    let epoch = history.next_epoch();
+    history.extend(honest, remove(1, Some(epoch)));
+    let mut k = 2;
+    while history.nodes.len() < size {
+        history.push(
+            vec![removed_tip],
+            Signer::Device(device(1)),
+            remove(1, None),
+        );
+        history.push(vec![removed_tip], Signer::Device(device(1)), add(k));
+        removed_tip = history.nodes.last().unwrap().hash;
+        k += 1;
+    }
+    history.nodes
+}
+
+/// A device removes another early, then is removed by the first device on one fork after
+/// another, each fork from the tip: many removal points of one device, each trusted.
+fn removals_of_one_device(size: usize) -> Vec<Node> {
+    let mut history = History::new();
+    let honest = Signer::Device(device(0));
+    history.extend(honest, add(1));
+    history.extend(honest, add(2));
+    let epoch = history.next_epoch();
+    history.extend(Signer::Device(device(1)), remove(2, Some(epoch)));
+    let tip = history.nodes.last().unwrap().hash;
+    let epoch = history.next_epoch();
+    while history.nodes.len() < size {
+        history.push(vec![tip], honest, remove(1, Some(epoch)));
+    }
+    history.nodes
+}
+
+/// The first device adds a device X (`thief`) and many removers (`watcher`). On one fork, X
+/// adds pairs of devices, and the first of each pair removes the second. On one more fork per
+/// remover, the remover removes X, then the first device removes the remover. Many removal
+/// points of X, each seen by a removal of its signer, and many devices that only X added.
+fn removed_devices_helpers(size: usize) -> Vec<Node> {
+    let pairs = size / 6;
+    let first = Signer::Device(device(0));
+    let thief = 1;
+    let watcher = |j: usize| 2 + j;
+    let pair_first = |j: usize| 2 + pairs + 2 * j;
+    let pair_second = |j: usize| 3 + pairs + 2 * j;
+    let mut history = History::new();
+    history.extend(first, add(thief));
+    for j in 0..pairs {
+        history.extend(first, add(watcher(j)));
+    }
+    let fork = history.nodes.last().unwrap().hash;
+    history.push(
+        vec![fork],
+        Signer::Device(device(thief)),
+        add(pair_first(0)),
+    );
+    for j in 0..pairs {
+        if j > 0 {
+            history.extend(Signer::Device(device(thief)), add(pair_first(j)));
+        }
+        history.extend(Signer::Device(device(thief)), add(pair_second(j)));
+        let epoch = u32::try_from(j + 2).expect("an epoch");
+        history.extend(
+            Signer::Device(device(pair_first(j))),
+            remove(pair_second(j), Some(epoch)),
+        );
+    }
+    for j in 0..pairs {
+        history.push(
+            vec![fork],
+            Signer::Device(device(watcher(j))),
+            remove(thief, Some(2)),
+        );
+        history.extend(first, remove(watcher(j), Some(3)));
+    }
+    history.nodes
+}
+
+/// The first device adds one device on half the entries' worth of forks from the
+/// `create`; that device merges them, 199 at a time, then adds devices in a chain: many adds of
+/// one device, and many entries of it that saw them all.
+fn added_on_forks(size: usize) -> Vec<Node> {
+    let mut history = History::new();
+    let create = history.nodes[0].hash;
+    let forks: Vec<Hash> = (0..size / 2)
+        .map(|_| {
+            history.push(vec![create], Signer::Device(device(0)), add(1));
+            history.nodes.last().unwrap().hash
+        })
+        .collect();
+    let mut k = 2;
+    let mut tip: Option<Hash> = None;
+    for chunk in forks.chunks(199) {
+        let mut parents: Vec<Hash> = chunk.iter().copied().chain(tip).collect();
+        parents.sort_unstable();
+        history.push(parents, Signer::Device(device(1)), add(k));
+        tip = history.nodes.last().map(|n| n.hash);
+        k += 1;
+    }
+    while history.nodes.len() < size {
+        history.extend(Signer::Device(device(1)), add(k));
+        k += 1;
+    }
+    history.nodes
+}
+
+/// P adds T and D, and D adds E. Then, over and over, T rotates on its own chain, and removes D
+/// on a fork from that rotation: many removal points of D, each on a fork, so each drops the
+/// state the graph moved on.
+fn removals_on_rotation_forks(size: usize) -> Vec<Node> {
+    let mut history = History::new();
+    let (first, t) = (Signer::Device(device(0)), Signer::Device(device(1)));
+    history.extend(first, add(1));
+    history.extend(first, add(2));
+    history.extend(Signer::Device(device(2)), add(3));
+    let mut tip = history.nodes.last().unwrap().hash;
+    let mut epoch = 1;
+    while history.nodes.len() < size {
+        epoch += 1;
+        history.push(vec![tip], t, Action::Rotate { epoch });
+        tip = history.nodes.last().unwrap().hash;
+        history.push(vec![tip], t, remove(2, Some(epoch + 1)));
+    }
+    history.nodes.truncate(size);
+    history.nodes
+}
+
+/// P adds T, T adds a quarter of the entries' worth of devices, and each rotates once. Then,
+/// over and over, T rotates on its own chain and removes the next of those devices on a fork
+/// from that rotation: one removal point for each of many devices.
+fn many_removed_on_forks(size: usize) -> Vec<Node> {
+    let mut history = History::new();
+    let t = Signer::Device(device(1));
+    history.extend(Signer::Device(device(0)), add(1));
+    let count = size / 4;
+    for k in 0..count {
+        history.extend(t, add(k + 2));
+    }
+    let mut epoch = 1;
+    for k in 0..count {
+        epoch += 1;
+        history.extend(Signer::Device(device(k + 2)), Action::Rotate { epoch });
+    }
+    let mut tip = history.nodes.last().unwrap().hash;
+    let mut k = 0;
+    while history.nodes.len() < size && k < count {
+        epoch += 1;
+        history.push(vec![tip], t, Action::Rotate { epoch });
+        tip = history.nodes.last().unwrap().hash;
+        history.push(vec![tip], t, remove(k + 2, Some(epoch + 1)));
+        k += 1;
+    }
+    history.nodes.truncate(size);
+    history.nodes
+}
+
+/// P adds T and D, and D adds E. T rotates in a chain a quarter of the entries long, removes D on
+/// a quarter of the entries' worth of forks from its tip, merges them 199 at a time with
+/// rotations, rotates in a chain again, and the rest of the entries are rotations each on a
+/// random entry of that chain: each sees every removal point, far above D's entries.
+fn removal_forks_far_back(size: usize) -> Vec<Node> {
+    let mut history = History::new();
+    let (first, t) = (Signer::Device(device(0)), Signer::Device(device(1)));
+    history.extend(first, add(1));
+    history.extend(first, add(2));
+    history.extend(Signer::Device(device(2)), add(3));
+    let mut epoch = 1;
+    while history.nodes.len() < size / 4 {
+        epoch += 1;
+        history.extend(t, Action::Rotate { epoch });
+    }
+    let base = history.nodes.last().unwrap().hash;
+    let forks: Vec<Hash> = (0..size / 4)
+        .map(|_| {
+            history.push(vec![base], t, remove(2, Some(epoch + 1)));
+            history.nodes.last().unwrap().hash
+        })
+        .collect();
+    epoch += 1;
+    let mut tip: Option<Hash> = None;
+    for chunk in forks.chunks(199) {
+        let mut parents: Vec<Hash> = chunk.iter().copied().chain(tip).collect();
+        parents.sort_unstable();
+        epoch += 1;
+        history.push(parents, t, Action::Rotate { epoch });
+        tip = history.nodes.last().map(|n| n.hash);
+    }
+    let mut chain: Vec<(Hash, u32)> = Vec::new();
+    while history.nodes.len() < size * 3 / 4 {
+        epoch += 1;
+        history.extend(t, Action::Rotate { epoch });
+        chain.push((history.nodes.last().unwrap().hash, epoch));
+    }
+    let mut random = Random::new(11);
+    while history.nodes.len() < size {
+        let (on, at) = chain[random.below(chain.len())];
+        history.push(vec![on], t, Action::Rotate { epoch: at + 1 });
     }
     history.nodes
 }

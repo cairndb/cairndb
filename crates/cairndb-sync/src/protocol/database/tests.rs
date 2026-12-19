@@ -995,10 +995,11 @@ fn a_reset_names_what_it_holds_where_no_trusted_removal_set_a_cut_off() {
     );
 }
 
-/// A removes B, and C, which B added, goes with it by the cascade: no removal names C, and a
-/// reset keeps C's `[0, null]`, so nothing C signed comes back, whatever A holds of it.
+/// A removes B without seeing B add C, so C's add does not stand and C is removed: no
+/// removal names C, and a reset keeps C's `[0, null]`, so nothing C signed comes back, whatever
+/// A holds of it (`spec/sync.md` 6.4 step 4, 7.8 step 3).
 #[test]
-fn a_reset_keeps_the_cutoff_of_a_device_removed_by_the_cascade() {
+fn a_reset_keeps_the_cutoff_of_a_device_whose_add_never_stood() {
     let world = World::new();
     let create = world.create();
     let add_b = world.add('A', 'B', 2, &create);
@@ -1009,8 +1010,8 @@ fn a_reset_keeps_the_cutoff_of_a_device_removed_by_the_cascade() {
     };
     // A did not see B add C.
     let a_removes_b = world.remove('A', 'B', zero, 2, 3, &add_b);
-    // B, removed, also removes C unseen: a removal that is not trusted does not undo the
-    // cascade.
+    // B, removed, also removes C unseen: a removal that is not trusted does not make C's add
+    // stand.
     let b_removes_c = world.remove('B', 'C', zero, 2, 4, &add_c);
     let c_id = world.id('C');
     let (mut world, mut a, _) = syncs(
@@ -1037,9 +1038,9 @@ fn a_reset_keeps_the_cutoff_of_a_device_removed_by_the_cascade() {
     assert_eq!(cutoffs[&c_id], zero);
 }
 
-/// A removes B after seeing B add C, so C stays added; B, removed, then removes C unseen. That
-/// removal is not trusted and the cascade does not remove C, so its `[0, null]` was chosen by
-/// no device: a reset names what A took in of C (6.4 steps 4 and 8, 7.8 step 3).
+/// A removes B after seeing B add C, so C's add stands; B, removed, then removes C unseen.
+/// That removal is not trusted, and the reset keeps neither B nor C, so it vouches for no
+/// removal of C: it names what A took in of C (6.4 steps 4 and 8, 7.8 step 3).
 #[test]
 fn a_reset_names_a_device_its_removed_adder_removed() {
     let world = World::new();
@@ -1083,10 +1084,59 @@ fn a_reset_names_a_device_its_removed_adder_removed() {
     );
 }
 
+/// A adds B and C. C removes B naming batch 1; B, removed, removes C on the parents before
+/// that, so the two removed each other: neither removal stands, and B's cut-off is `[0, null]`.
+/// A reset that keeps C vouches for C's removal of B and names its batch, not what A holds of B
+/// (7.8 step 3).
+#[test]
+fn a_reset_names_the_cutoff_a_kept_device_named() {
+    let world = World::new();
+    let create = world.create();
+    let add_b = world.add('A', 'B', 2, &create);
+    let first = LastBatch {
+        number: 1,
+        hash: Some([7; 32]),
+    };
+    let zero = LastBatch {
+        number: 0,
+        hash: None,
+    };
+    let add_c = world.add('A', 'C', 3, &add_b);
+    let c_removes_b = world.remove('C', 'B', first, 2, 4, &add_c);
+    let b_removes_c = world.remove('B', 'C', zero, 2, 4, &add_c);
+    let b_id = world.id('B');
+    let (mut world, mut a, _) = syncs(
+        world,
+        &[&create, &add_b, &add_c, &c_removes_b, &b_removes_c],
+    );
+    let state = a.list.state();
+    assert_eq!(state.cutoffs()[&b_id].number, 0);
+    assert!(state.untrusted().contains(&c_removes_b.hash()));
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let identity = std::mem::replace(&mut world.identity, spare);
+    for number in 1..=3 {
+        let held = Link {
+            hash: [number; 32],
+            previous: [number - 1; 32],
+            first_write: u64::from(number),
+            last_write: u64::from(number),
+            quarantined: false,
+        };
+        a.held.insert((b_id, u64::from(number)), held);
+    }
+    a.processed.insert(b_id, 3);
+    let keep = [world.fingerprint('C')];
+    reset_now(&mut a, identity, &keep, &world.random);
+    let reset = Entry::decode(a.outbox_entries.back().unwrap()).unwrap();
+    let Kind::Reset { cutoffs, .. } = &reset.body().kind else {
+        panic!("a reset");
+    };
+    assert_eq!(cutoffs[&b_id], first);
+}
+
 /// A removed device adds a diamond of devices 30 levels deep: each level's two devices are
-/// each added by both devices of the level before. The cascade removes them all, and a reset
-/// works it out at once: removal points are sets, and what each saw is computed once (6.4
-/// step 4; a list of points per device would double at every level).
+/// each added by both devices of the level before. No add of them stands, so all are removed,
+/// and a reset works it out at once (6.4 step 4).
 /// Native only: making 63 devices' keys is slow in WebAssembly.
 #[cfg(not(target_family = "wasm"))]
 #[test]
@@ -1145,9 +1195,9 @@ fn a_reset_works_out_a_deep_diamond_of_adds_at_once() {
 }
 
 /// A reset `z` keeps A and B and removes W. Unseen by `z`, A adds X, X adds Y, and A removes
-/// X without seeing Y's add: the cascade removes Y with X. X, removed, also signs a removal of
-/// Y that is not trusted. `z` does not know Y, so it is no removal point of Y (6.4 step 3) and
-/// does not make Y look removed by itself: a later reset keeps Y's `[0, null]`.
+/// X without seeing Y's add: Y's add does not stand. X, removed, also signs a removal of Y
+/// that is not trusted. `z` does not know Y, so it is no removal point of Y (6.4 step 3) and
+/// does not vouch for Y: a later reset keeps Y's `[0, null]`.
 #[test]
 fn a_reset_is_a_removal_point_only_of_devices_it_knows() {
     let world = World::with_devices(6);

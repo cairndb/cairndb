@@ -272,6 +272,9 @@ impl Database {
     ///
     /// `storage` when SQLite fails or a row is not in its form.
     pub fn read_sync(&self) -> Result<SyncRecord> {
+        // A batch whose claim did not settle must not be sent: the record outside the file
+        // may not have moved for it.
+        self.refuse_pending_claims()?;
         let mut record = SyncRecord::default();
         for name in ALL_META {
             match meta(&self.conn, name.name())? {

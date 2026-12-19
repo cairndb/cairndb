@@ -161,3 +161,43 @@ Not options: sealing and signing (ADR 0011); every check on receipt; the order a
 - **The highest cut-off counting** between two removals. It keeps more of the removed device's work, but a removed device could then sign a removal of itself naming later batches and get them accepted, and a cut-off that rises after others compacted breaks agreement. Rejected for the lowest.
 - **A device id that a device chooses and binds later** (for a copy). Two branches of the list could then bind one id to two devices. Rejected: ids are derived from keys, and a copy makes new keys.
 - **No snapshots: keep every batch on the relay.** Simpler, but the relay and every joining device would carry the whole history for ever, which ADR 0009 meant to end. Rejected.
+
+## Amendments
+
+### 2026-12-19: what a removed device's entries count for, and a device a later reset keeps
+
+- **Status of this amendment:** accepted 2026-12-19. It changes rules 5.4.2, 5.4.3 and 5.4.4. The rest of this decision stands.
+
+**Why.** A security review found cases where rules 5.4.2 to 5.4.4, as first written, harm an honest person. A device dropped by one reset and kept by a later one could never act again. A removed device could sign, on parents from before its removal, a removal of itself naming no batch, and set its whole history aside unflagged. It could add a helper device there, and the helper's removals were trusted. Fixes made one at a time added exceptions to the trust of removals, and each exception opened another case. [sync.md section 6.4](../spec/sync.md#64-the-state-of-a-set-of-entries) now gives one definition instead.
+
+**Rule 5.4.4: a device that a later reset keeps acts again.** A reset that did not see an entry of a device it does not keep still voids that entry. But if a later reset that saw the first one keeps the device, an entry that saw the later reset, or that it saw, counts. A reset that drops the device again, and that the entry did not see, voids it again. A device known only through adds that a reset voids acts in nothing.
+
+**Rules 5.4.2 and 5.4.3: an entry counts if it stands.**
+
+- An entry of the identity stands.
+- An entry of a device stands if an add of that device that stands, or a reset that keeps it, is among its ancestors, and every removal of the device saw the entry, or a removal of it that stands did.
+- An entry that does not stand is void, except a removal. A removal still removes the device it names (removals add up), but it is untrusted.
+- A device whose adds do not stand, and that no reset keeps, is removed. This replaces the chain of removals in 5.4.2: a device that a removed device added unseen is removed with it.
+- A cut-off is the lowest number that any removal of the device names. Only resets and removals that stand say which batch that is. If none does at that number, the cut-off is `[0, null]`.
+- An untrusted removal, or two hashes at one number, advises a reset, as before.
+
+**What this gives.** However a removed device signs, it gets no batch accepted above what a removal of it names, until a reset (see the trade-off below). It makes no device current, unless a removal of it that stands saw the add: that removal's signer vouches for the device. A removal vouches only for entries of the device it removes. Two removed devices cannot vouch for each other. Every history the checker enumerates keeps these promises (`crates/cairndb-sync/src/device_list/exhaustive.rs`): up to 6 entries in each run, and up to 8 on demand, over the identity, two honest devices, a stolen device and two helpers it adds. That is not every history of that size. In it, the first three entries are fixed (the identity creates one honest device, which adds the stolen one and the other honest one); honest devices only remove and leave (they never add or rotate), on what they last knew or on everything, so the stale honest removal in the limits below never comes up; the stolen device and its helpers act only on one entry and its ancestors, and name only cut-offs 0 or 9; each number has one batch hash; resets name batch 3; and no helper is added on two forks. The property test and the vectors cover other shapes, without the checker's ground truth.
+
+The state costs O(d n ⌈x / 64⌉) to compute, for n entries and d devices, where x is, for one device, the fewer of its entries and its removal points (or the entries that add it or resets that keep it). So each device removed or added at most 64 times adds O(n), and d such devices O(d n). Add O(r² n) for r resets, which only the identity signs. A relay computes the state again for each entry that drops the state it had moved on, such as a removal on a fork or an entry on parents far back, up to three times for one entry (before it, after it, and when asked). So taking in n such entries one at a time costs up to about 3n times that. Where one device is removed many times, that is quadratic: a test takes in, one entry at a time with the state after each, a stolen device that removes another on a fork after each rotation, and removals on many forks merged and then built on from far back; at 10,000 entries the first takes about 13 s in a release build. Where a device that can add devices adds many and removes each on a fork, it is cubic, as it was before this amendment: about n/4 devices make each computation O(n²). The relay does not yet bound this; a cap on devices per database, or a state kept across forks, would.
+
+**What it does not give.** These are stated limits in sync.md section 6.4 and the threat model, section 5.7.
+
+- A race advises a reset. Two devices that remove each other, or a device that leaves while another removes it, make a removal untrusted, even when both are honest.
+- A removed device can set work aside until a reset. By removing the device that removed it, or a device that left, it makes both removals untrusted. Their cut-offs fall to `[0, null]`. A reset with the recovery words restores them: it counts the removals signed by the devices it keeps.
+- A removal on early parents removes what its target did later. If it did not see a device's add, that device is removed too, though no removal names it, and its removals become untrusted. If that removal stands, as an honest stale one does, nothing is flagged. A reset that keeps the device restores it.
+- A reset that does not keep the remover of a device, where that removal is untrusted, names what the resetting device holds of it. It may accept batches the removal cut, if it took them in before it learned of the removal.
+- A cut-off can rise from `[0, null]` when an entry arrives that makes a removal stand. Before, rule 5.4.3 said a cut-off only shrinks. The objection to a rising cut-off still holds where a device compacted: those writes stay pinned (sync.md section 8.3), and a reset is advised, since the removal was untrusted until then.
+- For the same reason, a device removed only because no add of it stood can become current again without a reset.
+
+**Considered and not chosen.**
+
+- Keeping 5.4.4 as written, and asking the person to add the device again. It needs a new pairing for a device the person already chose to keep.
+- Trust in passes, with exceptions for a device's removal of itself. Each exception left a case open, and one way of computing it cost the square of the removal points.
+- The lowest cut-off among trusted removals only, ignoring the others. An honest removal that lost its trust in a race could then be overruled by a higher one. The lowest number any removal names is the one every honest device accepts.
+- Trusting a device's own leaving when the only removal it missed is untrusted. Entries cannot tell an honest leaving from one a stolen device signs on old parents. A device that did not leave meets the same race, and a reset settles both.
+- Voiding an entry of a removed device unless every removal of it saw the entry, with no removal that stands to vouch for it. A device that the stolen device added before its removal, and that the person kept, would then be void whenever another removal missed its add.
