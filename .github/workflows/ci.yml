@@ -2,8 +2,9 @@ name: CI
 
 on:
   pull_request:
+  # A stage branch is checked as it is pushed, before it is merged.
   push:
-    branches: [main]
+    branches: [main, "stage/**"]
 
 permissions:
   contents: read
@@ -32,15 +33,32 @@ jobs:
           node-version: 22
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: cargo-deny,wasm-bindgen@0.2.129
+          tool: cargo-deny,cargo-nextest@0.9.152,wasm-bindgen@0.2.129
       # The wasm build needs a clang that can target wasm32 and its llvm-ar: the runner's LLVM on
       # Linux, Homebrew's on macOS (Apple's clang cannot), and the preinstalled one on Windows.
+      # The macOS image keeps a versioned Homebrew LLVM (llvm@20, say), not always the plain
+      # `llvm`, so the newest one installed is taken, and Homebrew installs llvm@20 if none is.
       - name: Find LLVM for the wasm build
         shell: bash
         run: |
           case "$RUNNER_OS" in
             Linux) echo "CLANG_DIR=$(dirname "$(readlink -f "$(command -v clang)")")" >> "$GITHUB_ENV" ;;
-            macOS) echo "CLANG_DIR=$(brew --prefix llvm)/bin" >> "$GITHUB_ENV" ;;
+            macOS)
+              dir=""
+              prefix="$(brew --prefix)"
+              while IFS= read -r candidate; do
+                if [ -x "$candidate/bin/clang" ] && [ -x "$candidate/bin/llvm-ar" ]; then
+                  dir="$candidate/bin"
+                  break
+                fi
+              done < <(printf '%s\n' "$prefix"/opt/llvm@* | sort -V -r; echo "$prefix/opt/llvm")
+              if [ -z "$dir" ]; then
+                brew install llvm@20
+                dir="$(brew --prefix llvm@20)/bin"
+              fi
+              "$dir/clang" --version
+              echo "CLANG_DIR=$dir" >> "$GITHUB_ENV"
+              ;;
           esac
       - run: bash scripts/check.sh rust
         env:
@@ -63,7 +81,20 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: actionlint,wasm-bindgen@0.2.129
+          tool: wasm-bindgen@0.2.129
+      # actionlint from its release, pinned and checked against the hash its release lists.
+      - name: Install actionlint
+        env:
+          VERSION: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="actionlint_${VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/$archive"
+          echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/actionlint" actionlint
+          echo "$RUNNER_TEMP/actionlint" >> "$GITHUB_PATH"
       # Installs the toolchain of rust-toolchain.toml, with its wasm target, before the checks look.
       - run: rustup toolchain install
       - name: Find LLVM for the wasm build

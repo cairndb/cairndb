@@ -492,6 +492,25 @@ pub(crate) fn remove_file(path: &Path) -> Result<()> {
 /// Whether anything is at `path` in SQLite's default file system, the one the databases are
 /// opened through.
 pub(crate) fn file_exists(path: &Path) -> Result<bool> {
+    // On Node, a link to nothing counts too, as on native targets, which SQLite's own check
+    // (following links) does not see.
+    if let Some(found) = crate::nodefs::present(&path.to_string_lossy()) {
+        return found.map_err(|()| {
+            Error::new(
+                ErrorKind::Storage,
+                format!(
+                    "cannot tell whether {} exists: the file system cannot say",
+                    path.display()
+                ),
+            )
+        });
+    }
+    file_to_open_exists(path)
+}
+
+/// Whether a file SQLite's default file system would open is at `path`: on Node, a link is
+/// followed, so a link to nothing is no file, as for a native read.
+pub(crate) fn file_to_open_exists(path: &Path) -> Result<bool> {
     use rusqlite::ffi;
     let failed = |what: &str| {
         Error::new(
@@ -499,11 +518,6 @@ pub(crate) fn file_exists(path: &Path) -> Result<bool> {
             format!("cannot tell whether {} exists: {what}", path.display()),
         )
     };
-    // On Node, a link to nothing counts too, as on native targets, which SQLite's own check
-    // (following links) does not see.
-    if let Some(found) = crate::nodefs::present(&path.to_string_lossy()) {
-        return found.map_err(|()| failed("the file system cannot say"));
-    }
     let name = std::ffi::CString::new(path.to_string_lossy().as_bytes())
         .map_err(|_| failed("the path holds a NUL"))?;
     let mut out: std::ffi::c_int = 0;

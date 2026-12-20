@@ -200,6 +200,31 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// How the lock file is opened: never through a link in its place (on Unix).
+const LOCK_FILE_FLAGS: rusqlite::OpenFlags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+    .union(rusqlite::OpenFlags::SQLITE_OPEN_CREATE)
+    .union(rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    .union(rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW);
+
+/// `path` with the folders above its last part resolved, so that no link is left in them; the
+/// last part is kept as it is. Unchanged elsewhere than on Unix, where SQLite does not resolve
+/// links in a path.
+#[cfg_attr(
+    not(unix),
+    allow(clippy::unnecessary_wraps, reason = "it fails only on Unix")
+)]
+fn resolved_folders(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
+    if let Some(name) = path.file_name() {
+        let folder = match path.parent() {
+            Some(folder) if !folder.as_os_str().is_empty() => folder,
+            _ => Path::new("."),
+        };
+        return Ok(std::fs::canonicalize(folder)?.join(name));
+    }
+    Ok(path.to_path_buf())
+}
+
 /// Removes a file; one that does not exist is not an error.
 fn remove(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
@@ -401,7 +426,7 @@ impl Platform for SystemPlatform {
     /// locks the file the same way is excluded too. The transaction writes nothing and has no
     /// journal, so the file stays empty and nothing is made beside it.
     fn lock_file(&self, path: &Path) -> Result<Box<dyn std::any::Any + Send>> {
-        use rusqlite::{Connection, ErrorCode, OpenFlags};
+        use rusqlite::{Connection, ErrorCode};
         let lock = |e: rusqlite::Error| match e.sqlite_error_code() {
             Some(ErrorCode::DatabaseBusy) => Error::new(
                 ErrorKind::DatabaseLocked,
@@ -444,12 +469,15 @@ impl Platform for SystemPlatform {
             }
             _ => {}
         }
+        // On Unix, `SQLITE_OPEN_NOFOLLOW` refuses a link in place of the lock file, also one
+        // put there after the check above (SQLite resolves every link in a path before it opens
+        // the file). It refuses a link anywhere else in the path too, so SQLite is given the
+        // path with its folders resolved: a folder the app chose may be reached through a link,
+        // and macOS's `/var` is one (to `/private/var`, where its temporary folders are). On
+        // Windows SQLite does not look for links, and only the check above refuses one.
         let mut conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            resolved_folders(path).map_err(|e| storage(path, &e))?,
+            LOCK_FILE_FLAGS,
         )
         .map_err(lock)?;
         // Two connections taking the lock at once can each hold SQLite's shared lock on the way
@@ -659,6 +687,48 @@ mod tests {
         let key_file = folder.join("other-key");
         platform.create_file(&key_file, b"k").unwrap();
         assert_eq!(mode(&key_file), 0o600);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The lock file's open refuses a link in its place even when the link is put there after
+    /// the check for one: SQLite itself refuses it. A link in the folders above it is resolved
+    /// first, so it is followed.
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_files_open_refuses_a_link_in_its_place_and_follows_one_above_it() {
+        use rusqlite::Connection;
+        let folder =
+            std::env::temp_dir().join(format!("cairndb-system-lock-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("real")).unwrap();
+        std::os::unix::fs::symlink(folder.join("real"), folder.join("through")).unwrap();
+        let flags = LOCK_FILE_FLAGS;
+        // Through the linked folder: opened, in the real one.
+        let lock = folder.join("through").join("a.db-lock");
+        let resolved = resolved_folders(&lock).unwrap();
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(folder.join("real"))
+                .unwrap()
+                .join("a.db-lock")
+        );
+        drop(Connection::open_with_flags(&resolved, flags).unwrap());
+        assert!(folder.join("real").join("a.db-lock").exists());
+        // A link where the lock file is, as if put there after the check: refused, and the
+        // file it points to is left as it is.
+        let target = folder.join("target");
+        std::fs::write(&target, b"").unwrap();
+        let lock = folder.join("through").join("b.db-lock");
+        std::os::unix::fs::symlink(&target, folder.join("real").join("b.db-lock")).unwrap();
+        let refused = Connection::open_with_flags(resolved_folders(&lock).unwrap(), flags)
+            .map(drop)
+            .unwrap_err();
+        assert_eq!(
+            refused.sqlite_error().map(|e| e.extended_code),
+            Some(rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

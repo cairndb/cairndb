@@ -183,6 +183,37 @@ fn a_lock_file_with_something_in_it_is_left_as_it_is_and_named() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A link in the folders above the database is followed, as macOS's `/var` is a link to
+/// `/private/var`; a link in place of the lock file is not, and what it points to is left as
+/// it is.
+#[cfg(unix)]
+#[test]
+fn a_link_above_the_database_is_followed_and_one_in_place_of_the_lock_file_is_not() {
+    let dir = folder("links");
+    let real = dir.join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, dir.join("through")).unwrap();
+    let path = dir.join("through").join("a.db");
+    let db = open(&path).unwrap();
+    assert!(real.join("a.db-lock").exists());
+    // The lock is the same whichever way the path goes.
+    assert_eq!(
+        open(&real.join("a.db")).map(drop).map_err(|e| e.kind()),
+        Err(ErrorKind::DatabaseLocked)
+    );
+    db.close().unwrap();
+    let elsewhere = dir.join("elsewhere");
+    std::fs::write(&elsewhere, b"").unwrap();
+    let path = dir.join("b.db");
+    std::os::unix::fs::symlink(&elsewhere, lock_file(&path)).unwrap();
+    let error = open(&path).map(drop).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Storage, "{error}");
+    assert!(error.to_string().contains("b.db-lock"), "{error}");
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(&elsewhere).unwrap(), b"");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn another_program_holding_the_lock_with_its_own_sqlite_refuses_the_open() {
     let dir = folder("other");

@@ -2,8 +2,39 @@
  * The to-do app as a person uses it: add items, tick one, delete one, and find the list again
  * after a reload, since it is kept in the browser's origin private file system.
  */
-/// <reference types="node" />
 import { expect, test } from "@playwright/test";
+
+/**
+ * Whether the browser can keep databases in OPFS: Playwright's WebKit on Linux and Windows cannot.
+ */
+async function hasOpfs(page: import("@playwright/test").Page): Promise<boolean> {
+  return page.evaluate(async () => {
+    const source = `(async () => {
+      try {
+        const root = await navigator.storage.getDirectory();
+        const file = await root.getFileHandle("opfs-probe", { create: true });
+        const handle = await file.createSyncAccessHandle();
+        handle.close();
+        await root.removeEntry("opfs-probe");
+        postMessage(true);
+      } catch {
+        postMessage(false);
+      }
+    })();`;
+    const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
+    return new Promise<boolean>((resolve) => {
+      worker.onmessage = (event) => {
+        worker.terminate();
+        resolve(event.data === true);
+      };
+      // A worker that cannot start has no OPFS to offer either.
+      worker.onerror = () => {
+        worker.terminate();
+        resolve(false);
+      };
+    });
+  });
+}
 
 test("add, tick, delete, and keep the list after a reload", async ({ page, browserName }) => {
   const problems: string[] = [];
@@ -11,13 +42,12 @@ test("add, tick, delete, and keep the list after a reload", async ({ page, brows
   page.on("console", (message) => {
     if (message.type() === "error") problems.push(message.text());
   });
-  // Playwright's WebKit on Windows has OPFS sync access handles that fail when used, and the
-  // database lives in OPFS. Every other browser must run the test.
-  test.skip(
-    browserName === "webkit" && process.platform === "win32",
-    "Playwright's WebKit on Windows has no working OPFS",
-  );
   await page.goto("/");
+  // Playwright's WebKit has no working OPFS sync access handles, and the list lives in OPFS.
+  // Every other browser must run the test.
+  const opfs = await hasOpfs(page);
+  test.skip(browserName === "webkit" && !opfs, "no OPFS sync access handles in this WebKit");
+  expect(opfs).toBe(true);
 
   const input = page.getByLabel("New item");
   await expect(page.getByText("Nothing to do.")).toBeVisible({ timeout: 30_000 });

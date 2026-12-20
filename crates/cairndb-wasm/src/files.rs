@@ -25,7 +25,7 @@ use rusqlite::ffi;
 use wasm_bindgen::prelude::*;
 
 use crate::errors::{JsResult, js};
-use crate::platform::{file_exists, remove_file};
+use crate::platform::{file_to_open_exists, remove_file};
 
 /// The most bytes of a key file read: more than any key file has. Whether the bytes are a key
 /// file is checked where they are unlocked.
@@ -63,8 +63,9 @@ pub fn remove_temporary_files(path: &str) -> JsResult<()> {
 const COPY_CHUNK: usize = 1 << 16;
 
 /// Reads at most `limit` bytes from the start of the file at `path`, or `None` if there is none.
+/// A link to nothing is none, as for a native read: there is nothing to read through it.
 pub(crate) fn read(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
-    if !file_exists(path)? {
+    if !file_to_open_exists(path)? {
         return Ok(None);
     }
     let file = File::open(path, Access::Read)?;

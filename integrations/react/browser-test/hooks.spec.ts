@@ -5,7 +5,9 @@
 import { expect, test } from "@playwright/test";
 import { caseNames } from "./case-names.ts";
 
-/** Whether the browser can keep databases in OPFS (Playwright's WebKit on Windows cannot). */
+/**
+ * Whether the browser can keep databases in OPFS: Playwright's WebKit on Linux and Windows cannot.
+ */
 async function hasOpfs(page: import("@playwright/test").Page): Promise<boolean> {
   return page.evaluate(async () => {
     const source = `(async () => {
@@ -26,6 +28,11 @@ async function hasOpfs(page: import("@playwright/test").Page): Promise<boolean> 
         worker.terminate();
         resolve(event.data === true);
       };
+      // A worker that cannot start has no OPFS to offer either.
+      worker.onerror = () => {
+        worker.terminate();
+        resolve(false);
+      };
     });
   });
 }
@@ -42,7 +49,7 @@ for (const name of caseNames) {
     await expect(page.locator("body[data-ready]")).toBeAttached();
     if (name.startsWith("a stored database")) {
       const opfs = await hasOpfs(page);
-      // Only Playwright's WebKit on Windows may lack OPFS; every other browser must have it.
+      // Only Playwright's WebKit may lack OPFS; every other browser must have it.
       test.skip(browserName === "webkit" && !opfs, "no OPFS sync access handles in this WebKit");
       expect(opfs).toBe(true);
     }

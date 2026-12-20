@@ -127,6 +127,10 @@ fn close_code_after_a_huge_message(
             {
                 break Some(1009);
             }
+            // The same reset, as the WebSocket library names it when the stream ends unclosed.
+            Err(tungstenite::Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            )) => break Some(1009),
             Err(e) => panic!("{e}"),
         }
     }

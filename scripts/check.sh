@@ -212,13 +212,15 @@ js_readme_node() {
 
 # The fast subset (see the top of this file). The full groups still run before a merge.
 # The Rust tests: in parallel with cargo-nextest when it is installed, then the doc tests,
-# which nextest does not run; otherwise cargo test.
+# which nextest does not run; otherwise cargo test. Either way every test runs, past a failure.
 rust_tests() {
   if cargo nextest --version >/dev/null 2>&1; then
-    cargo nextest run --workspace --all-features --no-fail-fast --status-level fail &&
-      cargo test --workspace --all-features --doc
+    local result=0
+    cargo nextest run --workspace --all-features --no-fail-fast --status-level fail || result=1
+    cargo test --workspace --all-features --doc || result=1
+    return "$result"
   else
-    cargo test --workspace --all-features
+    cargo test --workspace --all-features --no-fail-fast
   fi
 }
 
