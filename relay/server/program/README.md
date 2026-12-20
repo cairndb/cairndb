@@ -53,6 +53,7 @@ Environment variables. The origin and admission are required.
 | `CAIRNDB_RELAY_BATCHES_PER_SECOND`, `CAIRNDB_RELAY_BATCH_BURST` | Per device | 50, 500 |
 | `CAIRNDB_RELAY_DEVICE_LIST_CACHE_BYTES` | Device list entries kept in memory, at least 1 MiB | 64 MiB |
 | `CAIRNDB_RELAY_SNAPSHOT_GRACE_DAYS` | The snapshot grace period (section 8.4): how long a snapshot is current before the batches it covers are deleted, and how long one no longer current is kept; at least 1 | 30 |
+| `CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS` | How long a whole attachment file is kept after a device asked to delete it (section 4.1), so that a stolen device removed in time deletes nothing; at least 7 | 30 |
 | `CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS` | How long a blob not yet whole is kept after its last part; at least 1 | 7 |
 | `CAIRNDB_RELAY_ACCEPT_CLOCK` | `1` lets the first deletion pass after start accept the clock however far it is past the last pass; for one start only | `0` |
 

@@ -1,8 +1,9 @@
 //! Blobs (`spec/sync.md` section 4.1): uploads, resumed from where they stopped, checked against
 //! their address; how much of one is stored; downloads by range; and `DELETE`, which removes
-//! only snapshot content that its first uploader, while current, asks to drop and that no stored
-//! snapshot header names. The server maps each call to its HTTP request; requests carry the
-//! session's token, and the app's token if the request has one: the app's access hook
+//! at once a blob not yet whole, or snapshot content that its first uploader, while current,
+//! asks to drop and that no stored snapshot header names, and only marks attachment content,
+//! deleted after the grace period unless its device is removed first. The server maps each
+//! call to its HTTP request; requests carry the session's token, and the app's token if the request has one: the app's access hook
 //! ([`Access::blob`]) runs on every call, so that a signed-out user's transfers stop too.
 
 use cairndb_sync::device_list::{Fingerprint, Hash, SyncId};
@@ -13,10 +14,20 @@ use sha2::{Digest, Sha256};
 
 use crate::access::Access;
 use crate::relay::{Relay, sha256};
-use crate::store::{BlobInfo, RelayStore};
+use crate::store::{BlobInfo, BlobMark, RelayStore};
 
 /// The most bytes of a blob one download answers: the client asks again for the rest.
 pub const MAX_BLOB_READ: usize = 4 << 20;
+
+/// What a `DELETE` did (4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deleted {
+    /// The blob is gone (HTTP 204).
+    Gone,
+    /// The blob is attachment content: it is marked, and deleted after the grace period
+    /// unless the asking device is removed first (HTTP 202).
+    Marked,
+}
 
 /// One part of an upload: `bytes` from `offset` of a blob of `size` bytes.
 #[derive(Clone, Copy, Debug)]
@@ -35,7 +46,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     /// `PUT /v1/blobs/{syncId}/{address}`: stores a part of a blob. Returns the bytes stored
     /// so far; once they are all there, they are checked against the address. The device that
     /// uploads first is recorded, with whether it said the blob is snapshot content; a later
-    /// upload of the same address changes neither.
+    /// upload of the same address changes neither. Any upload to a blob clears its marks: a
+    /// current device still needs it.
     ///
     /// # Errors
     ///
@@ -57,6 +69,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         // A blob that does not match its address is dropped, and the drop kept: the outer
         // result is the transaction's, the inner one the upload's.
         self.atomically(|relay| {
+            relay.store.unmark_blob(sync_id, address).map_err(store)?;
             let info = match relay.store.blob(sync_id, address).map_err(store)? {
                 Some(info) if info.is_complete() => return Ok(Ok(info.size)),
                 Some(info) => info,
@@ -175,16 +188,20 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         Ok((bytes, info.size))
     }
 
-    /// `DELETE /v1/blobs/{syncId}/{address}`: deletes a blob not yet whole, for any current
-    /// device, and snapshot content that the session's device uploaded first, while that
-    /// device is current, and that no snapshot header the relay stores names (4.1). The checks
-    /// and the deletion are one transaction, as `putSnapshot`'s check that the blob is stored
-    /// is.
+    /// `DELETE /v1/blobs/{syncId}/{address}` (4.1): deletes a blob not yet whole, for any
+    /// current device, and snapshot content that the session's device uploaded first, while
+    /// that device is current, and that no snapshot header the relay stores names. Any other
+    /// whole blob is attachment content: it is marked with the asking device and the time,
+    /// and the deletion pass deletes it after
+    /// [`Settings::attachment_grace`](crate::Settings::attachment_grace), counted from the first
+    /// mark still standing. The checks and the deletion are one transaction, as `putSnapshot`'s
+    /// check that the blob is stored is.
     ///
     /// # Errors
     ///
-    /// As [`Relay::put_blob`] for the token; `blobNotFound`; `conflict` (HTTP 409) for any
-    /// other blob, which is kept; `internal`.
+    /// As [`Relay::put_blob`] for the token; `blobNotFound`; `conflict` (HTTP 409) for
+    /// snapshot content it may not delete, and any blob a stored snapshot header names, which
+    /// are kept; `internal`.
     pub fn delete_blob(
         &mut self,
         token: &[u8; 32],
@@ -192,14 +209,21 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         sync_id: &SyncId,
         address: &Hash,
         now: u64,
-    ) -> Result<(), ErrorCode> {
+    ) -> Result<Deleted, ErrorCode> {
         let device = self.blob_device(token, app_token, sync_id, now)?;
+        let grace = self.settings.attachment_grace;
         self.atomically(|relay| {
             let blob = relay
                 .store
                 .blob(sync_id, address)
                 .map_err(store)?
                 .ok_or(ErrorCode::BlobNotFound)?;
+            // A blob not yet whole may be deleted by any current device: that cancels an
+            // upload another device started with other bytes at the address (7.10).
+            if !blob.is_complete() {
+                relay.store.delete_blob(sync_id, address).map_err(store)?;
+                return Ok(Deleted::Gone);
+            }
             let named = relay
                 .store
                 .snapshots(sync_id)
@@ -207,12 +231,31 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 .iter()
                 .filter_map(|s| SnapshotHeader::decode(&s.header).ok())
                 .any(|h| h.body().address == *address);
-            // A blob not yet whole may be deleted by any current device: that cancels an
-            // upload another device started with other bytes at the address (7.10).
-            if blob.is_complete() && (!blob.snapshot || blob.uploader != device || named) {
+            if named {
                 return Err(ErrorCode::Conflict);
             }
-            relay.store.delete_blob(sync_id, address).map_err(store)
+            if blob.snapshot {
+                if blob.uploader != device {
+                    return Err(ErrorCode::Conflict);
+                }
+                relay.store.delete_blob(sync_id, address).map_err(store)?;
+                return Ok(Deleted::Gone);
+            }
+            relay
+                .store
+                .mark_blob(
+                    sync_id,
+                    BlobMark {
+                        address: *address,
+                        device,
+                        at: now,
+                    },
+                )
+                .map_err(store)?;
+            relay
+                .sweep_by(sync_id, now.saturating_add(grace))
+                .map_err(|r| r.code)?;
+            Ok(Deleted::Marked)
         })
     }
 

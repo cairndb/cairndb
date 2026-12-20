@@ -94,10 +94,12 @@ fn late(frontiers: Vec<BTreeMap<DeviceId, u64>>) -> Action {
     }
 }
 
+/// The snapshot actions of an exchange's end: what it says is stable is left out.
 fn prepare(world: &World, sync: &mut DatabaseSync) -> Vec<Action> {
     let mut out = Vec::new();
     sync.snapshot_exchange_ended();
     sync.snapshot_prepare(&world.random, &mut out).unwrap();
+    out.retain(|action| !matches!(action, Action::Stable { .. }));
     out
 }
 

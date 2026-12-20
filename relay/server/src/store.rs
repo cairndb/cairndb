@@ -71,6 +71,18 @@ impl BlobInfo {
     }
 }
 
+/// A device's request to delete a whole attachment blob, kept until the grace period passes
+/// (4.1): the blob, the device that asked, and when it first asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobMark {
+    /// The blob's address.
+    pub address: Hash,
+    /// The device that asked.
+    pub device: Fingerprint,
+    /// When it first asked.
+    pub at: u64,
+}
+
 /// A snapshot header as stored: the current one, or one it replaced (8.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredSnapshot {
@@ -392,7 +404,7 @@ pub trait RelayStore {
         length: usize,
     ) -> Result<Vec<u8>, Self::Error>;
 
-    /// Deletes the blob at `address`.
+    /// Deletes the blob at `address`, with its marks.
     ///
     /// # Errors
     ///
@@ -410,6 +422,35 @@ pub trait RelayStore {
         time: u64,
         limit: usize,
     ) -> Result<usize, Self::Error>;
+
+    /// The marks on the database's blobs (4.1).
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn blob_marks(&self, sync_id: &SyncId) -> Result<Vec<BlobMark>, Self::Error>;
+
+    /// Marks the blob at `mark.address` as `mark.device` asked to delete it at `mark.at`; a
+    /// device that marked it already keeps its first time.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn mark_blob(&mut self, sync_id: &SyncId, mark: BlobMark) -> Result<(), Self::Error>;
+
+    /// Removes every mark on the blob at `address`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn unmark_blob(&mut self, sync_id: &SyncId, address: &Hash) -> Result<(), Self::Error>;
+
+    /// Removes every mark `device` made on the database's blobs.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn unmark_device(&mut self, sync_id: &SyncId, device: &Fingerprint) -> Result<(), Self::Error>;
 
     // The deletion pass.
 

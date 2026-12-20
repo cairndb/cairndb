@@ -7,7 +7,8 @@ use std::convert::Infallible;
 use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 
 use crate::store::{
-    BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry, StoredSnapshot,
+    BlobInfo, BlobMark, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry,
+    StoredSnapshot,
 };
 
 /// A relay store in memory. [`RelayStore::begin`] copies everything it holds, and
@@ -38,6 +39,8 @@ struct Database {
     /// The headers stored, the current one (if any) last.
     snapshots: Vec<StoredSnapshot>,
     blobs: BTreeMap<Hash, (BlobInfo, Vec<u8>)>,
+    /// Marks by blob and device, with when each was made.
+    marks: BTreeMap<(Hash, Fingerprint), u64>,
     sweep_at: Option<u64>,
 }
 
@@ -114,6 +117,7 @@ impl RelayStore for MemoryStore {
                 report_count: 0,
                 snapshots: Vec::new(),
                 blobs: BTreeMap::new(),
+                marks: BTreeMap::new(),
                 sweep_at: None,
             },
         );
@@ -408,7 +412,42 @@ impl RelayStore for MemoryStore {
     }
 
     fn delete_blob(&mut self, sync_id: &SyncId, address: &Hash) -> Result<(), Infallible> {
-        self.db_mut(sync_id).blobs.remove(address);
+        let db = self.db_mut(sync_id);
+        db.blobs.remove(address);
+        db.marks.retain(|(marked, _), _| marked != address);
+        Ok(())
+    }
+
+    fn blob_marks(&self, sync_id: &SyncId) -> Result<Vec<BlobMark>, Infallible> {
+        Ok(self.db(sync_id).map_or_else(Vec::new, |db| {
+            db.marks
+                .iter()
+                .map(|((address, device), at)| BlobMark {
+                    address: *address,
+                    device: *device,
+                    at: *at,
+                })
+                .collect()
+        }))
+    }
+
+    fn mark_blob(&mut self, sync_id: &SyncId, mark: BlobMark) -> Result<(), Infallible> {
+        self.db_mut(sync_id)
+            .marks
+            .entry((mark.address, mark.device))
+            .or_insert(mark.at);
+        Ok(())
+    }
+
+    fn unmark_blob(&mut self, sync_id: &SyncId, address: &Hash) -> Result<(), Infallible> {
+        self.db_mut(sync_id)
+            .marks
+            .retain(|(marked, _), _| marked != address);
+        Ok(())
+    }
+
+    fn unmark_device(&mut self, sync_id: &SyncId, device: &Fingerprint) -> Result<(), Infallible> {
+        self.db_mut(sync_id).marks.retain(|(_, by), _| by != device);
         Ok(())
     }
 

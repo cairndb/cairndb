@@ -314,6 +314,15 @@ impl DatabaseSync {
         result
     }
 
+    /// Whether a current device's latest settled report shows transactions quarantined.
+    pub(super) fn settled_quarantined(&self) -> bool {
+        let state = self.list.state();
+        self.reports
+            .settled
+            .iter()
+            .any(|(device, content)| state.is_current(device) && content.quarantined > 0)
+    }
+
     /// `held` of each current device's latest settled report, numbers only.
     pub(super) fn latest_settled_held(&self) -> BTreeMap<Fingerprint, BTreeMap<DeviceId, u64>> {
         let state = self.list.state();

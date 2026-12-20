@@ -4,6 +4,7 @@
 //! database opens again asks again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Weak;
 
 /// The downloads reads asked for, and the content found missing.
 #[derive(Debug, Default)]
@@ -13,8 +14,11 @@ pub(crate) struct Transfers {
     /// The streams, by address and length, a download found the remote store does not hold,
     /// holds at another size, or holds wrong.
     pub missing: BTreeSet<([u8; 32], u64)>,
-    /// Whether sync can download now: its host runs, has a session with the relay, and its
-    /// last download did not fail to reach the relay. A read of content not held while it
-    /// cannot fails with `offline`.
-    pub reachable: bool,
+    /// While sync can download, the host that can: it runs, has a session with the relay, and
+    /// its last download did not fail to reach the relay. A host dropped without saying so
+    /// can download no more. A read of content not held while none can fails with `offline`.
+    pub reachable: Option<Weak<()>>,
+    /// The addresses of attachments a read found tampered since the database opened, each
+    /// once, not yet taken by sync to tell the app.
+    pub tampered: Vec<[u8; 32]>,
 }

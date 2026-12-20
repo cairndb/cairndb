@@ -77,11 +77,15 @@ pub struct Settings {
     /// a snapshot no longer current is kept, with its blob (8.4). At least a day; 30 days by
     /// default.
     pub snapshot_grace: u64,
+    /// How long a whole attachment blob is kept after a current device asked to delete it,
+    /// counted from the first request still standing (4.1): a device removed before then
+    /// deletes nothing. At least 7 days; 30 days by default.
+    pub attachment_grace: u64,
     /// How long a blob not whole is kept after its last part, before it is deleted (10.3). At
     /// least a day, so that an upload can go on with its session's token; 7 days by default.
     pub unfinished_blob_lifetime: u64,
-    /// The batches one deletion pass deletes in a database, so that no transaction runs long;
-    /// the rest go at the next tick. At least 1; 10,000 by default.
+    /// The batches, and marked attachment blobs (each counted as one), one deletion pass
+    /// deletes in a database, so that no transaction runs long; the rest go at the next tick. At least 1; 10,000 by default.
     pub deletion_batches: usize,
     /// Whether the first deletion pass after start accepts the clock as it is. A pass is held
     /// back while the clock is more than a day past the last pass, as when it was set wrong;
@@ -110,6 +114,7 @@ impl Settings {
             batch_burst: 500,
             device_list_cache_bytes: 64 << 20,
             snapshot_grace: 30 * DAY,
+            attachment_grace: 30 * DAY,
             unfinished_blob_lifetime: 7 * DAY,
             deletion_batches: 10_000,
             accept_clock: false,
@@ -128,7 +133,7 @@ impl Settings {
     pub fn check(&self) -> Result<(), InvalidSetting> {
         let spec = Self::new(&self.origin);
         let one = |field, value: u64, most: u64| (field, value, 1, most);
-        let ranges: [(&'static str, u64, u64, u64); 15] = [
+        let ranges: [(&'static str, u64, u64, u64); 16] = [
             one(
                 "max_batch_bytes",
                 self.max_batch_bytes as u64,
@@ -176,6 +181,8 @@ impl Settings {
             ),
             // A day at least, so that devices away for a while still find what they need.
             ("snapshot_grace", self.snapshot_grace, DAY, u64::MAX),
+            // A week at least, so that a stolen device's requests fall with its removal.
+            ("attachment_grace", self.attachment_grace, 7 * DAY, u64::MAX),
             (
                 "unfinished_blob_lifetime",
                 self.unfinished_blob_lifetime,

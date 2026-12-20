@@ -127,6 +127,7 @@ const VARIABLES: &[(&str, &str)] = &[
         "device_list_cache_bytes",
     ),
     ("CAIRNDB_RELAY_SNAPSHOT_GRACE_DAYS", "snapshot_grace"),
+    ("CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS", "attachment_grace"),
     (
         "CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS",
         "unfinished_blob_lifetime",
@@ -282,7 +283,11 @@ fn allowed_origins(variable: impl Fn(&str) -> Option<String>) -> Result<Vec<Stri
 }
 
 /// The settings given in days, kept in milliseconds.
-const IN_DAYS: &[&str] = &["snapshot_grace", "unfinished_blob_lifetime"];
+const IN_DAYS: &[&str] = &[
+    "snapshot_grace",
+    "attachment_grace",
+    "unfinished_blob_lifetime",
+];
 /// A day, in milliseconds.
 const DAY: u64 = 24 * 60 * 60_000;
 
@@ -476,6 +481,7 @@ fn set(settings: &mut Settings, field: &str, value: u64) -> Result<(), ()> {
         "batch_burst" => settings.batch_burst = small(value)?,
         "device_list_cache_bytes" => settings.device_list_cache_bytes = size(value)?,
         "snapshot_grace" => settings.snapshot_grace = value.checked_mul(DAY).ok_or(())?,
+        "attachment_grace" => settings.attachment_grace = value.checked_mul(DAY).ok_or(())?,
         "unfinished_blob_lifetime" => {
             settings.unfinished_blob_lifetime = value.checked_mul(DAY).ok_or(())?;
         }

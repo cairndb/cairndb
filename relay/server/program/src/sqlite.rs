@@ -21,7 +21,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use cairndb_relay::{
-    BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry, StoredSnapshot,
+    BlobInfo, BlobMark, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry,
+    StoredSnapshot,
 };
 use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -36,8 +37,20 @@ pub(crate) struct SqliteStore {
 const APPLICATION_ID: i64 = 0x4344_4252;
 /// The store's format, in `user_version`. A later format comes with its upgrade from this one.
 /// Formats 1 (before each blob kept its hash state) and 2 (before the deletion pass kept its
-/// times) were never released, and are refused.
-const FORMAT: i64 = 3;
+/// times) were never released, and are refused; format 3 (before blobs kept their marks) is
+/// upgraded at open.
+const FORMAT: i64 = 4;
+
+/// What format 3 lacks.
+const MARKS: &str = "
+CREATE TABLE IF NOT EXISTS blob_marks (
+    sync_id BLOB NOT NULL,
+    address BLOB NOT NULL,
+    device BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (sync_id, address, device)
+) WITHOUT ROWID;
+";
 
 /// The tables. Ids, fingerprints and hashes are blobs of their bytes; times are milliseconds
 /// since the Unix epoch.
@@ -188,7 +201,13 @@ impl SqliteStore {
             db.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))?;
         if application == 0 && version == 0 && tables == 0 {
             db.execute_batch(SCHEMA)?;
+            db.execute_batch(MARKS)?;
             db.pragma_update(None, "application_id", APPLICATION_ID)?;
+            db.pragma_update(None, "user_version", FORMAT)?;
+            return Ok(());
+        }
+        if application == APPLICATION_ID && version == 3 {
+            db.execute_batch(MARKS)?;
             db.pragma_update(None, "user_version", FORMAT)?;
             return Ok(());
         }
@@ -673,12 +692,50 @@ impl RelayStore for SqliteStore {
     }
 
     fn delete_blob(&mut self, sync_id: &SyncId, address: &Hash) -> rusqlite::Result<()> {
+        self.unmark_blob(sync_id, address)?;
         self.db
             .prepare_cached("DELETE FROM blob_parts WHERE sync_id = ?1 AND address = ?2")?
             .execute(params![sync_id, address])?;
         self.db
             .prepare_cached("DELETE FROM blobs WHERE sync_id = ?1 AND address = ?2")?
             .execute(params![sync_id, address])?;
+        Ok(())
+    }
+
+    fn blob_marks(&self, sync_id: &SyncId) -> rusqlite::Result<Vec<BlobMark>> {
+        self.db
+            .prepare_cached("SELECT address, device, at FROM blob_marks WHERE sync_id = ?1")?
+            .query_map([sync_id], |row| {
+                Ok(BlobMark {
+                    address: row.get(0)?,
+                    device: row.get(1)?,
+                    at: row.get(2)?,
+                })
+            })?
+            .collect()
+    }
+
+    fn mark_blob(&mut self, sync_id: &SyncId, mark: BlobMark) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT OR IGNORE INTO blob_marks (sync_id, address, device, at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![sync_id, mark.address, mark.device, mark.at])?;
+        Ok(())
+    }
+
+    fn unmark_blob(&mut self, sync_id: &SyncId, address: &Hash) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached("DELETE FROM blob_marks WHERE sync_id = ?1 AND address = ?2")?
+            .execute(params![sync_id, address])?;
+        Ok(())
+    }
+
+    fn unmark_device(&mut self, sync_id: &SyncId, device: &Fingerprint) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached("DELETE FROM blob_marks WHERE sync_id = ?1 AND device = ?2")?
+            .execute(params![sync_id, device])?;
         Ok(())
     }
 
@@ -952,6 +1009,57 @@ mod tests {
         assert_eq!(store.used(&SYNC_ID).unwrap(), 10);
         store.delete_blob(&SYNC_ID, &[5; 32]).unwrap();
         assert_eq!(store.blob(&SYNC_ID, &[5; 32]).unwrap(), None);
+    }
+
+    #[test]
+    fn marks_keep_their_first_time_and_go_with_their_blob_or_device() {
+        let mut store = store();
+        let mark = |address: u8, device: u8, at| BlobMark {
+            address: [address; 32],
+            device: [device; 32],
+            at,
+        };
+        store.mark_blob(&SYNC_ID, mark(5, 1, 10)).unwrap();
+        store.mark_blob(&SYNC_ID, mark(5, 1, 20)).unwrap();
+        store.mark_blob(&SYNC_ID, mark(5, 2, 30)).unwrap();
+        store.mark_blob(&SYNC_ID, mark(6, 2, 40)).unwrap();
+        let mut marks = store.blob_marks(&SYNC_ID).unwrap();
+        marks.sort_by_key(|m| m.at);
+        assert_eq!(marks, [mark(5, 1, 10), mark(5, 2, 30), mark(6, 2, 40)]);
+        store.unmark_device(&SYNC_ID, &[2; 32]).unwrap();
+        assert_eq!(store.blob_marks(&SYNC_ID).unwrap(), [mark(5, 1, 10)]);
+        store.delete_blob(&SYNC_ID, &[5; 32]).unwrap();
+        assert_eq!(store.blob_marks(&SYNC_ID).unwrap(), []);
+        store.mark_blob(&SYNC_ID, mark(6, 1, 50)).unwrap();
+        store.unmark_blob(&SYNC_ID, &[6; 32]).unwrap();
+        assert_eq!(store.blob_marks(&SYNC_ID).unwrap(), []);
+    }
+
+    #[test]
+    fn a_format_3_store_gains_the_marks_at_open() {
+        let dir = std::env::temp_dir().join(format!("cairndb-relay-f3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("format3.sqlite3");
+        drop(SqliteStore::open(&path).unwrap());
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("DROP TABLE blob_marks").unwrap();
+        old.pragma_update(None, "user_version", 3).unwrap();
+        drop(old);
+        let mut store = SqliteStore::open(&path).unwrap();
+        let mark = BlobMark {
+            address: [5; 32],
+            device: [1; 32],
+            at: 1,
+        };
+        store.mark_blob(&SYNC_ID, mark).unwrap();
+        assert_eq!(store.blob_marks(&SYNC_ID).unwrap(), [mark]);
+        drop(store);
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, FORMAT);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

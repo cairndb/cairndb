@@ -40,6 +40,57 @@ pub struct Status {
     pub leaving: bool,
     /// The relay's current snapshot, as its heads last named it (8.4).
     pub snapshot: Option<SnapshotId>,
+    /// Attachment content this device must still upload (7.10). The sync machine knows
+    /// nothing of attachments and gives none; the host that runs it against the database
+    /// fills it in.
+    pub pending_attachments: PendingAttachments,
+}
+
+/// Attachment content this device must still upload (`spec/sync.md` section 15).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PendingAttachments {
+    /// How many streams.
+    pub streams: u64,
+    /// Their bytes, as stored encrypted.
+    pub bytes: u64,
+}
+
+impl PendingAttachments {
+    /// `streams` streams of `bytes` bytes in all.
+    #[must_use]
+    pub fn new(streams: u64, bytes: u64) -> Self {
+        Self { streams, bytes }
+    }
+}
+
+/// An attachment a record shows, as a notice or an update names it: its collection, the
+/// record's key and the attachment id.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub struct AttachmentRef {
+    /// The collection.
+    pub collection: String,
+    /// The record's key.
+    pub key: String,
+    /// The attachment id.
+    pub id: String,
+}
+
+impl AttachmentRef {
+    /// The attachment `id` of record `key` in `collection`.
+    #[must_use]
+    pub fn new(
+        collection: impl Into<String>,
+        key: impl Into<String>,
+        id: impl Into<String>,
+    ) -> Self {
+        Self {
+            collection: collection.into(),
+            key: key.into(),
+            id: id.into(),
+        }
+    }
 }
 
 /// Where sync of a database is.
@@ -163,6 +214,27 @@ pub enum Notice {
         /// The snapshot's id.
         snapshot_id: SnapshotId,
         /// `refused` or `tooLarge`.
+        reason: &'static str,
+    },
+    /// The remote store refused this device's attachment content (7.10): `tooLarge` or
+    /// `quotaExceeded`, or, when another device's blob of other bytes at its address could not
+    /// be replaced, `addressMismatch` or the error the relay refused the delete with
+    /// (`conflict` when it only marked it). The content stays on the device and is tried
+    /// again. Given by the host that runs the machine against the database.
+    AttachmentNotUploaded {
+        /// The attachments that show the content.
+        attachments: Vec<AttachmentRef>,
+        /// The error's name.
+        reason: &'static str,
+    },
+    /// Downloaded attachment content was not the attachment's (7.10): `addressMismatch`, the
+    /// store's bytes were wrong (tried again later), or `tampered`, the device that put it
+    /// made it so (never tried again; raised once per opening of the database). Given by the
+    /// host that runs the machine against the database.
+    AttachmentNotDownloaded {
+        /// The attachments that show the content.
+        attachments: Vec<AttachmentRef>,
+        /// `addressMismatch` or `tampered`.
         reason: &'static str,
     },
 }

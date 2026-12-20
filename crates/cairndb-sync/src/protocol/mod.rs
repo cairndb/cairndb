@@ -49,4 +49,6 @@ pub use options::{
 };
 pub use pairing::{CodeInput, CodeKind, PairingCode, PairingError, PairingId, PairingUpdate};
 pub use state::SyncState;
-pub use status::{DeviceStatus, Notice, State, Status, StatusError, WaitingFor};
+pub use status::{
+    AttachmentRef, DeviceStatus, Notice, PendingAttachments, State, Status, StatusError, WaitingFor,
+};

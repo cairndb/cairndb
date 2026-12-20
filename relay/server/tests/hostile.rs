@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use cairndb_crypto::PrivateKeys;
-use cairndb_relay::{BlobUpload, Output, RelayStore, Settings};
+use cairndb_relay::{BlobUpload, Deleted, Output, RelayStore, Settings};
 use cairndb_sync::device_list::{Body as EntryBody, Entry, Fingerprint, Kind, device_id};
 use cairndb_sync::protocol::{Body, ErrorCode, Message, Value, login};
 use sha2::{Digest, Sha256};
@@ -233,7 +233,7 @@ fn only_the_first_uploader_deletes_its_snapshot_content() {
             .delete_blob(&b_token, None, &SYNC_ID, &address, now),
         Err(ErrorCode::Conflict)
     );
-    // An attachment, not snapshot content, is never deleted this way, even by its uploader.
+    // An attachment, not snapshot content, is only marked, even by its uploader.
     let other = b"an attachment".to_vec();
     let other_address: [u8; 32] = Sha256::digest(&other).into();
     let attachment = BlobUpload {
@@ -250,7 +250,7 @@ fn only_the_first_uploader_deletes_its_snapshot_content() {
         world
             .relay
             .delete_blob(&a_token, None, &SYNC_ID, &other_address, now),
-        Err(ErrorCode::Conflict)
+        Ok(Deleted::Marked)
     );
     // Bytes that are not their address are refused and dropped.
     let wrong = BlobUpload {
@@ -282,7 +282,7 @@ fn only_the_first_uploader_deletes_its_snapshot_content() {
         world
             .relay
             .delete_blob(&a_token, None, &SYNC_ID, &address, now),
-        Ok(())
+        Ok(Deleted::Gone)
     );
 }
 
@@ -662,7 +662,7 @@ fn a_device_list_cache_of_no_bytes_still_answers() {
 
 /// A blob not yet whole may be deleted by any current device, whoever started it: so a device
 /// whose content another device started with other bytes at the address can start it again
-/// (`spec/sync.md` section 7.10). Once whole, attachment content is not deleted this way.
+/// (`spec/sync.md` section 7.10). Once whole, attachment content is only marked (4.1).
 #[test]
 fn any_device_deletes_a_blob_not_yet_whole() {
     let mut world = World::new();
@@ -686,7 +686,7 @@ fn any_device_deletes_a_blob_not_yet_whole() {
         world
             .relay
             .delete_blob(&b_token, None, &SYNC_ID, &address, now),
-        Ok(())
+        Ok(Deleted::Gone)
     );
     assert_eq!(
         world
@@ -708,6 +708,14 @@ fn any_device_deletes_a_blob_not_yet_whole() {
         world
             .relay
             .delete_blob(&a_token, None, &SYNC_ID, &address, now),
-        Err(ErrorCode::Conflict)
+        Ok(Deleted::Marked)
+    );
+    assert!(
+        world
+            .relay
+            .blob_length(&a_token, None, &SYNC_ID, &address, now)
+            .unwrap()
+            .is_some(),
+        "a marked blob is still served"
     );
 }

@@ -43,11 +43,12 @@ pub use admission::{
     ADMISSION_TOKEN_LONGEST_LIFE, ADMISSION_TOKEN_VERSION, MAX_ADMISSION_SUBJECT, TokenAdmission,
     admission_token,
 };
-pub use blobs::{BlobUpload, MAX_BLOB_READ};
+pub use blobs::{BlobUpload, Deleted, MAX_BLOB_READ};
 pub use limits::address_key;
 pub use memory::MemoryStore;
 pub use relay::{ConnectionId, Output, Relay};
 pub use settings::{InvalidSetting, Settings};
 pub use store::{
-    BlobInfo, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry, StoredSnapshot,
+    BlobInfo, BlobMark, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry,
+    StoredSnapshot,
 };

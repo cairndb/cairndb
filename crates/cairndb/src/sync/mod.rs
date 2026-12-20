@@ -34,12 +34,12 @@ mod transport;
 /// What sync keeps in the database file, for reading it ([`crate::Database::read_sync`]).
 pub use cairndb_core::{SyncMeta, SyncRecord};
 pub use cairndb_sync::device_list::{Fingerprint, SyncId};
+#[cfg(feature = "attachments")]
+pub use cairndb_sync::protocol::AttachmentRef;
 pub use cairndb_sync::protocol::{
     CodeInput, CodeKind, ErrorCode, Notice, PairingCode, PairingError, PairingId, PairingUpdate,
-    SessionToken, State, Status, SyncOptions,
+    PendingAttachments, SessionToken, State, Status, SyncOptions,
 };
-#[cfg(feature = "attachments")]
-pub use host::AttachmentRef;
 pub use host::{HostUpdate, NewSync, SyncHost};
 pub use keys::forget_device_keys;
 pub use transport::{Blob, BlobAnswer, BlobRequest, Transport};

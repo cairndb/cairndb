@@ -1,11 +1,12 @@
 //! The relay's deletion pass (`spec/sync.md` sections 6.7, 8.4 and 10.3): the batches a
 //! snapshot covers, once it has been current for the grace period; snapshots no longer
 //! current, with their blobs, after the same period; the batches a removed device stored above
-//! its cut-off, 90 days after the cut-off was last set or moved; and blobs left unfinished.
+//! its cut-off, 90 days after the cut-off was last set or moved; attachment content a current
+//! device asked to delete, after its own grace period; and blobs left unfinished.
 //! Each database keeps in the store when it next has something to delete, so a pass reads only
 //! the databases due.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cairndb_sync::device_list::{Hash, SyncId};
 use cairndb_sync::snapshot::SnapshotHeader;
@@ -26,7 +27,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     /// Deletes what is due at `now`, at most once every [`SWEEP_INTERVAL`] unless work is
     /// left: up to 1,000 blobs unfinished for their lifetime, then, for up to 16 databases
     /// whose deletions are due, what is due in each, one transaction per database and at most
-    /// [`Settings::deletion_batches`](crate::Settings::deletion_batches) batches in each. A
+    /// [`Settings::deletion_batches`](crate::Settings::deletion_batches) batches and marked
+    /// attachment blobs in each. A
     /// store failure leaves the work for a later pass.
     ///
     /// The store keeps when the last pass ran. While `now` is more than a day past it, the
@@ -178,6 +180,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 .map_err(internal)?;
         }
         if budget > 0 {
+            budget -= self.delete_marked(sync_id, &named, now, &mut next, budget)?;
+        }
+        if budget > 0 {
             budget -= self.delete_beyond_cutoffs(sync_id, now, &mut next, budget)?;
         }
         // With the budget spent, batches due may be left: the next tick goes on.
@@ -187,6 +192,51 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         }
         self.store.set_sweep_at(sync_id, next).map_err(internal)?;
         Ok(more)
+    }
+
+    /// Deletes the attachment content whose first mark still standing is older than the
+    /// grace period (4.1). A mark stands while its device is current: the marks of a removed
+    /// device are dropped when its removal is stored, and checked again here. Content a kept
+    /// snapshot header names stays. Deletes at most `budget` blobs, each counted as one
+    /// batch, and returns how many; keeps in `next` when a mark is due later.
+    fn delete_marked(
+        &mut self,
+        sync_id: &SyncId,
+        named: &BTreeSet<Hash>,
+        now: u64,
+        next: &mut Option<u64>,
+        budget: usize,
+    ) -> Result<usize, Refusal> {
+        let marks = self.store.blob_marks(sync_id).map_err(internal)?;
+        if marks.is_empty() {
+            return Ok(0);
+        }
+        let mut deleted = 0;
+        let grace = self.settings.attachment_grace;
+        let state = self.database(sync_id)?.list.state();
+        let mut first: BTreeMap<Hash, u64> = BTreeMap::new();
+        for mark in marks.iter().filter(|m| state.is_current(&m.device)) {
+            let at = first.entry(mark.address).or_insert(mark.at);
+            *at = (*at).min(mark.at);
+        }
+        for (address, at) in first {
+            let due = at.saturating_add(grace);
+            if named.contains(&address) {
+                continue;
+            }
+            if due > now {
+                sooner(next, due);
+            } else if deleted < budget {
+                self.store
+                    .delete_blob(sync_id, &address)
+                    .map_err(internal)?;
+                deleted += 1;
+            } else {
+                // The budget is spent; the caller sweeps again at once.
+                break;
+            }
+        }
+        Ok(deleted)
     }
 
     /// Deletes up to `budget` of the batches removed devices stored above their cut-offs, 90

@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use cairndb_relay::MAX_BLOB_READ;
+use cairndb_relay::{Deleted, MAX_BLOB_READ};
 use cairndb_sync::protocol::{ErrorCode, Value};
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
@@ -406,8 +406,12 @@ async fn get_blob(
 
 async fn delete_blob(shared: &Shared, key: BlobKey) -> Result<Response, ErrorCode> {
     let (reply, answer) = oneshot::channel();
-    ask(shared, Command::DeleteBlob { key, reply }, answer).await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    let status = match ask(shared, Command::DeleteBlob { key, reply }, answer).await? {
+        Deleted::Gone => StatusCode::NO_CONTENT,
+        // Attachment content: deleted after the grace period (4.1).
+        Deleted::Marked => StatusCode::ACCEPTED,
+    };
+    Ok(status.into_response())
 }
 
 /// `N` bytes from lower-case hexadecimal.

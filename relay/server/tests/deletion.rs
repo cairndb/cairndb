@@ -1,6 +1,7 @@
 //! The relay's deletion pass (`spec/sync.md` sections 6.7, 8.4 and 10.3): batches a snapshot
 //! covers and snapshots no longer current go after the grace period, a removed device's
-//! batches above its cut-off after 90 days, and blobs left unfinished after their lifetime.
+//! batches above its cut-off after 90 days, attachment content a current device asked to
+//! delete after its grace period, and blobs left unfinished after their lifetime.
 
 mod common;
 
@@ -8,7 +9,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use cairndb_crypto::{Key, PrivateKeys, make_grant};
-use cairndb_relay::{BlobUpload, MemoryStore, Relay, RelayStore, Settings};
+use cairndb_relay::{BlobUpload, Deleted, MemoryStore, Relay, RelayStore, Settings};
 use cairndb_sync::device_list::{Body as EntryBody, Entry, EpochStart, Kind, LastBatch, device_id};
 use cairndb_sync::protocol::{Body, ErrorCode, Value};
 use cairndb_sync::snapshot::{HeaderBody, SnapshotHeader};
@@ -447,4 +448,137 @@ fn covered_batches_go_in_parts_each_noted_as_deleted() {
     world.wait_until(world.now + MINUTE);
     assert_eq!(world.relay.store().deleted(&SYNC_ID).unwrap()[&a_id], 4);
     assert_eq!(world.fetch(BTreeMap::from([(a_id, 4)])), Ok(vec![5]));
+}
+
+impl World {
+    /// `connection`'s device asks to delete the blob at `address`.
+    fn delete(&mut self, connection: u64, address: &[u8; 32]) -> Result<Deleted, ErrorCode> {
+        let token = self.token(connection);
+        let now = self.now;
+        self.relay.delete_blob(&token, None, &SYNC_ID, address, now)
+    }
+
+    /// Whether the relay holds the blob at `address`.
+    fn holds(&self, address: &[u8; 32]) -> bool {
+        self.relay
+            .store()
+            .blob(&SYNC_ID, address)
+            .unwrap()
+            .is_some()
+    }
+}
+
+/// A `DELETE` of whole attachment content only marks it (`spec/sync.md` section 4.1): the
+/// relay goes on serving it, counts it in the quota, and deletes it after the grace period,
+/// counted from the first mark; a `PUT` of a marked address clears every mark on it.
+#[test]
+fn marked_attachment_content_goes_after_the_grace_period_unless_put_again() {
+    let mut world = World::new();
+    let first = world.upload(B, b"\x05 a photo", false);
+    let second = world.upload(B, b"\x05 another photo", false);
+    let used = world.relay.store().used(&SYNC_ID).unwrap();
+    assert_eq!(world.delete(A, &first), Ok(Deleted::Marked));
+    assert_eq!(world.delete(A, &second), Ok(Deleted::Marked));
+    let marked = world.now;
+    assert_eq!(world.relay.store().used(&SYNC_ID).unwrap(), used);
+    // B marks the first again five days later: the grace counts from A's mark.
+    world.wait_until(marked + 5 * DAY);
+    assert_eq!(world.delete(B, &first), Ok(Deleted::Marked));
+    // B still uses the second: its upload clears the marks.
+    world.upload(B, b"\x05 another photo", false);
+    world.wait_until(marked + 30 * DAY - 2 * HOUR);
+    let token = world.token(A);
+    let read = world
+        .relay
+        .get_blob(&token, None, &SYNC_ID, &first, (0, None), world.now);
+    assert!(read.is_ok(), "served while marked: {read:?}");
+    world.tick_until(marked + 30 * DAY);
+    assert!(!world.holds(&first));
+    assert!(world.holds(&second), "a put cleared its marks");
+    world.tick_until(marked + 90 * DAY);
+    assert!(world.holds(&second));
+}
+
+/// A mark falls when the relay stores the removal of the device that made it (4.1): a stolen
+/// device removed within the grace period deletes nothing. A current device's mark still
+/// counts, from its own time.
+#[test]
+fn a_removed_devices_marks_fall_with_its_removal() {
+    let settings = Settings {
+        attachment_grace: 7 * DAY,
+        ..Settings::new(ORIGIN)
+    };
+    let mut world = World::with(settings.clone());
+    b_stores(&mut world, 1);
+    let kept = world.upload(A, b"\x05 a photo", false);
+    let later = world.upload(A, b"\x05 a note", false);
+    assert_eq!(world.delete(B, &kept), Ok(Deleted::Marked));
+    assert_eq!(world.delete(B, &later), Ok(Deleted::Marked));
+    let marked = world.now;
+    world.wait_until(marked + DAY);
+    assert_eq!(world.delete(A, &later), Ok(Deleted::Marked));
+    let a_marked = world.now;
+    // B leaves: its marks fall.
+    let b = world.b.clone();
+    world.append(removal(&world, &b, 1), &b);
+    // A relay started again on the same store reads no mark of B's.
+    let store = world.relay.store().clone();
+    world.relay = Relay::new(settings, store);
+    world.tick_until(marked + 7 * DAY);
+    assert!(world.holds(&kept));
+    assert!(world.holds(&later), "A's mark counts from its own time");
+    world.tick_until(a_marked + 7 * DAY);
+    assert!(world.holds(&kept));
+    assert!(!world.holds(&later));
+}
+
+/// Content a stored snapshot header names is never marked, and a grace period below a week is
+/// refused.
+#[test]
+fn snapshot_content_is_not_marked_and_the_grace_is_a_week_at_least() {
+    let mut world = World::new();
+    let a_id = device_id(&SYNC_ID, &world.a.public_keys().fingerprint());
+    let reply = world.request(
+        A,
+        Body::PutBatches {
+            sync_id: SYNC_ID,
+            batches: vec![batch(a_id, 1, 1, 0)],
+        },
+    );
+    assert!(matches!(reply, Body::Results { .. }), "{reply:?}");
+    world.put_snapshot(b"\x06 a snapshot", 1, None);
+    let address: [u8; 32] = Sha256::digest(b"\x06 a snapshot").into();
+    assert_eq!(world.delete(A, &address), Err(ErrorCode::Conflict));
+    assert_eq!(world.delete(B, &address), Err(ErrorCode::Conflict));
+    let short = Settings {
+        attachment_grace: 6 * DAY,
+        ..Settings::new(ORIGIN)
+    };
+    assert!(short.check().is_err());
+}
+
+/// Marked content due for deletion counts against a sweep's budget: each pass deletes at
+/// most that many blobs, and the next goes on at once.
+#[test]
+fn marked_content_goes_a_budget_at_a_time() {
+    let mut world = World::with(Settings {
+        attachment_grace: 7 * DAY,
+        deletion_batches: 2,
+        ..Settings::new(ORIGIN)
+    });
+    let addresses: Vec<_> = (0..5u8)
+        .map(|i| world.upload(B, &[5, i, i, i], false))
+        .collect();
+    for address in &addresses {
+        assert_eq!(world.delete(A, address), Ok(Deleted::Marked));
+    }
+    let marked = world.now;
+    world.now = marked + 7 * DAY;
+    world.relay.tick(world.now);
+    let held = addresses.iter().filter(|a| world.holds(a)).count();
+    assert_eq!(held, 3, "one pass deletes two");
+    for _ in 0..2 {
+        world.relay.tick(world.now);
+    }
+    assert!(addresses.iter().all(|a| !world.holds(a)));
 }

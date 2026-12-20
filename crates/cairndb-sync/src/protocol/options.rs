@@ -115,7 +115,15 @@ pub struct SyncOptions {
     /// device that is not added has 10 minutes after the pairing's end, whatever this option,
     /// so that a partner with a longer lifetime still has time to add it. Default 600,000.
     pub pairing_lifetime: u64,
+    /// `transferTimeout`: milliseconds a request of an attachment's transfer (a part of 1 MiB
+    /// at most) waits for its answer before it is forgotten and tried again after
+    /// `retryLater` (7.10). From 10,000 to 24 hours; a slow link needs more than the default
+    /// (1 MiB in five minutes is about 3.5 KB/s). Default 300,000.
+    pub transfer_timeout: u64,
 }
+
+/// The smallest `transferTimeout`: 10 seconds.
+const MIN_TRANSFER_TIMEOUT: u64 = 10_000;
 
 /// The smallest `catchUpMemory`: 8 MiB.
 pub const MIN_CATCH_UP_MEMORY: usize = 8 << 20;
@@ -213,6 +221,7 @@ impl Default for SyncOptions {
             },
             retry_later: 60_000,
             pairing_lifetime: 10 * 60 * 1000,
+            transfer_timeout: 300_000,
         }
     }
 }
@@ -284,6 +293,10 @@ impl SyncOptions {
                 "pairingLifetime",
                 (MIN_PAIRING_LIFETIME..=MAX_PAIRING_LIFETIME).contains(&self.pairing_lifetime),
             ),
+            (
+                "transferTimeout",
+                (MIN_TRANSFER_TIMEOUT..=MAX_RETRY_WAIT).contains(&self.transfer_timeout),
+            ),
         ];
         checks
             .into_iter()
@@ -325,7 +338,7 @@ mod tests {
             change(&mut options);
             options
         };
-        let valid: [Change<'_>; 21] = [
+        let valid: [Change<'_>; 23] = [
             &|o| o.batch_window = 0,
             &|o| o.max_batch_bytes = 4 << 20,
             &|o| o.snapshot_transactions = 1,
@@ -350,11 +363,13 @@ mod tests {
             &|o| o.pairing_lifetime = 60_000,
             &|o| o.pairing_lifetime = 600_000,
             &|o| o.interval = 1_000,
+            &|o| o.transfer_timeout = 10_000,
+            &|o| o.transfer_timeout = MAX_RETRY_WAIT,
         ];
         for change in valid {
             assert_eq!(with(change).invalid_option(), None);
         }
-        let invalid: [(Change<'_>, &str); 31] = [
+        let invalid: [(Change<'_>, &str); 33] = [
             (&|o| o.max_batch_bytes = (64 << 10) - 1, "maxBatchBytes"),
             (&|o| o.max_batch_bytes = (4 << 20) + 1, "maxBatchBytes"),
             (&|o| o.catch_up_memory = (8 << 20) - 1, "catchUpMemory"),
@@ -386,6 +401,11 @@ mod tests {
             (&|o| o.pairing_lifetime = 59_999, "pairingLifetime"),
             (&|o| o.pairing_lifetime = 600_001, "pairingLifetime"),
             (&|o| o.max_batch_bytes = 0, "maxBatchBytes"),
+            (&|o| o.transfer_timeout = 9_999, "transferTimeout"),
+            (
+                &|o| o.transfer_timeout = MAX_RETRY_WAIT + 1,
+                "transferTimeout",
+            ),
         ];
         for (change, name) in invalid {
             let options = with(change);

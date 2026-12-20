@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairndb_crypto::OsRandom;
-use cairndb_relay::{Access, BlobUpload, ConnectionId, Output, Relay, RelayStore};
+use cairndb_relay::{Access, BlobUpload, ConnectionId, Deleted, Output, Relay, RelayStore};
 use cairndb_sync::device_list::{Hash, SyncId};
 use cairndb_sync::protocol::{Body, ErrorCode, Message, Value};
 use std::sync::Arc;
@@ -128,7 +128,7 @@ pub(crate) enum Command {
     /// Deletes snapshot content.
     DeleteBlob {
         key: BlobKey,
-        reply: oneshot::Sender<Result<(), ErrorCode>>,
+        reply: oneshot::Sender<Result<Deleted, ErrorCode>>,
     },
     /// The program is stopping: `goodbye` to every WebSocket, then the relay and its store are
     /// closed and the thread ends. The reply comes once the store is closed.

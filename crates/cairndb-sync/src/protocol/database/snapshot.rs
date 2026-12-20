@@ -95,6 +95,8 @@ pub(super) struct Snapshots {
     batches_after: u64,
     /// What the core holds quarantined for `schemaMismatch` (8.3).
     pub(super) schema_mismatch: u64,
+    /// What [`Action::Stable`] last said.
+    told_stable: Option<(Writes, bool)>,
 }
 
 /// The snapshot a device started from.
@@ -997,6 +999,7 @@ impl DatabaseSync {
         }
         let stability = self.stability_now();
         self.compaction_gate(&stability, out);
+        self.tell_stable(&stability, out);
         if let Err(error) = self.make_snapshot_if_due(&stability, random, out) {
             self.snapshots.check_due = true;
             return Err(error);
@@ -1238,6 +1241,32 @@ impl DatabaseSync {
         self.snapshots
             .own
             .retain(|(at, number), _| floors.get(at).is_none_or(|low| number >= low));
+    }
+
+    /// Tells the caller when the stable batches, as last write numbers, or whether a current
+    /// device's latest settled report shows transactions quarantined, changed (7.10,
+    /// "Deleting content"). Only a current device deletes content.
+    fn tell_stable(&mut self, stability: &Stability<Fingerprint, DeviceId>, out: &mut Vec<Action>) {
+        if !self.is_current_device() {
+            return;
+        }
+        let holding = self.holding();
+        let writes: Writes = stability
+            .stable
+            .iter()
+            .filter(|(_, number)| **number > 0)
+            .filter_map(|(id, number)| Some((*id, holding.link(id, *number)?.last_write)))
+            .collect();
+        let quarantined = self.settled_quarantined();
+        let told = (writes, quarantined);
+        if self.snapshots.told_stable.as_ref() != Some(&told) {
+            out.push(Action::Stable {
+                sync_id: self.sync_id,
+                writes: told.0.clone(),
+                quarantined: told.1,
+            });
+            self.snapshots.told_stable = Some(told);
+        }
     }
 
     /// With compaction on, tells the caller how far the core may compact (8.3): up to the

@@ -721,3 +721,120 @@ fn a_file_whose_attachment_tables_lack_addresses_gains_them_when_opened() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Content that left use is dropped only once every write of the record that named it is in
+/// a stable batch, and never while a transaction is quarantined (`spec/sync.md` section 7.10,
+/// "Deleting content"); once the remote store deleted it, it leaves `cairn_unused` and the
+/// device store, unless it is in use again.
+#[test]
+fn content_is_dropped_once_every_write_of_its_record_is_stable() {
+    let mut db = open(b'A', false);
+    set_syncs(&db);
+    db.insert("notes", &note("n1")).unwrap();
+    db.insert("notes", &note("n2")).unwrap();
+    let (_, old) = prepare(&db, 1, "one");
+    let (_, new) = prepare(&db, 2, "two");
+    put(&mut db, "n1", "a", &old);
+    put(&mut db, "n1", "a", &new);
+    // Another record's later write does not hold it back.
+    db.update(
+        "notes",
+        "n2",
+        &BTreeMap::from([("text".to_owned(), Value::from("x"))]),
+    )
+    .unwrap();
+    let id = db.device_id();
+    let last_of_n1: i64 = db
+        .conn
+        .query_row(
+            "SELECT MAX(number) FROM cairn_writes WHERE key = 'n1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let last_of_n1 = u64::try_from(last_of_n1).unwrap();
+    assert_eq!(unused(&db), BTreeSet::from([old.address]));
+    let stable = |last: u64| BTreeMap::from([(id, last)]);
+    assert_eq!(
+        api::dropped(&db, &stable(last_of_n1 - 1), 10).unwrap(),
+        Vec::<[u8; 32]>::new()
+    );
+    assert_eq!(
+        api::dropped(&db, &BTreeMap::new(), 10).unwrap(),
+        Vec::<[u8; 32]>::new()
+    );
+    assert_eq!(
+        api::dropped(&db, &stable(last_of_n1), 10).unwrap(),
+        [old.address]
+    );
+    assert_eq!(
+        api::dropped(&db, &stable(last_of_n1), 0).unwrap(),
+        Vec::<[u8; 32]>::new()
+    );
+    // Not while a transaction is quarantined.
+    db.conn
+        .execute(
+            "INSERT INTO cairn_quarantine (dev, first, reason, version, body)
+             VALUES (1, 1, 'schemaTooNew', 2, x'00')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        api::dropped(&db, &stable(u64::MAX), 10).unwrap(),
+        Vec::<[u8; 32]>::new()
+    );
+    // Found before, it is checked again before its deletion is asked for.
+    assert!(!api::still_dropped(&db, &old.address).unwrap());
+    db.conn.execute("DELETE FROM cairn_quarantine", []).unwrap();
+    assert!(api::still_dropped(&db, &old.address).unwrap());
+    assert!(!api::still_dropped(&db, &new.address).unwrap());
+    // Deleted: out of the unused list and the device store.
+    assert!(api::content(&db, &old.address).unwrap().is_some());
+    assert!(api::deleted(&db, &old.address).unwrap());
+    assert_eq!(unused(&db), BTreeSet::new());
+    assert!(!api::still_dropped(&db, &old.address).unwrap());
+    assert!(api::content(&db, &old.address).unwrap().is_none());
+    // Content in use is never deleted this way.
+    assert!(!api::deleted(&db, &new.address).unwrap());
+    assert!(api::content(&db, &new.address).unwrap().is_some());
+}
+
+/// A tampered attachment is told to sync once per opening of the database, however many
+/// reads find it.
+#[test]
+fn a_tampered_attachment_is_told_once_per_opening() {
+    let db = open(b'A', false);
+    let (_, manifest) = prepare(&db, 1, "one");
+    assert_eq!(api::take_tampered(&db), Vec::<[u8; 32]>::new());
+    api::mark_tampered(&db, &manifest);
+    api::mark_tampered(&db, &manifest);
+    assert_eq!(api::take_tampered(&db), [manifest.address]);
+    api::mark_tampered(&db, &manifest);
+    assert_eq!(api::take_tampered(&db), Vec::<[u8; 32]>::new());
+}
+
+/// The attachments told as tampered are those whose own version was found so, not every one
+/// that names the same stream.
+#[test]
+fn only_the_attachment_found_tampered_is_named() {
+    let mut db = open(b'A', false);
+    db.insert("notes", &note("n1")).unwrap();
+    db.insert("notes", &note("n2")).unwrap();
+    let (_, good) = prepare(&db, 1, "one");
+    let bad = AttachmentManifest {
+        media_type: good.media_type.clone(),
+        size: good.size,
+        hash: [9; 32],
+        key: AttachmentKey::new(*good.key.as_bytes()),
+        address: good.address,
+        length: good.length,
+    };
+    put(&mut db, "n1", "a", &good);
+    put(&mut db, "n2", "a", &bad);
+    assert_eq!(api::tampered_at(&db, &good.address).unwrap(), []);
+    api::mark_tampered(&db, &bad);
+    assert_eq!(
+        api::tampered_at(&db, &good.address).unwrap(),
+        [("notes".to_owned(), "n2".to_owned(), "a".to_owned())]
+    );
+}

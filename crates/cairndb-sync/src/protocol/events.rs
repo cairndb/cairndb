@@ -492,6 +492,21 @@ pub enum Action {
         /// For each device id, the last batch that may be compacted: an id not named, none.
         frontier: BTreeMap<DeviceId, FrontierBatch>,
     },
+    /// The stable batches moved (`spec/sync.md` section 8.2), or whether a current device's
+    /// latest settled report shows transactions quarantined changed: attachment content that
+    /// left use may now be dropped (7.10, "Deleting content"). `writes` gives, for each device
+    /// id with a stable batch, the last write number of its highest stable batch: a write of
+    /// that id at or below it is in a stable batch. Given only to a current device, after a
+    /// restart again once stability is known.
+    Stable {
+        /// The database.
+        sync_id: SyncId,
+        /// The last write number of each device id's highest stable batch.
+        writes: BTreeMap<DeviceId, u64>,
+        /// A current device's latest settled report shows transactions quarantined: nothing
+        /// is dropped while one does.
+        quarantined: bool,
+    },
     /// A reset waits in the outbox but the identity's keys are gone, because the caller
     /// restarted the machine before it was sent (7.8): give them again with
     /// [`Connection::send_reset`](super::Connection::send_reset), from the recovery words. The

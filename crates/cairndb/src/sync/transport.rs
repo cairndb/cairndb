@@ -25,9 +25,9 @@ pub trait Transport {
 
     /// Starts a blob request (`/v1/blobs/...`). The app answers with
     /// [`SyncHost::blob_answer`](super::SyncHost::blob_answer), giving the request's `id`.
-    /// It should time the request out and answer [`BlobAnswer::Failed`] before five minutes
-    /// pass: an attachment transfer's request with no answer by then is forgotten, and a
-    /// late answer is ignored.
+    /// It should time the request out and answer [`BlobAnswer::Failed`] before the sync
+    /// option `transferTimeout` passes (five minutes by default): an attachment transfer's
+    /// request with no answer by then is forgotten, and a late answer is ignored.
     fn blob(&mut self, request: BlobRequest);
 }
 

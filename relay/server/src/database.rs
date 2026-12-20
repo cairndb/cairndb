@@ -441,6 +441,13 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if !removed.is_empty() && self.drop_removed_snapshot(&sync_id, now).is_err() {
             return Answer::reply(Err(Refusal::new(ErrorCode::Internal)));
         }
+        // A removed device's requests to delete attachment content fall with it (4.1), a
+        // reset that does not keep it included.
+        for (_, device) in &removed {
+            if self.store.unmark_device(&sync_id, device).is_err() {
+                return Answer::reply(Err(Refusal::new(ErrorCode::Internal)));
+            }
+        }
         // Batches stored above a cut-off are deleted 90 days after it is set or moved: by a new
         // removal, a racing one that lowers it, or a reset that restates it.
         let cutoffs_moved = self.databases[&sync_id].list.state().cutoffs() != &cutoffs_before;

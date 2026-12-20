@@ -114,7 +114,7 @@ impl SyncHost {
             let events = self.carry_one(db, action, now).inspect_err(|_| {
                 self.broken = true;
                 #[cfg(feature = "attachments")]
-                cairndb_core::attachments::set_reachable(db, false);
+                cairndb_core::attachments::set_reachable(db, None);
             })?;
             if self.claim_refused {
                 // A claim was refused: what the old machine asked for next is dropped.
@@ -393,6 +393,12 @@ impl SyncHost {
                 // (`spec/sync.md` section 7.9, "Its old keys stay with the other copy").
                 self.previous = None;
             }
+            #[cfg(feature = "attachments")]
+            Action::Stable {
+                writes,
+                quarantined,
+                ..
+            } => self.transfers.stable(writes, quarantined),
             _ => {}
         }
         Ok(())

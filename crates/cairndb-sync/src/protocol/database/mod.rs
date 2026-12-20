@@ -32,7 +32,9 @@ use super::message::{
 };
 use super::options::{MAX_RETRY_WAIT, SyncOptions};
 use super::state::SyncState;
-use super::status::{DeviceStatus, Notice, State, Status, StatusError, WaitingFor};
+use super::status::{
+    DeviceStatus, Notice, PendingAttachments, State, Status, StatusError, WaitingFor,
+};
 use crate::batch::{Gatherer, Header, Link, OwnChain};
 use crate::device_list::{
     Body as EntryBody, DeviceId, DeviceList, Entry, Fingerprint, Hash, KeyBytes, Kind, SyncId,
@@ -1391,6 +1393,7 @@ impl DatabaseSync {
             identity_needed: self.lifecycle.is_identity_needed(),
             leaving: self.lifecycle.is_leaving(),
             snapshot: self.current_snapshot(),
+            pending_attachments: PendingAttachments::default(),
         }
     }
 

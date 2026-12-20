@@ -38,6 +38,9 @@ pub enum SyncMeta {
     /// go in the key store, so that seeds a failed or interrupted step leaves there are found
     /// and forgotten.
     PendingKeys,
+    /// `syncPaddingMinimum`: the `paddingMinimum` the sync host was last made with, as 8
+    /// big-endian bytes: content prepared later is padded at least that much.
+    PaddingMinimum,
 }
 
 impl SyncMeta {
@@ -51,6 +54,7 @@ impl SyncMeta {
             Self::Keys => "syncKeys",
             Self::PreviousKeys => "syncPreviousKeys",
             Self::PendingKeys => "syncPendingKeys",
+            Self::PaddingMinimum => "syncPaddingMinimum",
         }
     }
 }
@@ -209,7 +213,7 @@ impl SyncRecord {
     }
 }
 
-const ALL_META: [SyncMeta; 8] = [
+const ALL_META: [SyncMeta; 9] = [
     SyncMeta::SyncId,
     SyncMeta::Identity,
     SyncMeta::Target,
@@ -218,6 +222,7 @@ const ALL_META: [SyncMeta; 8] = [
     SyncMeta::Keys,
     SyncMeta::PreviousKeys,
     SyncMeta::PendingKeys,
+    SyncMeta::PaddingMinimum,
 ];
 
 impl Database {

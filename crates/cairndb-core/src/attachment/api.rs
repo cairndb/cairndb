@@ -9,7 +9,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::Result;
+use crate::error::{ErrorKind, Result, err};
+use crate::platform::DeviceId;
 use crate::value::Value;
 use crate::{Database, Transaction};
 
@@ -273,6 +274,44 @@ pub fn to_upload(db: &Database, limit: usize) -> Result<Vec<([u8; 32], u64)>> {
     db.content_to_upload(limit)
 }
 
+/// Up to `limit` addresses whose content is dropped (`spec/sync.md` section 7.10, "Deleting
+/// content"): out of use, and every write this device holds of every record whose writes name
+/// them is in a stable batch, as `stable` gives each device id's last write in one. None while
+/// this device holds a quarantined transaction; the caller checks the other devices' reports.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn dropped(
+    db: &Database,
+    stable: &BTreeMap<DeviceId, u64>,
+    limit: usize,
+) -> Result<Vec<[u8; 32]>> {
+    db.content_dropped(stable, limit)
+}
+
+/// The remote store deleted dropped content, marked it for deletion, or does not hold it: the
+/// address leaves `cairn_unused`, and the content the device store. Content in use again is
+/// left as it is; returns whether it was not.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn deleted(db: &Database, address: &[u8; 32]) -> Result<bool> {
+    db.content_deleted(address)
+}
+
+/// Whether sync may still ask the remote store to delete the content at `address`, just
+/// before it does: it is dropped, no record uses it again, and this device holds no
+/// quarantined transaction.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn still_dropped(db: &Database, address: &[u8; 32]) -> Result<bool> {
+    db.content_still_dropped(address)
+}
+
 /// The remote store holds the stream at `address` whole.
 ///
 /// # Errors
@@ -323,16 +362,59 @@ pub fn mark_missing(db: &Database, address: &[u8; 32], length: u64, missing: boo
     }
 }
 
-/// Sets whether sync can download now (its host runs, has a session, and its last download
-/// reached the relay); while it cannot, a read of content not held fails with `offline`.
-pub fn set_reachable(db: &Database, reachable: bool) {
-    db.transfers.borrow_mut().reachable = reachable;
+/// Sets whether sync can download now: `host`, a handle the sync host keeps alive while it
+/// lives, when it runs, has a session, and its last download reached the relay; `None` when it
+/// cannot. While none can, a read of content not held fails with `offline`, also once the host
+/// that last said it can is dropped.
+pub fn set_reachable(db: &Database, host: Option<std::sync::Weak<()>>) {
+    db.transfers.borrow_mut().reachable = host;
 }
 
-/// Whether sync can download now, as its host last said.
+/// The `paddingMinimum` the database's sync host was last made with (`cairn_meta`
+/// `syncPaddingMinimum`, `spec/encryption.md` section 11), if one was: content prepared is
+/// padded at least that much.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails, or the value kept is not 8 bytes naming an allowed minimum:
+/// padding less than sync asked would show more of a file's size.
+pub fn padding_minimum(db: &Database) -> Result<Option<u64>> {
+    let value: Option<rusqlite::types::Value> = db
+        .conn
+        .prepare_cached("SELECT value FROM cairn_meta WHERE name = 'syncPaddingMinimum'")?
+        .query_row([], |r| r.get(0))
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            e => Err(e),
+        })?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let bytes = match value {
+        rusqlite::types::Value::Blob(bytes) => <[u8; 8]>::try_from(bytes.as_slice()).ok(),
+        _ => None,
+    };
+    match bytes.map(u64::from_be_bytes) {
+        // A power of two from 4,096 to 1,048,576 bytes (`spec/encryption.md` section 11).
+        Some(minimum) if minimum.is_power_of_two() && (4_096..=1 << 20).contains(&minimum) => {
+            Ok(Some(minimum))
+        }
+        _ => err(
+            ErrorKind::Storage,
+            "`syncPaddingMinimum` is not an allowed padding minimum",
+        ),
+    }
+}
+
+/// Whether sync can download now, as its host last said, and that host still lives.
 #[must_use]
 pub fn is_reachable(db: &Database) -> bool {
-    db.transfers.borrow().reachable
+    db.transfers
+        .borrow()
+        .reachable
+        .as_ref()
+        .is_some_and(|host| host.strong_count() > 0)
 }
 
 /// Whether a download found the stream at `address` of `length` bytes missing from the
@@ -367,7 +449,70 @@ pub fn uploading(db: &Database, address: &[u8; 32]) -> Result<bool> {
 /// The mark is the attachment's, not the address's: another attachment may name the same
 /// stream with the right key (`spec/encryption.md` section 10).
 pub fn mark_tampered(db: &Database, attachment: &AttachmentManifest) {
-    db.tampered.borrow_mut().insert(tamper_mark(attachment));
+    if db.tampered.borrow_mut().insert(tamper_mark(attachment)) {
+        db.transfers.borrow_mut().tampered.push(attachment.address);
+    }
+}
+
+/// The attachments (collection, key, id) a version of which names the stream at `address`
+/// and was found tampered by a read in this opening: not those that name the same stream
+/// with the right key. A version whose stored value does not read is left out.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn tampered_at(db: &Database, address: &[u8; 32]) -> Result<Vec<(String, String, String)>> {
+    let mut statement = db.conn.prepare_cached(
+        "SELECT DISTINCT a.collection, a.key, a.id, c.value FROM cairn_attachments a
+         JOIN cairn_attachment_changes c ON c.dev = a.dev AND c.number = a.number AND c.id = a.id
+         WHERE a.address = ?1 AND a.role = 2 ORDER BY a.collection, a.key, a.id",
+    )?;
+    let rows = statement
+        .query_map([&address[..]], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for (collection, key, id, value) in rows {
+        let Ok(Some(manifest)) = AttachmentManifest::from_stored(&value) else {
+            continue;
+        };
+        if manifest.address != *address || !is_tampered(db, &manifest) {
+            continue;
+        }
+        let Some(view) = db.view_by_id(collection) else {
+            continue;
+        };
+        let named = (view.name.to_owned(), key, id);
+        if !out.contains(&named) {
+            out.push(named);
+        }
+    }
+    Ok(out)
+}
+
+/// The addresses of the attachments reads found tampered since the last call, each attachment
+/// once per opening of the database: what sync tells the app (`attachmentNotDownloaded`).
+pub fn take_tampered(db: &Database) -> Vec<[u8; 32]> {
+    std::mem::take(&mut db.transfers.borrow_mut().tampered)
+}
+
+/// How many streams [`to_upload`] would give, all of them, and their bytes: sync's
+/// `pendingAttachments`.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn upload_totals(db: &Database) -> Result<(u64, u64)> {
+    if !super::content::syncs(db)? {
+        return Ok((0, 0));
+    }
+    db.content_upload_totals()
 }
 
 /// Whether a read found `attachment` does not fit the stream at its address, since the

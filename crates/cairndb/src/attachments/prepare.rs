@@ -21,7 +21,9 @@ const READ_PIECE: usize = 64 * 1024;
 pub struct PrepareOptions {
     /// The smallest padded length of the stream, in bytes: a power of two from 4,096 to
     /// 1,048,576, the app's `paddingMinimum` (`spec/encryption.md` section 11). A larger one
-    /// hides more about the sizes of small files, and costs that much space for each.
+    /// hides more about the sizes of small files, and costs that much space for each. Once a
+    /// sync host was made for the database, the larger of this and the `paddingMinimum` it was
+    /// last made with is used, which the database file keeps.
     pub padding_minimum: u64,
 }
 
@@ -59,12 +61,15 @@ pub(super) fn prepare(
     options: PrepareOptions,
 ) -> Result<PreparedAttachment> {
     core::check_prepare(db, collection, media_type, size)?;
-    let minimum = options.padding_minimum;
-    if !padding_minimum_allowed(minimum) {
+    if !padding_minimum_allowed(options.padding_minimum) {
         return Err(invalid(
             "the padding minimum is a power of two from 4,096 to 1,048,576 bytes",
         ));
     }
+    // Sync's own setting, when larger: content syncs padded as the app chose for sync.
+    let minimum = core::padding_minimum(db)?.map_or(options.padding_minimum, |synced| {
+        synced.max(options.padding_minimum)
+    });
     let stream_size = StreamSize::new(size, minimum).map_err(|e| invalid(e.to_string()))?;
     let key = Key::random(&OsRandom).map_err(|_| no_random())?;
     let sealer = StreamSealer::new(&key, stream_size, &OsRandom).map_err(|_| no_random())?;
