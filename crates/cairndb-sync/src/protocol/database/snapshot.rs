@@ -2,7 +2,7 @@
 //! fetched and checked, which snapshots count and the late transactions they make, making and
 //! putting a snapshot (when enough became stable, when the relay needs one, when a device's
 //! compacted frontier is no longer covered), joining from one after `snapshotRequired`, and
-//! the compaction gate.
+//! what is stable, the batches held for its rules and the compaction gate (in `stability`).
 //!
 //! The content of a snapshot and compaction itself are the core's: the machine asks for them
 //! with [`Action::MakeSnapshot`], [`Action::LoadSnapshot`] and [`Action::CompactTo`], and tells
@@ -128,55 +128,7 @@ enum Required {
     Loading,
 }
 
-/// The batches a device holds for the snapshot rules: those taken in, its own (from the chains
-/// recorded), and those named by the snapshot it started from.
-struct Holding<'a> {
-    sync: &'a DatabaseSync,
-}
-
-impl HeldBatches for Holding<'_> {
-    fn link(&self, device_id: &DeviceId, number: u64) -> Option<Link> {
-        if let Some(link) = self.sync.held.get(&(*device_id, number)) {
-            return Some(*link);
-        }
-        let made = |hash: Hash, last_write: u64| Link {
-            hash,
-            previous: [0; 32],
-            first_write: 0,
-            last_write,
-            quarantined: false,
-        };
-        if let Some(&(hash, last_write)) = self.sync.snapshots.own.get(&(*device_id, number)) {
-            return Some(made(hash, last_write));
-        }
-        if let Some(chain) = self.sync.chains.get(device_id)
-            && chain.number == number
-            && number > 0
-        {
-            return Some(made(chain.hash, chain.last_write));
-        }
-        let started = self.sync.snapshots.started.as_ref()?;
-        match started.frontier.get(device_id) {
-            Some(&(at, hash)) if at == number && !started.broken => {
-                Some(made(hash, started.writes.get(device_id).copied()?))
-            }
-            _ => None,
-        }
-    }
-}
-
 impl DatabaseSync {
-    fn holding(&self) -> Holding<'_> {
-        Holding { sync: self }
-    }
-
-    /// The hash of batch `number` of `device_id` among the batches held for the snapshot rules.
-    pub(super) fn held_hash(&self, device_id: DeviceId, number: u64) -> Option<Hash> {
-        self.holding()
-            .link(&device_id, number)
-            .map(|link| link.hash)
-    }
-
     /// The relay's current snapshot, unless its signer was removed: the relay then has none
     /// (8.4, "Upload").
     fn current_header(&self) -> Option<&SnapshotHeader> {
@@ -1243,92 +1195,6 @@ impl DatabaseSync {
             .retain(|(at, number), _| floors.get(at).is_none_or(|low| number >= low));
     }
 
-    /// Tells the caller when the stable batches, as last write numbers, or whether a current
-    /// device's latest settled report shows transactions quarantined, changed (7.10,
-    /// "Deleting content"). Only a current device deletes content.
-    fn tell_stable(&mut self, stability: &Stability<Fingerprint, DeviceId>, out: &mut Vec<Action>) {
-        if !self.is_current_device() {
-            return;
-        }
-        let holding = self.holding();
-        let writes: Writes = stability
-            .stable
-            .iter()
-            .filter(|(_, number)| **number > 0)
-            .filter_map(|(id, number)| Some((*id, holding.link(id, *number)?.last_write)))
-            .collect();
-        let quarantined = self.settled_quarantined();
-        let told = (writes, quarantined);
-        if self.snapshots.told_stable.as_ref() != Some(&told) {
-            out.push(Action::Stable {
-                sync_id: self.sync_id,
-                writes: told.0.clone(),
-                quarantined: told.1,
-            });
-            self.snapshots.told_stable = Some(told);
-        }
-    }
-
-    /// With compaction on, tells the caller how far the core may compact (8.3): up to the
-    /// frontier of a snapshot that counts, and only batches stable by this device's own
-    /// reports; never while transactions are quarantined for `schemaMismatch`.
-    fn compaction_gate(
-        &mut self,
-        stability: &Stability<Fingerprint, DeviceId>,
-        out: &mut Vec<Action>,
-    ) {
-        // After a restart, not before the core has said what it holds quarantined.
-        if !self.options.compaction
-            || !self.reports.core_known
-            || self.snapshots.schema_mismatch > 0
-        {
-            return;
-        }
-        let holding = self.holding();
-        let mut best: Option<BTreeMap<DeviceId, FrontierBatch>> = None;
-        for (header, _) in self.counting() {
-            let mut target = BTreeMap::new();
-            for (id, (number, _)) in &header.body().frontier {
-                let number = (*number).min(stability.stable.get(id).copied().unwrap_or(0));
-                if number == 0 {
-                    continue;
-                }
-                if let Some(link) = holding.link(id, number) {
-                    target.insert(
-                        *id,
-                        FrontierBatch {
-                            number,
-                            last_write: link.last_write,
-                        },
-                    );
-                }
-            }
-            let reaches = |target: &BTreeMap<DeviceId, FrontierBatch>| -> u64 {
-                target.values().map(|b| b.number).sum()
-            };
-            if best
-                .as_ref()
-                .is_none_or(|best| reaches(&target) > reaches(best))
-            {
-                best = Some(target);
-            }
-        }
-        let Some(target) = best else {
-            return;
-        };
-        let compacted = &self.snapshots.compacted;
-        let beyond = compacted
-            .iter()
-            .all(|(id, batch)| target.get(id).is_some_and(|at| at.number >= batch.number));
-        if beyond && target != *compacted && !target.is_empty() {
-            self.snapshots.compacted = target.clone();
-            out.push(Action::CompactTo {
-                sync_id: self.sync_id,
-                frontier: target,
-            });
-        }
-    }
-
     /// The core found one of this device's own transactions late (8.4): new keys (7.9).
     pub(crate) fn own_transaction_late(&mut self) {
         self.needs_new_keys(NewKeysReason::Late);
@@ -1424,6 +1290,7 @@ impl DatabaseSync {
     }
 }
 
+mod stability;
 #[cfg(test)]
 mod tests;
 

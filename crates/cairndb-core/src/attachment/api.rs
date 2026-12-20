@@ -17,6 +17,7 @@ use crate::{Database, Transaction};
 pub use super::content::{Downloaded, MAX_PART_BYTES, StoredContent};
 pub use super::read::{AttachmentConflict, AttachmentInfo, AttachmentVersion};
 pub use super::stream_length::stream_length;
+pub use super::unused::DroppedPage;
 pub use super::write::AttachmentChoice;
 pub use super::{AttachmentKey, AttachmentManifest, MAX_ATTACHMENT_SIZE};
 
@@ -274,10 +275,12 @@ pub fn to_upload(db: &Database, limit: usize) -> Result<Vec<([u8; 32], u64)>> {
     db.content_to_upload(limit)
 }
 
-/// Up to `limit` addresses whose content is dropped (`spec/sync.md` section 7.10, "Deleting
-/// content"): out of use, and every write this device holds of every record whose writes name
-/// them is in a stable batch, as `stable` gives each device id's last write in one. None while
-/// this device holds a quarantined transaction; the caller checks the other devices' reports.
+/// The addresses whose content is dropped (`spec/sync.md` section 7.10, "Deleting content"),
+/// among at most `scan` rows of `cairn_unused` after `after`: out of use, and every write this
+/// device holds of every record whose writes name them is in a stable batch, as `stable` gives
+/// each device id's last write in one. Content whose deletion was already asked under `keys`
+/// is left out. None while this device holds a quarantined transaction; the caller checks the
+/// other devices' reports. The page says where the next look goes on.
 ///
 /// # Errors
 ///
@@ -285,20 +288,33 @@ pub fn to_upload(db: &Database, limit: usize) -> Result<Vec<([u8; 32], u64)>> {
 pub fn dropped(
     db: &Database,
     stable: &BTreeMap<DeviceId, u64>,
-    limit: usize,
-) -> Result<Vec<[u8; 32]>> {
-    db.content_dropped(stable, limit)
+    keys: &[u8; 32],
+    after: Option<&[u8; 32]>,
+    scan: usize,
+) -> Result<DroppedPage> {
+    db.content_dropped(stable, keys, after, scan)
 }
 
-/// The remote store deleted dropped content, marked it for deletion, or does not hold it: the
-/// address leaves `cairn_unused`, and the content the device store. Content in use again is
-/// left as it is; returns whether it was not.
+/// The remote store deleted dropped content, or does not hold it: the address leaves
+/// `cairn_unused`, and the content the device store. Content in use again is left as it is;
+/// returns whether it was not.
 ///
 /// # Errors
 ///
 /// `storage` if SQLite fails.
 pub fn deleted(db: &Database, address: &[u8; 32]) -> Result<bool> {
     db.content_deleted(address)
+}
+
+/// The remote store marked dropped content for deletion later, asked under `keys`: the content
+/// leaves the device store, and the address stays in `cairn_unused`, to be asked again under
+/// other keys. Content in use again is left as it is; returns whether it was not.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn marked(db: &Database, address: &[u8; 32], keys: &[u8; 32]) -> Result<bool> {
+    db.content_marked(address, keys)
 }
 
 /// Whether sync may still ask the remote store to delete the content at `address`, just

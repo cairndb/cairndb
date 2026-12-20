@@ -193,7 +193,10 @@ impl SqliteStore {
     }
 
     /// Creates the tables in an empty file, or checks that the file is a relay store of a
-    /// format this program reads: another file, or a newer format, is refused untouched.
+    /// format this program reads: another file, or a newer format, is refused untouched. It runs
+    /// in the one transaction [`SqliteStore::prepare`] opens, the pragmas `application_id` and
+    /// `user_version` included: a crash or an error part way leaves the file as it was, which
+    /// the next open creates or upgrades again.
     fn create_or_check(db: &Connection) -> rusqlite::Result<()> {
         let application: i64 = db.query_row("PRAGMA application_id", [], |row| row.get(0))?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;

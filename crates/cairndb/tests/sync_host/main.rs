@@ -1,0 +1,61 @@
+//! The sync host (`cairndb::sync`) on real database files, through the relay's own logic
+//! (`cairndb-relay`) over a store in memory: two and three devices create a database, join by
+//! pairing, edit, remove a device, reset with the recovery words, and join from a snapshot.
+//! Devices restart in the middle of each flow: the database file is closed and opened again,
+//! and the host resumes from what it kept in the file and the key store.
+
+#![cfg(not(target_family = "wasm"))]
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "a handful of devices and steps"
+)]
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cairndb::encryption::{Key, KeyStore};
+use cairndb::sync::{
+    Blob, BlobAnswer, BlobRequest, CodeInput, CodeKind, HostUpdate, NewSync, Notice, PairingCode,
+    PairingId, PairingUpdate, State, SyncHost, SyncMeta, SyncOptions, Transport,
+};
+use cairndb::{
+    Database, Durability, ErrorKind, Location, OpenOptions, Platform, Schema, SystemPlatform, Value,
+};
+use cairndb_crypto::{OsRandom, PrivateKeys, Seeds};
+use cairndb_relay::{
+    BlobInfo, BlobMark, BlobUpload, DatabaseRecord, Deleted, MemoryStore, Output, Relay,
+    RelayStore, Reports, SessionRecord, Settings, StoredEntry, StoredSnapshot,
+};
+use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
+use cairndb_sync::protocol::{Body, ErrorCode, Message};
+use cairndb_sync::report::ReportHeader;
+use cairndb_sync::snapshot::SnapshotHeader;
+use serde_json::json;
+use std::convert::Infallible;
+
+/// Calls `$call` on device `$at`'s host with its database, and takes the host's updates.
+macro_rules! host {
+    ($world:expr, $at:expr, |$host:ident, $db:ident| $call:expr) => {{
+        let device = &mut $world.devices[$at];
+        let $host = device.host.as_mut().unwrap();
+        let $db = device.db.as_mut().unwrap();
+        let result = $call;
+        device.updates.extend($host.take_updates());
+        result
+    }};
+}
+
+mod attachments;
+mod copies;
+mod deleting;
+mod flows;
+mod support;
+mod world;
+
+use support::*;
+use world::*;

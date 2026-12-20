@@ -742,4 +742,25 @@ mod tests {
             "CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS: a number of days, at least 1"
         );
     }
+
+    /// The attachment grace period is 30 days by default, and a whole number of days of at
+    /// least 7 (`spec/sync.md` section 4.1).
+    #[test]
+    fn the_attachment_grace_period_is_days_of_at_least_seven() {
+        let grace = |days| config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS", days)]);
+        assert_eq!(
+            config(&[ORIGIN, OPEN]).unwrap().settings.attachment_grace,
+            30 * DAY
+        );
+        assert_eq!(grace("7").unwrap().settings.attachment_grace, 7 * DAY);
+        assert_eq!(grace("365").unwrap().settings.attachment_grace, 365 * DAY);
+        assert_eq!(
+            grace("6").unwrap_err(),
+            "CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS: a number of days, at least 7"
+        );
+        let huge = u64::MAX.to_string();
+        for refused in ["0", "-7", "7.5", "a week", "", huge.as_str()] {
+            assert!(grace(refused).is_err(), "{refused:?}");
+        }
+    }
 }

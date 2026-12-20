@@ -98,8 +98,11 @@ pub struct Connection {
     last_sent: u64,
     last_received: u64,
     next_heads_at: u64,
-    /// The session token of each database's last login, for its blob requests (4.1).
-    tokens: BTreeMap<SyncId, SessionToken>,
+    /// The session token of each database's last login, for its blob requests (4.1), with
+    /// the fingerprint of the keys that login was signed with.
+    tokens: BTreeMap<SyncId, (SessionToken, Fingerprint)>,
+    /// The fingerprint of the keys the login out was signed with.
+    login_signer: Option<Fingerprint>,
 }
 
 /// A database's session token, which blob requests carry (`spec/sync.md` section 4.1). Its
@@ -172,6 +175,7 @@ impl Connection {
             last_received: 0,
             next_heads_at: 0,
             tokens: BTreeMap::new(),
+            login_signer: None,
         })
     }
 
@@ -193,7 +197,15 @@ impl Connection {
     /// for the next login.
     #[must_use]
     pub fn session_token(&self, sync_id: &SyncId) -> Option<SessionToken> {
-        self.tokens.get(sync_id).cloned()
+        self.tokens.get(sync_id).map(|(token, _)| token.clone())
+    }
+
+    /// The fingerprint of the keys the database's last login was signed with: a blob request
+    /// with its [`Connection::session_token`] asks as that device (`spec/sync.md` section
+    /// 4.1). During a change of keys it may be the old keys, until the next login.
+    #[must_use]
+    pub fn session_signer(&self, sync_id: &SyncId) -> Option<Fingerprint> {
+        self.tokens.get(sync_id).map(|(_, signer)| *signer)
     }
 
     /// Where the connection is.
@@ -994,7 +1006,9 @@ impl Connection {
         match self.nonce {
             Some((nonce, at)) if now.saturating_sub(at) < NONCE_LIFETIME => {
                 let db = &self.databases[&sync_id];
-                let body = login(db.login_keys(), &self.origin, &nonce, sync_id, random)?;
+                let keys = db.login_keys();
+                let body = login(keys, &self.origin, &nonce, sync_id, random)?;
+                self.login_signer = Some(keys.public_keys().fingerprint());
                 self.nonce = None;
                 self.login_queue.pop_front();
                 self.logging_in = Some(sync_id);
@@ -1128,7 +1142,10 @@ impl Connection {
                 match results.get(&sync_id) {
                     Some(0) => {
                         db.logged_in();
-                        self.tokens.insert(sync_id, SessionToken::new(token));
+                        if let Some(signer) = self.login_signer.take() {
+                            self.tokens
+                                .insert(sync_id, (SessionToken::new(token), signer));
+                        }
                     }
                     Some(&code) => self.login_failed(sync_id, code, &Value::Null, now, random, out),
                     None => self.fail(now, random, out),

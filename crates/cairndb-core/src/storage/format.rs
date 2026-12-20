@@ -47,6 +47,7 @@ pub(crate) fn check_and_upgrade(
         add_sync_layout(conn)?;
         conn.execute_batch(CREATE_ATTACHMENT_TABLES)?;
         add_attachment_addresses(conn)?;
+        add_unused_asked(conn)?;
         return tx.commit();
     }
     let tx = SqlTransaction::begin(conn)?;
@@ -59,6 +60,7 @@ pub(crate) fn check_and_upgrade(
     add_sync_layout(conn)?;
     conn.execute_batch(CREATE_ATTACHMENT_TABLES)?;
     add_attachment_addresses(conn)?;
+    add_unused_asked(conn)?;
     set_meta(conn, "format", FORMAT)?;
     tx.commit()?;
     log_to(platform, database, LogLevel::Info, "formatUpgraded", |_| {
@@ -173,6 +175,20 @@ fn upgrade_from(conn: &Connection, platform: &dyn Platform, from: i64) -> Result
             format!("no upgrade from storage format {from}"),
         ),
     }
+}
+
+/// Gives `cairn_unused` of a format 2 file made before it kept who asked the remote store to
+/// delete its content later its `asked` column, empty (`spec/storage.md` section 4.6).
+fn add_unused_asked(conn: &Connection) -> Result<()> {
+    let has: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('cairn_unused') WHERE name = 'asked')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        conn.execute_batch("ALTER TABLE cairn_unused ADD COLUMN asked BLOB")?;
+    }
+    Ok(())
 }
 
 /// Gives the attachment tables of a format 2 file made before they kept addresses their

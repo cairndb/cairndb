@@ -123,6 +123,7 @@ A removed device or member (A8) keeps everything it read before the removal and 
   - **remove devices no removal names**: removing a device on early parents also removes the devices that device added later, and their removals become untrusted (they still remove).
 
   Each time, the entries are marked untrusted and a reset is advised (sync.md section 6.4 step 9). A reset with the recovery words (sync.md section 7.8) restores the cut-offs that the removals by the devices it keeps name, and voids what the removed device signed that it did not see.
+- attachment content that honest devices dropped and asked the relay to delete stays marked if a later removal's cut-off brings it back into use (sync.md section 7.10, known limit): the relay deletes it after the grace period (devices let their copies go once it is marked), and the attachment then shows as `unavailable` (`notFound`). Nothing is read wrong, and the loss shows, but it is not undone;
 - an honest device that removes a device `P` before it has seen `P` add another device also removes that other device, though no removal names it, and that device's removals become untrusted (they still remove). The removal stands, as an honest one does, so nothing is flagged and no reset is advised; a reset that keeps the device restores it (stated limits, sync.md section 6.4).
 
 ### 5.8 No forward secrecy for the log

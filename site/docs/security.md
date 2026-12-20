@@ -88,7 +88,8 @@ A removed device keeps everything it read before the removal and every key of th
 
 - a device that is offline when the removal is made goes on sealing under the old key until it learns of it, and what it writes meanwhile can be read by the removed device;
 - a thief with an unlocked device can add a device of their own before the stolen one is removed; that device stays until the person removes it too (removing a device returns the devices it added, so your app can offer to remove them);
-- writes that other devices made after seeing the removed device's late changes are set aside with them, and your app is given the list.
+- writes that other devices made after seeing the removed device's late changes are set aside with them, and your app is given the list;
+- attachment files your devices no longer needed, and asked the relay to delete, are still deleted after the grace period if a later removal brings them back into use: the attachment then shows as unavailable. Nothing is read wrong, and the loss shows, but the file is not recovered: your devices let their copies go once the relay marked it.
 
 ### No forward secrecy
 
@@ -121,9 +122,13 @@ Someone with a copy of the files cannot read content or structure, but sees: the
 - **A scanned code can be raced.** Anyone who sees the code a device shows, within its lifetime (10 minutes at most), can try to join first with keys of their own. Both apps get the joining device's fingerprint; an app that shows part of it on both screens, for the person to compare before confirming, stops this. An app that confirms at once does not.
 - **A typed code** is short, so the person compares a six-digit code on both devices before the new device is added; a relay in the middle gets one guess in a million. An app that skips the comparison lets the relay add keys of its own.
 
-### Attachments (planned)
+### Attachments
 
-Attachments, files kept with records, are planned. The threat model already lists their limits (what the relay sees of them, losing their content, deleting them); this page will repeat them once they ship.
+Attachments, files kept with records, are in the Rust crate; the JavaScript package does not have them yet. Their content is encrypted before it leaves the device, but:
+
+- the relay sees each attachment's address, padded size and times, which device uploads it, and which devices download it and when, and which device asks to delete it and when: so it can tell when an attachment is opened.
+- devices download content when a read asks for it, so content no device holds is lost with the relay, and devices do not put lost content back yet.
+- a device can ask the relay to delete content; the relay keeps it for its grace period (30 days by default) and drops the request if that device is removed first. See also the attachment line in "What a removed device keeps".
 
 ### Out of scope
 

@@ -15,19 +15,23 @@
 //!
 //! **Unstable**: the host's API may change in any version.
 //!
-//! - `host`: [`SyncHost`], its making and its calls.
+//! - `host`: [`SyncHost`], its making, its status, and what each call does after.
+//! - `calls`: the app's calls on a host.
+//! - `own`: this device's own ids, keys and transactions.
 //! - `actions`: carrying out the machine's actions.
 //! - `record`: what sync keeps in the database file, and reading it back to resume.
 //! - `keys`: the device's keys in the key store.
 //! - `transport`: [`Transport`], what the app gives the host to move bytes.
-//! - `attachments`: attachment content uploaded to and downloaded from the relay, with the
-//!   `attachments` feature.
+//! - `attachments`: attachment content uploaded to, downloaded from and deleted from the relay,
+//!   with the `attachments` feature.
 
 mod actions;
 #[cfg(feature = "attachments")]
 mod attachments;
+mod calls;
 mod host;
 mod keys;
+mod own;
 mod record;
 mod transport;
 

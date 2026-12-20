@@ -6,14 +6,17 @@
 //! One transfer runs at a time, beside the machine's messages and never holding them back:
 //! records sync at once, and a large file does not wait for batches nor batches for it.
 //! Downloads go first, since a read waits for them, then deletions, then uploads. Each request
-//! carries at most 1 MiB, so memory holds one part.
+//! carries at most 1 MiB, so memory holds one part. Deletions are in `deleting`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use cairndb_core::attachments::{self as core, Downloaded, MAX_PART_BYTES};
 use cairndb_core::{Database, ErrorKind, Result};
+use cairndb_sync::device_list::Fingerprint;
 use cairndb_sync::protocol::{AttachmentRef, ErrorCode, Notice, PendingAttachments, Status};
+
+mod deleting;
 
 use super::actions::Pending;
 use super::host::{HostUpdate, SyncHost};
@@ -24,9 +27,6 @@ use super::transport::{Blob, BlobAnswer, BlobRequest};
 /// cannot keep the device busy.
 const BYTES_PER_REQUEST: u64 = 64 << 10;
 const MORE_REQUESTS: u64 = 16;
-
-/// The dropped addresses looked for at a time.
-const DROPS_AT_ONCE: usize = 64;
 
 /// What the transfers keep between calls.
 #[derive(Debug, Default)]
@@ -57,8 +57,13 @@ pub(super) struct Transfers {
     /// The last write of each device id's highest stable batch, as the machine last said;
     /// `None` while it has not, or while a current device's report shows a quarantine.
     stable: Option<BTreeMap<[u8; 16], u64>>,
-    /// Stability moved since dropped content was last looked for.
+    /// Stability moved, or the keys changed, since dropped content was last looked for.
     drops_due: bool,
+    /// A look for dropped content under way, and where it goes on.
+    drops_scan: Option<deleting::Scan>,
+    /// The device keys dropped content was last looked for under: content whose deletion was
+    /// asked under other keys is asked again (`spec/sync.md` section 7.10).
+    drops_keys: Option<Fingerprint>,
     /// Dropped content to delete from the relay, in order.
     drops: VecDeque<[u8; 32]>,
     /// No deletion starts before this time, after one failed.
@@ -157,18 +162,6 @@ impl Transfers {
         }
     }
 
-    /// The machine said what is stable (`spec/sync.md` section 7.10, "Deleting content"):
-    /// dropped content is looked for again, unless a current device's report shows a
-    /// quarantine.
-    pub(super) fn stable(&mut self, writes: BTreeMap<[u8; 16], u64>, quarantined: bool) {
-        self.stable = (!quarantined).then_some(writes);
-        self.drops_due = true;
-        if quarantined {
-            // Content a quarantined transaction may name again: none is deleted.
-            self.drops.clear();
-        }
-    }
-
     /// The app asks for the transfers that wait: a download a read asked for starts even if
     /// an earlier download or an upload failed a moment ago.
     pub(super) fn read_asks(&mut self) {
@@ -186,7 +179,7 @@ impl Transfers {
                     address, length, ..
                 },
             )) => self.downloads.push_front((address, length)),
-            Some((_, Job::Drop { address })) => self.drops.push_front(address),
+            Some((_, Job::Drop { address, .. })) => self.drops.push_front(address),
             _ => {}
         }
     }
@@ -206,8 +199,11 @@ pub(super) enum Job {
         /// The `PutPart` requests so far, to stop at a relay that stores nothing.
         requests: u64,
     },
-    /// Deleting dropped content from the relay.
-    Drop { address: [u8; 32] },
+    /// Deleting dropped content from the relay, asked under the device keys `keys`.
+    Drop {
+        address: [u8; 32],
+        keys: Fingerprint,
+    },
     /// Downloading the stream at `address`, at `offset`.
     Download {
         address: [u8; 32],
@@ -285,7 +281,7 @@ impl SyncHost {
                     self.transfers.downloads_at = Some(self.later(now));
                 }
                 Job::Upload { address, .. } => self.upload_waits(address, true, now),
-                Job::Drop { address } => {
+                Job::Drop { address, .. } => {
                     self.transfers.drops.push_front(address);
                     self.transfers.drops_at = Some(self.later(now));
                 }
@@ -355,38 +351,6 @@ impl SyncHost {
         Ok(())
     }
 
-    /// Starts the deletion of the next dropped content, looked for again once stability moved;
-    /// returns whether a request went out.
-    fn next_drop(&mut self, db: &Database, now: u64) -> Result<bool> {
-        if self.transfers.drops_at.is_some() {
-            return Ok(false);
-        }
-        if self.transfers.drops.is_empty()
-            && std::mem::take(&mut self.transfers.drops_due)
-            && let Some(stable) = &self.transfers.stable
-        {
-            let found = core::dropped(db, stable, DROPS_AT_ONCE)?;
-            // More may be left: looked for again once these are deleted.
-            self.transfers.drops_due = found.len() == DROPS_AT_ONCE;
-            self.transfers.drops.extend(found);
-        }
-        // Each is checked again just before its request: a write or a quarantine since it was
-        // found keeps it.
-        let address = loop {
-            if self.transfers.stable.is_none() {
-                self.transfers.drops.clear();
-            }
-            let Some(address) = self.transfers.drops.pop_front() else {
-                return Ok(false);
-            };
-            if core::still_dropped(db, &address)? {
-                break address;
-            }
-        };
-        self.transfer_request(address, Blob::Delete, Job::Drop { address }, now);
-        Ok(self.transfers.current.is_some())
-    }
-
     /// Moves the downloads reads asked for since the last call into the queue.
     fn take_wanted(&mut self, db: &Database) {
         let wanted = core::take_wanted(db);
@@ -434,37 +398,8 @@ impl SyncHost {
                 replaced,
                 requests,
             } => self.uploaded(db, (address, length, replaced, requests), step, answer, now),
-            Job::Drop { address } => self.drop_answered(db, address, &answer, now),
+            Job::Drop { address, keys } => self.drop_answered(db, address, keys, &answer, now),
         }
-    }
-
-    /// A deletion's answer: deleted, marked for later (202), already gone (404) or kept as
-    /// snapshot content (409) all count as done (`spec/sync.md` section 7.10); anything else is
-    /// tried again after `retryLater`.
-    fn drop_answered(
-        &mut self,
-        db: &Database,
-        address: [u8; 32],
-        answer: &BlobAnswer,
-        now: u64,
-    ) -> Result<()> {
-        match answer {
-            BlobAnswer::Done
-            | BlobAnswer::Marked
-            | BlobAnswer::Refused(ErrorCode::BlobNotFound | ErrorCode::Conflict) => {
-                core::deleted(db, &address)?;
-            }
-            BlobAnswer::Refused(ErrorCode::DeviceRemoved) => {
-                // A removed device deletes nothing more; the content stays on it.
-                self.transfers.drops.clear();
-                self.transfers.stable = None;
-            }
-            _ => {
-                self.transfers.drops.push_front(address);
-                self.transfers.drops_at = Some(self.later(now));
-            }
-        }
-        Ok(())
     }
 
     /// A download's answer: bytes added, the stream found whole, or the download left.

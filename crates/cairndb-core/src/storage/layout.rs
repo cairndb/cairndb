@@ -279,7 +279,8 @@ CREATE TABLE IF NOT EXISTS cairn_content_parts (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS cairn_unused (
-  address BLOB PRIMARY KEY
+  address BLOB PRIMARY KEY,
+  asked   BLOB
 ) STRICT, WITHOUT ROWID;
 ";
 

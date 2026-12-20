@@ -1,12 +1,8 @@
 //! The device store (`spec/storage.md` section 15.2, "Content"): each attachment's encrypted
-//! stream in `cairn_contents` and `cairn_content_parts`, and the addresses that left use in
-//! `cairn_unused`.
+//! stream in `cairn_contents` and `cairn_content_parts`.
 //!
 //! The core keeps the stream's bytes as the attachments add-on gives them; it never decrypts
-//! them. What is in use follows `cairn_attachments`: [`left_use`] runs whenever a record's rows
-//! there change, inside the same SQLite transaction.
-
-use std::collections::{BTreeMap, BTreeSet};
+//! them. What left use, and when it is dropped, is in `unused`.
 
 use rusqlite::{OptionalExtension, params};
 
@@ -58,7 +54,24 @@ pub enum Downloaded {
     Mismatch,
 }
 
-fn corrupt(what: &str) -> Error {
+/// Whether a row of `cairn_attachments` names `address`: one lookup in the rows' address
+/// index.
+pub(super) fn in_use(db: &Database, address: &[u8; 32]) -> Result<bool> {
+    Ok(db
+        .conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM cairn_attachments WHERE address = ?1)")?
+        .query_row([&address[..]], |r| r.get(0))?)
+}
+
+/// Whether a transaction is quarantined (`spec/storage.md` section 5.7).
+pub(super) fn any_quarantined(db: &Database) -> Result<bool> {
+    Ok(db
+        .conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM cairn_quarantine)")?
+        .query_row([], |r| r.get(0))?)
+}
+
+pub(super) fn corrupt(what: &str) -> Error {
     Error::new(ErrorKind::Storage, format!("the device store holds {what}"))
 }
 
@@ -66,7 +79,7 @@ fn to_i64(n: u64) -> Result<i64> {
     i64::try_from(n).map_err(|_| Error::new(ErrorKind::InvalidValue, "a length above 2^63"))
 }
 
-fn to_u64(n: i64) -> Result<u64> {
+pub(super) fn to_u64(n: i64) -> Result<u64> {
     u64::try_from(n).map_err(|_| corrupt("a negative length"))
 }
 
@@ -101,23 +114,6 @@ pub(crate) fn address_of(value: &[u8]) -> Result<Option<[u8; 32]>> {
     }
 }
 
-/// Whether a row of `cairn_attachments` names `address`: one lookup in the rows' address
-/// index.
-fn in_use(db: &Database, address: &[u8; 32]) -> Result<bool> {
-    Ok(db
-        .conn
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM cairn_attachments WHERE address = ?1)")?
-        .query_row([&address[..]], |r| r.get(0))?)
-}
-
-/// Whether a transaction is quarantined (`spec/storage.md` section 5.7).
-fn any_quarantined(db: &Database) -> Result<bool> {
-    Ok(db
-        .conn
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM cairn_quarantine)")?
-        .query_row([], |r| r.get(0))?)
-}
-
 /// Whether the database syncs: it has a sync id (`spec/storage.md` section 15.1).
 pub(crate) fn syncs(db: &Database) -> Result<bool> {
     Ok(db.conn.query_row(
@@ -128,81 +124,13 @@ pub(crate) fn syncs(db: &Database) -> Result<bool> {
 }
 
 /// Removes a stream and its parts from the device store.
-fn remove(db: &Database, content: i64) -> Result<()> {
+pub(super) fn remove(db: &Database, content: i64) -> Result<()> {
     db.conn
         .prepare_cached("DELETE FROM cairn_content_parts WHERE content = ?1")?
         .execute([content])?;
     db.conn
         .prepare_cached("DELETE FROM cairn_contents WHERE content = ?1")?
         .execute([content])?;
-    Ok(())
-}
-
-/// After a record's `cairn_attachments` rows changed: `gone` are the addresses its removed rows
-/// named, `came` those its new rows name. An address of `gone` that no row names any more left
-/// use: it goes into `cairn_unused`, and its content leaves the device store at once if the
-/// remote store holds it, the database does not sync, or the record is in a local-only
-/// collection. While a transaction is quarantined, only content the remote store holds leaves
-/// at once: the quarantined writes, out of the log until they are taken back, may name the
-/// rest, whose only copy it may be; the next open with no quarantine removes it then, when the
-/// database does not sync. An address of `came` is in use again and leaves `cairn_unused`.
-pub(crate) fn left_use(
-    db: &Database,
-    gone: &BTreeSet<[u8; 32]>,
-    came: &BTreeSet<[u8; 32]>,
-    local_only: bool,
-) -> Result<()> {
-    for address in came {
-        db.conn
-            .prepare_cached("DELETE FROM cairn_unused WHERE address = ?1")?
-            .execute([&address[..]])?;
-    }
-    let mut no_remote = None;
-    let mut quarantined = None;
-    for address in gone.difference(came) {
-        if in_use(db, address)? {
-            continue;
-        }
-        db.conn
-            .prepare_cached("INSERT OR IGNORE INTO cairn_unused (address) VALUES (?1)")?
-            .execute([&address[..]])?;
-        let held: Option<(i64, bool)> = db
-            .conn
-            .prepare_cached("SELECT content, remote FROM cairn_contents WHERE address = ?1")?
-            .query_row([&address[..]], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let Some((content, remote)) = held else {
-            continue;
-        };
-        let alone = match no_remote {
-            Some(alone) => alone,
-            None => *no_remote.insert(local_only || !syncs(db)?),
-        };
-        let held_back = alone
-            && match quarantined {
-                Some(quarantined) => quarantined,
-                None => *quarantined.insert(any_quarantined(db)?),
-            };
-        if remote || (alone && !held_back) {
-            remove(db, content)?;
-        }
-    }
-    Ok(())
-}
-
-/// After a received transaction is in: each address its writes name that no row names goes
-/// into `cairn_unused`. The device never held such content, so nothing leaves the store.
-pub(crate) fn named_out_of_use(
-    db: &Database,
-    addresses: impl IntoIterator<Item = [u8; 32]>,
-) -> Result<()> {
-    for address in addresses.into_iter().collect::<BTreeSet<_>>() {
-        if !in_use(db, &address)? {
-            db.conn
-                .prepare_cached("INSERT OR IGNORE INTO cairn_unused (address) VALUES (?1)")?
-                .execute([&address[..]])?;
-        }
-    }
     Ok(())
 }
 
@@ -690,103 +618,6 @@ impl Database {
                 Some((view.name.to_owned(), key, id))
             })
             .collect())
-    }
-
-    /// Up to `limit` addresses of `cairn_unused` whose content is dropped (`spec/sync.md`
-    /// section 7.10, "Deleting content"): no row names it, and every write this device holds
-    /// of every record whose writes name it is at or below `stable`, the last write of each
-    /// device id's highest stable batch. None while a transaction is quarantined. A record's
-    /// writes under an id with no stable batch, the local-only id's among them, are never
-    /// stable.
-    pub(crate) fn content_dropped(
-        &self,
-        stable: &BTreeMap<[u8; 16], u64>,
-        limit: usize,
-    ) -> Result<Vec<[u8; 32]>> {
-        if any_quarantined(self)? {
-            return Ok(Vec::new());
-        }
-        let unused: Vec<Vec<u8>> = self
-            .conn
-            .prepare_cached("SELECT address FROM cairn_unused ORDER BY address")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut dropped = Vec::new();
-        for address in unused {
-            if dropped.len() >= limit {
-                break;
-            }
-            let address = <[u8; 32]>::try_from(address.as_slice())
-                .map_err(|_| corrupt("an address that is not 32 bytes"))?;
-            if !in_use(self, &address)? && self.all_stable(&address, stable)? {
-                dropped.push(address);
-            }
-        }
-        Ok(dropped)
-    }
-
-    /// Whether every write of every record whose writes name `address` is at or below
-    /// `stable` for its device id: for each record, the highest write number of each `dev`.
-    fn all_stable(&self, address: &[u8; 32], stable: &BTreeMap<[u8; 16], u64>) -> Result<bool> {
-        let mut statement = self.conn.prepare_cached(
-            "SELECT d.id, MAX(w.number) FROM cairn_writes w JOIN cairn_devices d ON d.dev = w.dev
-             WHERE (w.collection, w.key) IN (
-               SELECT r.collection, r.key FROM cairn_attachment_changes a
-               JOIN cairn_writes r ON r.dev = a.dev AND r.number = a.number
-               WHERE a.address = ?1)
-             GROUP BY w.dev",
-        )?;
-        let highest = statement
-            .query_map([&address[..]], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, number) in highest {
-            let id = <[u8; 16]>::try_from(id.as_slice())
-                .map_err(|_| corrupt("a device id that is not 16 bytes"))?;
-            let number = to_u64(number)?;
-            if stable.get(&id).is_none_or(|last| number > *last) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Whether the content at `address` may still be deleted from the remote store: it is
-    /// dropped, no record uses it again, and this device holds no quarantined transaction.
-    pub(crate) fn content_still_dropped(&self, address: &[u8; 32]) -> Result<bool> {
-        if any_quarantined(self)? || in_use(self, address)? {
-            return Ok(false);
-        }
-        Ok(self
-            .conn
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM cairn_unused WHERE address = ?1)")?
-            .query_row([&address[..]], |r| r.get(0))?)
-    }
-
-    /// The remote store no longer holds the dropped content at `address`, or will delete it:
-    /// it leaves `cairn_unused` and, if the device holds it, the device store. Does nothing
-    /// to content in use again, nor while a transaction is quarantined. Returns whether it did.
-    pub(crate) fn content_deleted(&self, address: &[u8; 32]) -> Result<bool> {
-        let tx = SqlTransaction::begin(&self.conn)?;
-        // A quarantine since the request: the device keeps its copy and the row, and asks
-        // again once the content is found dropped again.
-        if in_use(self, address)? || any_quarantined(self)? {
-            return Ok(false);
-        }
-        self.conn
-            .prepare_cached("DELETE FROM cairn_unused WHERE address = ?1")?
-            .execute([&address[..]])?;
-        let content: Option<i64> = self
-            .conn
-            .prepare_cached("SELECT content FROM cairn_contents WHERE address = ?1")?
-            .query_row([&address[..]], |r| r.get(0))
-            .optional()?;
-        if let Some(content) = content {
-            remove(self, content)?;
-        }
-        tx.commit()?;
-        Ok(true)
     }
 
     /// The remote store holds the stream at `address` whole: `remote` becomes 1.

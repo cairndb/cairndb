@@ -98,6 +98,11 @@ impl Fixture {
             },
         ));
         assert!(matches!(heads[0].body, Body::GetHeads { .. }));
+        // Blob requests ask as the keys the login was signed with.
+        assert_eq!(
+            self.connection.session_signer(&SYNC_ID),
+            Some(self.device.public_keys().fingerprint())
+        );
         let heads_reply = self.reply_heads(heads[0].request_id, BTreeMap::new());
         assert_eq!(sent(&heads_reply), []);
         assert_eq!(self.connection.state(), ConnectionState::Live);

@@ -23,7 +23,11 @@ fn schema(local: bool) -> Schema {
     .unwrap()
 }
 
-fn open_at(location: Location<'_>, platform: &Arc<TestPlatform>, local: bool) -> Database {
+pub(super) fn open_at(
+    location: Location<'_>,
+    platform: &Arc<TestPlatform>,
+    local: bool,
+) -> Database {
     Database::open(
         location,
         "test",
@@ -33,18 +37,18 @@ fn open_at(location: Location<'_>, platform: &Arc<TestPlatform>, local: bool) ->
     .unwrap()
 }
 
-fn open(device: u8, local: bool) -> Database {
+pub(super) fn open(device: u8, local: bool) -> Database {
     let platform = Arc::new(TestPlatform::new(1_000, u64::from(device)).with_device_byte(device));
     open_at(Location::Memory, &platform, local)
 }
 
-fn note(id: &str) -> BTreeMap<String, Value> {
+pub(super) fn note(id: &str) -> BTreeMap<String, Value> {
     BTreeMap::from([("id".to_owned(), Value::from(id))])
 }
 
 /// Prepares a "stream" of `length` bytes of `fill` (the core never decrypts it) and returns its
 /// content id and an attachment that names it, of content `content`.
-fn prepare(db: &Database, fill: u8, content: &str) -> (ContentId, AttachmentManifest) {
+pub(super) fn prepare(db: &Database, fill: u8, content: &str) -> (ContentId, AttachmentManifest) {
     let size = content.len() as u64;
     let length = stream_length(size, 4_096).unwrap();
     let id = api::prepare_begin(db, length).unwrap();
@@ -65,7 +69,7 @@ fn prepare(db: &Database, fill: u8, content: &str) -> (ContentId, AttachmentMani
     (id, manifest)
 }
 
-fn unused(db: &Database) -> BTreeSet<[u8; 32]> {
+pub(super) fn unused(db: &Database) -> BTreeSet<[u8; 32]> {
     let mut statement = db.conn.prepare("SELECT address FROM cairn_unused").unwrap();
     statement
         .query_map([], |r| r.get::<_, Vec<u8>>(0))
@@ -74,7 +78,7 @@ fn unused(db: &Database) -> BTreeSet<[u8; 32]> {
         .collect()
 }
 
-fn set_syncs(db: &Database) {
+pub(super) fn set_syncs(db: &Database) {
     db.conn
         .execute(
             "INSERT INTO cairn_meta (name, value) VALUES ('syncId', zeroblob(16))",
@@ -92,7 +96,7 @@ fn set_remote(db: &Database, address: &[u8; 32]) {
         .unwrap();
 }
 
-fn put(db: &mut Database, key: &str, id: &str, manifest: &AttachmentManifest) {
+pub(super) fn put(db: &mut Database, key: &str, id: &str, manifest: &AttachmentManifest) {
     db.write(|tx| api::put(tx, "notes", key, Some(id), manifest))
         .unwrap();
 }
@@ -720,83 +724,6 @@ fn a_file_whose_attachment_tables_lack_addresses_gains_them_when_opened() {
     assert_eq!(indexes, 2);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Content that left use is dropped only once every write of the record that named it is in
-/// a stable batch, and never while a transaction is quarantined (`spec/sync.md` section 7.10,
-/// "Deleting content"); once the remote store deleted it, it leaves `cairn_unused` and the
-/// device store, unless it is in use again.
-#[test]
-fn content_is_dropped_once_every_write_of_its_record_is_stable() {
-    let mut db = open(b'A', false);
-    set_syncs(&db);
-    db.insert("notes", &note("n1")).unwrap();
-    db.insert("notes", &note("n2")).unwrap();
-    let (_, old) = prepare(&db, 1, "one");
-    let (_, new) = prepare(&db, 2, "two");
-    put(&mut db, "n1", "a", &old);
-    put(&mut db, "n1", "a", &new);
-    // Another record's later write does not hold it back.
-    db.update(
-        "notes",
-        "n2",
-        &BTreeMap::from([("text".to_owned(), Value::from("x"))]),
-    )
-    .unwrap();
-    let id = db.device_id();
-    let last_of_n1: i64 = db
-        .conn
-        .query_row(
-            "SELECT MAX(number) FROM cairn_writes WHERE key = 'n1'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let last_of_n1 = u64::try_from(last_of_n1).unwrap();
-    assert_eq!(unused(&db), BTreeSet::from([old.address]));
-    let stable = |last: u64| BTreeMap::from([(id, last)]);
-    assert_eq!(
-        api::dropped(&db, &stable(last_of_n1 - 1), 10).unwrap(),
-        Vec::<[u8; 32]>::new()
-    );
-    assert_eq!(
-        api::dropped(&db, &BTreeMap::new(), 10).unwrap(),
-        Vec::<[u8; 32]>::new()
-    );
-    assert_eq!(
-        api::dropped(&db, &stable(last_of_n1), 10).unwrap(),
-        [old.address]
-    );
-    assert_eq!(
-        api::dropped(&db, &stable(last_of_n1), 0).unwrap(),
-        Vec::<[u8; 32]>::new()
-    );
-    // Not while a transaction is quarantined.
-    db.conn
-        .execute(
-            "INSERT INTO cairn_quarantine (dev, first, reason, version, body)
-             VALUES (1, 1, 'schemaTooNew', 2, x'00')",
-            [],
-        )
-        .unwrap();
-    assert_eq!(
-        api::dropped(&db, &stable(u64::MAX), 10).unwrap(),
-        Vec::<[u8; 32]>::new()
-    );
-    // Found before, it is checked again before its deletion is asked for.
-    assert!(!api::still_dropped(&db, &old.address).unwrap());
-    db.conn.execute("DELETE FROM cairn_quarantine", []).unwrap();
-    assert!(api::still_dropped(&db, &old.address).unwrap());
-    assert!(!api::still_dropped(&db, &new.address).unwrap());
-    // Deleted: out of the unused list and the device store.
-    assert!(api::content(&db, &old.address).unwrap().is_some());
-    assert!(api::deleted(&db, &old.address).unwrap());
-    assert_eq!(unused(&db), BTreeSet::new());
-    assert!(!api::still_dropped(&db, &old.address).unwrap());
-    assert!(api::content(&db, &old.address).unwrap().is_none());
-    // Content in use is never deleted this way.
-    assert!(!api::deleted(&db, &new.address).unwrap());
-    assert!(api::content(&db, &new.address).unwrap().is_some());
 }
 
 /// A tampered attachment is told to sync once per opening of the database, however many
