@@ -3,11 +3,23 @@
  * which adds `createDatabase` for the platform (Node, or browsers).
  */
 
+export type {
+  Attachment,
+  AttachmentConflict,
+  AttachmentContent,
+  AttachmentInfo,
+  AttachmentVersion,
+  PreparedAttachment,
+  PutAttachmentOptions,
+  ReadAttachmentOptions,
+} from "./attachments.ts";
+export type { AttachmentsSupport } from "./attachments-data.ts";
 export {
   Collection,
   type CounterOf,
   type FieldOf,
   type HistoryEntry,
+  type InsertOptions,
   type SetItemOf,
   type SetOf,
   type UpsertOf,
@@ -59,7 +71,7 @@ export type {
   LocationOptions,
   StorageKind,
 } from "./open.ts";
-export type { DeletionData, LogLevel, VersionData, WriteId } from "./protocol.ts";
+export type { AttachmentName, DeletionData, LogLevel, VersionData, WriteId } from "./protocol.ts";
 export {
   CountQuery,
   FindOneQuery,

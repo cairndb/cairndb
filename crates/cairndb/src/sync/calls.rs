@@ -84,7 +84,12 @@ impl SyncHost {
     /// As [`SyncHost::start`].
     pub fn tick(&mut self, db: &mut Database, now: u64) -> Result<()> {
         self.usable()?;
-        self.handle(db, Event::Timer, now)?;
+        let handled = self.handle(db, Event::Timer, now);
+        #[cfg(feature = "attachments")]
+        if handled.is_err() {
+            self.transfer_again(now);
+        }
+        handled?;
         self.after(db, now)
     }
 
@@ -96,7 +101,11 @@ impl SyncHost {
     pub fn local_writes(&mut self, db: &mut Database, now: u64) -> Result<()> {
         self.usable()?;
         self.check_owned(db, now)?;
-        self.hand_own(db, now)
+        self.hand_own(db, now)?;
+        // The status counts an attachment just put, and its upload starts, at once.
+        #[cfg(feature = "attachments")]
+        self.next_transfer(db, now)?;
+        Ok(())
     }
 
     /// Ends the batching window at once (`flushSync`).

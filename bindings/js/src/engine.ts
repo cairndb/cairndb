@@ -6,7 +6,8 @@
  */
 
 import type { EncryptionWire } from "./encryption-data.ts";
-import type { ErrorData } from "./errors.ts";
+import { EngineAttachments, type WasmAttachments } from "./engine-attachments.ts";
+import { type ErrorData, isErrorData } from "./errors.ts";
 import type {
   EngineEvent,
   LogLevel,
@@ -19,7 +20,7 @@ import { SyncDriver, type WasmSync } from "./sync-driver.ts";
 import type { ImportReport, OnExisting } from "./transfer.ts";
 
 /** The wasm database (`crates/cairndb-wasm`, `WasmDatabase`, class `Db`). */
-export interface WasmDb {
+export interface WasmDb extends Partial<WasmAttachments> {
   migrate(schemas: string): void;
   schemaVersion(): number;
   deviceId(): string;
@@ -165,6 +166,8 @@ export class Engine {
   readonly #owners = new Map<number, Owner>();
   /** The staged imports under way, by the core's number, with the session that began each. */
   readonly #imports = new Map<number, string>();
+  /** The attachments being prepared or read. */
+  readonly #attachments = new EngineAttachments();
   /** Every session that has made a request, for events that concern them all. */
   readonly #sessions = new Set<string>();
   /** Set once the database was deleted, or deleting it failed: every later request fails. */
@@ -227,6 +230,7 @@ export class Engine {
         // Its text goes when the next import begins.
       }
     }
+    this.#attachments.dropSession(this.#db, session);
     for (const [number, owner] of this.#owners) {
       if (owner.session === session) {
         this.#owners.delete(number);
@@ -246,6 +250,7 @@ export class Engine {
     this.#db = undefined;
     this.#owners.clear();
     this.#imports.clear();
+    this.#attachments.clear();
     if (db) {
       try {
         db.close();
@@ -335,6 +340,35 @@ export class Engine {
     return this.#runRequest(session, request);
   }
 
+  /**
+   * Opens an attachment's content. Content not on the device is asked for from sync, which
+   * starts on it at once. While sync still connects, the read is told `downloading` in place of
+   * `offline`: the relay may be reached in a moment, and the read looks again.
+   */
+  #openAttachment(
+    db: WasmDb,
+    session: string,
+    request: Extract<Request, { op: "attachmentOpen" }>,
+  ): unknown {
+    try {
+      return this.#attachments.run(db, session, request);
+    } catch (error) {
+      if (!isErrorData(error) || error.code !== "attachmentUnavailable") throw error;
+      try {
+        this.#sync?.transfer();
+      } catch {
+        // Sync shows its error in its status; the read looks again.
+      }
+      if (error.message.startsWith("offline:") && this.#sync?.connecting) {
+        throw {
+          code: error.code,
+          message: "downloading: sync is connecting to the relay",
+        } satisfies ErrorData;
+      }
+      throw error;
+    }
+  }
+
   #runRequest(session: string, request: Request): unknown {
     if (request.op === "close") {
       this.dropSession(session);
@@ -347,8 +381,11 @@ export class Engine {
     }
     const db = this.#database();
     switch (request.op) {
-      case "write":
-        return db.write(request.ops, request.request);
+      case "write": {
+        const results = db.write(request.ops, request.request);
+        this.#attachments.written(request.ops);
+        return results;
+      }
       case "get":
         return db.get(request.collection, request.key);
       case "find":
@@ -417,11 +454,24 @@ export class Engine {
         this.#imports.delete(request.import);
         db.importAbort(request.import);
         return undefined;
+      case "attachmentOpen":
+        return this.#openAttachment(db, session, request);
+      case "attachmentBegin":
+      case "attachmentChunk":
+      case "attachmentFinish":
+      case "attachmentDiscard":
+      case "attachments":
+      case "attachmentConflicts":
+      case "attachmentNext":
+      case "attachmentEnd":
+      case "attachmentRelease":
+        return this.#attachments.run(db, session, request);
       case "deleteDatabase":
         this.#stopSync();
         this.#db = undefined;
         this.#owners.clear();
         this.#imports.clear();
+        this.#attachments.clear();
         try {
           this.#runDelete(() => db.deleteDatabase());
         } finally {

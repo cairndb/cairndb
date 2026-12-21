@@ -28,7 +28,7 @@ Besides its fields, every record you read has:
 
 | Property or method | What it gives or does |
 |---|---|
-| `inConflict` | `true` while the record has an open conflict on any field, or a delete conflict. |
+| `inConflict` | `true` while the record has an open conflict on any field, on an [attachment](../attachments.md#resolve-a-conflict), or a delete conflict. |
 | `conflicts` | The open field conflicts, by field path: each with `base`, `versions` and `provisional`. Empty when there are none. |
 | `deleteConflict` | The open delete conflict, if any: the deletes, with their device and time. |
 | `resolve(field, value)` | Resolves a field's conflict. |
@@ -47,6 +47,7 @@ These are not own properties, so spreading a record leaves them out. A field nam
 |---|---|
 | `kind` | `insert`, `update`, `delete`, `resolve`, or `keep` (a deleted record kept by `resolveDelete(true)`). |
 | `changes` | The fields changed: for each, `op` (`set`, `add`, `setAdd` or `setRemove`) and `value`. |
+| `attachments` | The [attachments](../attachments.md) the write put, by id, with their type, size and hash, and `null` for each it removed; left out when there are none. History keeps no files, so `restore` does not bring one back. |
 | `time` | When, in milliseconds since 1970, by the clock of the device that made the change. |
 | `device` | The id of the device that made it. |
 | `author` | Who made it. `undefined` until shared spaces, which are planned ([roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)). |

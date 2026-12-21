@@ -1,0 +1,272 @@
+//! Which transfer goes next when several fail (`spec/sync.md` section 7.10, "Order"), what one
+//! host call may do, and one address at two lengths.
+
+use cairndb::attachments::{AttachmentWrites, Attachments, ContentState, ReadTry};
+use cairndb::sync::AttachmentDownload;
+use cairndb_core::attachments::{self as core, stream_length};
+
+use super::attachment_options::{devices_with, downloading};
+use super::attachments::content;
+use super::downloading::INTERNAL;
+use super::random_downloads::longest_wait;
+use super::*;
+
+impl World {
+    /// Device `at` puts, on record `to`, an attachment that names the content of `from` as that
+    /// of `size` bytes, which it is not: no honest device does.
+    pub(crate) fn name_at_another_length(&mut self, at: usize, from: &str, to: &str, size: u64) {
+        let db = self.devices[at].db();
+        let mut named = core::manifests(db, "items", from, "photo")
+            .unwrap()
+            .remove(0);
+        named.size = size;
+        named.length = stream_length(size, 0).unwrap();
+        let record = BTreeMap::from([("id".to_owned(), Value::from(to))]);
+        db.insert("items", &record).unwrap();
+        db.write(|tx| core::put(tx, "items", to, Some("photo"), &named).map(|_| ()))
+            .unwrap();
+        let now = self.now;
+        host!(self, at, |h, db| h.local_writes(db, now)).unwrap();
+        self.settle();
+    }
+
+    /// The address of the photo of record `key`, as device `at` has it.
+    pub(crate) fn address(&mut self, at: usize, key: &str) -> [u8; 32] {
+        let db = self.devices[at].db();
+        core::manifests(db, "items", key, "photo").unwrap()[0].address
+    }
+
+    /// How many bytes of the content at `address` device `at` holds.
+    fn held(&mut self, at: usize, address: &[u8; 32]) -> u64 {
+        let db = self.devices[at].db();
+        core::content(db, address).unwrap().map_or(0, |c| c.stored)
+    }
+
+    /// `at` starts sync with files `k1` to `k{files}` to download, whose requests are all
+    /// answered `answer`; returns how many it asks for in 50 seconds.
+    fn asked_of_a_relay_that_always_answers(
+        &mut self,
+        (a, b): (usize, usize),
+        files: u8,
+        answer: &BlobAnswer,
+    ) -> usize {
+        self.pause(b);
+        for n in 1..=files {
+            let address = self.stored(a, &format!("k{n}"), &content(n, 3_000));
+            self.bad_parts.insert(address, Some(answer.clone()));
+        }
+        self.parts_of(b);
+        self.devices[b].offline = false;
+        let now = self.now;
+        host!(self, b, |h, db| h.start(db, now)).unwrap();
+        self.pass(50);
+        self.parts_of(b)
+    }
+}
+
+/// A read's file fails once, then the relay has it, while two that the option wants keep
+/// failing, each never answered: the read's comes.
+#[test]
+fn a_read_that_failed_once_comes_while_two_of_the_option_keep_failing() {
+    let (mut world, a, b) = devices_with(downloading(AttachmentDownload::All));
+    world.pause(b);
+    let read = world.stored(a, "k1", &content(120, 3_000));
+    for (n, key) in ["k2", "k3"].into_iter().enumerate() {
+        let address = world.stored(a, key, &content(121 + n as u8, 3_000));
+        world.bad_parts.insert(address, None);
+    }
+    // The first is asked for, a read waits for it, and its request fails.
+    world.hold_parts_of = Some(b);
+    world.go_on(b);
+    let request = world.held_part.take().expect("the first file");
+    assert_eq!(request.address, read);
+    let said = world.look(b, "k1", ReadTry::First).unwrap();
+    assert!(said.contains("downloading"), "{said}");
+    world.hold_parts_of = None;
+    let (id, now) = (request.id, world.now);
+    host!(world, b, |h, db| h.blob_answer(
+        db,
+        id,
+        BlobAnswer::Failed,
+        now
+    ))
+    .unwrap();
+    world.pass(longest_wait(2));
+    assert_eq!(world.photo_state(b, "k1"), ContentState::Local);
+}
+
+/// An attachment that names someone's file with a false length costs nothing of what the
+/// device holds of the file, however often the downloads fail.
+#[test]
+fn a_false_length_never_drops_the_bytes_of_a_download() {
+    let (mut world, a, b) = devices_with(downloading(AttachmentDownload::All));
+    world.pause(b);
+    let photo = content(123, 2_500_000);
+    let address = world.stored(a, "k1", &photo);
+    world.name_at_another_length(a, "k1", "k2", 5_000_000);
+    world.hold_parts_of = Some(b);
+    world.go_on(b);
+    let first = world.held_part.take().expect("the first part");
+    let (id, now) = (first.id, world.now);
+    let answer = world.blob(first);
+    host!(world, b, |h, db| h.blob_answer(db, id, answer, now)).unwrap();
+    // From here on the relay fails for both.
+    world.hold_parts_of = None;
+    world.bad_parts.insert(address, Some(INTERNAL));
+    world.turn();
+    assert_eq!(world.held(b, &address), 1 << 20);
+    for _ in 0..5 {
+        world.pass(61);
+        assert_eq!(world.held(b, &address), 1 << 20);
+    }
+    world.bad_parts.clear();
+    world.parts_of(b);
+    world.pass(2 * 61);
+    assert_eq!(world.photo_state(b, "k1"), ContentState::Local);
+    assert_ne!(world.photo_state(b, "k2"), ContentState::Local);
+    // Its two last parts, and at most one try of the other.
+    assert!(world.parts_of(b) <= 3);
+}
+
+/// A relay that refuses every file, each for a reason of its own, is not asked for all of them
+/// every time; one that says this device has no part in the database is asked once.
+#[test]
+fn a_relay_that_refuses_every_file_is_not_asked_for_each() {
+    for (code, asked) in [
+        (ErrorCode::Internal, 8),
+        (ErrorCode::DeviceRemoved, 1),
+        (ErrorCode::NotDevice, 1),
+        (ErrorCode::UnknownDatabase, 1),
+    ] {
+        let (mut world, a, b) = devices_with(downloading(AttachmentDownload::All));
+        let answer = BlobAnswer::Refused(code);
+        let asks = world.asked_of_a_relay_that_always_answers((a, b), 12, &answer);
+        assert_eq!(asks, asked, "{code:?}");
+        world.bad_parts.clear();
+        world.pass(2 * 61);
+        for n in 1..=12 {
+            let state = world.photo_state(b, &format!("k{n}"));
+            assert_eq!(state, ContentState::Local, "{code:?}: k{n}");
+        }
+    }
+}
+
+/// Files the option found, and no record shows any more, are let go a few in each host call,
+/// and the host is called again at once until all are.
+#[test]
+fn one_host_call_tries_a_bounded_number_of_downloads() {
+    let (mut world, a, b) = devices_with(downloading(AttachmentDownload::All));
+    let asked = world.asked_of_a_relay_that_always_answers((a, b), 40, &BlobAnswer::Failed);
+    assert_eq!(asked, 1);
+    for n in 1..=40 {
+        let key = format!("k{n}");
+        let db = world.devices[a].db();
+        db.write(|tx| tx.remove_attachment("items", &key, "photo"))
+            .unwrap();
+    }
+    let now = world.now;
+    host!(world, a, |h, db| h.local_writes(db, now)).unwrap();
+    world.pass(9);
+    // The wait after the failure ends within these seconds. The calls after which the host asks
+    // for the next at once:
+    let mut goes_on = 0;
+    for _ in 0..12 {
+        world.now += 1_000;
+        let now = world.now;
+        loop {
+            host!(world, b, |h, db| h.transfer(db, now)).unwrap();
+            let wakes = world.devices[b].host.as_ref().unwrap().wakes_at();
+            if wakes != Some(0) {
+                break;
+            }
+            goes_on += 1;
+            assert!(goes_on < 10, "the host never rests");
+        }
+    }
+    assert_eq!(goes_on, 2);
+    assert_eq!(world.parts_of(b), 0);
+}
+
+/// What the app releases while a read downloads it is still what the option wants: it comes,
+/// though no read asks again and nothing new came.
+#[test]
+fn a_download_released_under_way_comes_again_with_all() {
+    let (mut world, a, b) = devices_with(downloading(AttachmentDownload::All));
+    world.stored(a, "k1", &content(124, 2_500_000));
+    world.pass(5);
+    assert_eq!(world.photo_state(b, "k1"), ContentState::Local);
+    let release = |world: &mut World| {
+        let db = world.devices[b].db();
+        assert!(db.release_attachment("items", "k1", "photo").unwrap());
+    };
+    release(&mut world);
+    world.hold_parts_of = Some(b);
+    world.look(b, "k1", ReadTry::First).unwrap();
+    for part in 0..2 {
+        if part == 1 {
+            release(&mut world);
+        }
+        let held = world.held_part.take().expect("a part");
+        let (id, now) = (held.id, world.now);
+        let answer = world.blob(held);
+        world.hold_parts_of = (part == 0).then_some(b);
+        host!(world, b, |h, db| h.blob_answer(db, id, answer, now)).unwrap();
+        world.turn();
+    }
+    world.pass(5);
+    assert_eq!(world.photo_state(b, "k1"), ContentState::Local);
+}
+
+/// Two uploads that keep failing as if every other would never keep a later one away, also when
+/// the app asks for an exchange again and again.
+#[test]
+fn uploads_that_keep_failing_never_keep_a_later_one_away() {
+    for answer in [
+        BlobAnswer::Failed,
+        BlobAnswer::Refused(ErrorCode::QuotaExceeded),
+    ] {
+        for asks in [false, true] {
+            let (mut world, a, _) = devices_with(downloading(AttachmentDownload::OnDemand));
+            world.pause(a);
+            for (n, key) in ["k1", "k2", "k3"].into_iter().enumerate() {
+                world.put_photo(a, key, &content(125 + n as u8, 3_000));
+                if key != "k3" {
+                    let address = world.address(a, key);
+                    world.bad_blobs.insert(address, answer.clone());
+                }
+            }
+            world.go_on(a);
+            for _ in 0..5 {
+                world.pass(if asks { 5 } else { 61 });
+                if asks {
+                    let now = world.now;
+                    host!(world, a, |h, db| h.sync_now(db, now)).unwrap();
+                }
+            }
+            let state = world.photo_state(a, "k3");
+            assert_eq!(state, ContentState::Local, "{answer:?}, asks: {asks}");
+            world.bad_blobs.clear();
+            world.pass(3 * 61);
+            assert_eq!(world.photo_state(a, "k1"), ContentState::Local);
+        }
+    }
+}
+
+/// Sync that stops and starts before a request that is never answered is given up does not send
+/// that one first each time.
+#[test]
+fn a_silent_download_never_goes_first_after_every_stop() {
+    let (mut world, a, b) = devices_with(downloading(AttachmentDownload::OnDemand));
+    let silent = world.stored(a, "k1", &content(128, 3_000));
+    world.pass(2);
+    world.bad_parts.insert(silent, None);
+    world.look(b, "k1", ReadTry::First).unwrap();
+    world.pass(2);
+    world.put_photo(b, "k2", &content(129, 3_000));
+    for _ in 0..3 {
+        world.pass(20);
+        world.pause(b);
+        world.go_on(b);
+    }
+    assert_eq!(world.photo_state(b, "k2"), ContentState::Local);
+}

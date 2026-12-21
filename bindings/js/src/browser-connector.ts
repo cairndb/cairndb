@@ -6,7 +6,12 @@
 
 import { functionsAsUrls, loadFunctions, loadKeyGenerator } from "./app-functions.ts";
 import { openTimedOut, withDeadline } from "./deadline.ts";
-import { answerWay, type EncryptionParts, type WayRequest } from "./encryption-data.ts";
+import {
+  answerWay,
+  type EncryptionBuild,
+  type EncryptionParts,
+  type WayRequest,
+} from "./encryption-data.ts";
 import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { InvalidValueError, StorageError } from "./errors.ts";
 import { localConnection } from "./local-connection.ts";
@@ -18,7 +23,13 @@ import type {
   Connector,
   DeleteOptions,
 } from "./protocol.ts";
-import { importGlue, type WasmModule, wasmFileUrl } from "./wasm.ts";
+import {
+  checkEncryptionBuild,
+  importGlue,
+  type WasmModule,
+  wasmFileUrl,
+  wasmGlueUrl,
+} from "./wasm.ts";
 import { type Answerer, connectWorker, runInWorker, type WorkerPort } from "./worker-client.ts";
 import type { FromWorker, WorkerLocation } from "./worker-messages.ts";
 
@@ -125,8 +136,30 @@ function answerer(parts: EncryptionParts | undefined): Answerer {
   return (message, givenUp) => answer(message, parts, givenUp);
 }
 
-/** The wasm build of the page, once loaded: the default build, which keeps nothing in OPFS. */
-let pageWasm: Promise<WasmModule> | undefined;
+/** The wasm builds loaded in the page, by their glue's address. They keep nothing in OPFS. */
+const pageWasm = new Map<string, Promise<WasmModule>>();
+
+/** Loads the default build in the page, or `build`, once each. */
+function loadPageWasm(
+  build: EncryptionBuild | undefined,
+  wasmUrl: string | undefined,
+): Promise<WasmModule> {
+  const glue = build?.glue ?? wasmGlueUrl.href;
+  let loading = pageWasm.get(glue);
+  if (!loading) {
+    loading = (async () => {
+      const module = await importGlue(glue);
+      const file = build ? build.wasm : (wasmUrl ?? wasmFileUrl);
+      const exports = await module.default({ module_or_path: file });
+      if (build) checkEncryptionBuild(exports, String(file));
+      return module;
+    })();
+    pageWasm.set(glue, loading);
+    // Tried again at the next open.
+    loading.catch(() => pageWasm.delete(glue));
+  }
+  return loading;
+}
 
 /**
  * Opens a database in memory in the page itself (`thread: "main"`): no Worker, no other tab.
@@ -146,16 +179,7 @@ async function openInPage(options: ConnectOptions): Promise<Connection> {
     );
   }
   const open = async (): Promise<Connection> => {
-    pageWasm ??= (async () => {
-      const module = await importGlue();
-      await module.default({ module_or_path: options.wasmUrl ?? wasmFileUrl });
-      return module;
-    })();
-    const module = await pageWasm.catch((error: unknown) => {
-      // Tried again at the next open.
-      pageWasm = undefined;
-      throw error;
-    });
+    const module = await loadPageWasm(options.attachments?.build, options.wasmUrl);
     module.checkDatabaseName(options.name);
     // A module's relative address is the page's, as with a Worker.
     const relative = (given: unknown) =>

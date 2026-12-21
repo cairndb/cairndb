@@ -94,8 +94,20 @@ export class DeviceRemovedError extends CairnDBError {}
 export class PairingFailedError extends CairnDBError {}
 /** An attachment's content does not fit the attachment; every later read of it fails too. */
 export class TamperedError extends CairnDBError {}
-/** An attachment's content is not on the device and cannot be had; the message says why. */
-export class AttachmentUnavailableError extends CairnDBError {}
+/** An attachment's content is not on the device and cannot be had; `reason` says why. */
+export class AttachmentUnavailableError extends CairnDBError {
+  /**
+   * `offline` (sync is off, or the relay cannot be reached), `notFound` (the relay does not
+   * have it, or not yet) or `noStore` (it is on another device, and content does not sync).
+   * `readAttachment` waits while the reason is `downloading`. `undefined` for a reason this
+   * version does not know.
+   */
+  get reason(): "offline" | "notFound" | "noStore" | "downloading" | undefined {
+    // The message starts with the reason (`spec/data-model.md` section 10).
+    const match = /^(offline|notFound|noStore|downloading):/.exec(this.message);
+    return match?.[1] as "offline" | undefined;
+  }
+}
 
 const classes: Record<ErrorCode, new (code: ErrorCode, message: string) => CairnDBError> = {
   formatTooNew: FormatTooNewError,

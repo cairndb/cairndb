@@ -3,11 +3,11 @@
  * loaded by URL at run time, so type checks and the TypeScript build do not need it.
  */
 
-import type { Asked, EncryptionWire } from "./encryption-data.ts";
+import type { Asked, EncryptionBuild, EncryptionWire } from "./encryption-data.ts";
 import type { KeyFileAtOpen } from "./encryption-unlock.ts";
 import type { WasmDb, WasmOpenConfig } from "./engine.ts";
 import { InvalidValueError } from "./errors.ts";
-import type { ChangeData, EngineEvent, LogLevel, RecordData } from "./protocol.ts";
+import type { ChangeData, EngineEvent, LogLevel, RecordData, SyncWire } from "./protocol.ts";
 import type { WasmSync } from "./sync-driver.ts";
 
 /** The exports of the wasm module's JavaScript glue. */
@@ -82,6 +82,15 @@ export interface CallLog {
   level: LogLevel;
   recordData: boolean;
   notify: (event: EngineEvent) => void;
+}
+
+/** The build `options` need: the encryption build, if any of them names it, or the default one. */
+export function buildFor(options: {
+  encryption?: { build: EncryptionBuild } | undefined;
+  sync?: SyncWire | undefined;
+  attachments?: { build: EncryptionBuild } | undefined;
+}): EncryptionBuild | undefined {
+  return options.encryption?.build ?? options.sync?.build ?? options.attachments?.build;
 }
 
 /** The URL of the glue next to this file. */

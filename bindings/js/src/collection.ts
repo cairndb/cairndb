@@ -1,5 +1,20 @@
 /** One collection of a database: its writes, its reads, and the types they take. */
 
+import { prepareAttachment, withPrepared } from "./attachment-put.ts";
+import { readAttachment } from "./attachment-read.ts";
+import {
+  type Attachment,
+  type AttachmentConflict,
+  type AttachmentContent,
+  type AttachmentInfo,
+  type AttachmentVersion,
+  choiceOf,
+  handleOf,
+  handlesOf,
+  type PreparedAttachment,
+  type PutAttachmentOptions,
+  type ReadAttachmentOptions,
+} from "./attachments.ts";
 import { type DatabaseInternals, internal } from "./internals.ts";
 import type { ConflictsData, RecordData, WriteId, WriteOp } from "./protocol.ts";
 import { CountQuery, FindOneQuery, FindQuery, type QueryInput } from "./queries.ts";
@@ -43,6 +58,15 @@ export interface HistoryEntry {
   device: string;
   time: number;
   changes: Record<string, { op: "set" | "add" | "setAdd" | "setRemove"; value: unknown }>;
+  /** The attachments the write put, by attachment id, and `null` for each it removed; left
+   * out when there are none. */
+  attachments?: Record<string, AttachmentInfo | null>;
+}
+
+/** What an insert takes besides the record. */
+export interface InsertOptions {
+  /** Attachments to put with the record, by attachment id, from `prepareAttachment`. */
+  attachments?: Readonly<Record<string, PreparedAttachment>>;
 }
 
 /** One collection of a database: its writes and reads. */
@@ -72,9 +96,14 @@ export class Collection<S extends Shape = AnyShape> {
     return result;
   }
 
-  /** Inserts a record and returns its key. A key left out is generated (a UUIDv7). */
-  async insert(values: S["insert"]): Promise<string> {
-    return (await this.#one({ op: "insert", collection: this.name, values })) as string;
+  /**
+   * Inserts a record and returns its key. A key left out is generated (a UUIDv7). The
+   * attachments of `options` are put with it, in the same write.
+   */
+  async insert(values: S["insert"], options: InsertOptions = {}): Promise<string> {
+    const attachments = handlesOf(options.attachments);
+    const op: WriteOp = { op: "insert", collection: this.name, values };
+    return (await this.#one(attachments ? { ...op, attachments } : op)) as string;
   }
 
   /**
@@ -208,5 +237,144 @@ export class Collection<S extends Shape = AnyShape> {
       collection: this.name,
       key,
     })) as HistoryEntry[];
+  }
+
+  /**
+   * The attachments of record `key`, in order of id: their metadata, and where the content is.
+   *
+   * @throws {NotFoundError} if there is no such record.
+   * @throws {InvalidValueError} if the collection does not turn attachments on.
+   */
+  async attachments(key: string): Promise<Attachment[]> {
+    return (await this.#database.request({
+      op: "attachments",
+      collection: this.name,
+      key,
+    })) as Attachment[];
+  }
+
+  /**
+   * Puts a file on record `key` under `id`, in place of the one with that id if there is one,
+   * and returns the id; `undefined` makes a new id (a UUIDv7). The content is encrypted and
+   * stored a piece at a time, so a large file is never in memory whole.
+   *
+   * ```ts
+   * await db.collections.products.putAttachment("tea", "photo", file);
+   * ```
+   *
+   * @throws {NotFoundError} if there is no such record.
+   * @throws {InvalidValueError} if the content is larger than the schema's `maxSize` or not of
+   * its `size`, a stream has no `size`, or the collection does not turn attachments on.
+   * @throws {StorageFullError} if the storage is full. Nothing is put.
+   */
+  async putAttachment(
+    key: string,
+    id: string | undefined,
+    content: AttachmentContent | PreparedAttachment,
+    options?: PutAttachmentOptions,
+  ): Promise<string> {
+    return withPrepared(this.#database, this.name, content, options, async (attachment) => {
+      const op: WriteOp = { op: "putAttachment", collection: this.name, key, id, attachment };
+      return (await this.#one(op)) as string;
+    });
+  }
+
+  /**
+   * The content of the attachment record `key` shows under `id`: a stream, or with
+   * `as: "blob"` a `Blob`. It resolves once the content can be read: content that is not on
+   * this device is downloaded first, however long that takes (`signal` stops the wait).
+   * The content is checked as it is read, and the stream fails before its end if it does not
+   * match the attachment.
+   *
+   * @throws {NotFoundError} if there is no such record or attachment.
+   * @throws {AttachmentUnavailableError} if the content cannot be had now; `reason` says why.
+   * @throws {TamperedError} if the content does not match the attachment.
+   */
+  readAttachment(
+    key: string,
+    id: string,
+    options: ReadAttachmentOptions & { as: "blob" },
+  ): Promise<Blob>;
+  readAttachment(
+    key: string,
+    id: string,
+    options?: ReadAttachmentOptions & { as?: "stream" },
+  ): Promise<ReadableStream<Uint8Array>>;
+  readAttachment(
+    key: string,
+    id: string,
+    options?: ReadAttachmentOptions,
+  ): Promise<ReadableStream<Uint8Array> | Blob>;
+  readAttachment(
+    key: string,
+    id: string,
+    options?: ReadAttachmentOptions,
+  ): Promise<ReadableStream<Uint8Array> | Blob> {
+    return readAttachment(this.#database, { collection: this.name, key, id }, options);
+  }
+
+  /**
+   * Removes the attachment `id` of record `key`; one in conflict is removed and its conflict
+   * closed.
+   *
+   * @throws {NotFoundError} if there is no such record or attachment.
+   */
+  async removeAttachment(key: string, id: string): Promise<void> {
+    await this.#one({ op: "removeAttachment", collection: this.name, key, id });
+  }
+
+  /**
+   * Removes this device's copy of an attachment's content, to free space, if the relay said it
+   * holds it when it was uploaded or downloaded: the next read downloads it again. Returns
+   * whether it removed any. The relay is not asked again, so content it lost since is lost. With
+   * the sync option `attachmentDownload`, the content may come back without a read.
+   */
+  async releaseAttachment(key: string, id: string): Promise<boolean> {
+    return (await this.#database.request({
+      op: "attachmentRelease",
+      collection: this.name,
+      key,
+      id,
+    })) as boolean;
+  }
+
+  /**
+   * Stores content on this device, to put later in a write of this collection: in a
+   * transaction, with an insert, or with `putAttachment`.
+   */
+  async prepareAttachment(
+    content: AttachmentContent,
+    options?: PutAttachmentOptions,
+  ): Promise<PreparedAttachment> {
+    return prepareAttachment(this.#database, this.name, content, options);
+  }
+
+  /** Removes prepared content that no write put. It does nothing to content a write put. */
+  async discardAttachment(attachment: PreparedAttachment): Promise<void> {
+    await this.#database.request({ op: "attachmentDiscard", handle: handleOf(attachment) });
+  }
+
+  /** The open attachment conflicts of record `key`, by attachment id. */
+  async attachmentConflicts(key: string): Promise<Record<string, AttachmentConflict>> {
+    return (await this.#database.request({
+      op: "attachmentConflicts",
+      collection: this.name,
+      key,
+    })) as Record<string, AttachmentConflict>;
+  }
+
+  /**
+   * Resolves an attachment's conflict with one of its versions, a prepared attachment, or
+   * `null` to remove it.
+   *
+   * @throws {NoConflictError} if the attachment has no open conflict.
+   */
+  async resolveAttachment(
+    key: string,
+    id: string,
+    choice: AttachmentVersion | PreparedAttachment | null,
+  ): Promise<void> {
+    const op = { op: "resolveAttachment", collection: this.name, key, id } as const;
+    await this.#one({ ...op, ...choiceOf(choice) });
   }
 }

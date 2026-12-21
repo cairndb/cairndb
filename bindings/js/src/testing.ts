@@ -50,6 +50,8 @@ export interface TestDatabaseOptions<C extends CollectionsInput> {
   cacheSize?: number;
   /** As `createDatabase` takes it. */
   pageSize?: number;
+  /** Attachments, as `createDatabase` takes them. */
+  attachments?: DatabaseOptions["attachments"];
   /** A log callback, as `createDatabase` takes it. */
   log?: DatabaseOptions["log"];
   /** Event listeners connected before the database opens, as `createDatabase` takes them. */
@@ -81,6 +83,7 @@ export function openTestDatabase<const C extends CollectionsInput>(
       ...(options.statementCache !== undefined ? { statementCache: options.statementCache } : {}),
       ...(options.cacheSize !== undefined ? { cacheSize: options.cacheSize } : {}),
       ...(options.pageSize !== undefined ? { pageSize: options.pageSize } : {}),
+      ...(options.attachments ? { attachments: options.attachments } : {}),
       ...(options.log ? { log: options.log } : {}),
       ...(options.on ? { on: options.on } : {}),
     },

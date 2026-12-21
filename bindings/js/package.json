@@ -40,6 +40,10 @@
         "default": "./dist/encryption-browser.js"
       }
     },
+    "./attachments": {
+      "types": "./dist/attachments-setup.d.ts",
+      "default": "./dist/attachments-setup.js"
+    },
     "./sync": {
       "types": "./dist/sync-setup.d.ts",
       "default": "./dist/sync-setup.js"

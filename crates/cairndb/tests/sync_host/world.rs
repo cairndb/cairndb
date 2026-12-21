@@ -2,6 +2,8 @@
 
 use super::*;
 
+use cairndb::attachments::Attachments;
+
 pub(crate) struct World {
     pub(crate) relay: Relay<Store>,
     /// What the relay acts as if it deleted.
@@ -25,10 +27,24 @@ pub(crate) struct World {
     pub(crate) past_end_puts: u64,
     /// The blob a [`Hostile::RefuseOneHead`] relay refuses.
     pub(crate) refused: Option<[u8; 32]>,
-    /// The size of the last attachment blob a part was uploaded of.
+    /// The size of the last attachment blob a part was uploaded of, and its address.
     pub(crate) last_put_size: u64,
+    pub(crate) last_put: [u8; 32],
+    /// What every request for a part of these blobs is answered; `None`: never.
+    pub(crate) bad_parts: BTreeMap<[u8; 32], Option<BlobAnswer>>,
+    /// What every other request for these blobs is answered: uploads and deletions.
+    pub(crate) bad_blobs: BTreeMap<[u8; 32], BlobAnswer>,
+    /// A device that hears no more once it shows the photo of `k1` while it still joins.
+    pub(crate) stop_joining: Option<usize>,
+    /// The devices' storage may fail: a host's call that says so is no fault.
+    pub(crate) storage_fails: bool,
+    /// The parts of content asked for, by device and address, in order.
+    pub(crate) parts_asked: Vec<(usize, [u8; 32])>,
     /// The device whose `DELETE`s are held, unanswered, in [`World::held_deletes`].
     pub(crate) hold_deletes_of: Option<usize>,
+    /// A device whose requests for parts of content are held in `held_part`, not answered.
+    pub(crate) hold_parts_of: Option<usize>,
+    pub(crate) held_part: Option<BlobRequest>,
     pub(crate) held_deletes: Vec<BlobRequest>,
 }
 
@@ -92,8 +108,16 @@ impl World {
             past_end_puts: 0,
             refused: None,
             last_put_size: 0,
+            last_put: [0; 32],
+            bad_parts: BTreeMap::new(),
+            bad_blobs: BTreeMap::new(),
+            stop_joining: None,
+            storage_fails: false,
+            parts_asked: Vec::new(),
             hold_deletes_of: None,
             held_deletes: Vec::new(),
+            hold_parts_of: None,
+            held_part: None,
         }
     }
 
@@ -301,6 +325,18 @@ impl World {
         }
     }
 
+    /// Whether device `at` is one that [`World::stop_joining`] stopped.
+    pub(crate) fn stopped_joining(&mut self, at: usize) -> bool {
+        self.stop_joining == Some(at)
+            && self.devices[at]
+                .status()
+                .is_some_and(|s| s.state == State::Joining)
+            && self.devices[at]
+                .db()
+                .attachments("items", "k1")
+                .is_ok_and(|shown| !shown.is_empty())
+    }
+
     /// One turn of the network: connections asked for open, every message and blob request is
     /// carried, until nothing moves.
     pub(crate) fn turn(&mut self) {
@@ -338,7 +374,7 @@ impl World {
         while moved {
             moved = false;
             for at in 0..self.devices.len() {
-                if self.devices[at].host.is_none() {
+                if self.devices[at].host.is_none() || self.stopped_joining(at) {
                     continue;
                 }
                 let up = self.devices[at].wire.borrow_mut().up.pop_front();
@@ -354,7 +390,10 @@ impl World {
                         self.devices[at].wire.borrow_mut().open = false;
                         host!(self, at, |h, db| h.closed(db, now)).unwrap();
                     } else if self.devices[at].wire.borrow().open {
-                        host!(self, at, |h, db| h.received(db, &bytes, now)).unwrap();
+                        let received = host!(self, at, |h, db| h.received(db, &bytes, now));
+                        if !self.storage_fails {
+                            received.unwrap();
+                        }
                     }
                 }
                 let blob = self.devices[at].wire.borrow_mut().blobs.pop_front();
@@ -364,9 +403,25 @@ impl World {
                         self.held_deletes.push(request);
                         continue;
                     }
+                    if self.hold_parts_of == Some(at)
+                        && matches!(request.blob, Blob::GetPart { .. })
+                    {
+                        self.held_part = Some(request);
+                        continue;
+                    }
+                    if matches!(request.blob, Blob::GetPart { .. }) {
+                        self.parts_asked.push((at, request.address));
+                        if self.bad_parts.get(&request.address) == Some(&None) {
+                            continue;
+                        }
+                    }
                     let id = request.id;
                     let answer = self.blob(request);
-                    host!(self, at, |h, db| h.blob_answer(db, id, answer, now)).unwrap();
+                    // A device whose storage fails says so, and goes on.
+                    let answered = host!(self, at, |h, db| h.blob_answer(db, id, answer, now));
+                    if !self.storage_fails {
+                        answered.unwrap();
+                    }
                 }
             }
         }
@@ -417,6 +472,9 @@ impl World {
                 BlobAnswer::Bytes(bytes)
             }
             Blob::Delete => {
+                if let Some(answer) = self.bad_blobs.get(&address) {
+                    return answer.clone();
+                }
                 match self
                     .relay
                     .delete_blob(token.as_bytes(), None, &sync_id, &address, now)
@@ -440,6 +498,11 @@ impl World {
         blob: Blob,
     ) -> BlobAnswer {
         let now = self.now;
+        if !matches!(blob, Blob::GetPart { .. })
+            && let Some(answer) = self.bad_blobs.get(&address)
+        {
+            return answer.clone();
+        }
         match blob {
             _ if self.hostile == Hostile::Down => BlobAnswer::Failed,
             Blob::Head if self.hostile == Hostile::PastEnd && self.past_end_size > 0 => {
@@ -477,6 +540,7 @@ impl World {
             } => {
                 self.put_offsets.push(offset);
                 self.last_put_size = size;
+                self.last_put = address;
                 let upload = BlobUpload {
                     offset,
                     size,
@@ -492,6 +556,9 @@ impl World {
                 }
             }
             Blob::GetPart { offset, length } => {
+                if let Some(Some(answer)) = self.bad_parts.get(&address) {
+                    return answer.clone();
+                }
                 let skip = if self.hostile == Hostile::MissingPart && offset == 1 << 20 {
                     1_000
                 } else {
@@ -525,13 +592,19 @@ impl World {
         let out = self.relay.tick(now);
         self.deliver(out);
         for at in 0..self.devices.len() {
-            let due = self.devices[at]
+            let mut ticks = 0;
+            while self.devices[at]
                 .host
                 .as_ref()
                 .and_then(SyncHost::wakes_at)
-                .is_some_and(|t| t <= now);
-            if due {
-                host!(self, at, |h, db| h.tick(db, now)).unwrap();
+                .is_some_and(|t| t <= now)
+            {
+                ticks += 1;
+                assert!(ticks < 100, "the host of device {at} wakes again and again");
+                let ticked = host!(self, at, |h, db| h.tick(db, now));
+                if !self.storage_fails {
+                    ticked.unwrap();
+                }
             }
         }
     }

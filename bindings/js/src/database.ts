@@ -5,6 +5,7 @@
  * queries, transactions, export and import, and opening each have their own module.
  */
 
+import { Downloads } from "./attachment-read.ts";
 import { Collection } from "./collection.ts";
 import { MAX_DELAY } from "./deadline.ts";
 import {
@@ -12,6 +13,7 @@ import {
   InvalidSchemaError,
   InvalidValueError,
   type ListenerErrorHandler,
+  NotSupportedError,
   reportListenerError,
   toError,
   typed,
@@ -21,6 +23,7 @@ import { toJson } from "./json.ts";
 import { LiveQueries } from "./live.ts";
 import { type LogOptions, passLogEntry } from "./log.ts";
 import type {
+  AttachmentName,
   BulkItemData,
   Connection,
   EngineEvent,
@@ -98,6 +101,8 @@ export interface DatabaseEvents {
   syncStatus: SyncStatus;
   /** A step of a pairing (`spec/sync.md` section 9). */
   pairing: PairingEvent;
+  /** Sync downloaded the content of these attachments: it is on this device now. */
+  attachmentDownloaded: { attachments: AttachmentName[] };
   /** A reset waits and the recovery words are needed again: call `db.sync.sendReset`. */
   syncIdentityNeeded: Record<string, never>;
   /** The database joined by pairing but was not added in time: it no longer syncs. */
@@ -135,6 +140,21 @@ export type Collections<S extends Record<string, Shape>> = {
   readonly [K in keyof S]: Collection<S[K]>;
 };
 
+/** Whether a collection of `schema` lets its records keep files. */
+function turnsOnAttachments(schema: SchemaVersion): boolean {
+  return Object.values(schema?.collections ?? {}).some((c) => Boolean(c?.attachments));
+}
+
+/** What a database object is given besides its connection. */
+interface DatabaseSettings {
+  log?: LogOptions | undefined;
+  onListenerError?: ListenerErrorHandler | undefined;
+  /** Whether the app gave `attachments`. */
+  attachments?: boolean | undefined;
+  /** The app's `paddingMinimum` of attachments. */
+  paddingMinimum?: number | undefined;
+}
+
 /**
  * A CairnDB database on this device.
  *
@@ -158,6 +178,8 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   );
   readonly #listeners = new Map<keyof DatabaseEvents, Set<(event: never) => void>>();
   readonly #exports = new ExportStreams();
+  readonly #downloads = new Downloads();
+  readonly #attachments: boolean;
   readonly #log: LogOptions | undefined;
   readonly #onListenerError: ListenerErrorHandler | undefined;
   #queryOptions: QueryOptions;
@@ -167,14 +189,7 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
    * must be opened with `sync` from `cairndb/sync`.
    */
   readonly sync: DatabaseSync = new DatabaseSync((request) => this.#request(request));
-  readonly #internals: DatabaseInternals = {
-    request: (request) => this.#request(request),
-    write: (ops) => this.#write(ops),
-    subscribe: (collection, read, query, next, error) =>
-      this.#live.subscribe(collection, read, query, next, error),
-    setSchemas: (schemas) => this.#setSchemas([...schemas]),
-    queryOptions: () => this.#queryOptions,
-  };
+  readonly #internals: DatabaseInternals;
 
   /** @internal Opens a database object over `connection`. Apps use {@link createDatabase}. */
   static [internal](
@@ -182,9 +197,9 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     connection: Connection,
     rules: string | undefined,
     queryOptions: QueryOptions,
-    callbacks: { log?: LogOptions | undefined; onListenerError?: ListenerErrorHandler | undefined },
+    settings: DatabaseSettings,
   ): Database {
-    return new Database(name, connection, rules, queryOptions, callbacks);
+    return new Database(name, connection, rules, queryOptions, settings);
   }
 
   // Private, so that the published types refuse `new Database()`: use `createDatabase`.
@@ -193,14 +208,25 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     connection: Connection,
     rules: string | undefined,
     queryOptions: QueryOptions,
-    callbacks: { log?: LogOptions | undefined; onListenerError?: ListenerErrorHandler | undefined },
+    settings: DatabaseSettings,
   ) {
     this.name = name;
     this.#connection = connection;
     this.#rules = rules;
     this.#queryOptions = queryOptions;
-    this.#log = callbacks.log;
-    this.#onListenerError = callbacks.onListenerError;
+    this.#log = settings.log;
+    this.#onListenerError = settings.onListenerError;
+    this.#attachments = settings.attachments ?? false;
+    this.#internals = {
+      request: (request) => this.#request(request),
+      write: (ops) => this.#write(ops),
+      subscribe: (collection, read, query, next, error) =>
+        this.#live.subscribe(collection, read, query, next, error),
+      setSchemas: (schemas) => this.#setSchemas([...schemas]),
+      queryOptions: () => this.#queryOptions,
+      downloads: this.#downloads,
+      paddingMinimum: settings.paddingMinimum,
+    };
     connection.listen((event) => this.#onEvent(event));
   }
 
@@ -274,6 +300,14 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   }
 
   async #setSchemas(schemas: SchemaVersion[]): Promise<void> {
+    if (!this.#attachments && schemas.some(turnsOnAttachments)) {
+      // Refused here too, so that it does not hang on whether `encryption` or `sync` happens to
+      // load a build that has attachments.
+      throw new NotSupportedError(
+        "notSupported",
+        "the schema turns attachments on: give `attachments` from `cairndb/attachments` to createDatabase",
+      );
+    }
     await this.#request({
       op: "schemas",
       schemas: toJson(schemas, "invalidSchema"),
@@ -538,6 +572,7 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     const closed = toError({ code: "databaseClosed", message: "the database is closed" });
     this.#live.endAll(closed);
     this.#exports.failAll(closed);
+    this.#downloads.endAll();
     await this.#connection.close();
   }
 
@@ -566,6 +601,9 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
       case "log":
         passLogEntry(this.#log, event, this.#onListenerError);
         return;
+      case "attachmentDownloaded":
+        this.#downloads.ended(event.attachments);
+        break;
     }
     const { type, ...data } = event;
     const listeners = this.#listeners.get(type);

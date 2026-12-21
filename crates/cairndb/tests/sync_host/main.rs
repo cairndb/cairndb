@@ -50,10 +50,14 @@ macro_rules! host {
     }};
 }
 
+mod attachment_options;
 mod attachments;
 mod copies;
 mod deleting;
+mod download_order;
+mod downloading;
 mod flows;
+mod random_downloads;
 mod support;
 mod world;
 

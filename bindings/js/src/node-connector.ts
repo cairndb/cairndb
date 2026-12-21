@@ -63,6 +63,7 @@ import type {
   SyncWire,
 } from "./protocol.ts";
 import {
+  buildFor,
   type CallLog,
   checkEncryptionBuild,
   importGlue,
@@ -317,7 +318,7 @@ export async function openHere(
   hooks: HereHooks = {},
 ): Promise<OpenedHere> {
   const module = await loadWasm(
-    options.encryption?.data.build ?? options.sync?.build,
+    buildFor({ ...options, encryption: options.encryption?.data }),
     options.wasmUrl,
   );
   // Before anything is made for the database: its lock file and write-number record.

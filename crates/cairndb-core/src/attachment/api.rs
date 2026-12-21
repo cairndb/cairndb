@@ -15,6 +15,7 @@ use crate::value::Value;
 use crate::{Database, Transaction};
 
 pub use super::content::{Downloaded, MAX_PART_BYTES, StoredContent};
+pub use super::not_held::{AttachmentPlace, NotHeldPage};
 pub use super::read::{AttachmentConflict, AttachmentInfo, AttachmentVersion};
 pub use super::stream_length::stream_length;
 pub use super::unused::DroppedPage;
@@ -220,7 +221,8 @@ pub fn read(db: &Database, address: &[u8; 32], offset: u64, out: &mut Vec<u8>) -
 ///
 /// `storage` if SQLite fails.
 pub fn release(db: &Database, address: &[u8; 32]) -> Result<bool> {
-    db.content_release(address)
+    // Without a remote store, a copy it once held cannot be downloaded again.
+    Ok(super::content::has_store(db)? && db.content_release(address)?)
 }
 
 /// Starts, or goes on with, downloading the stream at `address` of `length` bytes, and
@@ -236,8 +238,10 @@ pub fn download_begin(db: &Database, address: &[u8; 32], length: u64) -> Result<
     db.content_download_begin(address, length)
 }
 
-/// Adds 1 byte to [`MAX_PART_BYTES`] downloaded at `offset`, where the bytes held end. The
-/// part that ends the stream checks the whole stream's SHA-256 against `address` first: on a
+/// Adds 1 byte to [`MAX_PART_BYTES`] downloaded at `offset`, where the bytes held end, of the
+/// stream of `length` bytes, once the remote store said that it holds a blob of that length.
+/// The first part replaces what is held of an unfinished download at another length. The part
+/// that ends the stream checks the whole stream's SHA-256 against `address` first: on a
 /// mismatch every part is removed.
 ///
 /// # Errors
@@ -248,20 +252,21 @@ pub fn download_begin(db: &Database, address: &[u8; 32], length: u64) -> Result<
 pub fn download_part(
     db: &Database,
     address: &[u8; 32],
+    length: u64,
     offset: u64,
     bytes: &[u8],
 ) -> Result<Downloaded> {
-    db.content_download_part(address, offset, bytes)
+    db.content_download_part(address, length, offset, bytes)
 }
 
-/// Removes what an unfinished download holds of the stream at `address`; does nothing to
-/// other content.
+/// Removes what an unfinished download holds of the stream at `address` of `length` bytes;
+/// does nothing to other content.
 ///
 /// # Errors
 ///
 /// `storage` if SQLite fails.
-pub fn download_drop(db: &Database, address: &[u8; 32]) -> Result<()> {
-    db.content_download_drop(address)
+pub fn download_drop(db: &Database, address: &[u8; 32], length: u64) -> Result<()> {
+    db.content_download_drop(address, length)
 }
 
 /// The addresses and stream lengths of the content to upload, oldest first: content this
@@ -272,7 +277,31 @@ pub fn download_drop(db: &Database, address: &[u8; 32]) -> Result<()> {
 ///
 /// `storage` if SQLite fails.
 pub fn to_upload(db: &Database, limit: usize) -> Result<Vec<([u8; 32], u64)>> {
+    if !super::content::has_store(db)? {
+        return Ok(Vec::new());
+    }
     db.content_to_upload(limit)
+}
+
+/// Content that records show and the device does not hold, for the sync option
+/// `attachmentDownload`: among the next `scan` such attachments after `after`, in collections
+/// that sync, the streams of those whose content is at most `up_to` bytes.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails, or a value of the log does not fit its form.
+pub fn not_held(
+    db: &Database,
+    up_to: u64,
+    after: Option<&AttachmentPlace>,
+    scan: usize,
+) -> Result<NotHeldPage> {
+    db.content_not_held(up_to, after, scan)
+}
+
+/// Whether a write named content the device does not hold since the last call: [`not_held`] may give more.
+pub fn take_named(db: &Database) -> bool {
+    std::mem::take(&mut db.transfers.borrow_mut().named)
 }
 
 /// The addresses whose content is dropped (`spec/sync.md` section 7.10, "Deleting content"),
@@ -340,10 +369,49 @@ pub fn uploaded(db: &Database, address: &[u8; 32]) -> Result<()> {
 /// Asks sync to download the stream of `attachment` (`spec/sync.md` section 7.10): a read
 /// found its content is not on the device. Sync takes the request with [`take_wanted`].
 pub fn want_download(db: &Database, attachment: &AttachmentManifest) {
+    let mut transfers = db.transfers.borrow_mut();
+    let stream = (attachment.address, attachment.length);
+    transfers.wanted.insert(stream);
+    transfers.failed.remove(&stream);
+    transfers.asked.insert(stream);
+}
+
+/// Whether the download of the stream of `attachment` was asked for and is not over.
+#[must_use]
+pub fn is_asked(db: &Database, attachment: &AttachmentManifest) -> bool {
     db.transfers
-        .borrow_mut()
-        .wanted
-        .insert(attachment.address, attachment.length);
+        .borrow()
+        .asked
+        .contains(&(attachment.address, attachment.length))
+}
+
+/// A download that was asked for is over with nothing downloaded: no record shows the content
+/// any more, or the device holds it. A read that still waits asks again.
+pub fn download_over(db: &Database, address: &[u8; 32], length: u64) {
+    db.transfers.borrow_mut().asked.remove(&(*address, length));
+}
+
+/// A download that was asked for is over: this device could not store it (`storageFull`, say).
+pub fn download_failed(db: &Database, address: &[u8; 32], length: u64, error: &crate::Error) {
+    let mut transfers = db.transfers.borrow_mut();
+    transfers.asked.remove(&(*address, length));
+    transfers.failed.insert((*address, length), error.clone());
+}
+
+/// The error of the last download of the stream of `attachment`, if this device could not
+/// store it and it was not asked for since.
+#[must_use]
+pub fn failure(db: &Database, attachment: &AttachmentManifest) -> Option<crate::Error> {
+    let stream = (attachment.address, attachment.length);
+    db.transfers.borrow().failed.get(&stream).cloned()
+}
+
+/// A new sync host starts: what an earlier one was asked for is asked again by the reads that
+/// still wait.
+pub fn forget_asked(db: &Database) {
+    let mut transfers = db.transfers.borrow_mut();
+    transfers.asked.clear();
+    transfers.failed.clear();
 }
 
 /// The downloads reads asked for since the last call, by address with the stream's length.
@@ -371,6 +439,8 @@ pub fn shown_at(db: &Database, address: &[u8; 32]) -> Result<Vec<(String, String
 /// database closes or a download of it ends.
 pub fn mark_missing(db: &Database, address: &[u8; 32], length: u64, missing: bool) {
     let mut transfers = db.transfers.borrow_mut();
+    transfers.asked.remove(&(*address, length));
+    transfers.failed.remove(&(*address, length));
     if missing {
         transfers.missing.insert((*address, length));
     } else {
@@ -440,17 +510,17 @@ pub fn is_missing(db: &Database, address: &[u8; 32], length: u64) -> bool {
     db.transfers.borrow().missing.contains(&(*address, length))
 }
 
-/// Whether the database syncs: it has a sync id, so content not on the device may be in the
-/// remote store.
+/// Whether attachment content has a remote store: the database syncs, and the sync option
+/// `attachmentStore` is not `none`. Content not on the device may be in it.
 ///
 /// # Errors
 ///
 /// `storage` if SQLite fails.
-pub fn syncs(db: &Database) -> Result<bool> {
-    super::content::syncs(db)
+pub fn has_store(db: &Database) -> Result<bool> {
+    super::content::has_store(db)
 }
 
-/// Whether the stream at `address` waits to be uploaded: the database syncs, this device
+/// Whether the stream at `address` waits to be uploaded: there is a remote store, this device
 /// prepared it, a committed write of a collection that syncs names it, and the remote store
 /// is not known to hold it.
 ///
@@ -458,7 +528,7 @@ pub fn syncs(db: &Database) -> Result<bool> {
 ///
 /// `storage` if SQLite fails.
 pub fn uploading(db: &Database, address: &[u8; 32]) -> Result<bool> {
-    Ok(super::content::syncs(db)? && db.content_uploading(address)?)
+    Ok(super::content::has_store(db)? && db.content_uploading(address)?)
 }
 
 /// Marks `attachment` as not fitting the stream at its address, until the database closes.
@@ -525,7 +595,7 @@ pub fn take_tampered(db: &Database) -> Vec<[u8; 32]> {
 ///
 /// `storage` if SQLite fails.
 pub fn upload_totals(db: &Database) -> Result<(u64, u64)> {
-    if !super::content::syncs(db)? {
+    if !super::content::has_store(db)? {
         return Ok((0, 0));
     }
     db.content_upload_totals()

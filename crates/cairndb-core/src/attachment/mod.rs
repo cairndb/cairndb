@@ -14,6 +14,10 @@ pub mod api;
 mod content;
 #[cfg(test)]
 mod content_tests;
+#[cfg(feature = "attachments")]
+mod not_held;
+#[cfg(test)]
+mod not_held_tests;
 #[cfg_attr(
     not(feature = "attachments"),
     allow(dead_code, reason = "only the add-on's calls use it")
@@ -24,6 +28,8 @@ mod stream_length;
 mod tests;
 #[cfg(feature = "attachments")]
 pub(crate) mod transfers;
+#[cfg(test)]
+mod transfers_tests;
 #[cfg_attr(
     not(feature = "attachments"),
     allow(dead_code, reason = "only the add-on's calls use it")

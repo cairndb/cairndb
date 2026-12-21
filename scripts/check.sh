@@ -145,7 +145,7 @@ js_vectors_in_browser() {
   fi
   step "js: encryption vectors in Chromium" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
     CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="node ../../bindings/js/scripts/wasm-test-in-browser.ts" \
-    cargo test -p cairndb-crypto --target wasm32-unknown-unknown --test at_rest --test key_file --test vectors
+    cargo test -p cairndb-crypto --target wasm32-unknown-unknown --test at_rest --test key_file --test stream --test vectors
 }
 
 js_checks() {

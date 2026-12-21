@@ -29,6 +29,7 @@ Log entries hold no record data: no keys and no values. Error messages can quote
 | `migrationFailed` | A migration function failed on a record. | `version`, `collection`, `key`, `step` (the step's place in the version's `migrate` list, from 0), `write` (the change it failed on: its `device` and `number`), `message` |
 | `ruleFailure` | A custom merge rule threw or returned a value of the wrong type. | `collection`, `key`, `field`, `rule`, `message` |
 | `quarantine` | A move to a new schema version set aside changes made under another schema. | `version`, `transactions`, `own` |
+| `attachmentDownloaded` | [Sync](../sync.md) downloaded the content of [attachments](../attachments.md). | `attachments`: for each, its `collection`, the record's `key` and the attachment's `id` |
 
 In development mode, a `slowQuery` with no listener is printed with `console.warn`. The slow-query warnings of development mode can be turned on or off while the database is open, with `db.setQueryOptions` (see [Database](database.md#options)). Whether a failing migration function stops the database from opening is fixed when it opens.
 

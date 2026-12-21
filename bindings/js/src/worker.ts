@@ -58,7 +58,13 @@ import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { type ErrorData, toErrorData } from "./errors.ts";
 import { Handover } from "./handover.ts";
 import type { EngineEvent, PlaceOptions, Request } from "./protocol.ts";
-import { checkEncryptionBuild, importGlue, type WasmModule, wasmFileUrl } from "./wasm.ts";
+import {
+  buildFor,
+  checkEncryptionBuild,
+  importGlue,
+  type WasmModule,
+  wasmFileUrl,
+} from "./wasm.ts";
 import type { FromWorker, LogSettings, ToWorker, WorkerLocation } from "./worker-messages.ts";
 
 /** What the tabs' Workers send each other on the channel. */
@@ -790,7 +796,7 @@ async function lead(): Promise<void> {
 
 async function init(message: ToWorker & { kind: "init" }): Promise<void> {
   options = message.options;
-  wasm = await loadWasm(options.encryption?.build ?? options.sync?.build, options.wasmUrl);
+  wasm = await loadWasm(buildFor(options), options.wasmUrl);
   // Before anything is named after it: the database's OPFS directory, its locks and channel.
   wasm.checkDatabaseName(options.name);
   rules = await loadFunctions<RuleFunction>(options.rules, "rules");

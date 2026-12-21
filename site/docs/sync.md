@@ -19,7 +19,7 @@ The encryption has **not been reviewed by an outside security expert**. See [Enc
 ```ts file=samples/types/sync.ts region=open
 ```
 
-Import `sync` from `cairndb/sync` and give its result as the `sync` option of `createDatabase`. A database that syncs is also encrypted on disk: give `encryption` too (see [Encryption at rest](encryption-at-rest.md)). The relay never sees your records, so they should not sit in the clear in the database file either. If you keep the file plain on purpose, for example on a server whose disk is encrypted already, give `encryption: false`. With neither, `createDatabase` fails with [`invalidValue`](generated/errors.md#invalid-value). A database in memory needs neither, and takes no `encryption`. `relay` is the relay's origin: its scheme, host and port, with no path; `https:`, or `http:` only for a relay on this machine. Every device of a database gives the same one. A database stays with the relay it started syncing with: given another `relay` later, its logins fail until the first one is given back. Moving to another relay is not supported. Sync is a separate part of the package: an app that never imports `cairndb/sync` (or `cairndb/encryption`, which comes in the same build) does not download it; it adds about 500 KB (gzipped) to what a browser loads.
+Import `sync` from `cairndb/sync` and give its result as the `sync` option of `createDatabase`. A database that syncs is also encrypted on disk: give `encryption` too (see [Encryption at rest](encryption-at-rest.md)). The relay never sees your records, so they should not sit in the clear in the database file either. If you keep the file plain on purpose, for example on a server whose disk is encrypted already, give `encryption: false`. With neither, `createDatabase` fails with [`invalidValue`](generated/errors.md#invalid-value). A database in memory needs neither, and takes no `encryption`. `relay` is the relay's origin: its scheme, host and port, with no path; `https:`, or `http:` only for a relay on this machine. Every device of a database gives the same one. A database stays with the relay it started syncing with: given another `relay` later, its logins fail until the first one is given back. Moving to another relay is not supported. Sync is a separate part of the package: an app that never imports `cairndb/sync` (or `cairndb/encryption` or `cairndb/attachments`, which come in the same build) does not download it; it adds about 500 KB (gzipped) to what a browser loads.
 
 ```ts file=samples/types/sync.ts region=create
 ```
@@ -56,6 +56,7 @@ The `syncStatus` event gives the status each time it changes; `db.sync.status()`
 | `pendingDown` | Batches (groups of transactions) on the relay this device has not taken in yet |
 | `lastExchange` | When the last exchange with the relay succeeded (milliseconds since 1970) |
 | `error` | The last error's name, and when sync tries again |
+| `pendingAttachments` | [Files](attachments.md) this device put that the relay does not hold yet: how many (`streams`) and their `bytes` |
 | `devices` | Each device of the database: its fingerprint, whether it is this device, whether it is current or removed |
 | `identityNeeded` | A reset waits for the recovery words again, after a restart: call `sendReset` |
 | `notices` | Things that happened that your app may want to tell the person, until `clearNotices`; each has a `kind`, such as `deviceRemoved` or `needsReset` |
@@ -114,9 +115,12 @@ Give them to `sync` with `relay`.
 | `interval` | number (ms) | 30,000 | Time between exchanges with `when: "interval"` |
 | `reconnect` | `{ first, max }` (ms) | 1,000 and 60,000 | How long to wait before connecting again, doubling each time |
 | `pairingLifetime` | number (ms) | 600,000 | How long a pairing lasts, from 60,000 to 600,000 |
+| `attachmentDownload` | `"onDemand"`, `"all"` or `{ upTo: bytes }` | `"onDemand"` | Which [files](attachments.md#options) are downloaded without a read |
+| `attachmentStore` | `"sync"` or `"none"` | `"sync"` | `"none"` keeps each file on the device that put it |
+| `transferTimeout` | number (ms) | 300,000 | How long a request that moves up to 1 MiB of a file waits; for a copy of the database a new device downloads, as long for each MiB |
 | `maxSnapshotBytes` | number | 1 GiB | The largest copy of the database a new device downloads when it joins |
 
-`sync` also takes `catchUpMemory`, `deadAfter`, `joinRetry`, `keepAlive`, `maxBatchBytes`, `replyTimeout`, `reportInterval`, `retryLater`, `snapshotBytes`, `snapshotTransactions` and `waitingBatchAge`, as the [specification](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#16-options) gives them with their ranges, and `wasmUrl`, the address of the build's wasm file if you serve it elsewhere. `create({ words: 12 })` gives 12 recovery words in place of 24. An option outside its values makes the sync calls fail with [`invalidValue`](generated/errors.md#invalid-value), naming it.
+`sync` also takes `catchUpMemory`, `deadAfter`, `joinRetry`, `keepAlive`, `maxBatchBytes`, `paddingMinimum`, `replyTimeout`, `reportInterval`, `retryLater`, `snapshotBytes`, `snapshotTransactions` and `waitingBatchAge`, as the [specification](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#16-options) gives them with their ranges, and `wasmUrl`, the address of the build's wasm file if you serve it elsewhere. `create({ words: 12 })` gives 12 recovery words in place of 24. An option outside its values makes the sync calls fail with [`invalidValue`](generated/errors.md#invalid-value), naming it.
 
 ## Limits
 

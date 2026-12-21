@@ -25,6 +25,7 @@ When the database [syncs](../sync.md), a local-only collection's changes stay ou
 
 - `local` cannot change between schema versions: changing it fails with [`schemaChangeNotAllowed`](../generated/errors.md#schema-change-not-allowed). To move data between a local-only collection and another, add a new collection and copy the records with ordinary writes.
 - [Exports](export-import.md) include local-only collections.
+- [Attachments](../attachments.md) of a local-only collection stay on the device too.
 
 ## Learn more
 

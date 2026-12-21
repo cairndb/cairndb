@@ -10,7 +10,9 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **App token.** Your app's own sign-in token, which CairnDB passes to a relay for an access check its operator adds, without reading it. See [Sync](../sync.md#add-your-own-sign-in).
 
-**Attachment.** A file, such as a photo, kept with a record under an id of its own; the record holds its media type, size and hash, and its content is kept apart from it. Planned for JavaScript (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)); see [Errors](../generated/errors.md#attachments).
+**Attachment.** A file, such as a photo, kept with a record under an id of its own; the record holds its media type, size and hash, and its content is kept apart from it. See [Attachments](../attachments.md).
+
+**Attachment id.** The name of an attachment, unique in its record: `"photo"`.
 
 **Base.** The value a field had before two devices changed it at the same time.
 
@@ -97,6 +99,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 **Pairing.** Adding a device to a database that syncs: the new device reads a pairing code that a device already syncing makes, and the person checks that both screens match. See [Sync](../sync.md#add-a-device).
 
 **Pairing code.** What a device that syncs shows for a new device to read: bytes for a QR code, or twelve characters to type.
+
+**Prepared attachment.** A file's content already stored on the device, ready for one write to put on a record. See [Attachments](../attachments.md#put-files-in-a-transaction).
 
 **Provisional value.** The value a field in conflict shows until the conflict is resolved: the later of the competing values.
 

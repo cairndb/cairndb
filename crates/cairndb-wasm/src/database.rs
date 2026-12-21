@@ -22,6 +22,7 @@ use js_sys::{Function, Object};
 use serde_json::Value as JsonValue;
 use wasm_bindgen::prelude::*;
 
+use crate::attachments::Handles;
 use crate::callbacks::{
     CallLog, KEY_GENERATORS, MIGRATIONS, NOTIFY, RULES, call_key_generator, call_migration,
     call_rule, logger, notify, progress_event,
@@ -242,12 +243,14 @@ pub struct WasmDatabase {
     /// as a test database.
     pub(crate) raw_log: bool,
     pub(crate) subscriptions: BTreeMap<u32, Subscription>,
+    /// The attachments being prepared, prepared and read.
+    pub(crate) attachments: Handles,
     pub(crate) next_subscription: u32,
 }
 
 /// The error of a call on a database after it was closed or deleted (`databaseClosed`,
 /// `spec/data-model.md` section 10).
-fn closed() -> Error {
+pub(crate) fn closed() -> Error {
     Error::new(ErrorKind::DatabaseClosed, "the database is closed")
 }
 
@@ -351,6 +354,7 @@ impl WasmDatabase {
             raw_log,
             platform,
             subscriptions: BTreeMap::new(),
+            attachments: Handles::default(),
             next_subscription: 1,
         })
     }
@@ -450,6 +454,7 @@ impl WasmDatabase {
     #[wasm_bindgen(js_name = deleteDatabase)]
     pub fn delete_database(&mut self) -> JsResult<()> {
         self.subscriptions.clear();
+        self.attachments = Handles::default();
         // Forgotten after deleting, so the core's `deleted` log entry still reaches `notify`.
         let result = match self.inner.take() {
             Some(db) => db.delete_database().map_err(|e| js(&e)),
@@ -467,6 +472,7 @@ impl WasmDatabase {
     pub fn close(&mut self) -> JsResult<()> {
         forget(self.id);
         self.subscriptions.clear();
+        self.attachments = Handles::default();
         match self.inner.take() {
             Some(db) => db.close().map_err(|e| js(&e)),
             None => Ok(()),

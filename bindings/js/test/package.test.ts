@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
+import * as attachmentsSetup from "../src/attachments-setup.ts";
 import * as browser from "../src/browser.ts";
 import * as encryptionBrowser from "../src/encryption-browser.ts";
 import * as encryptionNode from "../src/encryption-node.ts";
@@ -77,15 +78,16 @@ test("the package exports the API and nothing of its insides", () => {
   assert.deepEqual(Object.keys(browser).sort(), API);
   assert.deepEqual(Object.keys(testingNode).sort(), TESTING);
   assert.deepEqual(Object.keys(testingBrowser).sort(), TESTING);
+  assert.deepEqual(Object.keys(attachmentsSetup), ["attachments"]);
   assert.deepEqual(Object.keys(encryptionNode).sort(), ENCRYPTION);
   assert.deepEqual(Object.keys(encryptionBrowser).sort(), ENCRYPTION);
 });
 
-test("only `cairndb/encryption` and `cairndb/sync` name the encryption build", () => {
+test("only the modules of `cairndb`'s add-ons name the encryption build", () => {
   // An app that does not import it must not download it: no other module may hold its address.
   const folder = new URL("../src/", import.meta.url);
   for (const file of readdirSync(folder).filter((f) => f.endsWith(".ts"))) {
-    if (file === "encryption.ts" || file === "sync-setup.ts") continue;
+    if (["encryption.ts", "sync-setup.ts", "attachments-setup.ts"].includes(file)) continue;
     const text = readFileSync(new URL(file, folder), "utf8");
     assert.doesNotMatch(text, /wasm\/encryption/, `${file} names the encryption build`);
   }

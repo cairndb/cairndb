@@ -28,7 +28,7 @@ pub enum ErrorKind {
     /// A device's own counter total would leave 64 bits.
     CounterOverflow,
     /// The schema uses something this version of CairnDB does not support yet: `text` fields
-    /// (`spec/data-model.md` section 6.2).
+    /// (`spec/data-model.md` section 6.2), or attachments in a build without them (section 4.1).
     NotSupported,
     /// SQLite or the platform's storage failed (`spec/data-model.md` section 10).
     Storage,
@@ -182,7 +182,9 @@ impl ErrorKind {
             Self::CounterOverflow => {
                 "Keep each device's total of the counter within 64 bits, for example with a smaller scale."
             }
-            Self::NotSupported => "Use a string field until collaborative text is offered.",
+            Self::NotSupported => {
+                "Give `createDatabase` the add-on the message names, or leave out of the schema what this version does not offer."
+            }
             Self::Storage => {
                 "Check that the database file can be read and written and is not damaged; the message says what failed."
             }

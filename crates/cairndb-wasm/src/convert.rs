@@ -128,19 +128,36 @@ pub(crate) fn set(object: &Object, name: &str, value: &JsValue) {
     let _ = Reflect::set(object, &JsValue::from_str(name), value);
 }
 
+/// Makes `name` a property of `object` with `value`, whatever the name: another device chose
+/// it, and setting `__proto__` would change the object's prototype instead.
+#[cfg(feature = "encryption")]
+pub(crate) fn define(object: &Object, name: &str, value: &JsValue) {
+    let property = Object::new();
+    set(&property, "value", value);
+    for flag in ["enumerable", "writable", "configurable"] {
+        set(&property, flag, &JsValue::TRUE);
+    }
+    let _ = Reflect::define_property(object, &JsValue::from_str(name), &property);
+}
+
 /// Reads `object[name]`; `undefined` if it is missing or `object` is not an object.
 pub(crate) fn get(object: &JsValue, name: &str) -> JsValue {
     Reflect::get(object, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
 }
 
-/// A device id as 32 lower-case hex digits.
-#[must_use]
-pub fn device_hex(device: &DeviceId) -> String {
-    let mut out = String::with_capacity(32);
-    for byte in device {
+/// `bytes` as lower-case hex digits.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// A device id as 32 lower-case hex digits.
+#[must_use]
+pub fn device_hex(device: &DeviceId) -> String {
+    hex(device)
 }
 
 /// A device id from 32 hex digits.
@@ -231,7 +248,7 @@ fn too_deep() -> Error {
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(catch, js_namespace = Object, js_name = keys)]
-    fn object_keys(object: &JsValue) -> Result<Array, JsValue>;
+    pub(crate) fn object_keys(object: &JsValue) -> Result<Array, JsValue>;
     #[wasm_bindgen(catch, js_namespace = Array, js_name = isArray)]
     fn is_array(value: &JsValue) -> Result<bool, JsValue>;
     /// A `Date`, or a value that claims to be one.
@@ -412,7 +429,7 @@ fn fields_from_js(
 }
 
 /// A write id as `{ device, number }`.
-fn write_to_js(write: &WriteId) -> JsValue {
+pub(crate) fn write_to_js(write: &WriteId) -> JsValue {
     let object = Object::new();
     set(
         &object,
@@ -431,11 +448,11 @@ fn write_to_js(write: &WriteId) -> JsValue {
     clippy::cast_precision_loss,
     reason = "times are milliseconds since 1970, well below 2^53"
 )]
-fn time_to_js(time: i64) -> JsValue {
+pub(crate) fn time_to_js(time: i64) -> JsValue {
     JsValue::from_f64(time as f64)
 }
 
-fn author_to_js(author: Option<&String>) -> JsValue {
+pub(crate) fn author_to_js(author: Option<&String>) -> JsValue {
     author.map_or(JsValue::UNDEFINED, |a| JsValue::from_str(a))
 }
 
@@ -579,7 +596,7 @@ fn version_from_js(value: &JsValue) -> Result<Version, Error> {
 }
 
 /// A write id `{ device, number }`, read back.
-fn write_from_js(value: &JsValue) -> Result<WriteId, Error> {
+pub(crate) fn write_from_js(value: &JsValue) -> Result<WriteId, Error> {
     Ok(WriteId {
         device: device_from_hex(&string(value, "device")?)?,
         number: whole(&get(value, "number"), "number")?,
@@ -634,6 +651,17 @@ pub fn history_to_js(entries: &[HistoryEntry]) -> Array {
                 set(&changes, path, &item);
             }
             set(&object, "changes", &changes);
+            #[cfg(feature = "encryption")]
+            if !entry.attachments.is_empty() {
+                let attachments = Object::new();
+                for (id, put) in &entry.attachments {
+                    let info = put.as_ref().map_or(JsValue::NULL, |info| {
+                        crate::attachments::info_to_js(info).into()
+                    });
+                    define(&attachments, id, &info);
+                }
+                set(&object, "attachments", &attachments);
+            }
             JsValue::from(object)
         })
         .collect()

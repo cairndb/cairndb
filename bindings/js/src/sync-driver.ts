@@ -12,6 +12,7 @@
 
 import type { ErrorData } from "./errors.ts";
 import type { EngineEvent, SyncCall, SyncWire } from "./protocol.ts";
+import { type BlobAnswer, BlobClient, type BlobRequest } from "./sync-blobs.ts";
 
 /** The wasm host (`crates/cairndb-wasm`, `WasmSync`, class `Sync`). */
 export interface WasmSync {
@@ -38,6 +39,8 @@ export interface WasmSync {
   received(db: unknown, message: Uint8Array, now: number): void;
   tick(db: unknown, now: number): void;
   localWrites(db: unknown, now: number): void;
+  /** Starts the downloads that reads of attachments asked for. */
+  transfer(db: unknown, now: number): void;
   flush(db: unknown, now: number): void;
   syncNow(db: unknown, now: number): void;
   clearNotices(db: unknown, now: number): void;
@@ -53,22 +56,6 @@ export interface WasmSync {
   free(): void;
 }
 
-/** A blob request from the host (`JsTransport::blob` in the wasm crate). */
-interface BlobRequest {
-  id: number;
-  /** The session token, in unpadded base64url. */
-  token: string;
-  syncId: string;
-  address: string;
-  method: "PUT" | "GET" | "DELETE";
-  bytes?: Uint8Array;
-  snapshot?: boolean;
-  size?: number;
-}
-
-/** A blob request's outcome, for the host. */
-type BlobAnswer = { ok: true; bytes?: Uint8Array } | { ok: false };
-
 /** What the engine gives the driver. */
 export interface DriverHost {
   /** The wasm database, while it is open. */
@@ -82,19 +69,8 @@ export interface DriverHost {
 /** The longest a timer waits before the driver checks the host again. */
 const MAX_TIMER = 2 ** 31 - 1;
 
-/** The most bytes asked in one `GET` of a blob. */
-const RANGE_BYTES = 4 * 1024 * 1024;
-
-/** The most `PUT`s of one upload: each must store more, and a relay cannot keep it going. */
-const MAX_UPLOAD_TRIES = 16;
-
-/**
- * A download may take one request for each 64 KiB of the blob, and 16 more: a relay may send
- * less than a range asks (`spec/sync.md` section 4.1), but one that sends a few bytes at a time
- * cannot make a download take millions of requests.
- */
-const MIN_ANSWER_BYTES = 64 * 1024;
-const EXTRA_REQUESTS = 16;
+/** The default of `transferTimeout`, as the host has it: 5 minutes. */
+const DEFAULT_TRANSFER_TIMEOUT = 300_000;
 
 /** The largest message the relay sends (`spec/sync.md` section 14): 6 MiB. */
 const MAX_MESSAGE_BYTES = 6 * 1024 * 1024;
@@ -122,6 +98,7 @@ export class SyncDriver {
   #generation = 0;
   /** Stops the blob requests in flight when the database closes. */
   readonly #aborts = new AbortController();
+  readonly #blobs: BlobClient;
 
   constructor(sync: WasmSync, wire: SyncWire, host: DriverHost) {
     this.#sync = sync;
@@ -129,6 +106,14 @@ export class SyncDriver {
     this.#wire = { ...wire, keyWrap: wire.keyWrap && new Uint8Array(wire.keyWrap) };
     this.#host = host;
     this.#appToken = wire.appToken;
+    const transferTimeout = wire.options?.transferTimeout;
+    this.#blobs = new BlobClient({
+      relay: wire.relay,
+      appToken: () => this.#appToken,
+      signal: this.#aborts.signal,
+      transferTimeout:
+        typeof transferTimeout === "number" ? transferTimeout : DEFAULT_TRANSFER_TIMEOUT,
+    });
   }
 
   /**
@@ -169,6 +154,20 @@ export class SyncDriver {
   localWrites(): void {
     if (!this.#sync.running) return;
     this.#call((db, now) => this.#sync.localWrites(db, now));
+  }
+
+  /** A read of an attachment asked for its content: its download starts now. */
+  transfer(): void {
+    if (!this.#sync.running) return;
+    this.#call((db, now) => this.#sync.transfer(db, now));
+  }
+
+  /** Whether sync is on its way to the relay: it runs, and has not failed to reach it. */
+  get connecting(): boolean {
+    const status = this.#sync.running
+      ? (this.#sync.status() as { state?: string } | undefined)
+      : undefined;
+    return status?.state === "connecting" || status?.state === "joining";
   }
 
   /** One call the app made through `db.sync`. */
@@ -332,7 +331,9 @@ export class SyncDriver {
             ? { type: "syncIdentityNeeded" }
             : type === "joinFailed"
               ? { type: "syncJoinFailed", ...data }
-              : undefined;
+              : type === "attachmentDownloaded"
+                ? { type, ...data }
+                : undefined;
       if (event) this.#host.broadcast(event as EngineEvent);
     }
     const status = this.#sync.status();
@@ -455,158 +456,9 @@ export class SyncDriver {
 
   /** Carries out a blob request (`spec/sync.md` section 4.1) and gives the host its outcome. */
   async #blob(request: BlobRequest, generation: number): Promise<void> {
-    let answer: BlobAnswer;
-    try {
-      answer = await this.#fetchBlob(request);
-    } catch {
-      answer = { ok: false };
-    }
+    const answer = await this.#blobs.run(request);
     // A host made since does not know this request: its ids start again.
     if (generation !== this.#generation) return;
     this.#safely((db, now) => this.#sync.blobAnswer(db, request.id, answer, now));
   }
-
-  async #fetchBlob(request: BlobRequest): Promise<BlobAnswer> {
-    const url = new URL(`/v1/blobs/${request.syncId}/${request.address}`, this.#wire.relay);
-    const headers: Record<string, string> = { authorization: `Bearer ${request.token}` };
-    if (this.#appToken !== undefined) headers["cairndb-app-token"] = this.#appToken;
-    const signal = this.#aborts.signal;
-    switch (request.method) {
-      case "PUT":
-        if (request.snapshot) url.searchParams.set("snapshot", "1");
-        return this.#upload(url, headers, request.bytes ?? new Uint8Array(0));
-      case "DELETE": {
-        const response = await fetch(url, { method: "DELETE", headers, signal, redirect: "error" });
-        await response.body?.cancel();
-        return { ok: [200, 202, 204, 404].includes(response.status) };
-      }
-      case "GET":
-        return this.#download(url, headers, request.size ?? 0);
-    }
-  }
-
-  /**
-   * Uploads a blob. A relay that answers 202, or a broken connection, leaves bytes missing:
-   * the driver asks `HEAD` how many are stored and sends the rest, while each try stores more,
-   * at most `MAX_UPLOAD_TRIES` times.
-   */
-  async #upload(url: URL, headers: Record<string, string>, bytes: Uint8Array): Promise<BlobAnswer> {
-    const signal = this.#aborts.signal;
-    let from = 0;
-    for (let tries = 0; tries < MAX_UPLOAD_TRIES; tries++) {
-      const range: Record<string, string> =
-        from === 0 ? {} : { "content-range": `bytes ${from}-${bytes.length - 1}/${bytes.length}` };
-      try {
-        const response = await fetch(url, {
-          method: "PUT",
-          headers: { ...headers, ...range },
-          body: bytes.subarray(from) as Uint8Array<ArrayBuffer>,
-          signal,
-          redirect: "error",
-        });
-        await response.body?.cancel();
-        if (response.status === 200) return { ok: true };
-        if (response.status !== 202) return { ok: false };
-      } catch (error) {
-        if (signal.aborted) throw error;
-      }
-      const stored = await this.#stored(url, headers, bytes.length);
-      // All stored: the relay checked the bytes against the address with the last part.
-      if (stored === bytes.length) return { ok: true };
-      if (stored === undefined || stored <= from || stored > bytes.length) return { ok: false };
-      from = stored;
-    }
-    return { ok: false };
-  }
-
-  /** The bytes of a blob the relay holds, from `HEAD`; `undefined` if it cannot say. */
-  async #stored(
-    url: URL,
-    headers: Record<string, string>,
-    size: number,
-  ): Promise<number | undefined> {
-    const response = await fetch(url, {
-      method: "HEAD",
-      headers,
-      signal: this.#aborts.signal,
-      redirect: "error",
-    });
-    if (response.status === 404) return 0;
-    if (response.status !== 200) return undefined;
-    const range = response.headers.get("content-range") ?? "";
-    if (range === `bytes */${size}`) return 0;
-    const match = /^bytes 0-(\d+)\/(\d+)$/.exec(range);
-    if (!match || Number(match[2]) !== size) return undefined;
-    return Number(match[1]) + 1;
-  }
-
-  /**
-   * Downloads a blob of `size` bytes in ranges, into one array of `size` bytes, so the driver
-   * does not hold its parts and the whole at once. Each answer must say which bytes it holds and
-   * hold no more: a relay that sends more, or other bytes, fails it, and its body is read only
-   * as far as the range. The requests are bounded (`MIN_ANSWER_BYTES`, `EXTRA_REQUESTS`).
-   */
-  async #download(url: URL, headers: Record<string, string>, size: number): Promise<BlobAnswer> {
-    const bytes = new Uint8Array(size);
-    let have = 0;
-    let requests = Math.ceil(size / MIN_ANSWER_BYTES) + EXTRA_REQUESTS;
-    do {
-      if (requests-- === 0) return { ok: false };
-      const last = Math.min(size, have + RANGE_BYTES) - 1;
-      const response = await fetch(url, {
-        headers: size === 0 ? headers : { ...headers, range: `bytes=${have}-${last}` },
-        signal: this.#aborts.signal,
-        redirect: "error",
-      });
-      const length = rangeLength(response, have, last, size);
-      if (length === undefined) {
-        await response.body?.cancel();
-        return { ok: false };
-      }
-      if (!(await readInto(response, bytes.subarray(have, have + length)))) return { ok: false };
-      have += length;
-    } while (have < size);
-    return { ok: true, bytes };
-  }
-}
-
-/**
- * How many bytes `response` must hold for a `GET` of bytes `from` to `last` of a blob of
- * `size`: all of it on a 200 for the first range, or what its `Content-Range` says on a 206,
- * which starts at `from`, ends at `last` at the most and gives `size`; `undefined` otherwise.
- */
-function rangeLength(
-  response: Response,
-  from: number,
-  last: number,
-  size: number,
-): number | undefined {
-  if (response.status === 200) return from === 0 ? size : undefined;
-  if (response.status !== 206 || size === 0) return undefined;
-  const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get("content-range") ?? "");
-  if (!match) return undefined;
-  const [start, end, total] = [Number(match[1]), Number(match[2]), Number(match[3])];
-  if (start !== from || end < start || end > last || total !== size) return undefined;
-  return end - start + 1;
-}
-
-/**
- * Reads the body of `response` into `target`: whether it held exactly `target.length` bytes.
- * Reading stops past them.
- */
-async function readInto(response: Response, target: Uint8Array): Promise<boolean> {
-  if (!response.body) return target.length === 0;
-  const reader = response.body.getReader();
-  let got = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (got + value.length > target.length) {
-      await reader.cancel();
-      return false;
-    }
-    target.set(value, got);
-    got += value.length;
-  }
-  return got === target.length;
 }

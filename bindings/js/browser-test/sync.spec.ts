@@ -1,28 +1,11 @@
 /**
  * Sync in browsers: the Worker that holds the database runs it, with the device keys sealed
  * under a key the browser keeps; and two browser contexts, two devices, syncing through the
- * relay program on localhost, which lets the test page's origin in (CORS). The relay program
- * is the workspace's `cairndb-relay` binary (`cargo build -p cairndb-relay-server`); without
- * it that test is skipped, unless `REQUIRE_RELAY` is set.
+ * relay program on localhost, which lets the test page's origin in (CORS; `relay.ts`).
  */
-import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { type Browser, expect, type Page, test } from "@playwright/test";
-import { hasOpfs, PACKAGE, PAGE } from "./page.ts";
-
-const RELAY = fileURLToPath(
-  new URL(
-    `../../../target/debug/cairndb-relay${process.platform === "win32" ? ".exe" : ""}`,
-    import.meta.url,
-  ),
-);
-
-/** `cairndb/sync` on the test server. */
-const SYNC = "/bindings/js/dist/sync-setup.js";
+import { expect, type Page, test } from "@playwright/test";
+import { hasOpfs, PACKAGE, PAGE, SYNC } from "./page.ts";
+import { device, NO_RELAY, relayMissing, startRelay } from "./relay.ts";
 
 const NOTES = { notes: { schema: { primaryKey: "id", fields: { id: { type: "string" } } } } };
 
@@ -91,53 +74,6 @@ test("a database that syncs keeps its device keys across opens, sealed by the br
   });
 });
 
-/** A free port on localhost. */
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const port = (server.address() as { port: number }).port;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-/** The relay program on a free port, letting pages of `allowed` in; its origin. */
-async function startRelay(allowed: string, store: string): Promise<[ChildProcess, string]> {
-  const port = await freePort();
-  const origin = `http://127.0.0.1:${port}`;
-  const relay = spawn(RELAY, [], {
-    env: {
-      ...process.env,
-      CAIRNDB_RELAY_LISTEN: `127.0.0.1:${port}`,
-      CAIRNDB_RELAY_ORIGIN: origin,
-      CAIRNDB_RELAY_ADMISSION: "open",
-      CAIRNDB_RELAY_STORE: join(store, "relay.sqlite3"),
-      CAIRNDB_RELAY_ALLOWED_ORIGINS: allowed,
-    },
-    stdio: "ignore",
-  });
-  const end = Date.now() + 30_000;
-  for (;;) {
-    try {
-      if ((await fetch(`${origin}/v1/health`)).ok) return [relay, origin];
-    } catch {
-      // Not listening yet.
-    }
-    if (Date.now() > end) throw new Error("the relay never answered");
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-}
-
-/** A page in a context of its own (its own OPFS and IndexedDB): one device. */
-async function device(browser: Browser, baseURL: string): Promise<Page> {
-  const context = await browser.newContext({ baseURL });
-  const page = await context.newPage();
-  await page.goto(PAGE);
-  return page;
-}
-
 /**
  * Opens the database `notes` in `page` as `globalThis.db`, syncing through `relay`, and
  * defines `globalThis.until(check)`, which waits up to 60 seconds for `check()` to be true.
@@ -182,20 +118,16 @@ test("two browsers pair through the relay and their writes go both ways", async 
   baseURL,
   page,
 }) => {
-  test.skip(
-    !existsSync(RELAY) && !process.env.REQUIRE_RELAY,
-    "no relay program (run `cargo build -p cairndb-relay-server`)",
-  );
+  test.skip(relayMissing(), NO_RELAY);
   const site = new URL(baseURL ?? "").origin;
   await page.goto(PAGE);
   const opfs = await hasOpfs(page);
-  const store = mkdtempSync(join(tmpdir(), "cairndb-browser-relay-"));
-  const [relay, origin] = await startRelay(site, store);
+  const relay = await startRelay(site);
   const a = await device(browser, site);
   const b = await device(browser, site);
   try {
-    await open(a, origin, opfs);
-    await open(b, origin, opfs);
+    await open(a, relay.origin, opfs);
+    await open(b, relay.origin, opfs);
     const code: number[] = await a.evaluate(async () => {
       const g = globalThis as Any;
       await g.db.collections.notes.insert({ id: "1", text: "from a" });
@@ -230,11 +162,6 @@ test("two browsers pair through the relay and their writes go both ways", async 
   } finally {
     await a.context().close();
     await b.context().close();
-    if (relay.exitCode === null) {
-      const exited = new Promise((resolve) => relay.once("exit", resolve));
-      relay.kill();
-      await exited;
-    }
-    rmSync(store, { recursive: true, force: true });
+    await relay.stop();
   }
 });

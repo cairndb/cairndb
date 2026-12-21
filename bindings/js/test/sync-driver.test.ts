@@ -1,7 +1,8 @@
 /**
  * The sync driver against a stand-in host and relay: the recovery words of a `create` whose
  * start fails, blob transfers from a relay that sends too much, other bytes, redirects or
- * keeps an upload or a download going, and a message over the limit.
+ * keeps an upload or a download going, or never answers; the parts of attachments; and a
+ * message over the limit.
  */
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
@@ -13,15 +14,18 @@ interface Request {
   token: string;
   syncId: string;
   address: string;
-  method: "PUT" | "GET" | "DELETE";
+  kind: string;
+  snapshot?: boolean;
   bytes?: Uint8Array;
   size?: number;
+  offset?: number;
+  length?: number;
 }
 
-type Answer = { ok: boolean; bytes?: Uint8Array };
+type Answer = { ok: boolean; bytes?: Uint8Array; [field: string]: unknown };
 
 /** A driver over a stand-in host whose `start` can fail; its blob answers and events. */
-function driver(startFails = false) {
+function driver(startFails = false, options: Record<string, unknown> = {}) {
   const answers: Answer[] = [];
   const events: EngineEvent[] = [];
   let transport: { blob(request: Request): void; connect(): void } | undefined;
@@ -54,7 +58,7 @@ function driver(startFails = false) {
   } as unknown as WasmSync;
   const made = new SyncDriver(
     sync,
-    { relay: "https://relay.example.org", build: { glue: "", wasm: "" } },
+    { relay: "https://relay.example.org", options, build: { glue: "", wasm: "" } },
     {
       database: () => ({}),
       run: (step) => step(),
@@ -75,7 +79,7 @@ function driver(startFails = false) {
         token: "t",
         syncId: "aa",
         address: "bb",
-        method: "GET",
+        kind: "get",
         ...request,
       });
       while (answers.length === before) await new Promise((resolve) => setTimeout(resolve, 1));
@@ -179,7 +183,7 @@ test("an upload that a relay keeps going ends after a few tries", async () => {
       headers: { "content-range": `bytes 0-${stored - 1}/${size}` },
     });
   });
-  assert.deepEqual(await d.blob({ method: "PUT", bytes: new Uint8Array(size) }), { ok: false });
+  assert.deepEqual(await d.blob({ kind: "put", bytes: new Uint8Array(size) }), { ok: false });
   const puts = asked.filter((init) => init.method === "PUT").length;
   assert.ok(puts <= 16, `${puts} tries`);
   assert.ok(asked.every((init) => init.redirect === "error"));
@@ -253,4 +257,116 @@ test("a message over 6 MiB drops the connection before the engine gets it", asyn
   } finally {
     globalThis.WebSocket = realSocket;
   }
+});
+
+const part = { kind: "putPart", offset: 0, size: 10, bytes: new Uint8Array(4) };
+
+test("the parts of an attachment go and come with their place in the blob", async () => {
+  const d = driver();
+  const asked = relay((init) =>
+    init.method === "PUT"
+      ? new Response(null, { status: 202 })
+      : new Response(null, { status: 200, headers: { "content-range": "bytes 0-3/10" } }),
+  );
+  // After a 202, `HEAD` says how much is stored.
+  assert.deepEqual(await d.blob(part), { ok: true, stored: 4 });
+  assert.equal(new Headers(asked[0]?.headers).get("content-range"), "bytes 0-3/10");
+  assert.equal(asked[1]?.method, "HEAD");
+  assert.deepEqual(await d.blob({ kind: "head" }), { ok: true, stored: 4, size: 10 });
+  relay(() => new Response(null, { status: 200, headers: { "content-range": "bytes */10" } }));
+  assert.deepEqual(await d.blob({ kind: "head" }), { ok: true, stored: 0, size: 10 });
+  relay(() => new Response(null, { status: 200 }));
+  assert.deepEqual(await d.blob(part), { ok: true, stored: 10 });
+
+  relay(
+    () =>
+      new Response(new Uint8Array(3), {
+        status: 206,
+        headers: { "content-range": "bytes 4-6/10" },
+      }),
+  );
+  assert.deepEqual(await d.blob({ kind: "getPart", offset: 4, length: 5 }), {
+    ok: true,
+    bytes: new Uint8Array(3),
+    size: 10,
+  });
+  // More than asked, another place, or a body of another length.
+  for (const range of ["bytes 4-9/10", "bytes 3-6/10", "bytes 4-5/10", "bytes 4-6/6", ""]) {
+    relay(
+      () => new Response(new Uint8Array(3), { status: 206, headers: { "content-range": range } }),
+    );
+    assert.deepEqual(await d.blob({ kind: "getPart", offset: 4, length: 5 }), { ok: false }, range);
+  }
+  d.close();
+});
+
+test("a refusal reaches the host as the relay sent it, bounded", async () => {
+  const d = driver();
+  const body = new Uint8Array([1, 2, 3]);
+  for (const request of [part, { kind: "getPart", offset: 0, length: 5 }, { kind: "delete" }]) {
+    relay(() => new Response(body, { status: 507 }));
+    assert.deepEqual(await d.blob(request), { ok: false, refusal: body }, request.kind);
+    relay(() => new Response(endless(1024).body, { status: 507 }));
+    assert.deepEqual(await d.blob(request), { ok: false }, request.kind);
+  }
+  relay(() => new Response(null, { status: 404 }));
+  assert.deepEqual(await d.blob({ kind: "head" }), { ok: false, missing: true });
+  relay(() => new Response(null, { status: 202 }));
+  assert.deepEqual(await d.blob({ kind: "delete" }), { ok: true, marked: true });
+  relay(() => new Response(null, { status: 204 }));
+  assert.deepEqual(await d.blob({ kind: "delete" }), { ok: true });
+  d.close();
+});
+
+test("a request the relay never answers ends before `transferTimeout`", async () => {
+  const d = driver(false, { transferTimeout: 200 });
+  let stopped = 0;
+  globalThis.fetch = ((_url: URL, init: RequestInit) =>
+    new Promise((_, reject) => {
+      init.signal?.addEventListener("abort", () => {
+        stopped++;
+        reject(init.signal?.reason);
+      });
+    })) as typeof fetch;
+  const start = Date.now();
+  // Keeps the process alive: the client's own timer does not.
+  const alive = setInterval(() => {}, 50);
+  for (const kind of ["head", "delete", "get"]) {
+    assert.deepEqual(await d.blob({ kind, size: 10 }), { ok: false }, kind);
+  }
+  assert.deepEqual(await d.blob(part), { ok: false });
+  clearInterval(alive);
+  assert.equal(stopped, 4);
+  assert.ok(Date.now() - start >= 4 * 170);
+  // A body that never ends is stopped too.
+  relay(
+    (init) =>
+      new Response(
+        new ReadableStream({
+          start: (c) => init.signal?.addEventListener("abort", () => c.error(init.signal?.reason)),
+        }),
+        { status: 206, headers: { "content-range": "bytes 0-9/10" } },
+      ),
+  );
+  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10 }), { ok: false });
+  d.close();
+});
+
+test("an empty answer to a part's request says the blob is empty", async () => {
+  const d = driver();
+  // A relay sends a blob of no bytes whole: a 200 with no `Content-Range`.
+  relay(() => new Response(null, { status: 200 }));
+  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10 }), {
+    ok: true,
+    bytes: new Uint8Array(0),
+    size: 0,
+  });
+  // One with bytes does not say which they are.
+  relay(() => new Response(new Uint8Array(3), { status: 200 }));
+  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10 }), { ok: false });
+  const long = endless(1024);
+  relay(() => new Response(long.body, { status: 200 }));
+  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10 }), { ok: false });
+  assert.ok(long.read() < 5, `${long.read()} chunks read`);
+  d.close();
 });

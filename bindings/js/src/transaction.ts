@@ -3,7 +3,21 @@
  * results it gives once it commits.
  */
 
-import type { CounterOf, FieldOf, SetItemOf, SetOf, UpsertOf } from "./collection.ts";
+import {
+  type AttachmentVersion,
+  choiceOf,
+  handleOf,
+  handlesOf,
+  type PreparedAttachment,
+} from "./attachments.ts";
+import type {
+  CounterOf,
+  FieldOf,
+  InsertOptions,
+  SetItemOf,
+  SetOf,
+  UpsertOf,
+} from "./collection.ts";
 import { type CairnDBError, InvalidValueError, toError } from "./errors.ts";
 import type { BulkItemData, WriteId, WriteOp } from "./protocol.ts";
 import type { AnyShape, Shape } from "./schema.ts";
@@ -49,7 +63,7 @@ export type TransactionResults<W extends readonly TransactionWrite<unknown>[]> =
  * and each returns a {@link TransactionWrite} for its result.
  */
 export interface TransactionCollection<S extends Shape = AnyShape> {
-  insert(values: S["insert"]): TransactionWrite<string>;
+  insert(values: S["insert"], options?: InsertOptions): TransactionWrite<string>;
   upsert(record: UpsertOf<S>): TransactionWrite<string>;
   bulkInsert(records: readonly S["insert"][]): TransactionWrite<BulkResult[]>;
   bulkUpsert(records: readonly UpsertOf<S>[]): TransactionWrite<BulkResult[]>;
@@ -74,6 +88,18 @@ export interface TransactionCollection<S extends Shape = AnyShape> {
   resolve(key: string, field: FieldOf<S>, value: unknown): TransactionWrite<undefined>;
   resolveDelete(key: string, keep: boolean): TransactionWrite<undefined>;
   restore(key: string, field: FieldOf<S>, write: WriteId): TransactionWrite<undefined>;
+  /** Puts an attachment made by the collection's `prepareAttachment`; gives its id. */
+  putAttachment(
+    key: string,
+    id: string | undefined,
+    attachment: PreparedAttachment,
+  ): TransactionWrite<string>;
+  removeAttachment(key: string, id: string): TransactionWrite<undefined>;
+  resolveAttachment(
+    key: string,
+    id: string,
+    choice: AttachmentVersion | PreparedAttachment | null,
+  ): TransactionWrite<undefined>;
 }
 
 /** The collections of a transaction, by name. */
@@ -140,7 +166,11 @@ function transactionCollection(name: string, ops: WriteOp[]): TransactionCollect
   // biome-ignore lint/suspicious/noExplicitAny: each method gives its own result type.
   const list = (op: WriteOp): TransactionWrite<any> => new TransactionWrite(ops, ops.push(op) - 1);
   return {
-    insert: (values) => list({ op: "insert", collection: name, values }),
+    insert: (values, options = {}) => {
+      const attachments = handlesOf(options.attachments);
+      const op: WriteOp = { op: "insert", collection: name, values };
+      return list(attachments ? { ...op, attachments } : op);
+    },
     upsert: (values) => list({ op: "upsert", collection: name, values }),
     bulkInsert: (records) => list({ op: "bulkInsert", collection: name, records: [...records] }),
     bulkUpsert: (records) => list({ op: "bulkUpsert", collection: name, records: [...records] }),
@@ -154,5 +184,10 @@ function transactionCollection(name: string, ops: WriteOp[]): TransactionCollect
     resolve: (key, field, value) => list({ op: "resolve", collection: name, key, field, value }),
     resolveDelete: (key, keep) => list({ op: "resolveDelete", collection: name, key, keep }),
     restore: (key, field, write) => list({ op: "restore", collection: name, key, field, write }),
+    putAttachment: (key, id, attachment) =>
+      list({ op: "putAttachment", collection: name, key, id, attachment: handleOf(attachment) }),
+    removeAttachment: (key, id) => list({ op: "removeAttachment", collection: name, key, id }),
+    resolveAttachment: (key, id, choice) =>
+      list({ op: "resolveAttachment", collection: name, key, id, ...choiceOf(choice) }),
   };
 }

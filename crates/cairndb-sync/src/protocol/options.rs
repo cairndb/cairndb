@@ -21,6 +21,33 @@ pub enum When {
     Manual,
 }
 
+/// Where the content of attachments goes (`attachmentStore`, 7.10). Every device of a database
+/// gives the same one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AttachmentStore {
+    /// Where the database syncs (`sync`). The default.
+    #[default]
+    Sync,
+    /// Nowhere (`none`): content stays on the device that put it, and other devices show the
+    /// attachment with the content state `noStore`.
+    None,
+}
+
+/// When the content of attachments is downloaded without the app reading it
+/// (`attachmentDownload`, 7.10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AttachmentDownload {
+    /// Never: a read asks for it. The default.
+    #[default]
+    OnDemand,
+    /// Always, for each attachment a record shows.
+    All,
+    /// For each attachment a record shows whose content is at most this many bytes.
+    UpTo(u64),
+}
+
 /// A wait that starts at `first` and doubles after each try, up to `max` (milliseconds).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Backoff {
@@ -120,6 +147,11 @@ pub struct SyncOptions {
     /// `retryLater` (7.10). From 10,000 to 24 hours; a slow link needs more than the default
     /// (1 MiB in five minutes is about 3.5 KB/s). Default 300,000.
     pub transfer_timeout: u64,
+    /// `attachmentStore`: default [`AttachmentStore::Sync`].
+    pub attachment_store: AttachmentStore,
+    /// `attachmentDownload`: default [`AttachmentDownload::OnDemand`]. It takes what current
+    /// devices put, up to 4 GiB each whatever the collection's `maxSize`.
+    pub attachment_download: AttachmentDownload,
 }
 
 /// The smallest `transferTimeout`: 10 seconds.
@@ -222,6 +254,8 @@ impl Default for SyncOptions {
             retry_later: 60_000,
             pairing_lifetime: 10 * 60 * 1000,
             transfer_timeout: 300_000,
+            attachment_store: AttachmentStore::Sync,
+            attachment_download: AttachmentDownload::OnDemand,
         }
     }
 }

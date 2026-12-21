@@ -3,6 +3,7 @@
  * each platform's `createDatabase` and `deleteDatabase` run.
  */
 
+import { type AttachmentsSupport, attachmentsParts } from "./attachments-data.ts";
 import { Database, type DatabaseEvents } from "./database.ts";
 import { isRequestTimeout, MAX_DELAY, openTimedOut } from "./deadline.ts";
 import { type Encryption, encryptionParts } from "./encryption-data.ts";
@@ -193,6 +194,12 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput>
    */
   sync?: Sync;
   /**
+   * Attachments, files kept with records: make it with the `attachments` function of
+   * `cairndb/attachments`, whose import loads the build of CairnDB that encrypts them, the
+   * same as `encryption` and `sync` load. A schema that turns attachments on needs it.
+   */
+  attachments?: AttachmentsSupport;
+  /**
    * Event listeners, connected before the database opens, so that events of opening are not
    * missed: `migrationProgress` while a move translates, `migrationFailed`, `quarantine`.
    * {@link Database.on} adds more later.
@@ -285,6 +292,8 @@ export async function openDatabase<const C extends CollectionsInput>(
     options.sync === undefined
       ? undefined
       : { ...syncParts(options.sync), plainOnDisk: options.encryption === false };
+  const attachments =
+    options.attachments === undefined ? undefined : attachmentsParts(options.attachments);
   if (sync && options.encryption === undefined && storage !== "memory") {
     throw new InvalidValueError(
       "invalidValue",
@@ -341,6 +350,7 @@ export async function openDatabase<const C extends CollectionsInput>(
       test,
       encryption,
       sync,
+      attachments: attachments && { build: attachments.build },
       thread: options.thread,
       timeout: options.timeout,
       ...place,
@@ -351,7 +361,12 @@ export async function openDatabase<const C extends CollectionsInput>(
     connection,
     rules,
     { requireIndex: options.requireIndex ?? false, development: options.development ?? false },
-    { log, onListenerError: options.onListenerError },
+    {
+      log,
+      onListenerError: options.onListenerError,
+      attachments: attachments !== undefined,
+      paddingMinimum: attachments?.paddingMinimum,
+    },
   );
   for (const [type, listener] of Object.entries(options.on ?? {})) {
     if (listener) db.on(type as "quarantine", listener as (event: unknown) => void);

@@ -4,6 +4,7 @@
  */
 
 import { InvalidValueError } from "./errors.ts";
+import { pieces } from "./pieces.ts";
 
 /** What an export or import goes through: text, bytes, or a stream of either. */
 export type ImportInput =
@@ -143,23 +144,8 @@ export function onExistingOption(value: unknown): OnExisting {
  * small chunks are joined and large ones split, so that no more than about one piece is in
  * memory at a time (besides what the app holds itself, such as a whole string).
  */
-export async function* importPieces(input: ImportInput): AsyncGenerator<Uint8Array> {
-  let parts: Uint8Array[] = [];
-  let size = 0;
-  for await (const bytes of utf8Chunks(input)) {
-    for (let at = 0; at < bytes.length; ) {
-      const take = Math.min(IMPORT_PIECE - size, bytes.length - at);
-      parts.push(bytes.subarray(at, at + take));
-      size += take;
-      at += take;
-      if (size === IMPORT_PIECE) {
-        yield join(parts, size);
-        parts = [];
-        size = 0;
-      }
-    }
-  }
-  if (size > 0) yield join(parts, size);
+export function importPieces(input: ImportInput): AsyncGenerator<Uint8Array> {
+  return pieces(utf8Chunks(input), IMPORT_PIECE);
 }
 
 /** The input's chunks as UTF-8 bytes. */
@@ -234,15 +220,4 @@ class TextSlicer {
 
 function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;
-}
-
-/** `parts` as one array of `size` bytes, its own buffer, so that sending it copies no more. */
-function join(parts: Uint8Array[], size: number): Uint8Array {
-  const out = new Uint8Array(size);
-  let at = 0;
-  for (const part of parts) {
-    out.set(part, at);
-    at += part.length;
-  }
-  return out;
 }

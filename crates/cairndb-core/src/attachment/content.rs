@@ -123,6 +123,18 @@ pub(crate) fn syncs(db: &Database) -> Result<bool> {
     )?)
 }
 
+/// Whether attachment content has a remote store: the database syncs, and the sync option
+/// `attachmentStore` is not `none` (`spec/sync.md` section 7.10).
+pub(super) fn has_store(db: &Database) -> Result<bool> {
+    Ok(db
+        .conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM cairn_meta WHERE name = 'syncId')
+             AND NOT EXISTS (SELECT 1 FROM cairn_meta WHERE name = 'syncAttachmentStore')",
+        )?
+        .query_row([], |r| r.get(0))?)
+}
+
 /// Removes a stream and its parts from the device store.
 pub(super) fn remove(db: &Database, content: i64) -> Result<()> {
     db.conn
@@ -387,6 +399,9 @@ impl Database {
     /// what the remote store gave is downloaded, so content that leaves use while it downloads
     /// leaves the store at once. Only content in use is downloaded.
     ///
+    /// Bytes held of an unfinished download at another length stay, and count as none here: the
+    /// first part of this one, which the store gave for a blob of this length, replaces them.
+    ///
     /// The stream counts as whole only once [`Database::content_download_part`] has checked
     /// its bytes against its address, so a read never gives bytes of a stream not checked.
     pub(crate) fn content_download_begin(&self, address: &[u8; 32], length: u64) -> Result<u64> {
@@ -401,17 +416,9 @@ impl Database {
                     "the device store holds the stream at another length",
                 );
             }
-            // A download begun for an attachment that gave another length, not checked yet:
-            // dropped, and begun again at this one.
-            self.conn
-                .prepare_cached(
-                    "DELETE FROM cairn_content_parts WHERE content =
-                       (SELECT content FROM cairn_contents WHERE address = ?1)",
-                )?
-                .execute([&address[..]])?;
-            self.conn
-                .prepare_cached("DELETE FROM cairn_contents WHERE address = ?1")?
-                .execute([&address[..]])?;
+            // Bytes of a download for an attachment that gave another length, not checked yet.
+            // They stay until a part shows which length the store has.
+            return Ok(0);
         }
         if !in_use(self, address)? {
             return err(
@@ -419,25 +426,32 @@ impl Database {
                 "no record shows content at this address",
             );
         }
+        self.insert_download(address, length)?;
+        tx.commit()?;
+        Ok(0)
+    }
+
+    fn insert_download(&self, address: &[u8; 32], length: u64) -> Result<()> {
         self.conn
             .prepare_cached(
                 "INSERT INTO cairn_contents (address, length, stored, own, remote)
                  VALUES (?1, ?2, 0, 0, 1)",
             )?
             .execute(params![&address[..], to_i64(length)?])?;
-        tx.commit()?;
-        Ok(0)
+        Ok(())
     }
 
     /// Adds downloaded bytes at `offset`, where the bytes held end, to the stream at
-    /// `address`, in a SQLite transaction of its own. The bytes that end the stream are kept
-    /// only if the SHA-256 of the whole stream is its address: the parts are read back and
-    /// hashed one at a time, then the stream is whole. Otherwise every part is removed, so the
-    /// device store never holds a whole stream of wrong bytes (`spec/storage.md` section 15.2,
-    /// "Tampered content").
+    /// `address` of `length` bytes, in a SQLite transaction of its own. The store has said that
+    /// it holds a blob of that length: the first part replaces what is held of an unfinished
+    /// download at another. The bytes that end the stream are kept only if the SHA-256 of the
+    /// whole stream is its address: the parts are read back and hashed one at a time, then the
+    /// stream is whole. Otherwise every part is removed, so the device store never holds a
+    /// whole stream of wrong bytes (`spec/storage.md` section 15.2, "Tampered content").
     pub(crate) fn content_download_part(
         &self,
         address: &[u8; 32],
+        length: u64,
         offset: u64,
         bytes: &[u8],
     ) -> Result<Downloaded> {
@@ -446,6 +460,16 @@ impl Database {
             return err(ErrorKind::InvalidValue, "a part is 1 byte to 1 MiB");
         }
         let tx = SqlTransaction::begin(&self.conn)?;
+        if offset == 0
+            && let Some(held) = self.content_state(address)?
+            && held.length != length
+            && !held.checked()
+            && in_use(self, address)?
+        {
+            // The store has the stream at this length: the bytes of a false one go.
+            self.drop_unfinished(address, held.length)?;
+            self.insert_download(address, length)?;
+        }
         let row: Option<(i64, i64, i64, bool)> = self
             .conn
             .prepare_cached(
@@ -455,11 +479,15 @@ impl Database {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()?;
-        let (content, length, stored, own) =
+        let (content, held_length, stored, own) =
             row.ok_or_else(|| Error::new(ErrorKind::NotFound, "no download of this content"))?;
-        let (length, stored) = (to_u64(length)?, to_u64(stored)?);
+        let (held_length, stored) = (to_u64(held_length)?, to_u64(stored)?);
         let end = offset.checked_add(bytes.len() as u64);
-        if offset != stored || stored == length || end.is_none_or(|end| end > length) {
+        if held_length != length
+            || offset != stored
+            || stored == length
+            || end.is_none_or(|end| end > length)
+        {
             return err(
                 ErrorKind::InvalidValue,
                 "downloaded bytes that do not follow the bytes held, or go past the stream's length",
@@ -525,21 +553,27 @@ impl Database {
         Ok(Downloaded::Whole)
     }
 
-    /// Removes what a download holds of the stream at `address`: content this device did not
-    /// prepare, and not yet whole. Does nothing to other content.
-    pub(crate) fn content_download_drop(&self, address: &[u8; 32]) -> Result<()> {
+    /// Removes what a download holds of the stream at `address` of `length` bytes: content this
+    /// device did not prepare, and not yet whole. Does nothing to other content.
+    pub(crate) fn content_download_drop(&self, address: &[u8; 32], length: u64) -> Result<()> {
         let tx = SqlTransaction::begin(&self.conn)?;
+        self.drop_unfinished(address, length)?;
+        tx.commit()
+    }
+
+    fn drop_unfinished(&self, address: &[u8; 32], length: u64) -> Result<()> {
         let content: Option<i64> = self
             .conn
             .prepare_cached(
-                "SELECT content FROM cairn_contents WHERE address = ?1 AND own = 0 AND stored < length",
+                "SELECT content FROM cairn_contents WHERE address = ?1 AND length = ?2
+                   AND own = 0 AND stored < length",
             )?
-            .query_row([&address[..]], |r| r.get(0))
+            .query_row(params![&address[..], to_i64(length)?], |r| r.get(0))
             .optional()?;
         if let Some(content) = content {
             remove(self, content)?;
         }
-        tx.commit()
+        Ok(())
     }
 
     /// The content this device prepared that a committed write of a collection that syncs

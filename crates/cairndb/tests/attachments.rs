@@ -182,6 +182,33 @@ fn preparing_checks_the_size_the_media_type_and_the_collection() {
     assert_eq!(padded.size(), 1);
 }
 
+/// Content given in pieces is the same as content read whole; after an error, a preparer gives
+/// that error again and never a prepared attachment.
+#[test]
+fn a_preparer_takes_pieces_and_keeps_its_error() {
+    let mut db = memory(b'A');
+    db.insert("notes", &note("n1")).unwrap();
+    let bytes = content(1_500_000, 9);
+    let begin = |size| db.begin_attachment("notes", "image/png", size, PrepareOptions::new());
+    let mut pieces = begin(bytes.len() as u64).unwrap();
+    for piece in bytes.chunks(70_001) {
+        pieces.write(&db, piece).unwrap();
+    }
+    let prepared = pieces.finish(&db).unwrap();
+    assert_eq!(prepared.hash(), &sha256(&bytes));
+    let mut long = begin(3).unwrap();
+    long.write(&db, b"abc").unwrap();
+    assert_eq!(kind(long.write(&db, b"d")), ErrorKind::InvalidValue);
+    assert_eq!(kind(long.write(&db, b"")), ErrorKind::InvalidValue);
+    assert_eq!(kind(long.finish(&db)), ErrorKind::InvalidValue);
+    let mut short = begin(3).unwrap();
+    short.write(&db, b"ab").unwrap();
+    assert_eq!(kind(short.finish(&db)), ErrorKind::InvalidValue);
+    db.write(|tx| tx.put_attachment("notes", "n1", Some("a"), &prepared))
+        .unwrap();
+    assert_eq!(read_all(&db, "n1", "a").unwrap(), bytes);
+}
+
 #[test]
 fn a_prepared_attachment_is_put_by_one_write_and_in_its_own_collection() {
     let mut db = memory(b'A');

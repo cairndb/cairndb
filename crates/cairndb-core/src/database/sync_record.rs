@@ -41,6 +41,9 @@ pub enum SyncMeta {
     /// `syncPaddingMinimum`: the `paddingMinimum` the sync host was last made with, as 8
     /// big-endian bytes: content prepared later is padded at least that much.
     PaddingMinimum,
+    /// `syncAttachmentStore`: `none` when attachment content stays on the device that put it
+    /// (the sync option `attachmentStore`); no row when it goes where the database syncs.
+    AttachmentStore,
 }
 
 impl SyncMeta {
@@ -55,6 +58,7 @@ impl SyncMeta {
             Self::PreviousKeys => "syncPreviousKeys",
             Self::PendingKeys => "syncPendingKeys",
             Self::PaddingMinimum => "syncPaddingMinimum",
+            Self::AttachmentStore => "syncAttachmentStore",
         }
     }
 }
@@ -213,7 +217,7 @@ impl SyncRecord {
     }
 }
 
-const ALL_META: [SyncMeta; 9] = [
+const ALL_META: [SyncMeta; 10] = [
     SyncMeta::SyncId,
     SyncMeta::Identity,
     SyncMeta::Target,
@@ -223,6 +227,7 @@ const ALL_META: [SyncMeta; 9] = [
     SyncMeta::PreviousKeys,
     SyncMeta::PendingKeys,
     SyncMeta::PaddingMinimum,
+    SyncMeta::AttachmentStore,
 ];
 
 impl Database {

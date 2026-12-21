@@ -3,6 +3,7 @@
  * collections and queries send their requests through it.
  */
 
+import type { Downloads } from "./attachment-read.ts";
 import type { Collection } from "./collection.ts";
 import type { ErrorListener, LiveListener, LiveQuery } from "./live.ts";
 import type { QueryOptions, ReadKind, Request, WriteOp } from "./protocol.ts";
@@ -30,4 +31,8 @@ export interface DatabaseInternals {
   setSchemas(schemas: readonly SchemaVersion[]): Promise<void>;
   /** The query options reads carry now. */
   queryOptions(): QueryOptions;
+  /** The reads of attachments that wait for a download. */
+  readonly downloads: Downloads;
+  /** The app's `paddingMinimum` of attachments, if it gave one. */
+  readonly paddingMinimum: number | undefined;
 }

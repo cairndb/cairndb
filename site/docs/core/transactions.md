@@ -18,7 +18,7 @@ The examples on this page use this database:
 
 `db.transaction` calls your function with `tx`, which has every collection of the database (`tx.products`, or `tx.collection("products")` for a collection TypeScript does not know, as with `schemas`). Each write on `tx` is listed, not run; when your function returns, CairnDB stores them all as one transaction. The promise resolves with one result per write, in order: the key of an insert or upsert, the list of results of a bulk write, else `undefined`.
 
-The writes on `tx` are the same as a collection's: `insert`, `upsert`, `update`, `delete`, `add`, `setAdd`, `setRemove`, the bulk writes, `resolve`, `resolveDelete` and `restore`.
+The writes on `tx` are the same as a collection's: `insert`, `upsert`, `update`, `delete`, `add`, `setAdd`, `setRemove`, the bulk writes, `resolve`, `resolveDelete` and `restore`, and for [attachments](../attachments.md#put-files-in-a-transaction) `putAttachment`, `removeAttachment` and `resolveAttachment`.
 
 ## Get typed results
 

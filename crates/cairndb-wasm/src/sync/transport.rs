@@ -5,12 +5,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use cairndb::Error;
-use cairndb::sync::{Blob, BlobRequest, Transport};
+use cairndb::sync::{Blob, BlobAnswer, BlobRequest, Transport};
+use cairndb_sync::protocol::{Body, ErrorCode, Message};
 use js_sys::{Function, Object, Uint8Array};
 use wasm_bindgen::prelude::*;
 
 use super::{id_number, set};
-use crate::convert::get;
+use crate::convert::{get, hex, whole};
 use crate::errors::{JsResult, invalid, js};
 
 /// The driver's transport: its four functions, called inside the host's calls.
@@ -72,9 +73,10 @@ impl Transport for JsTransport {
         );
     }
 
-    /// The request as `{ id, token, syncId, address, method, bytes?, snapshot?, size? }`: the
-    /// session token in unpadded base64url, as the `Authorization` header takes it (the one
-    /// secret the transport must see), the ids in hex, `method` `PUT`, `GET` or `DELETE`.
+    /// The request as `{ id, token, syncId, address, kind, bytes?, snapshot?, size?, offset?,
+    /// length? }`: the session token in unpadded base64url, as the `Authorization` header takes
+    /// it (the one secret the transport must see), the ids in hex, and `kind` `put`, `get`,
+    /// `delete`, `head`, `putPart` or `getPart`, with the fields of [`Blob`]'s of that name.
     fn blob(&mut self, request: BlobRequest) {
         let object = Object::new();
         set(&object, "id", &JsValue::from_f64(id_number(request.id)));
@@ -87,19 +89,30 @@ impl Transport for JsTransport {
         set(&object, "address", &hex(&request.address).into());
         match &request.blob {
             Blob::Put { bytes, snapshot } => {
-                set(&object, "method", &"PUT".into());
+                set(&object, "kind", &"put".into());
                 set(&object, "bytes", &Uint8Array::from(bytes.as_slice()).into());
                 set(&object, "snapshot", &JsValue::from_bool(*snapshot));
             }
             Blob::Get { size } => {
-                set(&object, "method", &"GET".into());
+                set(&object, "kind", &"get".into());
                 set(&object, "size", &JsValue::from_f64(id_number(*size)));
             }
-            Blob::Delete => set(&object, "method", &"DELETE".into()),
-            // Attachment content: this build has no attachments, so the host never asks.
-            Blob::Head | Blob::PutPart { .. } | Blob::GetPart { .. } => {
-                self.failed.borrow_mut().push(request.id);
-                return;
+            Blob::Delete => set(&object, "kind", &"delete".into()),
+            Blob::Head => set(&object, "kind", &"head".into()),
+            Blob::PutPart {
+                offset,
+                size,
+                bytes,
+            } => {
+                set(&object, "kind", &"putPart".into());
+                set(&object, "offset", &JsValue::from_f64(id_number(*offset)));
+                set(&object, "size", &JsValue::from_f64(id_number(*size)));
+                set(&object, "bytes", &Uint8Array::from(bytes.as_slice()).into());
+            }
+            Blob::GetPart { offset, length } => {
+                set(&object, "kind", &"getPart".into());
+                set(&object, "offset", &JsValue::from_f64(id_number(*offset)));
+                set(&object, "length", &JsValue::from_f64(id_number(*length)));
             }
         }
         if !self.call(&self.blob, Some(&object.into())) {
@@ -108,12 +121,42 @@ impl Transport for JsTransport {
     }
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
+/// A blob request's outcome from the driver: `{ ok: true, bytes?, size?, stored?, marked? }`, or
+/// `{ ok: false }` when the request did not reach the relay, with `refusal`, the body of the
+/// relay's answer, when it refused it, and `missing` for a `HEAD` the relay answered 404.
+pub(super) fn blob_answer(answer: &JsValue) -> BlobAnswer {
+    let bytes = |name: &str| get(answer, name).dyn_into::<Uint8Array>().ok();
+    let number = |name: &str| whole(&get(answer, name), name).ok();
+    if get(answer, "ok").as_bool() != Some(true) {
+        if get(answer, "missing").as_bool() == Some(true) {
+            return BlobAnswer::Refused(ErrorCode::BlobNotFound);
+        }
+        return bytes("refusal")
+            .and_then(|body| refusal(&body.to_vec()))
+            .map_or(BlobAnswer::Failed, BlobAnswer::Refused);
+    }
+    if get(answer, "marked").as_bool() == Some(true) {
+        return BlobAnswer::Marked;
+    }
+    match (bytes("bytes"), number("stored"), number("size")) {
+        (Some(bytes), _, Some(size)) => BlobAnswer::Part {
+            bytes: bytes.to_vec(),
+            size,
+        },
+        (Some(bytes), _, None) => BlobAnswer::Bytes(bytes.to_vec()),
+        (None, Some(stored), Some(size)) => BlobAnswer::Length { stored, size },
+        (None, Some(stored), None) => BlobAnswer::Stored(stored),
+        (None, None, _) => BlobAnswer::Done,
+    }
+}
+
+/// The code of the `error` message in the body of a refused request (`spec/sync.md` section
+/// 4.1), if it is one this version knows.
+fn refusal(body: &[u8]) -> Option<ErrorCode> {
+    match Message::decode(body).ok()?.body {
+        Body::Error { code, .. } => ErrorCode::from_code(code),
+        _ => None,
+    }
 }
 
 /// A device's fingerprint from 64 hex digits.

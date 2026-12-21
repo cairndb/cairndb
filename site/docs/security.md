@@ -124,11 +124,12 @@ Someone with a copy of the files cannot read content or structure, but sees: the
 
 ### Attachments
 
-Attachments, files kept with records, are in the Rust crate; the JavaScript package does not have them yet. Their content is encrypted before it leaves the device, but:
+[Attachments](attachments.md) are files kept with records. Their content is encrypted before it leaves the device, but:
 
 - the relay sees each attachment's address, padded size and times, which device uploads it, and which devices download it and when, and which device asks to delete it and when: so it can tell when an attachment is opened.
-- devices download content when a read asks for it, so content no device holds is lost with the relay, and devices do not put lost content back yet.
+- devices download content when a read asks for it, unless `attachmentDownload` says to fetch it before, so content no device holds is lost with the relay, and devices do not put lost content back yet.
 - a device can ask the relay to delete content; the relay keeps it for its grace period (30 days by default) and drops the request if that device is removed first. See also the attachment line in "What a removed device keeps".
+- a file and its media type are what the device that put it gave: CairnDB checks that they arrived unchanged, not that they are safe. Treat them as any file from outside (see [Attachments](attachments.md#read-a-file)).
 
 ### Out of scope
 

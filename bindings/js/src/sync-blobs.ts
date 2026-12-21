@@ -1,0 +1,354 @@
+/**
+ * The blob requests of sync (`spec/sync.md` section 4.1): snapshots, moved whole, and the
+ * content of attachments, moved a part of at most 1 MiB at a time. Each gives the host its
+ * outcome, and each HTTP request ends in time, whatever the relay does.
+ */
+
+/** A blob request from the host (`JsTransport::blob` in the wasm crate). */
+export type BlobRequest = {
+  id: number;
+  /** The session token, in unpadded base64url. */
+  token: string;
+  syncId: string;
+  address: string;
+} & (
+  | { kind: "put"; bytes: Uint8Array; snapshot: boolean }
+  | { kind: "get"; size: number }
+  | { kind: "delete" | "head" }
+  | { kind: "putPart"; offset: number; size: number; bytes: Uint8Array }
+  | { kind: "getPart"; offset: number; length: number }
+);
+
+/** A blob request's outcome, for the host (`blob_answer` in the wasm crate's `transport.rs`). */
+export type BlobAnswer =
+  | { ok: true; bytes?: Uint8Array; size?: number; stored?: number; marked?: true }
+  /** It failed; or the relay refused it: `refusal` is its answer's body, `missing` a 404. */
+  | { ok: false; refusal?: Uint8Array; missing?: true };
+
+const FAILED: BlobAnswer = { ok: false };
+
+/** What the driver gives the client. */
+export interface BlobClientOptions {
+  /** The relay's origin. */
+  relay: string;
+  /** The app's own sign-in token now, sent with each request. */
+  appToken(): string | undefined;
+  /** Stops every request: the database closes. */
+  signal: AbortSignal;
+  /** The sync option `transferTimeout`, in milliseconds. */
+  transferTimeout: number;
+}
+
+/** The longest a timer waits. */
+const MAX_TIMER = 2 ** 31 - 1;
+
+/** The bytes `transferTimeout` is for: a request that moves more has that much longer. */
+const TIMED_BYTES = 1024 * 1024;
+
+/**
+ * The part of `transferTimeout` a request may take: the host forgets a transfer whose answer
+ * comes after it, so the failure must be told before.
+ */
+const TIMED_PART = 0.9;
+
+/** The most bytes read of the body of a refusal. */
+const MAX_REFUSAL = 4096;
+
+/** The most bytes asked in one `GET` of a blob. */
+const RANGE_BYTES = 4 * 1024 * 1024;
+
+/** The most `PUT`s of one upload: each must store more, and a relay cannot keep it going. */
+const MAX_UPLOAD_TRIES = 16;
+
+/**
+ * A download may take one request for each 64 KiB of the blob, and 16 more: a relay may send
+ * less than a range asks (`spec/sync.md` section 4.1), but one that sends a few bytes at a time
+ * cannot make a download take millions of requests.
+ */
+const MIN_ANSWER_BYTES = 64 * 1024;
+const EXTRA_REQUESTS = 16;
+
+/** Where a blob is, and what its requests carry. */
+interface Target {
+  url: URL;
+  headers: Record<string, string>;
+}
+
+/** Carries out the blob requests of one database's sync. */
+export class BlobClient {
+  readonly #options: BlobClientOptions;
+
+  constructor(options: BlobClientOptions) {
+    this.#options = options;
+  }
+
+  /** Carries out `request`. It never throws: what fails is `{ ok: false }`. */
+  async run(request: BlobRequest): Promise<BlobAnswer> {
+    try {
+      return await this.#run(request);
+    } catch {
+      return FAILED;
+    }
+  }
+
+  #run(request: BlobRequest): Promise<BlobAnswer> {
+    const { relay, appToken } = this.#options;
+    const url = new URL(`/v1/blobs/${request.syncId}/${request.address}`, relay);
+    const headers: Record<string, string> = { authorization: `Bearer ${request.token}` };
+    const app = appToken();
+    if (app !== undefined) headers["cairndb-app-token"] = app;
+    const to = { url, headers };
+    switch (request.kind) {
+      case "put":
+        if (request.snapshot) url.searchParams.set("snapshot", "1");
+        return this.#upload(to, request.bytes);
+      case "get":
+        return this.#download(to, request.size);
+      case "delete":
+        return this.#inTime(0, (signal) => remove(to, signal));
+      case "head":
+        return this.#inTime(0, (signal) => head(to, signal));
+      case "putPart":
+        return this.#inTime(0, (signal) => putPart(to, request, signal));
+      case "getPart":
+        return this.#inTime(0, (signal) => getPart(to, request, signal));
+    }
+  }
+
+  /**
+   * Runs `requests`, stopping them when the database closes or their time is up:
+   * `transferTimeout` for each MiB of `bytes`, less a margin.
+   */
+  async #inTime<T>(bytes: number, requests: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const { signal, transferTimeout } = this.#options;
+    signal.throwIfAborted();
+    const abort = new AbortController();
+    const stop = () => abort.abort(signal.reason);
+    signal.addEventListener("abort", stop);
+    const time = transferTimeout * TIMED_PART * Math.max(1, Math.ceil(bytes / TIMED_BYTES));
+    const timer = setTimeout(
+      () => abort.abort(new Error("the relay did not answer in time")),
+      Math.min(time, MAX_TIMER),
+    );
+    // In Node, a request's time limit does not keep the process running.
+    (timer as { unref?: () => void }).unref?.();
+    try {
+      return await requests(abort.signal);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
+    }
+  }
+
+  /**
+   * Uploads a blob whole. A relay that answers 202, or a broken connection, leaves bytes
+   * missing: the client asks `HEAD` how many are stored and sends the rest, while each try
+   * stores more, at most `MAX_UPLOAD_TRIES` times.
+   */
+  async #upload(to: Target, bytes: Uint8Array): Promise<BlobAnswer> {
+    let from = 0;
+    for (let tries = 0; tries < MAX_UPLOAD_TRIES; tries++) {
+      try {
+        const rest = bytes.subarray(from);
+        const status = await this.#inTime(rest.length, async (signal) => {
+          const response = await put(to, rest, from, bytes.length, signal);
+          await response.body?.cancel();
+          return response.status;
+        });
+        if (status === 200) return { ok: true };
+        if (status !== 202) return FAILED;
+      } catch (error) {
+        if (this.#options.signal.aborted) throw error;
+      }
+      const answer = await this.#inTime(0, (signal) => head(to, signal));
+      const stored = storedOf(answer, bytes.length);
+      // All stored: the relay checked the bytes against the address with the last part.
+      if (stored === bytes.length) return { ok: true };
+      if (stored === undefined || stored <= from || stored > bytes.length) return FAILED;
+      from = stored;
+    }
+    return FAILED;
+  }
+
+  /**
+   * Downloads a blob of `size` bytes in ranges, into one array of `size` bytes, so the client
+   * does not hold its parts and the whole at once. Each answer must say which bytes it holds and
+   * hold no more: a relay that sends more, or other bytes, fails it, and its body is read only
+   * as far as the range. The requests are bounded (`MIN_ANSWER_BYTES`, `EXTRA_REQUESTS`).
+   */
+  async #download(to: Target, size: number): Promise<BlobAnswer> {
+    const bytes = new Uint8Array(size);
+    let have = 0;
+    let requests = Math.ceil(size / MIN_ANSWER_BYTES) + EXTRA_REQUESTS;
+    do {
+      if (requests-- === 0) return FAILED;
+      const last = Math.min(size, have + RANGE_BYTES) - 1;
+      const got = await this.#inTime(last + 1 - have, async (signal) => {
+        const response = await fetch(to.url, {
+          headers: size === 0 ? to.headers : { ...to.headers, range: `bytes=${have}-${last}` },
+          signal,
+          redirect: "error",
+        });
+        const range = rangeOf(response, have, last, size);
+        if (range?.size !== size) {
+          await response.body?.cancel();
+          return undefined;
+        }
+        const target = bytes.subarray(have, have + range.length);
+        return (await readInto(response, target)) ? range.length : undefined;
+      });
+      if (got === undefined) return FAILED;
+      have += got;
+    } while (have < size);
+    return { ok: true, bytes };
+  }
+}
+
+/** `DELETE`: done, or marked for later (202). */
+async function remove({ url, headers }: Target, signal: AbortSignal): Promise<BlobAnswer> {
+  const response = await fetch(url, { method: "DELETE", headers, signal, redirect: "error" });
+  if (response.status !== 202 && response.status !== 200 && response.status !== 204) {
+    return refused(response);
+  }
+  await response.body?.cancel();
+  return response.status === 202 ? { ok: true, marked: true } : { ok: true };
+}
+
+/** `HEAD`: the bytes the relay stores of the blob, and its size. */
+async function head({ url, headers }: Target, signal: AbortSignal): Promise<BlobAnswer> {
+  const response = await fetch(url, { method: "HEAD", headers, signal, redirect: "error" });
+  // An answer to `HEAD` has no body, so no error code.
+  if (response.status === 404) return { ok: false, missing: true };
+  if (response.status !== 200) return FAILED;
+  const match = /^bytes (?:0-(\d+)|\*)\/(\d+)$/.exec(response.headers.get("content-range") ?? "");
+  if (!match) return FAILED;
+  const stored = match[1] === undefined ? 0 : Number(match[1]) + 1;
+  const size = Number(match[2]);
+  if (!Number.isSafeInteger(stored) || !Number.isSafeInteger(size)) return FAILED;
+  return { ok: true, stored, size };
+}
+
+/** What `answer`, to a `HEAD`, says is stored of a blob of `size` bytes, if it says. */
+function storedOf(answer: BlobAnswer, size: number): number | undefined {
+  if (!answer.ok) return answer.missing ? 0 : undefined;
+  return answer.size === size ? answer.stored : undefined;
+}
+
+function put(
+  { url, headers }: Target,
+  bytes: Uint8Array,
+  from: number,
+  size: number,
+  signal: AbortSignal,
+): Promise<Response> {
+  const whole = from === 0 && bytes.length === size;
+  const range: Record<string, string> = whole
+    ? {}
+    : { "content-range": `bytes ${from}-${from + bytes.length - 1}/${size}` };
+  return fetch(url, {
+    method: "PUT",
+    headers: { ...headers, ...range },
+    body: bytes as Uint8Array<ArrayBuffer>,
+    signal,
+    redirect: "error",
+  });
+}
+
+/** Sends one part of a blob; answers how many of its bytes the relay stores after it. */
+async function putPart(
+  to: Target,
+  { offset, size, bytes }: { offset: number; size: number; bytes: Uint8Array },
+  signal: AbortSignal,
+): Promise<BlobAnswer> {
+  const response = await put(to, bytes, offset, size, signal);
+  if (response.status !== 200 && response.status !== 202) return refused(response);
+  await response.body?.cancel();
+  if (response.status === 200) return { ok: true, stored: size };
+  const stored = storedOf(await head(to, signal), size);
+  return stored === undefined ? FAILED : { ok: true, stored };
+}
+
+/** Reads one part of a blob: what the relay sent of it, and the blob's size. */
+async function getPart(
+  { url, headers }: Target,
+  { offset, length }: { offset: number; length: number },
+  signal: AbortSignal,
+): Promise<BlobAnswer> {
+  const last = offset + length - 1;
+  const response = await fetch(url, {
+    headers: { ...headers, range: `bytes=${offset}-${last}` },
+    signal,
+    redirect: "error",
+  });
+  if (response.status >= 400) return refused(response);
+  if (response.status === 200) {
+    // A blob of no bytes has no range, so it is sent whole. The host finds that its size is
+    // another than the attachment's. With bytes, the relay did not answer what was asked.
+    const nothing = new Uint8Array(0);
+    const empty = (await readUpTo(response, nothing)) === 0;
+    return empty ? { ok: true, bytes: nothing, size: 0 } : FAILED;
+  }
+  const range = rangeOf(response, offset, last);
+  if (!range) {
+    await response.body?.cancel();
+    return FAILED;
+  }
+  const bytes = new Uint8Array(range.length);
+  return (await readInto(response, bytes)) ? { ok: true, bytes, size: range.size } : FAILED;
+}
+
+/** A refused request: the relay's `error` message, for the host to read. */
+async function refused(response: Response): Promise<BlobAnswer> {
+  const body = new Uint8Array(MAX_REFUSAL);
+  const length = await readUpTo(response, body);
+  return length ? { ok: false, refusal: body.slice(0, length) } : FAILED;
+}
+
+/**
+ * The bytes a `GET` of bytes `from` to `last` answered with, as its `Content-Range` says: they
+ * start at `from` and end at `last` at the most. `size` is the blob's. A 200 without one is the
+ * whole blob, of the size the caller knows (`whole`).
+ */
+function rangeOf(
+  response: Response,
+  from: number,
+  last: number,
+  whole?: number,
+): { length: number; size: number } | undefined {
+  if (response.status === 200) {
+    return from === 0 && whole !== undefined ? { length: whole, size: whole } : undefined;
+  }
+  if (response.status !== 206 || whole === 0) return undefined;
+  const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get("content-range") ?? "");
+  if (!match) return undefined;
+  const [start, end, size] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  if (start !== from || end < start || end > last || end >= size || !Number.isSafeInteger(size)) {
+    return undefined;
+  }
+  return { length: end - start + 1, size };
+}
+
+/** Reads the body of `response` into `target`: whether it held exactly `target.length` bytes. */
+async function readInto(response: Response, target: Uint8Array): Promise<boolean> {
+  return (await readUpTo(response, target)) === target.length;
+}
+
+/**
+ * Reads the body of `response` into `target`, and gives how many bytes it held, or `undefined`
+ * if it holds more than fit: reading stops past them.
+ */
+async function readUpTo(response: Response, target: Uint8Array): Promise<number | undefined> {
+  if (!response.body) return 0;
+  const reader = response.body.getReader();
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return got;
+    if (got + value.length > target.length) {
+      await reader.cancel();
+      return undefined;
+    }
+    target.set(value, got);
+    got += value.length;
+  }
+}

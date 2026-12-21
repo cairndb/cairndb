@@ -20,10 +20,11 @@ export type SyncState =
 export interface SyncNotice {
   /** `deviceRemoved`, `needsReset`, `resetAdvised`, `reinstated`, `resetNotMade`,
    * `batchConflict`, `equivocation`, `forkSuspected`, `relayFault`, `batchRefused`,
-   * `quarantined`, `invalidEntry`, `unsupportedVersion` or `snapshotNotTaken`. */
+   * `quarantined`, `invalidEntry`, `unsupportedVersion`, `snapshotNotTaken`,
+   * `attachmentNotUploaded` or `attachmentNotDownloaded`. */
   kind: string;
   /** The notice's data, by its kind: `reason`, `deviceId`, `number`, `error`, `device`,
-   * `transactions`, `hash`, `snapshot`. */
+   * `transactions`, `hash`, `snapshot`, `attachments`. */
   [field: string]: unknown;
 }
 
@@ -60,6 +61,9 @@ export interface SyncStatus {
   pendingDown: number;
   /** Device list entries this device sends that the relay has not stored yet. */
   pendingEntries: number;
+  /** Files this device put that the relay does not hold yet: how many, and their bytes
+   * once encrypted and padded. */
+  pendingAttachments: { streams: number; bytes: number };
   /** A reset waits and needs the recovery words again: call `sendReset`. */
   identityNeeded: boolean;
   /** This device leaves once what it wrote is sent. */

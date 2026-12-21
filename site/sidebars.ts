@@ -48,6 +48,7 @@ const sidebars: SidebarsConfig = {
     "security",
     "encryption-at-rest",
     "sync",
+    "attachments",
     "relay",
     {
       type: "category",

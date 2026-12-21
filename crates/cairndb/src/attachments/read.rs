@@ -12,16 +12,28 @@ use zeroize::Zeroizing;
 use super::{ContentState, Unavailable};
 use crate::{Database, Error, ErrorKind, Result};
 
-/// The content of an attachment, read from the device store as it is checked
-/// ([`Attachments::read_attachment`](super::Attachments::read_attachment)).
-///
-/// Each error it gives is an [`io::Error`] whose inner error is a CairnDB [`Error`]: `tampered`
-/// when the content does not fit its attachment (before the content's last bytes, and for every
-/// later read of it), `attachmentUnavailable` when the device store lost bytes of it while it
-/// was read, `storage` when SQLite fails. After an error every later read gives that error
-/// again: never an end of content.
-pub struct AttachmentReader<'db> {
-    db: &'db Database,
+/// Which try of a read [`Attachments::open_attachment`](super::Attachments::open_attachment)
+/// makes, for content that is not on the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadTry {
+    /// The only one: it asks sync for the content, and fails as
+    /// [`Attachments::read_attachment`](super::Attachments::read_attachment) says.
+    Only,
+    /// The first of a read that waits for the content. As `Only`, but content that an earlier
+    /// download found missing is `downloading` until this read's own download is over.
+    First,
+    /// A later one of a read that waits. It asks for the content only if no download of it is
+    /// asked for: the record may show other content now, or another sync host may run. It
+    /// fails with `notFound` once the download it waited for found nothing, and with the
+    /// storage's error if this device could not store it.
+    Again,
+}
+
+/// The content of an attachment, taken chunk by chunk from the device store as it is checked
+/// ([`Attachments::open_attachment`](super::Attachments::open_attachment)). It does not hold the
+/// database, so the app can write between two chunks: each call takes the one it was opened in.
+pub struct AttachmentChunks {
     /// The attachment read: its stream's address, key, length, size and hash.
     manifest: AttachmentManifest,
     /// `None` once the stream ended.
@@ -30,18 +42,17 @@ pub struct AttachmentReader<'db> {
     offset: u64,
     /// Bytes of the stream read from the store, not yet opened.
     sealed: Zeroizing<Vec<u8>>,
-    /// Content opened, not yet given, from `given` on.
+    /// The chunk of content opened last.
     open: Zeroizing<Vec<u8>>,
-    given: usize,
     /// Whether the stream ended and was found whole.
     ended: bool,
     /// The error that ended the read, given again by every later read.
     failed: Option<Error>,
 }
 
-impl fmt::Debug for AttachmentReader<'_> {
+impl fmt::Debug for AttachmentChunks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AttachmentReader")
+        f.debug_struct("AttachmentChunks")
             .field("offset", &self.offset)
             .field("ended", &self.ended)
             .field("failed", &self.failed)
@@ -63,14 +74,23 @@ fn unavailable(reason: &str) -> Error {
     )
 }
 
+/// The error while content is asked for: `downloading`, or `offline` while sync cannot.
+fn coming(db: &Database) -> Error {
+    unavailable(if core::is_reachable(db) {
+        "downloading"
+    } else {
+        "offline"
+    })
+}
+
 /// Whether the stream the device store holds has the length `manifest` names: one of another
 /// length does not fit the attachment (`tampered`).
 pub(super) fn length_fits(held: &StoredContent, manifest: &AttachmentManifest) -> bool {
     held.length == manifest.length
 }
 
-impl<'db> AttachmentReader<'db> {
-    /// A reader of the first of `manifests` (the attachment shown, then the versions equal to
+impl AttachmentChunks {
+    /// The content of the first of `manifests` (the attachment shown, then the versions equal to
     /// it) whose content the device holds whole, has not found tampered, and starts to open.
     /// A stream is whole only when this device prepared it, or downloaded it and found it
     /// matches its address (the core makes a download whole only then), so a read never opens
@@ -82,8 +102,12 @@ impl<'db> AttachmentReader<'db> {
     /// fails with `attachmentUnavailable` (`downloading`) until it is held, (`offline`) while
     /// sync does not run or cannot reach the relay, or (`notFound`) once a download found the
     /// remote store does not hold it. A version the store may hold is asked for before one a
-    /// download found missing.
-    pub(super) fn open(db: &'db Database, manifests: Vec<AttachmentManifest>) -> Result<Self> {
+    /// download found missing. `read_try` says what a read that waits is told instead.
+    pub(super) fn open(
+        db: &Database,
+        manifests: Vec<AttachmentManifest>,
+        read_try: ReadTry,
+    ) -> Result<Self> {
         let mut found_tampered = false;
         let mut missing = None;
         let mut not_held = Vec::new();
@@ -114,13 +138,11 @@ impl<'db> AttachmentReader<'db> {
             match Self::header(db, &manifest) {
                 Ok((opener, sealed)) => {
                     return Ok(Self {
-                        db,
                         manifest,
                         opener: Some(opener),
                         offset: STREAM_HEADER_LENGTH as u64,
                         sealed,
                         open: Zeroizing::new(Vec::with_capacity(STREAM_CHUNK_LENGTH)),
-                        given: 0,
                         ended: false,
                         failed: None,
                     });
@@ -135,6 +157,12 @@ impl<'db> AttachmentReader<'db> {
                 },
             }
         }
+        if read_try == ReadTry::Again
+            && !not_held.iter().any(|m| core::is_asked(db, m))
+            && let Some(error) = not_held.iter().find_map(|m| core::failure(db, m))
+        {
+            return Err(error);
+        }
         // The first version not held that the remote store may hold, else the first.
         let mut wanted = None;
         for manifest in &not_held {
@@ -146,13 +174,10 @@ impl<'db> AttachmentReader<'db> {
             wanted.get_or_insert((manifest, state));
         }
         if let Some((manifest, ContentState::Remote)) = wanted {
-            core::want_download(db, manifest);
-            let reason = if core::is_reachable(db) {
-                "downloading"
-            } else {
-                "offline"
-            };
-            return Err(unavailable(reason));
+            if read_try != ReadTry::Again || !core::is_asked(db, manifest) {
+                core::want_download(db, manifest);
+            }
+            return Err(coming(db));
         }
         if found_tampered {
             return Err(tampered());
@@ -162,8 +187,14 @@ impl<'db> AttachmentReader<'db> {
         }
         if let Some((_, ContentState::Unavailable(Unavailable::NotFound))) = wanted {
             // Each is asked for again: a device that put one may have uploaded it since.
-            for manifest in &not_held {
-                core::want_download(db, manifest);
+            if read_try != ReadTry::Again {
+                for manifest in &not_held {
+                    core::want_download(db, manifest);
+                }
+            }
+            let waits = read_try != ReadTry::Only;
+            if waits && not_held.iter().any(|m| core::is_asked(db, m)) {
+                return Err(coming(db));
             }
             return Err(unavailable("notFound"));
         }
@@ -198,8 +229,48 @@ impl<'db> AttachmentReader<'db> {
         Ok((opener, sealed))
     }
 
+    /// The content's length in bytes.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.manifest.size
+    }
+
+    /// The media type, as the app that put it gave it.
+    #[must_use]
+    pub fn media_type(&self) -> &str {
+        &self.manifest.media_type
+    }
+
+    /// The next chunk of the content, at most 64 KiB and never empty, or `None` once the whole
+    /// content was given and found to fit its attachment.
+    ///
+    /// # Errors
+    ///
+    /// `tampered` when the content does not fit its attachment (before its last bytes are
+    /// given), `attachmentUnavailable` when the device store lost bytes of it since it was
+    /// opened, `storage` when SQLite fails. After an error every later call gives that error
+    /// again: never an end of content.
+    pub fn next_chunk(&mut self, db: &Database) -> Result<Option<&[u8]>> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        self.open.clear();
+        while self.open.is_empty() && !self.ended {
+            if let Err(error) = self.open_chunk(db) {
+                self.open.clear();
+                self.opener = None;
+                if error.kind() == ErrorKind::Tampered {
+                    core::mark_tampered(db, &self.manifest);
+                }
+                self.failed = Some(error.clone());
+                return Err(error);
+            }
+        }
+        Ok((!self.open.is_empty()).then_some(self.open.as_slice()))
+    }
+
     /// Opens the next chunk into `open`; at the end of the stream, checks it was whole.
-    fn next_chunk(&mut self) -> Result<()> {
+    fn open_chunk(&mut self, db: &Database) -> Result<()> {
         let Some(opener) = self.opener.as_mut() else {
             return Err(tampered());
         };
@@ -212,7 +283,7 @@ impl<'db> AttachmentReader<'db> {
         while self.sealed.len() < need {
             let before = self.sealed.len();
             core::read(
-                self.db,
+                db,
                 &self.manifest.address,
                 self.offset + before as u64,
                 &mut self.sealed,
@@ -225,7 +296,6 @@ impl<'db> AttachmentReader<'db> {
         self.sealed.drain(..need);
         self.offset += need as u64;
         self.open.clear();
-        self.given = 0;
         let opener = self.opener.as_mut().expect("checked above");
         opener
             .open(&mut chunk, &mut self.open)
@@ -233,30 +303,50 @@ impl<'db> AttachmentReader<'db> {
     }
 }
 
+/// The content of an attachment as a reader
+/// ([`Attachments::read_attachment`](super::Attachments::read_attachment)).
+///
+/// Each error it gives is an [`io::Error`] whose inner error is the CairnDB [`Error`] of
+/// [`AttachmentChunks::next_chunk`]. After an error every later read gives that error again:
+/// never an end of content.
+#[derive(Debug)]
+pub struct AttachmentReader<'db> {
+    db: &'db Database,
+    chunks: AttachmentChunks,
+    /// How much of the chunk opened last was given.
+    given: usize,
+}
+
+impl<'db> AttachmentReader<'db> {
+    pub(super) fn new(db: &'db Database, chunks: AttachmentChunks) -> Self {
+        Self {
+            db,
+            chunks,
+            given: 0,
+        }
+    }
+}
+
 impl io::Read for AttachmentReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if self.given < self.open.len() {
-                let n = buf.len().min(self.open.len() - self.given);
-                buf[..n].copy_from_slice(&self.open[self.given..self.given + n]);
-                self.given += n;
-                return Ok(n);
-            }
-            if let Some(error) = &self.failed {
-                return Err(io::Error::other(error.clone()));
-            }
-            if self.ended || buf.is_empty() {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.given == self.chunks.open.len() {
+            self.given = 0;
+            if self
+                .chunks
+                .next_chunk(self.db)
+                .map_err(io::Error::other)?
+                .is_none()
+            {
                 return Ok(0);
             }
-            if let Err(error) = self.next_chunk() {
-                self.open.clear();
-                self.opener = None;
-                if error.kind() == ErrorKind::Tampered {
-                    core::mark_tampered(self.db, &self.manifest);
-                }
-                self.failed = Some(error.clone());
-                return Err(io::Error::other(error));
-            }
         }
+        let rest = &self.chunks.open[self.given..];
+        let n = buf.len().min(rest.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        self.given += n;
+        Ok(n)
     }
 }

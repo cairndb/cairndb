@@ -17,12 +17,15 @@
 //! functions, the logger) report a thrown exception as an error value, never as a panic.
 //!
 //! Built with the cargo feature `encryption`, it also holds encryption at rest (the `encryption`
-//! module): the package's second build, loaded only by apps that import `cairndb/encryption`.
+//! module), sync (`sync`) and attachments (`attachments`): the package's second build, loaded
+//! only by apps that import `cairndb/encryption`, `cairndb/sync` or `cairndb/attachments`.
 //!
 //! On targets other than `wasm32-unknown-unknown` the crate is empty.
 
 #![cfg(all(target_family = "wasm", target_os = "unknown"))]
 
+#[cfg_attr(not(feature = "encryption"), path = "no_attachments.rs")]
+mod attachments;
 mod callbacks;
 mod convert;
 mod database;

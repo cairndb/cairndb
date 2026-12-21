@@ -128,6 +128,37 @@ fn content_marked_under_keys_since_removed_is_asked_again_under_the_new_ones() {
     );
 }
 
+/// B's keys change while its host runs, over a connection whose session the old keys logged in.
+/// A deletion asked in that session would be marked (202) under the old keys and recorded under
+/// the new ones, so B asks for nothing until the new keys have logged in: once the old keys are
+/// removed, and their marks with them, the content is still marked under the new ones.
+#[test]
+fn no_deletion_is_asked_in_a_session_of_the_old_keys() {
+    let (mut world, a, b) = two_devices();
+    world.put_photo(b, "k1", &content(36, 3_000));
+    world.settle();
+    world.put_photo(b, "k1", &content(37, 3_000));
+    world.settle();
+    world.report();
+    let dropped = marked_by(&world, b);
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    let old = fingerprint(&world, b);
+    // A cut-off on B's own id, which sets nothing aside, moves it to a new id under new keys.
+    let id = world.devices[b].db().device_id();
+    let last = world.devices[b].db().version_vector().unwrap()[&id];
+    world.devices[b].db().cutoff(id, Some(last)).unwrap();
+    let now = world.now;
+    host!(world, b, |h, db| h.local_writes(db, now)).unwrap();
+    world.settle();
+    world.report();
+    assert_ne!(fingerprint(&world, b), old, "B has new keys");
+    let now = world.now;
+    host!(world, a, |h, db| h.remove_devices(db, &[old], now)).unwrap();
+    world.settle();
+    world.report();
+    assert_eq!(marked_by(&world, b), dropped);
+}
+
 /// A's deletions wait in turn; a transaction set aside on A (a cut-off of B's id) before the
 /// second goes stops them: no deletion goes while it is, and the answer to the one out keeps
 /// the content's address. Once the transaction is taken back, A asks for both.
@@ -208,4 +239,28 @@ fn equal_versions_through_sync_keep_both_contents() {
     }
     let sync_id = world.devices[a].host.as_ref().unwrap().sync_id().unwrap();
     assert_eq!(world.relay.store().blob_marks(&sync_id).unwrap(), []);
+}
+
+/// A deletion that keeps failing goes behind the others: they are done meanwhile, and it is once
+/// the relay answers.
+#[test]
+fn a_deletion_that_keeps_failing_holds_back_no_other() {
+    let (mut world, a, _) = two_devices();
+    let mut dropped = Vec::new();
+    for seed in [36, 37] {
+        world.put_photo(a, "k1", &content(seed, 3_000));
+        world.settle();
+        dropped.push(world.address(a, "k1"));
+    }
+    world.put_photo(a, "k1", &content(38, 3_000));
+    world.settle();
+    // The first in the order they are asked in.
+    dropped.sort_unstable();
+    world.bad_blobs.insert(dropped[0], BlobAnswer::Failed);
+    world.report();
+    world.pass(3 * 61);
+    assert_eq!(marked_by(&world, a), [dropped[1]]);
+    world.bad_blobs.clear();
+    world.pass(2 * 61);
+    assert_eq!(marked_by(&world, a), dropped);
 }

@@ -296,7 +296,9 @@ fn parse_attachments(
     if !cfg!(feature = "attachments") {
         return err(
             ErrorKind::NotSupported,
-            format!("{what}: attachments need the attachments add-on"),
+            format!(
+                "{what}: attachments need the attachments add-on (in JavaScript, give `attachments` from `cairndb/attachments` to createDatabase; in Rust, turn on the feature `attachments`)"
+            ),
         );
     }
     Ok(Some(settings))

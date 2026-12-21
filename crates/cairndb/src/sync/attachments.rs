@@ -5,21 +5,30 @@
 //!
 //! One transfer runs at a time, beside the machine's messages and never holding them back:
 //! records sync at once, and a large file does not wait for batches nor batches for it.
-//! Downloads go first, since a read waits for them, then deletions, then uploads. Each request
-//! carries at most 1 MiB, so memory holds one part. Deletions are in `deleting`.
+//! Which goes next, and where each download is, `schedule` says. Each request carries at most
+//! 1 MiB, so memory holds one part. Downloads are run in `downloading`, what the option
+//! `attachmentDownload` asks for is found in `fetching`, and deletions are in `deleting`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use cairndb_core::attachments::{self as core, Downloaded, MAX_PART_BYTES};
-use cairndb_core::{Database, ErrorKind, Result};
+use cairndb_core::attachments::{self as core, MAX_PART_BYTES};
+use cairndb_core::{Database, Result};
 use cairndb_sync::device_list::Fingerprint;
 use cairndb_sync::protocol::{AttachmentRef, ErrorCode, Notice, PendingAttachments, Status};
 
 mod deleting;
+mod downloading;
+mod fetching;
+mod retries;
+mod schedule;
+#[cfg(test)]
+mod schedule_check;
+
+use schedule::{Able, Candidate, Schedule, Stream};
 
 use super::actions::Pending;
-use super::host::{HostUpdate, SyncHost};
+use super::host::SyncHost;
 use super::transport::{Blob, BlobAnswer, BlobRequest};
 
 /// A download may take one request per 64 KiB of the stream, and 16 more, before it is left
@@ -28,6 +37,10 @@ use super::transport::{Blob, BlobAnswer, BlobRequest};
 const BYTES_PER_REQUEST: u64 = 64 << 10;
 const MORE_REQUESTS: u64 = 16;
 
+/// The transfers one host call tries to start: each that needs no request, or that the storage
+/// keeps from starting, makes way for the next, and the next call goes on.
+const TRIES_PER_CALL: usize = 16;
+
 /// What the transfers keep between calls.
 #[derive(Debug, Default)]
 pub(super) struct Transfers {
@@ -35,16 +48,15 @@ pub(super) struct Transfers {
     current: Option<(u64, Job)>,
     /// When the request out is forgotten if it has no answer.
     deadline: Option<u64>,
-    /// The downloads asked for, by address with the stream's length, first asked first.
-    downloads: VecDeque<([u8; 32], u64)>,
-    /// No download starts before this time, after one failed.
-    downloads_at: Option<u64>,
+    /// The streams to download, and which transfer is next.
+    schedule: Schedule,
+    /// A step failed (the storage, say): the host is called again then, whatever else waits.
+    again_at: Option<u64>,
     /// No upload starts before this time, after one could not reach the relay or the quota
     /// was passed.
     uploads_at: Option<u64>,
-    /// Uploads that failed or were refused, each skipped until its time, so that one that
-    /// keeps failing does not hold back the newer ones.
-    upload_waits: BTreeMap<[u8; 32], u64>,
+    /// Uploads that failed or were refused.
+    retries: retries::Retries,
     /// An upload that yielded to a download: its address, the requests it made and whether it
     /// deleted another device's blob, kept for when it goes on.
     yielded: Option<([u8; 32], u64, bool)>,
@@ -66,8 +78,12 @@ pub(super) struct Transfers {
     drops_keys: Option<Fingerprint>,
     /// Dropped content to delete from the relay, in order.
     drops: VecDeque<[u8; 32]>,
+    /// Dropped content whose deletion failed: asked for again once no other is left.
+    drops_failed: VecDeque<[u8; 32]>,
     /// No deletion starts before this time, after one failed.
     drops_at: Option<u64>,
+    /// What the option `attachmentDownload` asks for.
+    fetches: fetching::Fetches,
     /// Lives as long as the host: the core's reads say `downloading` only while it does.
     alive: Arc<()>,
     /// The notices of transfers (`spec/sync.md` section 15), until the app clears them.
@@ -79,26 +95,38 @@ pub(super) struct Transfers {
 impl Transfers {
     /// When a transfer that failed may be tried again, if it waits for that.
     pub(super) fn wakes_at(&self) -> Option<u64> {
+        // Not sooner after a failure, so that one that lasts does not call the host at once
+        // again and again.
+        if self.again_at.is_some() {
+            return self.again_at;
+        }
         [
-            self.downloads_at,
+            self.schedule.wakes_at(),
             self.uploads_at,
             self.drops_at,
+            self.fetches.wakes_at(),
             self.deadline,
+            self.retries.wakes_at(),
         ]
         .into_iter()
         .flatten()
-        .chain(self.upload_waits.values().copied())
         .min()
+    }
+
+    /// The wait after a step that failed ends.
+    pub(super) fn no_failure(&mut self) {
+        self.again_at = None;
     }
 
     /// Sync starts again, or the app asks for an exchange: uploads refused as too large are
     /// tried again, and so is a transfer waiting after a failure.
     pub(super) fn try_again(&mut self) {
         self.too_large.clear();
-        self.upload_waits.clear();
-        self.downloads_at = None;
+        self.retries.try_again();
+        self.schedule.try_again();
         self.uploads_at = None;
         self.drops_at = None;
+        self.fetches.look_again();
         self.unreached = false;
     }
 
@@ -162,25 +190,24 @@ impl Transfers {
         }
     }
 
-    /// The app asks for the transfers that wait: a download a read asked for starts even if
-    /// an earlier download or an upload failed a moment ago.
-    pub(super) fn read_asks(&mut self) {
-        self.downloads_at = None;
-    }
-
     /// The requests out are dropped (the host is made again, or sync stops): nothing waits
-    /// for them, and a late answer is ignored.
+    /// for them, and a late answer is ignored. Each counts as one that gained nothing, so that
+    /// one that never ends does not go first after every stop.
     pub(super) fn forget_requests(&mut self) {
         self.deadline = None;
         match self.current.take() {
-            Some((
-                _,
-                Job::Download {
-                    address, length, ..
-                },
-            )) => self.downloads.push_front((address, length)),
-            Some((_, Job::Drop { address, .. })) => self.drops.push_front(address),
-            _ => {}
+            Some((_, Job::Download { stream, .. })) => {
+                self.schedule.forgotten(Candidate::Download(stream));
+            }
+            Some((_, Job::Upload { address, .. })) => {
+                self.schedule.forgotten(Candidate::Upload);
+                self.retries.failed(address, None);
+            }
+            Some((_, Job::Drop { address, .. })) => {
+                self.schedule.forgotten(Candidate::Deletion);
+                self.drops_failed.push_back(address);
+            }
+            None => {}
         }
     }
 }
@@ -196,7 +223,7 @@ pub(super) enum Job {
         /// Whether a blob another device started with other bytes was deleted already, in
         /// this exchange: it is deleted once.
         replaced: bool,
-        /// The `PutPart` requests so far, to stop at a relay that stores nothing.
+        /// The `PutPart` requests so far, to stop at a relay that stores a few bytes at a time.
         requests: u64,
     },
     /// Deleting dropped content from the relay, asked under the device keys `keys`.
@@ -204,14 +231,12 @@ pub(super) enum Job {
         address: [u8; 32],
         keys: Fingerprint,
     },
-    /// Downloading the stream at `address`, at `offset`.
+    /// Downloading a stream, at `offset`.
     Download {
-        address: [u8; 32],
-        length: u64,
+        stream: Stream,
         offset: u64,
         /// The most bytes the request out asked for.
         asked: u64,
-        requests: u64,
     },
 }
 
@@ -219,7 +244,8 @@ pub(super) enum Job {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Step {
     Head,
-    Put,
+    /// The part from this offset.
+    Put(u64),
     Delete,
 }
 
@@ -227,26 +253,33 @@ impl Step {
     fn of(blob: &Blob) -> Self {
         match blob {
             Blob::Delete => Self::Delete,
-            Blob::PutPart { .. } => Self::Put,
+            Blob::PutPart { offset, .. } => Self::Put(*offset),
             _ => Self::Head,
         }
     }
 }
 
-/// What a download that did not finish leaves.
-#[derive(Clone, Copy)]
-enum Missing {
-    /// The relay does not hold the stream: it shows as `notFound` until a download finds it.
-    NotFound,
-    /// The relay gave bytes that are not the stream: the same, and the app hears of it.
-    WrongBytes,
-}
-
 impl SyncHost {
-    /// Starts the next transfer, if sync runs, none is out, and the relay can be reached:
-    /// first a download a read asked for, then the oldest upload.
+    /// Starts the next transfer, if sync runs, none is out, and the relay can be reached. After
+    /// a failure the host is called again at `retryLater`, so that nothing that waits is
+    /// forgotten.
     pub(super) fn next_transfer(&mut self, db: &Database, now: u64) -> Result<()> {
-        self.take_wanted(db);
+        self.transfers.again_at = None;
+        let started = self.start_next(db, now);
+        if started.is_err() {
+            self.transfer_again(now);
+        }
+        started
+    }
+
+    /// A step failed: the host is called again after `retryLater`.
+    pub(super) fn transfer_again(&mut self, now: u64) {
+        self.transfers.again_at = Some(self.later(now));
+    }
+
+    fn start_next(&mut self, db: &Database, now: u64) -> Result<()> {
+        self.take_wanted(db)?;
+        self.transfers.fetches.more = false;
         // Attachments a read found tampered since the database opened: once each.
         for address in core::take_tampered(db) {
             // Only the attachments whose own key and hash did not fit: another attachment may
@@ -274,31 +307,21 @@ impl SyncHost {
             self.blobs.remove(&id);
             self.transfers.unreached = true;
             match job {
-                Job::Download {
-                    address, length, ..
-                } => {
-                    self.transfers.downloads.push_front((address, length));
-                    self.transfers.downloads_at = Some(self.later(now));
-                }
+                Job::Download { stream, .. } => self.download_unreached(stream, now),
                 Job::Upload { address, .. } => self.upload_waits(address, true, now),
-                Job::Drop { address, .. } => {
-                    self.transfers.drops.push_front(address);
-                    self.transfers.drops_at = Some(self.later(now));
-                }
+                Job::Drop { address, .. } => self.drop_waits(address, now),
             }
         }
         // A wait that is over is forgotten first, so the host's wake-up time moves on even
         // while a transfer is out or sync cannot run.
-        for at in [
-            &mut self.transfers.downloads_at,
-            &mut self.transfers.uploads_at,
-            &mut self.transfers.drops_at,
-        ] {
+        self.transfers.schedule.time(now);
+        self.transfers.fetches.time(now);
+        self.transfers.retries.time(now);
+        for at in [&mut self.transfers.uploads_at, &mut self.transfers.drops_at] {
             if at.is_some_and(|at| at <= now) {
                 *at = None;
             }
         }
-        self.transfers.upload_waits.retain(|_, at| *at > now);
         let session = self
             .sync_id
             .is_some_and(|id| self.machine.session_token(&id).is_some());
@@ -308,39 +331,78 @@ impl SyncHost {
         if !can_run || self.transfers.current.is_some() {
             return Ok(());
         }
-        let downloads_wait = self.transfers.downloads_at.is_some();
-        while !downloads_wait && let Some((address, length)) = self.transfers.downloads.pop_front()
-        {
-            let offset = match core::download_begin(db, &address, length) {
-                Ok(offset) => offset,
-                // No record shows it any more, or the device holds it at another length,
-                // which a read finds tampered.
-                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidValue) => {
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            if offset == length {
-                continue;
+        self.start_first(db, now)
+    }
+
+    /// Starts the first transfer, in the order of the schedule, that has a request to make. One
+    /// the storage keeps from starting makes way for the next; the first error is returned.
+    fn start_first(&mut self, db: &Database, now: u64) -> Result<()> {
+        let mut able = Able {
+            deletions: true,
+            uploads: true,
+        };
+        let mut looked = false;
+        let mut failed = Ok(());
+        for _ in 0..TRIES_PER_CALL {
+            let mut next = self.transfers.schedule.next(able);
+            // What the option wants and no look has found yet has its turn with the option's,
+            // and with the oldest: what keeps failing does not keep it from being found.
+            if !looked && (self.for_option(next) || self.transfers.schedule.oldest_is_next()) {
+                looked = true;
+                self.look_for_more(db, now);
+                next = self.transfers.schedule.next(able);
             }
-            self.ask_part(address, length, offset, 0, now);
-            return Ok(());
+            let Some(candidate) = next else {
+                self.transfers.fetches.more = self.look_goes_on(db);
+                return failed;
+            };
+            let started = match candidate {
+                Candidate::Download(stream) => self.next_part(db, stream, now),
+                Candidate::Deletion => {
+                    able.deletions = false;
+                    self.next_drop(db, now)
+                }
+                Candidate::Upload => {
+                    able.uploads = false;
+                    self.next_upload(db, now)
+                }
+            };
+            if self.transfers.current.is_some() {
+                self.transfers.schedule.sent(candidate);
+                return failed;
+            }
+            if let Err(error) = started
+                && failed.is_ok()
+            {
+                failed = Err(error);
+            }
         }
-        if self.next_drop(db, now)? {
-            return Ok(());
+        self.transfers.fetches.more = true;
+        failed
+    }
+
+    /// Whether `next` is a download only the option wants, or there is none.
+    fn for_option(&self, next: Option<Candidate>) -> bool {
+        match next {
+            Some(Candidate::Download(stream)) => !self.transfers.schedule.read_waits(stream),
+            Some(_) => false,
+            None => true,
         }
+    }
+
+    /// Starts the next upload that does not wait, if any.
+    fn next_upload(&mut self, db: &Database, now: u64) -> Result<()> {
         if self.transfers.uploads_at.is_some() {
             return Ok(());
         }
-        // The first few are enough: one past those refused as too large or waiting.
-        let skipped = self.transfers.too_large.len() + self.transfers.upload_waits.len();
-        let upload = core::to_upload(db, skipped + 1)?
-            .into_iter()
-            .find(|(address, _)| {
-                !self.transfers.too_large.contains(address)
-                    && !self.transfers.upload_waits.contains_key(address)
-            });
-        if let Some((address, length)) = upload {
+        // The first few are enough: one past those refused as too large or that failed.
+        let known = self.transfers.too_large.len() + self.transfers.retries.len();
+        let uploads = core::to_upload(db, known + 1)?;
+        if uploads.len() <= known {
+            self.transfers.retries.keep(&uploads);
+        }
+        let retries = &self.transfers.retries;
+        if let Some((address, length)) = retries.next(&uploads, &self.transfers.too_large) {
             // An upload that yielded to a download goes on counting its requests.
             let (requests, replaced) = match self.transfers.yielded.take() {
                 Some((at, requests, replaced)) if at == address => (requests, replaced),
@@ -349,22 +411,6 @@ impl SyncHost {
             self.upload_request(address, length, replaced, requests, Blob::Head, now);
         }
         Ok(())
-    }
-
-    /// Moves the downloads reads asked for since the last call into the queue.
-    fn take_wanted(&mut self, db: &Database) {
-        let wanted = core::take_wanted(db);
-        let asked = !wanted.is_empty();
-        if asked {
-            // A read asked since the last call, so since any failure that made downloads
-            // wait: whichever call takes it, its download starts now.
-            self.transfers.read_asks();
-        }
-        for wanted in wanted {
-            if !self.transfers.downloads.contains(&wanted) {
-                self.transfers.downloads.push_back(wanted);
-            }
-        }
     }
 
     /// The answer to a transfer's request.
@@ -385,137 +431,27 @@ impl SyncHost {
         self.transfers.deadline = None;
         match job {
             Job::Download {
-                address,
-                length,
+                stream,
                 offset,
                 asked,
-                requests,
-            } => self.downloaded(db, (address, length, offset, asked, requests), answer, now),
+            } => self.downloaded(db, stream, (offset, asked), answer, now),
             Job::Upload {
                 address,
                 length,
                 step,
                 replaced,
                 requests,
-            } => self.uploaded(db, (address, length, replaced, requests), step, answer, now),
+            } => {
+                let upload = (address, length, replaced, requests);
+                let taken = self.uploaded(db, upload, step, answer, now);
+                if taken.is_err() {
+                    // The storage failed: not asked again at once, only to fail again.
+                    self.upload_waits(address, false, now);
+                }
+                taken
+            }
             Job::Drop { address, keys } => self.drop_answered(db, address, keys, &answer, now),
         }
-    }
-
-    /// A download's answer: bytes added, the stream found whole, or the download left.
-    fn downloaded(
-        &mut self,
-        db: &Database,
-        (address, length, offset, asked, requests): ([u8; 32], u64, u64, u64, u64),
-        answer: BlobAnswer,
-        now: u64,
-    ) -> Result<()> {
-        let (bytes, size) = match answer {
-            BlobAnswer::Part { bytes, size } => {
-                self.transfers.unreached = false;
-                (bytes, size)
-            }
-            BlobAnswer::Refused(ErrorCode::BlobNotFound) => {
-                self.transfers.unreached = false;
-                return self.not_downloaded(db, &address, length, Missing::NotFound);
-            }
-            BlobAnswer::Refused(_) => {
-                // The relay answered and refused: tried again later, from the bytes held.
-                self.transfers.unreached = false;
-                self.transfers.downloads.push_front((address, length));
-                self.transfers.downloads_at = Some(self.later(now));
-                return Ok(());
-            }
-            _ => {
-                // The network or the relay failed: tried again later, from the bytes held.
-                self.transfers.unreached = true;
-                self.transfers.downloads.push_front((address, length));
-                self.transfers.downloads_at = Some(self.later(now));
-                return Ok(());
-            }
-        };
-        // A blob of another size is not this attachment's stream: another attachment may
-        // name the address with that size, so the store is not blamed, and only this length
-        // counts as missing (`spec/sync.md` section 7.10).
-        if size != length {
-            return self.not_downloaded(db, &address, length, Missing::NotFound);
-        }
-        // Bounded: no byte past what was asked.
-        if bytes.is_empty() || bytes.len() as u64 > asked {
-            return self.not_downloaded(db, &address, length, Missing::WrongBytes);
-        }
-        match core::download_part(db, &address, offset, &bytes) {
-            Ok(Downloaded::Whole) => {
-                core::mark_missing(db, &address, length, false);
-                let attachments = shown(db, &address)?;
-                self.updates
-                    .push(HostUpdate::AttachmentDownloaded { attachments });
-                Ok(())
-            }
-            Ok(Downloaded::Mismatch) => {
-                self.not_downloaded(db, &address, length, Missing::WrongBytes)
-            }
-            Ok(Downloaded::More(held)) => {
-                let requests = requests + 1;
-                if requests > length / BYTES_PER_REQUEST + MORE_REQUESTS {
-                    // Too slow: left for later, from the bytes held.
-                    self.transfers.downloads.push_back((address, length));
-                    self.transfers.downloads_at = Some(self.later(now));
-                    return Ok(());
-                }
-                self.ask_part(address, length, held, requests, now);
-                Ok(())
-            }
-            // The content left use and its download was removed meanwhile.
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidValue) => {
-                core::download_drop(db, &address)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    /// A download that found the relay does not hold the stream, or holds wrong bytes: what
-    /// it held is dropped, and the content counts as missing until a read asks again. Wrong
-    /// bytes are never `tampered`: the store's fault does not make the attachment unreadable
-    /// for good.
-    fn not_downloaded(
-        &mut self,
-        db: &Database,
-        address: &[u8; 32],
-        length: u64,
-        why: Missing,
-    ) -> Result<()> {
-        core::download_drop(db, address)?;
-        core::mark_missing(db, address, length, true);
-        if matches!(why, Missing::WrongBytes) {
-            let attachments = shown(db, address)?;
-            self.transfers.notice(Notice::AttachmentNotDownloaded {
-                attachments,
-                reason: ErrorCode::AddressMismatch.name(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Asks for the next bytes of a download, from `offset`.
-    fn ask_part(&mut self, address: [u8; 32], length: u64, offset: u64, requests: u64, now: u64) {
-        let asked = (length - offset).min(MAX_PART_BYTES as u64);
-        let job = Job::Download {
-            address,
-            length,
-            offset,
-            asked,
-            requests,
-        };
-        self.transfer_request(
-            address,
-            Blob::GetPart {
-                offset,
-                length: asked,
-            },
-            job,
-            now,
-        );
     }
 
     /// An upload's answer: the next part sent, the stream found whole at the relay, or the
@@ -528,6 +464,7 @@ impl SyncHost {
         answer: BlobAnswer,
         now: u64,
     ) -> Result<()> {
+        let part_sent = matches!(step, Step::Put(_));
         let stored = match (step, answer) {
             (Step::Head, BlobAnswer::Length { stored, size }) if size == length => {
                 if stored > length {
@@ -540,8 +477,10 @@ impl SyncHost {
             // Another device started the blob with other bytes: deleted once, then sent
             // again.
             (Step::Head, BlobAnswer::Length { .. })
-            | (Step::Put, BlobAnswer::Refused(ErrorCode::Malformed | ErrorCode::AddressMismatch)) =>
-            {
+            | (
+                Step::Put(_),
+                BlobAnswer::Refused(ErrorCode::Malformed | ErrorCode::AddressMismatch),
+            ) => {
                 if replaced {
                     self.not_uploaded(db, &address, ErrorCode::AddressMismatch, now)?;
                     return Ok(());
@@ -551,9 +490,13 @@ impl SyncHost {
             }
             (Step::Head | Step::Delete, BlobAnswer::Refused(ErrorCode::BlobNotFound))
             | (Step::Delete, BlobAnswer::Done) => 0,
-            (Step::Put, BlobAnswer::Stored(stored)) if stored <= length => stored,
-            (Step::Put, BlobAnswer::Refused(code @ ErrorCode::TooLarge)) => {
+            (Step::Put(from), BlobAnswer::Stored(stored)) if stored > from && stored <= length => {
+                stored
+            }
+            (Step::Put(_), BlobAnswer::Refused(code @ ErrorCode::TooLarge)) => {
                 self.transfers.too_large.insert(address);
+                self.transfers.schedule.failed(Candidate::Upload);
+                self.transfers.retries.failed(address, None);
                 let attachments = shown(db, &address)?;
                 self.transfers.notice(Notice::AttachmentNotUploaded {
                     attachments,
@@ -561,7 +504,7 @@ impl SyncHost {
                 });
                 return Ok(());
             }
-            (Step::Put, BlobAnswer::Refused(code @ ErrorCode::QuotaExceeded))
+            (Step::Put(_), BlobAnswer::Refused(code @ ErrorCode::QuotaExceeded))
             | (Step::Delete, BlobAnswer::Refused(code)) => {
                 self.not_uploaded(db, &address, code, now)?;
                 return Ok(());
@@ -571,24 +514,33 @@ impl SyncHost {
                 return Ok(());
             }
             (_, answer) => {
-                self.upload_waits(address, answer == BlobAnswer::Failed, now);
+                let all = match answer {
+                    BlobAnswer::Refused(code) => downloading::of_the_relay(code),
+                    answer => answer == BlobAnswer::Failed,
+                };
+                self.upload_waits(address, all, now);
                 return Ok(());
             }
         };
         if stored == length {
-            self.transfers.upload_waits.remove(&address);
+            self.transfers.retries.over(&address);
             return core::uploaded(db, &address);
         }
-        // A relay that keeps storing nothing new is left for later.
+        // A relay that stores a few bytes at a time is left for later.
         let requests = requests + 1;
         if requests > length / BYTES_PER_REQUEST + MORE_REQUESTS {
             self.upload_waits(address, false, now);
             return Ok(());
         }
-        self.take_wanted(db);
-        if !self.transfers.downloads.is_empty() && self.transfers.downloads_at.is_none() {
-            // A read waits for a download: it goes first, and this upload goes on from what
-            // the relay holds once it is done, still counting its requests.
+        self.take_wanted(db)?;
+        let uploads = Able {
+            deletions: false,
+            uploads: true,
+        };
+        if part_sent && self.transfers.schedule.next(uploads) != Some(Candidate::Upload) {
+            // Another goes first, a read's download say, and this upload goes on from what the
+            // relay holds at its next turn, still counting its requests. Not before it sent a
+            // part: every turn gains some.
             self.transfers.yielded = Some((address, requests, replaced));
             return Ok(());
         }
@@ -609,17 +561,14 @@ impl SyncHost {
         Ok(())
     }
 
-    /// An upload that failed or was refused is tried again after `retryLater`, and the newer
-    /// ones go on meanwhile. When the relay could not be reached, every upload waits
-    /// `retryLater`, and this one twice as long, so that a newer one is tried first: one that
-    /// keeps failing alone does not hold the others back.
+    /// An upload that failed or was refused is tried again after `retryLater`, behind every
+    /// other. When the relay could not be reached, every upload waits as long.
     fn upload_waits(&mut self, address: [u8; 32], unreached: bool, now: u64) {
+        self.transfers.schedule.failed(Candidate::Upload);
         let at = self.later(now);
+        self.transfers.retries.failed(address, Some(at));
         if unreached {
             self.transfers.uploads_at = Some(at);
-            self.transfers.upload_waits.insert(address, self.later(at));
-        } else {
-            self.transfers.upload_waits.insert(address, at);
         }
     }
 
@@ -666,15 +615,12 @@ impl SyncHost {
     }
 
     /// Hands a transfer's request to the transport, as the transfer out. With no session to
-    /// carry it, a download waits for the next one; an upload is found again then.
+    /// carry it, a download stays in the queue; an upload is found again.
     fn transfer_request(&mut self, address: [u8; 32], blob: Blob, job: Job, now: u64) {
         let (Some(sync_id), Some(token)) = (
             self.sync_id,
             self.sync_id.and_then(|id| self.machine.session_token(&id)),
         ) else {
-            if let Job::Download { length, .. } = job {
-                self.transfers.downloads.push_front((address, length));
-            }
             return;
         };
         let id = self.next_blob;

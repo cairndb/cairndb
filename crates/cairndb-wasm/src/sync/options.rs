@@ -1,7 +1,7 @@
 //! The sync options (`spec/sync.md` section 16) from the package's object.
 
 use cairndb::Error;
-use cairndb::sync::SyncOptions;
+use cairndb::sync::{AttachmentDownload, AttachmentStore, SyncOptions};
 use cairndb_sync::protocol::{Backoff, When};
 use wasm_bindgen::prelude::*;
 
@@ -20,11 +20,8 @@ pub(super) fn options(value: &JsValue) -> Result<SyncOptions, Error> {
     }
     let number = |name: &str| -> Result<Option<u64>, Error> {
         let given = get(value, name);
-        if given.is_undefined() {
-            Ok(None)
-        } else {
-            whole(&given, &format!("`{name}`")).map(Some)
-        }
+        let given = (!given.is_undefined()).then_some(given);
+        given.map(|n| whole(&n, &format!("`{name}`"))).transpose()
     };
     let size = |name: &str| -> Result<Option<usize>, Error> {
         Ok(number(name)?.map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
@@ -82,6 +79,14 @@ pub(super) fn options(value: &JsValue) -> Result<SyncOptions, Error> {
     if let Some(n) = number("pairingLifetime")? {
         options.pairing_lifetime = n;
     }
+    if let Some(n) = number("transferTimeout")? {
+        options.transfer_timeout = n;
+    }
+    if let Some(n) = number("paddingMinimum")? {
+        options.padding_minimum = n;
+    }
+    options.attachment_store = store(&get(value, "attachmentStore"))?;
+    options.attachment_download = download(&get(value, "attachmentDownload"))?;
     for (name, backoff) in [
         ("reconnect", &mut options.reconnect),
         ("joinRetry", &mut options.join_retry),
@@ -101,4 +106,31 @@ pub(super) fn options(value: &JsValue) -> Result<SyncOptions, Error> {
         ))
     })?;
     Ok(options)
+}
+
+/// `attachmentStore`: `"sync"` (also when left out) or `"none"`.
+fn store(given: &JsValue) -> Result<AttachmentStore, Error> {
+    match given.as_string().as_deref() {
+        Some("sync") => Ok(AttachmentStore::Sync),
+        Some("none") => Ok(AttachmentStore::None),
+        _ if given.is_undefined() => Ok(AttachmentStore::Sync),
+        _ => Err(invalid("`attachmentStore` must be \"sync\" or \"none\"")),
+    }
+}
+
+/// `attachmentDownload`: `"onDemand"` (also when left out), `"all"` or `{ upTo: bytes }`.
+fn download(given: &JsValue) -> Result<AttachmentDownload, Error> {
+    match given.as_string().as_deref() {
+        Some("onDemand") => return Ok(AttachmentDownload::OnDemand),
+        Some("all") => return Ok(AttachmentDownload::All),
+        _ if given.is_undefined() => return Ok(AttachmentDownload::OnDemand),
+        _ => {}
+    }
+    let up_to = get(given, "upTo");
+    if up_to.is_undefined() {
+        return Err(invalid(
+            "`attachmentDownload` must be \"onDemand\", \"all\" or { upTo: bytes }",
+        ));
+    }
+    whole(&up_to, "`attachmentDownload.upTo`").map(AttachmentDownload::UpTo)
 }

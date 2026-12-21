@@ -27,6 +27,12 @@ pub(crate) fn left_use(
     came: &BTreeSet<[u8; 32]>,
     local_only: bool,
 ) -> Result<()> {
+    #[cfg(feature = "attachments")]
+    for address in came {
+        if db.content_state(address)?.is_none_or(|held| !held.whole()) {
+            db.transfers.borrow_mut().named = true;
+        }
+    }
     for address in came {
         db.conn
             .prepare_cached("DELETE FROM cairn_unused WHERE address = ?1")?

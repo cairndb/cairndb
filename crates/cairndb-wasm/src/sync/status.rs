@@ -1,11 +1,11 @@
 //! The host's status, notices and updates as the JSON the package reads.
 
 use cairndb::sync::{HostUpdate, Notice, PairingError, PairingUpdate, State, Status};
-use cairndb_sync::protocol::{ErrorCode, QuarantineReason};
+use cairndb_sync::protocol::{AttachmentRef, ErrorCode, QuarantineReason};
 use serde_json::{Value as JsonValue, json};
 use wasm_bindgen::prelude::*;
 
-use super::transport::hex;
+use crate::convert::hex;
 use crate::errors::JsResult;
 
 pub(super) fn to_js(value: &JsonValue) -> JsResult<JsValue> {
@@ -33,6 +33,10 @@ pub(super) fn status_json(status: &Status) -> JsonValue {
         "pendingUp": status.pending_up,
         "pendingDown": status.pending_down,
         "pendingEntries": status.pending_entries,
+        "pendingAttachments": {
+            "streams": status.pending_attachments.streams,
+            "bytes": status.pending_attachments.bytes,
+        },
         "identityNeeded": status.identity_needed,
         "leaving": status.leaving,
         "snapshot": status.snapshot.map(|id| hex(&id)),
@@ -110,8 +114,32 @@ fn notice_json(notice: &Notice) -> JsonValue {
         } => json!({
             "kind": "snapshotNotTaken", "snapshot": hex(snapshot_id), "reason": reason,
         }),
+        Notice::AttachmentNotUploaded {
+            attachments,
+            reason,
+        } => json!({
+            "kind": "attachmentNotUploaded",
+            "attachments": attachments_json(attachments),
+            "reason": reason,
+        }),
+        Notice::AttachmentNotDownloaded {
+            attachments,
+            reason,
+        } => json!({
+            "kind": "attachmentNotDownloaded",
+            "attachments": attachments_json(attachments),
+            "reason": reason,
+        }),
         _ => json!({ "kind": "unknown" }),
     }
+}
+
+/// Attachments by name, for the app to find them.
+fn attachments_json(attachments: &[AttachmentRef]) -> JsonValue {
+    attachments
+        .iter()
+        .map(|a| json!({ "collection": a.collection, "key": a.key, "id": a.id }))
+        .collect()
 }
 
 fn pairing_error_json(error: PairingError) -> JsonValue {
@@ -149,6 +177,9 @@ pub(super) fn update_json(update: &HostUpdate) -> JsonValue {
             value["pairing"] = pairing.0.into();
             value
         }
+        HostUpdate::AttachmentDownloaded { attachments, .. } => json!({
+            "type": "attachmentDownloaded", "attachments": attachments_json(attachments),
+        }),
         HostUpdate::IdentityNeeded => json!({ "type": "identityNeeded" }),
         HostUpdate::JoinFailed(error) => {
             json!({ "type": "joinFailed", "error": pairing_error_json(*error) })

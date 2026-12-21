@@ -10,12 +10,13 @@ use js_sys::{Array, Object};
 use serde_json::Value as JsonValue;
 use wasm_bindgen::prelude::*;
 
+use crate::attachments::Handles;
 use crate::convert::{
     device_from_hex, device_hex, get, json_to_js, object_from_js, record_to_js, records_to_js, set,
     value_from_js,
 };
 use crate::convert::{float, string, whole};
-use crate::database::{DatabasePlatform, WasmDatabase};
+use crate::database::{DatabasePlatform, WasmDatabase, closed};
 use crate::errors::{JsResult, invalid, invalid_query, js};
 
 /// Reads a query from JSON, continuing after the opaque `cursor` if one is given.
@@ -90,9 +91,14 @@ pub(crate) fn keys_of(op: &JsValue) -> Result<Vec<String>, Error> {
         .collect()
 }
 
-/// Runs one write of a transaction. Its result is the key of an insert or upsert, a list of
-/// item results for a bulk write, else `null`.
-pub(crate) fn run_op(tx: &mut cairndb::Transaction<'_>, op: &JsValue) -> Result<JsonValue, Error> {
+/// Runs one write of a transaction. Its result is the key of an insert or upsert, the id of an
+/// attachment put, a list of item results for a bulk write, else `null`. The attachments it puts
+/// are those `handles` holds prepared.
+pub(crate) fn run_op(
+    tx: &mut cairndb::Transaction<'_>,
+    op: &JsValue,
+    handles: &Handles,
+) -> Result<JsonValue, Error> {
     let kind = string(op, "op")?;
     let collection = string(op, "collection")?;
     let key = || string(op, "key");
@@ -100,6 +106,17 @@ pub(crate) fn run_op(tx: &mut cairndb::Transaction<'_>, op: &JsValue) -> Result<
     let value = |name: &str| value_from_js(&get(op, name));
     let none = |()| JsonValue::Null;
     match kind.as_str() {
+        "insert" if !get(op, "attachments").is_undefined() => handles
+            .insert(
+                tx,
+                &collection,
+                &object_from_js(&get(op, "values"))?,
+                &get(op, "attachments"),
+            )
+            .map(key_json),
+        "putAttachment" | "removeAttachment" | "resolveAttachment" => {
+            handles.run_op(tx, &kind, &collection, op)
+        }
         "insert" => tx
             .insert(&collection, &object_from_js(&get(op, "values"))?)
             .map(key_json),
@@ -198,12 +215,13 @@ impl WasmDatabase {
             DatabasePlatform::Test(_) => None,
         };
         let request = request.map(str::to_owned);
-        let db = self.db_mut()?;
+        let db = self.inner.as_mut().ok_or_else(closed)?;
+        let handles = &self.attachments;
         let outcome = crate::convert::with_shared_budget(|| {
             db.write(|tx| {
                 let mut results = Vec::with_capacity(ops.len());
                 for (i, op) in ops.iter().enumerate() {
-                    let result = run_op(tx, op).map_err(|e| {
+                    let result = run_op(tx, op, handles).map_err(|e| {
                         Error::new(e.kind(), format!("write {}: {}", i + 1, e.message()))
                     })?;
                     results.push(result);
@@ -216,6 +234,9 @@ impl WasmDatabase {
                 Ok(results)
             })
         });
+        if outcome.is_ok() {
+            self.attachments.forget_put(&ops);
+        }
         if let DatabasePlatform::Web(platform) = &self.platform
             && let Some((request, result)) = platform.take_pending()
             && outcome.is_ok()
@@ -233,10 +254,12 @@ impl WasmDatabase {
 #[wasm_bindgen(js_class = Db)]
 impl WasmDatabase {
     /// Runs a list of writes in one transaction: all are stored, or none. Each write is
-    /// `{ op, collection, key?, values?, field?, value?, amount?, keep?, records?, keys? }`, with
+    /// `{ op, collection, key?, values?, field?, value?, amount?, keep?, records?, keys?, attachments?, id?, attachment? }`, with
     /// `op` one of `insert`, `upsert`, `update`, `delete`, `add`, `setAdd`, `setRemove`,
     /// `resolve`, `resolveDelete`, `restore` (with `write: { device, number }`), `bulkInsert`,
-    /// `bulkUpsert`, `bulkDelete`.
+    /// `bulkUpsert`, `bulkDelete`, and in the encryption build `putAttachment`,
+    /// `removeAttachment` and `resolveAttachment` (`spec/data-model.md` section 4.1), whose
+    /// attachments are named by the handles they were prepared under.
     /// Returns, for each write, the key of an insert or upsert, for a bulk write a list of
     /// `{ key }` or `{ error }` per item (`spec/data-model.md` section 11), else `null`.
     ///

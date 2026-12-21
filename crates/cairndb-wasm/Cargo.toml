@@ -12,10 +12,12 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# Encryption at rest (`spec/encryption.md` section 5) and sync (`spec/sync.md`): the package's
-# second wasm build, which an app loads only when it imports `cairndb/encryption` or
-# `cairndb/sync`. The default build holds no cryptography.
+# Encryption at rest (`spec/encryption.md` section 5), sync (`spec/sync.md`) and attachments
+# (`spec/data-model.md` section 4.1): the package's second wasm build, which an app loads only when
+# it imports `cairndb/encryption`, `cairndb/sync` or `cairndb/attachments`. The default build
+# holds no cryptography.
 encryption = [
+    "cairndb/attachments",
     "cairndb/encryption",
     "cairndb/sync",
     "dep:cairndb-crypto",

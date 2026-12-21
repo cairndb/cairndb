@@ -46,8 +46,8 @@ use cairndb_core::attachments::{self as core, AttachmentManifest, ContentId};
 pub use cairndb_core::attachments::{
     AttachmentConflict, AttachmentInfo, AttachmentVersion, MAX_ATTACHMENT_SIZE,
 };
-pub use prepare::PrepareOptions;
-pub use read::AttachmentReader;
+pub use prepare::{AttachmentPreparer, PrepareOptions};
+pub use read::{AttachmentChunks, AttachmentReader, ReadTry};
 
 use crate::{Database, Error, ErrorKind, Result, Value, WriteId};
 
@@ -124,7 +124,7 @@ pub enum Unavailable {
     /// it was lost), or bytes of it are missing from the device store.
     NotFound,
     /// The content is not on this device, and the database has no remote store: it does not
-    /// sync.
+    /// sync, or the sync option `attachmentStore` is `none`.
     NoStore,
     /// The content does not fit the attachment (`spec/encryption.md` section 10).
     Tampered,
@@ -212,6 +212,21 @@ pub trait Attachments: sealed::Sealed {
         options: PrepareOptions,
     ) -> Result<PreparedAttachment>;
 
+    /// Starts preparing `size` bytes for `collection`, for content that arrives in pieces: the
+    /// app gives them to the [`AttachmentPreparer`]. Otherwise as
+    /// [`Attachments::prepare_attachment_with`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Attachments::prepare_attachment_with`], without the content's errors.
+    fn begin_attachment(
+        &self,
+        collection: &str,
+        media_type: &str,
+        size: u64,
+        options: PrepareOptions,
+    ) -> Result<AttachmentPreparer>;
+
     /// Removes prepared content that no committed write put. Content a committed write put is
     /// left as it is.
     ///
@@ -263,9 +278,26 @@ pub trait Attachments: sealed::Sealed {
         id: &str,
     ) -> Result<AttachmentReader<'_>>;
 
+    /// As [`Attachments::read_attachment`], giving the content chunk by chunk without holding
+    /// the database between them. `read_try` is [`ReadTry::Only`], or says which try this is of a
+    /// read that waits for its content.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attachments::read_attachment`].
+    fn open_attachment(
+        &self,
+        collection: &str,
+        key: &str,
+        id: &str,
+        read_try: ReadTry,
+    ) -> Result<AttachmentChunks>;
+
     /// Removes the device's copy of the content of the attachment a record shows under `id`
-    /// if the remote store is known to hold it. It does nothing to other content, so the only
-    /// copy is never released. Returns whether it removed any content.
+    /// if the remote store said it holds it whole, when it was uploaded or downloaded. It does
+    /// nothing to other content. The store is not asked again: content it lost since is lost.
+    /// With the sync option `attachmentDownload`, the content may be downloaded again without a
+    /// read. Returns whether it removed any content.
     ///
     /// # Errors
     ///
@@ -353,6 +385,16 @@ impl Attachments for Database {
         prepare::prepare(self, collection, media_type, size, content, options)
     }
 
+    fn begin_attachment(
+        &self,
+        collection: &str,
+        media_type: &str,
+        size: u64,
+        options: PrepareOptions,
+    ) -> Result<AttachmentPreparer> {
+        AttachmentPreparer::begin(self, collection, media_type, size, options)
+    }
+
     fn discard_attachment(&self, attachment: PreparedAttachment) -> Result<()> {
         core::discard(self, attachment.content, Some(&attachment.manifest.address))
     }
@@ -383,8 +425,19 @@ impl Attachments for Database {
         key: &str,
         id: &str,
     ) -> Result<AttachmentReader<'_>> {
+        let chunks = self.open_attachment(collection, key, id, ReadTry::Only)?;
+        Ok(AttachmentReader::new(self, chunks))
+    }
+
+    fn open_attachment(
+        &self,
+        collection: &str,
+        key: &str,
+        id: &str,
+        read_try: ReadTry,
+    ) -> Result<AttachmentChunks> {
         let manifests = core::manifests(self, collection, key, id)?;
-        AttachmentReader::open(self, manifests)
+        AttachmentChunks::open(self, manifests, read_try)
     }
 
     fn release_attachment(&self, collection: &str, key: &str, id: &str) -> Result<bool> {
@@ -396,10 +449,10 @@ impl Attachments for Database {
     }
 }
 
-/// Where content the device does not hold is: `noStore` in a database that does not sync,
+/// Where content the device does not hold is: `noStore` in a database with no remote store,
 /// `notFound` once a download found the remote store does not hold it, `remote` otherwise.
 pub(super) fn not_held(db: &Database, manifest: &AttachmentManifest) -> Result<ContentState> {
-    Ok(if !core::syncs(db)? {
+    Ok(if !core::has_store(db)? {
         ContentState::Unavailable(Unavailable::NoStore)
     } else if core::is_missing(db, &manifest.address, manifest.length) {
         ContentState::Unavailable(Unavailable::NotFound)

@@ -67,6 +67,31 @@ export interface SyncTuning {
   retryLater?: number;
   /** Milliseconds a pairing lasts, from 60,000 to 600,000. Default 600,000. */
   pairingLifetime?: number;
+  /**
+   * Milliseconds a request that moves up to 1 MiB of a file waits for its answer before it is
+   * tried again later, from 10,000 to 24 hours. Default 300,000: a link slower than about
+   * 4 KB/s needs more. The copy of the database that a joining device downloads gets this
+   * long for each MiB of a request too. A request ends a tenth earlier, to report its failure
+   * in time.
+   */
+  transferTimeout?: number;
+  /**
+   * When the content of attachments is downloaded without a read: `"onDemand"` (the default)
+   * never, `"all"` always, `{ upTo: bytes }` for files of at most that size. It downloads what
+   * the other devices put, however large, so `"all"` needs the storage for it.
+   */
+  attachmentDownload?: "onDemand" | "all" | { upTo: number };
+  /**
+   * Where the content of attachments goes: `"sync"` (the default) to the relay, encrypted, or
+   * `"none"` nowhere: it stays on the device that put it, and other devices show the attachment
+   * as `unavailable` (`noStore`). Every device of a database gives the same.
+   */
+  attachmentStore?: "sync" | "none";
+  /**
+   * The smallest size, in bytes, that what is sent is padded to: a power of two from 4,096 to
+   * 1,048,576. Default 4,096. A larger one hides more about the sizes of writes and files.
+   */
+  paddingMinimum?: number;
 }
 
 /** What {@link sync} takes. */
@@ -109,6 +134,10 @@ const TUNING = [
   "joinRetry",
   "retryLater",
   "pairingLifetime",
+  "transferTimeout",
+  "attachmentDownload",
+  "attachmentStore",
+  "paddingMinimum",
 ] as const;
 
 /**

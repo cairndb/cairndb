@@ -50,7 +50,8 @@ export const hints: Record<ErrorCode, string> = {
   notFound: "Check the key: the record may have been deleted, on this device or another.",
   counterOverflow:
     "Keep each device's total of the counter within 64 bits, for example with a smaller scale.",
-  notSupported: "Use a string field until collaborative text is offered.",
+  notSupported:
+    "Give `createDatabase` the add-on the message names, or leave out of the schema what this version does not offer.",
   storage:
     "Check that the database file can be read and written and is not damaged; the message says what failed.",
   noConflict: "Read the record's conflicts again: another write may have resolved this one.",

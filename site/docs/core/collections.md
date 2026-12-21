@@ -73,7 +73,7 @@ A deleted record is gone from reads and queries. CairnDB keeps a small marker of
 
 | Method | What it does |
 |---|---|
-| `insert(record)` | Stores a new record; returns its key. |
+| `insert(record, { attachments }?)` | Stores a new record, with [files](../attachments.md#put-files-in-a-transaction) if given; returns its key. |
 | `get(key)` | The record, or `undefined`. |
 | `update(key, fields)` | Changes the fields given. |
 | `upsert(record)` | Inserts, or changes the fields given if the key exists; returns the key. |
@@ -84,6 +84,7 @@ A deleted record is gone from reads and queries. CairnDB keeps a small marker of
 | `find(query)`, `findOne(query)`, `count(query)` | Queries. See [Queries](queries.md). |
 | `resolve(key, field, value)`, `resolveDelete(key, keep)`, `conflicts(key)` | Conflicts. See [Conflicts](conflicts.md). |
 | `history(key)` | The record's changes. See [Records](records.md#read-a-records-history). |
+| `putAttachment`, `readAttachment`, `attachments`, `removeAttachment` and others | Files kept with records. See [Attachments](../attachments.md). |
 | `restore(key, field, write)` | Sets a field back to the value a write in its history gave it. See [Records](records.md#restore-an-old-value). |
 
 ## Limits

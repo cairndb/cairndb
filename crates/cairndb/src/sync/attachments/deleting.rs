@@ -9,6 +9,7 @@ use cairndb_core::{Database, Result};
 use cairndb_sync::device_list::Fingerprint;
 use cairndb_sync::protocol::ErrorCode;
 
+use super::schedule::Candidate;
 use super::{Job, Transfers};
 use crate::sync::host::SyncHost;
 use crate::sync::transport::{Blob, BlobAnswer};
@@ -37,31 +38,32 @@ impl Transfers {
         if quarantined {
             // Content a quarantined transaction may name again: none is deleted.
             self.drops.clear();
+            self.drops_failed.clear();
         }
     }
 }
 
 impl SyncHost {
     /// Starts the deletion of the next dropped content, looked for again once stability moved
-    /// or the keys changed; returns whether a request went out. The relay marks content with
+    /// or the keys changed, if there is one. The relay marks content with
     /// the keys the session logged in with, and the device records them: nothing is deleted
     /// while a change of keys is under way, nor until the session is one the current keys
     /// logged in, so that a mark is never recorded under keys other than the relay's.
-    pub(super) fn next_drop(&mut self, db: &Database, now: u64) -> Result<bool> {
+    pub(super) fn next_drop(&mut self, db: &Database, now: u64) -> Result<()> {
         let Some(keys) = self.keys else {
-            return Ok(false);
+            return Ok(());
         };
         if self.transfers.drops_at.is_some()
             || self.previous.is_some()
             || self.state.new_keys_needed.is_some()
         {
-            return Ok(false);
+            return Ok(());
         }
         let signer = self
             .sync_id
             .and_then(|sync_id| self.machine.session_signer(&sync_id));
         if signer != Some(keys) {
-            return Ok(false);
+            return Ok(());
         }
         if self.transfers.drops_keys != Some(keys) {
             // New keys: content marked under the old ones is asked again, since their marks
@@ -69,6 +71,7 @@ impl SyncHost {
             self.transfers.drops_keys = Some(keys);
             self.transfers.drops_due = true;
             self.transfers.drops.clear();
+            self.transfers.drops_failed.clear();
         }
         // A look under way goes on to its end, so that every row is read however often
         // stability moves; one that is due starts from the first row after it.
@@ -90,23 +93,35 @@ impl SyncHost {
             };
             let page = core::dropped(db, stable, &keys, after.as_ref(), DROPS_SCAN)?;
             self.transfers.drops_scan = page.next.map(Scan::After);
-            self.transfers.drops.extend(page.found);
+            let failed = &self.transfers.drops_failed;
+            let found = page.found.into_iter().filter(|a| !failed.contains(a));
+            self.transfers.drops.extend(found);
+        }
+        // Those that failed come once the look has ended and no other is left.
+        if self.transfers.drops.is_empty() && self.transfers.drops_scan.is_none() {
+            std::mem::swap(&mut self.transfers.drops, &mut self.transfers.drops_failed);
         }
         // Each is checked again just before its request: a write or a quarantine since it was
         // found keeps it.
         let address = loop {
             if self.transfers.stable.is_none() {
                 self.transfers.drops.clear();
+                self.transfers.drops_failed.clear();
             }
             let Some(address) = self.transfers.drops.pop_front() else {
-                return Ok(false);
+                return Ok(());
             };
-            if core::still_dropped(db, &address)? {
+            if !core::still_dropped(db, &address)? {
+                continue;
+            }
+            if core::has_store(db)? {
                 break address;
             }
+            // `attachmentStore` is `none`: only the device's copy is there to delete.
+            core::deleted(db, &address)?;
         };
         self.transfer_request(address, Blob::Delete, Job::Drop { address, keys }, now);
-        Ok(self.transfers.current.is_some())
+        Ok(())
     }
 
     /// A deletion's answer: deleted (204), already gone (404) or kept as snapshot content (409)
@@ -135,14 +150,21 @@ impl SyncHost {
             BlobAnswer::Refused(ErrorCode::DeviceRemoved) => {
                 // A removed device deletes nothing more; the content stays on it.
                 self.transfers.drops.clear();
+                self.transfers.drops_failed.clear();
                 self.transfers.drops_scan = None;
                 self.transfers.stable = None;
             }
             _ => {
-                self.transfers.drops.push_front(address);
-                self.transfers.drops_at = Some(self.later(now));
+                self.drop_waits(address, now);
             }
         }
         Ok(())
+    }
+
+    /// A deletion failed: it goes behind the others, and all wait `retryLater`.
+    pub(super) fn drop_waits(&mut self, address: [u8; 32], now: u64) {
+        self.transfers.schedule.failed(Candidate::Deletion);
+        self.transfers.drops_failed.push_back(address);
+        self.transfers.drops_at = Some(self.later(now));
     }
 }

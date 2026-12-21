@@ -322,6 +322,7 @@ fn equal_versions_keep_their_content_while_one_is_shown() {
 #[test]
 fn releasing_removes_only_content_the_remote_store_holds() {
     let mut db = open(b'A', false);
+    set_syncs(&db);
     db.insert("notes", &note("n1")).unwrap();
     let (_, a) = prepare(&db, 1, "one");
     put(&mut db, "n1", "a", &a);
@@ -531,7 +532,7 @@ fn a_download_is_whole_only_once_its_bytes_match_its_address() {
     assert_eq!(api::download_begin(&b, &m.address, m.length).unwrap(), 0);
     let (first, rest) = stream.split_at(1_000);
     assert_eq!(
-        api::download_part(&b, &m.address, 0, first).unwrap(),
+        api::download_part(&b, &m.address, m.length, 0, first).unwrap(),
         api::Downloaded::More(1_000)
     );
     let held = api::content(&b, &m.address).unwrap().unwrap();
@@ -544,14 +545,14 @@ fn a_download_is_whole_only_once_its_bytes_match_its_address() {
     // Bytes that do not start where the held ones end, or go past the length, are refused.
     for (offset, bytes) in [(0, rest), (1_001, &rest[1..]), (1_000, &stream[..])] {
         assert_eq!(
-            api::download_part(&b, &m.address, offset, bytes)
+            api::download_part(&b, &m.address, m.length, offset, bytes)
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidValue
         );
     }
     assert_eq!(
-        api::download_part(&b, &m.address, 1_000, rest).unwrap(),
+        api::download_part(&b, &m.address, m.length, 1_000, rest).unwrap(),
         api::Downloaded::Whole
     );
     assert!(api::content(&b, &m.address).unwrap().unwrap().whole());
@@ -569,7 +570,7 @@ fn a_download_of_wrong_bytes_is_never_whole_and_leaves_nothing() {
     stream[last] ^= 1;
     api::download_begin(&b, &m.address, m.length).unwrap();
     assert_eq!(
-        api::download_part(&b, &m.address, 0, &stream).unwrap(),
+        api::download_part(&b, &m.address, m.length, 0, &stream).unwrap(),
         api::Downloaded::Mismatch
     );
     assert!(api::content(&b, &m.address).unwrap().is_none());
@@ -583,51 +584,60 @@ fn a_download_of_wrong_bytes_is_never_whole_and_leaves_nothing() {
         api::download_begin(&b, &[9; 32], 4_096).unwrap_err().kind(),
         ErrorKind::NotFound
     );
-    api::download_drop(&b, &m.address).unwrap();
+    api::download_drop(&b, &m.address, m.length).unwrap();
     assert!(api::content(&b, &m.address).unwrap().is_none());
 }
 
 #[test]
-fn a_download_at_another_length_is_begun_again_until_a_checked_stream_is_held() {
+fn the_bytes_of_a_download_go_only_once_the_store_gave_another_length() {
     let (b, stream, m) = received(6);
     let (first, rest) = stream.split_at(1_000);
-    // Another attachment names the address with another length: its unchecked download,
-    // parts and all, is dropped and begun again at the length asked, in either order.
-    for (before, after) in [(m.length + 16, m.length), (m.length, m.length + 16)] {
-        api::download_begin(&b, &m.address, before).unwrap();
-        api::download_part(&b, &m.address, 0, first).unwrap();
-        assert!(!api::content(&b, &m.address).unwrap().unwrap().checked());
-        assert_eq!(api::download_begin(&b, &m.address, after).unwrap(), 0);
-        assert_eq!(api::content(&b, &m.address).unwrap().unwrap().length, after);
-        let parts: i64 = b
-            .conn
-            .query_row("SELECT COUNT(*) FROM cairn_content_parts", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(parts, 0);
-    }
+    let false_length = m.length + 16;
+    let held = || api::content(&b, &m.address).unwrap().unwrap();
+    // Another attachment names the address with a false length: asking for it, and hearing that
+    // the store has no such stream, takes nothing of the download at the right one.
     api::download_begin(&b, &m.address, m.length).unwrap();
-    api::download_part(&b, &m.address, 0, first).unwrap();
+    api::download_part(&b, &m.address, m.length, 0, first).unwrap();
+    assert_eq!(
+        api::download_begin(&b, &m.address, false_length).unwrap(),
+        0
+    );
+    api::download_drop(&b, &m.address, false_length).unwrap();
+    assert_eq!((held().length, held().stored), (m.length, 1_000));
+    // A later part of the other length does not follow the bytes held.
+    let later = api::download_part(&b, &m.address, false_length, 1_000, rest);
+    assert_eq!(later.unwrap_err().kind(), ErrorKind::InvalidValue);
+    // The store gives the first part at the other length: it replaces what was held.
+    api::download_part(&b, &m.address, false_length, 0, &first[..500]).unwrap();
+    assert_eq!((held().length, held().stored), (false_length, 500));
+    assert!(!held().checked());
+    // And back.
+    assert_eq!(api::download_begin(&b, &m.address, m.length).unwrap(), 0);
+    api::download_part(&b, &m.address, m.length, 0, first).unwrap();
     assert_eq!(
         api::download_begin(&b, &m.address, m.length).unwrap(),
         1_000
     );
     assert_eq!(
-        api::download_part(&b, &m.address, 1_000, rest).unwrap(),
+        api::download_part(&b, &m.address, m.length, 1_000, rest).unwrap(),
         api::Downloaded::Whole
     );
     // A checked stream is kept: an attachment at another length does not replace it.
     assert_eq!(
-        api::download_begin(&b, &m.address, m.length + 16)
+        api::download_begin(&b, &m.address, false_length)
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidValue
     );
-    assert!(api::content(&b, &m.address).unwrap().unwrap().whole());
+    let part = api::download_part(&b, &m.address, false_length, 0, first);
+    assert_eq!(part.unwrap_err().kind(), ErrorKind::InvalidValue);
+    assert!(held().whole());
 }
 
 #[test]
 fn only_own_content_that_syncs_and_is_not_uploaded_is_to_upload() {
     let mut db = open(b'A', false);
+    set_syncs(&db);
     db.insert("notes", &note("n1")).unwrap();
     let (_, first) = prepare(&db, 1, "one");
     let (_, second) = prepare(&db, 2, "two");
@@ -659,6 +669,7 @@ fn only_own_content_that_syncs_and_is_not_uploaded_is_to_upload() {
 #[test]
 fn a_released_stream_downloaded_again_is_read_only_once_whole() {
     let mut db = open(b'A', false);
+    set_syncs(&db);
     db.insert("notes", &note("n1")).unwrap();
     let (_, m) = prepare(&db, 4, "four");
     put(&mut db, "n1", "a", &m);
@@ -666,13 +677,13 @@ fn a_released_stream_downloaded_again_is_read_only_once_whole() {
     assert!(api::release(&db, &m.address).unwrap());
     let stream = vec![4; usize::try_from(m.length).unwrap()];
     assert_eq!(api::download_begin(&db, &m.address, m.length).unwrap(), 0);
-    api::download_part(&db, &m.address, 0, &stream[..100]).unwrap();
+    api::download_part(&db, &m.address, m.length, 0, &stream[..100]).unwrap();
     // Its own content, but not checked: nothing is read of it.
     let mut out = Vec::new();
     api::read(&db, &m.address, 0, &mut out).unwrap();
     assert_eq!(out.len(), 0);
     assert_eq!(
-        api::download_part(&db, &m.address, 100, &stream[100..]).unwrap(),
+        api::download_part(&db, &m.address, m.length, 100, &stream[100..]).unwrap(),
         api::Downloaded::Whole
     );
     api::read(&db, &m.address, 0, &mut out).unwrap();

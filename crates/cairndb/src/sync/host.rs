@@ -9,8 +9,8 @@ use cairndb_sync::SendError;
 use cairndb_sync::batch::OwnChain;
 use cairndb_sync::device_list::{DeviceId, Fingerprint, SyncId, device_id};
 use cairndb_sync::protocol::{
-    Action, Connection, DatabaseSync, Event, Failed, NewDatabase, PairingError, PairingId,
-    PairingUpdate, State, Status, SyncOptions, SyncState,
+    Action, AttachmentStore, Connection, DatabaseSync, Event, Failed, NewDatabase, PairingError,
+    PairingId, PairingUpdate, State, Status, SyncOptions, SyncState,
 };
 use zeroize::Zeroizing;
 
@@ -353,13 +353,22 @@ impl SyncHost {
         })
     }
 
-    /// Keeps in the database file what content prepared for it needs from now on, even
-    /// before a host is made in a later opening: this host's `paddingMinimum`
-    /// (`spec/encryption.md` section 11). Called once the database syncs: when it is created
-    /// or joined, and at each resume.
+    /// Keeps in the database file what its attachments need from now on, even before a host is
+    /// made in a later opening: this host's `paddingMinimum` (`spec/encryption.md` section 11),
+    /// and whether `attachmentStore` is `none` (`spec/sync.md` section 7.10). Called
+    /// once the database syncs: when it is created or joined, and at each resume.
     fn tell_core(&self, db: &mut Database) -> Result<()> {
         let value = self.padding_minimum.to_be_bytes();
-        db.write_sync(&[SyncChange::Meta(SyncMeta::PaddingMinimum, Some(&value))])
+        #[cfg(feature = "attachments")]
+        cairndb_core::attachments::forget_asked(db);
+        let store = match self.options.attachment_store {
+            AttachmentStore::None => Some(&b"none"[..]),
+            _ => None,
+        };
+        db.write_sync(&[
+            SyncChange::Meta(SyncMeta::PaddingMinimum, Some(&value)),
+            SyncChange::Meta(SyncMeta::AttachmentStore, store),
+        ])
     }
 
     /// The database's sync id, once it syncs.
@@ -438,6 +447,19 @@ impl SyncHost {
     /// After each call: new keys made when the core writes under an id the keys do not own,
     /// own transactions handed, and the join's state let go once joined.
     pub(super) fn after(&mut self, db: &mut Database, now: u64) -> Result<()> {
+        let done = self.after_steps(db, now);
+        // A step that failed may come before the transfers': they are tried again later.
+        #[cfg(feature = "attachments")]
+        if done.is_err() {
+            self.transfer_again(now);
+        }
+        done
+    }
+
+    fn after_steps(&mut self, db: &mut Database, now: u64) -> Result<()> {
+        // The wait after a failure is over even if there is no transfer to start yet.
+        #[cfg(feature = "attachments")]
+        self.transfers.no_failure();
         if self.sync_id.is_none() {
             return Ok(());
         }
@@ -449,6 +471,9 @@ impl SyncHost {
             record::keep_state(db, &self.state)?;
         }
         if joining {
+            // The records it has taken in show their attachments, which the app may read.
+            #[cfg(feature = "attachments")]
+            self.next_transfer(db, now)?;
             return Ok(());
         }
         self.forget_removed_keys()?;

@@ -9,8 +9,14 @@ use std::sync::Weak;
 /// The downloads reads asked for, and the content found missing.
 #[derive(Debug, Default)]
 pub(crate) struct Transfers {
-    /// The streams to download, by address, with their lengths.
-    pub wanted: BTreeMap<[u8; 32], u64>,
+    /// The streams to download, by address and length: two attachments may name one address
+    /// with two lengths.
+    pub wanted: BTreeSet<([u8; 32], u64)>,
+    /// The downloads asked for and not over: what a read that waits need not ask for again.
+    pub asked: BTreeSet<([u8; 32], u64)>,
+    /// The downloads asked for that this device could not store, with the error, until the
+    /// stream is asked for again.
+    pub failed: BTreeMap<([u8; 32], u64), crate::Error>,
     /// The streams, by address and length, a download found the remote store does not hold,
     /// holds at another size, or holds wrong.
     pub missing: BTreeSet<([u8; 32], u64)>,
@@ -21,4 +27,6 @@ pub(crate) struct Transfers {
     /// The addresses of attachments a read found tampered since the database opened, each
     /// once, not yet taken by sync to tell the app.
     pub tampered: Vec<[u8; 32]>,
+    /// Whether a write named content the device does not hold since sync last asked.
+    pub named: bool,
 }

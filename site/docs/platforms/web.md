@@ -23,7 +23,7 @@ Then open the database as in the [quickstart](../getting-started/quickstart.md).
 The package finds its Worker module and its WebAssembly file next to its own JavaScript. If your bundler puts them elsewhere, give their addresses:
 
 - `workerUrl` for the Worker module, `worker.js` in the package's `dist` folder. It loads the files beside it, so serve the whole `dist` folder at that place. It must be on your page's own origin: a browser does not start a Worker module from another site.
-- `wasmUrl` for the WebAssembly file, `dist/wasm/cairndb_wasm_bg.wasm`. It may come from a CDN that allows your origin to fetch it. With [encryption at rest](../encryption-at-rest.md#tell-cairndb-where-the-encryption-build-is), the encryption build's address goes to `encryption({ wasmUrl })` instead.
+- `wasmUrl` for the WebAssembly file, `dist/wasm/cairndb_wasm_bg.wasm`. It may come from a CDN that allows your origin to fetch it. With [encryption at rest](../encryption-at-rest.md#tell-cairndb-where-the-encryption-build-is), [sync](../sync.md) or [attachments](../attachments.md), the encryption build is used instead: its address goes to `encryption({ wasmUrl })`, or without encryption to `sync` or `attachments`.
 
 A relative address is read against the page's address. A Worker module that cannot be started or loaded, or a WebAssembly file that is missing, makes opening fail with [`storage`](../generated/errors.md#storage). Load these files only from your own site or a source you trust: they run with your page's access to its data.
 

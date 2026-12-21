@@ -109,6 +109,14 @@ export interface CollectionSchema {
    */
   readonly local?: boolean;
   /**
+   * Files kept with records (`spec/data-model.md` section 4.1): `true`, or settings. `maxSize`
+   * is the largest file a write puts, in bytes, from 1 to 4 GiB; default 64 MiB. `conflicts`
+   * says what two devices' changes of one attachment become; default as the collection's.
+   */
+  readonly attachments?:
+    | boolean
+    | { readonly maxSize?: number; readonly conflicts?: "keepBoth" | "lastWins" };
+  /**
    * How records of the version before become records of this version (`spec/migrations.md`).
    * Not in version 1, nor in a collection new in this version.
    */

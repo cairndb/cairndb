@@ -45,7 +45,8 @@ pub use message::{
     Value,
 };
 pub use options::{
-    Backoff, MIN_CATCH_UP_MEMORY, MIN_INTERVAL, MIN_REPORT_INTERVAL, SyncOptions, When,
+    AttachmentDownload, AttachmentStore, Backoff, MIN_CATCH_UP_MEMORY, MIN_INTERVAL,
+    MIN_REPORT_INTERVAL, SyncOptions, When,
 };
 pub use pairing::{CodeInput, CodeKind, PairingCode, PairingError, PairingId, PairingUpdate};
 pub use state::SyncState;

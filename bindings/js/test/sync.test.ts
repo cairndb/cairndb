@@ -1,19 +1,14 @@
 /**
  * Sync in Node (`db.sync`, `cairndb/sync`): two devices through the relay program on
- * localhost, and the option checks. The relay program is the workspace's `cairndb-relay`
- * binary, built by `cargo build -p cairndb-relay-server`; without it, the two-device tests are
- * skipped (unless `REQUIRE_RELAY` is set).
+ * localhost (`relay.ts`), and the option checks.
  */
 import assert from "node:assert/strict";
-import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { createServer } from "node:net";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { encryption } from "../src/encryption-node.ts";
 import { createDatabase, InvalidValueError } from "../src/node.ts";
 import { type PairingEvent, type SyncStatus, sync } from "../src/sync-setup.ts";
+import { relayMissing, startRelay, until } from "./relay.ts";
 import { tempDir } from "./temp-dir.ts";
 import { wasmMissing } from "./wasm-available.ts";
 
@@ -26,44 +21,8 @@ const notes = {
   },
 } as const;
 
-const RELAY = fileURLToPath(
-  new URL(
-    `../../../target/debug/cairndb-relay${process.platform === "win32" ? ".exe" : ""}`,
-    import.meta.url,
-  ),
-);
-
-function relayMissing(): string | false {
-  if (existsSync(RELAY)) return false;
-  if (process.env.REQUIRE_RELAY) throw new Error(`no relay program at ${RELAY}`);
-  return "no relay program (run `cargo build -p cairndb-relay-server`)";
-}
-
 const skip = wasmMissing();
-const noRelay = skip || relayMissing();
-
-/** A free port on localhost. */
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const port = (server.address() as { port: number }).port;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-/** Waits until `check` gives a value other than `undefined` or `false`. */
-async function until<T>(what: string, check: () => Promise<T | undefined | false>): Promise<T> {
-  const end = Date.now() + 30_000;
-  for (;;) {
-    const value = await check();
-    if (value !== undefined && value !== false) return value;
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-}
+const noRelay = relayMissing();
 
 describe("sync options", { skip }, () => {
   test("`relay` must be an origin", () => {
@@ -180,38 +139,15 @@ describe("sync options", { skip }, () => {
 });
 
 describe("two devices through the relay program", { skip: noRelay }, () => {
-  let relay: ChildProcess | undefined;
+  let relay: Awaited<ReturnType<typeof startRelay>> | undefined;
   let origin = "";
 
   before(async () => {
-    const port = await freePort();
-    origin = `http://127.0.0.1:${port}`;
-    relay = spawn(RELAY, [], {
-      env: {
-        ...process.env,
-        CAIRNDB_RELAY_LISTEN: `127.0.0.1:${port}`,
-        CAIRNDB_RELAY_ORIGIN: origin,
-        CAIRNDB_RELAY_ADMISSION: "open",
-        CAIRNDB_RELAY_STORE: join(tempDir(), "relay.sqlite3"),
-      },
-      stdio: "ignore",
-    });
-    await until("the relay to listen", async () => {
-      try {
-        return (await fetch(`${origin}/v1/health`)).ok;
-      } catch {
-        return false;
-      }
-    });
+    relay = await startRelay();
+    origin = relay.origin;
   });
 
-  after(async () => {
-    if (relay && relay.exitCode === null) {
-      const exited = new Promise((resolve) => relay?.once("exit", resolve));
-      relay.kill();
-      await exited;
-    }
-  });
+  after(() => relay?.stop());
 
   /** A device's database in a file, encrypted, with sync to the relay. */
   function device(name: string) {

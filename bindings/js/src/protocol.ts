@@ -4,14 +4,21 @@
  * in them survives structured cloning: `bigint`, `Uint8Array`, plain objects and arrays.
  */
 
-import type { EncryptionParts } from "./encryption-data.ts";
+import type { EncryptionBuild, EncryptionParts } from "./encryption-data.ts";
 import type { ErrorData } from "./errors.ts";
 import type { LogOptions } from "./log.ts";
 import type { OnExisting } from "./transfer.ts";
 
 /** One write of a transaction. */
 export type WriteOp =
-  | { op: "insert" | "upsert"; collection: string; values: object }
+  | {
+      op: "insert";
+      collection: string;
+      values: object;
+      /** Prepared attachments to put with the record: their handles, by attachment id. */
+      attachments?: Record<string, string> | undefined;
+    }
+  | { op: "upsert"; collection: string; values: object }
   | { op: "bulkInsert" | "bulkUpsert"; collection: string; records: object[] }
   | { op: "bulkDelete"; collection: string; keys: string[] }
   | { op: "update"; collection: string; key: string; values: object }
@@ -20,7 +27,24 @@ export type WriteOp =
   | { op: "setAdd" | "setRemove"; collection: string; key: string; field: string; value: unknown }
   | { op: "resolve"; collection: string; key: string; field: string; value: unknown }
   | { op: "resolveDelete"; collection: string; key: string; keep: boolean }
-  | { op: "restore"; collection: string; key: string; field: string; write: WriteId };
+  | { op: "restore"; collection: string; key: string; field: string; write: WriteId }
+  | {
+      op: "putAttachment";
+      collection: string;
+      key: string;
+      id?: string | undefined;
+      attachment: string;
+    }
+  | { op: "removeAttachment"; collection: string; key: string; id: string }
+  /** With the handle of a prepared attachment, a version's write, or neither to remove it. */
+  | {
+      op: "resolveAttachment";
+      collection: string;
+      key: string;
+      id: string;
+      attachment?: string | undefined;
+      write?: WriteId | undefined;
+    };
 
 /** The three reads (`spec/query.md` section 7). */
 export type ReadKind = "find" | "findOne" | "count";
@@ -100,7 +124,41 @@ export type Request =
   | { op: "keyFile" }
   /** A call of `db.sync`, run by the engine's sync driver (`sync-driver.ts`). */
   | { op: "sync"; call: SyncCall; args: unknown[] }
+  | AttachmentRequest
   | { op: "close" };
+
+/**
+ * The requests about attachments (`engine-attachments.ts`). What spans several of them is named
+ * by a handle the asking side makes: a string never used twice, in any tab.
+ */
+export type AttachmentRequest =
+  /** Content to prepare comes in pieces; `attachmentFinish` answers its type, size and hash. */
+  | {
+      op: "attachmentBegin";
+      handle: string;
+      collection: string;
+      type: string;
+      size: number;
+      paddingMinimum?: number | undefined;
+    }
+  | { op: "attachmentChunk"; handle: string; chunk: Uint8Array }
+  | { op: "attachmentFinish" | "attachmentDiscard"; handle: string }
+  | { op: "attachments" | "attachmentConflicts"; collection: string; key: string }
+  /** Opens content to read. Content not on the device is asked for from sync, and the read
+   * asks again with `again` until it is there (`ReadTry` in the facade). */
+  | ({ op: "attachmentOpen"; handle: string; again: boolean } & AttachmentName)
+  | { op: "attachmentNext"; handle: string; length: number }
+  | { op: "attachmentEnd"; handle: string }
+  | ({ op: "attachmentRelease" } & AttachmentName);
+
+/** An attachment of a record, by name. */
+export interface AttachmentName {
+  collection: string;
+  /** The record's key. */
+  key: string;
+  /** The attachment id. */
+  id: string;
+}
 
 /** The calls of `db.sync`, as they cross to the engine. */
 export type SyncCall =
@@ -251,6 +309,8 @@ export type EngineEvent =
   | ({ type: "syncStatus" } & Record<string, unknown>)
   /** A pairing's step (`spec/sync.md` section 9). */
   | ({ type: "pairing"; pairing: number; kind: string } & Record<string, unknown>)
+  /** Sync downloaded the content of these attachments. */
+  | { type: "attachmentDownloaded"; attachments: AttachmentName[] }
   | { type: "syncIdentityNeeded" }
   | { type: "syncJoinFailed"; error: { code: string; reason: string } }
   | { type: "syncStartFailed"; error: { code: string; message: string } }
@@ -359,6 +419,8 @@ export interface ConnectOptions extends PlaceOptions {
   encryption?: EncryptionParts | undefined;
   /** Sync, from `cairndb/sync`. */
   sync?: SyncWire | undefined;
+  /** Attachments, from `cairndb/attachments`: the build that holds them. */
+  attachments?: { build: EncryptionBuild } | undefined;
   /**
    * Where the engine runs: `"worker"`, in a Worker of its own (in Node, a worker thread), or
    * `"main"`, in the app's own thread. Each platform has its default.

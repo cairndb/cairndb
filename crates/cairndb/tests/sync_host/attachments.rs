@@ -2,7 +2,7 @@
 
 use super::*;
 
-use cairndb::attachments::{AttachmentWrites, Attachments, ContentState, Unavailable};
+use cairndb::attachments::{AttachmentWrites, Attachments, ContentState, ReadTry, Unavailable};
 use cairndb::sync::AttachmentRef;
 
 /// The photo of record `k1`, as a host's update names it.
@@ -646,4 +646,103 @@ fn refusals_for_one_reason_make_one_notice() {
             .iter()
             .any(|n| matches!(n, Notice::AttachmentNotUploaded { .. }))
     );
+}
+
+/// Device `at` makes a try of a read of the photo of `k1` that waits: `None` once its content
+/// can be read, or the error's message.
+fn waiting(world: &mut World, at: usize, read_try: ReadTry) -> Option<String> {
+    let db = world.devices[at].db();
+    db.open_attachment("items", "k1", "photo", read_try)
+        .err()
+        .map(|e| e.to_string())
+}
+
+/// A read that waits for a photo another device replaces meanwhile gets the new one: its next
+/// try asks for what the record shows then. So does one whose host was made again.
+#[test]
+fn a_waiting_read_asks_again_when_what_it_asked_for_is_gone() {
+    let (mut world, a, b) = two_devices();
+    world.put_photo(a, "k1", &content(60, 3_000));
+    world.settle();
+    let first = waiting(&mut world, b, ReadTry::First).unwrap();
+    assert!(first.contains("downloading"), "{first}");
+    // The request is never answered, and B learns that the photo was replaced.
+    world.transfer_unanswered(b);
+    world.put_photo(a, "k1", &content(61, 3_000));
+    world.settle();
+    let next = waiting(&mut world, b, ReadTry::Again).unwrap();
+    assert!(next.contains("downloading"), "{next}");
+    for _ in 0..400 {
+        world.second();
+        world.turn();
+    }
+    assert_eq!(waiting(&mut world, b, ReadTry::Again), None);
+    assert_eq!(world.read_photo(b, "k1").unwrap(), content(61, 3_000));
+
+    // Asked of a host that is then made again: the later try asks the new one.
+    assert!(
+        world.devices[b]
+            .db()
+            .release_attachment("items", "k1", "photo")
+            .unwrap()
+    );
+    waiting(&mut world, b, ReadTry::First).unwrap();
+    world.restart(b);
+    world.settle();
+    waiting(&mut world, b, ReadTry::Again).unwrap();
+    world.transfer(b);
+    assert_eq!(waiting(&mut world, b, ReadTry::Again), None);
+}
+
+/// A read that waits is told `notFound` once its own download found nothing, and one made
+/// after the content came to the relay finds it, though an earlier one did not.
+#[test]
+fn a_waiting_read_hears_of_its_own_download() {
+    let (mut world, a, b) = two_devices();
+    world.hostile = Hostile::Down;
+    world.put_photo(a, "k1", &content(62, 3_000));
+    world.settle();
+    world.hostile = Hostile::No;
+    let _ = waiting(&mut world, b, ReadTry::First);
+    world.transfer(b);
+    let missing = waiting(&mut world, b, ReadTry::Again).unwrap();
+    assert!(missing.contains("notFound"), "{missing}");
+    let now = world.now;
+    host!(world, a, |h, db| h.sync_now(db, now)).unwrap();
+    world.settle();
+    let first = waiting(&mut world, b, ReadTry::First).unwrap();
+    assert!(first.contains("downloading"), "{first}");
+    world.transfer(b);
+    assert_eq!(waiting(&mut world, b, ReadTry::Again), None);
+}
+
+/// A read that waits fails with the storage's error when the device could not store the
+/// content, and the next read asks for it again.
+#[test]
+fn a_waiting_read_hears_that_its_content_could_not_be_stored() {
+    let (mut world, a, b) = two_devices();
+    world.put_photo(a, "k1", &content(63, 3_000));
+    world.settle();
+    world.reopen(b, |path| {
+        rusqlite::Connection::open(path.join("db.cairn"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER no_room BEFORE INSERT ON cairn_content_parts
+                 BEGIN SELECT RAISE(ABORT, 'no room'); END",
+            )
+            .unwrap();
+    });
+    let now = world.now;
+    host!(world, b, |h, db| h.start(db, now)).unwrap();
+    world.settle();
+    let first = waiting(&mut world, b, ReadTry::First).unwrap();
+    assert!(first.contains("downloading"), "{first}");
+    let request = world.transfer_unanswered(b);
+    let (id, now) = (request.id, world.now);
+    let answer = world.blob(request);
+    assert!(host!(world, b, |h, db| h.blob_answer(db, id, answer, now)).is_err());
+    let failed = waiting(&mut world, b, ReadTry::Again).unwrap();
+    assert!(failed.contains("no room"), "{failed}");
+    let next = waiting(&mut world, b, ReadTry::First).unwrap();
+    assert!(next.contains("downloading"), "{next}");
 }

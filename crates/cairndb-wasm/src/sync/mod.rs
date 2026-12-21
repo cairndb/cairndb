@@ -24,7 +24,7 @@ use cairndb_crypto::{OsRandom, PrivateKeys, RecoveryRoot, WordCount};
 use js_sys::{Array, Object, Uint8Array};
 use wasm_bindgen::prelude::*;
 
-use crate::convert::get;
+use crate::convert::{get, hex};
 use crate::database::WasmDatabase;
 use crate::errors::{JsResult, invalid, js};
 
@@ -36,7 +36,7 @@ mod transport;
 use key_store::key_store;
 use options::options;
 use status::{status_json, to_js, update_json};
-use transport::{JsTransport, fingerprint, hex};
+use transport::{JsTransport, blob_answer, fingerprint};
 
 /// One database's sync, as the class `Sync`. Made empty; `create`, `forPairing` or `resume`
 /// starts its host.
@@ -314,8 +314,13 @@ impl WasmSync {
         self.call(db, |host, db| host.clear_notices(db, millis(now)))
     }
 
-    /// The outcome of blob request `id`: `{ ok: true }` for a put or a delete,
-    /// `{ ok: true, bytes }` for a get, `{ ok: false }` for a failure.
+    /// Starts the download a read of an attachment just asked for, without waiting for the
+    /// next call (`SyncHost::transfer`).
+    pub fn transfer(&mut self, db: &mut WasmDatabase, now: f64) -> JsResult<()> {
+        self.call(db, |host, db| host.transfer(db, millis(now)))
+    }
+
+    /// The outcome of blob request `id`, as [`transport::blob_answer`] reads it.
     #[wasm_bindgen(js_name = blobAnswer)]
     pub fn blob_answer(
         &mut self,
@@ -324,14 +329,7 @@ impl WasmSync {
         answer: &JsValue,
         now: f64,
     ) -> JsResult<()> {
-        let answer = if get(answer, "ok").as_bool() == Some(true) {
-            match get(answer, "bytes").dyn_ref::<Uint8Array>() {
-                Some(bytes) => BlobAnswer::Bytes(bytes.to_vec()),
-                None => BlobAnswer::Done,
-            }
-        } else {
-            BlobAnswer::Failed
-        };
+        let answer = blob_answer(answer);
         let id = millis(id);
         self.call(db, |host, db| host.blob_answer(db, id, answer, millis(now)))
     }

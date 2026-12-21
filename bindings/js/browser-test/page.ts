@@ -10,6 +10,12 @@ export const PACKAGE = "/bindings/js/dist/browser.js";
 /** `cairndb/testing` on the test server. */
 export const TESTING = "/bindings/js/dist/testing-browser.js";
 
+/** `cairndb/sync` on the test server. */
+export const SYNC = "/bindings/js/dist/sync-setup.js";
+
+/** `cairndb/attachments` on the test server. */
+export const ATTACHMENTS = "/bindings/js/dist/attachments-setup.js";
+
 /** Loads the test page; gives the storage databases there can use: OPFS if it works. */
 export async function storage(page: Page): Promise<"opfs" | "memory"> {
   await page.goto(PAGE);

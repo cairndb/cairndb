@@ -96,15 +96,15 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 ### Not supported
 
-`notSupported` (`NotSupportedError`). The schema uses something this version of CairnDB does not offer yet. In the alpha that is a `text` field (collaborative text): declare the field as a `string`.
+`notSupported` (`NotSupportedError`). The schema or a call uses something this database cannot do. Either the schema turns [attachments](https://github.com/cairndb/cairndb/blob/main/site/docs/attachments.md) on, or a call uses them, and `createDatabase` was not given `attachments()` from `cairndb/attachments` (in Rust: the feature `attachments` is off). Or the schema has a `text` field (collaborative text), which this version does not offer yet: declare the field as a `string`.
 
-**Fix:** Use a string field until collaborative text is offered.
+**Fix:** Give `createDatabase` the add-on the message names, or leave out of the schema what this version does not offer.
 
 ## Writes
 
 ### Invalid value
 
-`invalidValue` (`InvalidValueError`). A value does not fit its field, or a write is malformed. For example: a string holding U+0000, a field the schema does not have, a field given twice or no field at all, a changed primary key, a counter or set given in an update, `null` for a counter or set in an insert, a collection the schema does not have, a database name of the wrong form, an upsert without a key, an import that is not an export of this schema's collections, a file to open or delete that is not a CairnDB database (it is left as it is), on Windows a path with a `:` anywhere but right after the drive letter, a transaction larger than 4 MiB less 64 bytes once encoded, or in JavaScript a value nested more than 64 levels deep, one that contains itself, a value in a write that throws when it is read (such as a `Proxy`), or a call holding more than a million values. A received change with such a value is not taken in.
+`invalidValue` (`InvalidValueError`). A value does not fit its field, or a write is malformed. For example: a string holding U+0000, a field the schema does not have, a field given twice or no field at all, a changed primary key, a counter or set given in an update, `null` for a counter or set in an insert, a collection the schema does not have, a database name of the wrong form, an upsert without a key, an import that is not an export of this schema's collections, a file to open or delete that is not a CairnDB database (it is left as it is), on Windows a path with a `:` anywhere but right after the drive letter, a transaction larger than 4 MiB less 64 bytes once encoded, or in JavaScript a value nested more than 64 levels deep, one that contains itself, a value in a write that throws when it is read (such as a `Proxy`), or a call holding more than a million values. For attachments: content larger than the collection's `maxSize` or not of its `size`, a media type or an attachment id of the wrong form, a collection that does not turn them on, or a prepared attachment that was put, discarded or lost already, or prepared for another collection. A received change with such a value is not taken in.
 
 **Fix:** Check the value against the field's type, and the collection and field names, in the schema.
 
@@ -122,7 +122,7 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 ### Not found
 
-`notFound` (`NotFoundError`). An update, delete, counter addition, set change or restore names a record that does not exist: it was deleted, here or on another device, or never made. A restore that names a write which did not set that field fails so too.
+`notFound` (`NotFoundError`). An update, delete, counter addition, set change or restore names a record that does not exist: it was deleted, here or on another device, or never made. A restore that names a write which did not set that field fails so too, and so does reading or removing an attachment the record does not have.
 
 **Fix:** Check the key: the record may have been deleted, on this device or another.
 
@@ -140,7 +140,7 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 ### Storage
 
-`storage` (`StorageError`). The database file or the platform's storage failed: SQLite reported an error, a file could not be read or written, or the file does not hold what CairnDB wrote. In JavaScript, also when the `get` or `put` of an `encryption` key store throws, and when a call to the database takes longer than the `timeout` option (a write may still have been saved). The message says what failed.
+`storage` (`StorageError`). The database file or the platform's storage failed: SQLite reported an error, a file could not be read or written, or the file does not hold what CairnDB wrote. In JavaScript, also when the `get` or `put` of an `encryption` key store throws, and when a call to the database takes longer than the `timeout` option (a write may still have been saved). In browsers, also when the tab that held the database closed while another tab stored an attachment or read one: do it again. The message says what failed.
 
 **Fix:** Check that the database file can be read and written and is not damaged; the message says what failed.
 
@@ -148,13 +148,13 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 ### No conflict
 
-`noConflict` (`NoConflictError`). `resolve` or `resolveDelete` found no open conflict on the record: another write, here or on another device, may have resolved it already.
+`noConflict` (`NoConflictError`). `resolve`, `resolveDelete` or `resolveAttachment` found no open conflict on the record: another write, here or on another device, may have resolved it already.
 
 **Fix:** Read the record's conflicts again: another write may have resolved this one.
 
 ## Attachments
 
-An **attachment** is a file, such as a photo, kept with a record. For now only the Rust crate's `attachments` feature has attachments; they are **planned** for JavaScript, and so is moving their content between devices (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
+An **attachment** is a file, such as a photo, kept with a record. See the page [Attachments](https://github.com/cairndb/cairndb/blob/main/site/docs/attachments.md).
 
 ### Tampered
 
@@ -164,7 +164,7 @@ An **attachment** is a file, such as a photo, kept with a record. For now only t
 
 ### Attachment unavailable
 
-`attachmentUnavailable` (`AttachmentUnavailableError`). An attachment's content is not on this device and cannot be had. The message starts with the reason: `noStore` (the content is on another device only, and the database keeps content on each device only), `notFound` (the remote store does not have it, or bytes of it are missing from this device's store), `downloading` (Rust only, whose reads cannot wait: sync is downloading it; read it again once it is held), or `offline` (sync is stopped, or the store could not be reached; the content stays asked for).
+`attachmentUnavailable` (`AttachmentUnavailableError`). An attachment's content is not on this device and cannot be had. The message starts with the reason, which JavaScript also gives as the error's `reason`: `noStore` (the content is on another device only, and the database keeps content on each device only: it does not sync, or `attachmentStore` is `none`), `notFound` (the remote store does not have it, or bytes of it are missing from this device's store), `downloading` (Rust only, whose reads cannot wait; in JavaScript `readAttachment` waits: sync is downloading it; read it again once it is held), or `offline` (sync is stopped, or the store could not be reached; the content stays asked for).
 
 **Fix:** With `downloading`, read it again once sync has downloaded it; with `noStore`, read it on the device that put it, or put it again from there; with `notFound`, put it again from a good copy, or read it again later if the device that put it has not uploaded it yet; with `offline`, start sync if it is stopped, and read again once the store can be reached.
 
