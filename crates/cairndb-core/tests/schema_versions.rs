@@ -311,3 +311,70 @@ fn a_newer_database_is_schema_too_old_before_any_hash_is_compared() {
     );
     assert_eq!(kind(result), ErrorKind::SchemaTooOld);
 }
+
+/// A file that claims to hold schema version 0, or one below it, fails to open with `storage`:
+/// versions start at 1.
+#[test]
+fn a_held_schema_version_below_1_is_storage() {
+    let platform = Arc::new(TestPlatform::new(0, 1));
+    let v1 = items_schema(1, &json!({ "id": { "type": "string" } }));
+    for version in [0, -1] {
+        let path = temp_file(&format!("version-{version}"));
+        Database::open(
+            Location::File(&path),
+            "test",
+            std::slice::from_ref(&v1),
+            Box::new(Arc::clone(&platform)),
+        )
+        .unwrap()
+        .close()
+        .unwrap();
+        sql(&path)
+            .execute(
+                "INSERT INTO cairn_schemas (version, schema, hash)
+                 SELECT ?1, schema, hash FROM cairn_schemas WHERE version = 1",
+                [version],
+            )
+            .unwrap();
+        let result = Database::open(
+            Location::File(&path),
+            "test",
+            std::slice::from_ref(&v1),
+            Box::new(Arc::clone(&platform)),
+        );
+        assert_eq!(kind(result), ErrorKind::Storage, "version {version}");
+    }
+}
+
+/// A file whose running schema version is not the newest it holds fails to open with
+/// `storage`, rather than reading under a version it has no tables for.
+#[test]
+fn a_running_version_other_than_the_newest_held_is_storage() {
+    let platform = Arc::new(TestPlatform::new(0, 1));
+    let v1 = items_schema(1, &json!({ "id": { "type": "string" } }));
+    for version in [0, 2, 9] {
+        let path = temp_file(&format!("running-{version}"));
+        Database::open(
+            Location::File(&path),
+            "test",
+            std::slice::from_ref(&v1),
+            Box::new(Arc::clone(&platform)),
+        )
+        .unwrap()
+        .close()
+        .unwrap();
+        sql(&path)
+            .execute(
+                "UPDATE cairn_meta SET value = ?1 WHERE name = 'schemaVersion'",
+                [version],
+            )
+            .unwrap();
+        let result = Database::open(
+            Location::File(&path),
+            "test",
+            std::slice::from_ref(&v1),
+            Box::new(Arc::clone(&platform)),
+        );
+        assert_eq!(kind(result), ErrorKind::Storage, "version {version}");
+    }
+}

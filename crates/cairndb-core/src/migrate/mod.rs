@@ -30,4 +30,6 @@ pub use functions::{MigrationFunction, Migrations};
 pub use reports::{MigrationFailure, MigrationProgress, ProgressHandler};
 pub(crate) use state::State;
 pub use steps::Step;
+#[cfg(test)]
+pub(crate) use translate::Translating;
 pub(crate) use translate::{Reuse, compute, held_rows, write_rows};

@@ -5,15 +5,24 @@
 //! stored. At a newer version *k* it is its shape at *k* − 1, translated by version *k*'s steps
 //! for its collection. Translating needs the record as version *k* − 1 shows it from the
 //! write's past, with and without the write (its **old states**), and as version *k* shows it
-//! from the past (its **new state**). Shapes and states are memoised for one computation of a
-//! record; states are keyed by the version vector of the writes they count.
+//! from the past (its **new state**). Shapes are memoised for one computation of a record, and
+//! so are the states used last at each version ([`States`]) and the computed versions of groups
+//! ([`Collapsed`]), both keyed by the version vector of the writes they count.
 //!
-//! Every set of writes a state counts is closed under "saw": a write's past, that past with the
-//! write, or the writes a group of writes saw with the group. Within such a set every write
-//! comes after the writes it saw in write order (a write's clock reading is above theirs). So,
-//! computing the shapes of the record's writes in write order, a state only ever needs shapes
-//! already worked out at its version, and the recursion is only as deep as the number of
-//! versions. The version vector names such a set exactly.
+//! That vector names the set exactly, whatever the clocks say. Every set a state counts is a
+//! write's past, that past with the write, or a group of writes with all they saw. A write saw
+//! every earlier write of its own device, and of each other device all up to one number
+//! (`spec/storage.md` section 5.4). So such a set holds, of each device, every write of the
+//! record up to the last one it holds.
+//!
+//! Write order does not put every write after those it saw: that holds only for devices whose
+//! clocks follow what they receive, and nothing checks it on receipt. The order this device took
+//! the writes in does, since a transaction is taken in only once all it saw is held. So shapes are
+//! computed in that order ([`Shaper::in_taken_order`]): a state then only needs shapes already
+//! worked out at its version, and the recursion is only as deep as the number of versions, also
+//! when a state is computed again, since shapes are kept. (That a write also saw what the writes
+//! it saw had seen is likewise not checked on receipt: where it did not, the recursion can go
+//! deeper, with the same result.)
 //!
 //! Held shapes are kept at the last version with steps only. A write that arrives late is
 //! translated from its stored form through each version with steps, which reads its past at
@@ -23,7 +32,7 @@
 //! only when a function's result changes for it (section 13).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
 use rusqlite::types::Value as SqlValue;
@@ -109,9 +118,98 @@ struct Held {
     failures: Vec<(u32, u32)>,
 }
 
-/// A state's version and the writes it counts, as the last write of each device (`dev`,
-/// number): its version vector.
-type StateKey = (u32, Vec<(i64, i64)>);
+/// The writes a state counts, as the last write of each device (`dev`, number): their version
+/// vector.
+type Counted = Vec<(i64, i64)>;
+
+/// The states used last at each version, the latest last. Each holds the record's every value,
+/// so keeping one for each write would cost a long run of small writes to a large record its
+/// size times the length of the run.
+///
+/// A write's state is needed again by the next write of its device, and by the groups of
+/// current versions a later state collapses ([`Collapse`]). So the last few serve a run, also
+/// one of several devices at once; a state needed again later is computed again.
+#[derive(Default)]
+struct States(BTreeMap<u32, VecDeque<(Counted, Rc<State>)>>);
+
+impl States {
+    /// The most states kept for each version.
+    const KEPT: usize = 8;
+
+    fn get(&mut self, version: u32, counted: &Counted) -> Option<Rc<State>> {
+        let kept = self.0.get_mut(&version)?;
+        let place = kept.iter().rposition(|(of, _)| of == counted)?;
+        let found = kept.remove(place)?;
+        let state = Rc::clone(&found.1);
+        kept.push_back(found);
+        Some(state)
+    }
+
+    fn keep(&mut self, version: u32, counted: Counted, state: Rc<State>) {
+        let kept = self.0.entry(version).or_default();
+        if kept.len() == Self::KEPT {
+            kept.pop_front();
+        }
+        kept.push_back((counted, state));
+    }
+
+    /// How many are kept, of all versions.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.values().map(VecDeque::len).sum()
+    }
+}
+
+/// A group of writes one step collapses, by what the result depends on: the step (version and
+/// place), its output, and the writes counted.
+type GroupKey = ((u32, u32), FieldId, Counted);
+
+/// What [`Collapse::collapse`] gave for a group: its computed value, or `None` if it stays.
+#[derive(Clone)]
+struct Given(Option<Vec<u8>>);
+
+/// What [`Collapse::collapse`] gave for each group, up to a bound of bytes.
+///
+/// Each merge asks again for every group of the record, one for each output with concurrent
+/// changes, so more groups than [`States::KEPT`] would compute every one of their states again
+/// for each write, and that again for each further version. A result is one output's value, much
+/// smaller than a state, so many more of them fit.
+///
+/// The entries are in two halves: when the newer one is full, the older one is dropped. One used
+/// again moves to the newer half.
+#[derive(Default)]
+struct Collapsed {
+    newer: HashMap<GroupKey, Given>,
+    older: HashMap<GroupKey, Given>,
+    /// The size of `newer`.
+    bytes: usize,
+}
+
+impl Collapsed {
+    /// The most bytes one half keeps, unless a single entry is larger.
+    const HALF: usize = 8 << 20;
+
+    fn get(&mut self, key: &GroupKey) -> Option<Given> {
+        if let Some(value) = self.newer.get(key) {
+            return Some(value.clone());
+        }
+        let (key, value) = self.older.remove_entry(key)?;
+        self.keep(key, value.clone());
+        Some(value)
+    }
+
+    fn keep(&mut self, key: GroupKey, value: Given) {
+        let bytes = size_of::<GroupKey>()
+            + key.2.len() * size_of::<(i64, i64)>()
+            + value.0.as_ref().map_or(0, Vec::len);
+        if self.bytes + bytes > Self::HALF {
+            self.older = std::mem::take(&mut self.newer);
+            self.bytes = 0;
+        }
+        self.bytes += bytes;
+        self.newer.insert(key, value);
+    }
+}
 
 /// Which of the shapes the database holds a computation reuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +224,20 @@ pub(crate) enum Reuse {
     None,
 }
 
+/// What the translations of a database took, for tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Translating {
+    /// How many states were computed.
+    pub states: u64,
+    /// The most states one computation kept at once.
+    pub most_kept: usize,
+    /// How many translations are under way inside one another.
+    depth: usize,
+    /// The most that were.
+    pub deepest: usize,
+}
+
 /// One record's writes, translated as needed.
 struct Shaper<'a> {
     db: &'a Database,
@@ -136,7 +248,8 @@ struct Shaper<'a> {
     /// Shapes the database holds, by write; empty for a fresh computation.
     held: HashMap<usize, Held>,
     shapes: RefCell<HashMap<(usize, u32), Rc<LogWrite>>>,
-    states: RefCell<HashMap<StateKey, Rc<State>>>,
+    states: RefCell<States>,
+    collapsed: RefCell<Collapsed>,
     /// Failed steps: by write, version and step, what went wrong.
     failures: RefCell<BTreeMap<(usize, u32, u32), String>>,
 }
@@ -150,7 +263,21 @@ impl Shaper<'_> {
         if let Some(shape) = self.shapes.borrow().get(&(w, version)) {
             return Ok(Rc::clone(shape));
         }
-        let shape = Rc::new(self.translate(w, version)?);
+        #[cfg(test)]
+        {
+            let mut counts = self.db.translating.get();
+            counts.depth += 1;
+            counts.deepest = counts.deepest.max(counts.depth);
+            self.db.translating.set(counts);
+        }
+        let shape = self.translate(w, version);
+        #[cfg(test)]
+        {
+            let mut counts = self.db.translating.get();
+            counts.depth -= 1;
+            self.db.translating.set(counts);
+        }
+        let shape = Rc::new(shape?);
         self.shapes
             .borrow_mut()
             .insert((w, version), Rc::clone(&shape));
@@ -159,7 +286,35 @@ impl Shaper<'_> {
 
     /// The writes `w` saw, in write order.
     fn past(&self, w: usize) -> Vec<usize> {
-        (0..w).filter(|&x| self.log.saw(w, x)).collect()
+        (0..self.raw.len())
+            .filter(|&x| self.log.saw(w, x))
+            .collect()
+    }
+
+    /// `writes` in the order this device took them in: each after every write it saw.
+    fn in_taken_order(&self, writes: &[usize]) -> Vec<usize> {
+        let mut writes = writes.to_vec();
+        writes.sort_unstable_by_key(|&x| (self.raw[x].txn, self.raw[x].number));
+        writes
+    }
+
+    /// The version vector of `writes`, a set a state counts.
+    fn counted(&self, writes: &[usize]) -> Counted {
+        let mut last: BTreeMap<i64, i64> = BTreeMap::new();
+        for &x in writes {
+            let write = &self.raw[x];
+            let number = last.entry(write.dev).or_insert(write.number);
+            *number = (*number).max(write.number);
+        }
+        debug_assert!(
+            self.raw.len() > 64
+                || (0..self.raw.len()).all(|x| {
+                    let write = &self.raw[x];
+                    writes.contains(&x) == last.get(&write.dev).is_some_and(|&n| write.number <= n)
+                }),
+            "a version vector that does not name its set of writes"
+        );
+        last.into_iter().collect()
     }
 
     /// A shape the database holds, as it stands at `version`.
@@ -209,6 +364,7 @@ impl Shaper<'_> {
         let past = self.past(w);
         let mut with_w = past.clone();
         with_w.push(w);
+        with_w.sort_unstable();
         let after = self.state(&with_w, version - 1)?;
         if !after.exists {
             return Ok(out);
@@ -345,20 +501,20 @@ impl Shaper<'_> {
     /// The record as `version` shows it from `writes` (in write order), each in its shape at
     /// `version`.
     fn state(&self, writes: &[usize], version: u32) -> Result<Rc<State>> {
-        // Every set of writes a state counts is closed under "saw", and a write sees the
-        // earlier writes of its device: the last write of each device names the set.
-        let mut last: BTreeMap<i64, i64> = BTreeMap::new();
-        for &x in writes {
-            let write = &self.raw[x];
-            let number = last.entry(write.dev).or_insert(write.number);
-            *number = (*number).max(write.number);
-        }
-        let key = (version, last.into_iter().collect());
-        if let Some(state) = self.states.borrow().get(&key) {
-            return Ok(Rc::clone(state));
+        let counted = self.counted(writes);
+        if let Some(state) = self.states.borrow_mut().get(version, &counted) {
+            return Ok(state);
         }
         let state = Rc::new(self.merge_state(writes, version)?);
-        self.states.borrow_mut().insert(key, Rc::clone(&state));
+        let mut states = self.states.borrow_mut();
+        states.keep(version, counted, Rc::clone(&state));
+        #[cfg(test)]
+        {
+            let mut counts = self.db.translating.get();
+            counts.states += 1;
+            counts.most_kept = counts.most_kept.max(states.len());
+            self.db.translating.set(counts);
+        }
         Ok(state)
     }
 
@@ -372,7 +528,7 @@ impl Shaper<'_> {
             });
         };
         let mut shapes = self.raw.clone();
-        for &x in writes {
+        for x in self.in_taken_order(writes) {
             shapes[x] = self.shape(x, version)?;
         }
         let merged = record::merge(&Input {
@@ -402,11 +558,31 @@ enum Outcome {
 }
 
 impl Collapse for Shaper<'_> {
-    /// One step run on the old state of a group and every write it saw
-    /// (`spec/migrations.md` section 4.5).
     fn collapse(
         &self,
         group: &[usize],
+        field: FieldId,
+        step: (u32, u32),
+    ) -> Result<Option<Vec<u8>>> {
+        let writes: Vec<usize> = (0..self.raw.len())
+            .filter(|&x| group.contains(&x) || group.iter().any(|&g| self.log.saw(g, x)))
+            .collect();
+        let key = (step, field, self.counted(&writes));
+        if let Some(Given(value)) = self.collapsed.borrow_mut().get(&key) {
+            return Ok(value);
+        }
+        let value = self.collapse_state(&writes, field, step)?;
+        self.collapsed.borrow_mut().keep(key, Given(value.clone()));
+        Ok(value)
+    }
+}
+
+impl Shaper<'_> {
+    /// One step run on the old state of `writes`, a group and every write it saw
+    /// (`spec/migrations.md` section 4.5): its output `field`.
+    fn collapse_state(
+        &self,
+        writes: &[usize],
         field: FieldId,
         (version, place): (u32, u32),
     ) -> Result<Option<Vec<u8>>> {
@@ -419,10 +595,7 @@ impl Collapse for Shaper<'_> {
         let Some(step) = view.def.migrate.get(place as usize) else {
             return Ok(None);
         };
-        let writes: Vec<usize> = (0..self.raw.len())
-            .filter(|&x| group.contains(&x) || group.iter().any(|&g| self.log.saw(g, x)))
-            .collect();
-        let state = self.state(&writes, version - 1)?;
+        let state = self.state(writes, version - 1)?;
         let conflicted = step.from.iter().any(|p| {
             before
                 .ids
@@ -566,12 +739,13 @@ pub(crate) fn compute_at(
         raw: raw.clone(),
         held,
         shapes: RefCell::new(HashMap::new()),
-        states: RefCell::new(HashMap::new()),
+        states: RefCell::default(),
+        collapsed: RefCell::default(),
         failures: RefCell::new(BTreeMap::new()),
     };
-    let mut translated = Vec::with_capacity(raw.len());
-    for w in 0..raw.len() {
-        translated.push(shaper.shape(w, version)?);
+    let mut translated = raw.clone();
+    for w in shaper.in_taken_order(&all) {
+        translated[w] = shaper.shape(w, version)?;
     }
     let merged = record::merge(&Input {
         db,
@@ -873,4 +1047,350 @@ pub(crate) fn replace_rows(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::{Collapsed, Given, States};
+    use crate::encoding::cbor::Encoder;
+    use crate::storage::{kind, op};
+    use crate::{Database, Entry, Location, Schema, TestPlatform, Value};
+
+    /// Version 1, and version 2 with a step that copies the small field.
+    fn schemas() -> [Schema; 2] {
+        [
+            r#"{"version": 1, "collections": {"notes": {"primaryKey": "id", "fields": {
+                "id": {"type": "string"}, "small": {"type": "string"},
+                "large": {"type": "string"}}}}}"#,
+            r#"{"version": 2, "collections": {"notes": {"primaryKey": "id", "fields": {
+                "id": {"type": "string"}, "small": {"type": "string"},
+                "large": {"type": "string"}, "copied": {"type": "string"}},
+                "migrate": [{"from": ["small"], "set": {"copied": {"copy": "small"}}}]}}}"#,
+        ]
+        .map(|text| Schema::parse(text).unwrap())
+    }
+
+    fn open(device: u8, schemas: &[Schema]) -> Database {
+        let platform = TestPlatform::new(1_000, u64::from(device)).with_device_byte(device);
+        Database::open(
+            Location::Memory,
+            "test",
+            schemas,
+            Box::new(Arc::new(platform)),
+        )
+        .unwrap()
+    }
+
+    fn small(value: &str) -> BTreeMap<String, Value> {
+        BTreeMap::from([("small".to_owned(), Value::from(value))])
+    }
+
+    /// B, at version 2, takes in a run of A's small updates of a record with a large field, made
+    /// at version 1 and concurrent with B's own update. Gives how many states B computed, and
+    /// the most it held at once.
+    fn migrated_run(run: usize) -> (u64, usize) {
+        let schemas = schemas();
+        let mut a = open(b'A', &schemas[..1]);
+        let mut b = open(b'B', &schemas);
+        let mut k = small("first");
+        k.insert("id".to_owned(), Value::from("k"));
+        k.insert("large".to_owned(), Value::from("x".repeat(10_000)));
+        a.insert("notes", &k).unwrap();
+        b.apply(&a.entries_since(&BTreeMap::new()).unwrap())
+            .unwrap();
+        b.update("notes", "k", &small("b")).unwrap();
+        for i in 0..run {
+            a.update("notes", "k", &small(&format!("a{i}"))).unwrap();
+        }
+        let entries = a.entries_since(&b.version_vector().unwrap()).unwrap();
+        b.translating.take();
+        assert_eq!(b.apply(&entries).unwrap().applied, run);
+        let counts = b.translating.get();
+        b.check_derived_tables().unwrap();
+        let k = b.get("notes", "k").unwrap().unwrap();
+        assert!(k.in_conflict);
+        assert_eq!(k.values["large"], Value::from("x".repeat(10_000)));
+        assert_eq!(k.values["copied"], k.values["small"]);
+        (counts.states, counts.most_kept)
+    }
+
+    #[test]
+    fn a_long_run_of_migrated_writes_keeps_few_states() {
+        let (computed, peak) = migrated_run(60);
+        assert!(peak <= 2 * States::KEPT, "{peak} states at once");
+        assert!(computed <= 2 * 60 + 10, "{computed} states computed");
+        let (twice, peak) = migrated_run(120);
+        assert!(peak <= 2 * States::KEPT, "{peak} states at once");
+        assert!(
+            twice <= 2 * computed + 10,
+            "{computed} states computed, then {twice}"
+        );
+    }
+
+    /// An update or insert as a device's log would give it, made by hand so that its clock
+    /// reading need not follow what it saw: transaction `number` of `device`, one write, setting
+    /// one field of record `k`.
+    struct Made {
+        device: u8,
+        number: i64,
+        /// The one other device it saw, and up to which write.
+        saw: Option<(u8, i64)>,
+        wall: i64,
+        insert: bool,
+        field: &'static str,
+        value: &'static str,
+    }
+
+    impl Made {
+        /// The entry, made under version 1 of `db`'s chain.
+        fn entry(&self, db: &Database) -> Entry {
+            let collection = db.view("notes").unwrap().id;
+            let view = db.view_at(1, collection).unwrap();
+            let mut e = Encoder::new();
+            e.array(6);
+            e.bytes(&[self.device; 16]);
+            e.integer(self.number);
+            e.map(usize::from(self.saw.is_some()));
+            if let Some((device, number)) = self.saw {
+                e.bytes(&[device; 16]);
+                e.integer(number);
+            }
+            e.integer(1);
+            e.bytes(&db.chain.hash(1));
+            e.array(1);
+            e.array(7);
+            e.integer(self.wall);
+            e.integer(0);
+            e.integer(if self.insert {
+                kind::INSERT
+            } else {
+                kind::UPDATE
+            });
+            e.integer(collection);
+            e.text("k");
+            e.integer(1);
+            e.array(1);
+            e.array(4);
+            e.integer(view.ids[self.field]);
+            e.integer(op::SET);
+            e.text("keepBoth");
+            e.text(self.value);
+            Entry::from_bytes(e.into_bytes())
+        }
+    }
+
+    /// H's second write has a lower clock reading than its first, which it saw, so it comes
+    /// first in write order. K saw both, and each F only the first. Whatever else a call
+    /// computes, and in however many calls the writes come, H's second write is translated from
+    /// the record with both of its writes, and K, which changes no input of the step, sets no
+    /// output (`spec/migrations.md` section 4).
+    #[test]
+    fn a_clock_that_went_back_changes_no_translation() {
+        let update = |device, number, saw, wall, field, value| Made {
+            device,
+            number,
+            saw,
+            wall,
+            insert: false,
+            field,
+            value,
+        };
+        let of_h = [
+            Made {
+                insert: true,
+                ..update(b'H', 1, None, 100, "small", "x")
+            },
+            update(b'H', 2, None, 50, "small", "y"),
+        ];
+        let others: Vec<Made> = (0..8)
+            .map(|i| {
+                update(
+                    b'a' + i,
+                    1,
+                    Some((b'H', 1)),
+                    101 + i64::from(i),
+                    "large",
+                    "f",
+                )
+            })
+            .collect();
+        let k = update(b'k', 1, Some((b'H', 2)), 200, "large", "k");
+        let run = |calls: &[Vec<&Made>]| {
+            let mut db = open(b'B', &schemas());
+            for call in calls {
+                let entries: Vec<Entry> = call.iter().map(|made| made.entry(&db)).collect();
+                let report = db.apply(&entries).unwrap();
+                assert_eq!(report.applied, entries.len(), "{:?}", report.refused);
+            }
+            db.check_derived_tables().unwrap();
+            db
+        };
+        let all: Vec<&Made> = of_h.iter().chain(&others).chain([&k]).collect();
+        let without: Vec<&Made> = of_h.iter().chain([&k]).collect();
+        let one_call = run(std::slice::from_ref(&all));
+        let two_calls = run(&[all[..10].to_vec(), vec![&k]]);
+        let one_each = run(&all.iter().map(|&made| vec![made]).collect::<Vec<_>>());
+        let without = run(&[without]);
+        for (what, db) in [
+            ("one call", &one_call),
+            ("two calls", &two_calls),
+            ("one call each", &one_each),
+            ("without the F writes", &without),
+        ] {
+            let record = db.get("notes", "k").unwrap().unwrap();
+            assert_eq!(record.values["small"], Value::from("y"), "{what}");
+            assert_eq!(record.values["copied"], Value::from("y"), "{what}");
+            let conflicts = db.conflicts("notes", "k").unwrap();
+            let text = format!("{conflicts:?}");
+            assert!(!text.contains("\"copied\""), "{what}: {text}");
+        }
+        for db in [&two_calls, &one_each] {
+            assert_eq!(
+                db.get("notes", "k").unwrap(),
+                one_call.get("notes", "k").unwrap()
+            );
+            assert_eq!(
+                db.conflicts("notes", "k").unwrap(),
+                one_call.conflicts("notes", "k").unwrap()
+            );
+        }
+    }
+
+    /// Clock readings that go down along a long chain of writes, each of which saw the ones
+    /// before, with a step that reads the new state (a delete step): the depth of the
+    /// computation does not follow the chain.
+    #[test]
+    fn a_long_chain_of_falling_clocks_is_not_a_deep_computation() {
+        let [first, _] = schemas();
+        let second = Schema::parse(
+            r#"{"version": 2, "collections": {"notes": {"primaryKey": "id", "fields": {
+                "id": {"type": "string"}, "small": {"type": "string"},
+                "large": {"type": "string"}, "copied": {"type": "string"}},
+                "migrate": [{"from": ["small"], "set": {"copied": {"copy": "small"}}},
+                    {"from": ["small"], "deleteIf": {"small": "gone"}}]}}}"#,
+        )
+        .unwrap();
+        let schemas = [first, second];
+        let mut db = open(b'B', &schemas);
+        let entries: Vec<Entry> = (1..=100)
+            .map(|number| {
+                Made {
+                    device: b'H',
+                    number,
+                    saw: None,
+                    wall: 1_000 - number,
+                    insert: number == 1,
+                    field: "small",
+                    value: if number == 100 { "last" } else { "gone" },
+                }
+                .entry(&db)
+            })
+            .collect();
+        assert_eq!(db.apply(&entries).unwrap().applied, entries.len());
+        let deepest = db.translating.get().deepest;
+        assert!(deepest <= 2, "{deepest} translations inside one another");
+        let record = db.get("notes", "k").unwrap().unwrap();
+        assert_eq!(record.values["copied"], Value::from("last"));
+        db.check_derived_tables().unwrap();
+    }
+
+    /// More groups of concurrent outputs than states are kept, in a record two versions
+    /// translate: each further write computes a few states, not one for each group.
+    #[test]
+    fn many_groups_add_nothing_to_the_states_of_each_write() {
+        const GROUPS: usize = 12;
+        let fields = |names: &[&str]| -> String {
+            (0..GROUPS)
+                .flat_map(|i| {
+                    names
+                        .iter()
+                        .map(move |n| format!(r#""{n}{i}": {{"type": "string"}}"#))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let steps = |step: &dyn Fn(usize) -> String| -> String {
+            (0..GROUPS).map(step).collect::<Vec<_>>().join(", ")
+        };
+        let schema = |version: u32, names: &[&str], steps: &str| {
+            Schema::parse(&format!(
+                r#"{{"version": {version}, "collections": {{"notes": {{"primaryKey": "id",
+                    "fields": {{"id": {{"type": "string"}}, "text": {{"type": "string"}}, {}}}
+                    {steps}}}}}}}"#,
+                fields(names)
+            ))
+            .unwrap()
+        };
+        let join = steps(&|i| {
+            format!(
+                r#"{{"from": ["a{i}", "b{i}"], "set": {{"c{i}": {{"join": ["a{i}", "b{i}"], "by": " "}}}}}}"#
+            )
+        });
+        let upper =
+            steps(&|i| format!(r#"{{"from": ["c{i}"], "set": {{"d{i}": {{"upper": "c{i}"}}}}}}"#));
+        let schemas = [
+            schema(1, &["a", "b"], ""),
+            schema(2, &["a", "b", "c"], &format!(r#", "migrate": [{join}]"#)),
+            schema(
+                3,
+                &["a", "b", "c", "d"],
+                &format!(r#", "migrate": [{upper}]"#),
+            ),
+        ];
+        let set = |field: String, value: &str| BTreeMap::from([(field, Value::from(value))]);
+        let computed = |run: usize| {
+            let mut a = open(b'A', &schemas[..1]);
+            let mut b = open(b'B', &schemas[..1]);
+            let mut new = open(b'D', &schemas);
+            a.insert("notes", &set("id".to_owned(), "k")).unwrap();
+            b.apply(&a.entries_since(&BTreeMap::new()).unwrap())
+                .unwrap();
+            for i in 0..GROUPS {
+                a.update("notes", "k", &set(format!("a{i}"), "x")).unwrap();
+                b.update("notes", "k", &set(format!("b{i}"), "y")).unwrap();
+            }
+            let of_a = a.entries_since(&b.version_vector().unwrap()).unwrap();
+            b.apply(&of_a).unwrap();
+            for i in 0..run {
+                b.update("notes", "k", &set("text".to_owned(), &format!("t{i}")))
+                    .unwrap();
+            }
+            new.translating.take();
+            new.apply(&b.entries_since(&BTreeMap::new()).unwrap())
+                .unwrap();
+            let computed = new.translating.get().states;
+            new.check_derived_tables().unwrap();
+            let k = new.get("notes", "k").unwrap().unwrap();
+            for i in 0..GROUPS {
+                assert_eq!(k.values[&format!("c{i}")], Value::from("x y"));
+                assert_eq!(k.values[&format!("d{i}")], Value::from("X Y"));
+            }
+            computed
+        };
+        let (one, two) = (computed(20), computed(40));
+        assert!(
+            two - one <= 3 * 20,
+            "20 more writes computed {} more states",
+            two - one
+        );
+        assert!(one <= 10 * (1 + 2 * GROUPS as u64 + 20), "{one} states");
+    }
+
+    #[test]
+    fn collapsed_values_stay_within_their_bound() {
+        let mut collapsed = Collapsed::default();
+        let value = vec![0; 1 << 20];
+        let key = |n: i64| ((2, 0), 1, vec![(1, n)]);
+        for n in 0..100 {
+            collapsed.keep(key(n), Given(Some(value.clone())));
+            assert!(collapsed.get(&key(0)).is_some(), "one in use stays");
+            let kept = collapsed.newer.len() + collapsed.older.len();
+            assert!(kept * value.len() <= 2 * Collapsed::HALF, "{kept} values");
+        }
+        assert!(collapsed.get(&key(1)).is_none());
+        assert!(collapsed.get(&key(99)).is_some());
+    }
 }

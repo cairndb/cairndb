@@ -69,6 +69,28 @@ pub trait Platform: Send {
         number: u64,
     ) -> Result<bool>;
 
+    /// Records `number` for `device` only if there is no record for it yet, as one atomic step
+    /// in the same sense as [`Platform::compare_and_set_write_number`]. Returns whether it
+    /// recorded `number`. The core calls it to start a record that copies of a database share,
+    /// such as the report sequence's (`spec/storage.md` section 15.1), so that a copy that
+    /// started it first is never set back.
+    ///
+    /// The default reads the record, then stores `number` if there was none: one step only on
+    /// a platform where no other process writes the record. A platform whose record other
+    /// processes may write gives its own, and a platform that wraps another forwards it: the
+    /// default would quietly drop the inner platform's single step.
+    ///
+    /// # Errors
+    ///
+    /// As [`Platform::compare_and_set_write_number`].
+    fn create_write_number(&self, device: &DeviceId, number: u64) -> Result<bool> {
+        if self.load_write_number(device)?.is_some() {
+            return Ok(false);
+        }
+        self.store_write_number(device, number)?;
+        Ok(true)
+    }
+
     /// Removes the write-number record of `device`, when its database is deleted. The default
     /// does nothing: a record left behind costs a few bytes and is never read again.
     ///
@@ -251,6 +273,10 @@ impl<P: Platform + Sync + ?Sized> Platform for std::sync::Arc<P> {
         number: u64,
     ) -> Result<bool> {
         (**self).compare_and_set_write_number(device, expected, number)
+    }
+
+    fn create_write_number(&self, device: &DeviceId, number: u64) -> Result<bool> {
+        (**self).create_write_number(device, number)
     }
 
     fn remove_write_number(&self, device: &DeviceId) -> Result<()> {

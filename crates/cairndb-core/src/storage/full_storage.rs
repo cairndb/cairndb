@@ -67,6 +67,11 @@ impl Platform for FullPlatform {
             .compare_and_set_write_number(device, expected, number)
     }
 
+    fn create_write_number(&self, device: &DeviceId, number: u64) -> Result<bool> {
+        self.check()?;
+        self.inner.create_write_number(device, number)
+    }
+
     fn remove_file(&self, path: &std::path::Path) -> Result<()> {
         self.inner.remove_file(path)
     }

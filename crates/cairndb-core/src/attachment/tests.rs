@@ -19,7 +19,7 @@ use super::{
     media_type_fits,
 };
 use crate::encoding::cbor::{Encoder, Walker};
-use crate::merge::exchange::Entry;
+use crate::merge::exchange::{Entry, ToCompute};
 use crate::test_random::{self as random, Random};
 use crate::{Database, ErrorKind, Location, Schema, TestPlatform, Value};
 
@@ -530,4 +530,57 @@ fn a_received_field_edit_of_a_record_in_attachment_conflict_takes_the_shortcut()
     let query = crate::Query::from_json(&serde_json::json!({"hasConflicts": true})).unwrap();
     assert_eq!(b.find("notes", &query).unwrap().records.len(), 1);
     b.check_derived_tables().unwrap();
+}
+
+/// In one call: a put on a record that then is computed part way, because the list of records
+/// to compute is full, so its address comes into use; an update that saw every write of the
+/// record, by the shortcut; and the put's removal, which takes the address out of use. The
+/// result is that of one call per entry.
+#[test]
+fn an_attachment_computed_part_way_and_then_removed_is_out_of_use() {
+    let schema = [schema("true")];
+    // Entries ready at the same time go in by device id: C's update before A's removal.
+    let [mut a, mut b, mut c, mut one_each] = (*b"ZBCD").map(|device| open(device, &schema).0);
+    a.insert("notes", &note("k")).unwrap();
+    b.apply(&all(&a)).unwrap();
+    b.update("notes", "k", &text("b")).unwrap();
+    one_each.apply(&all(&b)).unwrap();
+
+    let photo = manifest("x", 1);
+    a.write(|tx| tx.put_attachment("notes", "k", Some("photo"), &photo))
+        .unwrap();
+    for i in 0..ToCompute::BOUND {
+        a.insert("notes", &note(&format!("n{i:03}"))).unwrap();
+    }
+    c.apply(&all(&a)).unwrap();
+    c.apply(&all(&b)).unwrap();
+    c.update("notes", "k", &text("c")).unwrap();
+    let mut entries = c.entries_since(&b.version_vector().unwrap()).unwrap();
+    let held = a.version_vector().unwrap();
+    a.write(|tx| tx.remove_attachment("notes", "k", "photo"))
+        .unwrap();
+    entries.extend(a.entries_since(&held).unwrap());
+
+    let edits = b.received_edits.get();
+    assert_eq!(b.apply(&entries).unwrap().applied, ToCompute::BOUND + 3);
+    assert_eq!(b.received_edits.get(), edits + 1, "C's update");
+    for entry in &entries {
+        let report = one_each.apply(std::slice::from_ref(entry)).unwrap();
+        assert_eq!(report.applied, 1);
+    }
+    for db in [&b, &one_each] {
+        db.check_derived_tables().unwrap();
+        let count = |sql: &str| -> i64 { db.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        let unused: Vec<u8> = db
+            .conn
+            .query_row("SELECT address FROM cairn_unused", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unused, photo.address);
+        assert_eq!(count("SELECT count(*) FROM cairn_unused"), 1);
+        assert_eq!(count("SELECT count(*) FROM cairn_attachments"), 0);
+    }
+    assert_eq!(
+        b.get("notes", "k").unwrap(),
+        one_each.get("notes", "k").unwrap()
+    );
 }

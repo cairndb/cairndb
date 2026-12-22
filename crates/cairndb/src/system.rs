@@ -235,6 +235,33 @@ fn remove(path: &Path) -> Result<()> {
 }
 
 impl SystemPlatform {
+    /// Records `number` for `device` if `holds` accepts what the record holds, as one step for
+    /// every process on this machine: an exclusive lock on a file beside the record is held
+    /// from the read to the end of the write, so two such writes of a record never share its
+    /// temporary file. (The core writes a record without it only for a device id it has just
+    /// drawn, which no other process uses.) Returns whether it recorded `number`.
+    fn store_if(
+        &self,
+        device: &DeviceId,
+        number: u64,
+        holds: impl FnOnce(Option<u64>) -> bool,
+    ) -> Result<bool> {
+        let path = self.file(device).with_extension("lock");
+        let lock = private_file_options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| storage(&path, &e))?;
+        self.take_lock(&lock, &path)?;
+        if !holds(self.load_write_number(device)?) {
+            return Ok(false);
+        }
+        self.store_write_number(device, number)?;
+        drop(lock);
+        Ok(true)
+    }
+
     /// Takes the exclusive lock of `lock` (the file at `path`), waiting at most the lock wait
     /// if one is set.
     fn take_lock(&self, lock: &std::fs::File, path: &Path) -> Result<()> {
@@ -317,22 +344,11 @@ impl Platform for SystemPlatform {
         expected: u64,
         number: u64,
     ) -> Result<bool> {
-        // An exclusive lock on a file beside the record, held until `lock` is dropped, makes
-        // the read and the write one step for every process on this machine.
-        let path = self.file(device).with_extension("lock");
-        let lock = private_file_options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(|e| storage(&path, &e))?;
-        self.take_lock(&lock, &path)?;
-        if self.load_write_number(device)? != Some(expected) {
-            return Ok(false);
-        }
-        self.store_write_number(device, number)?;
-        drop(lock);
-        Ok(true)
+        self.store_if(device, number, |held| held == Some(expected))
+    }
+
+    fn create_write_number(&self, device: &DeviceId, number: u64) -> Result<bool> {
+        self.store_if(device, number, |held| held.is_none())
     }
 
     fn remove_write_number(&self, device: &DeviceId) -> Result<()> {
@@ -768,6 +784,41 @@ mod tests {
         // A wait too long to count is no limit, not a panic.
         let forever = platform.with_lock_wait(Duration::MAX);
         assert!(forever.compare_and_set_write_number(&device, 2, 3).unwrap());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A record is started only where there is none, and under the record's lock, as a
+    /// compare-and-set is.
+    #[test]
+    fn a_record_is_started_only_where_there_is_none() {
+        let folder =
+            std::env::temp_dir().join(format!("cairndb-system-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let device = [8; 16];
+        let platform = SystemPlatform::new(&folder)
+            .unwrap()
+            .with_lock_wait(Duration::from_millis(50));
+        assert!(platform.create_write_number(&device, 0).unwrap());
+        assert_eq!(platform.load_write_number(&device).unwrap(), Some(0));
+        assert!(
+            platform
+                .compare_and_set_write_number(&device, 0, 7)
+                .unwrap()
+        );
+        assert!(!platform.create_write_number(&device, 0).unwrap());
+        assert_eq!(platform.load_write_number(&device).unwrap(), Some(7));
+        let other = [9; 16];
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(platform.file(&other).with_extension("lock"))
+            .unwrap();
+        held.lock().unwrap();
+        let error = platform.create_write_number(&other, 0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DatabaseLocked, "{error}");
+        assert_eq!(platform.load_write_number(&other).unwrap(), None);
+        drop(held);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

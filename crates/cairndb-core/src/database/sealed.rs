@@ -252,8 +252,12 @@ impl Database {
                         return Ok(());
                     }
                 }
-                // The first: started at 0 the way every record starts, then moved.
-                None => self.platform.store_write_number(&key, 0)?,
+                // The first: started at 0 the way every record starts, then moved. Only where
+                // there is still none: another copy may have started it, and moved it, since
+                // the read.
+                None => {
+                    self.platform.create_write_number(&key, 0)?;
+                }
             }
         }
     }
@@ -327,6 +331,71 @@ mod tests {
         db.record_report_sequence(&sync_id, 9).unwrap();
         db.record_report_sequence(&sync_id, 5).unwrap();
         assert_eq!(db.recorded_report_sequence(&sync_id).unwrap(), 9);
+    }
+
+    /// Another copy starts the report sequence's record, and moves it to 7, between this copy's
+    /// read that finds none and its own start of it: the record is not set back.
+    #[test]
+    fn a_report_sequence_record_another_copy_started_is_not_set_back() {
+        struct StartedMeanwhile {
+            inner: Arc<TestPlatform>,
+            key: DeviceId,
+            read: std::sync::atomic::AtomicBool,
+        }
+        impl Platform for StartedMeanwhile {
+            fn now(&self) -> i64 {
+                self.inner.now()
+            }
+            fn fill_random(&self, bytes: &mut [u8]) -> Result<()> {
+                self.inner.fill_random(bytes)
+            }
+            fn load_write_number(&self, device: &DeviceId) -> Result<Option<u64>> {
+                let held = self.inner.load_write_number(device)?;
+                if *device == self.key && !self.read.swap(true, AtomicOrdering::Relaxed) {
+                    self.inner.store_write_number(device, 7)?;
+                }
+                Ok(held)
+            }
+            fn store_write_number(&self, device: &DeviceId, number: u64) -> Result<()> {
+                self.inner.store_write_number(device, number)
+            }
+            fn compare_and_set_write_number(
+                &self,
+                device: &DeviceId,
+                expected: u64,
+                number: u64,
+            ) -> Result<bool> {
+                self.inner
+                    .compare_and_set_write_number(device, expected, number)
+            }
+            fn create_write_number(&self, device: &DeviceId, number: u64) -> Result<bool> {
+                self.inner.create_write_number(device, number)
+            }
+            fn remove_file(&self, path: &std::path::Path) -> Result<()> {
+                self.inner.remove_file(path)
+            }
+            fn file_exists(&self, path: &std::path::Path) -> Result<bool> {
+                self.inner.file_exists(path)
+            }
+        }
+        let sync_id = [3; 16];
+        let key = record_id(b"cairndb/report-sequence", &sync_id);
+        let inner = Arc::new(TestPlatform::new(1, 7));
+        let schema = Schema::from_json(&serde_json::json!({
+            "version": 1,
+            "collections": { "items": { "primaryKey": "id", "fields": { "id": { "type": "string" } } } }
+        }))
+        .unwrap();
+        let platform = StartedMeanwhile {
+            inner: Arc::clone(&inner),
+            key,
+            read: std::sync::atomic::AtomicBool::new(false),
+        };
+        let db = Database::open(Location::Memory, "t", &[schema], Box::new(platform)).unwrap();
+        db.record_report_sequence(&sync_id, 5).unwrap();
+        assert_eq!(inner.load_write_number(&key).unwrap(), Some(7));
+        db.record_report_sequence(&sync_id, 9).unwrap();
+        assert_eq!(inner.load_write_number(&key).unwrap(), Some(9));
     }
 
     /// A claim kept in the file whose record was not moved yet (the process stopped between
@@ -1131,6 +1200,13 @@ mod tests {
             }
             self.inner
                 .compare_and_set_write_number(device, expected, number)
+        }
+        /// Fails only when the record cannot be read: no mode is about starting one.
+        fn create_write_number(&self, device: &DeviceId, number: u64) -> Result<bool> {
+            if *device == self.id && self.mode.load(AtomicOrdering::Relaxed) == UNREADABLE {
+                return err(ErrorKind::Storage, "the record cannot be read");
+            }
+            self.inner.create_write_number(device, number)
         }
         fn remove_file(&self, path: &std::path::Path) -> Result<()> {
             self.inner.remove_file(path)

@@ -5,7 +5,8 @@
 //! order in which they can be taken in. A transaction whose writes compaction removed is given
 //! as its row only. Making one reads the log in one read transaction; loading one takes it into
 //! an empty database, or into one that starts again from it (`restart`), in one SQLite
-//! transaction, every check passed or nothing kept. Both hold at most one item in memory.
+//! transaction, every check passed or nothing kept. Both hold at most one item in memory, and
+//! loading a bounded list of the records still to compute (`to_compute`).
 
 #![cfg_attr(
     not(feature = "raw-entries"),

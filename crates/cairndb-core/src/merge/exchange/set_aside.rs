@@ -389,23 +389,27 @@ impl Database {
             .map(|m| m.txn)
             .collect();
         // What a pinned transaction depends on stays too, so the log still holds everything
-        // each write in it saw.
+        // each write in it saw. For each device id, the highest write number a kept transaction
+        // saw: a transaction from at most it is needed. So each pass costs one look per moved
+        // transaction, however many are kept.
+        let mut seen: BTreeMap<DeviceId, i64> = BTreeMap::new();
+        for t in kept.iter().filter_map(|k| by_txn.get(k)) {
+            raise_seen(&mut seen, t);
+        }
         loop {
-            let needed: Vec<i64> = moved
+            let needed: Vec<(i64, &Txn)> = moved
                 .iter()
                 .filter(|m| !kept.contains(&m.txn))
-                .filter(|m| {
-                    by_txn.get(&m.txn).is_some_and(|t| {
-                        kept.iter()
-                            .any(|k| by_txn.get(k).is_some_and(|k| depends_on(k, t)))
-                    })
-                })
-                .map(|m| m.txn)
+                .filter_map(|m| Some((m.txn, *by_txn.get(&m.txn)?)))
+                .filter(|(_, t)| seen.get(&t.device).is_some_and(|&n| t.first <= n))
                 .collect();
             if needed.is_empty() {
                 break;
             }
-            kept.extend(needed);
+            for (txn, t) in needed {
+                raise_seen(&mut seen, t);
+                kept.insert(txn);
+            }
         }
         moved.retain(|m| !kept.contains(&m.txn));
         let mut lowest_pinned: BTreeMap<DeviceId, u64> = BTreeMap::new();
@@ -765,13 +769,15 @@ fn excluded(txns: &[Txn], rules: &Rules) -> Vec<Option<&'static str>> {
     }
 }
 
-/// Whether transaction `a` saw a write of transaction `b`: a later one of the same device, or
-/// its `saw` reaches `b`'s first write.
-fn depends_on(a: &Txn, b: &Txn) -> bool {
-    if a.device == b.device {
-        return a.first > b.first;
+/// Raises `seen` to the writes transaction `t` saw: the earlier writes of its own device, and
+/// those its `saw` names. A transaction `b` with `b.first` at most `seen[b.device]` is one that
+/// `t`, or another transaction `seen` was raised for, depends on.
+fn raise_seen(seen: &mut BTreeMap<DeviceId, i64>, t: &Txn) {
+    let own = std::iter::once((&t.device, t.first - 1));
+    for (device, n) in own.chain(t.saw.iter().map(|(d, &n)| (d, n))) {
+        let entry = seen.entry(*device).or_insert(n);
+        *entry = (*entry).max(n);
     }
-    a.saw.get(&b.device).is_some_and(|&n| n >= b.first)
 }
 
 fn lower(lowest: &mut BTreeMap<DeviceId, i64>, txn: &Txn) {

@@ -120,6 +120,9 @@ impl Platform for Meanwhile {
         self.inner
             .compare_and_set_write_number(device, expected, number)
     }
+    fn create_write_number(&self, device: &DeviceId, number: u64) -> cairndb::Result<bool> {
+        self.inner.create_write_number(device, number)
+    }
     fn remove_file(&self, path: &Path) -> cairndb::Result<()> {
         if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
             meanwhile();

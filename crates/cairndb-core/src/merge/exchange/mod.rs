@@ -17,6 +17,7 @@
 //! - [`compact`]: removing the writes that stable writes replaced, for sync's compaction.
 //! - [`snapshot`]: a snapshot's content, made from the log and taken in by an empty database,
 //!   or by one that starts again from it.
+//! - [`to_compute`]: the records taken-in transactions leave to compute once, at the end.
 //! - [`checks`]: the checks a received entry's writes must pass (`spec/storage.md` section 5.5).
 
 mod apply;
@@ -26,6 +27,7 @@ mod entry;
 mod queue;
 mod set_aside;
 mod snapshot;
+mod to_compute;
 
 pub(crate) use checks::check_change;
 pub use compact::CompactReport;
@@ -38,6 +40,7 @@ pub(crate) use entry::{
 pub use set_aside::SetAsideReport;
 #[cfg(feature = "raw-entries")]
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotLoad, SnapshotReport};
+pub(crate) use to_compute::ToCompute;
 
 use std::collections::BTreeMap;
 

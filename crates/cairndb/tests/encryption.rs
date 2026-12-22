@@ -1213,6 +1213,9 @@ impl Platform for ZeroRandom {
         self.0
             .compare_and_set_write_number(device, expected, number)
     }
+    fn create_write_number(&self, device: &DeviceId, number: u64) -> cairndb::Result<bool> {
+        self.0.create_write_number(device, number)
+    }
     fn remove_write_number(&self, device: &DeviceId) -> cairndb::Result<()> {
         self.0.remove_write_number(device)
     }

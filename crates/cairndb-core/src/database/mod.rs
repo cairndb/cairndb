@@ -137,9 +137,19 @@ pub struct Database {
     /// tests.
     #[cfg(test)]
     pub(crate) received_edits: std::cell::Cell<u64>,
+    /// How many records received transactions left to compute from their whole log
+    /// (`spec/storage.md` section 9.2), for tests.
+    #[cfg(test)]
+    pub(crate) received_computes: std::cell::Cell<u64>,
+    /// What translating writes took (`spec/migrations.md` section 4), for tests.
+    #[cfg(test)]
+    pub(crate) translating: std::cell::Cell<crate::migrate::Translating>,
     /// How many times `apply` tried an entry, for tests.
     #[cfg(test)]
     pub(crate) apply_tries: std::cell::Cell<usize>,
+    /// The records the received transactions of the running SQLite transaction left to compute,
+    /// each once, before it commits (`spec/storage.md` section 9.2). Empty between calls.
+    pub(crate) to_compute: crate::merge::exchange::ToCompute,
     /// The layer the database's files go through, if any. It comes after the connection, so
     /// that it is dropped after the connection that uses it.
     pub(crate) layer: Option<Box<dyn FileLayer>>,

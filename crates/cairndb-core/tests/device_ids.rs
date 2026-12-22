@@ -264,6 +264,19 @@ impl Platform for FailingPlatform {
         self.0
             .compare_and_set_write_number(device, expected, number)
     }
+    fn create_write_number(
+        &self,
+        device: &cairndb_core::DeviceId,
+        number: u64,
+    ) -> cairndb_core::Result<bool> {
+        if number > 0 {
+            return Err(cairndb_core::Error::new(
+                ErrorKind::Storage,
+                "the disk is full",
+            ));
+        }
+        self.0.create_write_number(device, number)
+    }
     fn remove_file(&self, path: &std::path::Path) -> cairndb_core::Result<()> {
         self.0.remove_file(path)
     }

@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::entry::{Received, ReceivedWrite, decode};
 use super::queue::Queue;
 use super::set_aside::{Replaces, Rules};
-use super::{ApplyReport, Entry, encoding};
+use super::{ApplyReport, Entry, ToCompute, encoding};
 use crate::database::{Database, Durability, set_meta};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::merge::clock::{self, WallCache};
@@ -69,9 +69,10 @@ impl Database {
     ///
     /// `storage` or `storageFull` if SQLite or the platform fails. The entries taken in before
     /// the failure stay stored, unless SQLite itself rolled the whole transaction back (as it
-    /// may when the storage is full): then none of them is. Either way, sending the same
-    /// entries again is safe: those already held are ignored. A refused entry is not an error
-    /// of this call: it is listed in the report.
+    /// may when the storage is full), or the records they touched could not be computed, at the
+    /// end of the call or, in a call that touches many records, part way through it: then none
+    /// of them is. Either way, sending the same entries again is safe: those already held are
+    /// ignored. A refused entry is not an error of this call: it is listed in the report.
     ///
     /// Live queries get at most one update for the whole call, after the entries are in.
     #[cfg(feature = "raw-entries")]
@@ -130,8 +131,9 @@ impl Database {
     }
 
     /// Runs `work` in one SQLite transaction that takes in received transactions. If `work`
-    /// fails, what it did before is kept or undone as `partly` says. The records `work` lists
-    /// as touched are given to the live queries once it commits.
+    /// fails, what it did before is kept or undone as `partly` says; if computing the records
+    /// it left ([`Database::to_compute`]) fails, all of it is undone whatever `partly` says.
+    /// The records `work` lists as touched are given to the live queries once it commits.
     pub(super) fn in_received_transaction<T>(
         &mut self,
         partly: Partly,
@@ -141,16 +143,33 @@ impl Database {
         let reports = self.report_counts();
         let mut touched = Vec::new();
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = work(self, &mut touched);
-        if result.is_err() && partly == Partly::Undone && !self.conn.is_autocommit() {
+        self.to_compute = ToCompute::default();
+        let mut result = work(self, &mut touched);
+        // A computation of the waiting records that failed part way left derived rows that do
+        // not match the log: nothing of the call may be kept.
+        let mut undone = result.is_err() && (partly == Partly::Undone || self.to_compute.failed);
+        // The records the taken-in transactions left are computed once each, before the commit
+        // (`spec/storage.md` section 9.2). Without them the derived rows would not match the
+        // log: if that fails, nothing of the call is stored.
+        if !undone
+            && !self.conn.is_autocommit()
+            && let Err(error) = self.compute_received()
+        {
+            undone = true;
+            result = result.and(Err(error));
+        }
+        self.to_compute = ToCompute::default();
+        // Once it is to be undone, it is never committed, even if the rollback fails: SQLite
+        // then rolls it back when the connection closes, or the file is opened again.
+        if undone && !self.conn.is_autocommit() {
             let _ = self.conn.execute_batch("ROLLBACK");
         }
-        // SQLite may have rolled the whole transaction back after an error (a full storage, an
-        // I/O error): nothing of the call is stored then.
-        let ended = if self.conn.is_autocommit() {
+        // SQLite may also have rolled the whole transaction back itself after an error (a full
+        // storage, an I/O error): nothing of the call is stored then either.
+        let ended = if undone || self.conn.is_autocommit() {
             err(
                 ErrorKind::Storage,
-                "SQLite rolled back the transaction of the entries",
+                "the transaction of the entries was rolled back",
             )
         } else {
             self.conn.execute_batch("COMMIT").map_err(|error| {
@@ -507,9 +526,11 @@ impl Database {
         }))
     }
 
-    /// Stores a received transaction and computes the records it touched
-    /// (`spec/storage.md` section 9.2), inside a savepoint of the SQLite transaction
-    /// [`Database::apply`] holds. Returns the records it touched.
+    /// Stores a received transaction and updates the records it touched by the shortcut where
+    /// it covers them (`spec/storage.md` section 9.2), inside a savepoint of the SQLite
+    /// transaction [`Database::in_received_transaction`] holds. The other records wait in
+    /// [`Database::to_compute`], which that call computes before it commits. Returns the
+    /// records it touched.
     fn take_in(&mut self, received: &Received) -> Result<TouchedRecords> {
         let savepoint = Savepoint::begin(&self.conn)?;
         let mut add_device = self
@@ -576,27 +597,35 @@ impl Database {
         )?;
         set_meta(&self.conn, "clockWall", clock.0)?;
         set_meta(&self.conn, "clockCount", clock.1)?;
+        // A record the shortcut does not cover is computed from its whole log once, at the end
+        // of the SQLite transaction; until then a later write of it cannot take the shortcut
+        // either, since its derived rows do not show this one.
         let saw = SawMap::of(received);
+        let mut to_compute = Vec::new();
         for (&(collection, key), only) in &only_writes {
             let edited = match only {
-                Some((number, write)) => self.received_edit(&saw, dev, *number, write)?,
-                None => false,
+                Some((number, write)) if !self.to_compute.holds(collection, key) => {
+                    self.received_edit(&saw, dev, *number, write)?
+                }
+                _ => false,
             };
             if !edited {
-                derived::recompute(self, std::iter::once((collection, key.to_owned())))?;
+                to_compute.push((collection, key.to_owned()));
             }
         }
-        // A put no record shows once the transaction is in, such as one a later write of it
-        // removed, never came into use: its address is out of use from the start.
         let named = received
             .writes
             .iter()
             .flat_map(|w| &w.attachments)
             .map(|a| crate::attachment::address_of(&a.value))
             .collect::<Result<Vec<_>>>()?;
-        crate::attachment::named_out_of_use(self, named.into_iter().flatten())?;
         savepoint.release()?;
+        self.to_compute.records.extend(to_compute);
+        self.to_compute.named.extend(named.into_iter().flatten());
         self.clock = clock;
+        if self.to_compute.is_full() {
+            self.compute_received()?;
+        }
         Ok(touched)
     }
 
@@ -1141,9 +1170,11 @@ mod tests {
             entries[1].as_bytes(),
             &saw,
         ));
+        // The insert first: a record a call computes in full takes no shortcut in that call.
+        assert_eq!(b.apply(&entries[..1]).unwrap().applied, 1);
         let before = b.received_edits.get();
-        let report = b.apply(&entries).unwrap();
-        assert_eq!(report.applied, 2, "{report:?}");
+        let report = b.apply(&entries[1..]).unwrap();
+        assert_eq!(report.applied, 1, "{report:?}");
         assert_eq!(
             b.received_edits.get(),
             before + 1,

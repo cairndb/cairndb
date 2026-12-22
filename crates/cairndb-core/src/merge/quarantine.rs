@@ -173,23 +173,29 @@ fn add_dependents(
             saw: read_vector(&saw, &devs)?,
         });
     }
+    // For each device row, the lowest first write number of a bad transaction: a transaction
+    // depends on a bad one if it is a later one of the same device, or it saw that write. So
+    // each pass costs one look per device a transaction names, however many are bad.
+    let mut lowest: HashMap<i64, i64> = HashMap::new();
+    for row in all.iter().filter(|r| bad.contains_key(&r.txn)) {
+        lower(&mut lowest, row);
+    }
+    // The log is mostly in causal order, so one pass mostly finds every dependent; more passes
+    // run until none is added.
     loop {
-        let set: Vec<(i64, i64)> = all
-            .iter()
-            .filter(|r| bad.contains_key(&r.txn))
-            .map(|r| (r.dev, r.first))
-            .collect();
         let mut grew = false;
         for row in &all {
             if bad.contains_key(&row.txn) {
                 continue;
             }
-            let depends = set.iter().any(|&(dev, first)| {
-                (row.dev == dev && row.first > first)
-                    || row.saw.get(&dev).is_some_and(|&n| n >= first)
-            });
+            let depends = lowest.get(&row.dev).is_some_and(|&f| row.first > f)
+                || row
+                    .saw
+                    .iter()
+                    .any(|(dev, &n)| lowest.get(dev).is_some_and(|&f| n >= f));
             if depends {
                 bad.insert(row.txn, "dependent");
+                lower(&mut lowest, row);
                 grew = true;
             }
         }
@@ -197,6 +203,11 @@ fn add_dependents(
             return Ok(all);
         }
     }
+}
+
+fn lower(lowest: &mut HashMap<i64, i64>, row: &Row) {
+    let entry = lowest.entry(row.dev).or_insert(row.first);
+    *entry = (*entry).min(row.first);
 }
 
 /// A transaction to move out of the log.

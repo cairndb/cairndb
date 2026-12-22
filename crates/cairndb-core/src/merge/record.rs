@@ -22,7 +22,7 @@
 //! section 4). Translation needs the record as an older version shows it, from some of its
 //! writes, so the same merge serves both.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use rusqlite::types::Value as SqlValue;
@@ -146,21 +146,22 @@ struct Context<'a> {
 
 /// Merges the writes of `input`.
 pub(crate) fn merge(input: &Input<'_>) -> Result<Merged> {
-    // The current life: the writes no insert saw.
+    let context = Context {
+        input,
+        life: current_life(input),
+    };
+    context.derive()
+}
+
+/// The writes of the current life, in write order: those no insert saw.
+fn current_life(input: &Input<'_>) -> Vec<usize> {
     let inserts: Vec<usize> = input
         .subset
         .iter()
         .copied()
         .filter(|&i| kind::is_insert(input.writes[i].kind))
         .collect();
-    let life: Vec<usize> = input
-        .subset
-        .iter()
-        .copied()
-        .filter(|&w| !inserts.iter().any(|&i| i != w && input.log.saw(i, w)))
-        .collect();
-    let context = Context { input, life };
-    context.derive()
+    input.log.unseen_by(input.subset, &inserts)
 }
 
 impl Context<'_> {
@@ -256,12 +257,40 @@ impl Context<'_> {
         Ok(out)
     }
 
-    /// Whether write `x` closes the delete `d` it saw (`spec/storage.md` section 9.3): a
-    /// migration delete is closed by any insert, delete or keep; a user's delete only by a write
-    /// whose stored kind is an insert, a delete or a keep, or by an insert a migration deleted.
-    fn closes(&self, x: usize, d: usize) -> bool {
+    /// The deletes of the current life that are open, in write order: those no write that closes
+    /// them saw.
+    fn open_deletes(&self) -> Vec<usize> {
+        let (by_users, by_migrations): (Vec<usize>, Vec<usize>) = self
+            .life
+            .iter()
+            .copied()
+            .filter(|&d| kind::is_delete(self.write_kind(d)))
+            .partition(|&d| self.write_kind(d) == kind::DELETE);
+        let mut open = Vec::new();
+        for (deletes, by_user) in [(by_users, true), (by_migrations, false)] {
+            if deletes.is_empty() {
+                continue;
+            }
+            let closing: Vec<usize> = self
+                .input
+                .subset
+                .iter()
+                .copied()
+                .filter(|&x| self.closes(x, by_user))
+                .collect();
+            open.extend(self.input.log.unseen_by(&deletes, &closing));
+        }
+        open.sort_unstable();
+        open
+    }
+
+    /// Whether write `x` closes the deletes it saw (`spec/storage.md` section 9.3), those
+    /// `by_user` or those by migrations: a migration delete is closed by any insert, delete or
+    /// keep; a user's delete only by a write whose stored kind is an insert, a delete or a keep,
+    /// or by an insert a migration deleted.
+    fn closes(&self, x: usize, by_user: bool) -> bool {
         let x_kind = self.write_kind(x);
-        if self.write_kind(d) == kind::DELETE {
+        if by_user {
             matches!(
                 self.write(x).stored_kind,
                 kind::INSERT | kind::DELETE | kind::KEEP
@@ -290,25 +319,14 @@ impl Context<'_> {
         {
             return (None, false);
         }
-        // A delete is open if no write that closes it saw it.
-        let open: Vec<usize> = self
-            .life
-            .iter()
-            .copied()
-            .filter(|&d| kind::is_delete(self.write_kind(d)))
-            .filter(|&d| {
-                !self
-                    .input
-                    .subset
-                    .iter()
-                    .any(|&x| x != d && self.saw(x, d) && self.closes(x, d))
-            })
-            .collect();
+        let open = self.open_deletes();
         let migration = open.iter().any(|&d| self.write_kind(d) != kind::DELETE);
         if open.is_empty() {
             return (Some(Vec::new()), migration);
         }
         // Every write but a delete is an edit; it is unseen if an open delete did not see it.
+        // A device's delete closes its earlier ones of the same kind, so there are at most two
+        // open ones for each device, however many writes the record has.
         let unseen: Vec<usize> = self
             .life
             .iter()
@@ -354,7 +372,8 @@ impl Context<'_> {
             ..def.clone()
         };
         let mut additions: Vec<(usize, Vec<u8>, FieldValue)> = Vec::new();
-        let mut removals: Vec<(usize, Vec<u8>)> = Vec::new();
+        // By each removed value's bytes: the writes that removed it, and those that added it.
+        let mut removals: HashMap<Vec<u8>, (Vec<usize>, Vec<usize>)> = HashMap::new();
         for &w in &self.life {
             let Some(change) = self.write(w).changes.get(&field) else {
                 continue;
@@ -376,20 +395,25 @@ impl Context<'_> {
                     if change.op == op::SET_ADD {
                         additions.push((w, value.to_cbor(), value));
                     } else {
-                        removals.push((w, value.to_cbor()));
+                        removals.entry(value.to_cbor()).or_default().0.push(w);
                     }
                 }
                 _ => return Err(corrupt("a change that does not fit a set")),
             }
         }
+        // Only removed values are grouped: a set may start with very many values, and a map of
+        // them all would take much more memory than they do.
+        for (w, bytes, _) in &additions {
+            if let Some((_, added)) = removals.get_mut(bytes) {
+                added.push(*w);
+            }
+        }
+        // What is left are the values every addition of which some removal saw.
+        removals.retain(|_, (removed, added)| self.input.log.unseen_by(added, removed).is_empty());
         let mut items: Vec<FieldValue> = additions
-            .iter()
-            .filter(|(a, bytes, _)| {
-                !removals
-                    .iter()
-                    .any(|(r, removed)| removed == bytes && self.saw(*r, *a))
-            })
-            .map(|(_, _, value)| value.clone())
+            .into_iter()
+            .filter(|(_, bytes, _)| !removals.contains_key(bytes))
+            .map(|(_, _, value)| value)
             .collect();
         sort_set(&mut items);
         Ok(SqlValue::Text(
@@ -779,5 +803,323 @@ impl FieldContext<'_> {
             Err(message) => Err(message),
         };
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::test_random::Random;
+    use crate::{Location, Schema, TestPlatform};
+
+    fn open() -> Database {
+        let schema = Schema::parse(
+            r#"{"version": 1, "collections": {"notes": {"primaryKey": "id", "fields": {
+                "id": {"type": "string"},
+                "tags": {"type": "array", "items": "string", "conflicts": "set"}}}}}"#,
+        )
+        .unwrap();
+        let platform = Box::new(Arc::new(TestPlatform::new(1_000, 1)));
+        Database::open(Location::Memory, "test", &[schema], platform).unwrap()
+    }
+
+    /// The field id of `tags`.
+    fn tags(view: &View<'_>) -> FieldId {
+        view.value_fields().next().unwrap().1
+    }
+
+    /// Write `place` of a log made by hand: number `number` of device `dev`.
+    fn write(place: usize, dev: u8, number: i64, txn: i64, write_kind: i64) -> LogWrite {
+        LogWrite {
+            dev: i64::from(dev),
+            number,
+            device: [dev; 16],
+            wall: i64::try_from(place).unwrap(),
+            count: 0,
+            kind: write_kind,
+            stored_kind: match write_kind {
+                kind::MIGRATION_INSERT_DELETE => kind::INSERT,
+                kind::MIGRATION_DELETE | kind::MIGRATION_KEEP => kind::UPDATE,
+                stored => stored,
+            },
+            on_delete: 1,
+            schema: 1,
+            txn,
+            changes: BTreeMap::new(),
+            attachments: BTreeMap::new(),
+        }
+    }
+
+    fn change(op: i64, value: &FieldValue) -> LogChange {
+        LogChange {
+            op,
+            rule: None,
+            value: value.to_cbor(),
+            made: 1,
+            step: None,
+        }
+    }
+
+    fn tag(n: usize) -> FieldValue {
+        FieldValue::Str(format!("t{n}"))
+    }
+
+    /// Runs `check` on the writes `subset` of `log` as version 1 shows them.
+    fn with_input<T>(
+        db: &Database,
+        log: &RecordLog,
+        subset: &[usize],
+        check: impl FnOnce(&Input<'_>) -> T,
+    ) -> T {
+        let view = db.view("notes").unwrap();
+        let writes: Vec<Rc<LogWrite>> = log.writes.iter().cloned().map(Rc::new).collect();
+        check(&Input {
+            db,
+            view: &view,
+            version: 1,
+            key: "k",
+            log,
+            writes: &writes,
+            subset,
+            collapse: None,
+            report: false,
+        })
+    }
+
+    /// Every write of `log`.
+    fn all(log: &RecordLog) -> Vec<usize> {
+        (0..log.writes.len()).collect()
+    }
+
+    /// The current life, the open deletes and the set's values, each by its definition: one
+    /// pair of writes at a time.
+    fn by_definition(input: &Input<'_>, field: FieldId) -> (Vec<usize>, Vec<usize>, String) {
+        let all = input.subset;
+        let saw = |a: usize, b: usize| input.log.saw(a, b);
+        let life: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&w| {
+                !all.iter()
+                    .any(|&i| kind::is_insert(input.writes[i].kind) && saw(i, w))
+            })
+            .collect();
+        // The kinds that close a delete it saw, written out as `spec/storage.md` section 9.3
+        // gives them.
+        let closes = |x: usize, d: usize| {
+            let (made, stored) = (input.writes[x].kind, input.writes[x].stored_kind);
+            if input.writes[d].kind == kind::DELETE {
+                [kind::INSERT, kind::DELETE, kind::KEEP].contains(&stored)
+                    || made == kind::MIGRATION_INSERT_DELETE
+            } else {
+                [
+                    kind::INSERT,
+                    kind::DELETE,
+                    kind::KEEP,
+                    kind::MIGRATION_INSERT_DELETE,
+                    kind::MIGRATION_DELETE,
+                    kind::MIGRATION_KEEP,
+                ]
+                .contains(&made)
+            }
+        };
+        let open = life
+            .iter()
+            .copied()
+            .filter(|&d| kind::is_delete(input.writes[d].kind))
+            .filter(|&d| !all.iter().any(|&x| saw(x, d) && closes(x, d)))
+            .collect();
+        let change_of = |w: usize| input.writes[w].changes.get(&field);
+        let mut values: Vec<String> = Vec::new();
+        for &a in &life {
+            let Some(added) = change_of(a).filter(|c| c.op != op::SET_REMOVE) else {
+                continue;
+            };
+            let items = match cbor::decode(&added.value).unwrap() {
+                Item::Array(items) => items,
+                item => vec![item],
+            };
+            for item in items {
+                let Item::Text(text) = item else {
+                    panic!("a tag that is not text")
+                };
+                let bytes = FieldValue::Str(text.clone()).to_cbor();
+                let removed = life.iter().any(|&r| {
+                    saw(r, a)
+                        && change_of(r).is_some_and(|c| c.op == op::SET_REMOVE && c.value == bytes)
+                });
+                if !removed {
+                    values.push(text);
+                }
+            }
+        }
+        values.sort();
+        values.dedup();
+        (life, open, serde_json::to_string(&values).unwrap())
+    }
+
+    /// A random log whose writes add, remove and set values of the set `field`, each device's in
+    /// transactions of one to four writes.
+    fn random_log(rng: &mut Random, field: FieldId) -> RecordLog {
+        let devices = 1 + rng.below(5);
+        let inserts = [2, 10, 40][rng.below(3)];
+        let mut held = vec![0_i64; devices];
+        let (mut writes, mut vectors) = (Vec::new(), HashMap::new());
+        // The running transaction: its device, its number and how many writes it still gets.
+        let (mut dev, mut txn, mut left) = (0, 0, 0);
+        for place in 0..=rng.below(90) {
+            if left == 0 {
+                dev = rng.below(devices);
+                txn += 1;
+                left = 1 + rng.below(4);
+                let mut vector = HashMap::new();
+                for (other, &number) in held.iter().enumerate() {
+                    if other != dev && number > 0 && rng.chance(50) {
+                        let seen = 1 + rng.below(usize::try_from(number).unwrap());
+                        vector.insert(i64::try_from(other).unwrap(), i64::try_from(seen).unwrap());
+                    }
+                }
+                vectors.insert(txn, vector);
+            }
+            left -= 1;
+            held[dev] += 1;
+            let write_kind = if rng.chance(inserts) {
+                *rng.pick(&[kind::INSERT, kind::MIGRATION_INSERT_DELETE])
+            } else {
+                *rng.pick(&[
+                    kind::UPDATE,
+                    kind::UPDATE,
+                    kind::UPDATE,
+                    kind::DELETE,
+                    kind::RESOLVE,
+                    kind::KEEP,
+                    kind::MIGRATION_DELETE,
+                    kind::MIGRATION_KEEP,
+                ])
+            };
+            let mut made = write(
+                place,
+                u8::try_from(dev).unwrap(),
+                held[dev],
+                txn,
+                write_kind,
+            );
+            let tagged = if kind::is_insert(write_kind) {
+                Some(change(op::SET, &FieldValue::Array(vec![tag(0), tag(1)])))
+            } else if rng.chance(80) {
+                let which = *rng.pick(&[op::SET_ADD, op::SET_REMOVE]);
+                Some(change(which, &tag(rng.below(4))))
+            } else {
+                None
+            };
+            made.changes.extend(tagged.map(|c| (field, c)));
+            writes.push(made);
+        }
+        RecordLog::of(writes, vectors)
+    }
+
+    #[test]
+    fn life_open_deletes_and_sets_are_those_of_the_definition() {
+        let db = open();
+        let field = tags(&db.view("notes").unwrap());
+        let mut rng = Random(11);
+        // How many cases had each result worth comparing.
+        let (mut ended, mut opened, mut closed, mut removed) = (0, 0, 0, 0);
+        for case in 0..1_500 {
+            let log = random_log(&mut rng, field);
+            let whole = all(&log);
+            let some = [30, 70].map(|percent| -> Vec<usize> {
+                whole
+                    .iter()
+                    .copied()
+                    .filter(|_| rng.chance(percent))
+                    .collect()
+            });
+            let mut check = |input: &Input<'_>| {
+                let (life, open, values) = by_definition(input, field);
+                let context = Context {
+                    input,
+                    life: current_life(input),
+                };
+                assert_eq!(context.life, life, "case {case}: the current life");
+                assert_eq!(context.open_deletes(), open, "case {case}: open deletes");
+                let (_, _, def) = input.view.value_fields().next().unwrap();
+                assert_eq!(
+                    context.set(field, def).unwrap(),
+                    SqlValue::Text(values.clone()),
+                    "case {case}: the set"
+                );
+                let deletes = life
+                    .iter()
+                    .filter(|&&d| kind::is_delete(input.writes[d].kind))
+                    .count();
+                ended += u32::from(life.len() < input.subset.len());
+                opened += u32::from(!open.is_empty());
+                closed += u32::from(open.len() < deletes);
+                removed += u32::from(values.len() < r#"["t0","t1"]"#.len());
+            };
+            for subset in [&whole, &some[0], &some[1]] {
+                with_input(&db, &log, subset, &mut check);
+            }
+        }
+        assert!(
+            ended.min(opened).min(closed).min(removed) > 300,
+            "{ended} {opened} {closed} {removed}"
+        );
+    }
+
+    /// Gives the kind and the set change of the write at a place of a log.
+    type Make<'a> = &'a dyn Fn(usize) -> (i64, Option<LogChange>);
+
+    /// How often a merge of `log` looks at what a write saw.
+    fn looks(db: &Database, log: &RecordLog) -> u64 {
+        let before = log.looks.get();
+        with_input(db, log, &all(log), |input| merge(input).unwrap());
+        log.looks.get() - before
+    }
+
+    /// One transaction with `count` writes of each kind that was compared with every other:
+    /// a merge looks at each a few times, not at each pair.
+    #[test]
+    fn a_merge_grows_linearly_with_the_writes_of_a_transaction() {
+        let db = open();
+        let field = tags(&db.view("notes").unwrap());
+        let one_transaction = |count: usize, make: Make<'_>| {
+            let mut writes = vec![write(0, 1, 1, 0, kind::INSERT)];
+            for place in 1..=count {
+                let (write_kind, tagged) = make(place);
+                let mut made = write(place, 2, i64::try_from(place).unwrap(), 1, write_kind);
+                made.changes.extend(tagged.map(|c| (field, c)));
+                writes.push(made);
+            }
+            RecordLog::of(
+                writes,
+                HashMap::from([(0, HashMap::new()), (1, HashMap::from([(1, 1)]))]),
+            )
+        };
+        let cases: [(&str, Make<'_>); 5] = [
+            ("deletes", &|_| (kind::DELETE, None)),
+            ("migration deletes", &|_| (kind::MIGRATION_DELETE, None)),
+            ("inserts", &|_| (kind::INSERT, None)),
+            ("one value added and removed", &|n| {
+                let which = [op::SET_ADD, op::SET_REMOVE][n % 2];
+                (kind::UPDATE, Some(change(which, &tag(0))))
+            }),
+            ("many values added and removed", &|n| {
+                let which = [op::SET_ADD, op::SET_REMOVE][n % 2];
+                (kind::UPDATE, Some(change(which, &tag(n / 2))))
+            }),
+        ];
+        for (what, make) in cases {
+            let (one, two) = (
+                looks(&db, &one_transaction(1_000, make)),
+                looks(&db, &one_transaction(2_000, make)),
+            );
+            assert!(one <= 10 * 1_000, "{what}: {one} looks at 1,000 writes");
+            assert!(two <= 2 * one + 10, "{what}: {one} looks, then {two}");
+        }
     }
 }

@@ -246,7 +246,8 @@ impl Database {
     ///   a CairnDB database (another app's SQLite database is left as it is);
     /// - `databaseLocked` if the file is open in another connection, in this process or
     ///   another;
-    /// - `storage` if SQLite or the platform fails.
+    /// - `storage` if SQLite or the platform fails, or the file is damaged: for example, the
+    ///   schema version it runs at is not the newest it holds, or it holds one below 1.
     pub fn open(
         location: Location<'_>,
         name: &str,
@@ -378,17 +379,18 @@ impl Database {
             #[cfg(test)]
             received_edits: std::cell::Cell::new(0),
             #[cfg(test)]
+            received_computes: std::cell::Cell::new(0),
+            #[cfg(test)]
+            translating: std::cell::Cell::default(),
+            #[cfg(test)]
             apply_tries: std::cell::Cell::new(0),
+            to_compute: crate::merge::exchange::ToCompute::default(),
             layer,
             files_lock,
         };
         db.migrations.check(&db.chain)?;
-        db.version = u32::try_from(meta_i64(&db.conn, "schemaVersion")?)
-            .map_err(|_| Error::new(ErrorKind::Storage, "a schema version beyond 32 bits"))?;
-        db.clock = (
-            meta_i64(&db.conn, "clockWall")?,
-            meta_i64(&db.conn, "clockCount")?,
-        );
+        db.version = running_version(&db.conn)?;
+        db.clock = held_clock(&db.conn)?;
         db.check_copied()?;
         db.check_pending()?;
         db.clean_up_leftovers();
@@ -549,6 +551,33 @@ pub(super) fn create(conn: &Connection, name: &str, platform: &dyn Platform) -> 
     tx.commit()
 }
 
+/// The clock reading and count the database holds.
+fn held_clock(conn: &Connection) -> Result<(i64, i64)> {
+    Ok((meta_i64(conn, "clockWall")?, meta_i64(conn, "clockCount")?))
+}
+
+/// The schema version the database runs at, checked against the versions it holds.
+fn running_version(conn: &Connection) -> Result<u32> {
+    let version = u32::try_from(meta_i64(conn, "schemaVersion")?)
+        .map_err(|_| Error::new(ErrorKind::Storage, "a schema version beyond 32 bits"))?;
+    // A move stores its version and its schema in one transaction: the version the database
+    // runs at is the newest it holds, or 0 before the first.
+    let newest_held: i64 = conn.query_row(
+        "SELECT coalesce(max(version), 0) FROM cairn_schemas",
+        [],
+        |r| r.get(0),
+    )?;
+    if i64::from(version) != newest_held {
+        return err(
+            ErrorKind::Storage,
+            format!(
+                "the database runs at schema version {version}, but the newest it holds is {newest_held}"
+            ),
+        );
+    }
+    Ok(version)
+}
+
 /// Checks the versions the database holds against the app's list (`spec/storage.md` section
 /// 4.4, steps 2 and 3).
 pub(super) fn check_held_versions(conn: &Connection, chain: &Chain) -> Result<()> {
@@ -569,8 +598,18 @@ pub(super) fn check_held_versions(conn: &Connection, chain: &Chain) -> Result<()
         );
     }
     for (version, hash) in held {
+        // Versions start at 1: a smaller one names no version of the app's list.
         let version = u32::try_from(version)
-            .map_err(|_| Error::new(ErrorKind::Storage, "a schema version beyond 32 bits"))?;
+            .ok()
+            .filter(|v| *v >= 1)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Storage,
+                    format!(
+                        "the database holds schema version {version}, not one from 1 to 2^32 - 1"
+                    ),
+                )
+            })?;
         if hash != chain.hash(version) {
             return err(
                 ErrorKind::SchemaChangeNotAllowed,

@@ -169,6 +169,15 @@ impl Platform for TestPlatform {
         Ok(true)
     }
 
+    fn create_write_number(&self, device: &DeviceId, number: u64) -> Result<bool> {
+        let mut records = lock(&self.write_numbers);
+        if records.contains_key(device) {
+            return Ok(false);
+        }
+        records.insert(*device, number);
+        Ok(true)
+    }
+
     fn remove_write_number(&self, device: &DeviceId) -> Result<()> {
         lock(&self.write_numbers).remove(device);
         Ok(())
