@@ -19,3 +19,83 @@
   --ifm-color-primary-lighter: #91d2bd;
   --ifm-color-primary-lightest: #b5e1d3;
 }
+
+/* The pictures (pictures/draw.ts): as wide as the text allows, never wider than they are drawn. */
+.markdown svg.pic {
+  display: block;
+  height: auto;
+  margin: 1.5rem auto;
+  max-width: 100%;
+}
+
+/* On a phone, text in a picture stays readable: the picture takes the page's whole width. */
+@media (max-width: 600px) {
+  .markdown svg.pic {
+    margin-inline: calc(-1 * var(--ifm-spacing-horizontal));
+    max-width: calc(100% + 2 * var(--ifm-spacing-horizontal));
+    width: calc(100% + 2 * var(--ifm-spacing-horizontal));
+  }
+}
+
+/* A group of short links with a sentence each: `<div class="cards">`, one `<div>` per card. */
+.cards {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  margin-block: 1.5rem;
+}
+
+.cards > div {
+  border: 1px solid var(--ifm-color-emphasis-300);
+  border-radius: var(--ifm-global-radius);
+  padding: 1rem;
+}
+
+.cards p {
+  margin-bottom: 0.25rem;
+}
+
+.cards p:last-child {
+  margin-bottom: 0;
+}
+
+/* A long name in a table widens its column rather than breaking inside a word. */
+.markdown table code {
+  overflow-wrap: break-word;
+}
+
+/* In the sidebar, the groups stand out from the pages in them. */
+.theme-doc-sidebar-item-category-level-1 > .menu__list-item-collapsible > .menu__link {
+  font-weight: 700;
+}
+
+.theme-doc-sidebar-item-link .menu__link {
+  font-weight: 400;
+}
+
+/* A recording, and the still that stands in for it when the reader asked for less motion. */
+.recording img,
+.still img {
+  border-radius: 12px;
+  display: block;
+  margin-inline: auto;
+}
+
+.still {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recording {
+    display: none;
+  }
+
+  .still {
+    display: inline;
+  }
+}
+
+/* A sample's lines, up to 100 characters, fit the page's column without scrolling. */
+.theme-doc-markdown pre code {
+  font-size: 0.78rem;
+}

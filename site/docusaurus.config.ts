@@ -4,6 +4,7 @@
  */
 import type { Config } from "@docusaurus/types";
 import { includeCode } from "./src/remark/include-code.ts";
+import { inlinePictures } from "./src/remark/inline-pictures.ts";
 
 /** The repository on GitHub, for links to files that are not pages of the site. */
 const repoUrl = "https://github.com/cairndb/cairndb";
@@ -39,6 +40,7 @@ const config: Config = {
         path: "docs",
         routeBasePath: "/",
         sidebarPath: "./sidebars.ts",
+        beforeDefaultRemarkPlugins: [inlinePictures],
         remarkPlugins: [includeCode],
       },
     ],

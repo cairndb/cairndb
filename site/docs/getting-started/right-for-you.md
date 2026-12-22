@@ -1,5 +1,6 @@
 ---
 title: Is CairnDB right for you?
+description: Six questions that tell whether CairnDB suits your app.
 ---
 
 # Is CairnDB right for you?

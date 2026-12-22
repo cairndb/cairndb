@@ -1,10 +1,11 @@
 ---
 title: Schema
+description: Declare the fields of a collection, their types, and how each field merges.
 ---
 
 # Schema
 
-A **schema** describes one collection: its primary key, its fields and their types, how each field merges, and its indexes. CairnDB checks every write against it, and TypeScript types your records from it, so a wrong field name or type is caught as you type.
+A **schema** describes one collection: its fields and their types, which field is the key, how each field merges, and its indexes. You write it once, in code. TypeScript then knows your records, so a wrong field name is caught as you type, and CairnDB checks every write against it.
 
 ## Declare a schema
 
@@ -13,9 +14,15 @@ A **schema** describes one collection: its primary key, its fields and their typ
 
 Each collection has:
 
-- `primaryKey`: the field that holds each record's **key**. It must be a top-level `string` field.
-- `fields`: each field's name and type, and its options.
-- `indexes`: lists of fields that queries can use to find records fast. See [Queries](queries.md#indexes).
+- **`primaryKey`**: the field that holds each record's **key**, the value that names it. It must be a top-level `string` field.
+- **`fields`**: each field's name, type and options.
+- **`indexes`**: lists of fields that queries can use to find records fast. See [Queries](queries.md#indexes).
+
+:::tip A schema in use must not change
+
+To change it later, add a new version: see [Schema changes](schema-changes.md). While you experiment, delete the database or keep it in memory.
+
+:::
 
 ## Write and read typed values
 
@@ -41,7 +48,7 @@ A field with no value reads as `undefined`. Writing `null` to a field removes it
 
 ### Counters
 
-A `counter` changes only by adding and subtracting (`add`), never by setting. That way two devices that each sell one item both count: the stock goes down by two. A counter always has a value; it starts at 0.
+Use a `counter` for amounts that several devices change, such as stock. It changes only by adding and subtracting (`add`), never by setting. So when two devices each sell one item, the stock goes down by two. A counter always has a value; it starts at 0.
 
 `scale` gives a counter exact decimal places: with `scale: 2`, `"12.50"` is stored as 1250 hundredths. Use it for money. Floating-point counters are not offered, because adding floating-point numbers in a different order can give a different total.
 
@@ -60,7 +67,7 @@ An `object` field declares its own `fields`, up to 8 levels deep. It takes no `r
 ```ts file=samples/run/schema.ts region=rules
 ```
 
-The **merge rule** (`conflicts`) decides what happens when two devices change a field at the same time. A field takes its rule from its own `conflicts`, else from the enclosing object's, else from the collection's, else from the schema version's (`conflicts` beside `collections` in a version given in `schemas`), else `keepBoth`.
+The **merge rule** (`conflicts`) decides what happens when two devices change a field at the same time:
 
 | Rule | Field types | Result |
 |---|---|---|
@@ -69,6 +76,8 @@ The **merge rule** (`conflicts`) decides what happens when two devices change a 
 | `counter` | `counter` (always) | Every addition counts. No conflict. |
 | `set` | `array` of `string` or `integer` | Additions and removals combine. No conflict. |
 | `custom:<name>` | every type except `counter` | A function you write chooses the value. See [Conflicts](conflicts.md#write-your-own-merge-rule). |
+
+**Where a field takes its rule from:** its own `conflicts`; else the enclosing object's; else the collection's; else the schema version's (`conflicts` beside `collections` in a version given in `schemas`); else `keepBoth`.
 
 `onDelete` decides what happens when one device deletes a record that another device changed at the same time: `keepBoth` (the default) keeps the record with a delete conflict, `editWins` keeps the record, `deleteWins` deletes it. See [Conflicts](conflicts.md#deleted-on-one-device-changed-on-another).
 

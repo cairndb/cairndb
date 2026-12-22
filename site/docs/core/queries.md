@@ -1,10 +1,11 @@
 ---
 title: Queries
+description: Find, count, sort and page records with conditions, and make queries fast with indexes.
 ---
 
 # Queries
 
-A **query** describes the records you want from one collection: conditions they must meet, the order to return them in, and how many. Queries run on the device, so they are fast and work with no network. The same query gives the same records in the same order on every device that holds the same data.
+A **query** describes the records you want from one collection: conditions they must meet, their order, and how many. It is a plain object, checked by TypeScript. Queries run on the device, so they are fast and work with no network.
 
 The examples on this page use this collection:
 
@@ -78,7 +79,12 @@ Each result has a `cursor`: the position after its last record. Give it as `afte
 
 An **index** is a sorted list of the values of some fields, kept by the database, which lets a query find records without reading the whole collection. You declare indexes in the [schema](schema.md): `indexes: [["category", "price"], ["name"]]`. Each index lists 1 to 8 fields of type `string`, `number`, `integer`, `boolean`, `date` or `counter`; nested fields count, by their field path. Arrays, sets, objects and `bytes` cannot be indexed.
 
-A query uses an index when the index's **first field** is in a condition of `where` (with `$eq`, `$in`, `$gt`, `$gte`, `$lt`, `$lte`, `$startsWith`, `$exists`, a plain value or `null`; or in every branch of an `$or`), or is the first field of `sort`. The key always has an index. `$ne`, `$nin`, `$contains`, `$has` and conditions inside `$not` never use an index.
+A query uses an index when the index's **first field** is one of these:
+
+- in a condition of `where`: a plain value, `null`, `$eq`, `$in`, `$gt`, `$gte`, `$lt`, `$lte`, `$startsWith` or `$exists`, also when it is in every branch of an `$or`;
+- the first field of `sort`.
+
+The key always has an index. `$ne`, `$nin`, `$contains`, `$has` and conditions inside `$not` never use one.
 
 A query that no index serves still works: it reads the whole collection. That is fine for small collections. To find such queries:
 
@@ -104,6 +110,7 @@ The parts of a query, all optional:
 
 ## Limits
 
+- The same query gives the same records in the same order on every device that holds the same data.
 - A query reads one collection. There are no joins: query each collection and combine the results in your app.
 - Full-text search is planned, not available (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)).
 - Comparison is exact: no case-insensitive or language-aware search yet.

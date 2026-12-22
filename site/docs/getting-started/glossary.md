@@ -1,14 +1,15 @@
 ---
 title: Glossary
+description: Every term these pages use, each in a sentence or two.
 ---
 
 # Glossary
 
-The words these pages use, each in one sentence. Every page uses them in these senses only.
+The words these pages use, in alphabetical order. Every page uses them in these senses only.
 
-**Admission.** Whether a relay lets a device create a new database on it: for anyone (`open`), for no one (`closed`), or only with a short-lived token that the app's own server signs (`token`). See [Run a relay](../relay.md#admission-and-quotas).
+**Admission.** Whether a relay lets a device create a new database on it: for anyone (`open`), for no one (`closed`), or only with a short-lived token that the app's own server signs (`token`). See [Run a relay](../relay/access.md).
 
-**App token.** Your app's own sign-in token, which CairnDB passes to a relay for an access check its operator adds, without reading it. See [Sync](../sync.md#add-your-own-sign-in).
+**App token.** Your app's own sign-in token, which CairnDB passes to a relay for an access check its operator adds, without reading it. See [Sync](../relay/access.md#add-your-own-sign-in).
 
 **Attachment.** A file, such as a photo, kept with a record under an id of its own; the record holds its media type, size and hash, and its content is kept apart from it. See [Attachments](../attachments.md).
 
@@ -21,6 +22,8 @@ The words these pages use, each in one sentence. Every page uses them in these s
 **Change.** One thing a device does to the data: an insert, an update, a delete, an addition to a counter or a set, or resolving a conflict.
 
 **Challenge.** 32 bytes that CairnDB gives a key that stays on the device, such as a passkey; the key's answer unlocks an encrypted database.
+
+**Checkpoint.** Copying recent changes from the write-ahead log into the database file.
 
 **Collection.** A group of records of the same kind, like a table: `products` or `orders`.
 
@@ -54,7 +57,7 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **File key.** The key an encrypted database's file is encrypted with. Its key file keeps it, locked under each secret; an app that keeps it safely itself can give it as `fileKey`.
 
-**Fingerprint.** 64 hexadecimal digits that name one device's keys for one database that syncs; pairing shows its start on both screens. See [Sync](../sync.md#store-device-details).
+**Fingerprint.** 64 hexadecimal digits that name one device's keys for one database that syncs; pairing shows its start on both screens. See [Sync](../sync/devices.md#name-a-device).
 
 **Forward secrecy.** A property CairnDB does not have: that a key taken today cannot read what was sealed under it before.
 
@@ -96,7 +99,7 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Page.** Of a database file: one of the blocks of the same size (4096 bytes by default) the file is made of. Not the same as a page of query results (see *cursor*).
 
-**Pairing.** Adding a device to a database that syncs: the new device reads a pairing code that a device already syncing makes, and the person checks that both screens match. See [Sync](../sync.md#add-a-device).
+**Pairing.** Adding a device to a database that syncs: the new device reads a pairing code that a device already syncing makes, and the person checks that both screens match. See [Sync](../sync/devices.md#add-a-device).
 
 **Pairing code.** What a device that syncs shows for a new device to read: bytes for a QR code, or twelve characters to type.
 
@@ -104,11 +107,13 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Provisional value.** The value a field in conflict shows until the conflict is resolved: the later of the competing values.
 
+**Proxy.** A server in front of the relay that holds its certificate, so that devices reach it over HTTPS.
+
 **Query.** A description of the records you want from one collection: conditions, an order, how many.
 
 **Record.** One entry in a collection: a key and a value for each field that has one.
 
-**Recovery words.** 24 (or 12) words that the person writes down when a database starts syncing. A device that still syncs resets the database's device list with them; getting a database back from them alone, after every device is lost, is planned. See [Sync](../sync.md#turn-sync-on).
+**Recovery words.** 24 (or 12) words that the person writes down when a database starts syncing. A device that still syncs resets the database's device list with them; getting a database back from them alone, after every device is lost, is planned. See [Sync](../sync/devices.md#recovery-words).
 
 **Relay.** A server that carries changes between devices, encrypted so that it cannot read them. See [Sync](../sync.md) and [Run a relay](../relay.md).
 
@@ -118,11 +123,11 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Scale.** The number of decimal places of a counter: with `scale: 2`, `"12.50"` is kept exactly as 1250 hundredths.
 
-**Seal.** To encrypt and sign data so that only the devices that hold its key can read it, and a change to it is noticed. What the relay keeps is sealed.
-
 **Schema.** The description of a collection: its fields, their types and merge rules, its primary key and its indexes.
 
 **Schema version.** A numbered version of all the schemas of a database. Your app adds a new one each time it changes a schema.
+
+**Seal.** To encrypt and sign data so that only the devices that hold its key can read it, and a change to it is noticed. What the relay keeps is sealed.
 
 **Secret.** What unlocks an encrypted database: a key, a passphrase, a challenge's answer, a key store's key or the file key.
 
@@ -130,7 +135,7 @@ The words these pages use, each in one sentence. Every page uses them in these s
 
 **Snapshot.** In sync: a sealed copy of a database that a device puts on the relay, for devices that join or fall far behind to start from. Not a snapshot of a virtual machine.
 
-**Subject.** In a relay's admission token: the app's own opaque id for the account a database is created for. See [Run a relay](../relay.md#admission-by-token).
+**Subject.** In a relay's admission token: the app's own opaque id for the account a database is created for. See [Run a relay](../relay/access.md#admission-by-token).
 
 **Sync.** Devices exchanging the changes the other lacks, through a relay. See [Sync](../sync.md).
 

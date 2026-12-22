@@ -4,7 +4,7 @@
 - **Covers:** what CairnDB's encryption protects, from whom, and what it does not protect: the assets, the attackers, and the claims made for each.
 - **Related:** [ADR 0011](../decisions/0011-encryption.md), [ADR 0012](../decisions/0012-sync-protocol.md), [encryption.md](encryption.md), [sync.md](sync.md), [storage.md](storage.md), [SECURITY.md](../SECURITY.md).
 
-This document states claims, not mechanisms. How each claim is met is in [ADR 0011](../decisions/0011-encryption.md), [ADR 0012](../decisions/0012-sync-protocol.md), [encryption.md](encryption.md) and [sync.md](sync.md). The documentation's Security page ([site/docs/security.md](../site/docs/security.md)) repeats these claims and limits, in the same words where it can; a change here changes it too.
+This document states claims, not mechanisms. How each claim is met is in [ADR 0011](../decisions/0011-encryption.md), [ADR 0012](../decisions/0012-sync-protocol.md), [encryption.md](encryption.md) and [sync.md](sync.md). The documentation's page of claims and limits ([site/docs/security/claims.md](../site/docs/security/claims.md)) repeats these claims and limits, in the same words where it can; a change here changes it too.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
 
@@ -107,7 +107,7 @@ In Node, the device's sync keys are kept in the device folder, unsealed unless t
 - **Script in the origin (A6) can read everything.** It can ask CairnDB's Worker for data just as the app does. No CairnDB setting prevents this; the app's own defences against cross-site scripting, and what scripts it loads, decide it.
 - **By default, encryption on disk protects little.** The file key, and the sync device keys unless the app gives `deviceKeysKey`, are kept by a WebCrypto key in the same browser profile, so someone with the whole profile or the disk (A3, A7) can open the database and use those keys. Only an unlock the browser does not keep (a passphrase, a passkey's PRF output, a key from the app's server) protects the database file, and only a `deviceKeysKey` the browser does not keep protects the device keys.
 - **The web app's code comes from a server each time it loads** (A10). A hostile or taken-over server can serve code that reads the data or takes the keys. Installed apps that check signatures on their updates do not have this weakness in the same form.
-- **The browser can delete the data.** Browsers may clear a site's storage under storage pressure or after a period without a visit, unless the site has persistent storage. With sync, the data comes back from the relay; without sync, it is lost.
+- **The browser can delete the data.** Browsers may clear a site's storage under storage pressure or after a period without a visit, unless the site has persistent storage. With sync, a person gets it back by pairing the browser again from another device that still syncs, except changes that had not been sent yet. If this was the only device, or without sync, it is lost: the browser also deletes the device's sync keys, and the recovery words cannot bring a database back yet.
 
 ### 5.6 The app, its developer, and the supply chain
 

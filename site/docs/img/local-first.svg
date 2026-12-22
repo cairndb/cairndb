@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pic" viewBox="0 0 640 300" width="640" height="300" role="img" aria-label="An app reads and writes its database on the device; sync runs in the background">
+<!-- Drawn by site/pictures/draw.ts: change it there. -->
+<style>
+.pic{--bg:#f4f7f5;--card:#fff;--line:#8fa69e;--ink:#1b2a25;--soft:#4d6058;--laptop:#256352;--laptop-bg:#dcece6;--phone:#6d3fa0;--phone-bg:#ece2f6;--warn:#8f4a0c;--warn-bg:#fbe8d3}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .pic,.pic:root{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}}
+[data-theme=dark] .pic{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}
+.pic text{font:17px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:var(--ink)}
+.pic .b{font-weight:600}.pic .s{fill:var(--soft);font-size:16px}.pic .m{font-family:ui-monospace,Consolas,Menlo,monospace;font-size:16px}
+.pic .mid{text-anchor:middle}
+.pic .card{fill:var(--card);stroke:var(--line);stroke-width:2}
+.pic .wire{fill:none;stroke:var(--line);stroke-width:2}.pic .dash{stroke-dasharray:6 6}
+.pic .laptop{fill:var(--laptop)}.pic .phone{fill:var(--phone)}.pic .warn{fill:var(--warn)}
+.pic .laptop-bg{fill:var(--laptop-bg)}.pic .phone-bg{fill:var(--phone-bg)}.pic .warn-bg{fill:var(--warn-bg)}
+.pic .laptop-line{stroke:var(--laptop)}.pic .phone-line{stroke:var(--phone)}.pic .on{fill:var(--card);font-weight:700}
+@media (prefers-reduced-motion:no-preference){
+@keyframes local-first-1{0%,2%{opacity:0;transform:translate(-40px,0px)}5%{opacity:1;transform:translate(-40px,0px)}7%{opacity:1;transform:translate(36px,0px)}10%,100%{opacity:0;transform:translate(36px,0px)}}.local-first-1{animation:local-first-1 12s ease-in-out infinite}
+@keyframes local-first-2{0%,8%{opacity:0;transform:translate(40px,0px)}11%{opacity:1;transform:translate(40px,0px)}13%{opacity:1;transform:translate(-36px,0px)}16%,100%{opacity:0;transform:translate(-36px,0px)}}.local-first-2{animation:local-first-2 12s ease-in-out infinite}
+@keyframes local-first-3{0%,26%{opacity:0;transform:translate(-40px,0px)}29%{opacity:1;transform:translate(-40px,0px)}31%{opacity:1;transform:translate(36px,0px)}34%,100%{opacity:0;transform:translate(36px,0px)}}.local-first-3{animation:local-first-3 12s ease-in-out infinite}
+@keyframes local-first-4{0%,32%{opacity:0;transform:translate(40px,0px)}35%{opacity:1;transform:translate(40px,0px)}37%{opacity:1;transform:translate(-36px,0px)}40%,100%{opacity:0;transform:translate(-36px,0px)}}.local-first-4{animation:local-first-4 12s ease-in-out infinite}
+@keyframes local-first-5{0%,50%{opacity:0;transform:translate(-34px,0px)}53%{opacity:1;transform:translate(-34px,0px)}66%{opacity:1;transform:translate(34px,0px)}69%,100%{opacity:0;transform:translate(34px,0px)}}.local-first-5{animation:local-first-5 12s ease-in-out infinite}
+}
+</style>
+<rect width="640" height="300" rx="12" fill="var(--bg)"/>
+<rect x="20" y="48" width="390" height="180" rx="8" class="card"/>
+<text x="36" y="34" class="b">Your device</text>
+<rect x="40" y="86" width="130" height="110" rx="8" class="card"/><path d="M40 118h130" class="wire"/><text x="54" y="108" class="s b">Your app</text>
+<text x="54" y="146">Green tea</text>
+<text x="54" y="174">5.00</text>
+<path d="M270 94v94a60 10 0 0 0 120 0v-94a60 10 0 0 0 -120 0a60 10 0 0 0 120 0" class="card"/>
+<text x="330" y="140" class="b mid">CairnDB</text>
+<text x="330" y="164" class="s mid">all the data</text>
+<path d="M176 126L264 126" class="wire "/><path d="M254.3 120.7L264 126L254.3 131.3" class="wire"/>
+<path d="M264 160L176 160" class="wire "/><path d="M185.7 165.3L176 160L185.7 154.7" class="wire"/>
+<text x="220" y="114" class="s mid">write</text>
+<text x="220" y="184" class="s mid">read</text>
+<rect x="490" y="106" width="124" height="70" rx="8" class="card"/><path d="M490 141h124" class="wire"/><circle cx="596" cy="123.5" r="4" class="laptop"/><circle cx="596" cy="158.5" r="4" class="laptop"/>
+<text x="504" y="130" class="b">Relay</text>
+<path d="M396 141L484 141" class="wire dash"/><path d="M474.3 135.7L484 141L474.3 146.3" class="wire"/>
+<g class="local-first-1"><circle cx="220" cy="126" r="7" class="laptop"/></g>
+<g class="local-first-2"><circle cx="220" cy="160" r="7" class="laptop"/></g>
+<g class="local-first-3"><circle cx="220" cy="126" r="7" class="laptop"/></g>
+<g class="local-first-4"><circle cx="220" cy="160" r="7" class="laptop"/></g>
+<g class="local-first-5"><rect x="418" y="124" width="44" height="34" rx="6" class="laptop"/><rect x="432" y="139" width="16" height="12" rx="2" fill="var(--card)"/><path d="M435.5 139v-3a4.5 4.5 0 0 1 9 0v3" fill="none" stroke="var(--card)" stroke-width="2.5"/></g>
+<text x="40" y="262" class="laptop b">At once, with or without a network</text>
+<text x="418" y="262" class="s b">Later, when it can</text>
+</svg>

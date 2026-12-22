@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pic" viewBox="0 0 640 310" width="640" height="310" role="img" aria-label="A change made under schema version 1 is translated when a device on version 2 reads it">
+<!-- Drawn by site/pictures/draw.ts: change it there. -->
+<style>
+.pic{--bg:#f4f7f5;--card:#fff;--line:#8fa69e;--ink:#1b2a25;--soft:#4d6058;--laptop:#256352;--laptop-bg:#dcece6;--phone:#6d3fa0;--phone-bg:#ece2f6;--warn:#8f4a0c;--warn-bg:#fbe8d3}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .pic,.pic:root{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}}
+[data-theme=dark] .pic{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}
+.pic text{font:17px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:var(--ink)}
+.pic .b{font-weight:600}.pic .s{fill:var(--soft);font-size:16px}.pic .m{font-family:ui-monospace,Consolas,Menlo,monospace;font-size:16px}
+.pic .mid{text-anchor:middle}
+.pic .card{fill:var(--card);stroke:var(--line);stroke-width:2}
+.pic .wire{fill:none;stroke:var(--line);stroke-width:2}.pic .dash{stroke-dasharray:6 6}
+.pic .laptop{fill:var(--laptop)}.pic .phone{fill:var(--phone)}.pic .warn{fill:var(--warn)}
+.pic .laptop-bg{fill:var(--laptop-bg)}.pic .phone-bg{fill:var(--phone-bg)}.pic .warn-bg{fill:var(--warn-bg)}
+.pic .laptop-line{stroke:var(--laptop)}.pic .phone-line{stroke:var(--phone)}.pic .on{fill:var(--card);font-weight:700}
+@media (prefers-reduced-motion:no-preference){
+@keyframes migration-1{0%,8%{opacity:0;transform:translate(-46px,-28px)}11%{opacity:1;transform:translate(-46px,-28px)}20%{opacity:1;transform:translate(40px,24px)}23%,100%{opacity:0;transform:translate(40px,24px)}}.migration-1{animation:migration-1 12s ease-in-out infinite}
+@keyframes migration-2{0%,32%{opacity:0}36%,96%{opacity:1}100%{opacity:0}}.migration-2{animation:migration-2 12s ease-in-out infinite}
+@keyframes migration-3{0%,38%{opacity:0}42%,96%{opacity:1}100%{opacity:0}}.migration-3{animation:migration-3 12s ease-in-out infinite}
+}
+</style>
+<rect width="640" height="310" rx="12" fill="var(--bg)"/>
+<text x="24" y="36" class="b">Stored under version 1</text>
+<rect x="24" y="50" width="210" height="84" rx="8" class="card"/>
+<text x="40" y="82" class="s">name</text>
+<text x="40" y="112" class="b">Ada Lovelace</text>
+<text x="262" y="170" class="b">Migration to version 2</text>
+<rect x="262" y="184" width="170" height="60" rx="8" class="card"/>
+<text x="278" y="220" class="m">split the name</text>
+<path d="M150 140L256 206" class="wire "/><path d="M250.6 196.4L256 206L245.0 205.4" class="wire"/>
+<g class="migration-1"><circle cx="203" cy="173" r="8" class="laptop"/></g>
+<path d="M438 206L474 142" class="wire "/><path d="M464.7 147.8L474 142L473.9 153.0" class="wire"/>
+<text x="406" y="36" class="b">Read by version 2</text>
+<rect x="406" y="50" width="210" height="84" rx="8" class="card"/>
+<text x="422" y="82" class="s">first</text>
+<g class="migration-2"><rect x="470" y="63" width="60" height="27" rx="5" class="laptop-bg"/><text x="478" y="82" class="laptop b">Ada</text></g>
+<text x="422" y="118" class="s">last</text>
+<g class="migration-3"><rect x="470" y="99" width="100" height="27" rx="5" class="laptop-bg"/><text x="478" y="118" class="laptop b">Lovelace</text></g>
+<text x="24" y="176" class="s">stays as it was</text>
+<text x="320" y="286" class="mid s">The stored change is never rewritten, only translated</text>
+</svg>

@@ -31,10 +31,10 @@ The first alpha: a database that lives on the device, for JavaScript and TypeScr
 **Known limits**
 
 - **Writes can count twice.** A device that was away so long that the relay had deleted changes it lacked starts again from a snapshot (a packed copy of the database) and makes its unsent writes again. If the device that signed that snapshot is removed later, those writes count twice, which shows in counters ([Sync](site/docs/sync.md#limits)).
-- **The relay's token admission does not work from the package yet.** The relay program then runs with `open` admission, which lets anyone who reaches it create databases, or `closed`, which lets no one create new ones. To check your own sign-in instead, embed the relay in a Rust program ([Sync](site/docs/sync.md#add-your-own-sign-in)).
+- **The relay's token admission does not work from the package yet.** The relay program then runs with `open` admission, which lets anyone who reaches it create databases, or `closed`, which lets no one create new ones. To check your own sign-in instead, embed the relay in a Rust program ([Sync](site/docs/relay/access.md#add-your-own-sign-in)).
 - **In Node, the device's sync keys are kept unsealed** in the device folder, unless you give `deviceKeysKey`.
 - Removing a device does not take back what it already read, and there is no forward secrecy: whoever gets a key of the database can read what was sealed under it before.
-- A file attached to a record can become unavailable when a removed device's changes come back into use after the relay deleted the file ([Security](site/docs/security.md#what-a-removed-device-keeps)).
+- A file attached to a record can become unavailable when a removed device's changes come back into use after the relay deleted the file ([Security](site/docs/security/claims.md#what-a-removed-device-keeps)).
 - A database that syncs stays with the relay it started with.
 - In Node, one process at a time opens a database file. In the app's own thread, opening a database blocks that thread, so `migrationProgress` events arrive once opening ends.
 - Reads inside a transaction are not supported.

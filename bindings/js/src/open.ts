@@ -152,8 +152,9 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput>
    * since the database opened), never damage the file. In Node a crash of the app alone
    * loses nothing; in browsers a crash of the browser may count as a power cut. If changes of this
    * device were lost, the database takes a new device id when it opens; lost changes to local-only
-   * collections keep the id, and their write ids are given again to later changes. Sync (planned) will need `"full"`. Not used
-   * for a database in memory. In browsers the tab that holds the database uses its own value.
+   * collections keep the id, and their write ids are given again to later changes. A database that
+   * syncs needs `"full"`. Not used for a database in memory. In browsers the tab that holds the
+   * database uses its own value.
    */
   durability?: Durability;
   /**

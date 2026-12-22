@@ -21,6 +21,6 @@ Before 1.0, only the latest release gets security fixes. After 1.0, the latest m
 
 ## What the encryption claims
 
-The exact claims, and what they do not cover, are in the [threat model](spec/threat-model.md), sections 4 and 5, and the documentation's [Security page](site/docs/security.md) repeats them.
+The exact claims, and what they do not cover, are in the [threat model](spec/threat-model.md), sections 4 and 5, and the documentation's page [Claims and limits](site/docs/security/claims.md) repeats them.
 
 The encryption design has not been reviewed by an outside security expert. Its design is public so that anyone can check it: the [encryption](spec/encryption.md) and [sync](spec/sync.md) specifications, the [threat model](spec/threat-model.md), and the test vectors in [`spec/vectors/`](spec/vectors/). Report a weakness you find in them as above.

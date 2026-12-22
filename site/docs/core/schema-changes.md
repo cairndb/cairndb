@@ -1,10 +1,17 @@
 ---
 title: Schema changes and migrations
+description: Change your schema in a new version, and transform old records with a migration.
 ---
 
 # Schema changes and migrations
 
-Your app's data changes shape over time: new fields, renamed fields, a name split in two. CairnDB handles this with **schema versions**: numbered versions of all your collections' schemas. You keep every version in your app, add a new one for each change, and CairnDB moves each device's database to the newest version when it opens. A version can carry a **migration** that turns records written under the version before into the new shape.
+Your app's data changes shape over time: a new field, a renamed one, a name split in two. For each change you add a **schema version**, a numbered version of all your collections' schemas, and keep the old ones in your code. CairnDB moves each device's database to the newest version when it opens.
+
+Many changes need nothing more. When old records need a new shape, a version carries a **migration**:
+
+![A change stored under version 1 holds the name Ada Lovelace. The migration to version 2 splits it, and version 2 reads the first name Ada and the last name Lovelace. The stored change stays as it was.](../img/migration.svg)
+
+Devices that still run an older version of your app keep working and syncing with newer ones.
 
 ## Give every version
 
@@ -15,7 +22,12 @@ With `schemas` instead of `collections`, you give the full list of versions, old
 
 ## From collections to schemas
 
-An app that started with `collections` already has version 1: `createDatabase({ collections })` is the same as `createDatabase({ schemas: [{ version: 1, collections: { ... } }] })`, with each collection's `schema` as its entry. Each `addCollections` call adds one more version, holding every collection so far, without their `migrate` lists, and the newest version's `conflicts` setting; every language builds the same versions. To change a schema, write those versions out in `schemas`, unchanged, and add the next one after them.
+An app that started with `collections` already has version 1. To change its schema:
+
+1. Replace `collections` with `schemas: [{ version: 1, collections: { ... } }]`. Put each collection's `schema` there, unchanged.
+2. Add version 2 after it.
+
+If your app called `addCollections`, each call added one more version: every collection so far, without their `migrate` lists, and the newest version's `conflicts` setting. Write those out too, in the same order.
 
 ## Add a field
 

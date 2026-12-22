@@ -1,10 +1,13 @@
 ---
 title: Collections and writes
+description: Insert, change and delete records, one at a time or many at once.
 ---
 
 # Collections and writes
 
-A **collection** is a group of records of the same kind, like a table: `products`, `orders`. You reach it through the database's `collections` (`db.collections.products`), or by name with `db.collection("products")`, and use its methods to insert, change and delete records. Every write is checked against the collection's [schema](schema.md) and stored at once on the device.
+A **collection** is a group of records of the same kind, like a table: `products`, `orders`. Its methods insert, change and delete records. Every write is checked against the collection's [schema](schema.md) and stored on the device at once, with or without a network.
+
+You reach a collection as `db.collections.products`, or by name with `db.collection("products")`.
 
 The examples on this page use this database:
 
@@ -16,9 +19,13 @@ The examples on this page use this database:
 ```ts file=samples/run/writes.ts region=insert
 ```
 
-`insert` stores a new record and returns its **key**. Give the key yourself when your app has a natural one, or leave it out and CairnDB makes a unique one (a UUIDv7, which starts with the time, so records made close together sort close together). To make keys your own way, give `keyGenerator` when you open the database (see [Database options](database.md#options)).
+`insert` stores a new record and returns its **key**. Give the key yourself when your app has a natural one. Otherwise leave it out, and CairnDB makes a unique one: a UUIDv7, which starts with the time, so records made close together sort close together. You can also [make keys your own way](database-options.md#make-your-own-keys).
 
-A field you leave out gets the `default` of its [schema](schema.md), if it has one. So does a field you give as `null`, except a counter or a set: `null` for those fails with [`invalidValue`](../generated/errors.md#invalid-value). Inserting a key that already exists fails with [`exists`](../generated/errors.md#exists). Leaving out a `required` field that has no `default` fails with [`required`](../generated/errors.md#required).
+A field you leave out, or give as `null`, gets its `default` from the [schema](schema.md), if it has one. An insert fails with:
+
+- [`exists`](../generated/errors.md#exists), if the key is already there;
+- [`required`](../generated/errors.md#required), if a `required` field with no `default` is left out;
+- [`invalidValue`](../generated/errors.md#invalid-value), if a value does not fit its field, or a counter or a set is `null`.
 
 ## Read a record by its key
 

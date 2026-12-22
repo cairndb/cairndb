@@ -1,5 +1,6 @@
 ---
 title: Several databases
+description: Open several databases at once, to keep data apart.
 ---
 
 # Several databases
@@ -11,7 +12,7 @@ An app can open several databases at once, each under its own name. Use separate
 ```ts file=samples/run/several.ts region=several
 ```
 
-Each database is independent: it has its own storage, its own device id, its own schema versions, and (when sync comes) its own sync. A transaction, a query and a live query each work within one database.
+Each database is independent: it has its own storage, its own device id, its own schema versions and its own [sync](../sync.md). A transaction, a query and a live query each work within one database.
 
 If the data belongs together and only needs grouping, use several collections in one database instead: a [transaction](transactions.md) can then write to all of them at once.
 

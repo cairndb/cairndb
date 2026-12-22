@@ -1,0 +1,93 @@
+---
+title: Sync options and status
+description: Every option of sync(), every field of the sync status, and the methods of db.sync.
+---
+
+# Sync options and status
+
+The full lists behind [Sync](../sync.md). Most apps give only `relay`.
+
+## Options
+
+Give them to `sync()`. An option outside its values makes the sync calls fail with [`invalidValue`](../generated/errors.md#invalid-value), naming it.
+
+### The relay and the keys
+
+| Name | Type | Default | What it does |
+|---|---|---|---|
+| `relay` | string or URL | required | The relay's address: scheme, host and port |
+| `start` | boolean | `true` | Whether a database that synced before starts syncing when it opens. With `false`, it stays off until `db.sync.start()` |
+| `appToken` | string | none | Your app's sign-in token, for a relay that [checks it](../relay/access.md#add-your-own-sign-in) |
+| `deviceKeysKey` | `Uint8Array` of 32 bytes, or `false` | Node: none; browsers: a key the browser keeps | Seals this device's keys: see [Protect a device's keys](devices.md#protect-a-devices-keys). Give the same bytes at every open. The object `sync()` returns keeps a copy, so that the same options open the database again; CairnDB wipes its other copies when the database closes. `false` keeps the keys unsealed in Node, with no warning; browsers treat it as no value |
+
+### When devices exchange changes
+
+| Name | Type | Default | What it does |
+|---|---|---|---|
+| `when` | `"live"`, `"interval"` or `"manual"` | `"live"` | As soon as the relay has changes, on a timer, or only when you call `syncNow` |
+| `interval` | number (ms) | 30,000 | Time between exchanges with `when: "interval"` |
+| `batchWindow` | number (ms) | 2,000 | How long writes gather before they are sent together; 0 sends each at once |
+| `reconnect` | `{ first, max }` (ms) | 1,000 and 60,000 | How long to wait before connecting again, doubling each time |
+
+### Files
+
+| Name | Type | Default | What it does |
+|---|---|---|---|
+| `attachmentDownload` | `"onDemand"`, `"all"` or `{ upTo: bytes }` | `"onDemand"` | Which files are downloaded without a read |
+| `attachmentRetryMax` | number (ms) | 3,600,000 | The longest wait before a file the relay does not have is asked for again |
+| `attachmentStore` | `"sync"` or `"none"` | `"sync"` | `"none"` keeps each file on the device that put it |
+
+[Files and sync](../attachments/sync.md#options) explains when to change them.
+
+### Rarely needed
+
+| Name | Type | Default | What it does |
+|---|---|---|---|
+| `pairingLifetime` | number (ms) | 600,000 | How long a pairing lasts, from 60,000 to 600,000 |
+| `transferTimeout` | number (ms) | 300,000 | How long a request that moves up to 1 MiB of a file waits; for a copy of the database a new device downloads, as long for each MiB |
+| `maxSnapshotBytes` | number | 1 GiB | The largest copy of the database a new device downloads when it joins. From 1 MiB; more than 1 GiB counts as 1 GiB. Opening it takes about twice its size in memory. A larger one is not taken, and not asked for again while the database is open: the notice `snapshotNotTaken` gives the reason `tooLarge`. To take it, open the database again with a higher value |
+| `wasmUrl` | URL or string | next to the package | The address of the encryption build's wasm file, if you serve it elsewhere |
+
+`sync` also takes `catchUpMemory`, `deadAfter`, `joinRetry`, `keepAlive`, `maxBatchBytes`, `paddingMinimum`, `replyTimeout`, `reportInterval`, `retryLater`, `snapshotBytes`, `snapshotTransactions` and `waitingBatchAge`. The [specification, section 16](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#16-options) gives their meaning and ranges.
+
+## Status
+
+`db.sync.status()` gives these fields, and `undefined` while the database does not sync. The status is data: your app decides what to show.
+
+| Field | What it holds |
+|---|---|
+| `state` | `off`, `joining`, `connecting`, `syncing`, `upToDate`, `waiting` (before trying again) or `stopped` |
+| `pendingUp` | Transactions of this device the relay has not stored yet |
+| `pendingEntries` | Changes to the device list that this device sends and the relay has not stored yet |
+| `pendingDown` | Batches (groups of transactions) on the relay this device has not taken in yet |
+| `lastExchange` | When the last exchange with the relay succeeded, in milliseconds since 1970 |
+| `error` | The last error's name, and when sync tries again |
+| `pendingAttachments` | [Files](../attachments.md) this device put that the relay does not hold yet: how many (`streams`) and their `bytes` |
+| `devices` | Each device of the database: its fingerprint, whether it is this device, whether it is current or removed |
+| `identityNeeded` | A reset waits for the recovery words again, after a restart: call `sendReset` |
+| `leaving` | `true` once `leave()` was called, until what this device wrote is sent |
+| `snapshot` | The id of the relay's current snapshot (a sealed copy of the database for new devices), or `null` |
+| `waitingFor` | Transactions held back until changes they depend on arrive (`transactions`), and the device ids they wait for (`deviceIds`) |
+| `notices` | Things that happened that your app may want to tell the person, until `clearNotices`. Each has a `kind`, such as `deviceRemoved` or `needsReset` |
+
+The [specification, section 15](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#15-sync-status-for-the-app) lists every notice.
+
+## Methods of `db.sync`
+
+| Method | What it does |
+|---|---|
+| `create({ words, admission }?)` | Starts syncing this database, as its first device; returns the recovery words |
+| `start()`, `stop()` | Turns sync on or off |
+| `syncNow()` | Asks for an exchange at once |
+| `flush()` | Sends the writes gathered so far, without waiting for `batchWindow` |
+| `status()` | The status above |
+| `clearNotices()` | Clears the status's `notices` |
+| `fingerprint()`, `syncId()` | This device's fingerprint; the database's id on the relay |
+| `pairingCode(kind)`, `pairWithCode(code)`, `confirmPairing(pairing)`, `cancelPairing(pairing)` | [Add a device](devices.md#add-a-device) |
+| `removeDevices(fingerprints)`, `leave()`, `reset(words, keep)`, `sendReset(words)` | [Remove a device](devices.md#remove-a-device) |
+| `setAppToken(token)` | Gives a new [sign-in token](../relay/access.md#add-your-own-sign-in) |
+
+## Learn more
+
+- [Sync](../sync.md)
+- [Glossary](../getting-started/glossary.md)

@@ -1,5 +1,6 @@
 ---
 title: Records
+description: Read records, their conflicts and their history, and bring an old value back.
 ---
 
 # Records
@@ -69,7 +70,7 @@ The collection's `history` setting decides how far back reads go: by default, 90
 
 ## Limits
 
-- The `history` setting hides old entries from reads, but does not free space yet: the database keeps every change, because merging with another device may still need it. Removing old changes comes with sync.
+- The `history` setting hides old entries from reads, but does not free space yet: the database keeps every change, because merging with another device may still need it. The alpha has no way to remove old changes.
 
 ## Learn more
 

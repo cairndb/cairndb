@@ -23,6 +23,16 @@ const scratch = await createDatabase({ name: "scratch", storage: "memory", colle
 
 // #endregion memory
 
+// #region open
+// kept in the browser's storage for your site
+const shop = await createDatabase({ name: "shop", collections });
+// #endregion open
+
+// #region persist
+const kept = await navigator.storage.persist(); // true if the browser agreed
+// #endregion persist
+console.log(kept);
+
 // #region place
 // your bundler moved the package's files: say where they are
 const placed = await createDatabase({
@@ -53,4 +63,4 @@ await deleteDatabase({ name: "old-shop" });
 
 // #endregion delete
 
-export { db, placed, preview, scratch };
+export { db, placed, preview, scratch, shop };

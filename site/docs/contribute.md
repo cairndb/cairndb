@@ -1,5 +1,6 @@
 ---
 title: Contribute
+description: Report bugs, share ideas, and improve the code or these pages.
 ---
 
 # Contribute

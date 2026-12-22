@@ -1,12 +1,17 @@
 ---
 title: Conflicts
+description: See, read and resolve conflicts between devices, or avoid them with a merge rule.
 ---
 
 # Conflicts
 
-A **conflict** is how CairnDB tells your app that two devices changed the same field to different values at the same time, and that the field's merge rule (`keepBoth`, the default) wants a person or your code to choose. Nothing is lost: both values are kept until your app resolves the conflict.
+Two devices can change the same field to different values while apart. With the default merge rule, `keepBoth`, CairnDB then keeps **both** values and marks the field as **in conflict**, until your app picks one. Nothing is lost silently.
 
-Conflicts appear when devices merge their changes, when they [sync](../sync.md). You can also meet them in tests, where [`cairndb/testing`](testing.md) connects two databases in one process. The examples on this page do that: `laptop` and `phone` stand for two devices.
+![The laptop renames a product to Sencha, and the phone to Loose green tea. The record is in conflict and shows the later name for now. The app picks Sencha, and the conflict is resolved on every device.](../img/conflict.svg)
+
+You do not have to handle conflicts for every field: [other rules](schema.md#choose-how-fields-merge) take the later value, add up a counter, combine a set, or run your own function.
+
+The examples on this page use [`cairndb/testing`](testing.md), which connects two databases in one program. `laptop` and `phone` stand for two devices that [sync](../sync.md).
 
 ## See two devices merge
 
@@ -22,7 +27,7 @@ Each field followed its merge rule:
 - `price` is `lastWins`: the later change wins, with no conflict.
 - `name` is `keepBoth`: the record is **in conflict**. Meanwhile the field shows a **provisional value**: the later of the two, the same on every device.
 
-"Later" is decided by each change's clock reading (its time in milliseconds, then a counter for changes made in the same millisecond), then by device id, so every device picks the same one.
+**Which one is later?** The one with the later clock reading (its time in milliseconds, then a counter for changes made in the same millisecond), then the one with the higher device id. So every device picks the same one.
 
 ## Read a conflict
 

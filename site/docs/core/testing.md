@@ -1,5 +1,6 @@
 ---
 title: Test your app
+description: Test what happens when two devices change the same data, with no network.
 ---
 
 # Test your app
@@ -19,10 +20,10 @@ The example uses Node's own test runner; any runner works.
 
 ## Look inside a test database
 
+Most tests need nothing more than the above. The tools here check how the database works.
+
 ```ts file=samples/run/testing.ts region=tools
 ```
-
-`cairndb/testing` also has five tools for tests that check how the database works, rather than what your app stores:
 
 - `deviceId(db)` gives the database's device id, as 32 hex digits. A test database's id starts with its `device` letter's code: `41…` for `A`.
 - `explain(db, collection, query, read?)` tells how a query would run: `needsIndex` (the query has conditions or a sort), `indexUsable` (an index serves it), and the SQL (`sql`) and SQLite's plan (`plan`, a list of lines), for debugging. `read` is `"find"` (the default), `"findOne"` or `"count"`. Use it to check that your queries use an index, without turning on `requireIndex`.
@@ -30,7 +31,11 @@ The example uses Node's own test runner; any runner works.
 - `entries(db)` gives the changes the database would send to another device, each a `Uint8Array`, in an order another device can take them in. Changes to local-only collections are left out.
 - `applyEntries(db, list)` takes in such changes as if another device sent them, with the same checks, and gives a report: how many it took in (`applied`), already had (`alreadyHeld`) or must wait with (`heldBack`, a change it depends on is missing), and the ones it refused (`refused`, each with its place in the list and an error `code` and `message`).
 
-`entries` and `applyEntries` may change while sync is in alpha. They, and `sync`, work only on databases that `createTestDatabase` made: the changes they move hold the keys of attachments, so a database made by `createDatabase`, or one that already existed when a test opened it, refuses them with `NotSupportedError`. So a test cannot sync a file test database again after closing and reopening it. `sync` moves records, not the content of [attachments](../attachments.md).
+Three things to know about `entries`, `applyEntries` and `sync`:
+
+- They work only on databases that `createTestDatabase` **made**. A database made by `createDatabase`, or one that already existed when a test opened it, refuses them with `NotSupportedError`, because the changes they move hold the keys of attachments. So a test cannot sync a file database again after closing and reopening it.
+- `sync` moves records, not the content of [attachments](../attachments.md).
+- `entries` and `applyEntries` may change while sync is in alpha.
 
 ## Options
 

@@ -1,33 +1,43 @@
 ---
 title: Concepts
+description: What local-first means, how changes from several devices merge, and what a conflict is.
 ---
 
 # Concepts
 
-The ideas behind CairnDB, in plain words: what local-first means, how changes from several devices merge, and what a conflict is.
+Four ideas explain most of CairnDB: data lives on the device, a database keeps changes rather than copies, changes merge field by field, and your app settles what cannot merge.
 
 ## Local-first
 
 In most apps, the data lives on a server, and the app asks the server for it. With no network, the app stops.
 
-In a **local-first** app, the data lives on the device first. Your app reads and writes a database on the device, so every read and write is fast and works with no network. Devices then exchange their changes in the background, when they can.
+In a **local-first** app, the data lives on the device first:
 
-CairnDB is that database. Exchanging changes between devices is called **sync**: from `0.1.0-alpha.1`, the devices of one person sync through a relay (see [Sync](../sync.md)). You can also try everything below about several devices in tests, where [`cairndb/testing`](../core/testing.md) connects databases in one process.
+![Your app writes to and reads from CairnDB on the same device at once, with or without a network. Later, when it can, CairnDB sends sealed changes to a relay.](../img/local-first.svg)
+
+- Your app reads and writes a database on the device. That is fast, and works with no network.
+- Devices exchange their changes in the background, when they can. This is called **sync**.
+
+CairnDB is that database. The devices of one person [sync](../sync.md) through a relay, a small server that cannot read what it carries. You do not need sync to start: a database on one device works without it.
 
 ## Changes, not copies
 
 CairnDB keeps every **change** a device makes (an insert, an update, a delete, an addition to a counter), with what that device had already seen when it made it. A record's current value is worked out from its changes.
 
-This is what lets two devices merge: each sends the other the changes it lacks, and both work out the same records from the same changes, whatever order the changes arrived in. No server decides.
+This is what lets two devices merge. Each gets the changes it lacks, and both work out the same records from the same changes, in whatever order they arrived. No server decides.
 
 It also gives each record a **history**: you can read who changed what, and when. See [Records](../core/records.md#read-a-records-history).
 
 ## Merging
 
-Two devices can change the same record while apart. When they sync:
+Two devices can change the same record while apart. When they sync, the changes merge field by field:
 
-- **Changes to different fields simply combine.** One device changes the price, the other the name: the record gets both.
-- **Changes to the same field** follow that field's **merge rule**, which you choose in the schema:
+![Before, a product is called Green tea, costs 4.50 and has 12 in stock. The laptop changes the price to 5.00 and sells one; the phone renames it Sencha and sells three. After syncing, both devices have Sencha, 5.00, and 8 in stock.](../img/merge.svg)
+
+- **Changes to different fields simply combine.** The laptop changed the price, the phone the name: the record gets both.
+- **Changes to the same field** follow that field's **merge rule**. Here `stock` is a counter, so both sales count.
+
+You choose the rule for each field in the [schema](../core/schema.md#choose-how-fields-merge):
 
 | Merge rule | When two devices change the field at the same time |
 |---|---|

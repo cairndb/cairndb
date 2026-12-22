@@ -1,0 +1,95 @@
+---
+title: Operate a relay
+description: Back up, restore and upgrade a relay, use another proxy, and know what the relay deletes.
+---
+
+# Operate a relay
+
+What you do with a [relay](../relay.md) once it runs. The commands name the container `relay`; with the Compose file, use `docker compose stop relay` and `docker compose start relay` in its folder.
+
+**After you change a setting** in `compose.yaml`, run `docker compose up -d` again: `stop` and `start` keep the old settings. With `docker run`, remove the container and run it again with the new setting; the volume keeps the data.
+
+## Check that it is up
+
+`GET /v1/health` answers `ok`. The Docker image checks this itself every 30 seconds, so `docker ps` shows `healthy`.
+
+## Back up the store
+
+Everything is in one SQLite file in the volume, `cairndb-relay.sqlite3`. While the relay runs, recent changes are in a second file, `cairndb-relay.sqlite3-wal`, and no other program can read either. So back up in one of two ways:
+
+- **Stop, copy, start.** `docker stop relay` leaves the whole store in the one file. Copy it, for example with `docker cp relay:/data/cairndb-relay.sqlite3 .` (with the Compose file, `docker compose cp relay:/data/cairndb-relay.sqlite3 .`), then `docker start relay`. Devices reconnect by themselves.
+- **Take a snapshot of the disk** at one instant, while the relay runs. Keep both files from the same snapshot.
+
+To restore, put the copy back while the relay is stopped. Devices keep full copies of their databases: once the relay is back, they are meant to send it again what it lost since the backup, as far as they still hold it.
+
+## Upgrade
+
+1. Back up the store. An older version refuses a store that a newer one has written, so the backup is your way back.
+2. Build the new image.
+3. Stop the relay: `docker stop relay`. It tells every device to come back in 5 seconds or more, closes its store, and exits within about 5 seconds.
+4. Start the new image on the same volume.
+
+The project's rule for releases is that a new version reads the store of the version before it. Before the first release that rule does not hold yet: a development store of an older format is refused, and you start again from empty.
+
+## Quotas
+
+Each database may use 1 GiB by default (`CAIRNDB_RELAY_QUOTA_BYTES`): its changes, keys, reports, snapshots and files together. A file counts at its full size from its first part. Past the quota, the relay refuses new data for that database with `quotaExceeded`; what is stored stays readable. The same answer comes past 64 grants of one key, or 16,384 keys in all granted to one device. The list of devices has limits of its own: see [the protocol's errors](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#13-errors).
+
+## What the relay deletes
+
+Once an hour, the relay deletes what no device should need any more:
+
+| What | When |
+|---|---|
+| Changes that a **snapshot** covers (one device's packed copy of the database, which a new device downloads instead of every change since the start) | once the snapshot has been current for 30 days (`CAIRNDB_RELAY_SNAPSHOT_GRACE_DAYS`) |
+| Snapshots that are no longer current | after the same time, or earlier, the oldest first, once 64 are kept |
+| Changes a removed device sent past its **cut-off** (the last change of it that the other devices keep) | 90 days after the cut-off was last set or changed |
+| Attachment files the devices no longer need | 30 days after the first request to delete them that still stands (`CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS`). The requests of a device removed before then do not count, so a stolen device removed in time deletes nothing |
+| Unfinished uploads | after 7 days (`CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS`) |
+
+Each pass deletes a limited amount, and the next goes on a minute later. SQLite reuses the space; the file does not shrink by itself.
+
+### The clock warning
+
+If the clock is more than a day past the last time the relay deleted, it deletes nothing and prints a warning every hour, so that a clock set wrong deletes nothing early. This also happens after the relay was stopped for more than a day. Check the host's clock. If it is right, set `CAIRNDB_RELAY_ACCEPT_CLOCK=1` and start the relay with it once, then remove the setting in the same way.
+
+## Use another proxy
+
+Any proxy works that does three things:
+
+- It passes WebSocket upgrades at `/v1/sync` on, and keeps a quiet WebSocket open for at least 90 seconds.
+- It passes file requests at `/v1/blobs/...` on as they arrive, whatever their size, and the relay's answers as it writes them, without holding them whole.
+- It sets a header to the client's address, which you name in `CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER`. The relay counts its limits per address; without the header, every client counts as the proxy.
+
+The relay reads that header only from the proxies in `CAIRNDB_RELAY_TRUSTED_PROXIES` (this host's own address by default), so that a client that gets around the proxy cannot choose its address. It warns at start when these two settings look wrong. Never open the relay's own port to the public.
+
+### nginx
+
+For nginx on the same host as the relay, with `CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER=X-Forwarded-For`:
+
+```nginx file=../relay/server/program/deploy/nginx.conf title="nginx.conf"
+```
+
+The certificate's files come from your ACME client, such as Certbot.
+
+This fits the relay program run directly on the host. With the Docker image published on `127.0.0.1:8080`, nginx's connections reach the container from Docker's bridge instead (`172.17.0.1` with Docker's default network), so also set `CAIRNDB_RELAY_TRUSTED_PROXIES=172.17.0.1`. Otherwise the relay ignores the header, warns at start, and counts every device as that one address.
+
+## Run it without Compose
+
+With Docker alone, behind a proxy on the same host:
+
+```sh
+docker run -d --name relay -e CAIRNDB_RELAY_ORIGIN=https://relay.example.org -e CAIRNDB_RELAY_ADMISSION=closed -v relay-data:/data -p 127.0.0.1:8080:8080 cairndb-relay
+```
+
+- `CAIRNDB_RELAY_ORIGIN` is the address devices use, not the relay's own port: devices sign it when they log in.
+- `closed` lets no one create a database. On a new relay, start with `open` while only your devices reach it: see [Choose who may create databases](../relay.md#choose-who-may-create-databases).
+- The volume `/data` holds the store. The image runs as a user other than root, and has no shell.
+- The port is plain HTTP, so publish it on `127.0.0.1` only.
+
+Without Docker, build the program with `cargo build --release -p cairndb-relay-server` and run `target/release/cairndb-relay` with the same variables. It listens on `127.0.0.1:8080` and keeps its store in the working folder unless you set otherwise.
+
+## Learn more
+
+- [Relay options](options.md)
+- [Glossary](../getting-started/glossary.md)

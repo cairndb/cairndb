@@ -1,5 +1,6 @@
 ---
 title: Releases
+description: The state of CairnDB, what changes between versions, and how to get one.
 ---
 
 # Releases

@@ -1,6 +1,6 @@
 // Samples of the page "Conflicts" (docs/core/conflicts.md). Run in Node.
 // Two databases in one process stand for two devices; `sync` from `cairndb/testing` exchanges
-// their changes, as sync between devices will.
+// their changes, as sync between devices does.
 import assert from "node:assert/strict"; // hide
 
 // #region setup

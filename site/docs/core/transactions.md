@@ -1,5 +1,6 @@
 ---
 title: Transactions
+description: Store several changes together, all of them or none.
 ---
 
 # Transactions
@@ -16,7 +17,9 @@ The examples on this page use this database:
 ```ts file=samples/run/transactions.ts region=transaction
 ```
 
-`db.transaction` calls your function with `tx`, which has every collection of the database (`tx.products`, or `tx.collection("products")` for a collection TypeScript does not know, as with `schemas`). Each write on `tx` is listed, not run; when your function returns, CairnDB stores them all as one transaction. The promise resolves with one result per write, in order: the key of an insert or upsert, the list of results of a bulk write, else `undefined`.
+`db.transaction` calls your function with `tx`, which has every collection of the database: `tx.products`, or `tx.collection("products")` for one TypeScript does not know. Each write on `tx` is **listed, not run**. When your function returns, CairnDB stores them all as one.
+
+The promise resolves with one result per write, in order: the key of an insert or upsert, the list of results of a bulk write, else `undefined`.
 
 The writes on `tx` are the same as a collection's: `insert`, `upsert`, `update`, `delete`, `add`, `setAdd`, `setRemove`, the bulk writes, `resolve`, `resolveDelete` and `restore`, and for [attachments](../attachments.md#put-files-in-a-transaction) `putAttachment`, `removeAttachment` and `resolveAttachment`.
 
@@ -25,9 +28,9 @@ The writes on `tx` are the same as a collection's: `insert`, `upsert`, `update`,
 ```ts file=samples/run/transactions.ts region=typed
 ```
 
-A transaction whose function returns nothing, as in the first example, resolves with results of a general type: each can be a key, a list of bulk results or `undefined`, so TypeScript makes you check which. To get exact types, return a list of the writes you want results for. Each write on `tx` returns a value that stands for its result; the transaction then resolves with just those results, in the order of your list, each with its own type: `string` for an insert or upsert, a list of results for a bulk write, `undefined` for the others. Writes you leave out of the list are still stored.
+Without a returned list, TypeScript cannot tell which result is a key and which is not. To get exact types, **return a list of the writes you want results for**. The transaction then resolves with just those, in the order of your list: a `string` for an insert or upsert, a list of results for a bulk write, `undefined` for the others. Writes you leave out of the list are still stored.
 
-A returned list that holds a write must hold only writes of this transaction (each a `TransactionWrite`): anything else in it (another value, or a write of another transaction) fails with [`invalidValue`](../generated/errors.md#invalid-value), and nothing is stored. A list with no write in it is ignored, and the transaction resolves with every write's result.
+The list may hold only writes of this transaction. Anything else beside them fails with [`invalidValue`](../generated/errors.md#invalid-value), and nothing is stored. A list with no write in it is ignored.
 
 ## All or nothing
 
@@ -43,7 +46,7 @@ One exception: inside a transaction, a bulk write's items that fail a check are 
 - Your function must be **synchronous**: it lists the writes and returns. An `async` function fails with [`invalidValue`](../generated/errors.md#invalid-value).
 - You cannot read inside a transaction yet. Read before it, then list the writes.
 - Every single write outside a transaction is a transaction of its own.
-- The writes of a transaction to collections that sync (every collection but [local-only](local-only.md) ones) may take at most 4 MiB less 64 bytes (4,194,240 bytes) once CairnDB has encoded them, so that other devices can take them in when sync comes. A larger one fails with [`invalidValue`](../generated/errors.md#invalid-value), and nothing is stored: split it into smaller transactions. A single insert or update must fit too, so one write cannot give a record more than that.
+- The writes of a transaction to collections that sync (every collection but [local-only](local-only.md) ones) may take at most 4 MiB less 64 bytes (4,194,240 bytes) once CairnDB has encoded them, so that other devices can take them in. A larger one fails with [`invalidValue`](../generated/errors.md#invalid-value), and nothing is stored: split it into smaller transactions. A single insert or update must fit too, so one write cannot give a record more than that.
 
 ## Learn more
 

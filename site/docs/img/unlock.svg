@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pic" viewBox="0 0 640 210" width="640" height="210" role="img" aria-label="A secret opens the key file, whose key opens the encrypted database file">
+<!-- Drawn by site/pictures/draw.ts: change it there. -->
+<style>
+.pic{--bg:#f4f7f5;--card:#fff;--line:#8fa69e;--ink:#1b2a25;--soft:#4d6058;--laptop:#256352;--laptop-bg:#dcece6;--phone:#6d3fa0;--phone-bg:#ece2f6;--warn:#8f4a0c;--warn-bg:#fbe8d3}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .pic,.pic:root{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}}
+[data-theme=dark] .pic{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}
+.pic text{font:17px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:var(--ink)}
+.pic .b{font-weight:600}.pic .s{fill:var(--soft);font-size:16px}.pic .m{font-family:ui-monospace,Consolas,Menlo,monospace;font-size:16px}
+.pic .mid{text-anchor:middle}
+.pic .card{fill:var(--card);stroke:var(--line);stroke-width:2}
+.pic .wire{fill:none;stroke:var(--line);stroke-width:2}.pic .dash{stroke-dasharray:6 6}
+.pic .laptop{fill:var(--laptop)}.pic .phone{fill:var(--phone)}.pic .warn{fill:var(--warn)}
+.pic .laptop-bg{fill:var(--laptop-bg)}.pic .phone-bg{fill:var(--phone-bg)}.pic .warn-bg{fill:var(--warn-bg)}
+.pic .laptop-line{stroke:var(--laptop)}.pic .phone-line{stroke:var(--phone)}.pic .on{fill:var(--card);font-weight:700}
+</style>
+<rect width="640" height="210" rx="12" fill="var(--bg)"/>
+<rect x="20" y="46" width="160" height="104" rx="8" class="laptop-bg"/>
+<text x="100" y="34" class="b mid">Your secret</text>
+<text x="100" y="80" class="mid">a passphrase,</text>
+<text x="100" y="104" class="mid">a key,</text>
+<text x="100" y="128" class="mid">or a passkey</text>
+<path d="M186 98L234 98" class="wire "/><path d="M224.3 92.7L234 98L224.3 103.3" class="wire"/>
+<text x="320" y="34" class="b mid">Key file</text>
+<rect x="240" y="46" width="160" height="104" rx="8" class="card"/>
+<rect x="298" y="60" width="44" height="34" rx="6" class="laptop"/><rect x="312" y="75" width="16" height="12" rx="2" fill="var(--card)"/><path d="M315.5 75v-3a4.5 4.5 0 0 1 9 0v3" fill="none" stroke="var(--card)" stroke-width="2.5"/>
+<text x="320" y="120" class="mid s">holds the file's</text>
+<text x="320" y="140" class="mid s">key, locked</text>
+<path d="M406 98L454 98" class="wire "/><path d="M444.3 92.7L454 98L444.3 103.3" class="wire"/>
+<text x="540" y="34" class="b mid">Database file</text>
+<path d="M460 54v88a80 10 0 0 0 160 0v-88a80 10 0 0 0 -160 0a80 10 0 0 0 160 0" class="card"/>
+<text x="540" y="94" class="mid">every page</text>
+<text x="540" y="118" class="mid">encrypted</text>
+<text x="320" y="188" class="warn b mid">Lose every secret, and nobody can open the file</text>
+</svg>

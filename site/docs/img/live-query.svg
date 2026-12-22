@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pic" viewBox="0 0 640 290" width="640" height="290" role="img" aria-label="A write changes the result of a live query, and the list updates">
+<!-- Drawn by site/pictures/draw.ts: change it there. -->
+<style>
+.pic{--bg:#f4f7f5;--card:#fff;--line:#8fa69e;--ink:#1b2a25;--soft:#4d6058;--laptop:#256352;--laptop-bg:#dcece6;--phone:#6d3fa0;--phone-bg:#ece2f6;--warn:#8f4a0c;--warn-bg:#fbe8d3}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .pic,.pic:root{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}}
+[data-theme=dark] .pic{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}
+.pic text{font:17px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:var(--ink)}
+.pic .b{font-weight:600}.pic .s{fill:var(--soft);font-size:16px}.pic .m{font-family:ui-monospace,Consolas,Menlo,monospace;font-size:16px}
+.pic .mid{text-anchor:middle}
+.pic .card{fill:var(--card);stroke:var(--line);stroke-width:2}
+.pic .wire{fill:none;stroke:var(--line);stroke-width:2}.pic .dash{stroke-dasharray:6 6}
+.pic .laptop{fill:var(--laptop)}.pic .phone{fill:var(--phone)}.pic .warn{fill:var(--warn)}
+.pic .laptop-bg{fill:var(--laptop-bg)}.pic .phone-bg{fill:var(--phone-bg)}.pic .warn-bg{fill:var(--warn-bg)}
+.pic .laptop-line{stroke:var(--laptop)}.pic .phone-line{stroke:var(--phone)}.pic .on{fill:var(--card);font-weight:700}
+@media (prefers-reduced-motion:no-preference){
+@keyframes live-query-1{0%,8%{opacity:0;transform:translate(0px,-14px)}11%{opacity:1;transform:translate(0px,-14px)}14%{opacity:1;transform:translate(0px,14px)}17%,100%{opacity:0;transform:translate(0px,14px)}}.live-query-1{animation:live-query-1 12s ease-in-out infinite}
+@keyframes live-query-2{0%,18%{opacity:0;transform:translate(-50px,0px)}21%{opacity:1;transform:translate(-50px,0px)}26%{opacity:1;transform:translate(50px,0px)}29%,100%{opacity:0;transform:translate(50px,0px)}}.live-query-2{animation:live-query-2 12s ease-in-out infinite}
+@keyframes live-query-3{0%,28%{opacity:0;transform:translate(0px,16px)}31%{opacity:1;transform:translate(0px,16px)}34%,96%{opacity:1;transform:none}100%{opacity:0;transform:none}}.live-query-3{animation:live-query-3 12s ease-in-out infinite}
+@keyframes live-query-4{0%,30%{opacity:0}34%,96%{opacity:1}100%{opacity:0}}.live-query-4{animation:live-query-4 12s ease-in-out infinite}
+}
+</style>
+<rect width="640" height="290" rx="12" fill="var(--bg)"/>
+<text x="24" y="34" class="b">Anywhere in your app</text>
+<rect x="24" y="46" width="270" height="130" rx="8" class="card"/><path d="M24 78h270" class="wire"/><text x="38" y="68" class="s b">a write</text>
+<text x="38" y="108" class="m">products.add(</text>
+<text x="38" y="132" class="m">  "matcha",</text>
+<text x="38" y="156" class="m">  "stock", -1)</text>
+<path d="M116 222v44a43 10 0 0 0 86 0v-44a43 10 0 0 0 -86 0a43 10 0 0 0 86 0" class="card"/>
+<text x="214" y="252" class="b">CairnDB</text>
+<path d="M158 180L158 208" class="wire "/><path d="M163.3 198.3L158 208L152.7 198.3" class="wire"/>
+<path d="M296 246L420 246" class="wire "/><path d="M410.3 240.7L420 246L410.3 251.3" class="wire"/>
+<path d="M480 232L480 204" class="wire "/><path d="M474.7 213.7L480 204L485.3 213.7" class="wire"/>
+<g class="live-query-1"><circle cx="158" cy="194" r="7" class="laptop"/></g>
+<g class="live-query-2"><circle cx="358" cy="246" r="7" class="laptop"/></g>
+<text x="434" y="252" class="s">the new result</text>
+<text x="346" y="34" class="b">Live query: stock below 5</text>
+<rect x="346" y="46" width="270" height="152" rx="8" class="card"/><path d="M346 78h270" class="wire"/><text x="360" y="68" class="s b">To reorder</text>
+<text x="362" y="110">Coffee</text>
+<text x="560" y="110">2</text>
+<g class="live-query-3"><rect x="354" y="129" width="254" height="27" rx="5" class="laptop-bg"/><text x="362" y="148" class="laptop b">Matcha</text></g>
+<g class="live-query-4"><text x="560" y="148" class="laptop b">4</text></g>
+</svg>

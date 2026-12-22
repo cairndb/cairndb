@@ -1,11 +1,11 @@
 /**
  * Runs the example against the relay program on localhost (the workspace's `cairndb-relay`
  * binary, built by `cargo build -p cairndb-relay-server`) and checks that each device ends
- * with both notes. Without the binary it is skipped, unless `REQUIRE_RELAY` is set (as CI does).
+ * with both notes. Then it runs `src/first-sync.ts`, the documentation's sync tutorial, too. Without the binary it is skipped, unless `REQUIRE_RELAY` is set (as CI does).
  *
  * Run: node scripts/run.ts
  */
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -19,6 +19,8 @@ const RELAY = fileURLToPath(
     import.meta.url,
   ),
 );
+
+const TUTORIAL = fileURLToPath(new URL("../src/first-sync.ts", import.meta.url));
 
 if (!existsSync(RELAY)) {
   if (process.env.REQUIRE_RELAY) throw new Error(`no relay program at ${RELAY}`);
@@ -67,6 +69,19 @@ try {
     throw new Error(`unexpected result: ${JSON.stringify(result)}`);
   }
   console.log("two devices synced through the relay");
+
+  // the tutorial makes its files in the current folder, so it runs in an empty one
+  const tutorial = spawnSync(process.execPath, [TUTORIAL, origin], {
+    cwd: mkdtempSync(join(store, "tutorial-")),
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  for (const device of ["laptop", "phone"]) {
+    if (tutorial.status !== 0 || !tutorial.stdout.includes(`${device}: Green tea, 10 in stock`)) {
+      throw new Error(`first-sync.ts failed:\n${tutorial.stdout}\n${tutorial.stderr}`);
+    }
+  }
+  console.log("the tutorial's two devices synced too");
 } finally {
   const exited = new Promise((resolve) => relay.once("exit", resolve));
   relay.kill();

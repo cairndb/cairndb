@@ -1,5 +1,6 @@
 ---
 title: Events and logs
+description: Listen to what happens in a database, and log what it does.
 ---
 
 # Events and logs

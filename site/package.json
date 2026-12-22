@@ -7,8 +7,9 @@
   "type": "module",
   "scripts": {
     "generate": "node scripts/generate.ts",
-    "build": "node scripts/generate.ts && tsc -p tsconfig.json && docusaurus build",
-    "start": "node scripts/generate.ts && docusaurus start --port 4180 --no-open",
+    "build": "node scripts/generate.ts && node pictures/draw.ts && tsc -p tsconfig.json && docusaurus build",
+    "start": "node scripts/generate.ts && node pictures/draw.ts && docusaurus start --port 4180 --no-open",
+    "pictures": "node pictures/draw.ts",
     "serve": "docusaurus serve --port 4181 --no-open",
     "test:samples": "node scripts/run-samples.ts"
   },

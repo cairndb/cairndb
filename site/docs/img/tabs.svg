@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pic" viewBox="0 0 640 350" width="640" height="350" role="img" aria-label="A write in one tab reaches the lists of every tab through one database">
+<!-- Drawn by site/pictures/draw.ts: change it there. -->
+<style>
+.pic{--bg:#f4f7f5;--card:#fff;--line:#8fa69e;--ink:#1b2a25;--soft:#4d6058;--laptop:#256352;--laptop-bg:#dcece6;--phone:#6d3fa0;--phone-bg:#ece2f6;--warn:#8f4a0c;--warn-bg:#fbe8d3}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .pic,.pic:root{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}}
+[data-theme=dark] .pic{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}
+.pic text{font:17px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:var(--ink)}
+.pic .b{font-weight:600}.pic .s{fill:var(--soft);font-size:16px}.pic .m{font-family:ui-monospace,Consolas,Menlo,monospace;font-size:16px}
+.pic .mid{text-anchor:middle}
+.pic .card{fill:var(--card);stroke:var(--line);stroke-width:2}
+.pic .wire{fill:none;stroke:var(--line);stroke-width:2}.pic .dash{stroke-dasharray:6 6}
+.pic .laptop{fill:var(--laptop)}.pic .phone{fill:var(--phone)}.pic .warn{fill:var(--warn)}
+.pic .laptop-bg{fill:var(--laptop-bg)}.pic .phone-bg{fill:var(--phone-bg)}.pic .warn-bg{fill:var(--warn-bg)}
+.pic .laptop-line{stroke:var(--laptop)}.pic .phone-line{stroke:var(--phone)}.pic .on{fill:var(--card);font-weight:700}
+@media (prefers-reduced-motion:no-preference){
+@keyframes tabs-1{0%,4%{opacity:0}8%,96%{opacity:1}100%{opacity:0}}.tabs-1{animation:tabs-1 14s ease-in-out infinite}
+@keyframes tabs-2{0%,16%{opacity:0;transform:translate(140px,0px)}19%{opacity:1;transform:translate(140px,0px)}24%{opacity:1;transform:translate(-140px,0px)}27%,100%{opacity:0;transform:translate(-140px,0px)}}.tabs-2{animation:tabs-2 14s ease-in-out infinite}
+@keyframes tabs-3{0%,28%{opacity:0;transform:translate(-18px,0px)}31%{opacity:1;transform:translate(-18px,0px)}33%{opacity:1;transform:translate(18px,0px)}36%,100%{opacity:0;transform:translate(18px,0px)}}.tabs-3{animation:tabs-3 14s ease-in-out infinite}
+@keyframes tabs-4{0%,38%{opacity:0}42%,96%{opacity:1}100%{opacity:0}}.tabs-4{animation:tabs-4 14s ease-in-out infinite}
+}
+</style>
+<rect width="640" height="350" rx="12" fill="var(--bg)"/>
+<rect x="24" y="24" width="280" height="142" rx="8" class="card"/><path d="M24 56h280" class="wire"/><text x="38" y="46" class="s b">Tab A</text>
+<text x="40" y="88">Green tea</text>
+<text x="40" y="116">Coffee</text>
+<rect x="336" y="24" width="280" height="142" rx="8" class="card"/><path d="M336 56h280" class="wire"/><text x="350" y="46" class="s b">Tab B</text>
+<text x="352" y="88">Green tea</text>
+<text x="352" y="116">Coffee</text>
+<g class="tabs-1"><rect x="344" y="125" width="264" height="27" rx="5" class="phone-bg"/><text x="352" y="144" class="phone b">+ Matcha, added here</text></g>
+<rect x="24" y="212" width="176" height="56" rx="8" class="card"/>
+<text x="112" y="246" class="b mid">Tab A's Worker</text>
+<path d="M254 214v56a66 10 0 0 0 132 0v-56a66 10 0 0 0 -132 0a66 10 0 0 0 132 0" class="card"/>
+<text x="320" y="250" class="mid s">one database</text>
+<path d="M204 240L248 240" class="wire "/><path d="M238.3 234.7L248 240L238.3 245.3" class="wire"/>
+<path d="M112 206L112 172" class="wire "/><path d="M106.7 181.7L112 172L117.3 181.7" class="wire"/>
+<path d="M476 172V312H112V276" class="wire"/>
+<path d="M112 290L112 274" class="wire "/><path d="M106.7 283.7L112 274L117.3 283.7" class="wire"/>
+<g class="tabs-2"><circle cx="300" cy="312" r="7" class="phone"/></g>
+<g class="tabs-3"><circle cx="226" cy="240" r="7" class="phone"/></g>
+<g class="tabs-4"><rect x="32" y="125" width="264" height="27" rx="5" class="phone-bg"/><text x="40" y="144" class="phone b">+ Matcha</text></g>
+<text x="320" y="338" class="mid s">One tab's Worker holds the database for all tabs</text>
+</svg>

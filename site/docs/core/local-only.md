@@ -1,5 +1,6 @@
 ---
 title: Local-only collections
+description: Keep the records of a collection on one device, out of sync.
 ---
 
 # Local-only collections

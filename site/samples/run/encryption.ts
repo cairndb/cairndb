@@ -87,17 +87,27 @@ await assert.rejects(
   WrongKeyError, // hide
 ); // hide
 
-// #region copies
-import { changeEncryptionKey, decryptDatabase, encryptDatabase } from "cairndb/encryption";
+// #region change
+import { changeEncryptionKey } from "cairndb/encryption";
 
 const where = { name: "shop", path: "shop.cairndb" };
 const withPassphrase = encryption({ passphrase: "correct horse battery staple" });
-// encrypt under a new key, opened from now on by the key only
-await changeEncryptionKey(where, withPassphrase, encryption({ key }));
-// turn encryption off, then on again
-await decryptDatabase(where, encryption({ key }));
-await encryptDatabase(where, encryption({ key }));
-// #endregion copies
-const again = await createDatabase({ ...where, collections, encryption: encryption({ key }) }); // hide
+const appKey = crypto.getRandomValues(new Uint8Array(32)); // keep it, for example on your server
+// from now on, only the key opens it
+await changeEncryptionKey(where, withPassphrase, encryption({ key: appKey }));
+
+// #endregion change
+
+// #region on-off
+import { decryptDatabase, encryptDatabase } from "cairndb/encryption";
+
+await decryptDatabase(where, encryption({ key: appKey })); // the file is plain now
+await encryptDatabase(where, encryption({ key: appKey })); // and encrypted again
+// #endregion on-off
+const again = await createDatabase({
+  ...where,
+  collections,
+  encryption: encryption({ key: appKey }),
+}); // hide
 assert.equal((await again.collections.products.get("tea"))?.name, "Green tea"); // hide
 await again.close(); // hide

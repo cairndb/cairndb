@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pic" viewBox="0 0 640 430" width="640" height="430" role="img" aria-label="Two devices write offline, then sync through a relay">
+<!-- Drawn by site/pictures/draw.ts: change it there. -->
+<style>
+.pic{--bg:#f4f7f5;--card:#fff;--line:#8fa69e;--ink:#1b2a25;--soft:#4d6058;--laptop:#256352;--laptop-bg:#dcece6;--phone:#6d3fa0;--phone-bg:#ece2f6;--warn:#8f4a0c;--warn-bg:#fbe8d3}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .pic,.pic:root{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}}
+[data-theme=dark] .pic{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}
+.pic text{font:17px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:var(--ink)}
+.pic .b{font-weight:600}.pic .s{fill:var(--soft);font-size:16px}.pic .m{font-family:ui-monospace,Consolas,Menlo,monospace;font-size:16px}
+.pic .mid{text-anchor:middle}
+.pic .card{fill:var(--card);stroke:var(--line);stroke-width:2}
+.pic .wire{fill:none;stroke:var(--line);stroke-width:2}.pic .dash{stroke-dasharray:6 6}
+.pic .laptop{fill:var(--laptop)}.pic .phone{fill:var(--phone)}.pic .warn{fill:var(--warn)}
+.pic .laptop-bg{fill:var(--laptop-bg)}.pic .phone-bg{fill:var(--phone-bg)}.pic .warn-bg{fill:var(--warn-bg)}
+.pic .laptop-line{stroke:var(--laptop)}.pic .phone-line{stroke:var(--phone)}.pic .on{fill:var(--card);font-weight:700}
+@media (prefers-reduced-motion:no-preference){
+@keyframes two-devices-1{0%,6%{opacity:0}10%,96%{opacity:1}100%{opacity:0}}.two-devices-1{animation:two-devices-1 16s ease-in-out infinite}
+@keyframes two-devices-2{0%,10%{opacity:0}14%,96%{opacity:1}100%{opacity:0}}.two-devices-2{animation:two-devices-2 16s ease-in-out infinite}
+@keyframes two-devices-3{0%,14%{opacity:0}18%,96%{opacity:1}100%{opacity:0}}.two-devices-3{animation:two-devices-3 16s ease-in-out infinite}
+@keyframes two-devices-4{0%,30%{opacity:0;transform:translate(-52px,-60px)}33%{opacity:1;transform:translate(-52px,-60px)}40%{opacity:1;transform:translate(40px,62px)}43%,100%{opacity:0;transform:translate(40px,62px)}}.two-devices-4{animation:two-devices-4 16s ease-in-out infinite}
+@keyframes two-devices-5{0%,34%{opacity:0;transform:translate(40px,-54px)}37%{opacity:1;transform:translate(40px,-54px)}44%{opacity:1;transform:translate(-44px,60px)}47%,100%{opacity:0;transform:translate(-44px,60px)}}.two-devices-5{animation:two-devices-5 16s ease-in-out infinite}
+@keyframes two-devices-6{0%,48%{opacity:0;transform:translate(60px,70px)}51%{opacity:1;transform:translate(60px,70px)}58%,96%{opacity:1;transform:none}100%{opacity:0;transform:none}}.two-devices-6{animation:two-devices-6 16s ease-in-out infinite}
+@keyframes two-devices-7{0%,48%{opacity:0;transform:translate(-60px,70px)}51%{opacity:1;transform:translate(-60px,70px)}58%,96%{opacity:1;transform:none}100%{opacity:0;transform:none}}.two-devices-7{animation:two-devices-7 16s ease-in-out infinite}
+@keyframes two-devices-8{0%,38%{opacity:0}42%,96%{opacity:1}100%{opacity:0}}.two-devices-8{animation:two-devices-8 16s ease-in-out infinite}
+@keyframes two-devices-9{0%,60%{opacity:0}64%,96%{opacity:1}100%{opacity:0}}.two-devices-9{animation:two-devices-9 16s ease-in-out infinite}
+@keyframes two-devices-10{0%,60%{opacity:0}64%,96%{opacity:1}100%{opacity:0}}.two-devices-10{animation:two-devices-10 16s ease-in-out infinite}
+@keyframes two-devices-11{0%,66%{opacity:0}70%,96%{opacity:1}100%{opacity:0}}.two-devices-11{animation:two-devices-11 16s ease-in-out infinite}
+}
+</style>
+<rect width="640" height="430" rx="12" fill="var(--bg)"/>
+<text x="36" y="34" class="b">Laptop</text>
+<rect x="36" y="46" width="236" height="150" rx="10" class="card"/><path d="M22 200h264l-10 12h-244z" class="card"/>
+<text x="54" y="76" class="b">Green tea</text>
+<text x="404" y="34" class="b">Phone</text>
+<rect x="404" y="46" width="200" height="190" rx="20" class="card"/><path d="M486 226h36" class="wire"/>
+<text x="424" y="82" class="b">Green tea</text>
+<rect x="240" y="334" width="160" height="66" rx="8" class="card"/><path d="M240 367h160" class="wire"/><circle cx="382" cy="350.5" r="4" class="laptop"/><circle cx="382" cy="383.5" r="4" class="laptop"/>
+<text x="256" y="356" class="b">Relay</text>
+<text x="256" y="390" class="s">cannot read it</text>
+<path d="M150 218L234 340" class="wire dash"/><path d="M232.9 329.1L234 340L224.2 335.0" class="wire"/>
+<path d="M500 242L406 340" class="wire dash"/><path d="M416.5 336.7L406 340L408.9 329.4" class="wire"/>
+<g class="two-devices-1"><rect x="48" y="95" width="206" height="27" rx="5" class="laptop-bg"/><text x="56" y="114" class="laptop b">price 4.50 → 5.00</text></g>
+<g class="two-devices-2"><rect x="418" y="101" width="172" height="27" rx="5" class="phone-bg"/><text x="426" y="120" class="phone b">stock 12 → 11</text></g>
+<g class="two-devices-3"><circle cx="33" cy="252" r="13" fill="var(--soft)"/><text x="33" y="258" class="on mid">1</text><text x="54" y="258" class="b">write offline</text></g>
+<g class="two-devices-4"><rect x="172" y="262" width="44" height="34" rx="6" class="laptop"/><rect x="186" y="277" width="16" height="12" rx="2" fill="var(--card)"/><path d="M189.5 277v-3a4.5 4.5 0 0 1 9 0v3" fill="none" stroke="var(--card)" stroke-width="2.5"/></g>
+<g class="two-devices-5"><rect x="432" y="262" width="44" height="34" rx="6" class="phone"/><rect x="446" y="277" width="16" height="12" rx="2" fill="var(--card)"/><path d="M449.5 277v-3a4.5 4.5 0 0 1 9 0v3" fill="none" stroke="var(--card)" stroke-width="2.5"/></g>
+<g class="two-devices-6"><rect x="196" y="280" width="44" height="34" rx="6" class="phone"/><rect x="210" y="295" width="16" height="12" rx="2" fill="var(--card)"/><path d="M213.5 295v-3a4.5 4.5 0 0 1 9 0v3" fill="none" stroke="var(--card)" stroke-width="2.5"/></g>
+<g class="two-devices-7"><rect x="400" y="280" width="44" height="34" rx="6" class="laptop"/><rect x="414" y="295" width="16" height="12" rx="2" fill="var(--card)"/><path d="M417.5 295v-3a4.5 4.5 0 0 1 9 0v3" fill="none" stroke="var(--card)" stroke-width="2.5"/></g>
+<g class="two-devices-8"><circle cx="443" cy="366" r="13" fill="var(--soft)"/><text x="443" y="372" class="on mid">2</text><text x="464" y="372" class="b">send sealed</text></g>
+<g class="two-devices-9"><rect x="48" y="131" width="206" height="27" rx="5" class="phone-bg"/><text x="56" y="150" class="phone b">stock 12 → 11</text></g>
+<g class="two-devices-10"><rect x="418" y="137" width="172" height="27" rx="5" class="laptop-bg"/><text x="426" y="156" class="laptop b">price → 5.00</text></g>
+<g class="two-devices-11"><circle cx="33" cy="366" r="13" fill="var(--soft)"/><text x="33" y="372" class="on mid">3</text><text x="54" y="372" class="b">both have both</text></g>
+</svg>

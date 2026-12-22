@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pic" viewBox="0 0 640 392" width="640" height="392" role="img" aria-label="Pairing: the phone scans a code, both screens show the same digits, the person confirms">
+<!-- Drawn by site/pictures/draw.ts: change it there. -->
+<style>
+.pic{--bg:#f4f7f5;--card:#fff;--line:#8fa69e;--ink:#1b2a25;--soft:#4d6058;--laptop:#256352;--laptop-bg:#dcece6;--phone:#6d3fa0;--phone-bg:#ece2f6;--warn:#8f4a0c;--warn-bg:#fbe8d3}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .pic,.pic:root{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}}
+[data-theme=dark] .pic{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}
+.pic text{font:17px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:var(--ink)}
+.pic .b{font-weight:600}.pic .s{fill:var(--soft);font-size:16px}.pic .m{font-family:ui-monospace,Consolas,Menlo,monospace;font-size:16px}
+.pic .mid{text-anchor:middle}
+.pic .card{fill:var(--card);stroke:var(--line);stroke-width:2}
+.pic .wire{fill:none;stroke:var(--line);stroke-width:2}.pic .dash{stroke-dasharray:6 6}
+.pic .laptop{fill:var(--laptop)}.pic .phone{fill:var(--phone)}.pic .warn{fill:var(--warn)}
+.pic .laptop-bg{fill:var(--laptop-bg)}.pic .phone-bg{fill:var(--phone-bg)}.pic .warn-bg{fill:var(--warn-bg)}
+.pic .laptop-line{stroke:var(--laptop)}.pic .phone-line{stroke:var(--phone)}.pic .on{fill:var(--card);font-weight:700}
+@media (prefers-reduced-motion:no-preference){
+@keyframes pairing-1{0%,4%{opacity:0}8%,96%{opacity:1}100%{opacity:0}}.pairing-1{animation:pairing-1 18s ease-in-out infinite}
+@keyframes pairing-2{0%,14%{opacity:0;transform:translate(0px,0px)}17%{opacity:1;transform:translate(0px,0px)}26%{opacity:1;transform:translate(0px,60px)}29%,100%{opacity:0;transform:translate(0px,60px)}}.pairing-2{animation:pairing-2 18s ease-in-out infinite}
+@keyframes pairing-3{0%,30%{opacity:0}34%,96%{opacity:1}100%{opacity:0}}.pairing-3{animation:pairing-3 18s ease-in-out infinite}
+@keyframes pairing-4{0%,30%{opacity:0}34%,96%{opacity:1}100%{opacity:0}}.pairing-4{animation:pairing-4 18s ease-in-out infinite}
+@keyframes pairing-5{0%,50%{opacity:0}54%,96%{opacity:1}100%{opacity:0}}.pairing-5{animation:pairing-5 18s ease-in-out infinite}
+@keyframes pairing-6{0%,64%{opacity:0;transform:translate(-130px,0px)}67%{opacity:1;transform:translate(-130px,0px)}76%,96%{opacity:1;transform:none}100%{opacity:0;transform:none}}.pairing-6{animation:pairing-6 18s ease-in-out infinite}
+@keyframes pairing-7{0%,5%{opacity:0}9%,96%{opacity:1}100%{opacity:0}}.pairing-7{animation:pairing-7 18s ease-in-out infinite}
+@keyframes pairing-8{0%,18%{opacity:0}22%,96%{opacity:1}100%{opacity:0}}.pairing-8{animation:pairing-8 18s ease-in-out infinite}
+@keyframes pairing-9{0%,34%{opacity:0}38%,96%{opacity:1}100%{opacity:0}}.pairing-9{animation:pairing-9 18s ease-in-out infinite}
+@keyframes pairing-10{0%,52%{opacity:0}56%,96%{opacity:1}100%{opacity:0}}.pairing-10{animation:pairing-10 18s ease-in-out infinite}
+@keyframes pairing-11{0%,76%{opacity:0}80%,96%{opacity:1}100%{opacity:0}}.pairing-11{animation:pairing-11 18s ease-in-out infinite}
+}
+</style>
+<rect width="640" height="392" rx="12" fill="var(--bg)"/>
+<text x="44" y="34" class="b">Laptop, already syncing</text>
+<rect x="44" y="46" width="250" height="172" rx="10" class="card"/><path d="M30 222h278l-10 12h-258z" class="card"/>
+<g class="pairing-1"><path d="M70 80h11v11h-11zM81 80h11v11h-11zM92 80h11v11h-11zM114 80h11v11h-11zM136 80h11v11h-11zM70 91h11v11h-11zM92 91h11v11h-11zM103 91h11v11h-11zM125 91h11v11h-11zM70 102h11v11h-11zM81 102h11v11h-11zM92 102h11v11h-11zM114 102h11v11h-11zM136 102h11v11h-11zM81 113h11v11h-11zM103 113h11v11h-11zM125 113h11v11h-11zM70 124h11v11h-11zM92 124h11v11h-11zM103 124h11v11h-11zM136 124h11v11h-11zM81 135h11v11h-11zM114 135h11v11h-11zM125 135h11v11h-11zM70 146h11v11h-11zM92 146h11v11h-11zM114 146h11v11h-11zM136 146h11v11h-11z" fill="var(--ink)"/></g>
+<text x="410" y="34" class="b">New phone, empty</text>
+<rect x="410" y="46" width="190" height="216" rx="20" class="card"/><path d="M487 252h36" class="wire"/>
+<g class="pairing-2"><path d="M426 84h158" class="phone-line" stroke-width="4"/></g>
+<path d="M404 118L306 118" class="wire dash"/><path d="M315.7 123.3L306 118L315.7 112.7" class="wire"/>
+<g class="pairing-3"><text x="166" y="100" class="s">Same digits?</text><rect x="166" y="115" width="112" height="27" rx="5" class="phone-bg"/><text x="174" y="134" class="phone b">3f9a 01c2</text></g>
+<g class="pairing-4"><text x="430" y="100" class="s">This phone:</text><rect x="430" y="115" width="112" height="27" rx="5" class="phone-bg"/><text x="438" y="134" class="phone b">3f9a 01c2</text></g>
+<g class="pairing-5"><rect x="166" y="156" width="112" height="34" rx="8" class="laptop"/><text x="222" y="179" class="on mid">Confirm</text></g>
+<g class="pairing-6"><rect x="430" y="159" width="150" height="27" rx="5" class="laptop-bg"/><text x="438" y="178" class="laptop b">all records</text></g>
+<g class="pairing-7"><circle cx="37" cy="286" r="13" fill="var(--soft)"/><text x="37" y="292" class="on mid">1</text><text x="58" y="292" class="b">show a code</text></g>
+<g class="pairing-8"><circle cx="37" cy="322" r="13" fill="var(--soft)"/><text x="37" y="328" class="on mid">2</text><text x="58" y="328" class="b">scan it</text></g>
+<g class="pairing-9"><circle cx="37" cy="358" r="13" fill="var(--soft)"/><text x="37" y="364" class="on mid">3</text><text x="58" y="364" class="b">compare the screens</text></g>
+<g class="pairing-10"><circle cx="353" cy="286" r="13" fill="var(--soft)"/><text x="353" y="292" class="on mid">4</text><text x="374" y="292" class="b">confirm on the laptop</text></g>
+<g class="pairing-11"><circle cx="353" cy="322" r="13" fill="var(--soft)"/><text x="353" y="328" class="on mid">5</text><text x="374" y="328" class="b">the phone syncs</text></g>
+</svg>

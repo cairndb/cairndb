@@ -1,78 +1,91 @@
 ---
 title: Web
+description: Run CairnDB in the browser, with its data in the site's private storage and one database for all tabs.
 ---
 
 # Web
 
-In browsers, CairnDB keeps each database in the **origin private file system** (OPFS), storage the browser gives each site, so data is still there after a reload or a restart. The database runs in a Web Worker, off the page's main thread, and the tabs of one site share it.
+In browsers, CairnDB keeps each database in the **origin private file system** (OPFS), storage the browser gives each site, so data is still there after a reload or a restart. The database runs in a Web Worker, off the page's main thread, so your page stays responsive.
 
 ## Set up your bundler
 
-```ts file=samples/types/vite.config.ts region=vite
+With Vite, set the Worker format to `"es"`, because the package starts a module Worker:
+
+```ts file=samples/types/vite.config.ts region=vite title="vite.config.ts"
 ```
 
-The `cairndb` package starts its Worker as a module Worker. With Vite, set `worker.format` to `"es"`. Other bundlers that understand `new Worker(new URL(..., import.meta.url), { type: "module" })` need nothing more.
-
-Then open the database as in the [quickstart](../getting-started/quickstart.md). In browsers, `storage` defaults to `"opfs"`.
-
-## Tell CairnDB where its files are
-
-```ts file=samples/types/web.ts region=place
-```
-
-The package finds its Worker module and its WebAssembly file next to its own JavaScript. If your bundler puts them elsewhere, give their addresses:
-
-- `workerUrl` for the Worker module, `worker.js` in the package's `dist` folder. It loads the files beside it, so serve the whole `dist` folder at that place. It must be on your page's own origin: a browser does not start a Worker module from another site.
-- `wasmUrl` for the WebAssembly file, `dist/wasm/cairndb_wasm_bg.wasm`. It may come from another server, such as a CDN (a content delivery network), that allows your origin to fetch it. CairnDB does not check that the file is unchanged, and the file runs with your data and the database's keys: a changed file can read them and send them anywhere. With [encryption at rest](../encryption-at-rest.md#tell-cairndb-where-the-encryption-build-is), [sync](../sync.md) or [attachments](../attachments.md), the encryption build is used instead: its address goes to `encryption({ wasmUrl })`, or without encryption to `sync` or `attachments`.
-
-A relative address is read against the page's address. A Worker module that cannot be started or loaded, or a WebAssembly file that is missing, makes opening fail with [`storage`](../generated/errors.md#storage). Load these files only from your own site, or from a server you trust as much as your own.
-
-`folder` is the OPFS folder that holds your databases, each in a folder named after it: one or more names separated by `/`, `"cairndb"` by default. Give one if your app keeps its own files in OPFS, and keep that folder for CairnDB alone: deleting a database removes the database's own folder inside it only when nothing else is left there. Databases with the same name in two folders are two databases. Give the same `folder` to `deleteDatabase`, and to the [encryption copies](../encryption-at-rest.md#change-the-secret-or-turn-encryption-on-or-off).
+Other bundlers that understand `new Worker(new URL(..., import.meta.url), { type: "module" })` need nothing. Then open the database as in the [quickstart](../getting-started/quickstart.md): `storage` is `"opfs"` by default.
 
 ## Tabs share one database
 
-When several tabs of your site open the same database, one tab's Worker holds it and the others send their reads and writes to it. A write in one tab reaches the live queries of every tab. When the holding tab closes, another takes over, without losing or repeating a write, and live queries carry on.
+![A product added in tab B goes to the Worker of tab A, which holds the one database for all tabs. The product then appears in the lists of both tabs.](../img/tabs.svg)
 
-Each tab keeps its own `requireIndex` and `development` options for the queries it makes, whichever tab holds the database, and only that tab gets the `slowQuery` warnings of its queries. Change them with `db.setQueryOptions`. The tab that holds the database decides the rest: its custom rules and migration functions, whether a failing migration function stops the database from opening, and which log entries are made. So give every tab the same `createDatabase` options. With [encryption at rest](../encryption-at-rest.md), each tab also checks its own `encryption` when it opens: a wrong secret fails that tab's open.
+When several tabs of your site open the same database, one tab's Worker holds it, and the others send their reads and writes to it. A write in one tab reaches the live queries of every tab. When the holding tab closes, another takes over, without losing or repeating a write, and live queries carry on. You write no code for this. Here is the [to-do example](https://github.com/cairndb/cairndb/tree/main/examples/react-todo) in two tabs:
+
+![A recording of a to-do list open in two tabs, side by side. An item added in tab A appears in tab B, an item added in tab B appears in tab A, and ticking an item in one tab ticks it in the other.](../img/two-tabs.webp)
+
+**Give every tab the same `createDatabase` options.** The tab that holds the database decides most of them: its custom rules and migration functions, whether a failing migration function stops the opening, and which log entries are made. Each tab keeps its own `requireIndex` and `development` for its own queries, and gives its own [`encryption`](../encryption-at-rest/unlock.md#in-several-tabs).
+
+## Ask for storage that stays
+
+A browser may clear a site's storage when the device runs short of space. Ask it not to:
+
+```ts file=samples/types/web.ts region=persist
+```
+
+The browser may say no, so keep important data on a second device with [sync](../sync.md) too.
 
 ## Custom rules and migrations
 
 ```ts file=samples/types/web.ts region=rules
 ```
 
-Your page cannot pass functions to the database's Worker, so custom merge rules and migration functions come as a **module**: give the URL of a JavaScript module the browser can load, which the Worker imports. It exports `rules` (or `migrations` for migration functions):
+Your page cannot pass functions to the database's Worker, so custom merge rules and migration functions come as a **module**. Give the URL of a JavaScript module that exports `rules` (or `migrations`):
 
-```js file=samples/types/public/rules.js region=module
+```js file=samples/types/public/rules.js region=module title="public/rules.js"
 ```
 
-With Vite, put the file in the `public` folder, so it is served as it is. Every tab must give the same module.
+With Vite, put the file in the `public` folder, so that it is served as it is.
 
-## Keep a database in memory
+## Tell CairnDB where its files are
 
-```ts file=samples/types/web.ts region=memory
+```ts file=samples/types/web.ts region=place
 ```
 
-A database with `storage: "memory"` lives in the tab's memory and is gone when the tab closes. Use it for previews and tests.
+The package finds its Worker and its WebAssembly file next to its own JavaScript. If your bundler puts them elsewhere, give their addresses:
+
+| Option | The file | Where it may be |
+|---|---|---|
+| `workerUrl` | `worker.js` in the package's `dist` folder. It loads the files beside it, so serve the whole folder there | on your page's own origin only |
+| `wasmUrl` | `dist/wasm/cairndb_wasm_bg.wasm` | also on another server, such as a CDN, that allows your origin to fetch it |
+
+- **Load them only from a server you trust as much as your own.** CairnDB does not check that the files are unchanged, and they run with your data and the database's keys: a changed file can read them and send them anywhere.
+- With encryption, sync or attachments, the encryption build is used instead: give its address [to the add-on](../encryption-at-rest/unlock.md#tell-cairndb-where-the-encryption-build-is).
+- A relative address is read against the page's address. A file that is missing or cannot be loaded makes opening fail with [`storage`](../generated/errors.md#storage).
+
+### Choose the folder
+
+`folder` is the OPFS folder that holds your databases, `"cairndb"` by default, each in a folder named after it. Give one if your app keeps its own files in OPFS, and keep that folder for CairnDB alone. Databases with the same name in two folders are two databases. Give the same `folder` to `deleteDatabase`, and to the calls that [change the encryption](../encryption-at-rest.md#change-the-secret).
 
 ## Run without a Worker
 
 ```ts file=samples/types/web.ts region=main-thread
 ```
 
-With `thread: "main"`, the database runs in the page itself, with no Worker, for tests and for pages that cannot start one. It must be kept in memory: OPFS can be written only from a Worker, so `storage: "opfs"` fails with [`invalidValue`](../generated/errors.md#invalid-value). Such a database is the tab's alone. Its reads and writes run on the page's thread, so a large one can make the page pause. Custom rules and migration functions can be given as functions, as in Node.
+With `thread: "main"`, the database runs in the page itself, for tests and for pages that cannot start a Worker. It must be in memory: OPFS can be written only from a Worker, so `storage: "opfs"` fails with [`invalidValue`](../generated/errors.md#invalid-value). It is this tab's alone, and a large read or write can make the page pause. Custom rules and migrations can be functions, as in Node. A database that [syncs](../sync.md) needs the Worker: with `sync`, it fails with `invalidValue`.
 
 ## Limits
 
-- OPFS needs a **secure context**: a page served over `https`, or from `localhost`.
-- The browser needs OPFS, Web Locks and `BroadcastChannel`. CairnDB is tested in Chromium, Firefox and WebKit through Playwright. **Safari itself is not tested yet**, nor are Safari's web views.
-- The browser may clear a site's storage when the device runs short of space, unless the site asked for persistent storage with `navigator.storage.persist()`.
-- A tab can delete a database only while no other tab has it open: otherwise [`databaseLocked`](../generated/errors.md#database-locked). A tab that has just opened the database waits up to 5 seconds to learn whether another tab holds it (`db.deleteDatabase({ wait })` sets another time, in milliseconds); if no tab answers in that time, deleting fails with `databaseLocked` too.
-- A tab whose database is held by a tab that stopped answering (for example one the browser froze) waits for it without end, unless you give `timeout`: then opening fails with `databaseLocked`, and a read or write with [`storage`](../generated/errors.md#storage). `db.deleteDatabase()` gets its `wait` on top of `timeout`.
-- When a tab closes, its Worker can hold the database's files for a few seconds. Another tab's open tries 8 times in all, one second apart, then fails with [`storage`](../generated/errors.md#storage). `opfsRetry: { tries, delay }` changes either.
-- The package's JavaScript and WebAssembly come to about 0.9 MB compressed (gzip), almost all of it the database compiled to WebAssembly. With [encryption at rest](../encryption-at-rest.md), [sync](../sync.md) or [attachments](../attachments.md), they come to about 1.5 MB.
+- **The page must be served over `https`, or from `localhost`.** OPFS needs it.
+- **The browser needs OPFS, Web Locks and `BroadcastChannel`.** CairnDB is tested in Chromium, Firefox and WebKit through Playwright. Safari itself is not tested yet, nor are web views in apps.
+- **It adds about 0.9 MB** compressed (gzip) to what a page loads, almost all of it WebAssembly. With [encryption at rest](../encryption-at-rest.md), [sync](../sync.md) or [attachments](../attachments.md), about 1.5 MB.
+- A tab whose database is held by a tab that stopped answering, for example one the browser froze, waits without end, unless you give a [`timeout`](../core/database-options.md#stop-waiting-after-a-time).
+- When a tab closes, its Worker can hold the files for a few seconds. Another tab's open tries 8 times, one second apart, then fails with [`storage`](../generated/errors.md#storage). `opfsRetry` changes either.
+- A tab can [delete a database](../core/database.md#delete-a-database) only while no other tab has it open.
 
 ## Learn more
 
-- [Glossary](../getting-started/glossary.md): the terms these pages use.
+- [React](../integrations/react.md)
 - [Node](node.md)
+- [Glossary](../getting-started/glossary.md)
 - [The npm package's guide](https://github.com/cairndb/cairndb/blob/main/bindings/js/README.md)

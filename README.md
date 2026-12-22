@@ -17,6 +17,8 @@
 
 CairnDB is a database that lives **on the device**. Apps read and write locally, so they are instant and keep working with no connection. CairnDB keeps every change, so devices that sync **merge their changes by themselves**, field by field, with no server deciding.
 
+![A laptop and a phone each change a product while offline. Each sends its change, sealed, to a relay, which cannot read it. Then both devices have both changes.](site/docs/img/two-devices.svg)
+
 Sync between the devices of one person **encrypts everything first**: a relay carries the changes between devices and cannot read them. It still sees some details, such as how many devices a database has, when they sync and roughly how much they write ([Security](site/docs/security.md)). Direct sync between devices, without a relay, is planned.
 
 Start with storage alone. Encryption and sync are add-ons an app imports only if it needs them; shared spaces, live cursors and collaborative text are planned the same way.
@@ -195,13 +197,13 @@ createRoot(document.getElementById("root")!).render(
 );
 ```
 
-More in the package guides: [`cairndb`](bindings/js/README.md) and [`@cairndb/react`](integrations/react/README.md), and a complete [to-do app](examples/react-todo/). A test runs this quickstart as written, in Node and in browsers ([`examples/readme`](examples/readme/)).
+More in the [documentation](site/docs/getting-started/overview.md), the package guides [`cairndb`](bindings/js/README.md) and [`@cairndb/react`](integrations/react/README.md), and a complete [to-do app](examples/react-todo/). A test runs this quickstart as written, in Node and in browsers ([`examples/readme`](examples/readme/)).
 
 <br />
 
 ## Sync, and sharing next
 
-Sync through a relay is in `0.1.0-alpha.1` ([Sync](site/docs/sync.md)); a database that syncs is encrypted on disk too. Sharing is planned:
+Sync through a relay is in `0.1.0-alpha.1`: [Sync two devices](site/docs/sync/first-sync.md) goes through it step by step; a database that syncs is encrypted on disk too. Sharing is planned:
 
 ```ts
 import { encryption } from "cairndb/encryption";

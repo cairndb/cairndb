@@ -1,5 +1,6 @@
 ---
 title: Reference
+description: The exact rules, errors, the specification, and the decisions behind it.
 slug: /reference
 ---
 
@@ -7,9 +8,12 @@ slug: /reference
 
 The exact rules behind the guides: the errors, and the specification every implementation of CairnDB follows.
 
-## Errors
+## Lists
 
 - [Errors](../generated/errors.md): every error, what causes it and how to fix it.
+- [Database options](../core/database-options.md)
+- [Sync options and status](../sync/options.md)
+- [Relay options](../relay/options.md)
 
 ## Specification
 

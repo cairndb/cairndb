@@ -1,5 +1,6 @@
 ---
 title: Errors and hints
+description: Catch errors by name, and find what caused them and how to fix them.
 ---
 
 # Errors and hints

@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pic" viewBox="0 0 640 430" width="640" height="430" role="img" aria-label="Two devices change one record while apart; the changes merge field by field">
+<!-- Drawn by site/pictures/draw.ts: change it there. -->
+<style>
+.pic{--bg:#f4f7f5;--card:#fff;--line:#8fa69e;--ink:#1b2a25;--soft:#4d6058;--laptop:#256352;--laptop-bg:#dcece6;--phone:#6d3fa0;--phone-bg:#ece2f6;--warn:#8f4a0c;--warn-bg:#fbe8d3}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .pic,.pic:root{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}}
+[data-theme=dark] .pic{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}
+.pic text{font:17px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:var(--ink)}
+.pic .b{font-weight:600}.pic .s{fill:var(--soft);font-size:16px}.pic .m{font-family:ui-monospace,Consolas,Menlo,monospace;font-size:16px}
+.pic .mid{text-anchor:middle}
+.pic .card{fill:var(--card);stroke:var(--line);stroke-width:2}
+.pic .wire{fill:none;stroke:var(--line);stroke-width:2}.pic .dash{stroke-dasharray:6 6}
+.pic .laptop{fill:var(--laptop)}.pic .phone{fill:var(--phone)}.pic .warn{fill:var(--warn)}
+.pic .laptop-bg{fill:var(--laptop-bg)}.pic .phone-bg{fill:var(--phone-bg)}.pic .warn-bg{fill:var(--warn-bg)}
+.pic .laptop-line{stroke:var(--laptop)}.pic .phone-line{stroke:var(--phone)}.pic .on{fill:var(--card);font-weight:700}
+@media (prefers-reduced-motion:no-preference){
+@keyframes merge-1{0%,6%{opacity:0}10%,96%{opacity:1}100%{opacity:0}}.merge-1{animation:merge-1 16s ease-in-out infinite}
+@keyframes merge-2{0%,10%{opacity:0}14%,96%{opacity:1}100%{opacity:0}}.merge-2{animation:merge-2 16s ease-in-out infinite}
+@keyframes merge-3{0%,16%{opacity:0}20%,96%{opacity:1}100%{opacity:0}}.merge-3{animation:merge-3 16s ease-in-out infinite}
+@keyframes merge-4{0%,20%{opacity:0}24%,96%{opacity:1}100%{opacity:0}}.merge-4{animation:merge-4 16s ease-in-out infinite}
+@keyframes merge-5{0%,38%{opacity:0}42%,96%{opacity:1}100%{opacity:0}}.merge-5{animation:merge-5 16s ease-in-out infinite}
+@keyframes merge-6{0%,46%{opacity:0}50%,96%{opacity:1}100%{opacity:0}}.merge-6{animation:merge-6 16s ease-in-out infinite}
+@keyframes merge-7{0%,54%{opacity:0}58%,96%{opacity:1}100%{opacity:0}}.merge-7{animation:merge-7 16s ease-in-out infinite}
+}
+</style>
+<rect width="640" height="430" rx="12" fill="var(--bg)"/>
+<text x="320" y="34" class="mid s">Before: Green tea, 4.50, stock 12</text>
+<text x="24" y="72" class="b">Laptop, offline</text>
+<rect x="24" y="84" width="280" height="122" rx="8" class="card"/>
+<text x="40" y="114" class="s">name</text>
+<text x="104" y="114">Green tea</text>
+<text x="40" y="150" class="s">price</text>
+<g class="merge-1"><rect x="96" y="131" width="130" height="27" rx="5" class="laptop-bg"/><text x="104" y="150" class="laptop b">4.50 → 5.00</text></g>
+<text x="40" y="186" class="s">stock</text>
+<g class="merge-2"><rect x="96" y="167" width="130" height="27" rx="5" class="laptop-bg"/><text x="104" y="186" class="laptop b">− 1 sold</text></g>
+<text x="336" y="72" class="b">Phone, offline</text>
+<rect x="336" y="84" width="280" height="122" rx="8" class="card"/>
+<text x="352" y="114" class="s">name</text>
+<g class="merge-3"><rect x="408" y="95" width="150" height="27" rx="5" class="phone-bg"/><text x="416" y="114" class="phone b">→ Sencha</text></g>
+<text x="352" y="150" class="s">price</text>
+<text x="416" y="150">4.50</text>
+<text x="352" y="186" class="s">stock</text>
+<g class="merge-4"><rect x="408" y="167" width="150" height="27" rx="5" class="phone-bg"/><text x="416" y="186" class="phone b">− 3 sold</text></g>
+<path d="M164 212L240 262" class="wire "/><path d="M234.8 252.3L240 262L229.0 261.1" class="wire"/>
+<path d="M476 212L400 262" class="wire "/><path d="M411.0 261.1L400 262L405.2 252.3" class="wire"/>
+<rect x="150" y="292" width="340" height="122" rx="8" class="card"/>
+<text x="320" y="280" class="b mid">Both devices, after syncing</text>
+<text x="166" y="322" class="s">name</text>
+<g class="merge-5"><rect x="222" y="303" width="90" height="27" rx="5" class="phone-bg"/><text x="230" y="322" class="phone b">Sencha</text></g>
+<text x="166" y="358" class="s">price</text>
+<g class="merge-6"><rect x="222" y="339" width="60" height="27" rx="5" class="laptop-bg"/><text x="230" y="358" class="laptop b">5.00</text></g>
+<text x="166" y="394" class="s">stock</text>
+<g class="merge-7"><text x="230" y="394" class="b">8</text><text x="254" y="394" class="s">= 12 − 1 − 3, both count</text></g>
+</svg>

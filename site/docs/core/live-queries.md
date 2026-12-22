@@ -1,10 +1,13 @@
 ---
 title: Live queries
+description: Keep a result up to date as data changes, in every tab.
 ---
 
 # Live queries
 
-A **live query** is a query that keeps its result up to date. Your function gets the result as soon as it is ready, then again each time a change alters it. Use live queries to keep what your app shows in step with the data, without reading it again after every write.
+A **live query** is a query that keeps its result up to date. Your function gets the result as soon as it is ready, then again each time a change alters it. So you never have to read again after a write: wherever the change came from, what your app shows follows.
+
+![A write takes one matcha from the stock. The database works out the new result, and matcha appears in the list of products to reorder.](../img/live-query.svg)
 
 The examples on this page use this collection:
 
@@ -21,7 +24,7 @@ Any `find`, `findOne` or `count` becomes live with `subscribe` instead of `exec`
 - once with the first result, as soon as it is ready;
 - again after each committed change that alters the result: records added or removed, a different order, a changed value, or a changed conflict. A change that leaves the result as it was gives no call.
 
-A [transaction](transactions.md) gives at most one call, however many records it changes. In browsers, a write in one tab reaches the live queries of every tab of the same site.
+A [transaction](transactions.md) gives at most one call, however many records it changes. In browsers, a write in one tab reaches the live queries of [every tab](../platforms/web.md#tabs-share-one-database) of the same site. With [sync](../sync.md), so does a write on another device.
 
 ## See what changed
 

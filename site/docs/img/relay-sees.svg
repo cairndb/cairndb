@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pic" viewBox="0 0 640 340" width="640" height="340" role="img" aria-label="Devices see records; the relay sees sealed boxes, their sizes and times">
+<!-- Drawn by site/pictures/draw.ts: change it there. -->
+<style>
+.pic{--bg:#f4f7f5;--card:#fff;--line:#8fa69e;--ink:#1b2a25;--soft:#4d6058;--laptop:#256352;--laptop-bg:#dcece6;--phone:#6d3fa0;--phone-bg:#ece2f6;--warn:#8f4a0c;--warn-bg:#fbe8d3}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .pic,.pic:root{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}}
+[data-theme=dark] .pic{--bg:#202a27;--card:#2b3733;--line:#6d857c;--ink:#e8f1ed;--soft:#b3c4bd;--laptop:#7fd0b6;--laptop-bg:#1f4a3e;--phone:#cdaaf0;--phone-bg:#46325c;--warn:#f3b672;--warn-bg:#573714}
+.pic text{font:17px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:var(--ink)}
+.pic .b{font-weight:600}.pic .s{fill:var(--soft);font-size:16px}.pic .m{font-family:ui-monospace,Consolas,Menlo,monospace;font-size:16px}
+.pic .mid{text-anchor:middle}
+.pic .card{fill:var(--card);stroke:var(--line);stroke-width:2}
+.pic .wire{fill:none;stroke:var(--line);stroke-width:2}.pic .dash{stroke-dasharray:6 6}
+.pic .laptop{fill:var(--laptop)}.pic .phone{fill:var(--phone)}.pic .warn{fill:var(--warn)}
+.pic .laptop-bg{fill:var(--laptop-bg)}.pic .phone-bg{fill:var(--phone-bg)}.pic .warn-bg{fill:var(--warn-bg)}
+.pic .laptop-line{stroke:var(--laptop)}.pic .phone-line{stroke:var(--phone)}.pic .on{fill:var(--card);font-weight:700}
+@media (prefers-reduced-motion:no-preference){
+@keyframes relay-sees-1{0%,8%{opacity:0;transform:translate(-120px,0px)}11%{opacity:1;transform:translate(-120px,0px)}18%,96%{opacity:1;transform:none}100%{opacity:0;transform:none}}.relay-sees-1{animation:relay-sees-1 14s ease-in-out infinite}
+@keyframes relay-sees-2{0%,24%{opacity:0;transform:translate(-120px,0px)}27%{opacity:1;transform:translate(-120px,0px)}34%,96%{opacity:1;transform:none}100%{opacity:0;transform:none}}.relay-sees-2{animation:relay-sees-2 14s ease-in-out infinite}
+@keyframes relay-sees-3{0%,40%{opacity:0;transform:translate(-120px,0px)}43%{opacity:1;transform:translate(-120px,0px)}50%,96%{opacity:1;transform:none}100%{opacity:0;transform:none}}.relay-sees-3{animation:relay-sees-3 14s ease-in-out infinite}
+}
+</style>
+<rect width="640" height="340" rx="12" fill="var(--bg)"/>
+<text x="24" y="36" class="b">Your devices see</text>
+<rect x="24" y="50" width="240" height="234" rx="8" class="card"/>
+<text x="42" y="84" class="s">products / tea</text>
+<text x="42" y="118">name</text>
+<rect x="104" y="99" width="90" height="27" rx="5" class="phone-bg"/><text x="112" y="118" class="phone b">Sencha</text>
+<text x="42" y="154">price</text>
+<rect x="104" y="135" width="60" height="27" rx="5" class="laptop-bg"/><text x="112" y="154" class="laptop b">5.00</text>
+<text x="42" y="190">photo</text>
+<rect x="104" y="170" width="76" height="52" rx="5" class="laptop-bg"/><path d="M108 218l22-24 14 13 12-10 20 21z" class="laptop"/><circle cx="162" cy="184" r="6" class="laptop"/>
+<text x="42" y="262" class="s">every record and file</text>
+<text x="336" y="36" class="b">The relay sees</text>
+<rect x="336" y="50" width="280" height="234" rx="8" class="card"/>
+<g class="relay-sees-1"><rect x="352" y="66" width="44" height="34" rx="6" class="phone"/><rect x="366" y="81" width="16" height="12" rx="2" fill="var(--card)"/><path d="M369.5 81v-3a4.5 4.5 0 0 1 9 0v3" fill="none" stroke="var(--card)" stroke-width="2.5"/><text x="410" y="81" class="s">device 8c1f, no. 41</text><text x="410" y="101" class="s">4 KB, 10:02</text></g>
+<g class="relay-sees-2"><rect x="352" y="122" width="44" height="34" rx="6" class="laptop"/><rect x="366" y="137" width="16" height="12" rx="2" fill="var(--card)"/><path d="M369.5 137v-3a4.5 4.5 0 0 1 9 0v3" fill="none" stroke="var(--card)" stroke-width="2.5"/><text x="410" y="137" class="s">device 2ae0, no. 17</text><text x="410" y="157" class="s">4 KB, 10:05</text></g>
+<g class="relay-sees-3"><rect x="352" y="178" width="44" height="34" rx="6" class="laptop"/><rect x="366" y="193" width="16" height="12" rx="2" fill="var(--card)"/><path d="M369.5 193v-3a4.5 4.5 0 0 1 9 0v3" fill="none" stroke="var(--card)" stroke-width="2.5"/><text x="410" y="193" class="s">a file from 2ae0</text><text x="410" y="213" class="s">210 KB, 10:05</text></g>
+<text x="352" y="262" class="s">who, when and how much</text>
+<path d="M270 166L330 166" class="wire "/><path d="M320.3 160.7L330 166L320.3 171.3" class="wire"/>
+<text x="320" y="318" class="mid b">Sealed on the device, with keys the relay never gets</text>
+</svg>
