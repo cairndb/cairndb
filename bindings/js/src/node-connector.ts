@@ -50,6 +50,7 @@ import {
   checkNotLettingGo,
   type HeldLock,
   markLettingGo,
+  markMaybeHeld,
   takeLock,
 } from "./lock-file.ts";
 import { type LogOptions, logSettings, passLogEntry } from "./log.ts";
@@ -440,12 +441,17 @@ async function openInWorker(options: ConnectOptions): Promise<Connection> {
           import.meta.url,
         );
   // An earlier open of this file that timed out may still be letting go of it.
-  if (options.storage === "file" && typeof options.path === "string") {
-    checkNotLettingGo(realPath(resolve(options.path)));
-  }
+  const path =
+    options.storage === "file" && typeof options.path === "string"
+      ? realPath(resolve(options.path))
+      : undefined;
+  if (path !== undefined) checkNotLettingGo(path);
   const worker = new Worker(url, { name: `cairndb:${String(options.name)}` });
   let lock: HeldLock | undefined;
   let gaveUp = false;
+  /** Set while the thread, told to give up, may hold a lock it has not told of yet. */
+  let lockKnown: (() => void) | undefined;
+  worker.on("exit", () => lockKnown?.());
   const port: WorkerPort = {
     post: (message) => worker.postMessage(message),
     listen(message, failure) {
@@ -464,6 +470,7 @@ async function openInWorker(options: ConnectOptions): Promise<Connection> {
       gaveUp = true;
       worker.postMessage({ kind: "giveUp" } satisfies ToWorker);
       if (lock) markLettingGo(lock);
+      else if (path !== undefined) lockKnown ??= markMaybeHeld(path);
     },
   };
   return connectWorker(
@@ -483,6 +490,7 @@ async function openInWorker(options: ConnectOptions): Promise<Connection> {
     (message) => {
       lock = adoptLock(message.path, message.token);
       if (gaveUp) markLettingGo(lock);
+      lockKnown?.();
     },
   );
 }

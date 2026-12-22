@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { Worker } from "node:worker_threads";
 import { encryption } from "../src/encryption-node.ts";
 import {
   createDatabase,
@@ -24,6 +25,8 @@ import { tempDir } from "./temp-dir.ts";
 import { wasmMissing } from "./wasm-available.ts";
 
 const skip = wasmMissing();
+
+type Listener = (...args: unknown[]) => void;
 
 describe("thread: worker", { skip }, () => {
   test("a database in a file runs in a worker thread, with events, logs and its lock", async () => {
@@ -257,12 +260,14 @@ describe("timeout", { skip }, () => {
     assert.ok(Date.now() - started < 2_000);
     if (existsSync(`${path}.lock`)) {
       // Still letting go: trying again says so, and never to delete the lock file.
-      await assert.rejects(
-        createDatabase({ name: "shop", path, collections: shop, encryption: costly }),
-        (error: unknown) =>
-          error instanceof DatabaseLockedError &&
-          /still letting go/.test(error.message) &&
-          /Do not delete/.test(error.message),
+      // (Or it opens, if the thread has let go since.)
+      await createDatabase({ name: "shop", path, collections: shop, encryption: costly }).then(
+        (db) => db.close(),
+        (error: unknown) => {
+          assert.ok(error instanceof DatabaseLockedError, String(error));
+          assert.match(error.message, /still letting go/);
+          assert.match(error.message, /Do not delete/);
+        },
       );
     }
     for (let i = 0; i < 600 && existsSync(`${path}.lock`); i++) {
@@ -272,6 +277,65 @@ describe("timeout", { skip }, () => {
     // The step it was on, if any, finished whole: both files or neither, and nothing after.
     await new Promise((resolve) => setTimeout(resolve, 1_000));
     assert.equal(existsSync(path), existsSync(`${path}-key`));
+  });
+
+  test("a lock the worker thread has not told of yet is never said to be free to delete", async (t) => {
+    const path = join(tempDir(), "slow.cairndb");
+    const costly = encryption({
+      passphrase: "correct horse",
+      passphraseCost: { memory: 1_048_576, passes: 8, lanes: 1 },
+    });
+    // The first worker thread's messages wait until `deliver`, in their order.
+    const held: (() => void)[] = [];
+    let holding = true;
+    let first: Worker | undefined;
+    const deliver = () => {
+      holding = false;
+      for (const message of held.splice(0)) message();
+    };
+    const on = Worker.prototype.on;
+    t.mock.method(
+      Worker.prototype,
+      "on",
+      function (this: Worker, event: string, listener: Listener) {
+        first ??= this;
+        const later: Listener = (...args) => {
+          if (holding && this === first) held.push(() => listener(...args));
+          else listener(...args);
+        };
+        return on.call(this, event, event === "message" ? later : listener);
+      },
+    );
+    const open = { name: "shop", path, collections: shop, encryption: costly } as const;
+    const lettingGo = (error: unknown) =>
+      error instanceof DatabaseLockedError &&
+      /still letting go/.test(error.message) &&
+      /Do not delete/.test(error.message);
+    try {
+      await assert.rejects(createDatabase({ ...open, thread: "worker", timeout: 300 }), /300 ms/);
+      await assert.rejects(createDatabase({ ...open, thread: "worker" }), lettingGo);
+      for (let i = 0; i < 600 && !existsSync(`${path}.lock`) && held.length === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      // In this thread: refused so, or opened if the worker thread has let go by now.
+      await createDatabase(open).then(
+        (db) => db.close(),
+        (error: unknown) => assert.ok(lettingGo(error), String(error)),
+      );
+    } finally {
+      deliver();
+    }
+    // Once the thread has ended, the database opens again.
+    let db: { close(): Promise<void> } | undefined;
+    for (let i = 0; i < 600 && !db; i++) {
+      db = await createDatabase({ ...open, thread: "worker" }).catch((error: unknown) => {
+        if (!lettingGo(error)) throw error;
+        return undefined;
+      });
+      if (!db) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.ok(db, "the database was let go");
+    await db.close();
   });
 
   test("a database that opens in time works as usual", async () => {

@@ -103,7 +103,7 @@ export async function takeLock(path: string): Promise<HeldLock> {
       );
     }
     if (owner.pid === process.pid) {
-      if (lettingGo.has(lock)) throw lettingGoError(path);
+      checkNotLettingGo(path);
       throw new DatabaseLockedError(
         "databaseLocked",
         held.get(lock) === owner.token
@@ -180,16 +180,35 @@ export function markLettingGo(lock: HeldLock): void {
   if (held.get(lock.path) === lock.token) lettingGo.add(lock.path);
 }
 
+/** Lock files that worker threads told to give up may hold unknown to this thread: how many. */
+const maybeHeld = new Map<string, number>();
+
+/**
+ * Says that a worker thread was told to give up opening the database at `path` before this
+ * thread knew of its lock: it may hold one, or still take it. Until the function returned is
+ * called, opening the database again in this process says to try again shortly.
+ */
+export function markMaybeHeld(path: string): () => void {
+  const lock = `${path}.lock`;
+  maybeHeld.set(lock, (maybeHeld.get(lock) ?? 0) + 1);
+  let known = false;
+  return () => {
+    if (known) return;
+    known = true;
+    const left = (maybeHeld.get(lock) ?? 1) - 1;
+    if (left > 0) maybeHeld.set(lock, left);
+    else maybeHeld.delete(lock);
+  };
+}
+
 /**
  * @throws {DatabaseLockedError} if an open of the database at `path` in this process timed out
  * and still lets go of it.
  */
 export function checkNotLettingGo(path: string): void {
-  if (lettingGo.has(`${path}.lock`)) throw lettingGoError(path);
-}
-
-function lettingGoError(path: string): DatabaseLockedError {
-  return new DatabaseLockedError(
+  const lock = `${path}.lock`;
+  if (!lettingGo.has(lock) && !maybeHeld.has(lock)) return;
+  throw new DatabaseLockedError(
     "databaseLocked",
     `an open of the database ${path} in this process timed out and is still letting go of it: try again shortly. Do not delete its lock file`,
   );
