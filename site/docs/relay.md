@@ -134,7 +134,8 @@ The relay still sees:
 - each database's random id, its devices' public keys, and the list of devices (who added whom, and when it stored each entry);
 - which devices were given which keys (the database's key changes each time a device is removed), and the reports devices write about what they hold;
 - for each change sent: which device sent it, its number, its padded size, and when it arrived;
-- the sizes of files and snapshots, and which changes each snapshot covers;
+- the sizes of snapshots, and which changes each snapshot covers;
+- for each file: the id it is stored under (a hash of its encrypted bytes, which shows nothing of its content), its padded size, when it was uploaded, which device uploaded it, which devices download it and when, and which device asks to delete it and when (so a device that downloads a file only when your app reads it shows when the file is opened, two devices that download one file show that they read the same one, and an upload just after a change shows that this change names the file);
 - when each device connects, and pairing messages (sealed) while a new device is added;
 - the databases of one person: each database's list of devices starts with the keys of the person who created it, and the protocol lets one device sync all its databases over one connection, so the relay can link them (the JavaScript package opens one connection per database for now).
 

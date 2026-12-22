@@ -80,7 +80,7 @@ A transaction cannot wait for a file to be stored, so store it first: `prepareAt
 ```ts file=samples/types/attachments.ts region=sync
 ```
 
-With [sync](sync.md), records go to the other devices first, and files follow through the relay, encrypted on the device with keys the relay never sees. A device downloads a file when your app reads it, or before, as `attachmentDownload` says.
+With [sync](sync.md), records go to the other devices first, and files follow through the relay, encrypted on the device with keys the relay never sees. A device downloads a file when your app reads it, or before, as `attachmentDownload` says. The relay cannot read a file, but it sees which device uploads it and which devices download it, and when. If a device downloads a file only when your app reads it, the relay learns when the file is opened; with `attachmentDownload` `"all"`, devices download every file ahead, which hides that. [Security](security.md#attachments) lists what the relay sees and what the encryption does not protect.
 
 ```ts file=samples/types/attachments.ts region=wait
 ```
@@ -131,7 +131,7 @@ In a collection's schema, `attachments` is `true`, or an object with:
 
 | Name | Type | Default | What it does |
 |---|---|---|---|
-| `attachmentDownload` | `"onDemand"`, `"all"` or `{ upTo: bytes }` | `"onDemand"` | Which files are downloaded without a read. `"all"` makes every file readable offline, and needs the space for them |
+| `attachmentDownload` | `"onDemand"`, `"all"` or `{ upTo: bytes }` | `"onDemand"` | Which files are downloaded without a read. `"all"` makes every file readable offline, and needs the space for them; it also hides from the relay when files are opened |
 | `attachmentRetryMax` | number (ms) | 3,600,000 | The longest wait before a file that `attachmentDownload` wants, and the relay does not have, is asked for again. From 1,000 to 24 hours. Lower it if files that are uploaded late must arrive sooner; it costs a request for each missing file each time |
 | `attachmentStore` | `"sync"` or `"none"` | `"sync"` | `"none"` keeps each file on the device that put it. Give the same on every device. Files uploaded before you change it to `"none"` stay on the relay |
 | `transferTimeout` | number (ms) | 300,000 | How long a request for a part of a file, 1 MiB at most, waits for its answer. From 10,000 to 24 hours; raise it for links slower than about 4 KB/s |
@@ -150,7 +150,7 @@ In a collection's schema, `attachments` is `true`, or an object with:
 - Files of a [local-only collection](core/local-only.md) never leave the device.
 - In browsers, if the tab that holds the database closes while another tab stores a file or reads a stream, that fails with [`storage`](generated/errors.md#storage); do it again. A read still waiting for its download goes on.
 - On disk, a file's content is encrypted, but its key is in the database file. Without [encryption at rest](encryption-at-rest.md), whoever can read the database file can read the files too.
-- A removed file is deleted from the relay only after every device has the change, and then after the relay's [grace period](relay.md#options) (30 days by default).
+- A removed file is deleted from the relay only after every device has the change, and then after the relay's [grace period](relay.md#options) (30 days by default). Removing a file is not proof that it is gone. A relay that misbehaves can keep its encrypted content, and the file's key stays in the sealed batch that put it, which the relay and every device keep. So whoever later gets the key the database used then (it changes each time a device is removed), or an unlocked device, can still read the file. See [No forward secrecy](security.md#no-forward-secrecy).
 - Keeping files in your own storage, in place of the relay, is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
 
 ## Learn more

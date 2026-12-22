@@ -46,6 +46,7 @@ function build(features: string[], dir: string): void {
     "cargo",
     [
       "build",
+      "--locked",
       "-p",
       "cairndb-wasm",
       "--target",
@@ -75,6 +76,7 @@ function build(features: string[], dir: string): void {
   console.log(`wasm build written to ${dir}`);
 }
 
+// The repository's scripts/third-party-notices.ts lists these two builds too: keep them the same.
 build([], out);
 build(["encryption"], `${out}encryption/`);
 

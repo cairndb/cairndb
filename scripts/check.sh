@@ -35,14 +35,14 @@ skip() {
 
 rust_checks() {
   step "rust: format" cargo fmt --all --check
-  step "rust: clippy" cargo clippy --workspace --all-targets --all-features -- -D warnings
+  step "rust: clippy" cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
   step "rust: tests" rust_tests
   step "rust: crate layers" node scripts/check-crate-layers.ts
   wasm_build
   if cargo deny --version >/dev/null 2>&1; then
-    step "rust: cargo-deny" cargo deny --log-level error check
+    step "rust: cargo-deny" cargo deny --locked --log-level error check
   else
-    skip "rust: cargo-deny" "not installed (cargo install cargo-deny --locked)"
+    skip "rust: cargo-deny" "not installed (cargo install cargo-deny --version 0.22.3 --locked)"
   fi
 }
 
@@ -84,18 +84,18 @@ wasm_build() {
     return
   fi
   step "rust: wasm build" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
-    cargo build -p cairndb-core -p cairndb-crypto -p cairndb-sync -p cairndb -p cairndb-wasm --target wasm32-unknown-unknown
+    cargo build --locked -p cairndb-core -p cairndb-crypto -p cairndb-sync -p cairndb -p cairndb-wasm --target wasm32-unknown-unknown
   step "rust: wasm clippy" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
-    cargo clippy -p cairndb-wasm -p cairndb-crypto -p cairndb-sync --target wasm32-unknown-unknown -- -D warnings
+    cargo clippy --locked -p cairndb-wasm -p cairndb-crypto -p cairndb-sync --target wasm32-unknown-unknown -- -D warnings
   # The package's second build, with encryption at rest.
   step "rust: wasm clippy, encryption build" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
-    cargo clippy -p cairndb-wasm --features encryption --target wasm32-unknown-unknown -- -D warnings
+    cargo clippy --locked -p cairndb-wasm --features encryption --target wasm32-unknown-unknown -- -D warnings
   # The cryptography's vectors and known-answer tests, and the sync crate's vectors and tests,
   # in WebAssembly too (ADR 0011 section 7), under Node, through wasm-bindgen's test runner.
   if command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
     step "rust: crypto and sync tests in wasm" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
       CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
-      cargo test -p cairndb-crypto -p cairndb-sync --target wasm32-unknown-unknown
+      cargo test --locked -p cairndb-crypto -p cairndb-sync --target wasm32-unknown-unknown
   else
     wasm_unavailable "rust: crypto and sync tests in wasm" \
       "wasm-bindgen-test-runner not found (cargo install wasm-bindgen-cli --version 0.2.129 --locked)"
@@ -145,7 +145,7 @@ js_vectors_in_browser() {
   fi
   step "js: encryption vectors in Chromium" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
     CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="node ../../bindings/js/scripts/wasm-test-in-browser.ts" \
-    cargo test -p cairndb-crypto --target wasm32-unknown-unknown --test at_rest --test key_file --test stream --test vectors
+    cargo test --locked -p cairndb-crypto --target wasm32-unknown-unknown --test at_rest --test key_file --test stream --test vectors
 }
 
 js_checks() {
@@ -157,7 +157,7 @@ js_checks() {
   step "js: typecheck packages" "${PNPM[@]}" -r run typecheck
   js_wasm_build
   # The relay program, which the sync tests and the sync example run on localhost.
-  step "js: relay program for the sync tests" cargo build -p cairndb-relay-server
+  step "js: relay program for the sync tests" cargo build --locked -p cairndb-relay-server
   step "js: tests" "${PNPM[@]}" -r run test
   step "js: build" "${PNPM[@]}" -r --filter '!cairndb-site' run build
   js_readme_node
@@ -216,11 +216,11 @@ js_readme_node() {
 rust_tests() {
   if cargo nextest --version >/dev/null 2>&1; then
     local result=0
-    cargo nextest run --workspace --all-features --no-fail-fast --status-level fail || result=1
-    cargo test --workspace --all-features --doc || result=1
+    cargo nextest run --locked --workspace --all-features --no-fail-fast --status-level fail || result=1
+    cargo test --locked --workspace --all-features --doc || result=1
     return "$result"
   else
-    cargo test --workspace --all-features --no-fail-fast
+    cargo test --locked --workspace --all-features --no-fail-fast
   fi
 }
 
@@ -241,7 +241,7 @@ quick_checks() {
     step "js: install" "${PNPM[@]}" install --frozen-lockfile
   fi
   step "rust: format" cargo fmt --all --check
-  step "rust: clippy" cargo clippy --workspace --all-targets --all-features -- -D warnings
+  step "rust: clippy" cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
   # Fewer random cases than the full run, which keeps every default.
   step "rust: tests (fewer random cases)" rust_tests_quick
   step "js: lint and format" "${PNPM[@]}" exec biome ci .
@@ -255,6 +255,7 @@ repo_checks() {
   step "repo: spelling" "${PNPM[@]}" exec cspell --no-progress --gitignore "**/*.md"
   step "repo: vector schemas" node scripts/check-vectors.ts
   step "repo: script tests" node --test scripts/*.test.ts
+  step "repo: third-party notices current" node scripts/third-party-notices.ts --check
   if command -v actionlint >/dev/null 2>&1; then
     step "repo: workflows" actionlint
   else

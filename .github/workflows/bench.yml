@@ -38,7 +38,7 @@ jobs:
           if [ -n "$BASE" ]; then
             bash scripts/bench-compare.sh "$BASE" | tee bench-output.txt
           else
-            cargo bench -p cairndb --bench compare --bench slow_spots --bench size | tee bench-output.txt
+            cargo bench --locked -p cairndb --bench compare --bench slow_spots --bench size | tee bench-output.txt
           fi
       - name: Show the results in the run's summary
         if: always()

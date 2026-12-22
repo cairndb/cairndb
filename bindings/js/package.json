@@ -62,7 +62,8 @@
   "files": [
     "dist",
     "LICENSE-APACHE",
-    "LICENSE-MIT"
+    "LICENSE-MIT",
+    "THIRD-PARTY-NOTICES.txt"
   ],
   "engines": {
     "node": ">=22.18.0"

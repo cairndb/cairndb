@@ -26,7 +26,7 @@ The attackers are: the relay's operator, or anyone who takes over the relay; the
 
 Each claim assumes that the code on the device is genuine and that the algorithms CairnDB uses are not broken.
 
-1. **Content and structure on the relay and the network stay secret.** The relay and the network see sealed batches, sealed keys and sealed snapshots only. They learn the metadata listed [below](#what-the-relay-sees), not your records, their fields or the names of your collections.
+1. **Content and structure on the relay and the network stay secret.** The relay and the network see sealed batches, sealed keys, sealed snapshots and encrypted attachment files only. They learn the metadata listed [below](#what-the-relay-sees), not your records, their fields or the names of your collections.
 2. **The relay cannot forge or change data.** Every batch of changes is signed by a device of the database's device list and sealed with an authenticated cipher. A device refuses a batch whose seal or signature fails, or that a device of the list did not sign, and reports it to the app.
 3. **Missing, replayed and swapped batches are noticed.** Batches are numbered without holes per device, and each names the one before it. A device notices a gap, a repeat, a changed batch, and a device list from which an entry it has already seen is missing. It does not notice the newest batches being held back (see [below](#what-the-relay-can-still-do)).
 4. **Data recorded today stays secret against a future quantum computer**, as long as either of the two key exchanges CairnDB combines (ML-KEM and X25519) holds, and XChaCha20-Poly1305 holds. Signatures hold as long as Ed25519 or ML-DSA does.
@@ -42,7 +42,7 @@ These limits hold wherever the claims above are made.
 
 ### What the relay sees
 
-The relay sees: each database's random sync id; each device's id, its public keys and the device list; for each batch its device, number, which key of the database sealed it, its algorithm set, padded size and time; which devices were given which keys; for each device's report its device, which key it uses, its sequence and time; for each snapshot its signer, the changes it covers, its size and time, and which devices download it; pairing messages and their sizes; IP addresses and when each device connects. From these it can tell how many devices a database has, when each is used, and roughly how much each writes. Padding hides small size differences, not large ones.
+The relay sees: each database's random sync id; each device's id, its public keys and the device list; for each batch its device, number, which key of the database sealed it, its algorithm set, padded size and time; which devices were given which keys; for each device's report its device, which key it uses, its sequence and time; for each snapshot its signer, the changes it covers, its size and time, and which devices download it; for each attachment its address, padded size and times, which device uploads it and which devices download it and when (see [Attachments](#attachments)); pairing messages and their sizes; IP addresses and when each device connects. From these it can tell how many devices a database has, when each is used, and roughly how much each writes. Padding hides small size differences, not large ones.
 
 Device keys are made per database, so the relay cannot link two databases by a device's keys. It can still link the databases of one person, because each device list's first entry names the keys made from the person's recovery words, and the databases that one device syncs over one connection. [Run a relay](relay.md#what-the-relay-sees) lists what the relay program keeps.
 
@@ -51,7 +51,7 @@ Device keys are made per database, so the relay cannot link two databases by a d
 - **Withhold or delay** data: a device cannot know about batches it was never told of. It notices only when it compares state with another device of the database.
 - **Show different devices different histories**: noticed only when the devices compare state.
 - **Refuse service**, delete data or lose it. Each device keeps its own full copy of the records, so the relay losing data does not lose the person's records while a device holds them.
-- **Hand out the wrong public keys** when a device is added by a typed code instead of a scanned one, if the person does not compare the short code both devices show.
+- **Hand out the wrong public keys** when a device is added by a typed code instead of a scanned one, if the person does not compare the short code both devices show. If the new device skips the comparison, the relay can also take the other device's place and make the new device join a database the relay made, whose keys it holds: it then reads what the new device writes there.
 - **Hold back a removal or a key change** from other devices, working with a removed device, so that they keep sealing under the old key, which the removed device can read. This is noticed only when devices compare their device lists.
 - **Make devices change keys again and again**, working with a removed device that kept an old key: each round makes a device report `batchConflict` and make new keys, and leaves a fingerprint in the device list that holds back compaction until your app removes it.
 - **Hold back the reports devices send about what they hold.** Devices find different device lists by reading each other's reports, so a relay that hides reports also hides that. Without reports, the log stops being compacted and keeps growing.
@@ -95,6 +95,8 @@ A removed device keeps everything it read before the removal and every key of th
 
 Each key of the database protects every batch sealed under it. Someone who obtains one key, from a device, or from the relay together with a device's own key, can read every batch sealed under it, past and future, until the key is changed (at a removal, a reset, or after a `batchConflict`).
 
+The same holds for [attachments](attachments.md). Each attachment's own key stays for good in the batch that put it, sealed under the database's key of that time, and a relay may keep an attachment's encrypted content after it was asked to delete it. So whoever later obtains that key of the database, or an unlocked device, can read every attachment ever put under it, removed ones included.
+
 ### Content from current devices
 
 A current device can write anything, including well-formed nonsense. The relay cannot check content it cannot read. Signatures say who wrote a batch, not that what it says is true. A device whose keys are misused can also sign two different batches under the same number and send each to different devices; they disagree until the two batches meet, and the pair is then kept and reported as proof.
@@ -120,15 +122,15 @@ Someone with a copy of the files cannot read content or structure, but sees: the
 ### Pairing
 
 - **A scanned code can be raced.** Anyone who sees the code a device shows, within its lifetime (10 minutes at most), can try to join first with keys of their own. Both apps get the joining device's fingerprint; an app that shows part of it on both screens, for the person to compare before confirming, stops this. An app that confirms at once does not.
-- **A typed code** is short, so the person compares a six-digit code on both devices before the new device is added; a relay in the middle gets one guess in a million. An app that skips the comparison lets the relay add keys of its own.
+- **A typed code** is short, so the person compares a six-digit code on both devices before the new device is added; a relay in the middle gets one guess in a million. An app that skips the comparison lets the relay add keys of its own; one that skips it on the new device lets the relay make the new device join a database the relay made (see [What the relay can still do](#what-the-relay-can-still-do)).
 
 ### Attachments
 
 [Attachments](attachments.md) are files kept with records. Their content is encrypted before it leaves the device, but:
 
-- the relay sees each attachment's address, padded size and times, which device uploads it, and which devices download it and when, and which device asks to delete it and when: so it can tell when an attachment is opened.
+- the relay sees each attachment's address, padded size and times, which device uploads it, and which devices download it and when, and which device asks to delete it and when. A device that downloads an attachment only when a read asks for it shows when it is opened; two devices downloading one address show that they read the same attachment; and an upload just after a batch shows that this batch names it. With `attachmentDownload` `"all"`, devices download everything ahead, which hides when attachments are opened.
 - devices download content when a read asks for it, unless `attachmentDownload` says to fetch it before, so content no device holds is lost with the relay, and devices do not put lost content back yet.
-- a device can ask the relay to delete content; the relay keeps it for its grace period (30 days by default) and drops the request if that device is removed first. See also the attachment line in "What a removed device keeps".
+- a device can ask the relay to delete content; the relay keeps it for its grace period (30 days by default) and drops the request if that device is removed first. A removed attachment is not proof that its content is gone: a relay that misbehaves can keep it, and each attachment's key stays in the sealed batch that put it (see [No forward secrecy](#no-forward-secrecy)). See also the attachment line in "What a removed device keeps".
 - a file and its media type are what the device that put it gave: CairnDB checks that they arrived unchanged, not that they are safe. Treat them as any file from outside (see [Attachments](attachments.md#read-a-file)).
 
 ### Out of scope

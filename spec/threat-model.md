@@ -72,7 +72,7 @@ Device keys are made per database, so the relay cannot link two databases by a d
 - **Show different devices different histories** (a fork): noticed only when the devices compare state.
 - **Refuse service**, delete data or lose it. Each device keeps its own full copy of the records, so the relay losing data does not lose the person's records while a device holds them. Attachment content is the exception (next point).
 - **Withhold or lose attachment content.** Devices download content on demand ([sync.md section 7.10](sync.md#710-attachment-content)), so content that no device holds is lost with the remote store, and content the store loses stays `unavailable` on other devices even while one device still holds it: devices do not put content back yet. A store cannot substitute bytes: a download is checked against its address before any content is read, and the content is checked against its hash by the end of the read, so content a writer made wrong fails the read before it ends. An object store the app gives for attachments refuses no one, as in the next point, whatever the database syncs through.
-- **Hand out the wrong public keys** when a device is added by a typed code instead of a scanned one, if the person does not compare the short code both devices show.
+- **Hand out the wrong public keys** when a device is added by a typed code instead of a scanned one, if the person does not compare the short code both devices show. If the comparison is skipped on the new device, the relay can also take the other device's place and make the new device join a database the relay made, whose keys it holds: it then reads what the new device writes there.
 - **Hold back a removal or a key rotation** from other devices, working with a removed device (A1 with A8), so that they keep sealing under the old epoch, which the removed device can read. This is noticed only when devices compare their device lists.
 - **Make devices change keys**, working with a removed device that kept an epoch's key (A1 with A8): sealed bytes under an honest device's batch number that open under a real epoch key make that device report `batchConflict` and make new keys. Each round leaves a fingerprint that stays current and holds back compaction until the app removes it.
 - **Hold back reports.** Devices find forks of the device list by reading each other's reports, so a relay that hides reports too hides a fork. Without reports, nothing becomes stable, so compaction stops and the log keeps growing.
@@ -100,10 +100,12 @@ On Linux and macOS, where the file system has owner, group and other permissions
 
 On Windows and Linux desktops, the key store protects the file key from other users of the computer, not from other programs run by the same user (A5). On macOS and iOS, the Keychain limits an item to the app that made it. CairnDB does not protect against an operating system, or an administrator, that is hostile.
 
+In Node, the device's sync keys are kept in the device folder, unsealed unless the app gives a key to seal them (`deviceKeysKey`). Whoever can read that folder, another program run by the same user included, can then read and change the database's synced data from anywhere, as that device.
+
 ### 5.5 The web
 
 - **Script in the origin (A6) can read everything.** It can ask CairnDB's Worker for data just as the app does. No CairnDB setting prevents this; the app's own defences against cross-site scripting, and what scripts it loads, decide it.
-- **By default, encryption on disk protects little.** The file key is kept by a WebCrypto key in the same browser profile, so someone with the whole profile or the disk (A3, A7) can open the database. Only an unlock the browser does not keep (a passphrase, a passkey's PRF output, a key from the app's server) protects it.
+- **By default, encryption on disk protects little.** The file key, and the sync device keys unless the app gives `deviceKeysKey`, are kept by a WebCrypto key in the same browser profile, so someone with the whole profile or the disk (A3, A7) can open the database and use those keys. Only an unlock the browser does not keep (a passphrase, a passkey's PRF output, a key from the app's server) protects the database file, and only a `deviceKeysKey` the browser does not keep protects the device keys.
 - **The web app's code comes from a server each time it loads** (A10). A hostile or taken-over server can serve code that reads the data or takes the keys. Installed apps that check signatures on their updates do not have this weakness in the same form.
 - **The browser can delete the data.** Browsers may clear a site's storage under storage pressure or after a period without a visit, unless the site has persistent storage. With sync, the data comes back from the relay; without sync, it is lost.
 
@@ -165,7 +167,7 @@ Removing a key slot, or changing a passphrase, does not stop someone who kept th
 ### 5.14 Pairing
 
 - **A scanned code can be raced.** Anyone who sees the code a device shows, within its lifetime (10 minutes at most), can try to join first with keys of their own. CairnDB gives both apps the joining device's fingerprint; an app that shows part of it on both screens, for the person to compare before confirming, stops this. An app that confirms at once does not.
-- **A typed code** is short, so the person compares a six-digit code on both devices before the new device is added; a relay in the middle gets one guess in a million. An app that skips the comparison gives the relay the chance to add keys of its own (5.2).
+- **A typed code** is short, so the person compares a six-digit code on both devices before the new device is added; a relay in the middle gets one guess in a million. An app that skips the comparison gives the relay the chance to add keys of its own; one that skips it on the new device lets the relay make the new device join a database the relay made (5.2).
 
 ## 6. Out of scope
 

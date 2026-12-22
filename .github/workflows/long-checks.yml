@@ -1,10 +1,8 @@
 name: Long checks
 
-# Checks that take too long for every pull request (CONTRIBUTING.md section 5): each week, and on
-# demand from the Actions tab.
+# Checks that take too long for every pull request (CONTRIBUTING.md section 5): on demand only, from
+# the Actions tab, since the account's Actions minutes are limited.
 on:
-  schedule:
-    - cron: "17 3 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -23,10 +21,10 @@ jobs:
       # rustup installs the toolchain pinned in rust-toolchain.toml on first use.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Downloads under random faults
-        run: cargo test --release -p cairndb --all-features --test sync_host random_downloads
+        run: cargo test --locked --release -p cairndb --all-features --test sync_host random_downloads
         env:
           CAIRNDB_DOWNLOAD_CASES: "100"
       - name: Every state of the scheduler with three streams
-        run: cargo test --release -p cairndb --all-features --lib a_transfer_that_is_good -- --nocapture
+        run: cargo test --locked --release -p cairndb --all-features --lib a_transfer_that_is_good -- --nocapture
         env:
           CAIRNDB_SCHEDULE_STREAMS: "3"

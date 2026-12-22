@@ -1,16 +1,28 @@
 name: CI
 
+# The account's Actions minutes are limited, and macOS minutes count ten times, Windows twice. So
+# pushes to main and pull requests run Linux only (the Rust job and the JavaScript job). A run
+# started by hand from the Actions tab (workflow_dispatch) checks any branch: on Linux by default,
+# on macOS and Windows too with `systems: all`, as before a release (CONTRIBUTING.md sections 5
+# and 8). Pushes to other branches start no run.
 on:
   pull_request:
-  # A stage branch is checked as it is pushed, before it is merged.
   push:
-    branches: [main, "stage/**"]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      systems:
+        description: "Systems for the Rust job: linux, or all (Linux, macOS and Windows)"
+        type: choice
+        options: [linux, all]
+        default: linux
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # The event is part of the group, so a push to main does not cancel a run started by hand.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -19,7 +31,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # All three systems only when started by hand with `systems: all`.
+        os: ${{ inputs.systems == 'all' && fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') || fromJSON('["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       # The git token is not kept on disk: build scripts of dependencies run in this job.
@@ -33,11 +46,14 @@ jobs:
           node-version: 22
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: cargo-deny,cargo-nextest@0.9.152,wasm-bindgen@0.2.129
+          tool: cargo-deny@0.22.3,cargo-nextest@0.9.152,wasm-bindgen@0.2.129
       # The wasm build needs a clang that can target wasm32 and its llvm-ar: the runner's LLVM on
       # Linux, Homebrew's on macOS (Apple's clang cannot), and the preinstalled one on Windows.
       # The macOS image keeps a versioned Homebrew LLVM (llvm@20, say), not always the plain
       # `llvm`, so the newest one installed is taken, and Homebrew installs llvm@20 if none is.
+      # The major version is whichever Homebrew LLVM the image has, llvm@20 only when it has none,
+      # and Homebrew cannot pin a patch version. This LLVM only compiles the C code of
+      # sqlite-wasm-rs (SQLite, a printf and parts of musl), and the wasm tests that follow check it.
       - name: Find LLVM for the wasm build
         shell: bash
         run: |

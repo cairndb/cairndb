@@ -38,7 +38,9 @@ Decisions that shape the project are recorded in [`decisions/`](decisions/), one
 ## 5. Code
 
 - **Checks:** `scripts/check.sh` runs every check that CI runs ([scripts/README.md](scripts/README.md)). Run it before opening a pull request.
-- **Long checks:** some tests run a small part of what they can by default. The workflow [`long-checks.yml`](.github/workflows/long-checks.yml) runs more each week, and on demand from the Actions tab. Run it, or its commands, after a change to the order of attachment transfers (`crates/cairndb/src/sync/attachments/`).
+- **CI** ([`ci.yml`](.github/workflows/ci.yml)) runs on Linux for pull requests and pushes to `main`: the Rust checks, and the JavaScript and repository checks. Pushing another branch starts no run. Maintainers merge a branch after the full `scripts/check.sh` has passed locally; a maintainer can also run CI by hand on any branch from the Actions tab, on Linux by default, or on Linux, macOS and Windows with `systems: all`, which costs more of the project's limited Actions minutes.
+- **Dependencies' notices:** the npm package ships `bindings/js/THIRD-PARTY-NOTICES.txt`, the licences of the crates compiled into its WebAssembly files. After a change to the dependencies, run `node scripts/third-party-notices.ts` and commit the file; `check.sh repo` fails while it is out of date.
+- **Long checks:** some tests run a small part of what they can by default. The workflow [`long-checks.yml`](.github/workflows/long-checks.yml) runs more; a maintainer starts it by hand from the Actions tab, as it costs many Actions minutes. Run it, or its commands, after a change to the order of attachment transfers (`crates/cairndb/src/sync/attachments/`).
 - **Rust:** `cargo fmt`, `cargo clippy -- -D warnings`. No `unsafe` without a comment saying why it is sound.
 - **TypeScript:** strict mode, the repository's lint and format settings.
 - **Tests** go where [ARCHITECTURE.md section 4](ARCHITECTURE.md#4-files-and-modules) says: in Rust, unit tests at the end of the file and tests of the public API in `tests/`; in TypeScript, Node tests in `test/` and browser tests in `browser-test/`.
@@ -90,6 +92,7 @@ The commits on `main` from before the first release predate some of these rules:
 - Pull requests do not edit `CHANGELOG.md`. Their titles are what the changelog is drafted from, so a title says what changed, for users when they see it.
 - At release time, `git-cliff` drafts the changelog from the commits on `main` since the last tag, grouped by type, breaking changes first.
 - A maintainer edits the draft into plain sentences for users and moves it into `CHANGELOG.md`.
+- Before tagging, a maintainer runs CI by hand on the release commit with `systems: all` (Actions, CI, Run workflow), which checks Linux, macOS and Windows, and runs Long checks by hand on the same commit.
 - The types decide the next version: a breaking change is a major bump after 1.0 (a minor bump before 1.0), `feat` is minor, `fix` and `perf` are patch.
 
 ## 9. What we do not do

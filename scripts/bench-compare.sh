@@ -54,7 +54,7 @@ trap cleanup EXIT
 
 # Runs the benchmarks of the checkout in $1, built in $2.
 run() {
-  (cd "$1" && CARGO_TARGET_DIR="$2" cargo bench -p cairndb --bench compare --bench slow_spots -- "${@:3}")
+  (cd "$1" && CARGO_TARGET_DIR="$2" cargo bench --locked -p cairndb --bench compare --bench slow_spots -- "${@:3}")
 }
 
 git worktree add --detach "$work/base" "$base_commit" >/dev/null

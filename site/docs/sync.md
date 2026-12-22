@@ -6,7 +6,7 @@ title: Sync
 
 Available from `0.1.0-alpha.1`, in Node and browsers.
 
-**Sync** keeps a database the same on several devices of one person: each device sends the changes it made, through a **relay**, and takes in the others'. Every change is encrypted on the device, with keys the relay never sees, so the relay cannot read your records; it does see some details, such as how many devices a database has and when they sync (see [What the relay sees](relay.md#what-the-relay-sees)). Use it when the same person uses your app on a laptop and a phone.
+**Sync** keeps a database the same on several devices of one person: each device sends the changes it made, through a **relay**, and takes in the others'. Every change is encrypted on the device, with keys the relay never sees, so the relay cannot read your records; it does see some details, such as how many devices a database has, when they sync, and when each file is downloaded (see [What the relay sees](relay.md#what-the-relay-sees)). Use it when the same person uses your app on a laptop and a phone.
 
 :::warning Not reviewed yet
 
