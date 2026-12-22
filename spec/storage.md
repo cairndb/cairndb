@@ -894,7 +894,7 @@ The report sequence is kept in the record too, under an id derived from the sync
 | Own batches not yet acknowledged, with their transaction counts | `cairn_sent` rows with `stored` 0 | each own batch recorded, until acknowledged |
 | The report sequence and the latest report of each device | `cairn_meta` `reportSequence` and the record outside the file, `cairn_reports.latest` | each report |
 | Snapshot headers, and whether each has counted on this device | `cairn_snapshots` | each change to the headers kept |
-| Everything else: whether the database is created, the admission value, the join target, what joining waits for, the outbox, the paired `addDevice` entries, a leave asked for, why new keys are needed, earlier keys, a hold on sealing, the snapshot started from and the compacted frontier | `cairn_meta` `syncState` | the action that changes each part |
+| Everything else: whether the database is created, the admission value, the join target, what joining waits for, the outbox, the paired `addDevice` entries, a leave asked for, why new keys are needed, earlier keys, a hold on sealing, the snapshot started from and whether a batch after its frontier broke it, and the compacted frontier | `cairn_meta` `syncState` | the action that changes each part |
 
 `syncState` is the deterministic CBOR of [sync.md section 2](sync.md#2-terms-and-conventions) of a map with unsigned integer keys. A part at its default (`false`, none, an empty list or map) is left out, so a state has one encoding, and a reader refuses a part written at its default, a key it does not know, a part of another kind, or a reason or error code it does not know (`malformed`):
 
@@ -914,6 +914,7 @@ The report sequence is kept in the record too, under an id derived from the sync
 | 12 | sealingHeld | [entries list<bytes32>, devices list<bytes32>, rotation bool, error uint]: the hold on sealing after a refused own epoch entry, with the error code (sync.md section 13) | none |
 | 13 | startedFrom | [snapshotId bytes16, versionVector map<bytes16, uint>]: the snapshot this device started from | none |
 | 14 | compacted | map<bytes16, [number uint, lastWrite uint]>: the frontier the core may compact to, last given | empty |
+| 15 | startedBroken | `true`: a batch after the frontier of the snapshot started from did not chain to it (`forkSuspected`, sync.md section 8.4); cleared when another snapshot is taken in | `false` |
 
 Vector: [`syncstate-001`](vectors/sync/syncstate-001.json).
 

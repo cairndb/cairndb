@@ -795,7 +795,7 @@ fn review_never_counted_header_counts_after_restart() {
     assert!(!headers[0].counted);
     // After a restart, the headers kept with the caller come back.
     b.snapshots = super::Snapshots::default();
-    b.resume_snapshots(&headers, None, compacted);
+    b.resume_snapshots(&headers, None, false, compacted);
     let mut out = Vec::new();
     b.give_late(true, &mut out);
     assert_eq!(
@@ -1139,4 +1139,207 @@ fn a_content_no_key_opens_is_asked_for_again() {
             .iter()
             .any(|notice| matches!(notice, Notice::SnapshotNotTaken { .. }))
     );
+}
+
+/// B joins from the snapshot of C whose frontier is A's batch 1 (writes 1 to 4), and holds no
+/// batch of A above it. Returns the headers B keeps with the caller.
+fn join_from_the_snapshot(
+    world: &World,
+    b: &mut DatabaseSync,
+) -> Vec<crate::protocol::events::KeptHeader> {
+    join_at(world, b, 1)
+}
+
+/// B joins from a snapshot of C whose frontier is A's batch `number`, of writes 1 to 4.
+fn join_at(
+    world: &World,
+    b: &mut DatabaseSync,
+    number: u64,
+) -> Vec<crate::protocol::events::KeptHeader> {
+    b.target = Some(BTreeMap::new());
+    b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
+    next(b);
+    let mut body = header(world, b, 'C', SNAPSHOT).body().clone();
+    body.frontier = BTreeMap::from([(A_ID, (number, HASH))]);
+    let signed = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
+    b.on_snapshot(Some(signed.encode()), 0, &mut Vec::new());
+    let mut out = Vec::new();
+    b.snapshot_loaded(SNAPSHOT, &BTreeMap::from([(A_ID, 4)]), &mut out);
+    out.into_iter()
+        .find_map(|action| match action {
+            Action::Snapshots { headers, .. } => Some(headers),
+            _ => None,
+        })
+        .expect("headers kept")
+}
+
+/// A device that joined from a snapshot holds the batches its frontier names (8.4, "Counts"):
+/// its removal of A names the frontier batch, as it names every batch it holds (7.7 step 2),
+/// and not `[0, null]`, which would set aside A's stable writes on every device.
+#[test]
+fn a_removal_after_joining_from_a_snapshot_names_the_frontier_batch() {
+    let (world, a, mut b) = two();
+    join_from_the_snapshot(&world, &mut b);
+    assert_eq!(removal_of_a(&world, &a, &mut b), (1, Some(HASH)));
+    assert!(
+        b.take_queued().contains(&Action::Cutoff {
+            sync_id: SYNC_ID,
+            device_id: A_ID,
+            last_write: Some(4),
+        }),
+        "the core keeps the frontier batch's writes"
+    );
+}
+
+/// After a restart, the snapshot this device started from comes back with the headers kept,
+/// and its frontier batch is still named.
+#[test]
+fn the_frontier_batch_is_named_after_a_restart() {
+    let (world, a, mut b) = two();
+    let headers = join_from_the_snapshot(&world, &mut b);
+    b.snapshots = super::Snapshots::default();
+    b.resume_snapshots(
+        &headers,
+        Some((SNAPSHOT, BTreeMap::from([(A_ID, 4)]))),
+        false,
+        BTreeMap::new(),
+    );
+    assert_eq!(removal_of_a(&world, &a, &mut b), (1, Some(HASH)));
+}
+
+/// A batch after the frontier that does not chain to it breaks the start: the caller is told
+/// to keep that, and after a restart, before the batch is fetched again, a removal still does
+/// not name the frontier batch it disputes.
+#[test]
+fn a_broken_start_stays_broken_after_a_restart() {
+    let (world, a, mut b) = two();
+    let headers = join_from_the_snapshot(&world, &mut b);
+    let forked = Link {
+        hash: [8; 32],
+        previous: [9; 32],
+        first_write: 5,
+        last_write: 6,
+        quarantined: false,
+    };
+    assert!(!b.follows_start(A_ID, 2, &forked));
+    assert!(
+        b.take_queued()
+            .contains(&Action::StartedBroken { sync_id: SYNC_ID })
+    );
+    b.snapshots = super::Snapshots::default();
+    b.resume_snapshots(
+        &headers,
+        Some((SNAPSHOT, BTreeMap::from([(A_ID, 4)]))),
+        true,
+        BTreeMap::new(),
+    );
+    assert_eq!(removal_of_a(&world, &a, &mut b), (0, None));
+}
+
+/// A removal by another device that names the frontier batch under another hash: this device
+/// holds no second batch as proof, so it reports `forkSuspected` naming the snapshot's signer,
+/// not `equivocation`, and accepts nothing of A.
+#[test]
+fn a_removal_naming_another_hash_at_the_frontier_is_a_suspected_fork() {
+    let (world, _a, mut b) = two();
+    // The same device list elsewhere: B there holds A's batch 1 under another hash.
+    let (other_world, other_a, mut other) = two();
+    other.held.insert(
+        (A_ID, 1),
+        Link {
+            hash: [9; 32],
+            previous: [0; 32],
+            first_write: 1,
+            last_write: 4,
+            quarantined: false,
+        },
+    );
+    other.processed.insert(A_ID, 1);
+    assert_eq!(
+        removal_of_a(&other_world, &other_a, &mut other),
+        (1, Some([9; 32]))
+    );
+    let removal = other.outbox_entries[0].clone();
+    join_from_the_snapshot(&world, &mut b);
+    let mut out = Vec::new();
+    b.on_entries(&[removal], false, 0, &mut out);
+    out.extend(b.take_queued());
+    assert!(out.contains(&Action::Cutoff {
+        sync_id: SYNC_ID,
+        device_id: A_ID,
+        last_write: Some(0),
+    }));
+    assert!(b.notices.contains(&Notice::ForkSuspected {
+        device: world.fingerprint('C')
+    }));
+    assert!(
+        !b.notices
+            .iter()
+            .any(|notice| matches!(notice, Notice::Equivocation { .. }))
+    );
+}
+
+/// A cut-off below the frontier names a batch the snapshot covers, which this device never
+/// held: nothing proves it, so nothing is accepted (6.6).
+#[test]
+fn a_cutoff_below_the_frontier_accepts_nothing() {
+    let (world, _a, mut b) = two();
+    join_at(&world, &mut b, 3);
+    let cutoff = crate::device_list::Cutoff {
+        number: 2,
+        hashes: vec![HASH],
+    };
+    assert_eq!(b.last_write_accepted(A_ID, &cutoff), 0);
+}
+
+/// The number and hash B's removal of A names for A's id.
+fn removal_of_a(world: &World, a: &DatabaseSync, b: &mut DatabaseSync) -> (u64, Option<Hash>) {
+    b.remove_devices(&[a.fingerprint], &world.random, &mut Vec::new())
+        .unwrap();
+    let removal = crate::device_list::Entry::decode(&b.outbox_entries[0]).unwrap();
+    let crate::device_list::Kind::RemoveDevice { cutoffs, .. } = &removal.body().kind else {
+        panic!("a removal");
+    };
+    (cutoffs[&A_ID].number, cutoffs[&A_ID].hash)
+}
+
+/// A cut-off another device names at, or above, the frontier of the snapshot this device
+/// started from accepts the frontier batch's writes (6.6): they are held, as batch 1 taken in
+/// would be. One naming another hash there splits A's chains, and accepts nothing.
+#[test]
+fn a_cutoff_at_or_above_the_frontier_accepts_its_writes() {
+    let (world, _a, mut b) = two();
+    join_from_the_snapshot(&world, &mut b);
+    let cutoff = |number, hash| crate::device_list::Cutoff {
+        number,
+        hashes: vec![hash],
+    };
+    assert_eq!(b.last_write_accepted(A_ID, &cutoff(1, HASH)), 4, "at it");
+    assert_eq!(
+        b.last_write_accepted(A_ID, &cutoff(3, [9; 32])),
+        4,
+        "above it"
+    );
+    assert_eq!(
+        b.last_write_accepted(A_ID, &cutoff(1, [9; 32])),
+        0,
+        "another hash"
+    );
+}
+
+/// Once the snapshot it started from is broken (a batch after the frontier did not chain to
+/// it), the device no longer counts the frontier batch as held.
+#[test]
+fn a_broken_start_names_no_frontier_batch() {
+    let (world, a, mut b) = two();
+    join_from_the_snapshot(&world, &mut b);
+    if let Some(started) = &mut b.snapshots.started {
+        started.broken = true;
+    }
+    let cutoff = crate::device_list::Cutoff {
+        number: 1,
+        hashes: vec![HASH],
+    };
+    assert_eq!(b.last_write_accepted(A_ID, &cutoff), 0);
+    assert_eq!(removal_of_a(&world, &a, &mut b), (0, None));
 }

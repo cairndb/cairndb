@@ -440,6 +440,7 @@ impl DatabaseSync {
                     earlier_keys,
                     sealing_held,
                     started_from,
+                    started_broken,
                     compacted,
                 },
         } = stored;
@@ -454,7 +455,7 @@ impl DatabaseSync {
         sync.take_grants(&grants, true, &mut Vec::new());
         sync.core_vector = version_vector;
         sync.restore_chains(chains);
-        sync.resume_snapshots(&snapshots, started_from, compacted);
+        sync.resume_snapshots(&snapshots, started_from, started_broken, compacted);
         sync.restore_held(batches);
         sync.restore_unacked(unacknowledged, &written)?;
         if !created {
@@ -1457,16 +1458,24 @@ impl DatabaseSync {
             let given = now.get(&id);
             // The batch held at the cut-off's number is not the one a removal named: the
             // removed device signed two batches under that number (6.6). Reported once,
-            // whichever arrived first.
+            // whichever arrived first. When only the frontier of the snapshot this device
+            // started from names another hash there, no second batch is held as proof: the
+            // snapshot's signer or the remover shows another history (`forkSuspected`, 8.4).
             if let Some((cutoff, _)) = given
                 && !cutoff.is_disputed()
                 && self.cutoff_split(id, cutoff)
                 && self.splits_noticed.insert((id, cutoff.number))
             {
-                self.notice(Notice::Equivocation {
-                    device_id: id,
-                    number: cutoff.number,
-                });
+                let notice = match self.started_signer() {
+                    Some(signer) if !self.held.contains_key(&(id, cutoff.number)) => {
+                        Notice::ForkSuspected { device: signer }
+                    }
+                    _ => Notice::Equivocation {
+                        device_id: id,
+                        number: cutoff.number,
+                    },
+                };
+                self.notice(notice);
             }
             if !all && given == self.cutoffs_given.get(&id) {
                 continue;
@@ -1487,7 +1496,8 @@ impl DatabaseSync {
     /// else nothing. Writes not held were never given to the core, so a gap does not matter.
     /// When the cut-off is disputed, or the batch held at its number has another hash than the
     /// one named, the id's chains split somewhere at or below that number, and nothing held is
-    /// proven to be on the named one: nothing is accepted (6.6).
+    /// proven to be on the named one: nothing is accepted (6.6). The frontier batch of the
+    /// snapshot this device started from counts as a batch taken in (8.4, "Counts").
     fn last_write_accepted(&self, id: DeviceId, cutoff: &crate::device_list::Cutoff) -> u64 {
         if self.cutoff_split(id, cutoff) {
             return 0;
@@ -1498,8 +1508,7 @@ impl DatabaseSync {
                 .map(|(_, link)| link)
         };
         let named = self
-            .held
-            .get(&(id, cutoff.number))
+            .received_link(id, cutoff.number)
             .filter(|link| {
                 !link.quarantined
                     && !cutoff.is_disputed()
@@ -1508,10 +1517,22 @@ impl DatabaseSync {
             .map(|link| link.last_write)
             .or_else(|| self.own_batch_named(id, cutoff));
         let accepted = named.unwrap_or_else(|| {
-            self.held
+            let taken_in = self
+                .held
                 .range((id, 0)..(id, cutoff.number))
                 .rfind(|(_, link)| !link.quarantined)
-                .map_or(0, |(_, link)| link.last_write)
+                .map(|(&(_, number), link)| (number, link.last_write));
+            let started = self
+                .started_batch(id)
+                .filter(|(number, _)| *number < cutoff.number)
+                .map(|(number, link)| (number, link.last_write));
+            // On a tie the batch taken in counts, as in `received_link`: the last of the
+            // largest wins.
+            started
+                .into_iter()
+                .chain(taken_in)
+                .max_by_key(|(number, _)| *number)
+                .map_or(0, |(_, last_write)| last_write)
         });
         let unproven = held()
             .filter(|link| link.quarantined)
@@ -1543,8 +1564,7 @@ impl DatabaseSync {
         cutoff.number > 0
             && (cutoff.is_disputed()
                 || self
-                    .held
-                    .get(&(id, cutoff.number))
+                    .received_link(id, cutoff.number)
                     .is_some_and(|link| !cutoff.hashes.contains(&link.hash)))
     }
 

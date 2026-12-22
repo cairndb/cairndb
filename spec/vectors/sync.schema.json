@@ -379,7 +379,8 @@
                     "earlierKeys": { "type": "array", "minItems": 1 },
                     "sealingHeld": { "type": "object", "required": ["entries", "devices", "rotation", "error"] },
                     "startedFrom": { "type": "object", "required": ["snapshotId", "versionVector"] },
-                    "compacted": { "type": "object", "minProperties": 1 }
+                    "compacted": { "type": "object", "minProperties": 1 },
+                    "startedBroken": { "const": true }
                   },
                   "additionalProperties": false
                 },

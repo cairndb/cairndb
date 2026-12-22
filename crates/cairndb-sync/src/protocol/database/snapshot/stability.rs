@@ -38,19 +38,63 @@ impl HeldBatches for Holding<'_> {
         {
             return Some(made(chain.hash, chain.last_write));
         }
-        let started = self.sync.snapshots.started.as_ref()?;
-        match started.frontier.get(device_id) {
-            Some(&(at, hash)) if at == number && !started.broken => {
-                Some(made(hash, started.writes.get(device_id).copied()?))
-            }
-            _ => None,
-        }
+        self.sync.started_link(*device_id, number)
     }
 }
 
 impl DatabaseSync {
     pub(super) fn holding(&self) -> Holding<'_> {
         Holding { sync: self }
+    }
+
+    /// The frontier batch of `device_id` in the snapshot this device started from, with its
+    /// number, while that snapshot is not broken: the device holds it, though it never took it
+    /// in (8.4, "Counts"). Its writes are those the content held of that id.
+    pub(in crate::protocol::database) fn started_batch(
+        &self,
+        device_id: DeviceId,
+    ) -> Option<(u64, Link)> {
+        let started = self.snapshots.started.as_ref().filter(|s| !s.broken)?;
+        let &(number, hash) = started.frontier.get(&device_id)?;
+        let last_write = started.writes.get(&device_id).copied()?;
+        let link = Link {
+            hash,
+            previous: [0; 32],
+            first_write: 0,
+            last_write,
+            quarantined: false,
+        };
+        Some((number, link))
+    }
+
+    /// The signer of the snapshot this device started from, while it is not broken.
+    pub(in crate::protocol::database) fn started_signer(&self) -> Option<Fingerprint> {
+        self.snapshots
+            .started
+            .as_ref()
+            .filter(|s| !s.broken)
+            .map(|s| s.signer)
+    }
+
+    /// Batch `number` of `device_id` as the snapshot this device started from names it.
+    fn started_link(&self, device_id: DeviceId, number: u64) -> Option<Link> {
+        self.started_batch(device_id)
+            .filter(|(at, _)| *at == number && number > 0)
+            .map(|(_, link)| link)
+    }
+
+    /// Batch `number` of `device_id` as received: held, or else named by the frontier of the
+    /// snapshot this device started from (8.4, "Counts"). For cut-offs these count alike
+    /// (6.6, 7.7 step 2, 7.8 step 3).
+    pub(in crate::protocol::database) fn received_link(
+        &self,
+        device_id: DeviceId,
+        number: u64,
+    ) -> Option<Link> {
+        self.held
+            .get(&(device_id, number))
+            .copied()
+            .or_else(|| self.started_link(device_id, number))
     }
 
     /// The hash of batch `number` of `device_id` among the batches held for the snapshot rules.

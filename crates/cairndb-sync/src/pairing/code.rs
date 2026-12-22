@@ -172,7 +172,7 @@ struct Key8([u8; 8]);
 
 impl Drop for Key8 {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.0);
+        self.0.zeroize();
     }
 }
 
@@ -184,18 +184,23 @@ impl TypedCode {
     /// The random source's error.
     pub fn new<R: RandomSource + ?Sized>(random: &R) -> Result<Self, R::Error> {
         let mut bytes = [0; 8];
-        random.fill_random(&mut bytes)?;
-        let secret = u64::from_be_bytes(bytes) >> (64 - TYPED_SECRET_BITS);
-        zeroize::Zeroize::zeroize(&mut bytes);
-        Ok(Self::from_number(secret))
+        let filled = random.fill_random(&mut bytes);
+        let mut secret = u64::from_be_bytes(bytes) >> (64 - TYPED_SECRET_BITS);
+        bytes.zeroize();
+        let code = Self::from_number(secret);
+        secret.zeroize();
+        filled?;
+        Ok(code)
     }
 
     /// The code of a secret below 2⁶⁰ (higher bits are dropped).
     fn from_number(secret: u64) -> Self {
-        let secret = secret & ((1 << TYPED_SECRET_BITS) - 1);
-        Self {
+        let mut secret = secret & ((1 << TYPED_SECRET_BITS) - 1);
+        let code = Self {
             secret: Key8(secret.to_be_bytes()),
-        }
+        };
+        secret.zeroize();
+        code
     }
 
     /// The code of a secret, for the vectors.
@@ -208,14 +213,16 @@ impl TypedCode {
     /// capitals with no separators (the app may group them as it likes).
     #[must_use]
     pub fn text(&self) -> String {
-        let secret = u64::from_be_bytes(self.secret.0);
-        (0..TYPED_CODE_LENGTH)
+        let mut secret = u64::from_be_bytes(self.secret.0);
+        let text = (0..TYPED_CODE_LENGTH)
             .rev()
             .map(|place| {
                 let digit = ((secret >> (5 * place)) & 0x1f).to_le_bytes()[0];
                 char::from(CROCKFORD[usize::from(digit)])
             })
-            .collect()
+            .collect();
+        secret.zeroize();
+        text
     }
 
     /// Reads a code as a person typed it: case, spaces and hyphens are ignored, and `I` and `L`
@@ -226,31 +233,9 @@ impl TypedCode {
     /// [`Error::InvalidValue`] for any other character, or another number of characters.
     pub fn read(text: &str) -> Result<Self, Error> {
         let mut secret: u64 = 0;
-        let mut count = 0;
-        for c in text.chars() {
-            if matches!(c, ' ' | '-') {
-                continue;
-            }
-            let c = match c.to_ascii_uppercase() {
-                'I' | 'L' => '1',
-                'O' => '0',
-                c => c,
-            };
-            let digit = u8::try_from(c)
-                .ok()
-                .and_then(|c| CROCKFORD.iter().zip(0..).find(|&(&d, _)| d == c))
-                .map(|(_, value): (&u8, u64)| value)
-                .ok_or(Error::InvalidValue)?;
-            count += 1;
-            if count > TYPED_CODE_LENGTH {
-                return Err(Error::InvalidValue);
-            }
-            secret = (secret << 5) | digit;
-        }
-        if count != TYPED_CODE_LENGTH {
-            return Err(Error::InvalidValue);
-        }
-        Ok(Self::from_number(secret))
+        let read = read_digits(text, &mut secret).map(|()| Self::from_number(secret));
+        secret.zeroize();
+        read
     }
 
     /// The mailbox id: the first 16 bytes of `derive(secret, "pairing-mailbox", "")`, with the
@@ -259,6 +244,35 @@ impl TypedCode {
     pub fn mailbox(&self) -> MailboxId {
         mailbox(&self.secret.0)
     }
+}
+
+/// Reads a typed code's characters into `secret`, which the caller wipes whatever the result.
+fn read_digits(text: &str, secret: &mut u64) -> Result<(), Error> {
+    let mut count = 0;
+    for c in text.chars() {
+        if matches!(c, ' ' | '-') {
+            continue;
+        }
+        let c = match c.to_ascii_uppercase() {
+            'I' | 'L' => '1',
+            'O' => '0',
+            c => c,
+        };
+        let digit = u8::try_from(c)
+            .ok()
+            .and_then(|c| CROCKFORD.iter().zip(0..).find(|&(&d, _)| d == c))
+            .map(|(_, value): (&u8, u64)| value)
+            .ok_or(Error::InvalidValue)?;
+        count += 1;
+        if count > TYPED_CODE_LENGTH {
+            return Err(Error::InvalidValue);
+        }
+        *secret = (*secret << 5) | digit;
+    }
+    if count != TYPED_CODE_LENGTH {
+        return Err(Error::InvalidValue);
+    }
+    Ok(())
 }
 
 impl fmt::Debug for TypedCode {

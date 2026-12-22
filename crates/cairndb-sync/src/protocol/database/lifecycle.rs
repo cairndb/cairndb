@@ -1659,7 +1659,9 @@ impl DatabaseSync {
         }
     }
 
-    /// The last batch of `id` received with every batch before it, at most `cap`.
+    /// The last batch of `id` received with every batch before it, at most `cap`. The frontier
+    /// batch of the snapshot this device started from counts as received, with every batch
+    /// before it (8.4, "Counts").
     fn last_received(&self, id: DeviceId, cap: u64) -> LastBatch {
         let mut number = self.processed.get(&id).copied().unwrap_or(0);
         while self.held.contains_key(&(id, number + 1)) {
@@ -1669,7 +1671,7 @@ impl DatabaseSync {
         while number > 0 {
             // A quarantined batch is not proven to be the id's (9.4 step 7: only the accepted
             // batch after it, naming it, proves it): only batches taken in are named.
-            if let Some(link) = self.held.get(&(id, number))
+            if let Some(link) = self.received_link(id, number)
                 && !link.quarantined
             {
                 return LastBatch {

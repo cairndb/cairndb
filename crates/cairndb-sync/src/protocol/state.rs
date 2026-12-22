@@ -60,6 +60,10 @@ pub struct SyncState {
     /// The snapshot this device started from and the core's version vector after taking it in,
     /// from [`Event::SnapshotLoaded`](super::Event::SnapshotLoaded).
     pub started_from: Option<(SnapshotId, BTreeMap<DeviceId, u64>)>,
+    /// Whether a batch after the frontier of [`SyncState::started_from`] did not chain to it,
+    /// from [`Action::StartedBroken`](super::Action::StartedBroken). Cleared when another
+    /// snapshot is loaded.
+    pub started_broken: bool,
     /// The frontier of the last [`Action::CompactTo`](super::Action::CompactTo) given; empty
     /// if none.
     pub compacted: BTreeMap<DeviceId, FrontierBatch>,
@@ -81,6 +85,7 @@ mod key {
     pub(super) const SEALING_HELD: u64 = 12;
     pub(super) const STARTED_FROM: u64 = 13;
     pub(super) const COMPACTED: u64 = 14;
+    pub(super) const STARTED_BROKEN: u64 = 15;
 }
 
 impl SyncState {
@@ -155,6 +160,10 @@ impl SyncState {
                 )
             }),
         );
+        put(
+            key::STARTED_BROKEN,
+            self.started_broken.then_some(Item::Bool(true)),
+        );
         Item::Map(
             parts
                 .into_iter()
@@ -227,6 +236,7 @@ impl SyncState {
                         state.compacted.insert(fixed(id)?, batch);
                     }
                 }
+                key::STARTED_BROKEN => state.started_broken = only_true(item)?,
                 _ => return Err(Error::Malformed),
             }
         }

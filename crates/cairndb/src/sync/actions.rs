@@ -372,6 +372,10 @@ impl SyncHost {
                 self.state.new_keys_needed = Some(reason);
                 keep_state(db, &self.state)?;
             }
+            Action::StartedBroken { .. } => {
+                self.state.started_broken = true;
+                keep_state(db, &self.state)?;
+            }
             Action::SealingHeld { held, .. } => {
                 self.state.sealing_held = held;
                 keep_state(db, &self.state)?;
@@ -600,6 +604,7 @@ impl SyncHost {
                 }
                 let version_vector = db.version_vector()?;
                 self.state.started_from = Some((snapshot_id, version_vector.clone()));
+                self.state.started_broken = false;
                 keep_state(db, &self.state)?;
                 Ok(Event::SnapshotLoaded {
                     sync_id,

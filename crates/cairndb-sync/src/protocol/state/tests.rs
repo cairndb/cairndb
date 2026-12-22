@@ -88,6 +88,7 @@ fn state_of(case: &Value) -> SyncState {
         }),
         started_from: part("startedFrom")
             .map(|from| (fixed(&from["snapshotId"]), vector(&from["versionVector"]))),
+        started_broken: part("startedBroken").is_some_and(|v| v.as_bool().unwrap()),
         compacted: part("compacted").map_or_else(BTreeMap::new, |map| {
             map.as_object()
                 .unwrap()
@@ -183,7 +184,7 @@ fn other_encodings_are_refused() {
     for (bytes, why) in [
         (Item::Array(Vec::new()).encode(), "not a map"),
         (
-            map(vec![(15, Item::Null)]),
+            map(vec![(16, Item::Null)]),
             "a key this version does not know",
         ),
         (
@@ -193,6 +194,10 @@ fn other_encodings_are_refused() {
         (
             map(vec![(9, Item::Bool(false))]),
             "leaving written as false",
+        ),
+        (
+            map(vec![(15, Item::Bool(false))]),
+            "startedBroken written as false",
         ),
         (
             map(vec![(6, Item::Array(Vec::new()))]),

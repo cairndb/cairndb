@@ -328,6 +328,14 @@ pub enum Action {
         /// The refusal, or none once the hold ended.
         held: Option<SealingHeld>,
     },
+    /// A batch after the frontier of the snapshot this device started from did not chain to it
+    /// (`forkSuspected`, 8.4): set [`SyncState::started_broken`](super::SyncState::started_broken),
+    /// so that after a restart the frontier still counts as held by no one, and no removal,
+    /// reset or cut-off names it.
+    StartedBroken {
+        /// The database.
+        sync_id: SyncId,
+    },
     /// The relay stored the entry that adds this device's new keys (7.9): the old keys, kept
     /// for logging in until now, are no longer needed and may be forgotten.
     ForgetPreviousKeys {

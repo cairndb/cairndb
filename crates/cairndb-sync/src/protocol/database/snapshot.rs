@@ -700,6 +700,8 @@ impl DatabaseSync {
             .retain(|header| header.body().snapshot_id != id || header.hash() == key);
         self.keep_headers(out);
         self.start_from(key, version_vector);
+        // The cut-offs now count the frontier batch held (6.6).
+        self.give_cutoffs(false, out);
         for (id, &n) in version_vector {
             let held = self.core_vector.entry(*id).or_insert(0);
             *held = (*held).max(n);
@@ -785,6 +787,9 @@ impl DatabaseSync {
         if let Some(started) = &mut self.snapshots.started {
             started.broken = true;
         }
+        self.queued.push(Action::StartedBroken {
+            sync_id: self.sync_id,
+        });
         self.notice(Notice::ForkSuspected { device: signer });
         self.stop_on_fork();
         false
@@ -1229,6 +1234,7 @@ impl DatabaseSync {
         &mut self,
         headers: &[KeptHeader],
         started_from: Option<(SnapshotId, BTreeMap<DeviceId, u64>)>,
+        started_broken: bool,
         compacted: BTreeMap<DeviceId, FrontierBatch>,
     ) {
         for kept in headers {
@@ -1261,6 +1267,9 @@ impl DatabaseSync {
                 .collect();
             if let [key] = keys[..] {
                 self.start_from(key, &vector);
+                if let Some(started) = &mut self.snapshots.started {
+                    started.broken = started_broken;
+                }
             }
         }
         self.snapshots.compacted = compacted;
