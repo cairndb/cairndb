@@ -1,6 +1,6 @@
 [package]
 name = "cairndb"
-description = "A local-first database: records stay on the device and merge with a rule per field; sync between devices is planned."
+description = "A local-first database: records stay on the device and merge with a rule per field, and sync between devices end-to-end encrypted."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

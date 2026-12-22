@@ -10,7 +10,7 @@ body:
     id: version
     attributes:
       label: CairnDB version
-      placeholder: "0.1.0"
+      placeholder: "0.1.0-alpha.1"
     validations:
       required: true
   - type: dropdown
@@ -23,10 +23,7 @@ body:
         - JavaScript (browser)
         - JavaScript (Node)
         - Desktop web view
-        - iOS / macOS (Swift)
-        - Android (Kotlin)
-        - Relay (self-hosted)
-        - Relay (Cloudflare)
+        - Relay
     validations:
       required: true
   - type: textarea

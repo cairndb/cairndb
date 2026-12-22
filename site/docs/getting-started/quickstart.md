@@ -18,7 +18,7 @@ The alpha is not on npm yet: the install commands on these pages work once it is
 npm install cairndb@alpha
 ```
 
-CairnDB has no other dependencies. The package holds the database itself, compiled to WebAssembly, and its TypeScript types.
+CairnDB brings one other package, `ws`, which [sync](../sync.md) uses in Node. The package holds the database itself, compiled to WebAssembly, and its TypeScript types.
 
 **With Vite** (most web apps): the database runs in a module Worker, so set the Worker format in `vite.config.ts`:
 

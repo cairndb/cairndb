@@ -106,7 +106,12 @@ export type PairingEvent =
 
 /** What `create` takes. */
 export interface CreateSyncOptions {
-  /** What the relay's admission asks of a new database, if anything. */
+  /**
+   * The value the relay's admission policy asks of a new database, sent as it is. The
+   * open-source relay's admission tokens do not work here yet: a token names the database's
+   * sync id, `create` chooses that id itself, and `syncId` gives it only afterwards, when a
+   * token can no longer be given. Use this only with a relay whose policy needs no sync id.
+   */
   admission?: Uint8Array;
   /** How many recovery words: 12 or 24. Default 24. */
   words?: 12 | 24;
@@ -130,9 +135,11 @@ export class DatabaseSync {
 
   /**
    * Starts syncing this database, which has never synced, as the first device. Returns the
-   * recovery words: show them to the person once, to write down. They are the only way to
-   * reset the database if every device is lost (`spec/sync.md` section 7.8); CairnDB does not
-   * keep them. Sync starts at once.
+   * recovery words: show them to the person once, to write down; CairnDB does not keep them.
+   * On a device that still holds the database, they reset its device list, when a device is
+   * lost and no other can remove it, or when this one was removed (`reset`). They cannot yet
+   * bring the database back on a new device: if every device is lost, so is the data, even
+   * with the words. Sync starts at once.
    */
   async create(options: CreateSyncOptions = {}): Promise<{ recoveryWords: string }> {
     return (await this.#call("create", options.admission, options.words)) as {

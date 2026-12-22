@@ -9,7 +9,7 @@
   <img alt="licence: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue?style=flat-square" />
 </p>
 
-> **CairnDB is in alpha.** The first alpha, `0.1.0-alpha.1`, is the local database for JavaScript and TypeScript, with React hooks, encryption at rest, and end-to-end encrypted sync between the devices of one person through a relay. It is **not published on npm yet**: until it is, build the packages from this repository ([scripts/README.md](scripts/README.md)). A test runs the [quickstart](#quickstart) as written. The encryption has **not been reviewed** by an outside security expert. Sharing, direct sync and the other platforms below are **planned**. Expect breaking changes between alphas. Follow the [roadmap](ROADMAP.md) and the [decisions](decisions/).
+> **CairnDB is in alpha.** The first alpha, `0.1.0-alpha.1`, is the local database for JavaScript and TypeScript, with React hooks, encryption at rest, attachments (files kept with records), and end-to-end encrypted sync between the devices of one person through a relay you run. It is **not published on npm yet**: until it is, build the packages from this repository ([scripts/README.md](scripts/README.md)). A test runs the [quickstart](#quickstart) as written. The encryption has **not been reviewed** by an outside security expert. Do not keep the only copy of data you cannot lose in an alpha. Sharing, direct sync and the other platforms below are **planned**. Expect breaking changes between alphas. Follow the [roadmap](ROADMAP.md) and the [decisions](decisions/).
 
 <br />
 
@@ -33,7 +33,7 @@ The encryption has not been reviewed by an outside security expert; its [specifi
 
 ## Works offline, merges field by field
 
-Two people can change the same record while apart. Changes to different fields simply combine. When the **same field** changes on both sides, a field with the default rule keeps **both values**: the record is marked as in conflict until your app picks one. Nothing is lost silently. You can see this between databases in a test ([`cairndb/testing`](#resolve-a-conflict)), or between devices that sync.
+Two devices can change the same record while apart. Changes to different fields simply combine. When the **same field** changes on both sides, a field with the default rule keeps **both values**: the record is marked as in conflict until your app picks one. Nothing is lost silently. You can see this between databases in a test ([`cairndb/testing`](#resolve-a-conflict)), or between devices that sync.
 
 Each field picks its own rule: keep both, last change wins, counter, set, or your own function ([ADR 0005](decisions/0005-field-merge-rules.md)). Collaborative text is planned.
 
@@ -46,7 +46,7 @@ Each field picks its own rule: keep both, last change wins, counter, set, or you
 
 ## Share with other people (planned)
 
-You will invite people into a **space**, give them a role (owner, editor, viewer), see their cursors live, and remove them when they leave. Access will be enforced with keys and signatures, not by trusting a server.
+You will invite people into a **space**, give them a role (admin, writer, reader), see their cursors live, and remove them when they leave. Access will be enforced with keys and signatures, not by trusting a server.
 
 ## Runs everywhere, from one core
 
@@ -54,7 +54,7 @@ One Rust core, the same concepts on every platform.
 
 | Platform | Package | State |
 |---|---|---|
-| JavaScript and TypeScript: browser, Node, desktop web views | npm `cairndb` | alpha (Safari and its web views not tested yet) |
+| JavaScript and TypeScript: browsers and Node | npm `cairndb` | alpha; Safari, mobile browsers and web views in apps are not tested yet |
 | React | npm `@cairndb/react` | alpha |
 | iOS and macOS | Swift package `CairnDB` | planned |
 | Android | Maven `cairndb` | planned |
@@ -64,7 +64,7 @@ One Rust core, the same concepts on every platform.
 
 ## Quickstart
 
-The first alpha is the local database for JavaScript and TypeScript, in browsers and Node 22.18 or later, with encryption at rest and sync. Sharing comes in a later phase.
+The first alpha is the local database for JavaScript and TypeScript, in browsers and Node 22.18 or later, with encryption at rest, attachments and sync. Sharing comes in a later phase.
 
 #### Install
 
@@ -130,7 +130,7 @@ const reorder = db.collections.products
 
 #### Resolve a conflict
 
-Two devices that change the same `keepBoth` field while apart both keep their value, and the record is in conflict until the app picks one. Sync between devices comes in the next phase; to see a conflict today, `cairndb/testing` makes two devices in memory and syncs them in the same process (for tests and trying things only):
+Two devices that change the same `keepBoth` field while apart both keep their value, and the record is in conflict until the app picks one. To see a conflict without a relay, `cairndb/testing` makes two devices in memory and syncs them in the same process (for tests and trying things only):
 
 ```ts
 import { createTestDatabase, sync } from "cairndb/testing";
@@ -215,9 +215,9 @@ const db = await createDatabase({
 });
 const { recoveryWords } = await db.sync.create();
 
-// planned, not available yet:
+// planned, not available yet; names may change:
 const space = await db.createSpace({ name: "Shop team", collections: ["products"] });
-const link  = await space.invite({ role: "editor", expiresIn: "7d" });
+const link  = await space.invite({ role: "writer", expiresIn: "7d" });
 ```
 
 <br />

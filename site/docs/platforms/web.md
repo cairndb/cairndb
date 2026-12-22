@@ -69,7 +69,7 @@ With `thread: "main"`, the database runs in the page itself, with no Worker, for
 - A tab can delete a database only while no other tab has it open: otherwise [`databaseLocked`](../generated/errors.md#database-locked). A tab that has just opened the database waits up to 5 seconds to learn whether another tab holds it (`db.deleteDatabase({ wait })` sets another time, in milliseconds); if no tab answers in that time, deleting fails with `databaseLocked` too.
 - A tab whose database is held by a tab that stopped answering (for example one the browser froze) waits for it without end, unless you give `timeout`: then opening fails with `databaseLocked`, and a read or write with [`storage`](../generated/errors.md#storage). `db.deleteDatabase()` gets its `wait` on top of `timeout`.
 - When a tab closes, its Worker can hold the database's files for a few seconds. Another tab's open tries 8 times in all, one second apart, then fails with [`storage`](../generated/errors.md#storage). `opfsRetry: { tries, delay }` changes either.
-- The package's JavaScript and WebAssembly come to about 0.8 MB compressed (gzip), almost all of it the database compiled to WebAssembly.
+- The package's JavaScript and WebAssembly come to about 0.9 MB compressed (gzip), almost all of it the database compiled to WebAssembly. With [encryption at rest](../encryption-at-rest.md), [sync](../sync.md) or [attachments](../attachments.md), they come to about 1.5 MB.
 
 ## Learn more
 

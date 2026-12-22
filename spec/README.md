@@ -12,7 +12,7 @@ The rules every implementation must follow, written with MUST, SHOULD and MAY. E
 | [encryption.md](encryption.md) | the bytes of suite 1: key derivations, the committed seal, padding, the key file, encrypted pages and WAL frames, the recovery root and words, signatures, grants, sealed batches, attachments, options | draft |
 | [threat-model.md](threat-model.md) | what encryption protects, from whom, and what it does not: assets, attackers, claims and limits | draft |
 | [sync.md](sync.md) | syncing through a relay or the developer's own storage: messages, the device list, removing devices, reports and stability, pairing, the relay, errors, limits, sync status | draft |
-| [vectors/](vectors/README.md) | test cases as data, and their format | merge (with migration), query, encryption and sync cases |
+| [vectors/](vectors/README.md) | test cases as data, and their format | merge (with migration), query, storage, encryption, attachments and sync cases |
 
 Planned: shared spaces.
 
@@ -22,6 +22,6 @@ Each format carries its own version number, so a newer CairnDB never silently br
 
 | Release | Storage format ([storage.md 4.6](storage.md#46-storage-format-upgrades)) | Export format ([data-model.md 12](data-model.md#12-export-and-import)) | Key file ([encryption.md 5.1](encryption.md#51-the-key-file)) | Sync protocol ([sync.md 4.1](sync.md#41-endpoints)) | Suites ([encryption.md 2.2](encryption.md#22-suite-1)) |
 |---|---|---|---|---|---|
-| 0.1.0-alpha.1 (not yet released) | writes 2; reads 1 (upgraded to 2) and 2 | writes and reads 1 | none (phase 2) | none (phase 2) | none (phase 2) |
+| 0.1.0-alpha.1 (not yet released) | writes 2; reads 1 (upgraded to 2) and 2 | writes and reads 1 | writes and reads 1 | 1 | 1 |
 
 A release that adds or changes a format adds a row.

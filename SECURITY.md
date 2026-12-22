@@ -11,7 +11,7 @@ Include what is affected, how to reproduce it, and what an attacker could do wit
 ## What counts
 
 - Anything that lets the relay, the network or another person read, change or forge data they should not.
-- Ways around access rules in shared spaces: a removed member still reading or writing, a viewer writing.
+- Ways for a removed device to go on reading or writing, beyond the limits the [threat model](spec/threat-model.md) states. Once shared spaces exist (they are planned), the same for their members and roles.
 - Key handling problems: keys written to logs or disk unprotected, weak randomness, reuse of nonces.
 - Ways to crash or corrupt a device's database from data received over sync.
 

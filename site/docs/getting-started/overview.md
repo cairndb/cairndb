@@ -8,7 +8,7 @@ slug: /
 CairnDB is a database that lives **on the device**. Your app reads and writes records locally, so it is fast and keeps working with no network. Devices exchange their changes through a relay and **merge them by themselves**, field by field, with no server deciding.
 
 :::info CairnDB is in alpha
-The first alpha, `0.1.0-alpha.1` (not yet published on npm), is the **local database** for JavaScript and TypeScript, in browsers and Node, with React hooks, [encryption at rest](../encryption-at-rest.md), [attachments](../attachments.md), and [sync](../sync.md) between the devices of one person through a relay, encrypted on the device. The encryption has not been reviewed by an outside security expert: see [Security](../security.md). Sharing and the other platforms are **planned**: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md). Expect breaking changes between alphas.
+The first alpha, `0.1.0-alpha.1` (not yet published on npm), is the local database for JavaScript and TypeScript, in browsers and Node, with React hooks, [encryption at rest](../encryption-at-rest.md), [attachments](../attachments.md), and [sync](../sync.md) between the devices of one person through a relay you run, encrypted on the device. The encryption has not been reviewed by an outside security expert: see [Security](../security.md). Sharing and the other platforms are **planned**: see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md). Expect breaking changes between alphas, also in how data is stored ([Releases](../releases.md)).
 :::
 
 ## What you get today
@@ -29,7 +29,8 @@ These are designed or being designed, and not available yet:
 
 - **Sync** directly between devices, with no relay.
 - **Recovery** of a database on a new device from the recovery words alone, after every device is lost.
-- **Attachments in your own storage**, in place of the relay.
+- **Sync and attachments through your own server or storage**, in place of the relay.
+- **Backup** made by CairnDB. Until then, in Node, you can [copy the closed file](../core/copied-databases.md).
 - **Shared spaces**: invites, roles, presence and collaborative text.
 - **Other platforms**: Swift for iOS and macOS, Kotlin for Android, React Native.
 

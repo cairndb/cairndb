@@ -56,7 +56,7 @@ A database that is open anywhere, in this tab or process too, cannot be deleted 
 
 In Node, a database is a file, and you can copy it, or restore it from a backup. **Close the database first** (`db.close()`): while it is open, recent changes are kept in a file beside it (`<path>-wal`), and a copy of the database file alone would miss them. CairnDB notices a copied or restored file when it opens it: the copy takes a new device id, so its new changes are never mistaken for those of the original. Both copies keep working.
 
-CairnDB notices through the record of **write numbers**, which it keeps apart from the database file, in the [device folder](../platforms/node.md#the-device-folder). So copy, back up and restore only the database file, never the device folder with it. If a file is restored at the same path together with the device folder, it cannot tell that it is a copy: both copies then give their changes the same numbers, and once their changes meet on one device (through [sync](../sync.md)), the change that arrives second, and every later change under that device id, are refused with [`writeIdReused`](../generated/errors.md#write-id-reused).
+Copy only the database file, never the [device folder](../platforms/node.md#the-device-folder) with it: CairnDB could then not tell that the file is a copy. [Copied databases](copied-databases.md) shows how to back up and restore, also with encryption and sync, and what to do when a copy was not noticed.
 
 ## Options
 

@@ -6,6 +6,8 @@ title: Is CairnDB right for you?
 
 CairnDB is for **private data owned by people and teams that must keep working offline**. It is not for public data, one central source of truth, or data too large for a device. Check your app against the questions below before you start.
 
+While CairnDB is in alpha, whatever your answers: its encryption has not been reviewed by an outside security expert, and how it stores and syncs data may still change. Do not yet trust it with data that would do harm if it were lost or read ([Security](../security.md), [Releases](../releases.md)).
+
 ## Six questions
 
 | Question | Strong fit | Works with care | Does not fit |

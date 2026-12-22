@@ -12,6 +12,8 @@ A **relay** is the server that devices sync through. Each device sends its chang
 
 With `CAIRNDB_RELAY_ADMISSION=open`, anyone who reaches the relay can create databases. Each address may create only 10 a day by default, but someone with many addresses can still fill its disk. For a relay that faces the internet, use `token`, so that only devices your app's server lets in can create databases ([Admission and quotas](#admission-and-quotas)). Keep `open` for a relay that only your own apps reach, such as one on a private network. In every case, never open the relay's own port to the public: put a proxy with TLS in front of it.
 
+Apps that use the `cairndb` package cannot use `token` yet. Until they can, run the relay `open` only while your own devices create their databases, then `closed`; or check your own sign-in in a Rust program that embeds the relay ([Add your own sign-in](sync.md#add-your-own-sign-in)).
+
 :::
 
 ## Run it with Docker
@@ -188,7 +190,7 @@ With a list, the relay answers a listed origin with that origin (never `*`, and 
 
 ## Limits
 
-- A database that [syncs](sync.md) from the package cannot use token admission yet: the package does not ask your server for a token.
+- A database that [syncs](sync.md) from the package cannot use token admission yet: your app learns the sync id a token must name only after the package has asked the relay to create the database.
 - With open admission, the limit of databases per address is kept in memory: a restart forgets it, and someone with many addresses passes it (see the warning at the top).
 - Plain HTTPS requests at `POST /v1/sync`, for devices that cannot keep a WebSocket open, answer 501 for now.
 - One relay process serves one store. To serve more devices than one machine can, run more relays, each with its own databases.

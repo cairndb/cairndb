@@ -24,9 +24,9 @@ It also gives each record a **history**: you can read who changed what, and when
 
 ## Merging
 
-Two people can change the same record while apart. When their devices sync:
+Two devices can change the same record while apart. When they sync:
 
-- **Changes to different fields simply combine.** One person changes the price, the other the name: the record gets both.
+- **Changes to different fields simply combine.** One device changes the price, the other the name: the record gets both.
 - **Changes to the same field** follow that field's **merge rule**, which you choose in the schema:
 
 | Merge rule | When two devices change the field at the same time |

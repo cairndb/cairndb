@@ -31,6 +31,7 @@ const sidebars: SidebarsConfig = {
         "core/schema-changes",
         "core/local-only",
         "core/export-import",
+        "core/copied-databases",
         "core/several-databases",
         "core/errors",
         "core/events-and-logs",

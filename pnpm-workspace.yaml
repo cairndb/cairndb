@@ -7,3 +7,21 @@ packages:
 # Install scripts that may run. core-js only prints a message.
 allowBuilds:
   core-js: false
+
+# Newer versions of what the documentation site's build tools ask for, where the ones they ask
+# for have known faults (`pnpm audit --prod` in `site/`). Each names the package that asks, so
+# nothing else changes: none of these is in the packages we publish. Remove one when the tool
+# asks for a fixed version itself.
+overrides:
+  "copy-webpack-plugin@11.0.0>serialize-javascript": 7.1.5
+  "css-minimizer-webpack-plugin@5.0.1>serialize-javascript": 7.1.5
+  "sockjs@0.3.24>uuid": 11.1.1
+  "@docusaurus/core@3.10.2>tinypool": 2.1.2
+  "sockjs@0.3.24>websocket-driver": 0.8.3
+  "faye-websocket@0.11.4>websocket-driver": 0.8.3
+  "cheerio-select@2.1.0>css-what": 8.1.0
+  "css-select@4.3.0>css-what": 8.1.0
+  "css-select@5.2.2>css-what": 8.1.0
+  "svgo@3.3.5>css-what": 8.1.0
+  "cheerio@1.0.0-rc.12>parse5": 8.1.1
+  "parse5-htmlparser2-tree-adapter@7.1.0>parse5": 8.1.1

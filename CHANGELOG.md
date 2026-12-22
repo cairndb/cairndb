@@ -6,44 +6,76 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 
 ## [0.1.0-alpha.1] - not yet released
 
-The first alpha: the local database, for JavaScript and TypeScript (npm `cairndb`) and React (npm `@cairndb/react`). Sync, encryption and sharing come in later phases ([roadmap](ROADMAP.md)). Expect breaking changes between alphas.
+The first alpha: a database that lives on the device, for JavaScript and TypeScript in browsers and Node (npm `cairndb`), with React hooks (npm `@cairndb/react`), and end-to-end encrypted sync between the devices of one person through a relay you run. The [documentation](site/docs/getting-started/overview.md) describes each part.
 
 ### Notes for this alpha
 
-- `transaction()` resolves to a list with one result per write, in order: an insert's or upsert's key, a bulk write's results (`{ ok: true, key }` or `{ ok: false, error }` per item), or `undefined`.
-- In Node, opening a database blocks the thread, so `migrationProgress` events arrive only once opening ends. In browsers they arrive while it opens.
-- Safari (macOS and iOS) is not tested yet. The browser tests run in Chromium, Firefox and Playwright's WebKit, which is not Safari.
-- `text` fields (collaborative text) are refused with `notSupported`: declare such fields as `string` for now.
-- The Rust crates are not published to crates.io in this alpha.
+**Before you rely on it**
+
+- **The encryption has not been reviewed by an outside security expert.** This holds for encryption at rest, sync and attachments. [Security](site/docs/security.md) lists what they protect and what they do not.
+- **Breaking changes will come between alphas**, in the API and in how data is stored and synced. A newer version is meant to upgrade the databases of an older one, but an upgraded database no longer opens in the older version. Keep an [export](site/docs/core/export-import.md) of records you need, and give every device of a database the same version.
+
+**Not in this alpha** ([roadmap](ROADMAP.md))
+
+- Sharing with other people, collaborative text and presence. A `text` field is refused with `notSupported`: use `string` for now.
+- Getting a database back from the recovery words alone. If every device is lost, so is the data, even with the words: keep a second device or an export.
+- Direct sync between devices, and sync or attachments through your own server or storage in place of the relay.
+- Backup made by CairnDB. In Node, you can [copy the closed file](site/docs/core/copied-databases.md).
+- Swift, Kotlin and React Native packages. The Rust crates are not on crates.io, and the relay has no published program or image: build them from the repository.
+
+**Not tested yet**
+
+- Safari on macOS and iOS, mobile browsers, and web views in apps. The browser tests run in Chromium, Firefox and Playwright's WebKit, which is not Safari.
+- The JavaScript packages on macOS. Their tests run on Linux in CI, and on Windows by hand; on macOS, only the Rust code is tested.
+
+**Known limits**
+
+- **Writes can count twice.** A device that was away so long that the relay had deleted changes it lacked starts again from a snapshot (a packed copy of the database) and makes its unsent writes again. If the device that signed that snapshot is removed later, those writes count twice, which shows in counters ([Sync](site/docs/sync.md#limits)).
+- **The relay's token admission does not work from the package yet.** The relay program then runs with `open` admission, which lets anyone who reaches it create databases, or `closed`, which lets no one create new ones. To check your own sign-in instead, embed the relay in a Rust program ([Sync](site/docs/sync.md#add-your-own-sign-in)).
+- **In Node, the device's sync keys are kept unsealed** in the device folder, unless you give `deviceKeysKey`.
+- Removing a device does not take back what it already read, and there is no forward secrecy: whoever gets a key of the database can read what was sealed under it before.
+- A file attached to a record can become unavailable when a removed device's changes come back into use after the relay deleted the file ([Security](site/docs/security.md#what-a-removed-device-keeps)).
+- A database that syncs stays with the relay it started with.
+- In Node, one process at a time opens a database file. In the app's own thread, opening a database blocks that thread, so `migrationProgress` events arrive once opening ends.
+- Reads inside a transaction are not supported.
 
 ### Added
 
-- Repository layout, licenses, contribution and security policies.
-- Decisions 0001 to 0007: scope, repository layout, license, one version, field merge rules, our own engine on SQLite (a change log plus tables), keys, counters, history and merge-rule changes.
-- Decision 0008: attachments (files belong to records, in an optional add-on with pluggable stores).
-- Decision 0009: storage format 1 keeps the whole change log; the history setting only hides entries, and removal waits for the phase 2 sync protocol.
-- Commit conventions: Conventional Commits, squash merges, changelog drafted with git-cliff.
-- Spec: data model and merge rules, with 62 merge test cases.
-- Spec: query format (conditions, comparison by code point, sorting, cursors, counting, indexes, live queries), with 97 query test cases.
-- Spec: storage format 1 (the SQLite layout, the change log, value encoding, chained schema hashes, quarantine, receipt checks).
-- Core (Rust): schemas with chained hashes and ids, schema changes, records, counters and sets, all-or-nothing transactions, the change log in storage format 1, copy and restore detection.
-- Decision 0010 and spec: data migrations translate old writes on read, with built-in steps and custom steps checked by examples; 24 migration test cases.
-- Spec: an error table (data-model section 10), settled rules for counters, primary keys, index use, `null` on arrays and received transactions; live query changes defined. Merge test cases now 90, query test cases 110.
-- Core (Rust): `find`, `findOne` and `count` compiled to SQL over the record tables, with index checks and slow-query warnings.
-- Core (Rust): exchanging and merging transactions between devices by the field rules, conflicts, resolving, history and restore, custom rules, quarantine.
-- Core (Rust): live queries, updated after each committed transaction, local or received.
-- Core (Rust): a write-number check against the platform before each commit (a required `Platform` method; `TestPlatform` only with the `test-platform` feature), upsert and bulk writes, local-only collections, several open databases and deleting a database, `storageFull`, storage format 2 with an upgrade from format 1, JSON Lines export and import, a fix hint on every error, a log callback.
-- Core (Rust): data migrations, translating writes made under older schema versions when they are read, with built-in and custom steps, progress, failure reports and retry.
-- JavaScript package `cairndb` for browsers (wasm in a Worker, OPFS storage, one leader tab) and Node, with typed records from schemas, live queries, conflicts, custom merge rules, typed errors and a testing helper with in-process sync. Browser tests in Chromium, Firefox and WebKit.
-- JavaScript: upsert and bulk writes, local-only collections, deleting a database, JSON Lines export and import, a log option, data migrations with custom step functions, and events (`db.on`) for migration progress and failures, quarantine, rule failures and slow queries.
-- React: `@cairndb/react` with typed hooks for live queries, records, counts and conflicts, Suspense and server rendering, and an example to-do app.
-- Benchmarks comparing CairnDB with plain SQLite, measuring known slow spots as data grows, and size on disk, with a script comparing two commits and an on-demand CI workflow.
-- Faster core: an index on the change log by transaction (storage format 2), less work per write, and received transactions taken in within one SQLite transaction. Applying 10,000 received transactions went from about 9 s to 1.6 s; listing transactions for another device no longer slows down with the square of the log.
-- JavaScript: `transaction()` gives typed results when its body returns the writes it made; `add`, `setAdd`, `setRemove` and `resolve` accept only fields of the right kind, and `upsert` requires the primary key. **Breaking for TypeScript code** that passed other fields or called `upsert` without a key.
-- Faster local edits: updating a record changes its stored row in place instead of computing it from its whole history, so the cost no longer grows with the record's past writes (52 µs at 5,000 writes, from 6.9 ms).
-- CI builds the core for the web (wasm32) on every runner.
-- Tooling: Rust and JavaScript workspaces, `scripts/check.sh` running every check, CI on Linux, macOS and Windows, Renovate.
-- README quickstart for the alpha, with React hooks, run as written in Node and in Chromium, Firefox and WebKit by `scripts/check.sh`; a browser test of the to-do example app.
-- An errors page (`site/errors.md`) with a section for every error, which errors link to (`errors#invalid-value`).
-- The npm packages are ready to publish: their license files, source maps with their sources, and an exact `cairndb` version for `@cairndb/react`.
+**Local database**
 
+- Collections with typed schemas: strings, numbers, integers, booleans, dates, bytes, nested objects, lists, counters and sets. TypeScript takes the record types from the schema.
+- Queries with conditions, sorting, paging, counting and indexes, and live queries that update after each change.
+- Transactions that are stored whole or not at all, bulk writes and upsert.
+- Merge rules per field for changes made at the same time: keep both values until the app chooses (the default), last change wins, counter, set, or your own function.
+- A history of each record, with values you can restore.
+- Schema versions and data migrations, which let devices on different versions of your app work together.
+- Export and import as JSON Lines, local-only collections, several databases at once, events, logs, and errors that each carry a hint and a section on the [errors page](site/errors.md).
+- In browsers, storage in the origin private file system, in a Worker, shared by the tabs of a site. In Node 22.18 or later, a file or memory, in the app's thread or a worker thread.
+- `cairndb/testing`, which syncs databases in one process, for tests.
+
+**React**
+
+- Hooks for live queries, single records, counts and conflicts, typed by the database, with Suspense and server rendering. React 19.
+
+**Encryption at rest** (`cairndb/encryption`)
+
+- The database file, encrypted page by page. It opens with a key, a passphrase, a challenge (such as a passkey's PRF output) or your own key store, through a key file kept beside the database.
+- Encrypt or decrypt an existing database, or change its secret.
+
+**Sync** (`cairndb/sync`)
+
+- Sync between the devices of one person through a relay. Changes are encrypted and signed on the device; the relay cannot read them, but sees metadata such as the number of devices, sizes and times.
+- Pairing a new device with a scanned or a typed code, removing a device, and resetting the device list with the recovery words from a device that still has the database.
+- Sync status as data for your app.
+
+**Attachments** (`cairndb/attachments`)
+
+- Files kept with records, stored in pieces and read as streams. They sync through the relay, encrypted, when a read asks for them or ahead.
+
+**Relay**
+
+- `cairndb-relay`, a program that keeps its data in one SQLite file, with a Dockerfile, quotas, limits per address and an [operator guide](site/docs/relay.md).
+
+**Documentation**
+
+- Guides, reference and a [specification](spec/) with test cases for other implementations.
