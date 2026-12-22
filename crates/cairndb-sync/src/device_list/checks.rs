@@ -69,7 +69,8 @@ pub(crate) struct Checked {
 
 /// Checks `entry` (whose form [`check_form`] passed), of the database `sync_id` whose identity
 /// is `identity`, whose hash is `hash` and whose parents are all held: the keys it carries
-/// (encryption.md section 7), the signature under its signer's keys, and the identity's grant.
+/// (encryption.md section 7), the signature under its signer's keys (unless `verify` is false,
+/// for an entry checked before), and the identity's grant.
 /// `keys` gives the keys of a device or of the identity once a held entry carries them; the
 /// caller then checks that one of the entry's ancestors adds a device signer (6.2 step 3).
 pub(crate) fn check<'a>(
@@ -77,6 +78,7 @@ pub(crate) fn check<'a>(
     hash: Hash,
     sync_id: &SyncId,
     identity: &Fingerprint,
+    verify: bool,
     keys: impl Fn(&Fingerprint) -> Option<&'a PublicKeys>,
 ) -> Result<Checked, Refused> {
     let body = entry.body();
@@ -158,8 +160,13 @@ pub(crate) fn check<'a>(
         (false, Signer::Identity) => keys(identity).ok_or(no_keys)?,
         (false, Signer::Device(device)) => keys(&device).ok_or(no_keys)?,
     };
-    entry.verify(signer_keys)?;
-    let identity_grant_passes = identity_grant_passes(body, signer_keys, sync_id, identity);
+    if verify {
+        entry.verify(signer_keys)?;
+    }
+    // An entry whose identity's grant fails is refused and never stored (`Graph`), so a stored
+    // one's passed, like its signature.
+    let identity_grant_passes =
+        !verify || identity_grant_passes(body, signer_keys, sync_id, identity);
 
     let node = Node {
         hash,

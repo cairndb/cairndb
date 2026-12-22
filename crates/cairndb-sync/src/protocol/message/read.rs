@@ -19,6 +19,9 @@ pub const MAX_APPEND_ENTRIES: usize = 64;
 pub const MAX_APPEND_GRANTS: usize = 256;
 /// The most heads, and the most hashes in `want`, in one `fetchEntries` (section 14).
 pub const MAX_FETCH_HASHES: usize = 64;
+/// The most hashes in `have` of one `fetchGrants`, and the most grants a relay keeps for one
+/// recipient in a database (section 14): a device can name every grant to it.
+pub const MAX_GRANT_HASHES: usize = 16_384;
 /// The most batches in one `putBatches` (section 14).
 pub const MAX_PUT_BATCHES: usize = 256;
 /// The largest `maxBytes` of `fetchBatches`: 4 MiB (section 14).
@@ -289,6 +292,7 @@ fn check_limits(body: &Body) -> Result<(), Error> {
         Body::FetchEntries { heads, want, .. } => {
             too_many(heads.len(), MAX_FETCH_HASHES) || too_many(want.len(), MAX_FETCH_HASHES)
         }
+        Body::FetchGrants { have, .. } => too_many(have.len(), MAX_GRANT_HASHES),
         Body::Entries { entries, .. } => too_large(entries, MAX_ENTRY_BYTES),
         Body::PutBatches { batches, .. } => {
             too_many(batches.len(), MAX_PUT_BATCHES) || too_large(batches, MAX_SEALED_BATCH_BYTES)

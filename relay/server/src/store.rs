@@ -8,9 +8,11 @@
 //! `putSnapshot`'s check that the blob is stored (4.1). After a store error it calls
 //! [`RelayStore::rollback`] and answers `internal`.
 //!
-//! Exactly one [`Relay`](crate::Relay) owns a store: the relay keeps each database's device list
-//! in memory, rebuilt from the store, and assumes no one else writes it. A store's transactions
-//! must be serialisable.
+//! Exactly one [`Relay`](crate::Relay) owns a store, and only it may write the store: the relay
+//! keeps each database's device list in memory, rebuilt from the store without checking the
+//! entries' signatures again (they were checked when the relay stored them), so an entry
+//! written by anyone else would be taken as checked. A store's transactions must be
+//! serialisable.
 
 use std::collections::BTreeMap;
 
@@ -175,19 +177,46 @@ pub trait RelayStore {
     /// The store's error.
     fn put_entry(&mut self, sync_id: &SyncId, entry: StoredEntry) -> Result<(), Self::Error>;
 
-    /// The grants of the database whose recipient is `recipient`, in the order stored.
+    /// The SHA-256 of each grant of the database whose recipient is `recipient`, in the order
+    /// stored.
     ///
     /// # Errors
     ///
     /// The store's error.
-    fn grants(
+    fn grant_hashes(
         &self,
         sync_id: &SyncId,
         recipient: &Fingerprint,
-    ) -> Result<Vec<Vec<u8>>, Self::Error>;
+    ) -> Result<Vec<Hash>, Self::Error>;
 
-    /// Stores a grant to `recipient`, unless the same bytes are stored. Returns whether it was
-    /// new.
+    /// How many grants of the database have `recipient` as their recipient.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn grant_count(&self, sync_id: &SyncId, recipient: &Fingerprint) -> Result<u64, Self::Error>;
+
+    /// How many grants of the database to `recipient` hold the key of `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn grant_count_in_epoch(
+        &self,
+        sync_id: &SyncId,
+        recipient: &Fingerprint,
+        epoch: u32,
+    ) -> Result<u64, Self::Error>;
+
+    /// The grant of the database whose SHA-256 is `hash`, if it is stored.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn grant(&self, sync_id: &SyncId, hash: &Hash) -> Result<Option<Vec<u8>>, Self::Error>;
+
+    /// Stores a grant of the key of `epoch` to `recipient`, unless the same bytes are stored.
+    /// Returns whether it was new.
     ///
     /// # Errors
     ///
@@ -196,6 +225,7 @@ pub trait RelayStore {
         &mut self,
         sync_id: &SyncId,
         recipient: &Fingerprint,
+        epoch: u32,
         grant: &[u8],
     ) -> Result<bool, Self::Error>;
 

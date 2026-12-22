@@ -7,7 +7,7 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use serde_json::Value;
 
-use super::{Body, Message};
+use super::{Body, MAX_GRANT_HASHES, Message};
 use crate::cbor::Item;
 use crate::error::Error;
 use crate::testing::hex;
@@ -166,6 +166,22 @@ fn other_refusals() {
     assert!(Message::decode(&report(64 << 10)).is_ok());
     assert_eq!(
         Message::decode(&report((64 << 10) + 1)),
+        Err(Error::TooLarge)
+    );
+    let have = |count: usize| {
+        let have = (0..count)
+            .map(|n| {
+                let mut hash = [0; 32];
+                hash[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                hash
+            })
+            .collect();
+        let sync_id = [7; 16];
+        Message::new(1, Body::FetchGrants { sync_id, have }).encode()
+    };
+    assert!(Message::decode(&have(MAX_GRANT_HASHES)).is_ok());
+    assert_eq!(
+        Message::decode(&have(MAX_GRANT_HASHES + 1)),
         Err(Error::TooLarge)
     );
     // A message over 6 MiB is refused before it is read.

@@ -185,7 +185,10 @@ impl RelayStore for Store {
         fn databases_of(&self, identity: &Fingerprint) -> Vec<SyncId>;
         fn admitted(&self, admission: &Hash) -> u64;
         fn entries(&self, sync_id: &SyncId) -> Vec<StoredEntry>;
-        fn grants(&self, sync_id: &SyncId, recipient: &Fingerprint) -> Vec<Vec<u8>>;
+        fn grant_hashes(&self, sync_id: &SyncId, recipient: &Fingerprint) -> Vec<Hash>;
+        fn grant_count(&self, sync_id: &SyncId, recipient: &Fingerprint) -> u64;
+        fn grant_count_in_epoch(&self, sync_id: &SyncId, recipient: &Fingerprint, epoch: u32) -> u64;
+        fn grant(&self, sync_id: &SyncId, hash: &Hash) -> Option<Vec<u8>>;
         fn batch(&self, sync_id: &SyncId, device_id: &DeviceId, number: u64) -> Option<Vec<u8>>;
         fn batches_from(&self, sync_id: &SyncId, device_id: &DeviceId, from: u64, count: usize) -> Vec<Vec<u8>>;
         fn batch_heads(&self, sync_id: &SyncId) -> BTreeMap<DeviceId, u64>;
@@ -210,7 +213,7 @@ impl RelayStore for Store {
         fn commit(&mut self) -> ();
         fn put_database(&mut self, record: DatabaseRecord) -> ();
         fn put_entry(&mut self, sync_id: &SyncId, entry: StoredEntry) -> ();
-        fn put_grant(&mut self, sync_id: &SyncId, recipient: &Fingerprint, grant: &[u8]) -> bool;
+        fn put_grant(&mut self, sync_id: &SyncId, recipient: &Fingerprint, epoch: u32, grant: &[u8]) -> bool;
         fn put_batch(&mut self, sync_id: &SyncId, device_id: &DeviceId, number: u64, batch: &[u8]) -> ();
         fn put_report(&mut self, sync_id: &SyncId, device: &Fingerprint, sequence: u64, report: &[u8]) -> ();
         fn set_snapshot(&mut self, sync_id: &SyncId, header: Option<&[u8]>, now: u64) -> ();

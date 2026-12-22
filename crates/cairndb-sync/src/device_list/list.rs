@@ -314,6 +314,30 @@ impl DeviceList {
     /// another database, not authorised, or built on an entry that was refused. Entries kept
     /// aside that were built on a refused entry are refused with it, and not reported one by one.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Receipt, Error> {
+        self.take_in(bytes, Signature::Check)
+    }
+
+    /// For the relay only, never on a device, whose storage others may change: takes in an
+    /// entry that this list's owner took in with [`DeviceList::receive`] before and kept in
+    /// storage that only it writes, as the relay rebuilds a list from its store. Every check of
+    /// [`DeviceList::receive`] runs but the entry's own signature and, in an entry that starts an
+    /// epoch, the identity's grant: both passed then, or the entry would have been refused and
+    /// not kept, and would pass again. A signature costs far more than the rest, and a relay
+    /// rebuilds a list each time its cache dropped it. An entry from anywhere else goes through
+    /// [`DeviceList::receive`]. Only with the feature `relay-store`, which only the relay
+    /// enables: a device build cannot reach it.
+    ///
+    /// # Errors
+    ///
+    /// As [`DeviceList::receive`], but never [`Error::BadSignature`] for the entry's own
+    /// signature.
+    #[cfg(feature = "relay-store")]
+    #[doc(hidden)]
+    pub fn receive_unverified_from_own_store(&mut self, bytes: &[u8]) -> Result<Receipt, Error> {
+        self.take_in(bytes, Signature::Checked)
+    }
+
+    fn take_in(&mut self, bytes: &[u8], signature: Signature) -> Result<Receipt, Error> {
         let entry = Entry::decode(bytes)?;
         if entry.body().sync_id != self.sync_id {
             return Err(Error::InvalidEntry);
@@ -339,7 +363,7 @@ impl DeviceList {
             }
             return Ok(receipt);
         } else {
-            self.check_and_keep(&entry, hash)
+            self.check_and_keep(&entry, hash, signature)
         };
         match result {
             Ok(()) => {
@@ -458,7 +482,7 @@ impl DeviceList {
         let result = if self.has_refused_parent(entry) {
             Err(Refused::from(Error::InvalidEntry))
         } else {
-            self.check_and_keep(entry, hash)
+            self.check_and_keep(entry, hash, Signature::Check)
         };
         match result {
             Ok(()) => {
@@ -483,10 +507,21 @@ impl DeviceList {
     /// a held entry adds but none of the entry's ancestors does, is refused as any bad
     /// signature is: for this copy only, and entries waiting on it stay aside until they expire
     /// (6.2), though no copy of it could pass.
-    fn check_and_keep(&mut self, entry: &Entry, hash: Hash) -> Result<(), Refused> {
-        let checked = check(entry, hash, &self.sync_id, &self.identity, |fingerprint| {
-            self.keys.get(fingerprint)
-        })?;
+    fn check_and_keep(
+        &mut self,
+        entry: &Entry,
+        hash: Hash,
+        signature: Signature,
+    ) -> Result<(), Refused> {
+        let verify = signature == Signature::Check;
+        let checked = check(
+            entry,
+            hash,
+            &self.sync_id,
+            &self.identity,
+            verify,
+            |fingerprint| self.keys.get(fingerprint),
+        )?;
         let before = self.graph.before(&entry.body().parents);
         if let Signer::Device(signer) = checked.node.signer
             && !matches!(checked.node.action, Action::Create { .. })
@@ -516,6 +551,17 @@ impl DeviceList {
         self.entries.insert(hash, entry.clone());
         Ok(())
     }
+}
+
+/// Whether an entry's own signature is checked as it is taken in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Signature {
+    /// Checked: the entry comes from outside.
+    Check,
+    /// Not checked again: the list's owner checked it before and kept it
+    /// (`DeviceList::receive_unverified_from_own_store`, feature `relay-store`).
+    #[cfg_attr(not(feature = "relay-store"), allow(dead_code))]
+    Checked,
 }
 
 #[cfg(test)]

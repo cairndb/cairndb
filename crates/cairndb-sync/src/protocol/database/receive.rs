@@ -20,9 +20,9 @@ use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, QuarantineReason};
 use crate::protocol::status::Notice;
 
-/// The most grants remembered as read, so the `have` of `fetchGrants` stays small: only grants
-/// to this device are remembered, a few per epoch.
-const MAX_GRANTS_SEEN: usize = 16_384;
+/// The most grants remembered as read, so the `have` of `fetchGrants` stays within its limit:
+/// only grants to this device are remembered, a few per epoch.
+const MAX_GRANTS_SEEN: usize = crate::protocol::MAX_GRANT_HASHES;
 
 /// The most batches kept waiting under one device id and number: a second one may show that
 /// the id's keys signed two batches there (6.6), more only fill memory.

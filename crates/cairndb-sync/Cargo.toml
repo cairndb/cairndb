@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# For the relay only: it reads a device list back from its own store without checking each
+# entry's signature again. A device never enables it.
+relay-store = []
+
 [dependencies]
 cairndb-crypto.workspace = true
 sha2.workspace = true

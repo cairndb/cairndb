@@ -3,9 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 
+use crate::relay::sha256;
 use crate::store::{
     BlobInfo, BlobMark, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry,
     StoredSnapshot,
@@ -27,11 +29,22 @@ pub struct MemoryStore {
 /// A mailbox's first put and its slots' bodies.
 type Mailbox = (u64, BTreeMap<u64, Vec<u8>>);
 
+/// A grant as kept: when it was stored, its recipient, the epoch whose key it holds, and its
+/// bytes, shared so that a transaction's copy of the store does not copy them.
+#[derive(Clone, Debug)]
+struct StoredGrant {
+    order: u64,
+    recipient: Fingerprint,
+    epoch: u32,
+    bytes: Arc<[u8]>,
+}
+
 #[derive(Clone, Debug)]
 struct Database {
     record: DatabaseRecord,
     entries: Vec<StoredEntry>,
-    grants: Vec<(Fingerprint, Vec<u8>)>,
+    /// Each grant by its SHA-256.
+    grants: BTreeMap<Hash, StoredGrant>,
     batches: BTreeMap<(DeviceId, u64), Vec<u8>>,
     deleted: BTreeMap<DeviceId, u64>,
     reports: BTreeMap<Fingerprint, (u64, Vec<u8>)>,
@@ -110,7 +123,7 @@ impl RelayStore for MemoryStore {
             Database {
                 record,
                 entries: Vec::new(),
-                grants: Vec::new(),
+                grants: BTreeMap::new(),
                 batches: BTreeMap::new(),
                 deleted: BTreeMap::new(),
                 reports: BTreeMap::new(),
@@ -136,34 +149,76 @@ impl RelayStore for MemoryStore {
         Ok(())
     }
 
-    fn grants(
+    fn grant_hashes(
         &self,
         sync_id: &SyncId,
         recipient: &Fingerprint,
-    ) -> Result<Vec<Vec<u8>>, Infallible> {
+    ) -> Result<Vec<Hash>, Infallible> {
+        let Some(db) = self.db(sync_id) else {
+            return Ok(Vec::new());
+        };
+        let mut held: Vec<(u64, Hash)> = db
+            .grants
+            .iter()
+            .filter(|(_, grant)| grant.recipient == *recipient)
+            .map(|(hash, grant)| (grant.order, *hash))
+            .collect();
+        held.sort_unstable();
+        Ok(held.into_iter().map(|(_, hash)| hash).collect())
+    }
+
+    fn grant_count(&self, sync_id: &SyncId, recipient: &Fingerprint) -> Result<u64, Infallible> {
+        Ok(self.db(sync_id).map_or(0, |db| {
+            db.grants
+                .values()
+                .filter(|grant| grant.recipient == *recipient)
+                .count() as u64
+        }))
+    }
+
+    fn grant_count_in_epoch(
+        &self,
+        sync_id: &SyncId,
+        recipient: &Fingerprint,
+        epoch: u32,
+    ) -> Result<u64, Infallible> {
+        Ok(self.db(sync_id).map_or(0, |db| {
+            db.grants
+                .values()
+                .filter(|grant| grant.recipient == *recipient && grant.epoch == epoch)
+                .count() as u64
+        }))
+    }
+
+    fn grant(&self, sync_id: &SyncId, hash: &Hash) -> Result<Option<Vec<u8>>, Infallible> {
         Ok(self
             .db(sync_id)
-            .map(|db| {
-                db.grants
-                    .iter()
-                    .filter(|(to, _)| to == recipient)
-                    .map(|(_, grant)| grant.clone())
-                    .collect()
-            })
-            .unwrap_or_default())
+            .and_then(|db| db.grants.get(hash))
+            .map(|grant| grant.bytes.to_vec()))
     }
 
     fn put_grant(
         &mut self,
         sync_id: &SyncId,
         recipient: &Fingerprint,
+        epoch: u32,
         grant: &[u8],
     ) -> Result<bool, Infallible> {
         let db = self.db_mut(sync_id);
-        if db.grants.iter().any(|(_, held)| held == grant) {
+        let order = db.grants.len() as u64;
+        let hash = sha256(grant);
+        if db.grants.contains_key(&hash) {
             return Ok(false);
         }
-        db.grants.push((*recipient, grant.to_vec()));
+        db.grants.insert(
+            hash,
+            StoredGrant {
+                order,
+                recipient: *recipient,
+                epoch,
+                bytes: Arc::from(grant),
+            },
+        );
         Ok(true)
     }
 
@@ -284,7 +339,7 @@ impl RelayStore for MemoryStore {
             let headers: usize = db.snapshots.iter().map(|s| s.header.len()).sum();
             // A blob counts at its full size from its first part, so parts cannot pass the quota.
             let blobs: u64 = db.blobs.values().map(|(info, _)| info.size).sum();
-            let grants: usize = db.grants.iter().map(|(_, g)| g.len()).sum();
+            let grants: usize = db.grants.values().map(|g| g.bytes.len()).sum();
             (batches + reports + headers + grants) as u64 + blobs
         }))
     }

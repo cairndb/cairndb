@@ -28,6 +28,18 @@ pub(crate) const MAX_REPLY_OBJECTS: usize = 4 << 20;
 /// How long the batches a removed device stored above its cut-off are kept after the cut-off
 /// was last set or moved (6.7): a reset may yet restate it.
 pub(crate) const BEYOND_CUTOFF_KEPT: u64 = 90 * DAY;
+/// The most snapshot headers the relay keeps for one database: the current one and those it
+/// replaced, until the grace period deletes them or a new one takes the oldest's place
+/// (section 14).
+pub(crate) const MAX_KEPT_SNAPSHOTS: usize = 64;
+/// The most grants the relay keeps to one recipient of one epoch's key (10.3), within the
+/// 16,384 it keeps to the recipient: a current device that fills them blocks grants of that
+/// epoch only, and the epoch its removal starts has room again. One that also starts and fills
+/// 256 epochs reaches the 16,384, which outlasts its removal (threat-model.md 5.3).
+pub(crate) const MAX_GRANTS_PER_EPOCH: u64 = 64;
+/// The most hashes in a snapshot header's `heads` that name no entry the relay holds: entries
+/// its signer made and has not sent yet (8.4).
+pub(crate) const MAX_UNKNOWN_HEADS: usize = 16;
 /// How far past the last deletion pass the clock may be before the next pass takes it for a
 /// clock set wrong and is held back: a day, in milliseconds.
 pub(crate) const CLOCK_JUMP: u64 = DAY;

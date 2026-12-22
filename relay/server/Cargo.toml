@@ -10,7 +10,7 @@ publish.workspace = true
 
 [dependencies]
 cairndb-crypto.workspace = true
-cairndb-sync.workspace = true
+cairndb-sync = { workspace = true, features = ["relay-store"] }
 sha2.workspace = true
 
 [dev-dependencies]

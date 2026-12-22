@@ -37,9 +37,9 @@ pub(crate) struct SqliteStore {
 const APPLICATION_ID: i64 = 0x4344_4252;
 /// The store's format, in `user_version`. A later format comes with its upgrade from this one.
 /// Formats 1 (before each blob kept its hash state) and 2 (before the deletion pass kept its
-/// times) were never released, and are refused; format 3 (before blobs kept their marks) is
-/// upgraded at open.
-const FORMAT: i64 = 4;
+/// times) were never released, and are refused; formats 3 (before blobs kept their marks) and
+/// 4 (before grants were found by recipient and kept their epoch) are upgraded at open.
+const FORMAT: i64 = 5;
 
 /// What format 3 lacks.
 const MARKS: &str = "
@@ -51,6 +51,41 @@ CREATE TABLE IF NOT EXISTS blob_marks (
     PRIMARY KEY (sync_id, address, device)
 ) WITHOUT ROWID;
 ";
+
+/// What format 4's grants lack: the epoch whose key each holds, filled from its bytes by
+/// [`fill_grant_epochs`].
+const GRANT_EPOCHS: &str = "
+ALTER TABLE grants ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
+";
+
+/// What format 4 lacks: a recipient's grants, and their hashes, are read from the index alone,
+/// and so are the counts of a recipient's grants of one epoch.
+const GRANTS_BY_RECIPIENT: &str = "
+CREATE INDEX IF NOT EXISTS grants_by_recipient ON grants (sync_id, recipient, seq, hash);
+CREATE INDEX IF NOT EXISTS grants_by_epoch ON grants (sync_id, recipient, epoch);
+";
+
+/// Sets the epoch of each grant stored before grants kept it, from its bytes (encryption.md 8.2):
+/// after the kind, the suite and the sync id, bytes 20 to 23 counted from 1, big-endian. Only
+/// those four are read of each grant, since all the grants together may not fit in memory.
+fn fill_grant_epochs(db: &Connection) -> rusqlite::Result<()> {
+    let mut rows = db.prepare("SELECT sync_id, seq, substr(bytes, 20, 4) FROM grants")?;
+    let grants = rows
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut update = db.prepare("UPDATE grants SET epoch = ?3 WHERE sync_id = ?1 AND seq = ?2")?;
+    for (sync_id, seq, bytes) in grants {
+        let epoch = <[u8; 4]>::try_from(bytes).map_or(0, u32::from_be_bytes);
+        update.execute(params![sync_id, seq, epoch])?;
+    }
+    Ok(())
+}
 
 /// The tables. Ids, fingerprints and hashes are blobs of their bytes; times are milliseconds
 /// since the Unix epoch.
@@ -79,6 +114,7 @@ CREATE TABLE IF NOT EXISTS grants (
     recipient BLOB NOT NULL,
     hash BLOB NOT NULL,
     bytes BLOB NOT NULL,
+    epoch INTEGER NOT NULL,
     PRIMARY KEY (sync_id, seq),
     UNIQUE (sync_id, hash)
 );
@@ -205,12 +241,16 @@ impl SqliteStore {
         if application == 0 && version == 0 && tables == 0 {
             db.execute_batch(SCHEMA)?;
             db.execute_batch(MARKS)?;
+            db.execute_batch(GRANTS_BY_RECIPIENT)?;
             db.pragma_update(None, "application_id", APPLICATION_ID)?;
             db.pragma_update(None, "user_version", FORMAT)?;
             return Ok(());
         }
-        if application == APPLICATION_ID && version == 3 {
+        if application == APPLICATION_ID && (version == 3 || version == 4) {
             db.execute_batch(MARKS)?;
+            db.execute_batch(GRANT_EPOCHS)?;
+            fill_grant_epochs(db)?;
+            db.execute_batch(GRANTS_BY_RECIPIENT)?;
             db.pragma_update(None, "user_version", FORMAT)?;
             return Ok(());
         }
@@ -325,28 +365,59 @@ impl RelayStore for SqliteStore {
         Ok(())
     }
 
-    fn grants(&self, sync_id: &SyncId, recipient: &Fingerprint) -> rusqlite::Result<Vec<Vec<u8>>> {
+    fn grant_hashes(
+        &self,
+        sync_id: &SyncId,
+        recipient: &Fingerprint,
+    ) -> rusqlite::Result<Vec<Hash>> {
         let mut query = self.db.prepare_cached(
-            "SELECT bytes FROM grants WHERE sync_id = ?1 AND recipient = ?2 ORDER BY seq",
+            "SELECT hash FROM grants WHERE sync_id = ?1 AND recipient = ?2 ORDER BY seq",
         )?;
         let rows = query.query_map(params![sync_id, recipient], |row| row.get(0))?;
         rows.collect()
+    }
+
+    fn grant_count(&self, sync_id: &SyncId, recipient: &Fingerprint) -> rusqlite::Result<u64> {
+        self.db
+            .prepare_cached("SELECT COUNT(*) FROM grants WHERE sync_id = ?1 AND recipient = ?2")?
+            .query_row(params![sync_id, recipient], |row| row.get(0))
+    }
+
+    fn grant_count_in_epoch(
+        &self,
+        sync_id: &SyncId,
+        recipient: &Fingerprint,
+        epoch: u32,
+    ) -> rusqlite::Result<u64> {
+        self.db
+            .prepare_cached(
+                "SELECT COUNT(*) FROM grants WHERE sync_id = ?1 AND recipient = ?2 AND epoch = ?3",
+            )?
+            .query_row(params![sync_id, recipient, epoch], |row| row.get(0))
+    }
+
+    fn grant(&self, sync_id: &SyncId, hash: &Hash) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.db
+            .prepare_cached("SELECT bytes FROM grants WHERE sync_id = ?1 AND hash = ?2")?
+            .query_row(params![sync_id, hash], |row| row.get(0))
+            .optional()
     }
 
     fn put_grant(
         &mut self,
         sync_id: &SyncId,
         recipient: &Fingerprint,
+        epoch: u32,
         grant: &[u8],
     ) -> rusqlite::Result<bool> {
         let hash: Hash = Sha256::digest(grant).into();
         let added = self
             .db
             .prepare_cached(
-                "INSERT OR IGNORE INTO grants (sync_id, seq, recipient, hash, bytes)
-                 SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4 FROM grants WHERE sync_id = ?1",
+                "INSERT OR IGNORE INTO grants (sync_id, seq, recipient, hash, bytes, epoch)
+                 SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4, ?5 FROM grants WHERE sync_id = ?1",
             )?
-            .execute(params![sync_id, recipient, hash, grant])?;
+            .execute(params![sync_id, recipient, hash, grant, epoch])?;
         Ok(added == 1)
     }
 
@@ -969,9 +1040,25 @@ mod tests {
         }
         let entries = store.entries(&SYNC_ID).unwrap();
         assert_eq!(entries[1].bytes, b"e2");
-        assert!(store.put_grant(&SYNC_ID, &[7; 32], b"g").unwrap());
-        assert!(!store.put_grant(&SYNC_ID, &[8; 32], b"g").unwrap());
-        assert_eq!(store.grants(&SYNC_ID, &[7; 32]).unwrap(), [b"g".to_vec()]);
+        assert!(store.put_grant(&SYNC_ID, &[7; 32], 2, b"g").unwrap());
+        assert!(!store.put_grant(&SYNC_ID, &[8; 32], 2, b"g").unwrap());
+        let hash: Hash = Sha256::digest(b"g").into();
+        assert_eq!(store.grant_hashes(&SYNC_ID, &[7; 32]).unwrap(), [hash]);
+        assert_eq!(
+            store.grant_hashes(&SYNC_ID, &[8; 32]).unwrap(),
+            Vec::<Hash>::new()
+        );
+        assert_eq!(store.grant_count(&SYNC_ID, &[7; 32]).unwrap(), 1);
+        assert_eq!(
+            store.grant_count_in_epoch(&SYNC_ID, &[7; 32], 2).unwrap(),
+            1
+        );
+        assert_eq!(
+            store.grant_count_in_epoch(&SYNC_ID, &[7; 32], 1).unwrap(),
+            0
+        );
+        assert_eq!(store.grant(&SYNC_ID, &hash).unwrap(), Some(b"g".to_vec()));
+        assert_eq!(store.grant(&SYNC_ID, &[0; 32]).unwrap(), None);
         for number in 1..=3 {
             store.put_batch(&SYNC_ID, &[4; 16], number, b"bb").unwrap();
         }
@@ -1039,29 +1126,72 @@ mod tests {
     }
 
     #[test]
-    fn a_format_3_store_gains_the_marks_at_open() {
+    fn older_formats_gain_what_they_lack_at_open() {
         let dir = std::env::temp_dir().join(format!("cairndb-relay-f3-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("format3.sqlite3");
-        drop(SqliteStore::open(&path).unwrap());
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch("DROP TABLE blob_marks").unwrap();
-        old.pragma_update(None, "user_version", 3).unwrap();
-        drop(old);
-        let mut store = SqliteStore::open(&path).unwrap();
-        let mark = BlobMark {
-            address: [5; 32],
-            device: [1; 32],
-            at: 1,
-        };
-        store.mark_blob(&SYNC_ID, mark).unwrap();
-        assert_eq!(store.blob_marks(&SYNC_ID).unwrap(), [mark]);
-        drop(store);
-        let version: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
+        for format in [3, 4] {
+            let path = dir.join(format!("format{format}.sqlite3"));
+            drop(SqliteStore::open(&path).unwrap());
+            let old = Connection::open(&path).unwrap();
+            // The grants table as format 4 kept it, without epochs, holding one grant of
+            // epoch 3.
+            old.execute_batch(
+                "DROP TABLE grants;
+                 CREATE TABLE grants (
+                     sync_id BLOB NOT NULL,
+                     seq INTEGER NOT NULL,
+                     recipient BLOB NOT NULL,
+                     hash BLOB NOT NULL,
+                     bytes BLOB NOT NULL,
+                     PRIMARY KEY (sync_id, seq),
+                     UNIQUE (sync_id, hash)
+                 );",
+            )
             .unwrap();
-        assert_eq!(version, FORMAT);
+            let mut grant = vec![0; 100];
+            grant[19..23].copy_from_slice(&3_u32.to_be_bytes());
+            old.execute(
+                "INSERT INTO grants VALUES (?1, 1, ?2, ?3, ?4)",
+                params![SYNC_ID, [7_u8; 32], [9_u8; 32], grant],
+            )
+            .unwrap();
+            if format == 3 {
+                old.execute_batch("DROP TABLE blob_marks").unwrap();
+            }
+            old.pragma_update(None, "user_version", format).unwrap();
+            drop(old);
+            let mut store = SqliteStore::open(&path).unwrap();
+            let mark = BlobMark {
+                address: [5; 32],
+                device: [1; 32],
+                at: 1,
+            };
+            store.mark_blob(&SYNC_ID, mark).unwrap();
+            assert_eq!(store.blob_marks(&SYNC_ID).unwrap(), [mark]);
+            assert_eq!(
+                store.grant_count_in_epoch(&SYNC_ID, &[7; 32], 3).unwrap(),
+                1
+            );
+            assert_eq!(
+                store.grant_count_in_epoch(&SYNC_ID, &[7; 32], 0).unwrap(),
+                0
+            );
+            drop(store);
+            let file = Connection::open(&path).unwrap();
+            let version: i64 = file
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, FORMAT, "format {format}");
+            let indexes: i64 = file
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema
+                     WHERE name IN ('grants_by_recipient', 'grants_by_epoch')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(indexes, 2, "format {format}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -8,12 +8,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use cairndb_crypto::GrantHeader;
 use cairndb_sync::Error;
 use cairndb_sync::device_list::{DeviceId, DeviceList, Entry, Fingerprint, Hash, Kind, SyncId};
-use cairndb_sync::protocol::{Body, ErrorCode, Outcome, Value};
+use cairndb_sync::protocol::{Body, ErrorCode, MAX_GRANT_HASHES, Outcome, Value};
 
 use crate::access::{Access, AdmissionRequest, Admit};
 use crate::relay::{Answer, ConnectionId, Refusal, Relay, internal, sha256};
-use crate::settings::{BEYOND_CUTOFF_KEPT, DAY, MAX_REPLY_OBJECTS};
+use crate::settings::{BEYOND_CUTOFF_KEPT, DAY, MAX_GRANTS_PER_EPOCH, MAX_REPLY_OBJECTS};
 use crate::store::{DatabaseRecord, RelayStore, StoredEntry};
+
+/// The grants of an `appendEntries`'s recipients, read once per request: to each recipient,
+/// and to each recipient of each epoch's key.
+#[derive(Default)]
+struct Held {
+    total: BTreeMap<Fingerprint, u64>,
+    in_epoch: BTreeMap<(Fingerprint, u32), u64>,
+}
 
 /// What the relay reads of a database's device list, built from the store's entries.
 pub(crate) struct Database {
@@ -54,11 +62,13 @@ impl Database {
             read_at: 0,
         };
         for entry in entries {
-            // Entries were checked when stored; one that no longer passes is left out.
+            // Entries were checked when stored, so their signatures are not checked again: a
+            // list dropped from the cache costs little to read back. One that no longer passes
+            // the other checks is left out.
             if let Ok(decoded) = Entry::decode(&entry.bytes)
                 && db
                     .list
-                    .receive(&entry.bytes)
+                    .receive_unverified_from_own_store(&entry.bytes)
                     .is_ok_and(|r| !r.kept.is_empty())
             {
                 db.keep(&decoded, entry.bytes, entry.stored);
@@ -171,9 +181,10 @@ impl Database {
         Ok(())
     }
 
-    /// The checks of a grant sent with entries (10.3): its form and sync id, its epoch's entry,
-    /// and its maker. Returns its recipient.
-    fn check_grant(&self, grant: &[u8]) -> Result<Fingerprint, Refusal> {
+    /// The checks of a grant sent with entries (10.3): its form (kind, suite and length:
+    /// `malformed` otherwise, encryption.md 8.2 step 5) and sync id, its epoch's entry, and its
+    /// maker. Returns its header.
+    fn check_grant(&self, grant: &[u8]) -> Result<GrantHeader, Refusal> {
         let header = GrantHeader::read(grant).map_err(|e| match e {
             cairndb_crypto::Error::UnsupportedSuite => Refusal::with(
                 ErrorCode::UnsupportedSuite,
@@ -199,7 +210,7 @@ impl Database {
         if !known(&header.maker) || !known(&header.recipient) {
             return Err(ErrorCode::InvalidEntry.into());
         }
-        Ok(header.recipient)
+        Ok(header)
     }
 
     /// The list's heads (6.4 step 11), sorted.
@@ -327,7 +338,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         }
         record.admission = counted_as;
         db.record.admission = counted_as;
-        let recipients = grants
+        let headers = grants
             .iter()
             .map(|grant| db.check_grant(grant))
             .collect::<Result<Vec<_>, _>>()?;
@@ -342,9 +353,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             stored: now,
         };
         self.store.put_entry(&sync_id, stored).map_err(internal)?;
-        for (grant, recipient) in grants.iter().zip(&recipients) {
+        for (grant, header) in grants.iter().zip(&headers) {
             self.store
-                .put_grant(&sync_id, recipient, grant)
+                .put_grant(&sync_id, &header.recipient, header.epoch, grant)
                 .map_err(internal)?;
         }
         db.keep(&create, entry.to_vec(), now);
@@ -355,9 +366,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         Ok(Body::Ok)
     }
 
-    /// `appendEntries` (10.3): each entry checked as 6.2 and 6.7 say, in order, then each grant;
-    /// results in order, entries first. A device removed within the race window may send only
-    /// this request.
+    /// `appendEntries` (10.3): each entry checked as 6.2 and 6.7 say, in order, then each grant,
+    /// with the quota and the limits of grants per recipient; results in order, entries first. A
+    /// device removed within the race window may send only this request.
     pub(crate) fn append(
         &mut self,
         connection: ConnectionId,
@@ -400,42 +411,15 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             Ok(used) => used,
             Err(error) => return Answer::reply(Err(internal(error))),
         };
+        let mut held = Held::default();
         for grant in grants {
             if let Err(refusal) = &session {
                 results.push(outcome(refusal.clone()));
                 continue;
             }
-            let db = self.databases.get(&sync_id).expect("read above");
-            let recipient = match db.check_grant(grant) {
-                Ok(recipient) => recipient,
-                Err(refusal) => {
-                    results.push(outcome(refusal));
-                    continue;
-                }
-            };
-            // A grant already stored is stored again, outside the quota.
-            match self.store.grants(&sync_id, &recipient) {
-                Ok(held) if held.iter().any(|g| g == grant) => {
-                    results.push(stored(true));
-                    continue;
-                }
-                Ok(_) => {}
-                Err(error) => return Answer::reply(Err(internal(error))),
-            }
-            if self
-                .settings
-                .quota_bytes
-                .is_some_and(|quota| used + grant.len() as u64 > quota)
-            {
-                results.push(outcome(ErrorCode::QuotaExceeded.into()));
-                continue;
-            }
-            match self.store.put_grant(&sync_id, &recipient, grant) {
-                Ok(new) => {
-                    used += grant.len() as u64;
-                    results.push(stored(!new));
-                }
-                Err(error) => return Answer::reply(Err(internal(error))),
+            match self.append_grant(&sync_id, grant, &mut used, &mut held) {
+                Ok(result) => results.push(result),
+                Err(error) => return Answer::reply(Err(error)),
             }
         }
         if !removed.is_empty() && self.drop_removed_snapshot(&sync_id, now).is_err() {
@@ -501,6 +485,70 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         Ok((true, removed))
     }
 
+    /// One grant of `appendEntries`: its result, or `internal`. A grant already stored is
+    /// stored again, outside the quota and the limit per recipient (section 14). `used` is the
+    /// database's bytes, and `held` the grants of each recipient, and of each recipient and
+    /// epoch, read so far; both are kept up to date.
+    fn append_grant(
+        &mut self,
+        sync_id: &SyncId,
+        grant: &[u8],
+        used: &mut u64,
+        held: &mut Held,
+    ) -> Result<Outcome, Refusal> {
+        let db = self.databases.get(sync_id).expect("read by the caller");
+        let header = match db.check_grant(grant) {
+            Ok(header) => header,
+            Err(refusal) => return Ok(outcome(refusal)),
+        };
+        let (recipient, epoch) = (header.recipient, header.epoch);
+        if self
+            .store
+            .grant(sync_id, &sha256(grant))
+            .map_err(internal)?
+            .is_some()
+        {
+            return Ok(stored(true));
+        }
+        let total = match held.total.get(&recipient) {
+            Some(&count) => count,
+            None => self
+                .store
+                .grant_count(sync_id, &recipient)
+                .map_err(internal)?,
+        };
+        let in_epoch = match held.in_epoch.get(&(recipient, epoch)) {
+            Some(&count) => count,
+            None => self
+                .store
+                .grant_count_in_epoch(sync_id, &recipient, epoch)
+                .map_err(internal)?,
+        };
+        held.total.insert(recipient, total);
+        held.in_epoch.insert((recipient, epoch), in_epoch);
+        if total >= MAX_GRANT_HASHES as u64 || in_epoch >= MAX_GRANTS_PER_EPOCH {
+            return Ok(outcome(ErrorCode::QuotaExceeded.into()));
+        }
+        let size = grant.len() as u64;
+        if self
+            .settings
+            .quota_bytes
+            .is_some_and(|quota| used.saturating_add(size) > quota)
+        {
+            return Ok(outcome(ErrorCode::QuotaExceeded.into()));
+        }
+        let new = self
+            .store
+            .put_grant(sync_id, &recipient, epoch, grant)
+            .map_err(internal)?;
+        if new {
+            *used += size;
+            held.total.insert(recipient, total + 1);
+            held.in_epoch.insert((recipient, epoch), in_epoch + 1);
+        }
+        Ok(stored(!new))
+    }
+
     /// After an entry removed devices: no current snapshot if its signer is among them (8.4).
     fn drop_removed_snapshot(&mut self, sync_id: &SyncId, now: u64) -> Result<(), Refusal> {
         let Some(header) = self.store.snapshot(sync_id).map_err(internal)? else {
@@ -557,7 +605,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     }
 
     /// `fetchGrants` (5.2): the grants to the session's signer that the device does not have,
-    /// up to 4 MiB.
+    /// up to 4 MiB. `have` holds at most [`MAX_GRANT_HASHES`] hashes, as reading the message
+    /// checked, and the relay keeps no more grants for one recipient.
     pub(crate) fn fetch_grants(
         &mut self,
         connection: ConnectionId,
@@ -565,18 +614,35 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         have: &[Hash],
     ) -> Result<Body, Refusal> {
         self.database(&sync_id)?;
-        let session = self.session(connection, &sync_id, false, false)?;
-        let grants = self
+        let signer = self.session(connection, &sync_id, false, false)?.signer;
+        let have: BTreeSet<&Hash> = have.iter().collect();
+        let mut grants = Vec::new();
+        let mut size = 0;
+        // Each grant is read by its hash, and only those the reply takes.
+        for hash in self
             .store
-            .grants(&sync_id, &session.signer)
+            .grant_hashes(&sync_id, &signer)
             .map_err(internal)?
-            .into_iter()
-            .filter(|grant| !have.contains(&sha256(grant)));
-        let (grants, more) = up_to(grants, MAX_REPLY_OBJECTS);
+            .iter()
+            .filter(|hash| !have.contains(hash))
+        {
+            let Some(grant) = self.store.grant(&sync_id, hash).map_err(internal)? else {
+                continue;
+            };
+            if !grants.is_empty() && size + grant.len() > MAX_REPLY_OBJECTS {
+                return Ok(Body::Grants {
+                    sync_id,
+                    grants,
+                    more: true,
+                });
+            }
+            size += grant.len();
+            grants.push(grant);
+        }
         Ok(Body::Grants {
             sync_id,
             grants,
-            more,
+            more: false,
         })
     }
 }
