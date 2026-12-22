@@ -6,7 +6,7 @@
 //! (the crate's README). Before a request reaches the relay's thread, the program's own limits
 //! apply: connections open at once, overall and per client address (`limits`), requests a
 //! second per address, the memory for bytes in flight (blob transfers apart from WebSocket
-//! messages), and time limits on reading a request's
+//! messages, and those from large replies), and time limits on reading a request's
 //! headers (10 seconds) and on writing an answer (`write_deadline`, a minute), and the bytes a
 //! WebSocket reads before a login (`read_limit`). Requests from web pages are let through from
 //! the relay's own origin and the origins the operator lists (`cors`).
@@ -58,11 +58,15 @@ struct Shared {
     /// Whether a connection that is not from a trusted proxy has sent the client address
     /// header: told once, as a sign that the proxy is not listed.
     warned_untrusted: AtomicBool,
-    /// The memory for WebSocket messages and replies in flight, one permit a byte.
+    /// The memory for WebSocket messages read and not yet handled, one permit a byte. Large
+    /// replies have memory of their own ([`crate::reply_memory`]), so that a client that does
+    /// not read them never holds up another's messages.
     budget: Arc<Semaphore>,
     /// The memory for blob transfers in flight, upload parts and download answers, one permit
     /// a byte: apart from [`Shared::budget`], so that slow transfers never hold up sync.
     transfer_budget: Arc<Semaphore>,
+    /// How much that is in all.
+    transfer_bytes: usize,
     /// The connections each client address holds open.
     addresses: Arc<Addresses>,
     /// The blob uploads and downloads each client address, and each session token, has in
@@ -106,12 +110,11 @@ struct Client {
 
 /// Serves the relay on `listener` until `stop` is ready; then stops the relay's thread, which
 /// says `goodbye` to every WebSocket and closes the store, and gives the connections a few
-/// seconds to end. `budget` is the memory for WebSocket messages and replies in flight, which
-/// the relay's thread shares; blob transfers take theirs from a share of their own.
+/// seconds to end. Bytes in flight take memory from the three shares of the buffer that `config`
+/// gives: WebSocket messages and blob transfers here, large replies on the relay's thread.
 pub async fn serve(
     listener: TcpListener,
     commands: mpsc::Sender<Command>,
-    budget: Arc<Semaphore>,
     config: &Config,
     stop: impl Future<Output = ()>,
 ) {
@@ -121,10 +124,11 @@ pub async fn serve(
         client_address_header: config.client_address_header.clone(),
         trusted_proxies: config.trusted_proxies.clone(),
         warned_untrusted: AtomicBool::new(false),
-        budget,
+        budget: Arc::new(Semaphore::new(config.message_bytes())),
         transfer_budget: Arc::new(Semaphore::new(config.transfer_bytes)),
+        transfer_bytes: config.transfer_bytes,
         addresses: Arc::new(Addresses::new(config.connections_per_address)),
-        transfers: Arc::new(Addresses::transfers(config.transfers_per_address)),
+        transfers: Arc::new(Addresses::transfers(config.transfers_at_once())),
         token_transfers: Arc::new(Addresses::keys(limits::TRANSFERS_PER_TOKEN)),
         rates: Rates::new(),
         max_blob_bytes: config.settings.max_blob_bytes,

@@ -45,7 +45,7 @@ pub struct Config {
     /// The most connections open at once (`CAIRNDB_RELAY_MAX_CONNECTIONS`, 10,000 by
     /// default): past it, the relay accepts no more until one closes. Keep it well under the
     /// process's limit of open files. Each WebSocket may hold about 0.5 MiB outside
-    /// [`Config::buffer_bytes`] before a login, and about 12 MiB after one.
+    /// [`Config::buffer_bytes`] before a login, and about 12 MiB after one, 25 MiB at worst.
     pub max_connections: usize,
     /// The most connections one client address may hold open
     /// (`CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS`, 32 by default), an IPv6 address counting by
@@ -54,21 +54,33 @@ pub struct Config {
     pub connections_per_address: usize,
     /// The most blob uploads and downloads one client address may have in flight
     /// (`CAIRNDB_RELAY_TRANSFERS_PER_ADDRESS`, 8 by default), an IPv6 address counting by its
-    /// /56; each may hold 4 MiB of the memory for bytes in flight. One session token has at
-    /// most 2.
+    /// /56; each may hold 4 MiB of the memory for bytes in flight. Fewer when that would let
+    /// one address hold more than a quarter of [`Config::transfer_bytes`], though always one
+    /// ([`Config::transfers_at_once`]). One session token has at most 2.
     pub transfers_per_address: usize,
     /// The memory for request bytes in flight (`CAIRNDB_RELAY_BUFFER_BYTES`, 256 MiB by
     /// default, at least 20 MiB): upload parts, WebSocket messages, download answers and
-    /// WebSocket replies over 4 KiB, from when they are read or made until the relay has
-    /// handled them or they are written. Past it, requests wait. It is shared in two: blob
-    /// transfers have [`Config::transfer_bytes`], WebSocket messages and replies the rest
-    /// ([`Config::message_bytes`]), so that slow transfers never hold up sync messages; other
-    /// file and snapshot transfers may wait for them.
+    /// WebSocket replies over 8 KiB, from when they are read or made until the relay has
+    /// handled them or they are written. It is shared in three: blob transfers have
+    /// [`Config::transfer_bytes`], large replies [`Config::reply_bytes`], WebSocket messages
+    /// the rest ([`Config::message_bytes`]), so that on the relay no
+    /// message waits for a slow transfer or for a client that reads its replies slowly. Past their share, transfers and
+    /// messages wait, and a large reply is refused for a second.
     pub buffer_bytes: usize,
     /// The share of [`Config::buffer_bytes`] for blob transfers in flight, upload parts and
-    /// download answers (`CAIRNDB_RELAY_TRANSFER_BYTES`, half of it by default): at least
-    /// 4 MiB, and at most what leaves 6 MiB for WebSocket messages.
+    /// download answers (`CAIRNDB_RELAY_TRANSFER_BYTES`, half of it by default, less
+    /// if that would not leave 12 MiB): at least 4 MiB, and at most what leaves 6 MiB each for
+    /// large replies and WebSocket messages.
     pub transfer_bytes: usize,
+    /// The share of [`Config::buffer_bytes`] for WebSocket replies over 8 KiB not yet written
+    /// (`CAIRNDB_RELAY_REPLY_BYTES`, by default half of what [`Config::transfer_bytes`]
+    /// leaves): at least 6 MiB, and at most what leaves 6 MiB for WebSocket messages. One
+    /// client address, an IPv6 address counting by its /56, may hold a quarter of it, or 6 MiB
+    /// if that is more; with 24 MiB or more, the last 6 MiB are for addresses that hold none.
+    /// Past these, a reply is refused with `rateLimited` and a wait of a second. So at least
+    /// four slow addresses are needed to use it up with 24 MiB or more, two with 12 MiB, and
+    /// one with 6 MiB: give a relay on the internet at least 24 MiB.
+    pub reply_bytes: usize,
     /// The origins of the web pages that may make requests (`CAIRNDB_RELAY_ALLOWED_ORIGINS`,
     /// exact origins such as `https://app.example.org`, separated by commas): each gets CORS
     /// headers for the blob requests, and a WebSocket or request from a page on any other
@@ -104,9 +116,8 @@ const DEFAULT_CONNECTIONS_PER_ADDRESS: usize = 32;
 const DEFAULT_TRANSFERS_PER_ADDRESS: usize = 8;
 /// Memory for bytes in flight unless the operator sets another amount: 256 MiB.
 const DEFAULT_BUFFER_BYTES: usize = 256 << 20;
-/// The least memory for bytes in flight: an upload part or a download answer, and a largest
-/// message, twice over, so that the default halves each hold at least one of the largest they
-/// take.
+/// The least memory for bytes in flight: twice an upload part or a download answer, and a largest
+/// message each for replies and for messages, so that every share holds the largest it takes.
 const LEAST_BUFFER_BYTES: usize = 2 * (MAX_BLOB_READ + MAX_MESSAGE_BYTES);
 
 /// Each database's quota unless the operator sets one: 1 GiB.
@@ -396,7 +407,7 @@ impl Config {
             DEFAULT_TRANSFERS_PER_ADDRESS,
             1,
         )?;
-        let (buffer_bytes, transfer_bytes) = buffer(&variable)?;
+        let (buffer_bytes, transfer_bytes, reply_bytes) = buffer(&variable)?;
         let allowed_origins = allowed_origins(&variable)?;
         if max_connections > most || buffer_bytes > most {
             return Err(format!(
@@ -417,21 +428,33 @@ impl Config {
             transfers_per_address,
             buffer_bytes,
             transfer_bytes,
+            reply_bytes,
             allowed_origins,
         })
     }
 
-    /// The share of [`Config::buffer_bytes`] for WebSocket messages and replies in flight:
-    /// what [`Config::transfer_bytes`] leaves, 0 if it leaves nothing.
+    /// The share of [`Config::buffer_bytes`] for WebSocket messages read and not yet handled:
+    /// what [`Config::transfer_bytes`] and [`Config::reply_bytes`] leave, 0 if they leave
+    /// nothing.
     #[must_use]
     pub fn message_bytes(&self) -> usize {
-        self.buffer_bytes.saturating_sub(self.transfer_bytes)
+        self.buffer_bytes
+            .saturating_sub(self.transfer_bytes)
+            .saturating_sub(self.reply_bytes)
     }
 
-    /// Checks the two shares of the buffer again, as a program that embeds the relay may set
+    /// The transfers one client address may have in flight: [`Config::transfers_per_address`],
+    /// or as many as hold a quarter of [`Config::transfer_bytes`] if that is fewer, at least 1.
+    #[must_use]
+    pub fn transfers_at_once(&self) -> usize {
+        let quarter = self.transfer_bytes / 4 / MAX_BLOB_READ;
+        self.transfers_per_address.min(quarter.max(1))
+    }
+
+    /// Checks the three shares of the buffer again, as a program that embeds the relay may set
     /// them itself.
     pub(crate) fn check_buffer(&self) -> Result<(), String> {
-        check_shares(self.buffer_bytes, self.transfer_bytes)
+        check_shares(self.buffer_bytes, self.transfer_bytes, self.reply_bytes)
     }
 
     /// What looks wrong in how the client's address is found, for the program to print at
@@ -504,10 +527,10 @@ fn number(
     }
 }
 
-/// `CAIRNDB_RELAY_BUFFER_BYTES` and the share of it for blob transfers,
-/// `CAIRNDB_RELAY_TRANSFER_BYTES`: half by default, at least a download answer, and leaving at
-/// least the largest WebSocket message.
-fn buffer(variable: &impl Fn(&str) -> Option<String>) -> Result<(usize, usize), String> {
+/// `CAIRNDB_RELAY_BUFFER_BYTES` and the shares of it for blob transfers,
+/// `CAIRNDB_RELAY_TRANSFER_BYTES` (half by default), and for large replies,
+/// `CAIRNDB_RELAY_REPLY_BYTES` (half of the rest by default), checked with [`check_shares`].
+fn buffer(variable: &impl Fn(&str) -> Option<String>) -> Result<(usize, usize, usize), String> {
     let buffer_bytes = number(
         variable,
         "CAIRNDB_RELAY_BUFFER_BYTES",
@@ -517,27 +540,47 @@ fn buffer(variable: &impl Fn(&str) -> Option<String>) -> Result<(usize, usize), 
     let transfer_bytes = number(
         variable,
         "CAIRNDB_RELAY_TRANSFER_BYTES",
-        buffer_bytes / 2,
+        (buffer_bytes / 2).min(buffer_bytes - 2 * MAX_MESSAGE_BYTES),
         MAX_BLOB_READ,
     )?;
-    check_shares(buffer_bytes, transfer_bytes)?;
-    Ok((buffer_bytes, transfer_bytes))
+    let reply_bytes = number(
+        variable,
+        "CAIRNDB_RELAY_REPLY_BYTES",
+        buffer_bytes.saturating_sub(transfer_bytes) / 2,
+        0,
+    )?;
+    check_shares(buffer_bytes, transfer_bytes, reply_bytes)?;
+    Ok((buffer_bytes, transfer_bytes, reply_bytes))
 }
 
 /// Whether each share of the buffer holds the largest item it takes: with less, a download or
-/// a message of that size would wait for ever.
-fn check_shares(buffer_bytes: usize, transfer_bytes: usize) -> Result<(), String> {
+/// a message of that size would wait for ever, and a reply be refused each time.
+fn check_shares(
+    buffer_bytes: usize,
+    transfer_bytes: usize,
+    reply_bytes: usize,
+) -> Result<(), String> {
     if transfer_bytes < MAX_BLOB_READ {
         return Err(format!(
             "CAIRNDB_RELAY_TRANSFER_BYTES (`transfer_bytes`): at least {MAX_BLOB_READ}, for a \
              part of a download, not {transfer_bytes}"
         ));
     }
-    if buffer_bytes.saturating_sub(transfer_bytes) < MAX_MESSAGE_BYTES {
+    let left = buffer_bytes.saturating_sub(transfer_bytes);
+    if left < 2 * MAX_MESSAGE_BYTES {
         return Err(format!(
             "CAIRNDB_RELAY_TRANSFER_BYTES (`transfer_bytes`): at most \
-             CAIRNDB_RELAY_BUFFER_BYTES (`buffer_bytes`) less {MAX_MESSAGE_BYTES}, for the \
-             largest WebSocket message"
+             CAIRNDB_RELAY_BUFFER_BYTES (`buffer_bytes`) less {}, for the largest WebSocket \
+             message and the largest reply",
+            2 * MAX_MESSAGE_BYTES
+        ));
+    }
+    let most = left - MAX_MESSAGE_BYTES;
+    if !(MAX_MESSAGE_BYTES..=most).contains(&reply_bytes) {
+        return Err(format!(
+            "CAIRNDB_RELAY_REPLY_BYTES (`reply_bytes`): at least {MAX_MESSAGE_BYTES}, for the \
+             largest reply, and at most {most}, which leaves as much for the largest WebSocket \
+             message, not {reply_bytes}"
         ));
     }
     Ok(())
@@ -741,9 +784,11 @@ mod tests {
         assert_eq!(config.max_connections, 10_000);
         assert_eq!(config.connections_per_address, 32);
         assert_eq!(config.transfers_per_address, 8);
+        assert_eq!(config.transfers_at_once(), 8);
         assert_eq!(config.buffer_bytes, 256 << 20);
         assert_eq!(config.transfer_bytes, 128 << 20);
-        assert_eq!(config.message_bytes(), 128 << 20);
+        assert_eq!(config.reply_bytes, 64 << 20);
+        assert_eq!(config.message_bytes(), 64 << 20);
         assert_eq!(config.warnings(), Vec::<String>::new());
     }
 
@@ -791,25 +836,56 @@ mod tests {
         assert!(config(&[local, OPEN]).is_ok());
     }
 
-    /// Blob transfers have half the buffer unless set, WebSocket messages the rest; each share
-    /// holds at least its largest item.
+    /// Blob transfers have half the buffer unless set, large replies half of the rest,
+    /// WebSocket messages what is left; each share holds at least its largest item.
     #[test]
-    fn the_buffer_is_shared_in_two() {
+    fn the_buffer_is_shared_in_three() {
+        let least = config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_BUFFER_BYTES", "20971520")]).unwrap();
+        assert_eq!(least.transfer_bytes, 8 << 20);
+        assert_eq!(least.transfers_at_once(), 1, "a quarter is under 4 MiB");
+        let many = ("CAIRNDB_RELAY_TRANSFERS_PER_ADDRESS", "100");
+        assert_eq!(
+            config(&[ORIGIN, OPEN, many]).unwrap().transfers_at_once(),
+            8
+        );
+        let few = ("CAIRNDB_RELAY_TRANSFERS_PER_ADDRESS", "3");
+        assert_eq!(config(&[ORIGIN, OPEN, few]).unwrap().transfers_at_once(), 3);
+        assert_eq!(least.reply_bytes, 6 << 20);
+        assert_eq!(least.message_bytes(), 6 << 20);
         let odd = ("CAIRNDB_RELAY_BUFFER_BYTES", "20971521");
-        let half = config(&[ORIGIN, OPEN, odd]).unwrap();
-        assert_eq!(half.transfer_bytes + half.message_bytes(), 20_971_521);
+        let shared = config(&[ORIGIN, OPEN, odd]).unwrap();
+        assert_eq!(
+            shared.transfer_bytes + shared.reply_bytes + shared.message_bytes(),
+            20_971_521
+        );
         let set = ("CAIRNDB_RELAY_TRANSFER_BYTES", "4194304");
         let least = config(&[ORIGIN, OPEN, odd, set]).unwrap();
         assert_eq!(least.transfer_bytes, 4 << 20);
-        assert_eq!(least.message_bytes(), 20_971_521 - (4 << 20));
-        let most = ("CAIRNDB_RELAY_TRANSFER_BYTES", "14680065");
+        assert_eq!(least.reply_bytes, 8 << 20);
+        assert_eq!(least.message_bytes(), (8 << 20) + 1);
+        let most = ("CAIRNDB_RELAY_TRANSFER_BYTES", "8388609");
         assert_eq!(
             config(&[ORIGIN, OPEN, odd, most]).unwrap().message_bytes(),
             6 << 20
         );
-        for bad in ["4194303", "14680066", "20971521"] {
+        for bad in ["4194303", "8388610", "20971521"] {
             let set = ("CAIRNDB_RELAY_TRANSFER_BYTES", bad);
             assert!(config(&[ORIGIN, OPEN, odd, set]).is_err(), "{bad}");
+        }
+        let replies = |bytes| {
+            let set = ("CAIRNDB_RELAY_REPLY_BYTES", bytes);
+            config(&[
+                ORIGIN,
+                OPEN,
+                ("CAIRNDB_RELAY_BUFFER_BYTES", "33554432"),
+                set,
+            ])
+        };
+        assert_eq!(replies("10485760").unwrap().message_bytes(), 6 << 20);
+        assert_eq!(replies("6291456").unwrap().message_bytes(), 10 << 20);
+        for bad in ["6291455", "10485761", "0", "much"] {
+            let error = replies(bad).unwrap_err();
+            assert!(error.starts_with("CAIRNDB_RELAY_REPLY_BYTES"), "{error}");
         }
     }
 

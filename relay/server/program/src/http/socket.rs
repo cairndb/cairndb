@@ -2,38 +2,50 @@
 //! relay's messages come back to it.
 
 use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use cairndb_relay::ConnectionId;
 use cairndb_sync::protocol::{Body as MessageBody, ErrorCode, MAX_MESSAGE_BYTES, Message, Value};
 use tokio::sync::{
-    AcquireError, OwnedSemaphorePermit, Semaphore, mpsc::unbounded_channel, oneshot,
+    OwnedSemaphorePermit, Semaphore,
+    mpsc::{UnboundedReceiver, unbounded_channel},
+    oneshot,
 };
 
 use super::limits::{ADDRESS_FULL_WAIT, AddressSlot};
 use super::read_limit::ReadMeter;
+use super::write_deadline::least_rate_time;
 use super::{Client, Held, Places, Shared, app_token, refusal, refusal_with};
-use crate::actor::{Command, Outbox, Outgoing, ToConnection};
+use crate::actor::{Command, NO_MEMORY_WAIT, Outbox, Outgoing, ToConnection};
 
 /// Requests on one WebSocket that may wait for their replies (section 14).
 const WAITING_REQUESTS: usize = 32;
-/// How long sending to a client may take before the connection is dropped.
+/// How long sending a message to a client may take, at least, before the connection is dropped
+/// ([`send_time`]).
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a connection closed for its unread pushes has to read what was sent to it before.
+const DRAIN_TIME: Duration = Duration::from_mins(5);
+/// How often the relay is told that a client is still reading a message.
+const STILL_READING: Duration = Duration::from_secs(30);
 
-/// A wait for a message's share of the memory for bytes in flight.
-type MemoryWait = dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send;
+/// What a WebSocket needs to read a request: a place among those waiting for their replies, and
+/// the turn to hand the relay a request, given back once the reply to the last one is made.
+type Ready = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+
 /// What the WebSocket reads from the network at once. A message is still read whole, up to its
 /// limit, but a connection that sends little holds little.
 const READ_BUFFER: usize = 16 << 10;
-/// The most bytes of messages to a WebSocket that may wait to be written before it is read no
-/// more: two of the largest replies.
-const REPLY_BACKLOG: usize = 8 << 20;
+/// The most bytes of messages to a WebSocket that may wait to be written while the relay takes
+/// another request from it: with the largest reply (a batch of 5 MiB) made then, one WebSocket's
+/// replies stay within 6 MiB, which every client address may hold. A little under 1 MiB, for the
+/// framing of both.
+const REPLY_BACKLOG: usize = (1 << 20) - (64 << 10);
 /// The largest message read before a login: the largest request sent before one,
 /// `createDatabase`, holds an entry of at most 64 KiB and grants of a few hundred bytes each;
 /// the mailbox (16 KiB) and `login` are smaller.
@@ -74,6 +86,7 @@ pub(super) async fn sync_socket(
     let to = Outbox {
         to: sender,
         state: outgoing.clone(),
+        address,
     };
     let (reply, answer) = oneshot::channel();
     let connect = Command::Connect {
@@ -102,20 +115,71 @@ pub(super) async fn sync_socket(
             let _ = failed.send(Command::Closed { id });
         })
         .on_upgrade(move |socket| {
+            let relay = ToRelay {
+                id,
+                commands: shared.commands.clone(),
+                budget: shared.budget.clone(),
+            };
             let places = (slot, connection_places);
-            connection(socket, id, from_relay, outgoing, shared, meter, places)
+            connection(socket, relay, from_relay, outgoing, meter, places)
         })
 }
 
-/// One WebSocket: its messages to the relay, and the relay's to it, until either side closes.
+/// What [`connection`] does with its WebSocket; its tests have one of their own.
+trait Socket: Send {
+    /// The next message; `None` once it is closed.
+    fn recv(&mut self) -> impl Future<Output = Option<Result<WsMessage, axum::Error>>> + Send;
+    /// Sends `message`; ready once it is written.
+    fn send(&mut self, message: WsMessage) -> impl Future<Output = Result<(), axum::Error>> + Send;
+}
+
+impl Socket for WebSocket {
+    async fn recv(&mut self) -> Option<Result<WsMessage, axum::Error>> {
+        WebSocket::recv(self).await
+    }
+
+    async fn send(&mut self, message: WsMessage) -> Result<(), axum::Error> {
+        WebSocket::send(self, message).await
+    }
+}
+
+/// How a WebSocket's messages reach the relay.
+struct ToRelay {
+    id: ConnectionId,
+    commands: mpsc::Sender<Command>,
+    /// The memory for messages read and not yet handled, all connections'.
+    budget: Arc<Semaphore>,
+}
+
+/// One WebSocket, until either side closes, or [`DRAIN_TIME`] after it is too far behind in
+/// reading its pushes.
 async fn connection(
-    mut socket: WebSocket,
-    id: u64,
-    mut from_relay: tokio::sync::mpsc::UnboundedReceiver<ToConnection>,
+    socket: impl Socket,
+    relay: ToRelay,
+    from_relay: UnboundedReceiver<ToConnection>,
     outgoing: Arc<Outgoing>,
-    shared: Arc<Shared>,
     meter: Arc<ReadMeter>,
     _places: (Option<AddressSlot>, Option<Held>),
+) {
+    let drained = async {
+        outgoing.drain.notified().await;
+        tokio::time::sleep(DRAIN_TIME).await;
+    };
+    tokio::select! {
+        () = exchange(socket, &relay, from_relay, &outgoing, &meter) => {}
+        () = drained => {}
+    }
+    // The relay forgets the connection; if it closed it itself, it already has.
+    let _ = relay.commands.send(Command::Closed { id: relay.id });
+}
+
+/// The WebSocket's messages to the relay, and the relay's to it, until either side closes.
+async fn exchange(
+    mut socket: impl Socket,
+    relay: &ToRelay,
+    mut from_relay: UnboundedReceiver<ToConnection>,
+    outgoing: &Arc<Outgoing>,
+    meter: &ReadMeter,
 ) {
     // Before a login, the socket reads at most a little over 256 KiB for each message, so a
     // client with no login cannot make the relay hold a large one (it would otherwise read up
@@ -128,34 +192,27 @@ async fn connection(
     // At most 32 requests wait for their replies (section 14): a place is taken before a
     // message is read, and given back once its reply is written, so a client that sends
     // requests and does not read the replies is not read either. Each message's bytes also
-    // take their share of the memory for bytes in flight until the relay has handled them.
-    // Both waits are branches of the loop, so replies keep going out meanwhile. And while more
-    // than 8 MiB of replies wait to be written, no request is read.
+    // take their share of the memory for bytes in flight until the relay has handled them:
+    // that wait depends only on the relay's thread and on other waits like it, never on a
+    // client, and until it is over nothing is sent here.
+    //
+    // The relay has one request of a WebSocket at a time: the next is read once the reply to
+    // the last one is made, so that its size is known, and while about 1 MiB of messages or more
+    // wait to be written, none is. So a client that asks for much and reads slowly waits for
+    // itself, holding one large reply, and not a reply for each request it sent.
     let backlog = || outgoing.queued.load(Ordering::Relaxed) > REPLY_BACKLOG;
     let places = Arc::new(Semaphore::new(WAITING_REQUESTS));
-    let mut place: Option<OwnedSemaphorePermit> = None;
-    // A message read, waiting for its share of the memory, and the wait, kept across turns of
-    // the loop so that it keeps its place in the queue for memory. The message itself is not
-    // counted while it waits: at most one per connection.
-    let mut waiting: Option<Vec<u8>> = None;
-    let mut memory: Option<Pin<Box<MemoryWait>>> = None;
+    let turns = Arc::new(Semaphore::new(1));
+    let mut ready: Option<Ready> = None;
     loop {
         tokio::select! {
-            taken = places.clone().acquire_owned(), if place.is_none() => {
-                place = taken.ok();
+            taken = async {
+                let place = places.clone().acquire_owned().await.ok()?;
+                Some((place, turns.clone().acquire_owned().await.ok()?))
+            }, if ready.is_none() => {
+                ready = taken;
             }
-            budget = async { memory.as_mut().expect("waiting").await }, if memory.is_some() => {
-                memory = None;
-                let (Ok(budget), Some(bytes), Some(place)) = (budget, waiting.take(), place.take())
-                else {
-                    break;
-                };
-                let message = Command::Message { id, bytes, place, budget };
-                if shared.commands.send(message).is_err() {
-                    break;
-                }
-            }
-            incoming = socket.recv(), if place.is_some() && waiting.is_none() && !backlog() => match incoming {
+            incoming = socket.recv(), if ready.is_some() && !backlog() && !outgoing.behind.load(Ordering::Relaxed) => match incoming {
                 // Before a login, a message is at most 256 KiB (section 14 allows lower limits).
                 Some(Ok(WsMessage::Binary(bytes)))
                     if bytes.len() > BEFORE_LOGIN && !outgoing.logged_in.load(Ordering::Relaxed) =>
@@ -174,8 +231,25 @@ async fn connection(
                     }
                     // At most 6 MiB, so the count fits.
                     let need = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-                    memory = Some(Box::pin(shared.budget.clone().acquire_many_owned(need)));
-                    waiting = Some(Vec::from(bytes));
+                    // Nothing else is awaited meanwhile: a task that waits in the queue for
+                    // memory while it sends to its client would hold what it is given for as
+                    // long as the client does not read.
+                    let Ok(budget) = relay.budget.clone().acquire_many_owned(need).await else {
+                        break;
+                    };
+                    let Some((place, turn)) = ready.take() else {
+                        break;
+                    };
+                    let message = Command::Message {
+                        id: relay.id,
+                        bytes: Vec::from(bytes),
+                        place,
+                        turn,
+                        budget,
+                    };
+                    if relay.commands.send(message).is_err() {
+                        break;
+                    }
                 }
                 // A text message is not valid (4.2).
                 Some(Ok(WsMessage::Text(_))) => {
@@ -198,15 +272,19 @@ async fn connection(
                 }
             },
             out = from_relay.recv() => match out {
-                Some(ToConnection::Send { message, place, budget }) => {
-                    // A client that does not read for 30 seconds is closed.
+                Some(ToConnection::Send { message, place, budget, rest }) => {
                     let length = message.len();
-                    let sent = socket.send(WsMessage::Binary(message.into()));
-                    if !matches!(tokio::time::timeout(SEND_TIMEOUT, sent).await, Ok(Ok(()))) {
+                    if !write(&mut socket, relay, message).await {
                         break;
                     }
                     outgoing.queued.fetch_sub(length, Ordering::Relaxed);
                     drop((place, budget));
+                    if let Some(turn) = rest {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(NO_MEMORY_WAIT)).await;
+                            drop(turn);
+                        });
+                    }
                 }
                 Some(ToConnection::Close(code)) => {
                     close(&mut socket, code).await;
@@ -216,8 +294,32 @@ async fn connection(
             },
         }
     }
-    // The relay forgets the connection; if it closed it itself, it already has.
-    let _ = shared.commands.send(Command::Closed { id });
+}
+
+/// How long sending a message of `length` bytes may take: 30 seconds, or longer for a large one,
+/// so that a client that reads slowly but steadily gets it.
+fn send_time(length: usize) -> Duration {
+    SEND_TIMEOUT.max(least_rate_time(length as u64))
+}
+
+/// Sends `message`; whether it was written in time ([`send_time`]). While it goes out nothing is
+/// read from the client, so the relay is told that the client is there: it would otherwise
+/// close the connection for its silence.
+async fn write(socket: &mut impl Socket, relay: &ToRelay, message: Vec<u8>) -> bool {
+    let time = send_time(message.len());
+    let sent = tokio::time::timeout(time, socket.send(WsMessage::Binary(message.into())));
+    let mut sent = std::pin::pin!(sent);
+    let mut told = false;
+    loop {
+        let sent = tokio::time::timeout(STILL_READING, sent.as_mut()).await;
+        if told || sent.is_err() {
+            told = true;
+            let _ = relay.commands.send(Command::Reading { id: relay.id });
+        }
+        if let Ok(sent) = sent {
+            return matches!(sent, Ok(Ok(())));
+        }
+    }
 }
 
 /// Whether a WebSocket error is a message over the size limit.
@@ -229,7 +331,7 @@ fn is_too_large(error: axum::Error) -> bool {
 }
 
 /// Sends an `error` message, then closes with `code`.
-async fn refuse(socket: &mut WebSocket, error: ErrorCode, value: Value, code: u16) {
+async fn refuse(socket: &mut impl Socket, error: ErrorCode, value: Value, code: u16) {
     let body = MessageBody::Error {
         code: error.code(),
         value,
@@ -239,10 +341,214 @@ async fn refuse(socket: &mut WebSocket, error: ErrorCode, value: Value, code: u1
     close(socket, code).await;
 }
 
-async fn close(socket: &mut WebSocket, code: u16) {
+async fn close(socket: &mut impl Socket, code: u16) {
     let frame = CloseFrame {
         code,
         reason: "".into(),
     };
     let _ = tokio::time::timeout(SEND_TIMEOUT, socket.send(WsMessage::Close(Some(frame)))).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A WebSocket that gives one message, then none, and whose client reads nothing: a send
+    /// never finishes, and `sending` says that one began.
+    struct Stalled {
+        message: Option<Vec<u8>>,
+        sending: Option<oneshot::Sender<()>>,
+    }
+
+    impl Socket for Stalled {
+        async fn recv(&mut self) -> Option<Result<WsMessage, axum::Error>> {
+            match self.message.take() {
+                Some(message) => Some(Ok(WsMessage::Binary(message.into()))),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn send(&mut self, _: WsMessage) -> Result<(), axum::Error> {
+            if let Some(sending) = self.sending.take() {
+                let _ = sending.send(());
+            }
+            std::future::pending().await
+        }
+    }
+
+    /// A WebSocket whose client always has another request, and reads at once.
+    struct Busy;
+
+    impl Socket for Busy {
+        fn recv(&mut self) -> impl Future<Output = Option<Result<WsMessage, axum::Error>>> {
+            std::future::ready(Some(Ok(WsMessage::Binary(vec![0; 10].into()))))
+        }
+
+        fn send(&mut self, _: WsMessage) -> impl Future<Output = Result<(), axum::Error>> {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    /// The relay has one request of a connection at a time, and after a reply refused for want
+    /// of memory the next only once the wait told has passed: asking again and again costs the
+    /// relay's thread no more than that.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_connection_rests_for_the_wait_it_was_told() {
+        let (commands, inbox) = mpsc::channel();
+        let relay = ToRelay {
+            id: 1,
+            commands,
+            budget: Arc::new(Semaphore::new(100)),
+        };
+        let (to, from_relay) = unbounded_channel();
+        let outgoing = Arc::new(Outgoing::default());
+        let task = tokio::spawn(connection(
+            Busy,
+            relay,
+            from_relay,
+            outgoing.clone(),
+            Arc::new(ReadMeter::default()),
+            (None, None),
+        ));
+        settle().await;
+        let Ok(Command::Message { place, turn, .. }) = inbox.try_recv() else {
+            panic!("a request")
+        };
+        assert!(inbox.try_recv().is_err(), "one at a time");
+        let refusal = ToConnection::Send {
+            message: vec![0; 10],
+            place: Some(place),
+            budget: None,
+            rest: Some(turn),
+        };
+        outgoing.queued.store(10, Ordering::Relaxed);
+        assert!(to.send(refusal).is_ok());
+        settle().await;
+        tokio::time::sleep(Duration::from_millis(NO_MEMORY_WAIT - 10)).await;
+        assert!(inbox.try_recv().is_err(), "before the wait is over");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        settle().await;
+        assert!(matches!(inbox.try_recv(), Ok(Command::Message { .. })));
+        task.abort();
+    }
+
+    /// A large message has the time a client reading 16 KiB a second needs, and the relay
+    /// hears meanwhile that the client is there; a small one has 30 seconds.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_message_has_longer_to_go_out() {
+        let (commands, inbox) = mpsc::channel();
+        let relay = ToRelay {
+            id: 1,
+            commands,
+            budget: Arc::new(Semaphore::new(1)),
+        };
+        let mut told = Vec::new();
+        for (length, seconds) in [(100, 30), (5 << 20, 320)] {
+            let mut socket = Stalled {
+                message: None,
+                sending: None,
+            };
+            let started = tokio::time::Instant::now();
+            assert!(!write(&mut socket, &relay, vec![0; length]).await);
+            assert_eq!(started.elapsed().as_secs(), seconds);
+            told.push(inbox.try_iter().count());
+        }
+        assert!(told[0] <= 2 && told[1] >= 10, "{told:?}");
+    }
+
+    /// A connection closed for its unread pushes ends 5 minutes later, however much time what
+    /// waits for it would have.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_far_behind_has_five_minutes_in_all() {
+        let (commands, inbox) = mpsc::channel();
+        let relay = ToRelay {
+            id: 1,
+            commands,
+            budget: Arc::new(Semaphore::new(1)),
+        };
+        let (to, from_relay) = unbounded_channel();
+        let push = ToConnection::Send {
+            message: vec![0; MAX_MESSAGE_BYTES],
+            place: None,
+            budget: None,
+            rest: None,
+        };
+        assert!(to.send(push).is_ok());
+        let outgoing = Arc::new(Outgoing::default());
+        outgoing.behind.store(true, Ordering::Relaxed);
+        outgoing.drain.notify_one();
+        let socket = Stalled {
+            message: None,
+            sending: None,
+        };
+        let started = tokio::time::Instant::now();
+        let meter = Arc::new(ReadMeter::default());
+        connection(socket, relay, from_relay, outgoing, meter, (None, None)).await;
+        assert_eq!(started.elapsed().as_secs(), 300);
+        assert!(matches!(
+            inbox.iter().last(),
+            Some(Command::Closed { id: 1 })
+        ));
+    }
+
+    /// Lets every task that can run do so.
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A client that sends a message and then stops reading holds none of the memory other
+    /// clients' messages wait for: its message, which waited for memory when a reply to it came,
+    /// goes to the relay as soon as there is some, whether or not the reply can be written.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_reading_holds_no_memory_for_messages() {
+        let most = u32::try_from(MAX_MESSAGE_BYTES).unwrap();
+        let budget = Arc::new(Semaphore::new(MAX_MESSAGE_BYTES));
+        let held = budget.clone().try_acquire_many_owned(most).unwrap();
+        let (commands, inbox) = mpsc::channel();
+        let relay = ToRelay {
+            id: 1,
+            commands,
+            budget: budget.clone(),
+        };
+        let (to, from_relay) = unbounded_channel();
+        let (sending, sent) = oneshot::channel();
+        let socket = Stalled {
+            message: Some(vec![0; MAX_MESSAGE_BYTES]),
+            sending: Some(sending),
+        };
+        let outgoing = Arc::new(Outgoing::default());
+        outgoing.logged_in.store(true, Ordering::Relaxed);
+        let task = tokio::spawn(connection(
+            socket,
+            relay,
+            from_relay,
+            outgoing,
+            Arc::new(ReadMeter::default()),
+            (None, None),
+        ));
+        // The message is read and waits for memory; then there is something to send.
+        settle().await;
+        let reply = ToConnection::Send {
+            message: vec![0; 100],
+            place: None,
+            budget: None,
+            rest: None,
+        };
+        assert!(to.send(reply).is_ok());
+        settle().await;
+
+        // Another client's small message, behind it.
+        let other = tokio::spawn(budget.clone().acquire_many_owned(20));
+        settle().await;
+        drop(held);
+        settle().await;
+        // The relay's thread handles the message, if it has come.
+        drop(inbox.try_recv());
+        settle().await;
+        assert!(other.is_finished(), "the other message still waits");
+        sent.await.expect("the reply is then being sent");
+        task.abort();
+    }
 }

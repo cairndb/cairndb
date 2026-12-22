@@ -39,3 +39,20 @@ fn stopping_says_goodbye_to_every_connection() {
         Err(ErrorCode::Unauthenticated)
     );
 }
+
+/// A connection that sends nothing for 90 seconds is closed, unless the server says that its
+/// client is still there, as while it reads a long message.
+#[test]
+fn a_client_that_is_still_there_is_not_silent() {
+    let mut world = World::new();
+    let start = world.now;
+    world.relay.still_there(A, start + 60_000);
+    let closed = |out: &[Output], id| {
+        out.iter()
+            .any(|o| matches!(o, Output::Close { connection, .. } if *connection == id))
+    };
+    let out = world.relay.tick(start + 90_000);
+    assert!(closed(&out, B) && !closed(&out, A));
+    let out = world.relay.tick(start + 150_000);
+    assert!(closed(&out, A), "90 seconds after that");
+}

@@ -286,7 +286,8 @@ fn stalled_uploads_do_not_hold_up_the_websocket() {
     let folder = Folder::new("stalled");
     let port = free_port();
     let least = ("CAIRNDB_RELAY_BUFFER_BYTES", "20971520");
-    let _relay = RelayProcess::start_with(port, &folder.0.join("relay.sqlite3"), &[least]);
+    let header = ("CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER", "X-Forwarded-For");
+    let _relay = RelayProcess::start_with(port, &folder.0.join("relay.sqlite3"), &[least, header]);
     let (mut socket, token, keys) = logged_in_as_a(port);
     // A session token has two transfers in flight at most: three sessions of the same device.
     let tokens = [
@@ -320,9 +321,12 @@ fn stalled_uploads_do_not_hold_up_the_websocket() {
     for n in 0..6u8 {
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let address = format!("{n:02x}").repeat(32);
-        stream
-            .write_all(head(&tokens[usize::from(n / 2)], &address, 4 << 20).as_bytes())
-            .unwrap();
+        // Each from an address of its own, which may have one transfer with this little memory.
+        let head = head(&tokens[usize::from(n / 2)], &address, 4 << 20).replace(
+            "Host: x",
+            &format!("Host: x\r\nX-Forwarded-For: 192.0.2.{}", n + 1),
+        );
+        stream.write_all(head.as_bytes()).unwrap();
         stream.write_all(&vec![n; (4 << 20) - 1024]).unwrap();
         stalled.push(stream);
     }
@@ -427,4 +431,75 @@ fn a_refusal_reaches_a_client_that_is_still_sending_its_part() {
             lost.len()
         );
     }
+}
+
+/// While less than half of the memory for transfers is free, a download answers 1 MiB at a time,
+/// and says so; and an address with a quarter of that memory in use, or one transfer if that is
+/// more, gets no other.
+#[test]
+fn downloads_are_shorter_and_addresses_limited_while_memory_is_short() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    use std::io::Write;
+
+    let folder = Folder::new("short-memory");
+    let port = free_port();
+    // Transfers have 8 MiB of it, so an address has one at a time.
+    let _relay = RelayProcess::start_with(
+        port,
+        &folder.0.join("relay.sqlite3"),
+        &[
+            ("CAIRNDB_RELAY_BUFFER_BYTES", "20971520"),
+            ("CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER", "X-Forwarded-For"),
+        ],
+    );
+    // A token has two transfers at most: the uploads use one token, the downloads another.
+    let (_socket, token, keys) = logged_in_as_a(port);
+    let (_other, downloads) = log_in_again(port, &keys);
+    let hex = |bytes: &[u8]| {
+        bytes.iter().fold(String::new(), |mut text, b| {
+            let _ = write!(text, "{b:02x}");
+            text
+        })
+    };
+    let head = |method: &str, address: &str, from: u8, more: &str| {
+        let token = if method == "GET" { downloads } else { token };
+        let bearer = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
+        format!(
+            "{method} /v1/blobs/{}/{address} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {bearer}\r\n\
+             X-Forwarded-For: 192.0.2.{from}\r\n{more}\r\n",
+            hex(&SYNC_ID)
+        )
+    };
+    let blob = vec![b'b'; 3 << 20];
+    let address = hex(&Sha256::digest(&blob));
+    let length = format!("Content-Length: {}\r\n", blob.len());
+    let mut put = head("PUT", &address, 1, &length).into_bytes();
+    put.extend_from_slice(&blob);
+    assert!(http_bytes(port, &put).unwrap().starts_with("HTTP/1.1 200"));
+    let get = |from| http(port, &head("GET", &address, from, "")).unwrap();
+    assert!(get(1).starts_with("HTTP/1.1 200"), "whole: memory is free");
+
+    // Two uploads that stall hold more than half of the memory, for 10 seconds.
+    let mut stalled = Vec::new();
+    for (from, size) in [(2, 4 << 20), (3, 1 << 20)] {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let length = format!("Content-Length: {size}\r\n");
+        let head = head("PUT", &hex(&[from; 32]), from, &length);
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&vec![0; size - 1024]).unwrap();
+        stalled.push(stream);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let cut = get(1);
+    let cut = cut.split("\r\n\r\n").next().unwrap().to_ascii_lowercase();
+    assert!(cut.starts_with("http/1.1 206"), "{cut}");
+    assert!(
+        cut.contains("content-range: bytes 0-1048575/3145728"),
+        "{cut}"
+    );
+    let limited = get(2);
+    assert!(limited.starts_with("HTTP/1.1 429"), "one at a time");
+    drop(stalled);
 }

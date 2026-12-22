@@ -238,9 +238,17 @@ pub fn log_in_again(
     port: u16,
     keys: &PrivateKeys,
 ) -> (WebSocket<MaybeTlsStream<TcpStream>>, [u8; 32]) {
+    log_in_on(connect(port).unwrap(), port, keys)
+}
+
+/// As [`log_in_again`], on a WebSocket just opened.
+pub fn log_in_on(
+    mut socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    port: u16,
+    keys: &PrivateKeys,
+) -> (WebSocket<MaybeTlsStream<TcpStream>>, [u8; 32]) {
     use cairndb_sync::protocol::{Body as Wire, login};
 
-    let mut socket = connect(port).unwrap();
     if let MaybeTlsStream::Plain(stream) = socket.get_ref() {
         stream.set_nonblocking(false).unwrap();
     }

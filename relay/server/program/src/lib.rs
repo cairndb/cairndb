@@ -6,6 +6,7 @@
 //! - `sqlite`: `SqliteStore`, the store on disk.
 //! - `actor`: the relay's own thread, which owns the relay and its store and takes requests
 //!   one at a time.
+//! - `reply_memory`: the memory for large WebSocket replies, and one address's part of it.
 //! - `http`: the endpoints of section 4.1, which turn requests into commands to that thread:
 //!   the WebSocket (`http::socket`), the blob requests (`http::blobs`), the limits per client
 //!   address (`http::limits`) and the time limit on writing an answer (`http::write_deadline`).
@@ -14,6 +15,7 @@ mod actor;
 mod config;
 mod http;
 mod network;
+mod reply_memory;
 mod sqlite;
 
 use std::sync::Arc;
@@ -22,6 +24,7 @@ use cairndb_relay::{Access, AdmissionRequest, Admit, Open, Relay};
 use cairndb_sync::device_list::{Fingerprint, SyncId};
 
 pub use config::{Admission, Config};
+use reply_memory::ReplyMemory;
 use sqlite::SqliteStore;
 
 /// Runs the relay that `config` describes until the process is asked to stop (SIGTERM or
@@ -30,8 +33,9 @@ use sqlite::SqliteStore;
 ///
 /// # Errors
 ///
-/// A message when [`Config::buffer_bytes`] and [`Config::transfer_bytes`] leave a share too
-/// small, the store cannot be opened or the address cannot be listened on.
+/// A message when [`Config::buffer_bytes`], [`Config::transfer_bytes`] and
+/// [`Config::reply_bytes`] leave a share too small, the store cannot be opened or the address
+/// cannot be listened on.
 pub async fn run(config: Config) -> Result<(), String> {
     run_with(config, Open).await
 }
@@ -65,15 +69,13 @@ pub async fn run_with<A: Access + Send + 'static>(config: Config, access: A) -> 
     };
     let store = SqliteStore::open(&config.store)
         .map_err(|e| format!("the store {}: {e}", config.store.display()))?;
-    // The memory for WebSocket messages read and large replies in flight; blob transfers have
-    // the rest of the buffer.
-    let memory = Arc::new(tokio::sync::Semaphore::new(config.message_bytes()));
+    let replies = Arc::new(ReplyMemory::new(config.reply_bytes));
     let relay = Relay::with_access(config.settings.clone(), store, policy);
-    let commands = actor::start(relay, memory.clone());
+    let commands = actor::start(relay, replies);
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| format!("listening on {}: {e}", config.listen))?;
-    http::serve(listener, commands, memory, &config, stop_signal()).await;
+    http::serve(listener, commands, &config, stop_signal()).await;
     Ok(())
 }
 
@@ -166,18 +168,21 @@ mod tests {
             "CAIRNDB_RELAY_ADMISSION" => Some("closed".to_owned()),
             _ => None,
         };
-        for (buffer, transfer) in [
-            (20 << 20, (4 << 20) - 1),
-            (20 << 20, (14 << 20) + 1),
-            (20 << 20, 21 << 20),
+        for (transfer, reply, named) in [
+            ((4 << 20) - 1, 6 << 20, "transfer_bytes"),
+            ((8 << 20) + 1, 6 << 20, "transfer_bytes"),
+            (21 << 20, 6 << 20, "transfer_bytes"),
+            (8 << 20, (6 << 20) - 1, "reply_bytes"),
+            (8 << 20, (6 << 20) + 1, "reply_bytes"),
         ] {
             let mut config = Config::from_variables(variable).unwrap();
-            config.buffer_bytes = buffer;
+            config.buffer_bytes = 20 << 20;
             config.transfer_bytes = transfer;
+            config.reply_bytes = reply;
             // Refused before the store is opened: this folder does not exist.
             config.store = "no-such-folder/relay.sqlite3".into();
             let error = run(config).await.unwrap_err();
-            assert!(error.contains("transfer_bytes"), "{error}");
+            assert!(error.contains(&format!("(`{named}`)")), "{error}");
         }
     }
 

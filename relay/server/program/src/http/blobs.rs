@@ -25,6 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot};
 use tokio::time::Instant;
 
 use super::limits::{AddressSlot, TRANSFERS_FULL_WAIT};
+use super::write_deadline::least_rate_time;
 use super::{Client, Shared, app_token, ask, refusal_with, refused};
 use crate::actor::{BlobKey, Command};
 
@@ -459,6 +460,20 @@ impl AsRef<[u8]> for Answer {
     }
 }
 
+/// How much a download answers while less than half of the memory for transfers is free: less
+/// than [`MAX_BLOB_READ`], so that slow downloads hold less of it and more clients get a turn. A
+/// device asks again for the rest, as after any answer.
+const SHORT_ANSWER: usize = 1 << 20;
+
+/// The most a download may answer when `free` of the `all` bytes for transfers are free.
+fn most_answered(free: usize, all: usize) -> usize {
+    if free < all / 2 {
+        SHORT_ANSWER
+    } else {
+        MAX_BLOB_READ
+    }
+}
+
 /// The most of a download handed to the HTTP connection at once, so that it holds little of
 /// the answer beyond what the socket takes.
 const ANSWER_FRAME: usize = 64 << 10;
@@ -466,15 +481,27 @@ const ANSWER_FRAME: usize = 64 << 10;
 /// A download's body, given out [`ANSWER_FRAME`] at a time: the answer's memory stays counted
 /// until its last frame has been taken and written. Its places among the transfers in flight
 /// are given back as its last frame is taken, so that a client that has read the whole answer
-/// finds them free.
+/// finds them free. It fails, which ends the connection, when a client is still reading it
+/// after its time ([`answer_time`]): the HTTP connection writes it out in pieces, and the write
+/// deadline starts again with each.
 struct Download {
     rest: Bytes,
     transfer: Option<Transfer>,
+    until: Instant,
+}
+
+/// The least time a client has to read a download.
+const ANSWER_TIME: Duration = Duration::from_secs(60);
+
+/// How long a download of `length` bytes may take to be read: a minute, or, for more than
+/// 960 KiB, the time it takes at 16 KiB a second.
+fn answer_time(length: u64) -> Duration {
+    ANSWER_TIME.max(least_rate_time(length))
 }
 
 impl HttpBody for Download {
     type Data = Bytes;
-    type Error = std::convert::Infallible;
+    type Error = std::io::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -482,6 +509,9 @@ impl HttpBody for Download {
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         if self.rest.is_empty() {
             return Poll::Ready(None);
+        }
+        if Instant::now() >= self.until {
+            return Poll::Ready(Some(Err(std::io::ErrorKind::TimedOut.into())));
         }
         let length = self.rest.len().min(ANSWER_FRAME);
         let frame = self.rest.split_to(length);
@@ -523,7 +553,8 @@ async fn blob_length(shared: &Shared, key: BlobKey) -> Result<Response, ErrorCod
         .into_response())
 }
 
-/// `GET`, with an optional `Range` of one span: at most 4 MiB of it come back, with
+/// `GET`, with an optional `Range` of one span: at most 4 MiB of it (1 MiB while memory is
+/// short, [`most_answered`]) come back, with
 /// `Content-Range` saying which (206); the client asks again for the rest.
 async fn get_blob(
     shared: &Shared,
@@ -543,13 +574,18 @@ async fn get_blob(
     };
     ask(shared, asked, answer).await?;
     let transfer = transfer(shared, address, key.token)?;
-    // The most an answer holds, until the answer says how much it is.
-    let mut budget = take(&shared.transfer_budget, MAX_BLOB_READ).await?;
+    // The most this answer holds, until the answer says how much it is.
+    let free = shared.transfer_budget.available_permits();
+    let most = most_answered(free, shared.transfer_bytes) as u64;
+    let cut = start.saturating_add(most);
+    let end = end.map_or(cut, |end| end.min(cut));
+    let need = usize::try_from(end.saturating_sub(start)).map_err(|_| ErrorCode::Internal)?;
+    let mut budget = take(&shared.transfer_budget, need).await?;
     let (reply, answer) = oneshot::channel();
     let command = Command::GetBlob {
         key,
         start,
-        end,
+        end: Some(end),
         reply,
     };
     let (bytes, size) = match ask(shared, command, answer).await {
@@ -574,6 +610,7 @@ async fn get_blob(
             _budget: budget,
         }),
         transfer: Some(transfer),
+        until: Instant::now() + answer_time(length),
     });
     if whole && headers.get(header::RANGE).is_none() {
         return Ok((StatusCode::OK, body).into_response());
@@ -984,6 +1021,7 @@ mod tests {
                 transfers.take(address).unwrap(),
                 tokens.take_key([1; 32]).unwrap(),
             )),
+            until: Instant::now() + answer_time(length as u64),
         };
         assert!(tokens.take_key([1; 32]).is_none(), "two in flight already");
         assert!(transfers.take(address).is_none());
@@ -1000,6 +1038,35 @@ mod tests {
         drop(frames);
         assert_eq!(memory.available_permits(), MAX_BLOB_READ);
         drop(other);
+    }
+
+    /// A download has one time limit for the whole of it, however steadily it is read: 256
+    /// seconds for 4 MiB, a minute for a small one. Past it the body fails and gives its memory
+    /// back.
+    #[tokio::test(start_paused = true)]
+    async fn a_download_ends_when_its_time_is_up() {
+        let memory = Arc::new(Semaphore::new(MAX_BLOB_READ));
+        for (length, seconds) in [(MAX_BLOB_READ, 256), (2 * ANSWER_FRAME, 60)] {
+            let permits = u32::try_from(length).unwrap();
+            let mut body = Download {
+                rest: Bytes::from_owner(Answer {
+                    bytes: vec![7; length],
+                    _budget: memory.clone().try_acquire_many_owned(permits).unwrap(),
+                }),
+                transfer: None,
+                until: Instant::now() + answer_time(length as u64),
+            };
+            assert!(matches!(body.frame().await, Some(Ok(_))));
+            tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+            if length > 2 * ANSWER_FRAME {
+                assert!(matches!(body.frame().await, Some(Ok(_))), "in time");
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let failed = body.frame().await.expect("not the end").unwrap_err();
+            assert_eq!(failed.kind(), std::io::ErrorKind::TimedOut);
+            drop(body);
+            assert_eq!(memory.available_permits(), MAX_BLOB_READ);
+        }
     }
 
     #[test]

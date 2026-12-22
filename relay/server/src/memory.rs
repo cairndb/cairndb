@@ -238,14 +238,20 @@ impl RelayStore for MemoryStore {
         sync_id: &SyncId,
         device_id: &DeviceId,
         from: u64,
-        count: usize,
+        (count, bytes): (usize, usize),
     ) -> Result<Vec<Vec<u8>>, Infallible> {
         Ok(self
             .db(sync_id)
             .map(|db| {
+                let mut read = 0;
                 db.batches
                     .range((*device_id, from)..=(*device_id, u64::MAX))
                     .take(count)
+                    .take_while(|(_, batch)| {
+                        let more = read <= bytes;
+                        read += batch.len();
+                        more
+                    })
                     .map(|(_, batch)| batch.clone())
                     .collect()
             })

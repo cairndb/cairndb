@@ -1,6 +1,6 @@
 //! The program's own limits: connections overall and per client address, requests per
-//! address with and without a trusted proxy, requests waiting on a WebSocket, and a large
-//! message before a login.
+//! address with and without a trusted proxy, requests waiting on a WebSocket, a large message
+//! before a login, and replies that a client does not read.
 
 mod common;
 
@@ -299,4 +299,179 @@ fn a_large_message_before_a_login_is_refused_before_it_is_all_read() {
         !matches!(body, Wire::Error { code, .. } if code == ErrorCode::TooLarge.code()),
         "{body:?}"
     );
+}
+
+/// Fills A's database with 5 MiB of batches, 1 MiB each, so that a `fetchBatches` with `maxBytes`
+/// 4 MiB is answered with 4 of them.
+fn store_batches(socket: &mut tungstenite::WebSocket<MaybeTlsStream<TcpStream>>) {
+    use cairndb_sync::batch::Header;
+    use cairndb_sync::protocol::{Body as Wire, Outcome, Value};
+
+    for number in 1..=5 {
+        let header = Header {
+            suite: 1,
+            sync_id: SYNC_ID,
+            device_id: [1; 16],
+            number,
+            epoch: 1,
+        };
+        let mut batch = header.to_bytes().to_vec();
+        batch.resize(1 << 20, 7);
+        let put = Wire::PutBatches {
+            sync_id: SYNC_ID,
+            batches: vec![batch],
+        };
+        let stored = Outcome {
+            code: 0,
+            value: Value::Uint(0),
+        };
+        assert_eq!(
+            request(socket, 100 + u32::try_from(number).unwrap(), put),
+            Wire::Results {
+                results: vec![stored]
+            }
+        );
+    }
+}
+
+/// A `fetchBatches` of the 4 batches that fit in 4 MiB.
+fn fetch() -> cairndb_sync::protocol::Body {
+    cairndb_sync::protocol::Body::FetchBatches {
+        sync_id: SYNC_ID,
+        since: std::collections::BTreeMap::new(),
+        max_bytes: 4 << 20,
+    }
+}
+
+/// Sends `count` requests of [`fetch`], with ids from 1, and reads no reply.
+fn ask_for_batches(socket: &mut tungstenite::WebSocket<MaybeTlsStream<TcpStream>>, count: u32) {
+    for id in 1..=count {
+        let request = cairndb_sync::protocol::Message::new(id, fetch()).encode();
+        socket.write(Message::Binary(request.into())).unwrap();
+    }
+    socket.flush().unwrap();
+}
+
+/// A client that asks for much and reads none of it does not hold up other clients: with the
+/// least buffer, 100 `fetchBatches` of 4 MiB each on one WebSocket, none of the replies read,
+/// delay neither a large message nor a `ping` on others. Once the client does read, slowly at
+/// first, every one of its requests has its batches, in order: none was refused or lost.
+#[test]
+fn replies_not_read_do_not_hold_up_other_clients() {
+    use std::time::Instant;
+
+    use cairndb_sync::protocol::{Body as Wire, Message as WireMessage};
+
+    const FETCHES: u32 = 100;
+
+    let folder = Folder::new("unread-replies");
+    let port = free_port();
+    let least = ("CAIRNDB_RELAY_BUFFER_BYTES", "20971520");
+    let _relay = RelayProcess::start_with(port, &folder.0.join("relay.sqlite3"), &[least]);
+    let (mut slow, _token, keys) = logged_in_as_a(port);
+    store_batches(&mut slow);
+    let (mut large, _token) = log_in_again(port, &keys);
+    let (mut small, _token) = log_in_again(port, &keys);
+    for socket in [&slow, &large, &small] {
+        if let MaybeTlsStream::Plain(stream) = socket.get_ref() {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+        }
+    }
+
+    ask_for_batches(&mut slow, FETCHES);
+    // The relay has made the replies it could, and the network holds what it can of them.
+    std::thread::sleep(Duration::from_secs(2));
+
+    // A message of 5 MiB (of no use: its batch is malformed), then a ping on another WebSocket,
+    // which would wait behind it for memory.
+    let asked = Instant::now();
+    let put = Wire::PutBatches {
+        sync_id: SYNC_ID,
+        batches: vec![vec![0; 5 << 20]],
+    };
+    large
+        .send(Message::Binary(WireMessage::new(7, put).encode().into()))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(request(&mut small, 8, Wire::Ping), Wire::Pong);
+    let ping = asked.elapsed();
+    let Message::Binary(reply) = large.read().unwrap() else {
+        panic!("a reply")
+    };
+    assert_eq!(WireMessage::decode(&reply).unwrap().request_id, 7);
+    let put = asked.elapsed();
+    assert!(
+        ping < Duration::from_secs(5) && put < Duration::from_secs(5),
+        "the ping waited {ping:?}, the large message {put:?}"
+    );
+
+    for id in 1..=FETCHES {
+        if id <= 5 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let Message::Binary(bytes) = slow.read().unwrap() else {
+            panic!("a reply")
+        };
+        let reply = WireMessage::decode(&bytes).unwrap();
+        assert_eq!(reply.request_id, id);
+        let Wire::Batches { batches, more, .. } = reply.body else {
+            panic!("batches, not {:?}", reply.body)
+        };
+        assert_eq!((batches.len(), more), (4, true));
+    }
+}
+
+/// One address does not use up the memory for replies: while it holds all it may on four
+/// connections that read nothing, a client at another address gets its batches at once, each
+/// time.
+#[test]
+fn replies_not_read_at_one_address_leave_memory_for_another() {
+    use std::time::Instant;
+
+    use cairndb_sync::protocol::Body as Wire;
+    use tungstenite::client::IntoClientRequest;
+
+    let folder = Folder::new("unread-address");
+    let port = free_port();
+    // The replies have 16 MiB of it: four of 4 MiB and a little do not fit.
+    let _relay = RelayProcess::start_with(
+        port,
+        &folder.0.join("relay.sqlite3"),
+        &[
+            ("CAIRNDB_RELAY_BUFFER_BYTES", "67108864"),
+            ("CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER", "X-Forwarded-For"),
+        ],
+    );
+    let (mut first, _token, keys) = logged_in_as_a(port);
+    store_batches(&mut first);
+    let from = |address: &str| {
+        let mut request = format!("ws://127.0.0.1:{port}/v1/sync")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("X-Forwarded-For", address.parse().unwrap());
+        let (socket, _) = tungstenite::connect(request).unwrap();
+        log_in_on(socket, port, &keys).0
+    };
+    let mut slow: Vec<_> = (0..4).map(|_| from("192.0.2.1")).collect();
+    let mut other = from("192.0.2.2");
+    for socket in &mut slow {
+        ask_for_batches(socket, 100);
+    }
+    std::thread::sleep(Duration::from_secs(2));
+
+    let asked = Instant::now();
+    for id in 10..15 {
+        let reply = request(&mut other, id, fetch());
+        assert!(
+            matches!(&reply, Wire::Batches { batches, .. } if batches.len() == 4),
+            "{reply:?}"
+        );
+    }
+    let waited = asked.elapsed();
+    assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+    drop(slow);
 }

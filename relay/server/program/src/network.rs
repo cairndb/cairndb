@@ -1,7 +1,21 @@
 //! [`Network`]: an address and its prefix length, such as `10.0.0.0/8`, for the proxies the
-//! program trusts.
+//! program trusts; and [`address_block`], the addresses that a limit per address counts as one.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use cairndb_relay::address_key;
+
+/// The block of addresses `address` counts under in a limit per address: an IPv6 address by its
+/// first `prefix` bits, at most 64, an IPv4 address (also one written as IPv6) whole.
+pub(crate) fn address_block(address: IpAddr, prefix: u32) -> IpAddr {
+    match address_key(address) {
+        IpAddr::V6(v6) => {
+            let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
+            IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
+        }
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
 
 /// An address and how many of its leading bits a network shares, such as `10.0.0.0/8`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

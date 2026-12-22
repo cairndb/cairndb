@@ -1,5 +1,7 @@
-//! [`WriteDeadline`]: a connection's socket, on which writing one answer may take at most a
-//! minute, so that a client that reads slowly or not at all cannot hold the answer's memory.
+//! [`WriteDeadline`]: a connection's socket, on which a write that is not flushed out in a
+//! minute fails, or later while the client keeps reading at 16 KiB a second, so that a client
+//! that does not read cannot hold what is written to it. A long download is flushed many times,
+//! and has a time limit of its own (`blobs`).
 
 use std::future::Future;
 use std::io;
@@ -9,45 +11,77 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 
-/// How long writing an answer may take, from its first byte until all of it has gone out:
-/// 4 MiB, the most of one, at about 70 KB a second.
+/// How long a write may take, from its first byte until all of it is flushed out, or until a
+/// client is held to [`LEAST_RATE`].
 const WRITE_DEADLINE: Duration = Duration::from_secs(60);
+/// The bytes a second that a client must read, on average, of an answer that takes longer.
+const LEAST_RATE: u64 = 16 << 10;
+
+/// The time `bytes` take at [`LEAST_RATE`].
+pub(super) fn least_rate_time(bytes: u64) -> Duration {
+    Duration::from_millis(bytes.saturating_mul(1_000) / LEAST_RATE)
+}
 
 /// A socket whose writes fail with `TimedOut` once its limit ([`WRITE_DEADLINE`]) has passed
-/// since the first write that is not yet flushed out. HTTP writes an answer, then flushes it;
-/// a WebSocket flushes each message.
+/// since the first write that is not yet flushed out, or, if that is later, the time that the
+/// bytes written since then take at [`LEAST_RATE`]. A WebSocket flushes each message whole. HTTP
+/// flushes a short answer once, and a download each time its buffer is full, about every
+/// 448 KiB: the limit then starts again.
 pub(super) struct WriteDeadline {
     stream: TcpStream,
     limit: Duration,
-    /// Running from the first write since the last flush.
-    deadline: Option<Pin<Box<Sleep>>>,
+    /// The time given for bytes written.
+    time: fn(u64) -> Duration,
+    /// From the first write since the last flush.
+    writing: Option<Writing>,
+}
+
+/// An answer being written.
+struct Writing {
+    started: Instant,
+    written: u64,
+    deadline: Pin<Box<Sleep>>,
 }
 
 impl WriteDeadline {
     pub(super) fn new(stream: TcpStream) -> Self {
-        Self::with(stream, WRITE_DEADLINE)
+        Self::with(stream, WRITE_DEADLINE, least_rate_time)
     }
 
-    fn with(stream: TcpStream, limit: Duration) -> Self {
+    fn with(stream: TcpStream, limit: Duration, time: fn(u64) -> Duration) -> Self {
         Self {
             stream,
             limit,
-            deadline: None,
+            time,
+            writing: None,
         }
     }
 
     /// Starts the deadline if it is not running; `TimedOut` once it has passed. While a write
     /// waits, the deadline's timer wakes the task when it passes.
     fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        let deadline = self
-            .deadline
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.limit)));
-        if deadline.as_mut().poll(cx).is_ready() {
+        let writing = self.writing.get_or_insert_with(|| Writing {
+            started: Instant::now(),
+            written: 0,
+            deadline: Box::pin(tokio::time::sleep(self.limit)),
+        });
+        if writing.deadline.as_mut().poll(cx).is_ready() {
             return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(())
+    }
+
+    /// Counts what a write took, which may move the deadline.
+    fn count(&mut self, wrote: &Poll<io::Result<usize>>) {
+        if let (Poll::Ready(Ok(bytes)), Some(writing)) = (wrote, &mut self.writing) {
+            writing.written += *bytes as u64;
+            let time = (self.time)(writing.written);
+            if time > self.limit {
+                writing.deadline.as_mut().reset(writing.started + time);
+            }
+        }
     }
 }
 
@@ -69,7 +103,9 @@ impl AsyncWrite for WriteDeadline {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         this.check(cx)?;
-        Pin::new(&mut this.stream).poll_write(cx, buf)
+        let wrote = Pin::new(&mut this.stream).poll_write(cx, buf);
+        this.count(&wrote);
+        wrote
     }
 
     fn poll_write_vectored(
@@ -79,7 +115,9 @@ impl AsyncWrite for WriteDeadline {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         this.check(cx)?;
-        Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
+        let wrote = Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
+        this.count(&wrote);
+        wrote
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -91,7 +129,7 @@ impl AsyncWrite for WriteDeadline {
         this.check(cx)?;
         let flushed = Pin::new(&mut this.stream).poll_flush(cx);
         if matches!(flushed, Poll::Ready(Ok(()))) {
-            this.deadline = None;
+            this.writing = None;
         }
         flushed
     }
@@ -116,7 +154,8 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let _reader_that_never_reads = TcpStream::connect(address).await.unwrap();
         let (stream, _) = listener.accept().await.unwrap();
-        let mut socket = WriteDeadline::with(stream, Duration::from_millis(300));
+        let mut socket =
+            WriteDeadline::with(stream, Duration::from_millis(300), |_| Duration::ZERO);
         let started = std::time::Instant::now();
         let chunk = vec![0; 1 << 20];
         let failed = loop {
@@ -129,7 +168,8 @@ mod tests {
 
         let mut reader = TcpStream::connect(address).await.unwrap();
         let (stream, _) = listener.accept().await.unwrap();
-        let mut socket = WriteDeadline::with(stream, Duration::from_millis(300));
+        let mut socket =
+            WriteDeadline::with(stream, Duration::from_millis(300), |_| Duration::ZERO);
         let read = tokio::spawn(async move {
             let mut all = Vec::new();
             tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut all)
@@ -144,5 +184,37 @@ mod tests {
         }
         socket.shutdown().await.unwrap();
         assert_eq!(read.await.unwrap(), 20);
+    }
+
+    /// A client that reads slowly but steadily gets the whole of an answer that takes longer
+    /// than the limit.
+    #[tokio::test]
+    async fn a_steady_reader_has_longer_than_the_limit() {
+        const LENGTH: usize = 32 << 20;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let limit = Duration::from_millis(300);
+        let mut socket = WriteDeadline::with(stream, limit, least_rate_time);
+        let read = tokio::spawn(async move {
+            let mut piece = vec![0; 256 << 10];
+            let mut all = 0;
+            while let Ok(n @ 1..) = tokio::io::AsyncReadExt::read(&mut reader, &mut piece).await {
+                all += n;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            all
+        });
+        let started = std::time::Instant::now();
+        let chunk = vec![0; 1 << 20];
+        for _ in 0..LENGTH >> 20 {
+            socket.write_all(&chunk).await.unwrap();
+        }
+        assert!(started.elapsed() > limit, "too fast to show anything");
+        socket.shutdown().await.unwrap();
+        assert_eq!(read.await.unwrap(), LENGTH);
     }
 }

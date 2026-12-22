@@ -4,19 +4,21 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use cairndb_relay::address_key;
 
+use crate::network::address_block;
+
 /// How long a client whose address holds all its connections waits to try again, when it can
 /// be told (a WebSocket through a proxy).
 pub(super) const ADDRESS_FULL_WAIT: u64 = 60_000;
 /// Blob uploads and downloads one session token may have in flight at once: each may hold
 /// 4 MiB of the memory for transfers, an upload's part for about 10 seconds, a download until
-/// it is written, which may take a minute when the client is slow.
+/// it is written, which may take a few minutes when the client is slow.
 pub(super) const TRANSFERS_PER_TOKEN: usize = 2;
 /// How long a client with as many transfers in flight as it may waits to try another.
 pub(super) const TRANSFERS_FULL_WAIT: u64 = 1_000;
@@ -93,14 +95,7 @@ impl Addresses {
     /// A place for one more connection (or transfer) from `address`; `None` when it holds as
     /// many as it may.
     pub(super) fn take(self: &Arc<Self>, address: IpAddr) -> Option<AddressSlot> {
-        let key = match address_key(address) {
-            IpAddr::V6(v6) => {
-                let mask = u128::MAX.checked_shl(128 - self.prefix).unwrap_or(0);
-                IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
-            }
-            v4 @ IpAddr::V4(_) => v4,
-        };
-        let slot = self.take_key(key);
+        let slot = self.take_key(address_block(address, self.prefix));
         if slot.is_none() && !self.warned.swap(true, Ordering::Relaxed) {
             // No address is written to the logs (spec/sync.md 10.1).
             eprintln!(

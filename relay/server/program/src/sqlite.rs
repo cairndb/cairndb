@@ -444,7 +444,7 @@ impl RelayStore for SqliteStore {
         sync_id: &SyncId,
         device_id: &DeviceId,
         from: u64,
-        count: usize,
+        (count, bytes): (usize, usize),
     ) -> rusqlite::Result<Vec<Vec<u8>>> {
         let mut query = self.db.prepare_cached(
             "SELECT bytes FROM batches WHERE sync_id = ?1 AND device_id = ?2 AND number >= ?3
@@ -454,8 +454,16 @@ impl RelayStore for SqliteStore {
             return Ok(Vec::new());
         };
         let limit = i64::try_from(count).unwrap_or(i64::MAX);
-        let rows = query.query_map(params![sync_id, device_id, from, limit], |row| row.get(0))?;
-        rows.collect()
+        let mut rows = query.query(params![sync_id, device_id, from, limit])?;
+        let (mut batches, mut read) = (Vec::new(), 0);
+        while read <= bytes
+            && let Some(row) = rows.next()?
+        {
+            let batch: Vec<u8> = row.get(0)?;
+            read += batch.len();
+            batches.push(batch);
+        }
+        Ok(batches)
     }
 
     fn batch_heads(&self, sync_id: &SyncId) -> rusqlite::Result<BTreeMap<DeviceId, u64>> {
@@ -1063,12 +1071,19 @@ mod tests {
             store.put_batch(&SYNC_ID, &[4; 16], number, b"bb").unwrap();
         }
         assert_eq!(
-            store.batches_from(&SYNC_ID, &[4; 16], 2, 5).unwrap().len(),
+            store
+                .batches_from(&SYNC_ID, &[4; 16], 2, (5, 1 << 20))
+                .unwrap()
+                .len(),
             2
         );
         assert_eq!(store.batch_heads(&SYNC_ID).unwrap()[&[4; 16]], 3);
         assert_eq!(store.batch(&SYNC_ID, &[4; 16], u64::MAX).unwrap(), None);
-        let above = store.batches_from(&SYNC_ID, &[4; 16], u64::MAX, 5).unwrap();
+        let one = store.batches_from(&SYNC_ID, &[4; 16], 1, (5, 1)).unwrap();
+        assert_eq!(one.len(), 1, "none after the one that passes the bytes");
+        let above = store
+            .batches_from(&SYNC_ID, &[4; 16], u64::MAX, (5, 1 << 20))
+            .unwrap();
         assert_eq!(above, Vec::<Vec<u8>>::new());
         assert_eq!(store.used(&SYNC_ID).unwrap(), 6 + 1);
     }
@@ -1291,7 +1306,9 @@ mod tests {
                 .unwrap(),
             1
         );
-        let left = store.batches_from(&SYNC_ID, &[4; 16], 0, 10).unwrap();
+        let left = store
+            .batches_from(&SYNC_ID, &[4; 16], 0, (10, 1 << 20))
+            .unwrap();
         assert_eq!(left.len(), 2, "batches 3 and 4");
         assert_eq!(store.batch_heads(&SYNC_ID).unwrap()[&[4; 16]], 4);
         for (address, size, touched) in [([5; 32], 10, 100), ([6; 32], 10, 101), ([7; 32], 2, 0)] {

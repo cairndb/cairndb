@@ -206,7 +206,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             while next <= head {
                 let page = self
                     .store
-                    .batches_from(&sync_id, &id, next, PAGE)
+                    .batches_from(&sync_id, &id, next, (PAGE, max.saturating_sub(size)))
                     .map_err(internal)?;
                 if page.is_empty() {
                     break;

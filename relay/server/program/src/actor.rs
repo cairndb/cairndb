@@ -12,35 +12,46 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cairndb_crypto::OsRandom;
 use cairndb_relay::{Access, BlobUpload, ConnectionId, Deleted, Output, Relay, RelayStore};
 use cairndb_sync::device_list::{Hash, SyncId};
-use cairndb_sync::protocol::{Body, ErrorCode, Message, Value};
+use cairndb_sync::protocol::{Body, ErrorCode, MAX_MESSAGE_BYTES, Message, Value};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc::UnboundedSender, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc::UnboundedSender, oneshot};
+
+use crate::reply_memory::{ReplyMemory, ReplyShare};
 
 /// The longest the relay goes without a tick.
 const MOST_BETWEEN_TICKS: u64 = 60_000;
-/// The largest message to a connection not counted in the memory for bytes in flight: a
-/// connection has at most 32 such replies waiting (its places), 128 KiB, from requests of its
-/// own. Larger ones (`fetchBatches`, `fetchEntries` and the like, read-only) are counted.
-pub(crate) const UNCOUNTED_MESSAGE: usize = 4 << 10;
-/// The wait told with `rateLimited` when there is no memory for a reply.
-const NO_MEMORY_WAIT: u64 = 1_000;
+/// The largest reply not counted in the memory for replies, so never refused for it: the pong of
+/// a `ping`, and every `loginResult` (256 databases take about 5 KiB). A connection has at most
+/// 32 such replies waiting (its places), 256 KiB, from requests of its own. Larger ones are
+/// counted; a request with one may be sent again, as it only reads, or, for `putBatches`, finds
+/// its batches stored.
+const UNCOUNTED_MESSAGE: usize = 8 << 10;
+/// The most bytes that may wait to be written to a connection when a push for it comes. Its
+/// replies stay within 6 MiB (`http::socket`); pushes come without its asking, and one this far
+/// behind in reading them is closed, so that they do not grow without end.
+const PUSH_BACKLOG: usize = 2 * MAX_MESSAGE_BYTES;
+/// The wait told with `rateLimited` when there is no memory for a reply, for which the connection
+/// is not read either: making a reply costs the relay's thread its work, refused or not.
+pub(crate) const NO_MEMORY_WAIT: u64 = 1_000;
 /// The least wait told with `goodbye` `unavailable` when the relay stops: about as long as a
 /// restart takes.
 const STOP_RETRY: u64 = 5_000;
 
 /// What a connection's task gets from the relay.
-#[derive(Debug)]
 pub(crate) enum ToConnection {
     /// A binary message to send; with the place of the request it answers, given back once it
     /// is written, so that a client that does not read its replies cannot send more requests;
-    /// and, for a message over [`UNCOUNTED_MESSAGE`], its share of the memory for bytes in
-    /// flight, given back once it is written too.
+    /// and, for a message over [`UNCOUNTED_MESSAGE`], its share of the memory for replies,
+    /// given back once it is written too.
     Send {
         message: Vec<u8>,
         place: Option<OwnedSemaphorePermit>,
-        budget: Option<OwnedSemaphorePermit>,
+        budget: Option<ReplyShare>,
+        /// For a reply refused for want of memory: the connection's turn, to be given back
+        /// [`NO_MEMORY_WAIT`] milliseconds after it is written.
+        rest: Option<OwnedSemaphorePermit>,
     },
     /// Close with this code, after the messages sent before.
     Close(u16),
@@ -51,6 +62,8 @@ pub(crate) enum ToConnection {
 pub(crate) struct Outbox {
     pub(crate) to: UnboundedSender<ToConnection>,
     pub(crate) state: Arc<Outgoing>,
+    /// The client's address, which the memory for replies counts by.
+    pub(crate) address: IpAddr,
 }
 
 /// What the relay's thread tells a WebSocket's task, besides its messages.
@@ -61,6 +74,11 @@ pub(crate) struct Outgoing {
     pub(crate) queued: AtomicUsize,
     /// Whether a login opened a database on it: before, its messages are kept small.
     pub(crate) logged_in: AtomicBool,
+    /// Whether it is too far behind in reading its pushes: it gets what was sent to it before
+    /// and is closed, and is read no more.
+    pub(crate) behind: AtomicBool,
+    /// Told when `behind` becomes true, which limits the time for what is left.
+    pub(crate) drain: Notify,
 }
 
 /// A blob request's token, the app's token if it carried one, and the blob it names.
@@ -90,16 +108,20 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<(), ErrorCode>>,
     },
     /// A binary message from a connection, with one of the connection's places for a request
-    /// waiting for its reply, which goes with the reply, and its bytes' share of the memory
-    /// for bytes in flight, given back once the relay has handled it.
+    /// waiting for its reply, which goes with the reply; the connection's turn, given back once
+    /// the reply is handed over and counted in [`Outgoing::queued`]; and its bytes' share of the
+    /// memory for messages, given back once the relay has handled it.
     Message {
         id: ConnectionId,
         bytes: Vec<u8>,
         place: OwnedSemaphorePermit,
+        turn: OwnedSemaphorePermit,
         budget: OwnedSemaphorePermit,
     },
     /// Whether the relay's thread is running: it answers at once.
     Health { reply: oneshot::Sender<()> },
+    /// The client of a connection still reads a message, which takes long: it is not silent.
+    Reading { id: ConnectionId },
     /// A connection closed by the device or the network.
     Closed { id: ConnectionId },
     /// The checks of an upload of a blob of `size` bytes from `offset`, before any of its
@@ -144,9 +166,18 @@ pub(crate) enum Command {
     Stop { reply: oneshot::Sender<()> },
 }
 
-/// Starts the relay's thread; returns where to send it commands. The thread ends when every
+/// What goes with the reply to a connection's request: its place, and its turn, given back when
+/// the reply has been handed over.
+struct Asked {
+    by: ConnectionId,
+    place: OwnedSemaphorePermit,
+    turn: OwnedSemaphorePermit,
+}
+
+/// Starts the relay's thread, which takes the memory of large replies from `memory`; returns
+/// where to send it commands. The thread ends when every
 /// sender is dropped.
-pub(crate) fn start<S, A>(relay: Relay<S, A>, memory: Arc<Semaphore>) -> mpsc::Sender<Command>
+pub(crate) fn start<S, A>(relay: Relay<S, A>, memory: Arc<ReplyMemory>) -> mpsc::Sender<Command>
 where
     S: RelayStore + Send + 'static,
     A: Access + Send + 'static,
@@ -172,7 +203,7 @@ where
 fn run<S: RelayStore, A: Access>(
     mut relay: Relay<S, A>,
     inbox: &mpsc::Receiver<Command>,
-    memory: &Arc<Semaphore>,
+    memory: &Arc<ReplyMemory>,
 ) {
     let mut connections: HashMap<ConnectionId, Outbox> = HashMap::new();
     // Waits are measured with the monotonic clock, so that a step of the wall clock does
@@ -193,8 +224,8 @@ fn run<S: RelayStore, A: Access>(
                 return;
             }
             Ok(command) => {
-                let (out, place) = handle(&mut relay, &mut connections, command);
-                deliver(&mut connections, memory, out, place);
+                let (out, asked) = handle(&mut relay, &mut connections, command);
+                deliver(&mut connections, memory, out, asked);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -221,7 +252,7 @@ fn handle<S: RelayStore, A: Access>(
     relay: &mut Relay<S, A>,
     connections: &mut HashMap<ConnectionId, Outbox>,
     command: Command,
-) -> (Vec<Output>, Option<(ConnectionId, OwnedSemaphorePermit)>) {
+) -> (Vec<Output>, Option<Asked>) {
     let time = now();
     match command {
         Command::Connect {
@@ -244,6 +275,7 @@ fn handle<S: RelayStore, A: Access>(
             id,
             bytes,
             place,
+            turn,
             budget,
         } => {
             let out = relay.receive(id, &bytes, time, &OsRandom);
@@ -253,11 +285,17 @@ fn handle<S: RelayStore, A: Access>(
             {
                 outbox.state.logged_in.store(true, Ordering::Relaxed);
             }
-            return (out, Some((id, place)));
+            let asked = Asked {
+                by: id,
+                place,
+                turn,
+            };
+            return (out, Some(asked));
         }
         Command::Health { reply } => {
             let _ = reply.send(());
         }
+        Command::Reading { id } => relay.still_there(id, time),
         Command::Closed { id } => {
             connections.remove(&id);
             relay.close(id, time);
@@ -347,19 +385,32 @@ fn handle_blob<S: RelayStore, A: Access>(relay: &mut Relay<S, A>, command: Comma
 }
 
 /// Hands each output to its connection's task; a closed connection is forgotten. The place of
-/// the request just handled goes with the first message to its connection, the reply.
+/// the request just handled goes with the first message to its connection, the reply; its turn
+/// is given back at the end, when the reply's bytes are counted, or, for a reply refused for
+/// want of memory, later. A connection that is far behind
+/// in reading is forgotten when a push comes: its task writes what it was given, then ends.
 fn deliver(
     connections: &mut HashMap<ConnectionId, Outbox>,
-    memory: &Arc<Semaphore>,
+    memory: &Arc<ReplyMemory>,
     out: Vec<Output>,
-    mut place: Option<(ConnectionId, OwnedSemaphorePermit)>,
+    asked: Option<Asked>,
 ) {
+    let (mut place, mut turn) = asked.map_or((None, None), |asked| {
+        (Some((asked.by, asked.place)), Some(asked.turn))
+    });
     for output in out {
         match output {
             Output::Send { to, message } => {
                 let with = place.take_if(|(id, _)| *id == to).map(|(_, place)| place);
                 if let Some(outbox) = connections.get(&to) {
-                    let (message, budget) = counted(memory, message, with.is_some());
+                    let push = with.is_none();
+                    if push && outbox.state.queued.load(Ordering::Relaxed) > PUSH_BACKLOG {
+                        outbox.state.behind.store(true, Ordering::Relaxed);
+                        outbox.state.drain.notify_one();
+                        connections.remove(&to);
+                        continue;
+                    }
+                    let (message, budget, refused) = counted(memory, outbox.address, message, push);
                     outbox
                         .state
                         .queued
@@ -368,6 +419,7 @@ fn deliver(
                         message,
                         place: with,
                         budget,
+                        rest: if refused { turn.take() } else { None },
                     });
                 }
             }
@@ -380,29 +432,29 @@ fn deliver(
     }
 }
 
-/// A message with its share of the memory for bytes in flight, when it is over
-/// [`UNCOUNTED_MESSAGE`]. A reply for which there is no memory left becomes `rateLimited` (the
-/// replies that large are to read-only requests, which the device asks again); another message
-/// (a push) goes uncounted.
+/// A message to a client at `address` with its share of the memory for replies, when it is over
+/// [`UNCOUNTED_MESSAGE`]. A reply for which there is no memory, overall or for the address,
+/// becomes `rateLimited` (then the last value is true), and the device asks again; a push goes uncounted, up to
+/// [`PUSH_BACKLOG`].
 fn counted(
-    memory: &Arc<Semaphore>,
+    memory: &Arc<ReplyMemory>,
+    address: IpAddr,
     message: Vec<u8>,
-    reply: bool,
-) -> (Vec<u8>, Option<OwnedSemaphorePermit>) {
+    push: bool,
+) -> (Vec<u8>, Option<ReplyShare>, bool) {
     if message.len() <= UNCOUNTED_MESSAGE {
-        return (message, None);
+        return (message, None, false);
     }
-    let share = u32::try_from(message.len())
-        .ok()
-        .and_then(|bytes| memory.clone().try_acquire_many_owned(bytes).ok());
-    if share.is_some() || !reply {
-        return (message, share);
+    let share = memory.take(address, message.len());
+    if share.is_some() || push {
+        return (message, share, false);
     }
     let refusal = Body::Error {
         code: ErrorCode::RateLimited.code(),
         value: Value::Uint(NO_MEMORY_WAIT),
     };
-    (Message::new(request_id(&message), refusal).encode(), None)
+    let refusal = Message::new(request_id(&message), refusal).encode();
+    (refusal, None, true)
 }
 
 /// The request id of a message the relay encoded, read without decoding the rest: the CBOR
@@ -442,32 +494,54 @@ fn now() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::Semaphore;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
     use super::*;
 
+    const ID: ConnectionId = 1;
+
+    /// One connection, the state its task shares, and what its task would receive.
+    fn one_connection() -> (
+        HashMap<ConnectionId, Outbox>,
+        Arc<Outgoing>,
+        UnboundedReceiver<ToConnection>,
+    ) {
+        let (to, from_relay) = unbounded_channel();
+        let state = Arc::new(Outgoing::default());
+        let outbox = Outbox {
+            to,
+            state: state.clone(),
+            address: IpAddr::from([192, 0, 2, 1]),
+        };
+        (HashMap::from([(ID, outbox)]), state, from_relay)
+    }
+
+    /// A request of the connection, with a place of `places` and the turn of `turns`.
+    fn asked(places: &Arc<Semaphore>, turns: &Arc<Semaphore>) -> Asked {
+        Asked {
+            by: ID,
+            place: places.clone().try_acquire_owned().unwrap(),
+            turn: turns.clone().try_acquire_owned().unwrap(),
+        }
+    }
+
     /// The bytes handed to a connection are counted until its task has written them, and its
-    /// reply carries the request's place.
+    /// reply carries the request's place; the turn comes back once they are counted.
     #[test]
     fn messages_handed_to_a_connection_are_counted() {
-        let (to, mut from_relay) = tokio::sync::mpsc::unbounded_channel();
-        let state = Arc::new(Outgoing::default());
-        let id: ConnectionId = 1;
-        let mut connections = HashMap::from([(
-            id,
-            Outbox {
-                to,
-                state: state.clone(),
-            },
-        )]);
-        let memory = Arc::new(Semaphore::new(1 << 20));
+        let (mut connections, state, mut from_relay) = one_connection();
+        let memory = Arc::new(ReplyMemory::new(1 << 20));
         let places = Arc::new(Semaphore::new(1));
-        let place = places.clone().try_acquire_owned().unwrap();
+        let turns = Arc::new(Semaphore::new(1));
+        let asked = asked(&places, &turns);
         let out = vec![
             Output::Send {
-                to: id,
+                to: ID,
                 message: vec![0; 100],
             },
             Output::Send {
-                to: id,
+                to: ID,
                 message: vec![0; 20],
             },
             Output::Send {
@@ -475,12 +549,15 @@ mod tests {
                 message: vec![0; 7],
             },
         ];
-        deliver(&mut connections, &memory, out, Some((id, place)));
+        deliver(&mut connections, &memory, out, Some(asked));
         assert_eq!(state.queued.load(Ordering::Relaxed), 120);
+        assert_eq!(places.available_permits(), 0);
+        assert_eq!(turns.available_permits(), 1);
         let Ok(ToConnection::Send {
             message,
             place: Some(_),
             budget: None,
+            rest: None,
         }) = from_relay.try_recv()
         else {
             panic!("the reply, with its place");
@@ -492,26 +569,42 @@ mod tests {
         ));
     }
 
-    /// 32 replies of 4 MiB to a connection that reads none hold no more than the memory for
-    /// bytes in flight: those past it are answered `rateLimited`, and the memory comes back as
-    /// the replies are written.
+    /// 32 replies of 4 MiB to clients of one address that read none hold no more than the
+    /// address's quarter of the memory for replies: those past it are answered `rateLimited`,
+    /// while a `loginResult` for 256 databases is not. The memory comes back when the replies
+    /// are written, or dropped with their connection.
     #[test]
     fn large_replies_take_their_memory_or_are_refused() {
-        let (to, mut from_relay) = tokio::sync::mpsc::unbounded_channel();
-        let state = Arc::new(Outgoing::default());
-        let id: ConnectionId = 1;
-        let mut connections = HashMap::from([(id, Outbox { to, state })]);
-        let memory = Arc::new(Semaphore::new(20 << 20));
-        let places = Arc::new(Semaphore::new(32));
+        let (mut connections, _state, mut from_relay) = one_connection();
+        let memory = Arc::new(ReplyMemory::new(80 << 20));
+        let places = Arc::new(Semaphore::new(34));
+        let turns = Arc::new(Semaphore::new(1));
         let large = Body::MailboxBody {
             body: Some(vec![1; 4 << 20]),
         };
+        let mut rested = 0;
         for request in 1..=32 {
-            let place = places.clone().try_acquire_owned().unwrap();
             let message = Message::new(request, large.clone()).encode();
-            let out = vec![Output::Send { to: id, message }];
-            deliver(&mut connections, &memory, out, Some((id, place)));
+            let out = vec![Output::Send { to: ID, message }];
+            deliver(&mut connections, &memory, out, Some(asked(&places, &turns)));
+            // Its turn is kept with a refusal: the test gives it back at once.
+            if turns.available_permits() == 0 {
+                rested += 1;
+                turns.add_permits(1);
+            }
         }
+        assert_eq!(rested, 28);
+        let login = Body::LoginResult {
+            token: [0xff; 32],
+            expires: u64::MAX,
+            results: (0..=255).map(|n| ([n; 16], u64::from(n))).collect(),
+        };
+        let login = Message::new(33, login).encode();
+        let out = vec![Output::Send {
+            to: ID,
+            message: login.clone(),
+        }];
+        deliver(&mut connections, &memory, out, Some(asked(&places, &turns)));
         let mut sent = Vec::new();
         while let Ok(ToConnection::Send {
             message, budget, ..
@@ -519,7 +612,8 @@ mod tests {
         {
             sent.push((message, budget));
         }
-        assert_eq!(sent.len(), 32);
+        assert_eq!(sent.len(), 33);
+        assert_eq!(sent.pop().unwrap().0, login);
         let counted = sent.iter().filter(|(_, budget)| budget.is_some()).count();
         assert_eq!(counted, 4, "four of 4 MiB and a little fit in 20 MiB");
         for (request, (reply, budget)) in (1..).zip(&sent) {
@@ -527,12 +621,46 @@ mod tests {
             if budget.is_none() {
                 let refused = Body::Error {
                     code: ErrorCode::RateLimited.code(),
-                    value: Value::Uint(NO_MEMORY_WAIT),
+                    value: Value::Uint(1_000),
                 };
                 assert_eq!(*reply, Message::new(request, refused).encode());
             }
         }
         drop(sent);
-        assert_eq!(memory.available_permits(), 20 << 20);
+        assert_eq!(memory.held(), 0);
+
+        let message = Message::new(34, large).encode();
+        let out = vec![Output::Send { to: ID, message }];
+        deliver(&mut connections, &memory, out, Some(asked(&places, &turns)));
+        assert!(memory.held() > 0);
+        drop(from_relay);
+        assert_eq!(memory.held(), 0, "the connection's task ended");
+    }
+
+    /// Pushes to a client that does not read them end the connection once much waits, and are
+    /// not kept without end.
+    #[test]
+    fn a_connection_far_behind_in_its_pushes_is_closed() {
+        let (mut connections, state, mut from_relay) = one_connection();
+        let memory = Arc::new(ReplyMemory::new(MAX_MESSAGE_BYTES));
+        let push = || {
+            vec![Output::Send {
+                to: ID,
+                message: vec![0; 1 << 20],
+            }]
+        };
+        for _ in 0..100 {
+            deliver(&mut connections, &memory, push(), None);
+        }
+        assert!(connections.is_empty());
+        assert!(state.behind.load(Ordering::Relaxed), "read no more");
+        let waiting = state.queued.load(Ordering::Relaxed);
+        assert_eq!(waiting, PUSH_BACKLOG + (1 << 20));
+        let mut written = 0;
+        while let Ok(ToConnection::Send { message, .. }) = from_relay.try_recv() {
+            written += message.len();
+        }
+        assert_eq!(written, waiting);
+        assert!(from_relay.is_closed(), "its task ends after them");
     }
 }

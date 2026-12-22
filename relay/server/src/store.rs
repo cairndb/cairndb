@@ -243,7 +243,8 @@ pub trait RelayStore {
         number: u64,
     ) -> Result<Option<Vec<u8>>, Self::Error>;
 
-    /// Up to `count` batches of `device_id` from number `from` on, the lowest first.
+    /// Batches of `device_id` from number `from` on, the lowest first: at most `most.0` of
+    /// them, and none after the one that takes their bytes past `most.1`.
     ///
     /// # Errors
     ///
@@ -253,7 +254,7 @@ pub trait RelayStore {
         sync_id: &SyncId,
         device_id: &DeviceId,
         from: u64,
-        count: usize,
+        most: (usize, usize),
     ) -> Result<Vec<Vec<u8>>, Self::Error>;
 
     /// The highest batch number stored per device id.

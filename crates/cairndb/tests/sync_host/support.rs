@@ -190,7 +190,7 @@ impl RelayStore for Store {
         fn grant_count_in_epoch(&self, sync_id: &SyncId, recipient: &Fingerprint, epoch: u32) -> u64;
         fn grant(&self, sync_id: &SyncId, hash: &Hash) -> Option<Vec<u8>>;
         fn batch(&self, sync_id: &SyncId, device_id: &DeviceId, number: u64) -> Option<Vec<u8>>;
-        fn batches_from(&self, sync_id: &SyncId, device_id: &DeviceId, from: u64, count: usize) -> Vec<Vec<u8>>;
+        fn batches_from(&self, sync_id: &SyncId, device_id: &DeviceId, from: u64, most: (usize, usize)) -> Vec<Vec<u8>>;
         fn batch_heads(&self, sync_id: &SyncId) -> BTreeMap<DeviceId, u64>;
         fn used(&self, sync_id: &SyncId) -> u64;
         fn reports(&self, sync_id: &SyncId) -> Reports;
