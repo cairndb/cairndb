@@ -166,7 +166,7 @@ Removing a key slot, or changing a passphrase, does not stop someone who kept th
 
 ### 5.14 Pairing
 
-- **A scanned code can be raced.** Anyone who sees the code a device shows, within its lifetime (10 minutes at most), can try to join first with keys of their own. CairnDB gives both apps the joining device's fingerprint; an app that shows part of it on both screens, for the person to compare before confirming, stops this. An app that confirms at once does not.
+- **A scanned code can be raced.** Anyone who sees the code a device shows, within its lifetime (10 minutes at most), can try to join first with keys of their own. CairnDB gives both apps the joining device's fingerprint; an app that shows at least its first 16 hexadecimal digits on both screens, for the person to compare before confirming, stops this. An app that confirms at once does not, and fewer digits can be matched by someone who works with the relay and tries many keys.
 - **A typed code** is short, so the person compares a six-digit code on both devices before the new device is added; a relay in the middle gets one guess in a million. An app that skips the comparison gives the relay the chance to add keys of its own; one that skips it on the new device lets the relay make the new device join a database the relay made (5.2).
 
 ## 6. Out of scope

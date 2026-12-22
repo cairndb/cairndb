@@ -87,7 +87,7 @@ docker run -d --name relay -e CAIRNDB_RELAY_ORIGIN=https://relay.example.org -e 
 - The volume `/data` holds the store. The image runs as a user other than root, and has no shell.
 - The port is plain HTTP, so publish it on `127.0.0.1` only.
 
-Without Docker, build the program with `cargo build --release -p cairndb-relay-server` and run `target/release/cairndb-relay` with the same variables. It listens on `127.0.0.1:8080` and keeps its store in the working folder unless you set otherwise.
+Without Docker, build the program with `cargo build --locked --release -p cairndb-relay-server` and run `target/release/cairndb-relay` with the same variables. It listens on `127.0.0.1:8080` and keeps its store in the working folder unless you set otherwise.
 
 ## Learn more
 

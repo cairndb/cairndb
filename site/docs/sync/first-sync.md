@@ -25,7 +25,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -e CAIRNDB_RELAY_ORIGIN=http://127.0.0.1:
 <tab label="Rust">
 
 ```sh
-cargo build --release -p cairndb-relay-server
+cargo build --locked --release -p cairndb-relay-server
 CAIRNDB_RELAY_ORIGIN=http://127.0.0.1:8080 CAIRNDB_RELAY_ADMISSION=open target/release/cairndb-relay
 ```
 

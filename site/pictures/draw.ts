@@ -326,17 +326,17 @@ function pairing(): Picture {
     arrow([404, 118], [306, 118], "dash"),
     p.appear(
       30,
-      `${text(166, 100, "Same digits?", "s")}${value(166, 134, 112, "3f9a 01c2", "phone")}`,
+      `${text(166, 92, "Same digits?", "s")}${value(166, 120, 112, "3f9a 01c2", "phone")}${value(166, 147, 112, "77de b450", "phone")}`,
     ),
     p.appear(
       30,
-      `${text(430, 100, "This phone:", "s")}${value(430, 134, 112, "3f9a 01c2", "phone")}`,
+      `${text(430, 106, "This phone:", "s")}${value(430, 134, 112, "3f9a 01c2", "phone")}${value(430, 161, 112, "77de b450", "phone")}`,
     ),
     p.appear(
       50,
-      `<rect x="166" y="156" width="112" height="34" rx="8" class="laptop"/>${text(222, 179, "Confirm", "on mid")}`,
+      `<rect x="166" y="164" width="112" height="34" rx="8" class="laptop"/>${text(222, 187, "Confirm", "on mid")}`,
     ),
-    p.travel(64, 76, -130, 0, value(430, 178, 150, "all records", "laptop")),
+    p.travel(64, 76, -130, 0, value(430, 204, 150, "all records", "laptop")),
     p.appear(5, step(24, 292, 1, "show a code")),
     p.appear(18, step(24, 328, 2, "scan it")),
     p.appear(34, step(24, 364, 3, "compare the screens")),

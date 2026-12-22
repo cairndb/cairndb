@@ -35,7 +35,7 @@ showOnce(recoveryWords); // the person writes the 24 words down; CairnDB keeps n
 db.on("pairing", async (event) => {
   if (event.kind === "asksToJoin") {
     // both screens show the start of the phone's fingerprint
-    const same = await askPerson(`Is the phone showing ${event.fingerprint.slice(0, 8)}?`);
+    const same = await askPerson(`Is the phone showing ${event.fingerprint.slice(0, 16)}?`);
     if (same) await db.sync.confirmPairing(event.pairing);
     else await db.sync.cancelPairing(event.pairing);
   }
@@ -53,7 +53,7 @@ const phone = await createDatabase({
   sync: sync({ relay: "https://relay.example.org" }),
 });
 const { fingerprint } = await phone.sync.pairWithCode(await scanQrCode());
-// show fingerprint.slice(0, 8); the phone syncs once the laptop confirms
+// show fingerprint.slice(0, 16); the phone syncs once the laptop confirms
 phone.on("pairing", (event) => {
   if (event.kind === "joining") console.log("joined", event.syncId);
 });

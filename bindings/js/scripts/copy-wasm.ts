@@ -3,7 +3,8 @@
  * build (the default build, and the encryption build in `encryption/`), and prints the package's
  * size, raw and gzipped, and each wasm build's. Without a wasm build it only warns, unless
  * `REQUIRE_WASM` is set or `--require` is given (as `prepack` does, so a package is never packed
- * without its wasm file).
+ * without its wasm file); a build that holds a path of the computer that made it is refused then,
+ * for `build-wasm.ts` takes them out: such a build is an old one, and names a person.
  *
  * Run: node scripts/copy-wasm.ts [--require]
  */
@@ -33,6 +34,14 @@ if (!files.every((f) => existsSync(join(from, f)))) {
   }
   console.warn("skipped: no wasm build in src/wasm (run `pnpm run build:wasm`)");
   process.exit(0);
+}
+const HOME = /(?:[A-Za-z]:[\\/]+Users|\/home|\/Users)[\\/]+[^\\/\s]+[\\/]/;
+const withPaths = files.filter((f) => HOME.test(readFileSync(join(from, f), "latin1")));
+if (required && withPaths.length > 0) {
+  console.error(
+    `an old wasm build in src/wasm holds paths of a home folder (${withPaths.join(", ")}): run \`pnpm run build:wasm\` first`,
+  );
+  process.exit(1);
 }
 mkdirSync(join(dist, "wasm", "encryption"), { recursive: true });
 for (const file of files) copyFileSync(join(from, file), join(dist, "wasm", file));

@@ -34,10 +34,10 @@
 <rect x="410" y="46" width="190" height="216" rx="20" class="card"/><path d="M487 252h36" class="wire"/>
 <g class="pairing-2"><path d="M426 84h158" class="phone-line" stroke-width="4"/></g>
 <path d="M404 118L306 118" class="wire dash"/><path d="M315.7 123.3L306 118L315.7 112.7" class="wire"/>
-<g class="pairing-3"><text x="166" y="100" class="s">Same digits?</text><rect x="166" y="115" width="112" height="27" rx="5" class="phone-bg"/><text x="174" y="134" class="phone b">3f9a 01c2</text></g>
-<g class="pairing-4"><text x="430" y="100" class="s">This phone:</text><rect x="430" y="115" width="112" height="27" rx="5" class="phone-bg"/><text x="438" y="134" class="phone b">3f9a 01c2</text></g>
-<g class="pairing-5"><rect x="166" y="156" width="112" height="34" rx="8" class="laptop"/><text x="222" y="179" class="on mid">Confirm</text></g>
-<g class="pairing-6"><rect x="430" y="159" width="150" height="27" rx="5" class="laptop-bg"/><text x="438" y="178" class="laptop b">all records</text></g>
+<g class="pairing-3"><text x="166" y="92" class="s">Same digits?</text><rect x="166" y="101" width="112" height="27" rx="5" class="phone-bg"/><text x="174" y="120" class="phone b">3f9a 01c2</text><rect x="166" y="128" width="112" height="27" rx="5" class="phone-bg"/><text x="174" y="147" class="phone b">77de b450</text></g>
+<g class="pairing-4"><text x="430" y="106" class="s">This phone:</text><rect x="430" y="115" width="112" height="27" rx="5" class="phone-bg"/><text x="438" y="134" class="phone b">3f9a 01c2</text><rect x="430" y="142" width="112" height="27" rx="5" class="phone-bg"/><text x="438" y="161" class="phone b">77de b450</text></g>
+<g class="pairing-5"><rect x="166" y="164" width="112" height="34" rx="8" class="laptop"/><text x="222" y="187" class="on mid">Confirm</text></g>
+<g class="pairing-6"><rect x="430" y="185" width="150" height="27" rx="5" class="laptop-bg"/><text x="438" y="204" class="laptop b">all records</text></g>
 <g class="pairing-7"><circle cx="37" cy="286" r="13" fill="var(--soft)"/><text x="37" y="292" class="on mid">1</text><text x="58" y="292" class="b">show a code</text></g>
 <g class="pairing-8"><circle cx="37" cy="322" r="13" fill="var(--soft)"/><text x="37" y="328" class="on mid">2</text><text x="58" y="328" class="b">scan it</text></g>
 <g class="pairing-9"><circle cx="37" cy="358" r="13" fill="var(--soft)"/><text x="37" y="364" class="on mid">3</text><text x="58" y="364" class="b">compare the screens</text></g>

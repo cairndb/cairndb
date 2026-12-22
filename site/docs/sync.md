@@ -43,7 +43,7 @@ The recovery words **cannot bring a database back on a new device yet**. That is
 
 ![On the left, a device sees a product with its name, price and photo. On the right, the relay sees three sealed boxes, each with a device's id, a number or kind, a size and a time.](img/relay-sees.svg)
 
-The relay carries sealed boxes. It cannot open them or change them without a device noticing. It does see who sent each box, when, and roughly how large it is, and which device downloads which file. See [Run a relay](relay.md#what-the-relay-sees), and [the full list](security/claims.md#what-the-relay-sees).
+The relay carries sealed boxes. It cannot open them, or change them without a device noticing. It can hold back the newest ones. It does see who sent each box, when, and roughly how large it is, and which device downloads which file. See [Run a relay](relay.md#what-the-relay-sees), and [the full list](security/claims.md#what-the-relay-sees).
 
 ## Show the status
 

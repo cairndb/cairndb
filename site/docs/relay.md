@@ -31,7 +31,7 @@ Put this file beside it:
 ```text file=../relay/server/program/deploy/Caddyfile title="Caddyfile"
 ```
 
-1. Replace `relay.example.org` with your relay's name in both files, and point that name at your server.
+1. Replace `relay.example.org` with your relay's name in both files, and point that name at your server's IPv4 address. Give it no IPv6 address (`AAAA` record): the file's network has none, so the relay may count every IPv6 client as one, and they would share one client's limits.
 2. Choose who may create databases, as below.
 3. Start both with `docker compose up -d`.
 4. Open `https://<your relay>/v1/health`: it answers `ok`.

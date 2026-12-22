@@ -10,4 +10,4 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
-cargo test --release -p cairndb --test scale -- --ignored --nocapture
+cargo test --locked --release -p cairndb --test scale -- --ignored --nocapture

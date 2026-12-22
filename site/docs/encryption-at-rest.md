@@ -18,7 +18,7 @@ The encryption has **not been reviewed by an outside security expert**, and no r
 ```ts file=samples/run/encryption.ts region=open
 ```
 
-The first time, this creates the database encrypted. After that, the same option opens it. Records, their history and the schema never reach the disk in the clear.
+The first time, this creates the database encrypted. After that, the same option opens it. CairnDB never writes records, their history or the schema to the disk in the clear.
 
 To encrypt a database that already has records, use [`encryptDatabase`](#turn-encryption-on-or-off) instead.
 
@@ -78,6 +78,8 @@ These calls, and `changeEncryptionKey`, make a new copy of the database and then
 - **It protects the file, not the running app.** Code in your app's process, or on your site's origin, can open the database as your app does.
 - **The old file's bytes may stay on the disk** after `encryptDatabase` or `changeEncryptionKey`, until the system reuses the space. Encrypt a database before it holds sensitive records, and keep an old secret from those who must not read old copies.
 - The size of the file, and when it changes, can still be seen.
+- **Someone who can write to the files can take the database back.** A changed page is reported, but an older copy of the file, or a write-ahead log (the file of recent changes) that was changed or cut short, is not: see [Old pages and old files](security/claims.md#old-pages-and-old-files).
+- An attachment read as a `Blob` may be written to the disk by the browser itself: see [Attachments](attachments.md#read-a-file).
 - Giving `encryption` to a database that exists unencrypted, or opening an encrypted one without `encryption` or without its key file, fails with [`invalidValue`](generated/errors.md#invalid-value). So does an `encryption` object you wrote yourself instead of taking it from `encryption()`.
 - A database in memory has no file to protect: `encryption` with `storage: "memory"` fails with `invalidValue`. A browser without the private file system (OPFS) can keep databases in memory only, so it cannot open an encrypted one.
 - In browsers, each tab gives its own `encryption`, even while another tab holds the database: see [Unlock in several tabs](encryption-at-rest/unlock.md#in-several-tabs).

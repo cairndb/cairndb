@@ -11,7 +11,7 @@ A database that syncs keeps a signed list of its **devices**. This page shows ho
 
 A new device joins by **pairing**: it reads a code from a device that already syncs, and a person checks that both screens match.
 
-![A laptop shows a code, a new phone scans it, and both show the digits 3f9a 01c2. The person presses Confirm on the laptop, and the records arrive on the phone.](../img/pairing.svg)
+![A laptop shows a code, a new phone scans it, and both show the digits 3f9a 01c2 77de b450. The person presses Confirm on the laptop, and the records arrive on the phone.](../img/pairing.svg)
 
 On the device that syncs, make a code and ask the person to compare:
 
@@ -23,7 +23,7 @@ On the new device, open an **empty** database and read the code:
 ```ts file=samples/types/sync.ts region=pair-new
 ```
 
-The digits are the start of the new device's **fingerprint**, a name for its keys. Do not skip the comparison: it is what stops someone else who saw the code from joining first.
+The digits are the start of the new device's **fingerprint**, a name for its keys. Do not skip the comparison, and show at least 16 digits: it is what stops someone else who saw the code from joining first.
 
 ### Type a code instead
 

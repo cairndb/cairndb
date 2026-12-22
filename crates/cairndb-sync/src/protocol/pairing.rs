@@ -82,8 +82,8 @@ impl std::fmt::Debug for CodeInput<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PairingUpdate {
-    /// On the current device: a device asks to join. Show part of its fingerprint (for example
-    /// its first 8 hexadecimal digits), which the new device's app shows too, and with a typed
+    /// On the current device: a device asks to join. Show part of its fingerprint (at
+    /// least its first 16 hexadecimal digits), which the new device's app shows too, and with a typed
     /// code the comparison code; then call
     /// [`Connection::confirm_pairing`](super::Connection::confirm_pairing) once the person saw
     /// the same on both screens, or [`Connection::cancel_pairing`](super::Connection::cancel_pairing).

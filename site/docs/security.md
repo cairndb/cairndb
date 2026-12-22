@@ -73,7 +73,7 @@ You will get an answer within 7 days. Once a fix is released, the report is publ
 
 ## Learn more
 
-- [Claims and limits](security/claims.md): every claim and every limit.
+- [Claims and limits](security/claims.md): every claim, and the limits in full.
 - [Encryption at rest](encryption-at-rest.md) and [Sync](sync.md)
 - [Glossary](getting-started/glossary.md)
 - [ADR 0011](https://github.com/cairndb/cairndb/blob/main/decisions/0011-encryption.md): why the encryption is built this way.
