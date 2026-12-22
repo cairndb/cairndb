@@ -141,7 +141,8 @@ test("a download stops reading a relay that sends more than the range", async ()
   const asked = relay(
     () => new Response(big.body, { status: 206, headers: { "content-range": "bytes 0-9/10" } }),
   );
-  assert.deepEqual(await d.blob({ size: 10 }), { ok: false });
+  // The host finds that the bytes are not the blob.
+  assert.deepEqual(await d.blob({ size: 10 }), { ok: true, bytes: new Uint8Array(0) });
   assert.ok(big.read() < 4, `read ${big.read()} chunks of 64 KiB`);
   assert.equal(asked[0]?.redirect, "error");
   d.close();
@@ -153,11 +154,21 @@ test("a download checks the range the relay says it sent", async () => {
     relay(
       () => new Response(new Uint8Array(10), { status: 206, headers: { "content-range": range } }),
     );
+    // Nothing was downloaded, so it is a failure like any other.
     assert.deepEqual(await d.blob({ size: 10 }), { ok: false }, range);
   }
-  // A whole answer to a range is too much once part of it came.
+  // Once bytes came, or a body of another length, the host finds that they are not the blob.
   relay(() => new Response(new Uint8Array(10), { status: 200 }));
-  assert.deepEqual(await d.blob({ size: 11 }), { ok: false });
+  assert.deepEqual(await d.blob({ size: 11 }), { ok: true, bytes: new Uint8Array(0) });
+  let asked = 0;
+  relay(
+    () =>
+      new Response(new Uint8Array(4), {
+        status: 206,
+        headers: { "content-range": asked++ === 0 ? "bytes 0-3/10" : "bytes 5-8/10" },
+      }),
+  );
+  assert.deepEqual(await d.blob({ size: 10 }), { ok: true, bytes: new Uint8Array(4) });
 
   // A relay may send less than asked, and says so; the rest comes in the next range.
   const parts: [string, number][] = [
@@ -175,6 +186,77 @@ test("a download checks the range the relay says it sent", async () => {
   const answer = await d.blob({ size: 10 });
   assert.equal(answer.ok, true);
   assert.deepEqual([...(answer.bytes ?? [])], [1, 1, 1, 1, 2, 2, 2, 2, 2, 2]);
+  d.close();
+});
+
+/** A body of `length` bytes that then breaks off. */
+function cutAfter(length: number): ReadableStream<Uint8Array> {
+  let sent = false;
+  return new ReadableStream({
+    pull(controller) {
+      if (sent || length === 0) return controller.error(new TypeError("terminated"));
+      sent = true;
+      controller.enqueue(new Uint8Array(length).fill(1));
+    },
+  });
+}
+
+test("a download that is refused or breaks off says whether bytes came before", async () => {
+  const d = driver();
+  for (const second of [
+    () => new Response(cutAfter(3), { status: 206, headers: { "content-range": "bytes 4-9/10" } }),
+    () => new Response(null, { status: 503 }),
+  ]) {
+    let asked = 0;
+    relay(() =>
+      asked++ === 0
+        ? new Response(new Uint8Array(4), {
+            status: 206,
+            headers: { "content-range": "bytes 0-3/10" },
+          })
+        : second(),
+    );
+    assert.deepEqual(await d.blob({ size: 10 }), { ok: false, brokenOff: true });
+    assert.equal(asked, 2);
+  }
+  // At the first request: a body that breaks off after some bytes, and before any.
+  for (const [came, answer] of [
+    [3, { ok: false, brokenOff: true }],
+    [0, { ok: false }],
+  ] as const) {
+    relay(
+      () =>
+        new Response(cutAfter(came), {
+          status: 206,
+          headers: { "content-range": "bytes 0-9/10" },
+        }),
+    );
+    assert.deepEqual(await d.blob({ size: 10 }), answer);
+  }
+  relay(() => new Response(null, { status: 503 }));
+  assert.deepEqual(await d.blob({ size: 10 }), { ok: false });
+  d.close();
+});
+
+test("a part cut short is what came of it", async () => {
+  const d = driver();
+  for (const [came, answer] of [
+    [3, { ok: true, bytes: new Uint8Array(3).fill(1), size: 10 }],
+    [0, { ok: false }],
+  ] as const) {
+    relay(
+      () =>
+        new Response(cutAfter(came), {
+          status: 206,
+          headers: { "content-range": "bytes 4-8/10" },
+        }),
+    );
+    assert.deepEqual(
+      await d.blob({ kind: "getPart", offset: 4, length: 5, size: 10 }),
+      answer,
+      `${came} bytes`,
+    );
+  }
   d.close();
 });
 
@@ -207,7 +289,7 @@ test("a download ends when the relay sends a few bytes at a time", async () => {
     have++;
     return new Response(new Uint8Array(1), { status: 206, headers: { "content-range": range } });
   });
-  assert.deepEqual(await d.blob({ size }), { ok: false });
+  assert.deepEqual(await d.blob({ size }), { ok: true, bytes: new Uint8Array(17) });
   assert.ok(asked.length <= 17, `${asked.length} requests`);
   d.close();
 });
@@ -382,6 +464,25 @@ test("a request the relay never answers ends before `transferTimeout`", async ()
   );
   assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10, size: 10 }), {
     ok: false,
+  });
+  // Of one that stops part way, the host gets what came, and that its time was up.
+  relay(
+    (init) =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(new Uint8Array(3));
+            init.signal?.addEventListener("abort", () => c.error(init.signal?.reason));
+          },
+        }),
+        { status: 206, headers: { "content-range": "bytes 0-9/10" } },
+      ),
+  );
+  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10, size: 10 }), {
+    ok: true,
+    bytes: new Uint8Array(3),
+    size: 10,
+    outOfTime: true,
   });
   d.close();
 });

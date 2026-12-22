@@ -122,11 +122,8 @@ pub enum Event<'a> {
         sync_id: SyncId,
         /// The snapshot's id.
         snapshot_id: SnapshotId,
-        /// `true` if the core refused the content: it is not asked for again. `false` for a
-        /// failure that may pass: the network, the storage, or no key opening the content (on
-        /// a forked list the other branch's key may come a moment later); it is asked for again
-        /// later.
-        refused: bool,
+        /// Why.
+        reason: NotLoaded,
     },
     /// Carrying out an [`Action::Late`], the core found one of this device's own transactions
     /// late: another copy, or a reset, left this device behind a snapshot that counts. The
@@ -170,14 +167,41 @@ pub enum NewKeysReason {
     IdNotOwned,
 }
 
+/// Why a snapshot's content was not taken in ([`Event::SnapshotNotLoaded`]), which says when it
+/// is asked for again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotLoaded {
+    /// No byte of the content came: the network failed, or the relay refused. Asked for again
+    /// after `retryLater`.
+    Unreached,
+    /// Some of the content came, and then the connection broke or the relay refused the rest.
+    ///
+    /// After this and the reasons below but the last, each try costs a download: the snapshot is
+    /// asked for again after `retryLater`, then after twice as long each time, up to an hour. An
+    /// exchange the app asks for ends the wait.
+    BrokenOff,
+    /// The device's storage failed for the content, a full disk say.
+    Storage,
+    /// No key opens the content. On a forked list the other branch's key may come later, which
+    /// ends the wait too.
+    NoKey,
+    /// Bytes came that are not the content: their size or SHA-256 is wrong. The wait grows up to
+    /// 24 hours, only its end ends it, and the app gets a notice.
+    WrongBytes,
+    /// The core refused the content: never asked for again, and the app gets a notice.
+    Refused,
+}
+
 /// Something the caller does, in the order given: a store or a record comes before the
 /// message that depends on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Action {
     /// Open the connection to the relay; then give [`Event::Connected`] or [`Event::Closed`].
+    /// With neither, the machine gives it up after `replyTimeout`, with [`Action::Close`].
     Connect,
-    /// Close the connection; no [`Event::Closed`] is needed.
+    /// Close the connection, open or not yet; no [`Event::Closed`] is needed, and nothing more
+    /// that this connection says may be given.
     Close,
     /// Send this message.
     Send(Vec<u8>),
@@ -415,10 +439,8 @@ pub enum Action {
     /// `size` bytes and that its SHA-256 is `address`, open it with the first of `keys` that
     /// opens it, and take its content in as the database's starting log (8.4, "Using one"),
     /// with the core's `load_snapshot` given `ids`, `compacted` and `restart`. Then give
-    /// [`Event::SnapshotLoaded`], or [`Event::SnapshotNotLoaded`] with `refused` set when the
-    /// core refuses the content: that snapshot is then never asked for again, and the app gets
-    /// a notice. When no key opens it, `refused` is not set: a key may still come. Batches are not fetched
-    /// meanwhile. `size` comes from a header the relay served: read the blob as a stream, and
+    /// [`Event::SnapshotLoaded`], or [`Event::SnapshotNotLoaded`] with the reason. Batches are
+    /// not fetched meanwhile. `size` comes from a header the relay served: read the blob as a stream, and
     /// do not set aside memory for `size` before the bytes come.
     LoadSnapshot {
         /// The database.

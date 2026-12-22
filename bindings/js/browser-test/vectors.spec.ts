@@ -18,6 +18,8 @@ function texts(dir: string): string[] {
 
 for (const kind of ["query", "merge"] as const) {
   test(`${kind} vectors`, async ({ page }, info) => {
+    // About a hundred databases, each opened in OPFS: Firefox needs over 5 minutes on a busy PC.
+    test.setTimeout(900_000);
     await page.goto(PAGE);
     const opfs = await hasOpfs(page);
     // Only Playwright's WebKit on Windows may lack OPFS; it runs the vectors in memory.

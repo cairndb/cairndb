@@ -21,11 +21,25 @@ export type BlobRequest = {
 
 /** A blob request's outcome, for the host (`blob_answer` in the wasm crate's `transport.rs`). */
 export type BlobAnswer =
-  | { ok: true; bytes?: Uint8Array; size?: number; stored?: number; marked?: true }
-  /** It failed; or the relay refused it: `refusal` is its answer's body, `missing` a 404. */
-  | { ok: false; refusal?: Uint8Array; missing?: true };
+  | {
+      ok: true;
+      bytes?: Uint8Array;
+      size?: number;
+      stored?: number;
+      marked?: true;
+      /** The part is short because its time was up. */
+      outOfTime?: true;
+    }
+  /**
+   * It failed, with `brokenOff` after some bytes of a snapshot came; or the relay refused it:
+   * `refusal` is its answer's body, `missing` a 404.
+   */
+  | { ok: false; refusal?: Uint8Array; missing?: true; brokenOff?: true };
 
 const FAILED: BlobAnswer = { ok: false };
+
+/** The connection broke in the middle of a body. */
+class BrokenOff extends Error {}
 
 /** What the driver gives the client. */
 export interface BlobClientOptions {
@@ -173,17 +187,22 @@ export class BlobClient {
   /**
    * Downloads a blob of `size` bytes in ranges, into one array of `size` bytes, so the client
    * does not hold its parts and the whole at once. Each answer must say which bytes it holds and
-   * hold no more: a relay that sends more, or other bytes, fails it, and its body is read only
-   * as far as the range. The requests are bounded (`MIN_ANSWER_BYTES`, `EXTRA_REQUESTS`).
+   * hold no more, and its body is read only as far as the range. The requests are bounded
+   * (`MIN_ANSWER_BYTES`, `EXTRA_REQUESTS`). It fails if the relay refuses or the connection
+   * breaks, and says so if some bytes came before that. An answer that is complete but wrong
+   * ends it with the bytes before: the host finds that they are not the blob. After either the
+   * host asks for it less and less often; a first answer that is wrong before its body is read
+   * downloaded nothing, and only fails.
    */
   async #download(to: Target, size: number): Promise<BlobAnswer> {
     const bytes = new Uint8Array(size);
     let have = 0;
     let requests = Math.ceil(size / MIN_ANSWER_BYTES) + EXTRA_REQUESTS;
     do {
-      if (requests-- === 0) return FAILED;
+      const before: BlobAnswer = { ok: true, bytes: bytes.subarray(0, have) };
+      if (requests-- === 0) return before;
       const last = Math.min(size, have + RANGE_BYTES) - 1;
-      const got = await this.#inTime(last + 1 - have, async (signal) => {
+      const ask = async (signal: AbortSignal) => {
         const response = await fetch(to.url, {
           headers: size === 0 ? to.headers : { ...to.headers, range: `bytes=${have}-${last}` },
           signal,
@@ -192,12 +211,20 @@ export class BlobClient {
         const range = rangeOf(response, have, last, size);
         if (range?.size !== size) {
           await response.body?.cancel();
-          return undefined;
+          return response.status >= 400 || have === 0 ? "failed" : "wrong";
         }
         const target = bytes.subarray(have, have + range.length);
-        return (await readInto(response, target)) ? range.length : undefined;
-      });
-      if (got === undefined) return FAILED;
+        return (await readUpTo(response, target)) === range.length ? range.length : "wrong";
+      };
+      let got: number | "failed" | "wrong";
+      try {
+        got = await this.#inTime(last + 1 - have, ask);
+      } catch (error) {
+        if (have === 0 && !(error instanceof BrokenOff)) throw error;
+        return { ok: false, brokenOff: true };
+      }
+      if (got === "failed") return have === 0 ? FAILED : { ok: false, brokenOff: true };
+      if (got === "wrong") return before;
       have += got;
     } while (have < size);
     return { ok: true, bytes };
@@ -270,7 +297,9 @@ async function putPart(
 
 /**
  * Reads one part of a blob of `size` bytes: what the relay sent of it, and the blob's size. If
- * that is another, the host only needs to know it: the body is not read.
+ * that is another, the host only needs to know it: the body is not read. Of a part cut short,
+ * what came is the answer: the host goes on from there, where after a failure it would ask for
+ * the same bytes again and again.
  */
 async function getPart(
   { url, headers }: Target,
@@ -297,7 +326,11 @@ async function getPart(
     return range ? { ok: true, bytes: new Uint8Array(0), size: range.size } : FAILED;
   }
   const bytes = new Uint8Array(range.length);
-  return (await readInto(response, bytes)) ? { ok: true, bytes, size: range.size } : FAILED;
+  const got = await readUpTo(response, bytes, true);
+  if (!got) return FAILED;
+  const part = { ok: true, bytes: bytes.subarray(0, got), size: range.size } as const;
+  // The host lets other downloads go before the rest of one this slow.
+  return got < range.length && signal.aborted ? { ...part, outOfTime: true } : part;
 }
 
 /** A refused request: the relay's `error` message, for the host to read. */
@@ -331,21 +364,29 @@ function rangeOf(
   return { length: end - start + 1, size };
 }
 
-/** Reads the body of `response` into `target`: whether it held exactly `target.length` bytes. */
-async function readInto(response: Response, target: Uint8Array): Promise<boolean> {
-  return (await readUpTo(response, target)) === target.length;
-}
-
 /**
  * Reads the body of `response` into `target`, and gives how many bytes it held, or `undefined`
- * if it holds more than fit: reading stops past them.
+ * if it holds more than fit: reading stops past them. A body that breaks off is an error,
+ * `BrokenOff` if bytes came, or with `keep` holds those bytes.
  */
-async function readUpTo(response: Response, target: Uint8Array): Promise<number | undefined> {
+async function readUpTo(
+  response: Response,
+  target: Uint8Array,
+  keep = false,
+): Promise<number | undefined> {
   if (!response.body) return 0;
   const reader = response.body.getReader();
   let got = 0;
   for (;;) {
-    const { done, value } = await reader.read();
+    let next: ReadableStreamReadResult<Uint8Array>;
+    try {
+      next = await reader.read();
+    } catch (error) {
+      if (got === 0) throw error;
+      if (keep) return got;
+      throw new BrokenOff("the connection broke in the middle of a body", { cause: error });
+    }
+    const { done, value } = next;
     if (done) return got;
     if (got + value.length > target.length) {
       await reader.cancel();

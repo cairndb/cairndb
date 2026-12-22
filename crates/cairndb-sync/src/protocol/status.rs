@@ -206,14 +206,16 @@ pub enum Notice {
     },
     /// Another device uses a newer protocol, entry kind or suite; this app needs updating.
     UnsupportedVersion,
-    /// A snapshot the relay named is not taken, and not asked for again (`spec/sync.md`
-    /// section 8.4): `refused`, since the core refused its content (its signer is at fault,
-    /// or this app is too old for it), or `tooLarge`, since its content is larger than
-    /// `maxSnapshotBytes`. Batches the relay deleted stay out of reach.
+    /// A snapshot the relay named is not taken (`spec/sync.md` section 8.4), and batches the
+    /// relay deleted stay out of reach. It is not asked for again after `refused`, since the
+    /// core refused its content (its signer is at fault, or this app is too old for it), and
+    /// `tooLarge`, since its content is larger than `maxSnapshotBytes`. After `addressMismatch`,
+    /// since the relay gave other bytes, it is, less and less often: the status's error says
+    /// when.
     SnapshotNotTaken {
         /// The snapshot's id.
         snapshot_id: SnapshotId,
-        /// `refused` or `tooLarge`.
+        /// `refused`, `tooLarge` or `addressMismatch`.
         reason: &'static str,
     },
     /// The remote store refused this device's attachment content (7.10): `tooLarge` or

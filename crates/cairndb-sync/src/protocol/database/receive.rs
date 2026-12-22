@@ -219,6 +219,7 @@ impl DatabaseSync {
             }
         }
         if opened {
+            self.snapshot_key_came();
             self.retry_waiting(out);
             self.retry_waiting_reports(out);
         }

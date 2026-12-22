@@ -117,7 +117,7 @@ pub struct SyncOptions {
     pub dead_after: u64,
     /// `replyTimeout`: milliseconds a request waits for its reply before the connection is
     /// closed and opened again, as the relay may have lost it; from 10,000 to 600,000. Default
-    /// 60,000.
+    /// 60,000. A connection gets as long to open, and 30,000 if this is less.
     pub reply_timeout: u64,
     /// `reconnect`: the backoff before connecting again after a close or a failure (4.2). The
     /// device waits a random time up to the backoff (always: it stops every client of a relay
@@ -150,7 +150,9 @@ pub struct SyncOptions {
     /// `attachmentRetryMax`: the most milliseconds before content that `attachmentDownload`
     /// wants, and the relay does not have, is asked for again without a read (7.10). The first
     /// wait is `retryLater`, and each is twice the last up to this; one shorter than
-    /// `retryLater` counts as that. From 1,000 to 24 hours. Default 3,600,000 (an hour).
+    /// `retryLater` counts as that. After bytes that came were thrown away, the first wait is
+    /// this, and each is twice the last with no longest. From 1,000 to 24 hours. Default
+    /// 3,600,000 (an hour).
     pub attachment_retry_max: u64,
     /// `attachmentStore`: default [`AttachmentStore::Sync`].
     pub attachment_store: AttachmentStore,

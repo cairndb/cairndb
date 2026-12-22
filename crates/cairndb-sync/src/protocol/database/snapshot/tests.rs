@@ -13,7 +13,7 @@ use super::super::tests::{next, two};
 use crate::batch::{Link, test_transaction};
 use crate::device_list::{DeviceId, Fingerprint, Hash};
 use crate::protocol::codes::ErrorCode;
-use crate::protocol::events::{Action, FrontierBatch, NewKeysReason, QuarantineReason};
+use crate::protocol::events::{Action, FrontierBatch, NewKeysReason, NotLoaded, QuarantineReason};
 use crate::protocol::message::{Body, DatabaseHeads, Value};
 use crate::protocol::status::Notice;
 use crate::report::Content;
@@ -1098,12 +1098,12 @@ fn a_refused_content_is_not_asked_for_again() {
         .copied()
         .collect();
     assert_eq!((ids, compacted), (header_ids, false));
-    b.snapshot_not_loaded(SNAPSHOT, false, 0);
+    b.snapshot_not_loaded(SNAPSHOT, NotLoaded::Unreached, 0);
     assert!(
         load(&mut b).is_some(),
         "asked for again after a failure that may pass"
     );
-    b.snapshot_not_loaded(SNAPSHOT, true, 0);
+    b.snapshot_not_loaded(SNAPSHOT, NotLoaded::Refused, 0);
     assert!(b.notices.contains(&Notice::SnapshotNotTaken {
         snapshot_id: SNAPSHOT,
         reason: "refused",
@@ -1115,8 +1115,127 @@ fn a_refused_content_is_not_asked_for_again() {
     );
 }
 
-/// No key opening the content is a failure that may pass: on a forked list the other
-/// branch's key may come a moment later. The snapshot is asked for again, with no notice.
+/// The relay names the snapshot `id` for the batches B asks for: whether B asks for its content.
+fn fetches(world: &World, b: &mut DatabaseSync, id: SnapshotId, now: u64) -> bool {
+    b.snapshot_required(&Value::Bytes(id.to_vec()), now);
+    if !std::mem::take(&mut b.snapshots.fetch_due) {
+        return false;
+    }
+    let mut out = Vec::new();
+    b.on_snapshot(Some(header(world, b, 'C', id).encode()), now, &mut out);
+    out.iter()
+        .any(|action| matches!(action, Action::LoadSnapshot { .. }))
+}
+
+/// A snapshot of which bytes came, and that was not taken in, is fetched after `retryLater`,
+/// then after twice as long each time, up to 24 hours after wrong bytes and an hour otherwise.
+/// The relay is asked for batches as often as before, and the error says when the download is
+/// tried again. Another snapshot is fetched at once, and a failure before any byte lengthens
+/// nothing.
+#[test]
+fn a_snapshot_not_taken_in_is_fetched_less_and_less_often() {
+    const HOUR: u64 = 3_600_000;
+    for (reason, longest) in [
+        (NotLoaded::WrongBytes, 24 * HOUR),
+        (NotLoaded::BrokenOff, HOUR),
+        (NotLoaded::Storage, HOUR),
+        (NotLoaded::NoKey, HOUR),
+    ] {
+        let (world, _a, mut b) = two();
+        b.target = Some(BTreeMap::new());
+        let later = b.options.retry_later;
+        let mut now = 0;
+        for times in 0..14 {
+            assert!(fetches(&world, &mut b, SNAPSHOT, now), "{reason:?}: {now}");
+            b.snapshot_not_loaded(SNAPSHOT, reason, now);
+            let until = now + (later << times).min(longest);
+            assert_eq!(b.error.unwrap().retry_at, Some(until));
+            assert_eq!(b.snapshots.batches_after, now + later);
+            assert!(!fetches(&world, &mut b, SNAPSHOT, until - 1), "{reason:?}");
+            assert_eq!(b.error.unwrap().retry_at, Some(until));
+            assert_eq!(b.snapshots.batches_after, until);
+            now = until;
+        }
+        let told = Notice::SnapshotNotTaken {
+            snapshot_id: SNAPSHOT,
+            reason: "addressMismatch",
+        };
+        assert_eq!(b.notices.contains(&told), reason == NotLoaded::WrongBytes);
+        let other = [77; 16];
+        for tries in 0..4 {
+            let now = now + tries * later;
+            assert!(fetches(&world, &mut b, other, now));
+            b.snapshot_not_loaded(other, NotLoaded::Unreached, now);
+        }
+    }
+}
+
+/// `syncNow` ends the wait but after wrong bytes, and a new key the wait for a key; the next
+/// wait is as long as if it had not.
+#[test]
+fn what_ends_the_wait_for_a_snapshot() {
+    for (reason, by_sync_now, by_a_key) in [
+        (NotLoaded::WrongBytes, false, false),
+        (NotLoaded::BrokenOff, true, false),
+        (NotLoaded::Storage, true, false),
+        (NotLoaded::NoKey, true, true),
+    ] {
+        for (sync_now, over) in [(true, by_sync_now), (false, by_a_key)] {
+            let (world, _a, mut b) = two();
+            b.target = Some(BTreeMap::new());
+            let later = b.options.retry_later;
+            assert!(fetches(&world, &mut b, SNAPSHOT, 0));
+            b.snapshot_not_loaded(SNAPSHOT, reason, 0);
+            if sync_now {
+                b.sync_now();
+            } else {
+                b.snapshot_key_came();
+            }
+            assert_eq!(fetches(&world, &mut b, SNAPSHOT, 1), over, "{reason:?}");
+            if over {
+                b.snapshot_not_loaded(SNAPSHOT, reason, 1);
+                assert_eq!(b.error.unwrap().retry_at, Some(1 + 2 * later));
+            }
+        }
+    }
+}
+
+/// After `snapshotRequired`, a reply with the header of another snapshot, one that cannot be
+/// read, or the right one whose heads never come does not keep the device from asking for
+/// batches: with nothing but the timer, it does after `retryLater`.
+#[test]
+fn a_header_of_no_use_does_not_stop_the_batches() {
+    let (world, _a, b) = two();
+    let right = header(&world, &b, 'C', SNAPSHOT);
+    let mut lacking = right.body().clone();
+    lacking.heads = vec![[200; 32]];
+    let lacking = SnapshotHeader::sign(lacking, world.device('C'), &world.random).unwrap();
+    let mut forged = right.encode();
+    *forged.last_mut().unwrap() ^= 1;
+    for (name, reply) in [
+        ("another", header(&world, &b, 'C', [77; 16]).encode()),
+        ("not a header", vec![1, 2, 3]),
+        ("a bad signature", forged),
+        ("heads missing", lacking.encode()),
+    ] {
+        let (_, _, mut b) = two();
+        b.target = Some(BTreeMap::new());
+        let later = b.options.retry_later;
+        b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 5);
+        b.snapshots.fetch_due = false;
+        b.on_snapshot(Some(reply), 5, &mut Vec::new());
+        assert!(!b.batches_due, "{name}");
+        assert_eq!(b.snapshot_wakes_at(), Some(5 + later), "{name}");
+        b.snapshot_tick(4 + later);
+        assert!(!b.batches_due, "{name}");
+        b.snapshot_tick(5 + later);
+        assert!(b.batches_due && b.batches_allowed(5 + later), "{name}");
+        assert_eq!(b.snapshot_wakes_at(), None, "{name}");
+    }
+}
+
+/// On a forked list the key that opens a content may come after it: the snapshot is asked for
+/// again then, with no notice.
 #[test]
 fn a_content_no_key_opens_is_asked_for_again() {
     let (world, _a, mut b) = two();
@@ -1131,8 +1250,9 @@ fn a_content_no_key_opens_is_asked_for_again() {
     };
     assert!(ask(&mut b));
     // The host found that no key opens it, so it is not refused.
-    b.snapshot_not_loaded(SNAPSHOT, false, 0);
+    b.snapshot_not_loaded(SNAPSHOT, NotLoaded::NoKey, 0);
     b.keys.insert(1, cairndb_crypto::Key::from_bytes([9; 32]));
+    b.snapshot_key_came();
     assert!(ask(&mut b), "asked for again, with the key that came");
     assert!(
         !b.notices

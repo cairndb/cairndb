@@ -10,7 +10,9 @@ use cairndb_core::{
 use cairndb_crypto::{OsRandom, decrypt_stream, encrypt_stream};
 use cairndb_sync::batch::OwnChain;
 use cairndb_sync::device_list::{DeviceId, Entry as ListEntry, Hash, SyncId};
-use cairndb_sync::protocol::{Action, ContentKey, Event, Failed, NewKeysReason, QuarantineReason};
+use cairndb_sync::protocol::{
+    Action, ContentKey, Event, Failed, NewKeysReason, NotLoaded, QuarantineReason,
+};
 use cairndb_sync::report::ReportHeader;
 use cairndb_sync::snapshot::{SnapshotHeader, SnapshotId};
 use sha2::{Digest, Sha256};
@@ -230,7 +232,7 @@ impl SyncHost {
                     load,
                 };
                 if !self.request_blob(sync_id, address, Blob::Get { size }, pending) {
-                    events.push(not_loaded(sync_id, snapshot_id, false));
+                    events.push(not_loaded(sync_id, snapshot_id, NotLoaded::Unreached));
                 }
             }
             Action::DropBlob { sync_id, address } => {
@@ -553,13 +555,20 @@ impl SyncHost {
                 size,
                 keys,
                 load,
-            } => {
-                let bytes = match answer {
-                    BlobAnswer::Bytes(bytes) => Some(bytes),
-                    _ => None,
-                };
-                self.load_snapshot(db, sync_id, snapshot_id, bytes, address, size, &keys, &load)?
-            }
+            } => match answer {
+                BlobAnswer::Bytes(bytes) => self.load_snapshot(
+                    db,
+                    sync_id,
+                    snapshot_id,
+                    bytes,
+                    address,
+                    size,
+                    &keys,
+                    &load,
+                )?,
+                BlobAnswer::BrokenOff => not_loaded(sync_id, snapshot_id, NotLoaded::BrokenOff),
+                _ => not_loaded(sync_id, snapshot_id, NotLoaded::Unreached),
+            },
         };
         self.handle(db, event, now)
     }
@@ -575,26 +584,25 @@ impl SyncHost {
         db: &mut Database,
         sync_id: SyncId,
         snapshot_id: SnapshotId,
-        bytes: Option<Vec<u8>>,
+        bytes: Vec<u8>,
         address: [u8; 32],
         size: u64,
         keys: &[ContentKey],
         load: &SnapshotLoad,
     ) -> Result<Event<'static>> {
-        let not_loaded = |refused| not_loaded(sync_id, snapshot_id, refused);
-        let Some(bytes) = bytes else {
-            return Ok(not_loaded(false));
-        };
+        let not_loaded = |reason| not_loaded(sync_id, snapshot_id, reason);
         if bytes.len() as u64 != size || <[u8; 32]>::from(Sha256::digest(&bytes)) != address {
-            return Ok(not_loaded(false));
+            return Ok(not_loaded(NotLoaded::WrongBytes));
         }
         // No key opening it may pass: on a forked list the other key may come later.
         let Some(content) = keys
             .iter()
             .find_map(|key| decrypt_stream(&key.0, &bytes).ok().map(Zeroizing::new))
         else {
-            return Ok(not_loaded(false));
+            return Ok(not_loaded(NotLoaded::NoKey));
         };
+        // A snapshot may be 1 GiB: its two forms are in memory together no longer than needed.
+        drop(bytes);
         match db.load_snapshot(&mut content.as_slice(), load) {
             Ok(_) => {
                 if load.restart {
@@ -614,9 +622,9 @@ impl SyncHost {
             }
             // The device's own storage failing may pass; any other refusal is the content's.
             Err(e) if matches!(e.kind(), ErrorKind::Storage | ErrorKind::StorageFull) => {
-                Ok(not_loaded(false))
+                Ok(not_loaded(NotLoaded::Storage))
             }
-            Err(_) => Ok(not_loaded(true)),
+            Err(_) => Ok(not_loaded(NotLoaded::Refused)),
         }
     }
 
@@ -670,11 +678,11 @@ impl SyncHost {
 }
 
 /// [`Event::SnapshotNotLoaded`].
-fn not_loaded(sync_id: SyncId, snapshot_id: SnapshotId, refused: bool) -> Event<'static> {
+fn not_loaded(sync_id: SyncId, snapshot_id: SnapshotId, reason: NotLoaded) -> Event<'static> {
     Event::SnapshotNotLoaded {
         sync_id,
         snapshot_id,
-        refused,
+        reason,
     }
 }
 

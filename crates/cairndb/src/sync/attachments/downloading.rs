@@ -34,8 +34,8 @@ enum Ended<'a> {
     /// read finds tampered.
     Gone,
     /// The relay does not hold the stream, or gave bytes that are not it: it shows as
-    /// `notFound` until a download finds it.
-    Missing,
+    /// `notFound` until a download finds it. With `discarded`, bytes that came are thrown away.
+    Missing { discarded: bool },
     /// This device could not store it.
     Failed(&'a Error),
 }
@@ -74,10 +74,16 @@ impl SyncHost {
                 core::download_over(db, &address, length);
                 self.transfers.schedule.gone(stream);
             }
-            Ended::Missing => {
+            Ended::Missing { discarded } => {
                 core::mark_missing(db, &address, length, true);
-                let at = self.after_a_miss(stream, now);
-                self.end_for_read(stream, at);
+                if *discarded {
+                    let at = self.after_a_discard(stream, now);
+                    self.end_for_read(stream, at);
+                    self.transfers.schedule.keep_waiting(stream);
+                } else {
+                    let at = self.after_a_miss(stream, now);
+                    self.end_for_read(stream, at);
+                }
             }
             Ended::Failed(error) => {
                 core::download_failed(db, &address, length, error);
@@ -92,16 +98,31 @@ impl SyncHost {
         }
     }
 
-    /// When the option asks again for `stream`, which the relay does not have: after
-    /// `retryLater`, then after twice as long each time, up to `attachmentRetryMax`, so that
-    /// content that never comes costs little however long it is wanted.
+    /// When the option asks again for `stream`, which the relay does not have, or gives a few
+    /// bytes at a time: after `retryLater`, then after twice as long each time, up to
+    /// `attachmentRetryMax`, so that content that never comes costs little however long it is
+    /// wanted.
     fn after_a_miss(&mut self, stream: Stream, now: u64) -> u64 {
-        let first = self.options.retry_later;
-        let longest = self.options.attachment_retry_max.max(first);
-        let times = 1u64
-            .checked_shl(self.transfers.schedule.missed(stream))
-            .unwrap_or(u64::MAX);
-        now.saturating_add(first.saturating_mul(times).min(longest))
+        let wait = doubled(
+            self.options.retry_later,
+            self.transfers.schedule.missed(stream),
+        );
+        now.saturating_add(wait.min(self.longest_wait()))
+    }
+
+    /// When the option asks again for `stream`, of which bytes that came were thrown away:
+    /// after `attachmentRetryMax`, then after twice as long each time it did so by itself, with
+    /// no longest. Each time may cost the traffic of the whole stream, up to 4 GiB, so a request
+    /// an hour for ever would be too many.
+    fn after_a_discard(&mut self, stream: Stream, now: u64) -> u64 {
+        let times = self.transfers.schedule.discarded(stream);
+        now.saturating_add(doubled(self.longest_wait(), times))
+    }
+
+    /// `attachmentRetryMax`, which counts as `retryLater` if it is shorter.
+    fn longest_wait(&self) -> u64 {
+        let options = &self.options;
+        options.attachment_retry_max.max(options.retry_later)
     }
 
     /// A download ended with nothing downloaded. With the option on, it waits until `at`, and a
@@ -200,12 +221,16 @@ impl SyncHost {
         now: u64,
     ) -> Result<()> {
         let (address, length) = stream;
-        let (bytes, size) = match answer {
-            BlobAnswer::Part { bytes, size } => (bytes, size),
+        let (bytes, size, out_of_time) = match answer {
+            BlobAnswer::Part {
+                bytes,
+                size,
+                out_of_time,
+            } => (bytes, size, out_of_time),
             BlobAnswer::Refused(code) => {
                 self.transfers.unreached = false;
                 if code == ErrorCode::BlobNotFound {
-                    return self.not_downloaded(db, stream, false, now);
+                    return self.not_downloaded(db, stream, offset, false, now);
                 }
                 if of_the_relay(code) {
                     self.download_unreached(stream, now);
@@ -229,11 +254,11 @@ impl SyncHost {
         // name the address with that size, so the store is not blamed, and only this length
         // counts as missing (`spec/sync.md` section 7.10).
         if size != length {
-            return self.not_downloaded(db, stream, false, now);
+            return self.not_downloaded(db, stream, offset, false, now);
         }
         // Bounded: no byte past what was asked.
         if bytes.is_empty() || bytes.len() as u64 > asked {
-            return self.not_downloaded(db, stream, true, now);
+            return self.not_downloaded(db, stream, offset, true, now);
         }
         match core::download_part(db, &address, length, offset, &bytes) {
             Ok(Downloaded::Whole) => {
@@ -243,12 +268,21 @@ impl SyncHost {
                     .push(HostUpdate::AttachmentDownloaded { attachments });
                 Ok(())
             }
-            Ok(Downloaded::Mismatch) => self.not_downloaded(db, stream, true, now),
+            Ok(Downloaded::Mismatch) => self.not_downloaded(db, stream, offset, true, now),
             Ok(Downloaded::More(_)) => {
-                // Past so many parts it is too slow: left for later, from the bytes held.
+                // Past so many parts it is too slow: left for later, from the bytes held, and
+                // for longer each time unless a read waits for it.
                 let most = length / BYTES_PER_REQUEST + MORE_REQUESTS;
-                let later = self.later(now);
-                self.transfers.schedule.part_came(stream, most, later);
+                if self.transfers.schedule.part_came(stream, most) {
+                    let at = if self.transfers.schedule.read_waits(stream) {
+                        self.later(now)
+                    } else {
+                        self.after_a_miss(stream, now)
+                    };
+                    self.transfers.schedule.wait(stream, at);
+                } else if out_of_time {
+                    self.transfers.schedule.ran_out_of_time(stream);
+                }
                 Ok(())
             }
             // The content left use, or was released, and its download was removed meanwhile. The
@@ -265,18 +299,22 @@ impl SyncHost {
         }
     }
 
-    /// A download that found the relay does not hold the stream, or, with `wrong_bytes`, holds
-    /// other bytes: what it held is dropped, and the content counts as missing until it is
-    /// asked for again. Wrong bytes are never `tampered`: the store's fault does not make the
-    /// attachment unreadable for good.
+    /// A download that found at `offset` that the relay does not hold the stream, or, with
+    /// `wrong_bytes`, holds other bytes: what it held is dropped, and the content counts as
+    /// missing until it is asked for again. Wrong bytes are never `tampered`: the store's fault
+    /// does not make the attachment unreadable for good.
     fn not_downloaded(
         &mut self,
         db: &Database,
         stream: Stream,
+        offset: u64,
         wrong_bytes: bool,
         now: u64,
     ) -> Result<()> {
-        self.end_download(db, stream, &Ended::Missing, now);
+        // A relay that says after some parts that it has no such stream costs as much as one
+        // that sends wrong bytes.
+        let discarded = wrong_bytes || offset > 0;
+        self.end_download(db, stream, &Ended::Missing { discarded }, now);
         core::download_drop(db, &stream.0, stream.1)?;
         if wrong_bytes {
             let attachments: Vec<AttachmentRef> = shown(db, &stream.0)?;
@@ -287,4 +325,10 @@ impl SyncHost {
         }
         Ok(())
     }
+}
+
+/// `wait` doubled `times` times.
+fn doubled(wait: u64, times: u32) -> u64 {
+    let factor = 1u64.checked_shl(times).unwrap_or(u64::MAX);
+    wait.saturating_mul(factor)
 }

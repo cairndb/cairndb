@@ -43,6 +43,8 @@ pub(crate) struct World {
     pub(crate) storage_fails: bool,
     /// The parts of content asked for, by device and address, in order.
     pub(crate) parts_asked: Vec<(usize, [u8; 32])>,
+    /// How often a snapshot's content was asked for.
+    pub(crate) snapshots_asked: u32,
     /// The device whose `DELETE`s are held, unanswered, in [`World::held_deletes`].
     pub(crate) hold_deletes_of: Option<usize>,
     /// A device whose requests for parts of content are held in `held_part`, not answered.
@@ -57,7 +59,7 @@ pub(crate) enum Hostile {
     /// They do not.
     #[default]
     No,
-    /// A download's bytes have one bit changed.
+    /// A download's bytes, or a snapshot's, have one bit changed.
     WrongBytes,
     /// A download says the blob is one byte longer.
     WrongSize,
@@ -65,6 +67,11 @@ pub(crate) enum Hostile {
     MissingPart,
     /// A download's answer holds one byte more than asked.
     TooMany,
+    /// A download's answer holds 100 bytes, whatever was asked.
+    FewBytes,
+    /// The relay has the first part of a download, and then says it holds no such blob; of a
+    /// snapshot, the connection breaks before the end.
+    GoneAfterOne,
     /// Every attachment request fails, as a network that is down.
     Down,
     /// A `HEAD` says the relay holds more bytes than the blob's size; a part fails.
@@ -119,6 +126,7 @@ impl World {
             stop_joining: None,
             storage_fails: false,
             parts_asked: Vec::new(),
+            snapshots_asked: 0,
             hold_deletes_of: None,
             held_deletes: Vec::new(),
             hold_parts_of: None,
@@ -459,6 +467,7 @@ impl World {
                 }
             }
             Blob::Get { size } => {
+                self.snapshots_asked += 1;
                 let mut bytes = Vec::new();
                 while (bytes.len() as u64) < size {
                     let range = (bytes.len() as u64, None);
@@ -473,6 +482,12 @@ impl World {
                         Ok((part, _)) => bytes.extend(part),
                         Err(_) => return BlobAnswer::Failed,
                     }
+                }
+                if self.hostile == Hostile::WrongBytes {
+                    bytes[0] ^= 1;
+                }
+                if self.hostile == Hostile::GoneAfterOne {
+                    return BlobAnswer::BrokenOff;
                 }
                 BlobAnswer::Bytes(bytes)
             }
@@ -568,6 +583,9 @@ impl World {
                 if let Some(Some(answer)) = self.bad_parts.get(&address) {
                     return answer.clone();
                 }
+                if self.hostile == Hostile::GoneAfterOne && offset > 0 {
+                    return BlobAnswer::Refused(ErrorCode::BlobNotFound);
+                }
                 let skip = if self.hostile == Hostile::MissingPart && offset == 1 << 20 {
                     1_000
                 } else {
@@ -583,9 +601,14 @@ impl World {
                             Hostile::WrongBytes => bytes[0] ^= 1,
                             Hostile::WrongSize => size += 1,
                             Hostile::TooMany => bytes.push(0),
+                            Hostile::FewBytes => bytes.truncate(100),
                             _ => {}
                         }
-                        BlobAnswer::Part { bytes, size }
+                        BlobAnswer::Part {
+                            bytes,
+                            size,
+                            out_of_time: false,
+                        }
                     }
                     Err(code) => BlobAnswer::Refused(code),
                 }

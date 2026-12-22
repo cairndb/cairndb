@@ -63,6 +63,7 @@ import type {
   DeleteOptions,
   SyncWire,
 } from "./protocol.ts";
+import type { OpenSocket } from "./sync-driver.ts";
 import {
   buildFor,
   type CallLog,
@@ -109,11 +110,15 @@ async function loadWasm(build?: EncryptionBuild, wasmUrl?: string): Promise<Wasm
 }
 
 /** Sync for the engine, run by the build's `Sync` class. */
-export function syncConfig(module: WasmModule, wire: SyncWire | undefined): EngineConfig["sync"] {
+export function syncConfig(
+  module: WasmModule,
+  wire: SyncWire | undefined,
+  openSocket?: OpenSocket,
+): EngineConfig["sync"] {
   if (!wire) return undefined;
   const Sync = module.Sync;
   if (!Sync) throw new InvalidValueError("invalidValue", "this wasm build has no sync");
-  return { wire, makeSync: () => new Sync() };
+  return { wire, makeSync: () => new Sync(), openSocket };
 }
 
 /**
@@ -327,6 +332,8 @@ export async function openHere(
   const rules = await loadFunctions<RuleFunction>(options.rules, "rules");
   const migrations = await loadFunctions<MigrationFunction>(options.migrations, "migrations");
   const keyGenerator = await loadKeyGenerator(options.keyGenerator);
+  // Loaded only by an app that syncs.
+  const openSocket = options.sync && (await import("./node-socket.ts")).openNodeSocket;
   const path = filePath(module, options.storage, options.path);
   let recordPath: string | undefined;
   let lock: HeldLock | undefined;
@@ -396,7 +403,7 @@ export async function openHere(
             pageSize: options.pageSize,
             log: options.log,
             encryption,
-            sync: syncConfig(module, syncWire),
+            sync: syncConfig(module, syncWire, openSocket),
           },
           emit,
           () => {

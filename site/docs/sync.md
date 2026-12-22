@@ -119,12 +119,13 @@ Give them to `sync` with `relay`.
 | `attachmentRetryMax` | number (ms) | 3,600,000 | The longest wait before a [file](attachments.md#options) the relay does not have is asked for again without a read |
 | `attachmentStore` | `"sync"` or `"none"` | `"sync"` | `"none"` keeps each file on the device that put it |
 | `transferTimeout` | number (ms) | 300,000 | How long a request that moves up to 1 MiB of a file waits; for a copy of the database a new device downloads, as long for each MiB |
-| `maxSnapshotBytes` | number | 1 GiB | The largest copy of the database a new device downloads when it joins |
+| `maxSnapshotBytes` | number | 1 GiB | The largest copy of the database a new device downloads when it joins. From 1 MiB; more than 1 GiB counts as 1 GiB. Opening it takes about twice its size in memory |
 
 `sync` also takes `catchUpMemory`, `deadAfter`, `joinRetry`, `keepAlive`, `maxBatchBytes`, `paddingMinimum`, `replyTimeout`, `reportInterval`, `retryLater`, `snapshotBytes`, `snapshotTransactions` and `waitingBatchAge`, as the [specification](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#16-options) gives them with their ranges, and `wasmUrl`, the address of the build's wasm file if you serve it elsewhere. `create({ words: 12 })` gives 12 recovery words in place of 24. An option outside its values makes the sync calls fail with [`invalidValue`](generated/errors.md#invalid-value), naming it.
 
 ## Limits
 
+- A new device downloads a copy of the database from the relay. When the copy arrives damaged, or its download keeps breaking off, sync tries again after a minute, then after twice as long each time: up to an hour, or up to a day for a damaged copy. The status shows the error `snapshotRequired` with the time of the next try, and for a damaged copy the notice `snapshotNotTaken`. Opening the database again tries at once; so does `syncNow()`, except for a damaged copy.
 - A database that syncs needs `durability: "full"`, the default; `"normal"` fails with [`invalidValue`](generated/errors.md#invalid-value).
 - A database file that syncs needs `encryption`, or `encryption: false`; with neither, `createDatabase` fails with [`invalidValue`](generated/errors.md#invalid-value).
 - On a server or in a virtual machine, never bring the device folder and the database file back from a snapshot of the machine: the device would give new changes the numbers it had already given changes made after the snapshot was taken, and other devices may take a new change for an old one, or report `batchConflict`. Restore a machine from a snapshot as a new device: delete the database and pair again.
@@ -132,6 +133,7 @@ Give them to `sync` with `relay`.
 - A device that was behind changes the relay already deleted starts again from a snapshot and makes its unsent writes again; if the device that signed that snapshot is removed later, those writes count twice (a counter addition, an insert). Apps that use counters should expect this until it is fixed, planned after the alpha.
 - A relay that admits new databases by token is not supported from the package yet.
 - Each database opens its own connection to the relay.
+- The largest message a relay may send is 6 MiB. In Node, CairnDB ends the connection before a larger one is in memory, and never accepts compressed messages. A browser gives a page no way to set either: it reads and unpacks a whole message before CairnDB can drop it, so a hostile relay can make the tab that holds the database run out of memory. Your data is not harmed; use a relay you trust to stay up.
 - A device that was removed gets [`deviceRemoved`](generated/errors.md#device-removed) from the calls that need a current device.
 
 ## Learn more

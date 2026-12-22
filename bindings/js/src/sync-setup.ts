@@ -51,13 +51,16 @@ export interface SyncTuning {
   snapshotTransactions?: number;
   /** Sealed bytes before a device makes a snapshot. Default 64 MiB. */
   snapshotBytes?: number;
-  /** The largest snapshot a joining device opens. Default 1 GiB; at least 1 MiB. */
+  /** The largest snapshot a joining device opens. Default 1 GiB, also the most; at least 1 MiB. */
   maxSnapshotBytes?: number;
   /** Milliseconds without sending before a ping, from 5,000 to 60,000. Default 25,000. */
   keepAlive?: number;
   /** Milliseconds without a message before the connection is dead. Default 60,000. */
   deadAfter?: number;
-  /** Milliseconds a request waits for its reply. Default 60,000. */
+  /**
+   * Milliseconds a request waits for its reply, and a connection to open, which gets at least
+   * 30,000. Default 60,000.
+   */
   replyTimeout?: number;
   /** The wait before connecting again, doubling from `first` to `max` milliseconds. */
   reconnect?: { first: number; max: number };
@@ -85,7 +88,8 @@ export interface SyncTuning {
    * The most milliseconds before a file that `attachmentDownload` wants, and the relay does not
    * have, is asked for again without a read, from 1,000 to 24 hours. Default 3,600,000: a file
    * uploaded late arrives on its own within about an hour. The first wait is `retryLater`, and
-   * each is twice the last up to this.
+   * each is twice the last up to this. When the relay sent wrong bytes, the first wait is this,
+   * and each is twice the last: only a read asks sooner.
    */
   attachmentRetryMax?: number;
   /**

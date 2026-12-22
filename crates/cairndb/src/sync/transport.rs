@@ -70,7 +70,11 @@ pub enum Blob {
         snapshot: bool,
     },
     /// Download the blob (`GET`, in ranges): `size` bytes, as a header the relay served said.
-    /// Stop with a failure if the relay sends more.
+    /// Answer with [`BlobAnswer::Failed`] if the relay cannot be reached, refuses, or the
+    /// connection breaks, and with [`BlobAnswer::BrokenOff`] if some of the bytes came before
+    /// that: the host then waits longer each time. If its answer is complete but wrong (another size, or more or fewer
+    /// bytes than it says), stop, and answer with the bytes that came: the host finds that they
+    /// are not the blob, and asks for it less and less often.
     Get {
         /// Its size.
         size: u64,
@@ -98,7 +102,9 @@ pub enum Blob {
     /// Download at most `length` bytes of the blob from `offset` (`GET` with
     /// `Range: bytes={offset}-{offset + length - 1}`). Answer [`BlobAnswer::Part`] with the
     /// bytes the relay sent and the blob's size from `Content-Range`, or
-    /// [`BlobAnswer::Refused`]. Read at most `length` bytes, whatever the relay sends. When
+    /// [`BlobAnswer::Refused`]. Read at most `length` bytes, whatever the relay sends. If the
+    /// connection breaks part way, answer with the bytes that came, if any: the host goes on
+    /// from them, where a failure would have it ask for the same bytes again. When
     /// `Content-Range` names another size than `size`, the bytes are of no use: cancel the body
     /// and answer with that size and no bytes, so that a false length in an attachment costs no
     /// traffic.
@@ -144,6 +150,8 @@ pub enum BlobAnswer {
     Bytes(Vec<u8>),
     /// The request failed: the network, or the relay refused it. Sync tries again later.
     Failed,
+    /// `Get`: the same, after some of the blob's bytes came.
+    BrokenOff,
     /// `Head`: the bytes the relay stores of the blob, from the start, and its size.
     Length {
         /// The bytes stored.
@@ -159,6 +167,9 @@ pub enum BlobAnswer {
         bytes: Vec<u8>,
         /// The blob's size, from `Content-Range`.
         size: u64,
+        /// Whether the transport's own time limit cut the part short: the others that wait go
+        /// before the next part of this one.
+        out_of_time: bool,
     },
     /// `Delete`: the relay marked the blob, to delete it after its grace period (202).
     Marked,
@@ -172,9 +183,10 @@ impl std::fmt::Debug for BlobAnswer {
             Self::Done => f.write_str("Done"),
             Self::Bytes(bytes) => write!(f, "Bytes({})", bytes.len()),
             Self::Failed => f.write_str("Failed"),
+            Self::BrokenOff => f.write_str("BrokenOff"),
             Self::Length { stored, size } => write!(f, "Length({stored} of {size})"),
             Self::Stored(stored) => write!(f, "Stored({stored})"),
-            Self::Part { bytes, size } => write!(f, "Part({} bytes of {size})", bytes.len()),
+            Self::Part { bytes, size, .. } => write!(f, "Part({} bytes of {size})", bytes.len()),
             Self::Marked => f.write_str("Marked"),
             Self::Refused(code) => write!(f, "Refused({code:?})"),
         }

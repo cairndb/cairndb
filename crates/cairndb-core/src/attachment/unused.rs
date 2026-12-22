@@ -96,6 +96,9 @@ impl Database {
     /// local-only id's among them, are never stable. Rows whose deletion was already asked under
     /// `keys` are skipped. None while a transaction is quarantined.
     ///
+    /// Content only writes to local-only collections name was never sent, and those writes are
+    /// never stable: a row of it goes here, with the content if a quarantine had held it back.
+    ///
     /// Also gives the last address read when `scan` rows were read, so that the next call goes
     /// on after it; `None` once the table's end was reached.
     pub(crate) fn content_dropped(
@@ -130,11 +133,27 @@ impl Database {
             if asked.as_deref() == Some(&keys[..]) {
                 continue;
             }
-            if !in_use(self, &address)? && self.all_stable(&address, stable)? {
+            if in_use(self, &address)? {
+                continue;
+            }
+            if self.only_local(&address)? {
+                self.content_deleted(&address)?;
+            } else if self.all_stable(&address, stable)? {
                 page.found.push(address);
             }
         }
         Ok(page)
+    }
+
+    /// Whether writes to local-only collections name `address`, and no other write does.
+    fn only_local(&self, address: &[u8; 32]) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT COUNT(*) > 0 AND COALESCE(MIN(dev = ?2), 0)
+                 FROM cairn_attachment_changes WHERE address = ?1",
+            )?
+            .query_row(params![&address[..], self.local.dev], |r| r.get(0))?)
     }
 
     /// Whether every write of every record whose writes name `address` is at or below
@@ -176,9 +195,10 @@ impl Database {
             .query_row([&address[..]], |r| r.get(0))?)
     }
 
-    /// The remote store no longer holds the dropped content at `address`, or will delete it:
-    /// it leaves `cairn_unused` and, if the device holds it, the device store. Does nothing
-    /// to content in use again, nor while a transaction is quarantined. Returns whether it did.
+    /// The remote store no longer holds the dropped content at `address`, will delete it, or
+    /// never had it: it leaves `cairn_unused` and, if the device holds it, the device store. Does
+    /// nothing to content in use again, nor while a transaction is quarantined. Returns whether
+    /// it did.
     pub(crate) fn content_deleted(&self, address: &[u8; 32]) -> Result<bool> {
         let tx = SqlTransaction::begin(&self.conn)?;
         // A quarantine since the request: the device keeps its copy and the row, and asks

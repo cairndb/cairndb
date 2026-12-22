@@ -47,8 +47,9 @@ pub(super) struct Able {
 enum Place {
     /// It starts, or goes on, when it is next.
     Ready,
-    /// Its download failed: it is ready again at this time.
-    Waits(u64),
+    /// Its download failed: it is ready again at this time. With `kept`, only a read ends the
+    /// wait sooner.
+    Waits { until: u64, kept: bool },
     /// Its request is out.
     Out,
 }
@@ -64,12 +65,17 @@ struct Download {
     option: bool,
     /// It was asked of the relay since it was found.
     tried: bool,
-    /// The parts taken since it last waited, to stop at a store that gives a few bytes at a
-    /// time.
+    /// The parts taken since it was last left for later because of them, or began again, to stop
+    /// at a store that gives a few bytes at a time. A refusal between them does not end the
+    /// count.
     parts: u64,
-    /// How often in a row the relay did not have it, since a read last asked for it or every
-    /// wait was ended: the wait after each is longer than the last.
+    /// How often in a row the relay did not have it, or gave a few bytes at a time, since a read
+    /// last asked for it or every wait was ended: the wait after each is longer than the last.
     misses: u32,
+    /// How often bytes that came were thrown away since it was first wanted, by downloads no
+    /// read asked for, and the first by one that a read did. Nothing but its end resets this:
+    /// each time costs the traffic of the download again.
+    discards: u32,
 }
 
 /// The transfers to make, and which is next.
@@ -147,8 +153,8 @@ impl Schedule {
                 self.others.remove(&download.turn);
                 self.untried -= usize::from(!download.tried);
             }
-            Place::Waits(at) => {
-                self.waits.remove(&(at, stream));
+            Place::Waits { until, .. } => {
+                self.waits.remove(&(until, stream));
             }
             Place::Out => {}
         }
@@ -164,8 +170,8 @@ impl Schedule {
                 self.others.insert(download.turn, stream);
                 self.untried += usize::from(!download.tried);
             }
-            Place::Waits(at) => {
-                self.waits.insert((at, stream));
+            Place::Waits { until, .. } => {
+                self.waits.insert((until, stream));
             }
             Place::Out => {}
         }
@@ -186,6 +192,7 @@ impl Schedule {
                     tried: false,
                     parts: 0,
                     misses: 0,
+                    discards: 0,
                 },
             );
         }
@@ -199,7 +206,7 @@ impl Schedule {
         self.change(stream, |download| {
             download.read = true;
             download.misses = 0;
-            if matches!(download.place, Place::Waits(_)) {
+            if matches!(download.place, Place::Waits { .. }) {
                 download.place = Place::Ready;
             }
         });
@@ -299,25 +306,54 @@ impl Schedule {
         self.change(stream, |download| download.place = Place::Ready);
     }
 
-    /// A part of `stream` came: it keeps its turn for the next. If more than `most` came since it
-    /// last waited, the relay gives a few bytes at a time: it waits until `at`, as after a
-    /// request that gained nothing.
-    pub(super) fn part_came(&mut self, stream: Stream, most: u64, at: u64) {
+    /// A part of `stream` came: it keeps its turn for the next. Returns whether more than `most`
+    /// came, so that the relay gives a few bytes at a time: the caller then makes it
+    /// [`wait`](Self::wait), as after a request that gained nothing.
+    #[must_use]
+    pub(super) fn part_came(&mut self, stream: Stream, most: u64) -> bool {
         self.refusals.clear();
-        let too_many = self.change(stream, |download| {
+        self.change(stream, |download| {
             download.parts += 1;
             let too_many = download.parts > most;
-            if !too_many {
+            if too_many {
+                download.parts = 0;
+            } else {
                 download.place = Place::Ready;
             }
             too_many
-        });
-        if too_many == Some(true) {
-            self.wait(stream, at);
-        }
+        })
+        .unwrap_or(false)
     }
 
-    /// The relay does not have `stream`: how often in a row it did not before.
+    /// The part of `stream` that came took all the time it had: the others go before its next.
+    pub(super) fn ran_out_of_time(&mut self, stream: Stream) {
+        self.move_back(Candidate::Download(stream));
+    }
+
+    /// The bytes that came of `stream` were thrown away: how often the wait after it doubles.
+    /// Only a download that no read asked for makes that more, so that the wait stays in
+    /// proportion to how long the relay has been wrong, however often an app reads the file.
+    pub(super) fn discarded(&mut self, stream: Stream) -> u32 {
+        self.change(stream, |download| {
+            if !download.read || download.discards == 0 {
+                download.discards = download.discards.saturating_add(1);
+            }
+            download.discards - 1
+        })
+        .unwrap_or(0)
+    }
+
+    /// Only a read ends the wait of `stream` before its time, not [`try_again`](Self::try_again).
+    pub(super) fn keep_waiting(&mut self, stream: Stream) {
+        self.change(stream, |download| {
+            if let Place::Waits { kept, .. } = &mut download.place {
+                *kept = true;
+            }
+        });
+    }
+
+    /// The relay does not have `stream`, or gives a few bytes at a time: how often in a row it
+    /// did before.
     pub(super) fn missed(&mut self, stream: Stream) -> u32 {
         self.change(stream, |download| {
             let before = download.misses;
@@ -332,9 +368,11 @@ impl Schedule {
         let turn = self.new_turn();
         let was_out = self.change(stream, |download| {
             let was_out = download.place == Place::Out;
-            download.place = Place::Waits(at);
+            download.place = Place::Waits {
+                until: at,
+                kept: false,
+            };
             download.turn = turn;
-            download.parts = 0;
             was_out
         });
         if was_out == Some(true) {
@@ -378,7 +416,10 @@ impl Schedule {
     /// it. It waits until `at` for the option, which may want it.
     pub(super) fn end_for_read(&mut self, stream: Stream, at: u64) {
         self.wait(stream, at);
-        self.change(stream, |download| download.read = false);
+        self.change(stream, |download| {
+            download.read = false;
+            download.parts = 0;
+        });
     }
 
     /// The storage failed for the option: none that only it wants starts before `at`.
@@ -430,13 +471,24 @@ impl Schedule {
         }
     }
 
-    /// Every wait ends now, and the next ones are as short as the first.
+    /// Every wait ends now but those [kept](Self::keep_waiting), and the next ones are as short
+    /// as the first.
     pub(super) fn try_again(&mut self) {
         self.refusals.clear();
+        self.held_until = None;
+        self.option_until = None;
         for download in self.streams.values_mut() {
             download.misses = 0;
         }
-        self.time(u64::MAX);
+        let ends = |download: &Download| matches!(download.place, Place::Waits { kept: false, .. });
+        let over: Vec<Stream> = self
+            .streams
+            .iter()
+            .filter_map(|(stream, download)| ends(download).then_some(*stream))
+            .collect();
+        for stream in over {
+            self.ready(stream);
+        }
     }
 
     /// When the next wait ends.
@@ -481,8 +533,7 @@ impl Schedule {
         ]
     }
 
-    /// The same for `stream`, but for its counts of parts and of misses: how long a wait is
-    /// comes from outside.
+    /// The same for `stream`, but for its counts: how long a wait is comes from outside.
     #[cfg(test)]
     pub(super) fn state_of(&self, stream: Stream, now: u64) -> [u8; 3] {
         let Some(download) = self.streams.get(&stream) else {
@@ -490,11 +541,13 @@ impl Schedule {
         };
         let place = match download.place {
             Place::Ready => 0,
-            Place::Waits(at) => super::schedule_check::ahead(Some(at), now),
+            Place::Waits { until, .. } => super::schedule_check::ahead(Some(until), now),
             Place::Out => 9,
         };
-        let wants = u8::from(download.read) | u8::from(download.option) << 1;
-        [self.before(download.turn), place, wants]
+        let flags = u8::from(download.read)
+            | u8::from(download.option) << 1
+            | u8::from(matches!(download.place, Place::Waits { kept: true, .. })) << 2;
+        [self.before(download.turn), place, flags]
     }
 }
 
@@ -567,7 +620,7 @@ mod tests {
         let first = asked(&mut schedule).unwrap();
         schedule.refused(first, 60);
         let good = asked(&mut schedule).unwrap();
-        schedule.part_came(good, u64::MAX, 60);
+        assert!(!schedule.part_came(good, u64::MAX));
         let mut refused = 0;
         while let Some(next) = asked(&mut schedule) {
             schedule.refused(next, 60);
@@ -601,7 +654,7 @@ mod tests {
         let miss = |schedule: &mut Schedule| {
             schedule.time(60);
             schedule.sent(Candidate::Download(stream(1)));
-            schedule.part_came(stream(1), u64::MAX, 60);
+            assert!(!schedule.part_came(stream(1), u64::MAX));
             schedule.sent(Candidate::Download(stream(1)));
             let before = schedule.missed(stream(1));
             schedule.end_for_read(stream(1), 60);
@@ -612,5 +665,82 @@ mod tests {
         assert_eq!([0, 1], [(); 2].map(|()| miss(&mut schedule)));
         schedule.try_again();
         assert_eq!(miss(&mut schedule), 0);
+    }
+
+    /// The wait after a discard goes on when every other ends; only a read ends it.
+    #[test]
+    fn only_a_read_ends_the_wait_after_a_discard() {
+        let mut schedule = Schedule::default();
+        for n in [1, 2] {
+            schedule.option_wants(stream(n));
+            schedule.sent(Candidate::Download(stream(n)));
+        }
+        assert_eq!(schedule.discarded(stream(1)), 0);
+        schedule.end_for_read(stream(1), 60);
+        schedule.keep_waiting(stream(1));
+        schedule.end_for_read(stream(2), 60);
+        schedule.try_again();
+        assert_eq!(schedule.next(NONE), Some(Candidate::Download(stream(2))));
+        schedule.done(stream(2));
+        assert_eq!((schedule.next(NONE), schedule.wakes_at()), (None, Some(60)));
+        schedule.read_asks(stream(1));
+        assert_eq!(schedule.next(NONE), Some(Candidate::Download(stream(1))));
+        // The relay refuses it now: that wait is one like any other.
+        schedule.sent(Candidate::Download(stream(1)));
+        schedule.refused(stream(1), 60);
+        assert_eq!(schedule.next(NONE), None);
+        schedule.try_again();
+        assert_eq!(schedule.next(NONE), Some(Candidate::Download(stream(1))));
+    }
+
+    /// A slow part puts its stream behind the others of its priority, and only of that.
+    #[test]
+    fn a_part_that_ran_out_of_time_lets_the_others_go_first() {
+        let mut schedule = Schedule::default();
+        schedule.read_asks(stream(1));
+        schedule.read_asks(stream(2));
+        schedule.option_wants(stream(3));
+        for n in [1, 2, 1, 2] {
+            let next = Candidate::Download(stream(n));
+            assert_eq!(schedule.next(NONE), Some(next));
+            schedule.sent(next);
+            assert!(!schedule.part_came(stream(n), u64::MAX));
+            schedule.ran_out_of_time(stream(n));
+        }
+    }
+
+    /// The first discard counts, and then those of downloads that no read asked for.
+    #[test]
+    fn a_read_does_not_raise_the_count_of_discards() {
+        let mut schedule = Schedule::default();
+        schedule.option_wants(stream(1));
+        let doubled = [true, true, false, false, true, true, false].map(|read| {
+            if read {
+                schedule.read_asks(stream(1));
+            }
+            let times = schedule.discarded(stream(1));
+            schedule.end_for_read(stream(1), 60);
+            times
+        });
+        assert_eq!(doubled, [0, 0, 1, 2, 2, 2, 3]);
+    }
+
+    /// A relay that refuses between parts of a few bytes does not start their count again.
+    #[test]
+    fn a_refusal_does_not_end_the_count_of_small_parts() {
+        let mut schedule = Schedule::default();
+        schedule.option_wants(stream(1));
+        let mut too_many = Vec::new();
+        for _ in 0..8 {
+            schedule.time(60);
+            schedule.sent(Candidate::Download(stream(1)));
+            too_many.push(schedule.part_came(stream(1), 3));
+            schedule.sent(Candidate::Download(stream(1)));
+            schedule.refused(stream(1), 60);
+        }
+        assert_eq!(
+            too_many,
+            [false, false, false, true, false, false, false, true]
+        );
     }
 }

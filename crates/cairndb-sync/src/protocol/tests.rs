@@ -251,6 +251,54 @@ fn backoff_doubles_up_to_a_minute() {
     }
 }
 
+/// A connection that neither opens nor fails is closed after `replyTimeout`, and the machine
+/// connects again after the backoff (4.2). What the closed one still says changes nothing.
+#[test]
+fn a_connection_that_never_opens_is_given_up() {
+    let options = SyncOptions {
+        reply_timeout: 40_000,
+        ..SyncOptions::default()
+    };
+    let mut f = Fixture::with(options);
+    f.handle(Event::Start);
+    // With no random bytes the machine waits the whole backoff, so each wait shows it.
+    let no_random = Scripted::new(&[]);
+    for backoff in [1_000, 2_000, 4_000] {
+        let give_up = f.now + 40_000;
+        assert_eq!(f.connection.wakes_at(), Some(give_up));
+        f.now = give_up - 1;
+        assert_eq!(f.handle(Event::SyncNow), [], "it may still open");
+        assert_eq!(f.connection.state(), ConnectionState::Connecting);
+        f.now = give_up;
+        let actions = f.connection.handle(Event::Timer, f.now, &no_random);
+        assert_eq!(actions.unwrap(), [Action::Close]);
+        assert_eq!(f.connection.state(), ConnectionState::Waiting);
+        for late in [Event::Connected, Event::Closed] {
+            assert_eq!(f.handle(late), []);
+            assert_eq!(f.connection.state(), ConnectionState::Waiting);
+            assert_eq!(f.connection.wakes_at(), Some(give_up + backoff));
+        }
+        f.now = give_up + backoff;
+        assert_eq!(f.handle(Event::Timer), [Action::Connect]);
+    }
+    f.handle(Event::Connected);
+    assert_eq!(f.connection.state(), ConnectionState::CatchingUp);
+}
+
+/// A short `replyTimeout` leaves a slow network 30 seconds to open the connection.
+#[test]
+fn a_connection_gets_30_seconds_to_open_at_least() {
+    let options = SyncOptions {
+        reply_timeout: 10_000,
+        ..SyncOptions::default()
+    };
+    let mut f = Fixture::with(options);
+    f.handle(Event::Start);
+    assert_eq!(f.connection.wakes_at(), Some(f.now + 30_000));
+    f.now += 29_999;
+    assert_eq!(f.handle(Event::Timer), []);
+}
+
 /// The timers of section 4.2 follow `keepAlive`, `deadAfter`, `replyTimeout` and `reconnect`
 /// when the app sets them.
 #[test]
@@ -338,6 +386,32 @@ fn a_refused_request_waits_retry_later() {
     f.now += 1;
     let again = sent(&f.handle(Event::Timer));
     assert!(matches!(again[0].body, Body::FetchBatches { .. }));
+}
+
+/// A relay that deleted batches and has no snapshot to give is asked again after `retryLater`,
+/// each time, and the machine does not ask to be woken for a time that is past.
+#[test]
+fn batches_are_asked_for_again_after_snapshot_required() {
+    let mut f = Fixture::new();
+    f.logged_in();
+    let heads = sent(&f.handle(Event::SyncNow));
+    let mut asked = sent(&f.reply_heads(heads[0].request_id, BTreeMap::from([([7; 16], 1)])));
+    let retry_later = SyncOptions::default().retry_later;
+    for _ in 0..3 {
+        assert!(matches!(asked[0].body, Body::FetchBatches { .. }));
+        let error = Body::Error {
+            code: crate::protocol::ErrorCode::SnapshotRequired as u64,
+            value: Value::Null,
+        };
+        f.receive(asked[0].request_id, error);
+        let again = f.now + retry_later;
+        assert_eq!(f.wait(retry_later - 1), []);
+        f.now = again;
+        asked = sent(&f.handle(Event::Timer));
+        asked.retain(|message| message.body != Body::Ping);
+        assert!(f.connection.wakes_at().unwrap() > f.now);
+    }
+    assert!(matches!(asked[0].body, Body::FetchBatches { .. }));
 }
 
 #[test]

@@ -95,6 +95,7 @@ fn random_downloads(seed: u64) {
                 let part = |bytes: usize, size| BlobAnswer::Part {
                     bytes: vec![7; bytes],
                     size,
+                    out_of_time: false,
                 };
                 let answer = match random.below(7) {
                     0 => None,

@@ -56,6 +56,16 @@ export interface WasmSync {
   free(): void;
 }
 
+/**
+ * Opens a WebSocket to the relay at `url` with the app's sign-in token, one that takes no
+ * message over `maxMessageBytes`.
+ */
+export type OpenSocket = (
+  url: string,
+  appToken: string | undefined,
+  maxMessageBytes: number,
+) => WebSocket;
+
 /** What the engine gives the driver. */
 export interface DriverHost {
   /** The wasm database, while it is open. */
@@ -64,6 +74,8 @@ export interface DriverHost {
   run<T>(step: () => T): T;
   /** Sends an event to every session. */
   broadcast(event: EngineEvent): void;
+  /** Node's WebSocket (`node-socket.ts`); without it, the browser's. */
+  openSocket?: OpenSocket | undefined;
 }
 
 /** The longest a timer waits before the driver checks the host again. */
@@ -405,7 +417,9 @@ export class SyncDriver {
     socket.onmessage = (event: MessageEvent) => {
       if (!current() || !(event.data instanceof ArrayBuffer)) return;
       // A message over the limit is the relay's fault: the connection is dropped before the
-      // message is copied into the engine, and sync connects again later.
+      // message is copied into the engine, and sync connects again later. In Node the socket
+      // itself ended it before; a browser has the message in memory by now, and cannot be told
+      // a limit.
       if (event.data.byteLength > MAX_MESSAGE_BYTES) {
         this.#dropSocket();
         this.#safely((db, now) => this.#sync.closed(db, now));
@@ -424,16 +438,8 @@ export class SyncDriver {
    */
   #openSocket(): WebSocket {
     const url = this.#socketUrl();
-    const node = (globalThis as { process?: { versions?: { node?: string } } }).process?.versions
-      ?.node;
-    if (node !== undefined && this.#appToken !== undefined) {
-      const NodeSocket = WebSocket as unknown as new (
-        url: string,
-        init: { headers: Record<string, string> },
-      ) => WebSocket;
-      return new NodeSocket(url, { headers: { "cairndb-app-token": this.#appToken } });
-    }
-    return new WebSocket(url);
+    const open = this.#host.openSocket;
+    return open ? open(url, this.#appToken, MAX_MESSAGE_BYTES) : new WebSocket(url);
   }
 
   #dropSocket(): void {

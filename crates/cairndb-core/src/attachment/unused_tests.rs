@@ -134,6 +134,39 @@ fn content_marked_for_later_is_asked_again_only_under_other_keys() {
     assert_eq!(unused(&db), BTreeSet::new());
 }
 
+/// What only a local-only collection named is no content of the remote store: a look takes its
+/// row out and does not find it dropped, and removes its content if a quarantine kept it.
+#[test]
+fn content_of_a_local_only_collection_leaves_the_unused_list() {
+    let mut db = open(b'A', true);
+    set_syncs(&db);
+    db.insert("notes", &note("n1")).unwrap();
+    let (_, one) = prepare(&db, 1, "one");
+    let (_, two) = prepare(&db, 2, "two");
+    put(&mut db, "n1", "a", &one);
+    put(&mut db, "n1", "a", &two);
+    assert_eq!(unused(&db), BTreeSet::from([one.address]));
+    assert!(api::content(&db, &one.address).unwrap().is_none());
+    // The next leaves use while a transaction is quarantined.
+    db.conn
+        .execute(
+            "INSERT INTO cairn_quarantine (dev, first, reason, version, body)
+             VALUES (1, 1, 'schemaTooNew', 2, x'00')",
+            [],
+        )
+        .unwrap();
+    db.write(|tx| api::remove(tx, "notes", "n1", "a")).unwrap();
+    assert!(api::content(&db, &two.address).unwrap().is_some());
+    let stable = BTreeMap::new();
+    let none = Vec::<[u8; 32]>::new();
+    assert_eq!(all_dropped(&db, &stable, &KEYS, 1), none);
+    assert_eq!(unused(&db), BTreeSet::from([one.address, two.address]));
+    db.conn.execute("DELETE FROM cairn_quarantine", []).unwrap();
+    assert_eq!(all_dropped(&db, &stable, &KEYS, 1), none);
+    assert_eq!(unused(&db), BTreeSet::new());
+    assert!(api::content(&db, &two.address).unwrap().is_none());
+}
+
 /// A look for dropped content reads at most `scan` rows, and says where the next goes on:
 /// pages of every size find every address once, and the last page says the end was reached.
 #[test]

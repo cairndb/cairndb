@@ -865,6 +865,7 @@ impl DatabaseSync {
         self.hold = 0;
         self.put_after = 0;
         self.blocked.clear();
+        self.snapshot_sync_now();
         self.ask_for_heads();
     }
 
@@ -1070,6 +1071,7 @@ impl DatabaseSync {
                 if self.blocked.is_empty()
                     && self.put_after == 0
                     && self.append_after == 0
+                    && !self.snapshot_waits()
                     && self.error.is_some_and(|error| error.retry_at.is_some())
                 {
                     self.error = None;

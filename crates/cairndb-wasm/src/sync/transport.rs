@@ -136,6 +136,9 @@ pub(super) fn blob_answer(answer: &JsValue) -> BlobAnswer {
         if get(answer, "missing").as_bool() == Some(true) {
             return BlobAnswer::Refused(ErrorCode::BlobNotFound);
         }
+        if get(answer, "brokenOff").as_bool() == Some(true) {
+            return BlobAnswer::BrokenOff;
+        }
         return bytes("refusal")
             .and_then(|body| refusal(&body.to_vec()))
             .map_or(BlobAnswer::Failed, BlobAnswer::Refused);
@@ -147,6 +150,7 @@ pub(super) fn blob_answer(answer: &JsValue) -> BlobAnswer {
         (Some(bytes), _, Some(size)) => BlobAnswer::Part {
             bytes: bytes.to_vec(),
             size,
+            out_of_time: get(answer, "outOfTime").as_bool() == Some(true),
         },
         (Some(bytes), _, None) => BlobAnswer::Bytes(bytes.to_vec()),
         (None, Some(stored), Some(size)) => BlobAnswer::Length { stored, size },

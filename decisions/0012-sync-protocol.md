@@ -201,3 +201,25 @@ The state costs O(d n ⌈x / 64⌉) to compute, for n entries and d devices, whe
 - The lowest cut-off among trusted removals only, ignoring the others. An honest removal that lost its trust in a race could then be overruled by a higher one. The lowest number any removal names is the one every honest device accepts.
 - Trusting a device's own leaving when the only removal it missed is untrusted. Entries cannot tell an honest leaving from one a stolen device signs on old parents. A device that did not leave meets the same race, and a reset settles both.
 - Voiding an entry of a removed device unless every removal of it saw the entry, with no removal that stands to vouch for it. A device that the stolen device added before its removal, and that the person kept, would then be void whenever another removal missed its add.
+
+### 2026-12-22: the WebSocket in Node is the package `ws`
+
+- **Status of this amendment:** accepted 2026-12-22. It adds how the npm package opens the WebSocket of section 2 in Node. The rest of this decision stands. Browsers use their own WebSocket.
+
+**Why.** A relay is not trusted, and a message is at most 6 MiB ([sync.md section 14](../spec/sync.md#14-limits)). Node's own WebSocket reads any message whole before the program sees it, and unpacks a compressed one of any size. It has no option for either, so a hostile relay could fill the memory of the process. `ws` ends the connection at the header of a message that is too large. It is widely used, has no dependencies of its own, and comes with Node's own HTTP client, which also lets the app's sign-in token go as a header.
+
+**The options** (`bindings/js/src/node-socket.ts`):
+
+- `maxPayload` is the 6 MiB of a message, counted over all its parts, and `maxFragments` bounds the parts.
+- `perMessageDeflate` is off: the messages are encrypted, so compression gains nothing, and an unpacked message could be of any size.
+- `followRedirects` is off: the request carries the app's token, which goes to the relay alone.
+- `handshakeTimeout` is the longest `replyTimeout`. Sync gives up a connection that does not open after `replyTimeout` itself, in browsers too; this is a second guard.
+- `closeTimeout` is short, since sync waits for nothing from a socket it has let go.
+
+**The exact version is pinned** in `bindings/js/package.json`. The package reads what a hostile relay sends, so a new version is taken only with a look at what changed and with the tests of `bindings/js/test/node-socket.test.ts`, which play a hostile relay. The price is that apps do not get a security fix of `ws` until CairnDB releases one. So the maintainers of CairnDB answer for it: CI runs `pnpm audit --prod` for the published packages on every pull request and push to `main`, and a maintainer runs it before each release ([CONTRIBUTING.md section 8](../CONTRIBUTING.md#8-changelog-and-releases)). A fault that a relay can use is a security fix of CairnDB, released as one. An app can take a newer `ws` before that with its package manager's overrides.
+
+**Considered and not chosen.**
+
+- Node's own WebSocket with a check of each message's size. The check comes after the message is in memory.
+- A WebSocket of our own on Node's sockets. It would be new code that reads hostile input, for no gain.
+- A range of versions, so that apps get fixes at once. An app would then run a version that the tests of the hostile relay never saw. This can change if a fix ever has to reach apps faster than a release does.

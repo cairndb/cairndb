@@ -16,7 +16,9 @@ use super::{DatabaseSync, Requested};
 use crate::batch::{Gatherer, HeldBatches, Link, OwnChain};
 use crate::device_list::{DeviceId, Fingerprint, Hash};
 use crate::protocol::codes::{ErrorCode, Handling};
-use crate::protocol::events::{Action, ContentKey, FrontierBatch, KeptHeader, NewKeysReason};
+use crate::protocol::events::{
+    Action, ContentKey, FrontierBatch, KeptHeader, NewKeysReason, NotLoaded,
+};
 use crate::protocol::message::{Body, Value};
 use crate::protocol::status::Notice;
 use crate::report::Stability;
@@ -72,6 +74,8 @@ pub(super) struct Snapshots {
     fork_floor: Option<BTreeMap<DeviceId, u64>>,
     /// Exchanges ended while the snapshot `snapshotRequired` named waits for its heads.
     required_waits: u64,
+    /// Until when it waits for them, at the longest; 0 while its header is not here.
+    required_until: u64,
     /// The headers (by body hash) that have counted on this device, kept with the caller: only
     /// they keep late transactions quarantined for a compacted frontier (8.3).
     counted: BTreeSet<Hash>,
@@ -80,6 +84,8 @@ pub(super) struct Snapshots {
     /// Snapshots this device does not take: their content was refused, or this device is not
     /// joining. `snapshotRequired` naming one fetches nothing more.
     not_taken: BTreeSet<SnapshotId>,
+    /// Snapshots whose content came, whole or in part, and was not taken in. Kept in memory only.
+    failed: BTreeMap<SnapshotId, FailedLoad>,
     /// The frontier the core compacted to (8.3).
     pub(super) compacted: BTreeMap<DeviceId, FrontierBatch>,
     /// Transactions and sealed bytes of the batches held, taken in or sealed in this run, for
@@ -97,6 +103,21 @@ pub(super) struct Snapshots {
     pub(super) schema_mismatch: u64,
     /// What [`Action::Stable`] last said.
     told_stable: Option<(Writes, bool)>,
+}
+
+/// The longest wait after a content that came was not taken in, and after wrong bytes.
+const LONGEST_WAIT: u64 = 3_600_000;
+const LONGEST_WAIT_WRONG_BYTES: u64 = 24 * 3_600_000;
+
+/// A snapshot whose content came, whole or in part, and was not taken in.
+#[derive(Clone, Copy, Debug)]
+struct FailedLoad {
+    /// How often.
+    times: u32,
+    /// Until when `snapshotRequired` naming it fetches nothing.
+    until: u64,
+    /// Why the last time.
+    reason: NotLoaded,
 }
 
 /// The snapshot a device started from.
@@ -325,6 +346,7 @@ impl DatabaseSync {
         }
         if matches!(self.snapshots.required, Some(Required::Snapshot(_))) {
             self.snapshots.fetch_due = true;
+            self.snapshots.required_until = 0;
         }
     }
 
@@ -336,13 +358,20 @@ impl DatabaseSync {
         if matches!(self.snapshots.required, Some(Required::Snapshot(_))) {
             self.snapshots.required_waits += 1;
             if self.snapshots.required_waits >= 3 {
-                self.snapshots.required = None;
-                self.snapshots.required_waits = 0;
-                self.batches_due = true;
+                self.stop_waiting_for_heads();
             }
         } else {
             self.snapshots.required_waits = 0;
         }
+    }
+
+    /// The heads of the snapshot `snapshotRequired` named did not come: batches are fetched
+    /// again.
+    fn stop_waiting_for_heads(&mut self) {
+        self.snapshots.required = None;
+        self.snapshots.required_waits = 0;
+        self.snapshots.required_until = 0;
+        self.batches_due = true;
     }
 
     /// Whether a snapshot request or reply waits, so the exchange is not over.
@@ -361,9 +390,75 @@ impl DatabaseSync {
         self.snapshots.required.is_none() && now >= self.snapshots.batches_after
     }
 
-    /// When fetching batches may go again after `snapshotRequired` with no snapshot.
+    /// The wait after a `snapshotRequired` that this device could not follow is over: batches
+    /// are fetched again, and the relay says again what it needs.
+    pub(crate) fn snapshot_tick(&mut self, now: u64) {
+        if now >= self.snapshots.batches_after {
+            self.end_batches_wait();
+        }
+        let until = self.snapshots.required_until;
+        if until > 0 && now >= until {
+            self.stop_waiting_for_heads();
+        }
+    }
+
+    fn end_batches_wait(&mut self) {
+        if std::mem::take(&mut self.snapshots.batches_after) > 0 {
+            self.batches_due = true;
+        }
+    }
+
+    /// Batches are not fetched before `retryLater`; the status says that the relay needs a
+    /// snapshot taken first, and that it is tried again at `retry_at`, or then.
+    fn batches_wait(&mut self, now: u64, retry_at: Option<u64>) {
+        let after = now.saturating_add(self.options.retry_later);
+        self.snapshots.batches_after = after;
+        self.set_error(
+            ErrorCode::SnapshotRequired.name(),
+            Some(ErrorCode::SnapshotRequired),
+            Some(retry_at.unwrap_or(after)),
+        );
+    }
+
+    /// Whether batches wait after `snapshotRequired`, so that its error stands.
+    pub(super) fn snapshot_waits(&self) -> bool {
+        self.snapshots.batches_after > 0
+    }
+
+    /// The app asks for an exchange now: batches are asked for, and the content of a snapshot
+    /// is downloaded again unless the relay gave wrong bytes for it.
+    pub(super) fn snapshot_sync_now(&mut self) {
+        self.end_load_waits(|reason| reason != NotLoaded::WrongBytes);
+        self.end_batches_wait();
+    }
+
+    /// A key came: it may open a content that none did.
+    pub(super) fn snapshot_key_came(&mut self) {
+        if self.end_load_waits(|reason| reason == NotLoaded::NoKey) {
+            self.end_batches_wait();
+        }
+    }
+
+    /// Ends the waits after a failure `ends` says, and whether there was one. The next waits
+    /// are as long as if they had not ended.
+    fn end_load_waits(&mut self, ends: impl Fn(NotLoaded) -> bool) -> bool {
+        let mut ended = false;
+        for failed in self.snapshots.failed.values_mut() {
+            if ends(failed.reason) {
+                failed.until = 0;
+                ended = true;
+            }
+        }
+        ended
+    }
+
+    /// When batches are fetched again after `snapshotRequired`, or the wait for the heads of the
+    /// snapshot it named ends.
     pub(super) fn snapshot_wakes_at(&self) -> Option<u64> {
-        (self.snapshots.batches_after > 0).then_some(self.snapshots.batches_after)
+        [self.snapshots.batches_after, self.snapshots.required_until]
+            .into_iter()
+            .filter(|&at| at > 0)
+            .min()
     }
 
     /// The next snapshot request: `fetchSnapshot`, then a header to put.
@@ -473,8 +568,42 @@ impl DatabaseSync {
         });
     }
 
-    /// The relay's `snapshot`: its current header, or none.
+    /// The relay's `snapshot`: its current header, or none. After `snapshotRequired`, a header
+    /// that is not the one it named (another device put a newer one meanwhile), or that cannot
+    /// be read, is no use: batches are asked for again later, and the relay says what it needs.
+    /// For the entries the right one waits for, there is a time limit too.
     pub(crate) fn on_snapshot(&mut self, header: Option<Vec<u8>>, now: u64, out: &mut Vec<Action>) {
+        let read = self.take_snapshot(header, now, out);
+        let Some(Required::Snapshot(id)) = self.snapshots.required else {
+            return;
+        };
+        let after = now.saturating_add(self.options.retry_later);
+        if self.snapshots.unread.is_some() || read == Some(id) {
+            if self.snapshots.required_until == 0 {
+                self.snapshots.required_until = after;
+            }
+            return;
+        }
+        self.snapshots.required = None;
+        if read.is_some() {
+            return self.batches_wait(now, None);
+        }
+        // The error says what is wrong with the header.
+        self.snapshots.batches_after = after;
+        if let Some(error) = &mut self.error {
+            error.retry_at = Some(after);
+        }
+    }
+
+    /// Takes in the relay's current header, and gives its snapshot's id if it could be read.
+    fn take_snapshot(
+        &mut self,
+        header: Option<Vec<u8>>,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) -> Option<SnapshotId> {
+        // What a header before this one waited for is of no use now.
+        self.snapshots.unread = None;
         let Some(bytes) = header else {
             self.snapshots.current = None;
             self.snapshots.current_key = None;
@@ -483,11 +612,9 @@ impl DatabaseSync {
                 self.snapshots.required = None;
                 self.no_snapshot_to_take(now);
             }
-            return;
+            return None;
         };
-        let Some(header) = self.read_header(&bytes) else {
-            return;
-        };
+        let header = self.read_header(&bytes)?;
         self.snapshots.current = Some(header.body().snapshot_id);
         self.snapshots.current_key = Some(header.hash());
         // Heads it names that this device lacks are fetched first (8.4, "Counts").
@@ -496,6 +623,7 @@ impl DatabaseSync {
                 self.want_head(*head, header.body().signer);
             }
         }
+        let id = header.body().snapshot_id;
         let frontier = header.body().frontier.clone();
         self.keep_header(header, out);
         self.give_late(false, out);
@@ -506,6 +634,7 @@ impl DatabaseSync {
             self.prune_sizes(&frontier);
         }
         self.judge_when_ready(now, out);
+        Some(id)
     }
 
     /// Judges the snapshot `snapshotRequired` named once its header is read and every entry its
@@ -568,14 +697,21 @@ impl DatabaseSync {
                     return self.set_error("malformed", None, Some(self.snapshots.batches_after));
                 };
                 if self.snapshots.not_taken.contains(&id) {
-                    self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
-                    return self.set_error(
-                        ErrorCode::SnapshotRequired.name(),
-                        Some(ErrorCode::SnapshotRequired),
-                        Some(self.snapshots.batches_after),
-                    );
+                    return self.batches_wait(now, None);
+                }
+                if let Some(failed) = self.snapshots.failed.get(&id)
+                    && failed.until > now
+                {
+                    let until = failed.until;
+                    self.batches_wait(now, Some(until));
+                    // The wait may end before batches would be asked for again.
+                    let after = &mut self.snapshots.batches_after;
+                    *after = until.min(*after);
+                    return;
                 }
                 self.snapshots.required = Some(Required::Snapshot(id));
+                self.snapshots.required_until = 0;
+                self.snapshots.unread = None;
                 self.snapshots.fetch_due = true;
             }
             _ => self.no_snapshot_to_take(now),
@@ -588,12 +724,7 @@ impl DatabaseSync {
             self.snapshots.null_required = true;
             self.snapshots.check_due = true;
         }
-        self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
-        self.set_error(
-            ErrorCode::SnapshotRequired.name(),
-            Some(ErrorCode::SnapshotRequired),
-            Some(self.snapshots.batches_after),
-        );
+        self.batches_wait(now, None);
     }
 
     /// Judges the snapshot `snapshotRequired` named, once its header is read (8.4, "Using
@@ -602,6 +733,7 @@ impl DatabaseSync {
     /// names that it holds has the frontier's hash (batches of other ids it holds beyond the
     /// frontier stay), and then starts again from it. Taken, its content is asked for.
     fn judge_required(&mut self, header_key: Hash, now: u64, out: &mut Vec<Action>) {
+        self.snapshots.required_until = 0;
         let Some(header) = self.header(&header_key).cloned() else {
             return;
         };
@@ -686,6 +818,7 @@ impl DatabaseSync {
         };
         self.snapshots.loading = None;
         self.snapshots.required = None;
+        self.snapshots.failed.remove(&id);
         if restart {
             // Started again: the own transactions handed and not sealed were made again on
             // top of the content, so the caller hands them anew.
@@ -739,10 +872,12 @@ impl DatabaseSync {
         });
     }
 
-    /// The caller could not take the snapshot in. A failure that may pass is asked again
-    /// later; a content refused is never downloaded again, since its signer is at fault or
-    /// this app is too old for it, and the app is told.
-    pub(crate) fn snapshot_not_loaded(&mut self, id: SnapshotId, refused: bool, now: u64) {
+    /// The caller could not take the snapshot in. If none of its content came, it is asked for
+    /// again after `retryLater`; if some did, later each time, since each time costs a download.
+    /// The relay is asked for batches all the while, and another snapshot it names is fetched at
+    /// once. A content refused is never downloaded again, since its signer is at fault or this
+    /// app is too old for it. The app is told of that, and of wrong bytes.
+    pub(crate) fn snapshot_not_loaded(&mut self, id: SnapshotId, reason: NotLoaded, now: u64) {
         if self
             .snapshots
             .loading
@@ -750,10 +885,33 @@ impl DatabaseSync {
         {
             self.snapshots.loading = None;
             self.snapshots.required = None;
-            self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
-            if refused {
-                self.not_taken(id, "refused");
-            }
+            let longest = match reason {
+                NotLoaded::Unreached => return self.batches_wait(now, None),
+                NotLoaded::Refused => {
+                    self.not_taken(id, "refused");
+                    return self.batches_wait(now, None);
+                }
+                NotLoaded::BrokenOff | NotLoaded::Storage | NotLoaded::NoKey => LONGEST_WAIT,
+                NotLoaded::WrongBytes => {
+                    self.notice(Notice::SnapshotNotTaken {
+                        snapshot_id: id,
+                        reason: ErrorCode::AddressMismatch.name(),
+                    });
+                    LONGEST_WAIT_WRONG_BYTES
+                }
+            };
+            let retry_later = self.options.retry_later;
+            let times = self.snapshots.failed.get(&id).map_or(0, |f| f.times);
+            let factor = 1u64.checked_shl(times).unwrap_or(u64::MAX);
+            let wait = retry_later.saturating_mul(factor);
+            let until = now.saturating_add(wait.min(longest.max(retry_later)));
+            let failed = FailedLoad {
+                times: times.saturating_add(1),
+                until,
+                reason,
+            };
+            self.snapshots.failed.insert(id, failed);
+            self.batches_wait(now, Some(until));
         }
     }
 

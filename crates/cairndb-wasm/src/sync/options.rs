@@ -8,6 +8,28 @@ use wasm_bindgen::prelude::*;
 use crate::convert::{get, whole};
 use crate::errors::invalid;
 
+/// The largest `maxSnapshotBytes` in WebAssembly, the default: opening a snapshot holds it
+/// sealed and opened at once, and the memory of a module ends at 4 GiB, past which an allocation
+/// ends the module. A larger value counts as this one, so that the content is refused instead.
+const MAX_SNAPSHOT_BYTES: u64 = 1 << 30;
+
+/// What `maxSnapshotBytes` counts as here.
+const fn max_snapshot_bytes(asked: u64) -> u64 {
+    if asked < MAX_SNAPSHOT_BYTES {
+        asked
+    } else {
+        MAX_SNAPSHOT_BYTES
+    }
+}
+
+// The crate is built for WebAssembly only and has no test runner, so its build checks this.
+const _: () = {
+    assert!(max_snapshot_bytes(1 << 20) == 1 << 20);
+    assert!(max_snapshot_bytes(1 << 30) == 1 << 30);
+    assert!(max_snapshot_bytes((1 << 30) + 1) == 1 << 30);
+    assert!(max_snapshot_bytes(u64::MAX) == 1 << 30);
+};
+
 /// The sync options (`spec/sync.md` section 16) from the package's object, each left out
 /// keeping its default. The host checks their ranges.
 pub(super) fn options(value: &JsValue) -> Result<SyncOptions, Error> {
@@ -62,7 +84,7 @@ pub(super) fn options(value: &JsValue) -> Result<SyncOptions, Error> {
         options.snapshot_bytes = n;
     }
     if let Some(n) = number("maxSnapshotBytes")? {
-        options.max_snapshot_bytes = n;
+        options.max_snapshot_bytes = max_snapshot_bytes(n);
     }
     if let Some(n) = number("keepAlive")? {
         options.keep_alive = n;

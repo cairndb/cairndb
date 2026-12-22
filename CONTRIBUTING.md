@@ -93,6 +93,7 @@ The commits on `main` from before the first release predate some of these rules:
 - At release time, `git-cliff` drafts the changelog from the commits on `main` since the last tag, grouped by type, breaking changes first.
 - A maintainer edits the draft into plain sentences for users and moves it into `CHANGELOG.md`.
 - Before tagging, a maintainer runs CI by hand on the release commit with `systems: all` (Actions, CI, Run workflow), which checks Linux, macOS and Windows, and runs Long checks by hand on the same commit.
+- Before tagging, a maintainer runs `pnpm --filter cairndb --filter @cairndb/react audit --prod`, which asks the npm registry for known faults in the packages that ours install in an app. CI runs it too, but a fault may have become known since. It needs the network, so it is not in `scripts/check.sh`.
 - The types decide the next version: a breaking change is a major bump after 1.0 (a minor bump before 1.0), `feat` is minor, `fix` and `perf` are patch.
 
 ## 9. What we do not do

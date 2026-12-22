@@ -13,8 +13,12 @@
 //! **The property.** Once the victim is good, and while it is wanted, only so many requests
 //! that gain nothing go to others, at times it could have gone, before it is sent; and it is
 //! never left with nothing out, no wait and nothing next. No stream a read waits for ever waits
-//! longer than `retryLater`. That is enough: what holds every download begins with a download
-//! sent while nothing held them, so holds that never end would be found as well.
+//! longer than `retryLater`. And a stream whose bytes were thrown away is not asked for again
+//! before its wait ends unless a read asks, whatever else comes: sync that stops and starts, or
+//! an app that asks for an exchange, does not download it again. Those two end every other wait.
+//! That is enough: what holds
+//! every download begins with a download sent while nothing held them, so holds that never end
+//! would be found as well.
 //!
 //! **What it does not cover** is what the schedule does not know: which upload and which deletion
 //! goes when theirs is the turn (`retries`, `deleting`), the parts of one upload, which are one
@@ -29,7 +33,7 @@
 //!
 //! Two earlier rules ([`earlier`]) are checked too, and the check must find what is wrong with them.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -57,6 +61,8 @@ enum Who {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
     Part,
+    /// The same, and it took all its time.
+    SlowPart,
     Whole,
     /// A part, after so many of a few bytes that the stream is left for later.
     Drips,
@@ -68,6 +74,8 @@ enum Answer {
     Missing,
     /// The same, and it waits `LONG`.
     MissingAgain,
+    /// The bytes that came are thrown away, and it waits `LONG`.
+    Discarded,
     StorageFails,
 }
 
@@ -138,23 +146,35 @@ impl Rule for Schedule {
         };
         let (stream, at) = (stream(n), now + LATER);
         match answer {
-            Answer::Part => self.part_came(stream, u64::MAX, at),
-            Answer::Drips => self.part_came(stream, 0, at),
+            Answer::Part => assert!(!self.part_came(stream, u64::MAX)),
+            Answer::SlowPart => {
+                assert!(!self.part_came(stream, u64::MAX));
+                self.ran_out_of_time(stream);
+            }
+            Answer::Drips => {
+                assert!(self.part_came(stream, 0));
+                self.wait(stream, at);
+            }
             Answer::Whole => self.done(stream),
             // Too many of them count as `Holds`, which may come at any time here.
             Answer::Refused => self.wait(stream, at),
             Answer::Holds | Answer::Silent => self.hold(stream, at),
-            Answer::Missing | Answer::MissingAgain | Answer::StorageFails => {
-                let at = if answer == Answer::MissingAgain {
-                    now + LONG
-                } else {
-                    at
+            Answer::Missing | Answer::MissingAgain | Answer::Discarded | Answer::StorageFails => {
+                let at = match answer {
+                    Answer::MissingAgain | Answer::Discarded => now + LONG,
+                    _ => at,
                 };
+                if answer == Answer::Discarded {
+                    self.discarded(stream);
+                }
                 if answer == Answer::StorageFails && !self.read_waits(stream) {
                     self.pause_option(at);
                 }
                 if self.option_wanted(stream) {
                     self.end_for_read(stream, at);
+                    if answer == Answer::Discarded {
+                        self.keep_waiting(stream);
+                    }
                 } else {
                     self.gone(stream);
                 }
@@ -222,6 +242,11 @@ struct World<R> {
     fruitless: u8,
     /// The streams a read asked for since the host last heard.
     late: BTreeSet<u8>,
+    /// The streams whose bytes were thrown away, and until when no read has asked again.
+    discarded: BTreeMap<u8, u64>,
+    /// One of them was asked for before that, or another still waited after sync stopped and
+    /// started.
+    wrong_wait: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -259,6 +284,7 @@ struct Check {
 const STREAMS: &[u8] = &[0, 1, 2, 3];
 const ANSWERS: &[Answer] = &[
     Answer::Part,
+    Answer::SlowPart,
     Answer::Whole,
     Answer::Drips,
     Answer::Refused,
@@ -266,10 +292,17 @@ const ANSWERS: &[Answer] = &[
     Answer::Silent,
     Answer::Missing,
     Answer::MissingAgain,
+    Answer::Discarded,
     Answer::StorageFails,
 ];
 
-impl<R> World<R> {
+impl<R: Rule> World<R> {
+    /// A read asks for stream `n`, which ends any wait of it.
+    fn read_asks(&mut self, n: u8) {
+        self.discarded.remove(&n);
+        self.rule.read_asks(n);
+    }
+
     /// The request that was out gained nothing.
     fn count_fruitless(&mut self) {
         if std::mem::take(&mut self.passed_over) && self.good {
@@ -346,7 +379,7 @@ impl Check {
     fn step<R: Rule>(&self, world: &World<R>, event: Event) -> Vec<World<R>> {
         let mut world = world.clone();
         match event {
-            Event::ReadAsks(n) => world.rule.read_asks(n),
+            Event::ReadAsks(n) => world.read_asks(n),
             Event::ReadAsksUnheard(n) => {
                 world.late.insert(n);
                 return vec![world];
@@ -357,6 +390,9 @@ impl Check {
                 let out = world.out.take();
                 world.count_fruitless();
                 world.rule.restarts(out);
+                world.wrong_wait |= (0..self.streams).any(|n| {
+                    world.rule.wants(n) && !world.discarded.contains_key(&n) && !world.rule.ready(n)
+                });
             }
             Event::VictimIsGood => world.good = true,
             Event::Answered(who, answer) => {
@@ -366,7 +402,12 @@ impl Check {
                     world.rule.time(world.now);
                 }
                 world.rule.answered(who, answer, world.now);
-                if matches!(answer, Answer::Part | Answer::Whole) {
+                if let (Who::Stream(n), Answer::Discarded) = (who, answer)
+                    && world.rule.wants(n)
+                {
+                    world.discarded.insert(n, world.now + LONG);
+                }
+                if matches!(answer, Answer::Part | Answer::SlowPart | Answer::Whole) {
                     world.passed_over = false;
                 } else {
                     world.count_fruitless();
@@ -374,9 +415,10 @@ impl Check {
             }
         }
         for n in std::mem::take(&mut world.late) {
-            world.rule.read_asks(n);
+            world.read_asks(n);
         }
         world.rule.time(world.now);
+        world.discarded.retain(|_, until| *until > world.now);
         if !world.good || !self.wanted(&world) {
             world.fruitless = 0;
         }
@@ -425,6 +467,7 @@ impl Check {
             }
         }
         world.rule.sent(who);
+        world.wrong_wait |= matches!(who, Who::Stream(n) if world.discarded.contains_key(&n));
         world.out = Some(who);
         world.passed_over = victim_could && who != self.victim;
         if who == self.victim {
@@ -440,7 +483,7 @@ impl Check {
             && self.wanted(world)
             && world.rule.wakes_at().is_none_or(|at| at <= world.now);
         let read_waits_long = (0..self.streams).any(|n| world.rule.read_waits_long(n, world.now));
-        stuck || read_waits_long || world.fruitless > self.most()
+        stuck || read_waits_long || world.wrong_wait || world.fruitless > self.most()
     }
 
     /// A number for the state of `world`, the same for the same state: the times count from
@@ -460,6 +503,7 @@ impl Check {
                     self.victim == Who::Stream(n),
                     world.out == Some(Who::Stream(n)),
                     world.late.contains(&n),
+                    ahead(world.discarded.get(&n).copied(), world.now),
                     // Which it is matters if not all may come for it.
                     if self.reads == self.option { 0 } else { n },
                     world.rule.key_of(n, world.now),
@@ -484,6 +528,8 @@ impl Check {
             passed_over: false,
             fruitless: 0,
             late: BTreeSet::new(),
+            discarded: BTreeMap::new(),
+            wrong_wait: false,
         };
         let mut most = 0;
         let mut seen = HashSet::from([self.key(&start)]);

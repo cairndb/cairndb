@@ -313,10 +313,9 @@ fn keys_of_pairings_the_process_did_not_finish_are_forgotten() {
     assert_eq!(stored(&world), 0);
 }
 
-/// A and B make a snapshot once a batch is stable; C pairs and starts from it (8.4), loading
-/// its content into its empty database, then catches up and edits like the others.
-#[test]
-fn a_new_device_joins_from_a_snapshot() {
+/// A and B, which made a snapshot once a batch was stable, a relay that deleted the batches it
+/// covers, and C, not paired yet.
+fn a_relay_with_a_snapshot() -> (World, usize, usize, usize) {
     let mut opts = options();
     opts.snapshot_transactions = 1;
     let mut world = World::new(opts);
@@ -350,13 +349,74 @@ fn a_new_device_joins_from_a_snapshot() {
         .map(|(id, (n, _))| (*id, *n))
         .collect();
     *world.pruned.borrow_mut() = Some(frontier);
+    (world, a, b, c)
+}
+
+/// Whether device `at` started from a snapshot.
+fn started_from_a_snapshot(world: &mut World, at: usize) -> bool {
+    let kept = world.devices[at].db().read_sync().unwrap();
+    let state = kept.meta(SyncMeta::State).unwrap();
+    let state = cairndb_sync::protocol::SyncState::decode(state).unwrap();
+    state.started_from.is_some()
+}
+
+/// A relay that gives other bytes for the snapshot is asked for it after `retryLater`, then
+/// after twice as long each time, however often the app asks for an exchange: each time costs
+/// the whole download. Once it gives the right ones, the device joins.
+#[test]
+fn a_snapshot_with_wrong_bytes_is_hardly_downloaded_again() {
+    let (mut world, a, b, c) = a_relay_with_a_snapshot();
+    world.hostile = Hostile::WrongBytes;
+    world.pair(b, c, CodeKind::Scanned, false);
+    // In the unit of `retryLater`: after 0, 1, 3, 7 and 15.
+    let later = options().retry_later / 1_000;
+    for _ in 0..20 * later {
+        world.pass(1);
+        let now = world.now;
+        host!(world, c, |h, db| h.sync_now(db, now)).unwrap();
+        world.turn();
+    }
+    assert_eq!(world.snapshots_asked, 5);
+    assert!(!started_from_a_snapshot(&mut world, c));
+    world.hostile = Hostile::No;
+    world.pass(13 * later);
+    assert_eq!(world.snapshots_asked, 6);
+    assert!(started_from_a_snapshot(&mut world, c));
+    assert_same_records(&world, &[a, b, c]);
+}
+
+/// A relay that breaks each download of the snapshot off before its end is asked for it less
+/// and less often too, but an exchange the app asks for tries at once.
+#[test]
+fn a_snapshot_that_breaks_off_is_downloaded_less_and_less_often() {
+    let (mut world, a, b, c) = a_relay_with_a_snapshot();
+    world.hostile = Hostile::GoneAfterOne;
+    world.pair(b, c, CodeKind::Scanned, false);
+    // In the unit of `retryLater`: after 0, 1, 3, 7 and 15.
+    let later = options().retry_later / 1_000;
+    world.pass(20 * later);
+    assert_eq!(world.snapshots_asked, 5);
+    let error = world.devices[c].status().unwrap().error.unwrap();
+    assert_eq!(error.name, "snapshotRequired");
+    assert!(error.retry_at.unwrap() > world.now + 10 * later * 1_000);
+    world.hostile = Hostile::No;
+    let now = world.now;
+    host!(world, c, |h, db| h.sync_now(db, now)).unwrap();
+    world.settle();
+    assert_eq!(world.snapshots_asked, 6);
+    assert!(started_from_a_snapshot(&mut world, c));
+    assert_same_records(&world, &[a, b, c]);
+}
+
+/// C pairs and starts from the snapshot (8.4), loading its content into its empty database,
+/// then catches up and edits like the others.
+#[test]
+fn a_new_device_joins_from_a_snapshot() {
+    let (mut world, a, b, c) = a_relay_with_a_snapshot();
     world.pair(b, c, CodeKind::Scanned, false);
     world.restart(c);
     world.settle();
-    let kept = world.devices[c].db().read_sync().unwrap();
-    let state = kept.meta(SyncMeta::State).unwrap();
-    let state = cairndb_sync::protocol::SyncState::decode(state).unwrap();
-    assert!(state.started_from.is_some(), "C started from a snapshot");
+    assert!(started_from_a_snapshot(&mut world, c));
     world.write(c, 2);
     world.write(a, 1);
     world.settle();

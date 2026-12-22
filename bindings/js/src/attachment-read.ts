@@ -79,6 +79,15 @@ function endRead(database: DatabaseInternals, handle: string): void {
   database.request({ op: "attachmentEnd", handle }).catch(() => {});
 }
 
+/**
+ * Ends the read of a stream the app let go without reading it to its end or cancelling it: the
+ * engine would keep the attachment's key until the database closes. The garbage collector says
+ * when, so it may take long.
+ */
+const letGo = new FinalizationRegistry<{ database: DatabaseInternals; handle: string }>(
+  ({ database, handle }) => endRead(database, handle),
+);
+
 /** The content opened under `handle` as a stream. */
 function contentStream(
   database: DatabaseInternals,
@@ -86,14 +95,21 @@ function contentStream(
   signal: AbortSignal | undefined,
 ): ReadableStream<Uint8Array> {
   let stop = () => {};
-  const over = () => signal?.removeEventListener("abort", stop);
-  return new ReadableStream<Uint8Array>(
+  // Names the stream in `letGo`.
+  const token = {};
+  const over = () => {
+    signal?.removeEventListener("abort", stop);
+    letGo.unregister(token);
+  };
+  const stream = new ReadableStream<Uint8Array>(
     {
       start(controller) {
+        // The signal may outlive the stream: its listener must not keep a stream the app let go.
+        const held = new WeakRef(controller);
         stop = () => {
           over();
           endRead(database, handle);
-          controller.error(signal?.reason);
+          held.deref()?.error(signal?.reason);
         };
         signal?.addEventListener("abort", stop);
       },
@@ -125,6 +141,9 @@ function contentStream(
     },
     { highWaterMark: 0 },
   );
+  // Not a function made here: it would hold what every function here does, the stream if one did.
+  letGo.register(stream, { database, handle }, token);
+  return stream;
 }
 
 /** The reads that wait for a download, told when the engine says one ended. */

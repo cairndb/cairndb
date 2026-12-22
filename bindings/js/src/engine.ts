@@ -16,7 +16,7 @@ import type {
   SyncWire,
   VersionData,
 } from "./protocol.ts";
-import { SyncDriver, type WasmSync } from "./sync-driver.ts";
+import { type OpenSocket, SyncDriver, type WasmSync } from "./sync-driver.ts";
 import type { ImportReport, OnExisting } from "./transfer.ts";
 
 /** The wasm database (`crates/cairndb-wasm`, `WasmDatabase`, class `Db`). */
@@ -111,7 +111,9 @@ const NO_QUERY_OPTIONS: QueryOptions = { requireIndex: false, development: false
 export interface EngineConfig extends Omit<WasmOpenConfig, "schemas" | "notify"> {
   development: boolean;
   /** Sync, with the build's `Sync` class to run it (`makeSync`). */
-  sync?: { wire: SyncWire; makeSync: () => WasmSync } | undefined;
+  sync?:
+    | { wire: SyncWire; makeSync: () => WasmSync; openSocket?: OpenSocket | undefined }
+    | undefined;
 }
 
 /** A session's subscription, by the session's own number. */
@@ -282,6 +284,7 @@ export class Engine {
       },
       run: (step) => this.#runStep(step),
       broadcast: (event) => this.#broadcast(event),
+      openSocket: config.openSocket,
     });
     this.#sync = sync;
     try {

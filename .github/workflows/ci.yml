@@ -95,6 +95,9 @@ jobs:
           node-version: 22
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
+      # Known faults in what our packages install in an app (`ws`, ADR 0012), not in what builds the
+      # site. It asks the npm registry, so it is not in scripts/check.sh, which works offline.
+      - run: pnpm --filter cairndb --filter @cairndb/react audit --prod
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: wasm-bindgen@0.2.129

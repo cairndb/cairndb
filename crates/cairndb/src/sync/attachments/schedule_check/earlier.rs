@@ -52,7 +52,7 @@ impl Rule for FrontAgain {
         let Who::Stream(n) = who else { return };
         self.out = None;
         match answer {
-            Answer::Part => self.downloads.push_front(n),
+            Answer::Part | Answer::SlowPart => self.downloads.push_front(n),
             Answer::Whole => {
                 self.wanted.remove(&n);
             }
@@ -61,7 +61,7 @@ impl Rule for FrontAgain {
                 self.held_until = Some(now + LATER);
             }
             // The option finds it again at a later look.
-            Answer::Missing | Answer::MissingAgain | Answer::StorageFails => {
+            Answer::Missing | Answer::MissingAgain | Answer::Discarded | Answer::StorageFails => {
                 if self.wanted.contains(&n) {
                     self.found.push_back(n);
                 }
@@ -227,7 +227,9 @@ impl Rule for OthersFirst {
     fn answered(&mut self, who: Who, answer: Answer, now: u64) {
         let Who::Stream(n) = who else { return };
         match answer {
-            Answer::Part => self.change(n, |k| (k.place, k.failed) = (KeptPlace::Queued, false)),
+            Answer::Part | Answer::SlowPart => {
+                self.change(n, |k| (k.place, k.failed) = (KeptPlace::Queued, false));
+            }
             Answer::Whole => self.streams.retain(|(x, _)| *x != n),
             Answer::Drips | Answer::Refused => self.wait(n, now + LATER),
             Answer::Holds | Answer::Silent => {
@@ -235,7 +237,7 @@ impl Rule for OthersFirst {
                 self.failed_yield = true;
                 self.wait(n, now + 2 * LATER);
             }
-            Answer::Missing | Answer::MissingAgain | Answer::StorageFails => {
+            Answer::Missing | Answer::MissingAgain | Answer::Discarded | Answer::StorageFails => {
                 let kept = self.streams.iter().find(|(x, _)| *x == n);
                 let (read, option) = kept.map_or((false, false), |(_, k)| (k.read, k.option));
                 if answer == Answer::StorageFails && !read {

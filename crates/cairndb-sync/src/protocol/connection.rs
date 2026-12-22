@@ -30,6 +30,9 @@ use crate::device_list::{Fingerprint, SyncId};
 /// How long the first login waits for the challenge the relay pushes on opening before it asks
 /// for one.
 const CHALLENGE_WAIT: u64 = 10_000;
+/// The least time a connection gets to open, however short `replyTimeout` is: over a slow network
+/// that takes several round trips and a TLS handshake.
+const OPEN_WAIT: u64 = 30_000;
 /// A connection that lasted this long resets the backoff to `reconnect.first` (4.2).
 const STEADY: u64 = 60_000;
 /// A challenge's nonce is valid for 60 seconds; one older than this is not used.
@@ -94,6 +97,8 @@ pub struct Connection {
     backoff: u64,
     retry_at: u64,
     least_retry_at: u64,
+    /// When [`Action::Connect`] was last given.
+    connecting_since: u64,
     connected_at: u64,
     last_sent: u64,
     last_received: u64,
@@ -170,6 +175,7 @@ impl Connection {
             backoff: options.reconnect.first,
             retry_at: 0,
             least_retry_at: 0,
+            connecting_since: 0,
             connected_at: 0,
             last_sent: 0,
             last_received: 0,
@@ -264,7 +270,8 @@ impl Connection {
                 }
                 times
             }
-            Phase::Off | Phase::Connecting => Vec::new(),
+            Phase::Connecting => vec![self.connect_by()],
+            Phase::Off => Vec::new(),
         };
         let connected = self.phase == Phase::Open;
         let databases = self
@@ -682,7 +689,7 @@ impl Connection {
         match event {
             Event::Start => {
                 if self.phase == Phase::Off {
-                    self.connect(out);
+                    self.connect(now, out);
                 }
             }
             Event::Stop => {
@@ -732,7 +739,7 @@ impl Connection {
                     db.sync_now();
                 }
                 if self.phase == Phase::Waiting {
-                    self.connect(out);
+                    self.connect(now, out);
                 }
             }
             Event::ClearNotices { sync_id } => {
@@ -777,9 +784,17 @@ impl Connection {
         self.pump(now, random, out)
     }
 
-    fn connect(&mut self, out: &mut Vec<Action>) {
+    fn connect(&mut self, now: u64, out: &mut Vec<Action>) {
         self.phase = Phase::Connecting;
+        self.connecting_since = now;
         out.push(Action::Connect);
+    }
+
+    /// When a connection that has not opened is given up (4.2): a relay or a network may take
+    /// it and never answer.
+    fn connect_by(&self) -> u64 {
+        self.connecting_since
+            .saturating_add(self.options.reply_timeout.max(OPEN_WAIT))
     }
 
     fn opened(&mut self, now: u64) {
@@ -845,9 +860,9 @@ impl Connection {
             .any(|(r, _)| matches!(r, Request::Challenge))
     }
 
-    /// Timers: connecting again after the backoff, keepalive, a dead connection or a reply
-    /// that never came, the pushed challenge that never came, the batching windows, and the
-    /// interval.
+    /// Timers: connecting again after the backoff, a connection that never opened, keepalive, a
+    /// dead connection or a reply that never came, the pushed challenge that never came, the
+    /// batching windows, and the interval.
     fn tick<R: RandomSource + ?Sized>(
         &mut self,
         now: u64,
@@ -857,6 +872,7 @@ impl Connection {
         for db in self.databases.values_mut() {
             db.poll_window(now, false, random, out)?;
             db.lifecycle_tick(now);
+            db.snapshot_tick(now);
             db.drop_old_waiting(now);
         }
         for (pairing, sync_id, hash) in self.pairings.waiting_adds() {
@@ -900,7 +916,8 @@ impl Connection {
             .values()
             .any(|&(_, at)| now >= at.saturating_add(self.options.reply_timeout));
         match self.phase {
-            Phase::Waiting if now >= self.retry_at => self.connect(out),
+            Phase::Waiting if now >= self.retry_at => self.connect(now, out),
+            Phase::Connecting if now >= self.connect_by() => self.fail(now, random, out),
             Phase::Open
                 if now >= self.last_received.saturating_add(self.options.dead_after)
                     || timed_out =>
@@ -1263,10 +1280,10 @@ impl Connection {
             Event::SnapshotNotLoaded {
                 sync_id,
                 snapshot_id,
-                refused,
+                reason,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.snapshot_not_loaded(snapshot_id, refused, now);
+                    db.snapshot_not_loaded(snapshot_id, reason, now);
                 }
             }
             Event::OwnTransactionLate { sync_id } => {
