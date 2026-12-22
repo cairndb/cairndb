@@ -97,10 +97,6 @@ impl SyncHost {
             let found = page.found.into_iter().filter(|a| !failed.contains(a));
             self.transfers.drops.extend(found);
         }
-        // Those that failed come once the look has ended and no other is left.
-        if self.transfers.drops.is_empty() && self.transfers.drops_scan.is_none() {
-            std::mem::swap(&mut self.transfers.drops, &mut self.transfers.drops_failed);
-        }
         // Each is checked again just before its request: a write or a quarantine since it was
         // found keeps it.
         let address = loop {
@@ -108,7 +104,14 @@ impl SyncHost {
                 self.transfers.drops.clear();
                 self.transfers.drops_failed.clear();
             }
-            let Some(address) = self.transfers.drops.pop_front() else {
+            // One that failed comes once the look has ended and no other is left, and only one:
+            // what is found after it goes before the next.
+            let transfers = &mut self.transfers;
+            let mut next = transfers.drops.pop_front();
+            if next.is_none() && transfers.drops_scan.is_none() {
+                next = transfers.drops_failed.pop_front();
+            }
+            let Some(address) = next else {
                 return Ok(());
             };
             if !core::still_dropped(db, &address)? {

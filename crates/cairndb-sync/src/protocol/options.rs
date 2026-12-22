@@ -147,6 +147,11 @@ pub struct SyncOptions {
     /// `retryLater` (7.10). From 10,000 to 24 hours; a slow link needs more than the default
     /// (1 MiB in five minutes is about 3.5 KB/s). Default 300,000.
     pub transfer_timeout: u64,
+    /// `attachmentRetryMax`: the most milliseconds before content that `attachmentDownload`
+    /// wants, and the relay does not have, is asked for again without a read (7.10). The first
+    /// wait is `retryLater`, and each is twice the last up to this; one shorter than
+    /// `retryLater` counts as that. From 1,000 to 24 hours. Default 3,600,000 (an hour).
+    pub attachment_retry_max: u64,
     /// `attachmentStore`: default [`AttachmentStore::Sync`].
     pub attachment_store: AttachmentStore,
     /// `attachmentDownload`: default [`AttachmentDownload::OnDemand`]. It takes what current
@@ -171,7 +176,7 @@ pub const MIN_WAITING_BATCH_AGE: u64 = 1_000;
 
 /// The longest wait a relay's retry time may set: 24 hours (section 14). A floor, not an option:
 /// a hostile relay cannot stop sync for longer. It is also the longest `reconnect.max`,
-/// `joinRetry.max` and `retryLater`.
+/// `joinRetry.max`, `retryLater` and `attachmentRetryMax`.
 pub(crate) const MAX_RETRY_WAIT: u64 = 24 * 60 * 60 * 1000;
 
 /// The smallest `keepAlive`: 5 seconds.
@@ -200,7 +205,7 @@ const MIN_BACKOFF_MAX: u64 = 10_000;
 /// The smallest `joinRetry.first`: 5 seconds.
 const MIN_JOIN_RETRY: u64 = 5_000;
 
-/// The smallest `retryLater`: 1 second.
+/// The smallest `retryLater` and `attachmentRetryMax`: 1 second.
 pub(crate) const MIN_RETRY: u64 = 1_000;
 
 /// The shortest `pairingLifetime`: 1 minute.
@@ -254,6 +259,7 @@ impl Default for SyncOptions {
             retry_later: 60_000,
             pairing_lifetime: 10 * 60 * 1000,
             transfer_timeout: 300_000,
+            attachment_retry_max: 60 * 60 * 1000,
             attachment_store: AttachmentStore::Sync,
             attachment_download: AttachmentDownload::OnDemand,
         }
@@ -331,6 +337,10 @@ impl SyncOptions {
                 "transferTimeout",
                 (MIN_TRANSFER_TIMEOUT..=MAX_RETRY_WAIT).contains(&self.transfer_timeout),
             ),
+            (
+                "attachmentRetryMax",
+                (MIN_RETRY..=MAX_RETRY_WAIT).contains(&self.attachment_retry_max),
+            ),
         ];
         checks
             .into_iter()
@@ -372,7 +382,7 @@ mod tests {
             change(&mut options);
             options
         };
-        let valid: [Change<'_>; 23] = [
+        let valid: [Change<'_>; 25] = [
             &|o| o.batch_window = 0,
             &|o| o.max_batch_bytes = 4 << 20,
             &|o| o.snapshot_transactions = 1,
@@ -399,11 +409,13 @@ mod tests {
             &|o| o.interval = 1_000,
             &|o| o.transfer_timeout = 10_000,
             &|o| o.transfer_timeout = MAX_RETRY_WAIT,
+            &|o| o.attachment_retry_max = 1_000,
+            &|o| o.attachment_retry_max = MAX_RETRY_WAIT,
         ];
         for change in valid {
             assert_eq!(with(change).invalid_option(), None);
         }
-        let invalid: [(Change<'_>, &str); 33] = [
+        let invalid: [(Change<'_>, &str); 35] = [
             (&|o| o.max_batch_bytes = (64 << 10) - 1, "maxBatchBytes"),
             (&|o| o.max_batch_bytes = (4 << 20) + 1, "maxBatchBytes"),
             (&|o| o.catch_up_memory = (8 << 20) - 1, "catchUpMemory"),
@@ -436,6 +448,11 @@ mod tests {
             (&|o| o.pairing_lifetime = 600_001, "pairingLifetime"),
             (&|o| o.max_batch_bytes = 0, "maxBatchBytes"),
             (&|o| o.transfer_timeout = 9_999, "transferTimeout"),
+            (&|o| o.attachment_retry_max = 999, "attachmentRetryMax"),
+            (
+                &|o| o.attachment_retry_max = MAX_RETRY_WAIT + 1,
+                "attachmentRetryMax",
+            ),
             (
                 &|o| o.transfer_timeout = MAX_RETRY_WAIT + 1,
                 "transferTimeout",

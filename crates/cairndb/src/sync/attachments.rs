@@ -52,8 +52,8 @@ pub(super) struct Transfers {
     schedule: Schedule,
     /// A step failed (the storage, say): the host is called again then, whatever else waits.
     again_at: Option<u64>,
-    /// No upload starts before this time, after one could not reach the relay or the quota
-    /// was passed.
+    /// No upload starts before this time, after one could not reach the relay, the quota was
+    /// passed, or the relay refused many in a row.
     uploads_at: Option<u64>,
     /// Uploads that failed or were refused.
     retries: retries::Retries,
@@ -63,9 +63,6 @@ pub(super) struct Transfers {
     /// The last download's request did not reach the relay: reads say `offline` until a
     /// download's request is answered.
     unreached: bool,
-    /// Uploads the relay refused with `tooLarge`: tried again only when sync starts again or
-    /// the app asks for an exchange.
-    too_large: BTreeSet<[u8; 32]>,
     /// The last write of each device id's highest stable batch, as the machine last said;
     /// `None` while it has not, or while a current device's report shows a quarantine.
     stable: Option<BTreeMap<[u8; 16], u64>>,
@@ -121,7 +118,6 @@ impl Transfers {
     /// Sync starts again, or the app asks for an exchange: uploads refused as too large are
     /// tried again, and so is a transfer waiting after a failure.
     pub(super) fn try_again(&mut self) {
-        self.too_large.clear();
         self.retries.try_again();
         self.schedule.try_again();
         self.uploads_at = None;
@@ -259,6 +255,17 @@ impl Step {
     }
 }
 
+/// Which uploads wait after one failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// That one: the device could not go on with it, or the relay takes it too slowly.
+    Alone,
+    /// That one, and every other once the relay refused many different ones in a row.
+    Refused,
+    /// Every one: the relay could not be reached, or refuses each alike.
+    All,
+}
+
 impl SyncHost {
     /// Starts the next transfer, if sync runs, none is out, and the relay can be reached. After
     /// a failure the host is called again at `retryLater`, so that nothing that waits is
@@ -308,7 +315,7 @@ impl SyncHost {
             self.transfers.unreached = true;
             match job {
                 Job::Download { stream, .. } => self.download_unreached(stream, now),
-                Job::Upload { address, .. } => self.upload_waits(address, true, now),
+                Job::Upload { address, .. } => self.upload_waits(address, Held::All, now),
                 Job::Drop { address, .. } => self.drop_waits(address, now),
             }
         }
@@ -396,13 +403,12 @@ impl SyncHost {
             return Ok(());
         }
         // The first few are enough: one past those refused as too large or that failed.
-        let known = self.transfers.too_large.len() + self.transfers.retries.len();
+        let known = self.transfers.retries.len();
         let uploads = core::to_upload(db, known + 1)?;
         if uploads.len() <= known {
             self.transfers.retries.keep(&uploads);
         }
-        let retries = &self.transfers.retries;
-        if let Some((address, length)) = retries.next(&uploads, &self.transfers.too_large) {
+        if let Some((address, length)) = self.transfers.retries.next(&uploads) {
             // An upload that yielded to a download goes on counting its requests.
             let (requests, replaced) = match self.transfers.yielded.take() {
                 Some((at, requests, replaced)) if at == address => (requests, replaced),
@@ -446,7 +452,7 @@ impl SyncHost {
                 let taken = self.uploaded(db, upload, step, answer, now);
                 if taken.is_err() {
                     // The storage failed: not asked again at once, only to fail again.
-                    self.upload_waits(address, false, now);
+                    self.upload_waits(address, Held::Alone, now);
                 }
                 taken
             }
@@ -469,7 +475,7 @@ impl SyncHost {
             (Step::Head, BlobAnswer::Length { stored, size }) if size == length => {
                 if stored > length {
                     // Not a blob any relay holds: tried again later.
-                    self.upload_waits(address, false, now);
+                    self.upload_waits(address, Held::Refused, now);
                     return Ok(());
                 }
                 stored
@@ -494,9 +500,8 @@ impl SyncHost {
                 stored
             }
             (Step::Put(_), BlobAnswer::Refused(code @ ErrorCode::TooLarge)) => {
-                self.transfers.too_large.insert(address);
                 self.transfers.schedule.failed(Candidate::Upload);
-                self.transfers.retries.failed(address, None);
+                self.transfers.retries.too_large(address);
                 let attachments = shown(db, &address)?;
                 self.transfers.notice(Notice::AttachmentNotUploaded {
                     attachments,
@@ -514,14 +519,18 @@ impl SyncHost {
                 return Ok(());
             }
             (_, answer) => {
-                let all = match answer {
-                    BlobAnswer::Refused(code) => downloading::of_the_relay(code),
-                    answer => answer == BlobAnswer::Failed,
+                let held = match answer {
+                    BlobAnswer::Failed => Held::All,
+                    BlobAnswer::Refused(code) if downloading::of_the_relay(code) => Held::All,
+                    _ => Held::Refused,
                 };
-                self.upload_waits(address, all, now);
+                self.upload_waits(address, held, now);
                 return Ok(());
             }
         };
+        if part_sent || stored == length {
+            self.transfers.retries.gained();
+        }
         if stored == length {
             self.transfers.retries.over(&address);
             return core::uploaded(db, &address);
@@ -529,7 +538,7 @@ impl SyncHost {
         // A relay that stores a few bytes at a time is left for later.
         let requests = requests + 1;
         if requests > length / BYTES_PER_REQUEST + MORE_REQUESTS {
-            self.upload_waits(address, false, now);
+            self.upload_waits(address, Held::Alone, now);
             return Ok(());
         }
         self.take_wanted(db)?;
@@ -548,7 +557,7 @@ impl SyncHost {
         core::read(db, &address, stored, &mut bytes)?;
         if bytes.is_empty() {
             // The device store no longer holds it (dropped meanwhile): nothing to send.
-            self.upload_waits(address, false, now);
+            self.upload_waits(address, Held::Alone, now);
             return Ok(());
         }
         bytes.truncate(MAX_PART_BYTES);
@@ -562,12 +571,21 @@ impl SyncHost {
     }
 
     /// An upload that failed or was refused is tried again after `retryLater`, behind every
-    /// other. When the relay could not be reached, every upload waits as long.
-    fn upload_waits(&mut self, address: [u8; 32], unreached: bool, now: u64) {
+    /// other; `held` says whether the others wait as long.
+    fn upload_waits(&mut self, address: [u8; 32], held: Held, now: u64) {
         self.transfers.schedule.failed(Candidate::Upload);
         let at = self.later(now);
-        self.transfers.retries.failed(address, Some(at));
-        if unreached {
+        let retries = &mut self.transfers.retries;
+        retries.failed(address, Some(at));
+        let all = match held {
+            Held::Alone => false,
+            Held::Refused => retries.refused(address),
+            Held::All => {
+                retries.gained();
+                true
+            }
+        };
+        if all {
             self.transfers.uploads_at = Some(at);
         }
     }
@@ -586,7 +604,12 @@ impl SyncHost {
             attachments,
             reason: reason.name(),
         });
-        self.upload_waits(*address, reason == ErrorCode::QuotaExceeded, now);
+        let held = if reason == ErrorCode::QuotaExceeded {
+            Held::All
+        } else {
+            Held::Refused
+        };
+        self.upload_waits(*address, held, now);
         Ok(())
     }
 

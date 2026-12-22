@@ -82,6 +82,13 @@ export interface SyncTuning {
    */
   attachmentDownload?: "onDemand" | "all" | { upTo: number };
   /**
+   * The most milliseconds before a file that `attachmentDownload` wants, and the relay does not
+   * have, is asked for again without a read, from 1,000 to 24 hours. Default 3,600,000: a file
+   * uploaded late arrives on its own within about an hour. The first wait is `retryLater`, and
+   * each is twice the last up to this.
+   */
+  attachmentRetryMax?: number;
+  /**
    * Where the content of attachments goes: `"sync"` (the default) to the relay, encrypted, or
    * `"none"` nowhere: it stays on the device that put it, and other devices show the attachment
    * as `unavailable` (`noStore`). Every device of a database gives the same.
@@ -136,6 +143,7 @@ const TUNING = [
   "pairingLifetime",
   "transferTimeout",
   "attachmentDownload",
+  "attachmentRetryMax",
   "attachmentStore",
   "paddingMinimum",
 ] as const;

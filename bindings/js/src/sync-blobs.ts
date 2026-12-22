@@ -16,7 +16,7 @@ export type BlobRequest = {
   | { kind: "get"; size: number }
   | { kind: "delete" | "head" }
   | { kind: "putPart"; offset: number; size: number; bytes: Uint8Array }
-  | { kind: "getPart"; offset: number; length: number }
+  | { kind: "getPart"; offset: number; length: number; size: number }
 );
 
 /** A blob request's outcome, for the host (`blob_answer` in the wasm crate's `transport.rs`). */
@@ -268,10 +268,13 @@ async function putPart(
   return stored === undefined ? FAILED : { ok: true, stored };
 }
 
-/** Reads one part of a blob: what the relay sent of it, and the blob's size. */
+/**
+ * Reads one part of a blob of `size` bytes: what the relay sent of it, and the blob's size. If
+ * that is another, the host only needs to know it: the body is not read.
+ */
 async function getPart(
   { url, headers }: Target,
-  { offset, length }: { offset: number; length: number },
+  { offset, length, size }: { offset: number; length: number; size: number },
   signal: AbortSignal,
 ): Promise<BlobAnswer> {
   const last = offset + length - 1;
@@ -289,9 +292,9 @@ async function getPart(
     return empty ? { ok: true, bytes: nothing, size: 0 } : FAILED;
   }
   const range = rangeOf(response, offset, last);
-  if (!range) {
+  if (range?.size !== size) {
     await response.body?.cancel();
-    return FAILED;
+    return range ? { ok: true, bytes: new Uint8Array(0), size: range.size } : FAILED;
   }
   const bytes = new Uint8Array(range.length);
   return (await readInto(response, bytes)) ? { ok: true, bytes, size: range.size } : FAILED;

@@ -38,6 +38,7 @@ Decisions that shape the project are recorded in [`decisions/`](decisions/), one
 ## 5. Code
 
 - **Checks:** `scripts/check.sh` runs every check that CI runs ([scripts/README.md](scripts/README.md)). Run it before opening a pull request.
+- **Long checks:** some tests run a small part of what they can by default. The workflow [`long-checks.yml`](.github/workflows/long-checks.yml) runs more each week, and on demand from the Actions tab. Run it, or its commands, after a change to the order of attachment transfers (`crates/cairndb/src/sync/attachments/`).
 - **Rust:** `cargo fmt`, `cargo clippy -- -D warnings`. No `unsafe` without a comment saying why it is sound.
 - **TypeScript:** strict mode, the repository's lint and format settings.
 - **Tests** go where [ARCHITECTURE.md section 4](ARCHITECTURE.md#4-files-and-modules) says: in Rust, unit tests at the end of the file and tests of the public API in `tests/`; in TypeScript, Node tests in `test/` and browser tests in `browser-test/`.

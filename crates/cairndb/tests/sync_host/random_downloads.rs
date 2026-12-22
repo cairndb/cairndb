@@ -36,12 +36,15 @@ pub(crate) fn longest_wait(others: u64) -> u64 {
 /// relay and the storage work, every file comes in a bounded time, but for two that keep failing
 /// and an attachment that gives a false length, which hold back no other: also for a read that
 /// asked before, and heard nothing yet.
+///
+/// The number of runs comes from `CAIRNDB_DOWNLOAD_CASES`: 2 by default, one with `all` and one on
+/// demand, since each takes some seconds; `long-checks.yml` runs many.
 #[test]
 fn a_waiting_read_always_ends_whatever_the_relay_and_the_storage_do() {
     let cases = std::env::var("CAIRNDB_DOWNLOAD_CASES")
         .ok()
         .and_then(|n| n.parse().ok())
-        .unwrap_or(8);
+        .unwrap_or(2);
     for seed in 0..cases {
         random_downloads(seed);
     }

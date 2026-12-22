@@ -1,0 +1,32 @@
+name: Long checks
+
+# Checks that take too long for every pull request (CONTRIBUTING.md section 5): each week, and on
+# demand from the Actions tab.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  transfers:
+    name: Order of attachment transfers
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      # The git token is not kept on disk: build scripts of dependencies run in this job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rustup installs the toolchain pinned in rust-toolchain.toml on first use.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Downloads under random faults
+        run: cargo test --release -p cairndb --all-features --test sync_host random_downloads
+        env:
+          CAIRNDB_DOWNLOAD_CASES: "100"
+      - name: Every state of the scheduler with three streams
+        run: cargo test --release -p cairndb --all-features --lib a_transfer_that_is_good -- --nocapture
+        env:
+          CAIRNDB_SCHEDULE_STREAMS: "3"

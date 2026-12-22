@@ -88,7 +88,7 @@ With [sync](sync.md), records go to the other devices first, and files follow th
 `readAttachment` waits while the file downloads. Give a `signal` to stop waiting: the read then fails with the signal's reason. If the file cannot be had, it fails with [`attachmentUnavailable`](generated/errors.md#attachment-unavailable), and `error.reason` says why:
 
 - `offline`: sync is off, or the relay cannot be reached. The download is tried again later.
-- `notFound`: the relay does not have the file. The device that put it may not have uploaded it yet, so read again later.
+- `notFound`: the relay does not have the file. The device that put it may not have uploaded it yet, so read again later. With `attachmentDownload` `"all"` or `upTo`, it also comes without a read: the device asks again after a minute, then less and less often, at the least every hour (`attachmentRetryMax`). `syncNow` asks at once.
 - `noStore`: the file is on another device, and files do not sync.
 
 If this device cannot store the file, the read fails with [`storageFull`](generated/errors.md#storage-full) or [`storage`](generated/errors.md#storage). If the relay answers with another error, the read goes on waiting: the file is asked for again after `retryLater`, a minute by default, and other files are not held back, unless the relay refuses many in a row: then all of them wait as long.
@@ -132,6 +132,7 @@ In a collection's schema, `attachments` is `true`, or an object with:
 | Name | Type | Default | What it does |
 |---|---|---|---|
 | `attachmentDownload` | `"onDemand"`, `"all"` or `{ upTo: bytes }` | `"onDemand"` | Which files are downloaded without a read. `"all"` makes every file readable offline, and needs the space for them |
+| `attachmentRetryMax` | number (ms) | 3,600,000 | The longest wait before a file that `attachmentDownload` wants, and the relay does not have, is asked for again. From 1,000 to 24 hours. Lower it if files that are uploaded late must arrive sooner; it costs a request for each missing file each time |
 | `attachmentStore` | `"sync"` or `"none"` | `"sync"` | `"none"` keeps each file on the device that put it. Give the same on every device. Files uploaded before you change it to `"none"` stay on the relay |
 | `transferTimeout` | number (ms) | 300,000 | How long a request for a part of a file, 1 MiB at most, waits for its answer. From 10,000 to 24 hours; raise it for links slower than about 4 KB/s |
 

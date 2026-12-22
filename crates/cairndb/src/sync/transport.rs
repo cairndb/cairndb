@@ -98,12 +98,17 @@ pub enum Blob {
     /// Download at most `length` bytes of the blob from `offset` (`GET` with
     /// `Range: bytes={offset}-{offset + length - 1}`). Answer [`BlobAnswer::Part`] with the
     /// bytes the relay sent and the blob's size from `Content-Range`, or
-    /// [`BlobAnswer::Refused`]. Read at most `length` bytes, whatever the relay sends.
+    /// [`BlobAnswer::Refused`]. Read at most `length` bytes, whatever the relay sends. When
+    /// `Content-Range` names another size than `size`, the bytes are of no use: cancel the body
+    /// and answer with that size and no bytes, so that a false length in an attachment costs no
+    /// traffic.
     GetPart {
         /// Where the bytes start.
         offset: u64,
         /// The most bytes to read: at most 1 MiB.
         length: u64,
+        /// The blob's size, as the attachment says.
+        size: u64,
     },
 }
 
@@ -121,7 +126,11 @@ impl std::fmt::Debug for Blob {
                 size,
                 bytes,
             } => write!(f, "PutPart({} bytes at {offset} of {size})", bytes.len()),
-            Self::GetPart { offset, length } => write!(f, "GetPart({length} bytes at {offset})"),
+            Self::GetPart {
+                offset,
+                length,
+                size,
+            } => write!(f, "GetPart({length} bytes at {offset} of {size})"),
         }
     }
 }
@@ -146,7 +155,7 @@ pub enum BlobAnswer {
     Stored(u64),
     /// `GetPart`: the bytes the relay sent, and the blob's size.
     Part {
-        /// The bytes, at most as many as asked for.
+        /// The bytes, at most as many as asked for; none if the blob has another size.
         bytes: Vec<u8>,
         /// The blob's size, from `Content-Range`.
         size: u64,

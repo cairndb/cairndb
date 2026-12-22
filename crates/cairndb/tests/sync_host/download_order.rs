@@ -270,3 +270,146 @@ fn a_silent_download_never_goes_first_after_every_stop() {
     }
     assert_eq!(world.photo_state(b, "k2"), ContentState::Local);
 }
+
+/// Files the relay does not have, or has at another size, or as other bytes, are asked for less
+/// and less often, at the least every `attachmentRetryMax`, whether the option or a read found
+/// it out; one uploaded late comes on its own within that time.
+#[test]
+fn a_file_the_relay_lacks_is_asked_for_less_and_less_often() {
+    let photo = content(130, 1_500_000);
+    let gone = BlobAnswer::Refused(ErrorCode::BlobNotFound);
+    for (hostile, answer, parts) in [
+        (Hostile::No, Some(gone), 1),
+        (Hostile::WrongSize, None, 1),
+        // The bytes are wrong only once all have come.
+        (Hostile::WrongBytes, None, 2),
+    ] {
+        let mut options = downloading(AttachmentDownload::All);
+        options.retry_later = 5_000;
+        options.attachment_retry_max = 40_000;
+        let (mut world, a, b) = devices_with(options);
+        world.pause(b);
+        let address = world.stored(a, "k1", &photo);
+        world.hostile = hostile;
+        if answer.is_some() {
+            world.bad_parts.insert(address, answer);
+        }
+        world.go_on(b);
+        // After 0, 5, 15, 35, 75, 115 and 155 seconds.
+        world.parts_of(b);
+        world.pass(160);
+        let asked = world.parts_of(b);
+        assert!(
+            (5 * parts..=7 * parts).contains(&asked),
+            "{hostile:?}: {asked}"
+        );
+        // The app asks for an exchange: at once, and the waits start again from the first.
+        let now = world.now;
+        host!(world, b, |h, db| h.sync_now(db, now)).unwrap();
+        world.turn();
+        assert_eq!(world.parts_of(b), parts, "{hostile:?}");
+        world.pass(10);
+        assert_eq!(world.parts_of(b), parts, "{hostile:?}");
+        world.pass(150);
+        // A read asks at once too, and hears what came of it.
+        world.parts_of(b);
+        world.look(b, "k1", ReadTry::First).unwrap();
+        assert_eq!(world.parts_of(b), parts, "{hostile:?}");
+        let missing = world.look(b, "k1", ReadTry::Again).unwrap();
+        assert!(missing.contains("notFound"), "{hostile:?}: {missing}");
+        world.pass(7);
+        assert_eq!(world.parts_of(b), parts, "{hostile:?}");
+        // The relay has it, late.
+        world.pass(150);
+        world.bad_parts.clear();
+        world.hostile = Hostile::No;
+        world.pass(42);
+        assert_eq!(world.photo_state(b, "k1"), ContentState::Local);
+    }
+}
+
+/// A relay that refuses every upload, each for a reason of its own (its disk is full, say), is
+/// not sent all of them every time; one it takes goes however many it refuses, and one that is
+/// too large does not count.
+#[test]
+fn a_relay_that_refuses_every_upload_is_not_sent_each() {
+    let (mut world, a, _) = devices_with(downloading(AttachmentDownload::OnDemand));
+    world.pause(a);
+    let files = 20;
+    for n in 1..=files {
+        let key = format!("k{n}");
+        world.put_photo(a, &key, &content(n, 3_000));
+        let address = world.address(a, &key);
+        // `HEAD` finds nothing, and the part is refused.
+        world.bad_puts.insert(address, INTERNAL);
+    }
+    world.devices[a].offline = false;
+    let now = world.now;
+    host!(world, a, |h, db| h.start(db, now)).unwrap();
+    world.pass(50);
+    assert_eq!(std::mem::take(&mut world.puts_refused), 8);
+    world.pass(61);
+    assert_eq!(std::mem::take(&mut world.puts_refused), 8);
+    // The relay takes the last of them again, which goes at its turn.
+    let last = world.address(a, "k20");
+    world.bad_puts.remove(&last);
+    world.pass(2 * 61);
+    assert_eq!(world.photo_state(a, "k20"), ContentState::Local);
+    world.bad_puts.clear();
+    world.pass(3 * 61);
+    for n in 1..=files {
+        let state = world.photo_state(a, &format!("k{n}"));
+        assert_eq!(state, ContentState::Local, "k{n}");
+    }
+    // Ten that are too large, and one that is not, in one go.
+    world.pause(a);
+    for n in 1..=11 {
+        let key = format!("l{n}");
+        world.put_photo(a, &key, &content(200 + n, 3_000));
+        if n < 11 {
+            let address = world.address(a, &key);
+            let too_large = BlobAnswer::Refused(ErrorCode::TooLarge);
+            world.bad_puts.insert(address, too_large);
+        }
+    }
+    world.devices[a].offline = false;
+    let now = world.now;
+    host!(world, a, |h, db| h.start(db, now)).unwrap();
+    world.pass(5);
+    assert_eq!(world.photo_state(a, "l11"), ContentState::Local);
+    assert_eq!(world.photo_state(a, "l1"), ContentState::Uploading);
+}
+
+/// One upload that the relay keeps refusing never makes a new one wait, however often it was
+/// refused.
+#[test]
+fn one_upload_refused_many_times_never_holds_a_new_one() {
+    let (mut world, a, _) = devices_with(downloading(AttachmentDownload::OnDemand));
+    world.put_photo(a, "k1", &content(131, 3_000));
+    let refused = world.address(a, "k1");
+    world.bad_puts.insert(refused, INTERNAL);
+    while world.puts_refused < 8 {
+        world.pass(1);
+    }
+    // Just after the eighth refusal, with no other upload taken between them.
+    world.put_photo(a, "k2", &content(132, 3_000));
+    world.pass(5);
+    assert_eq!(world.photo_state(a, "k2"), ContentState::Local);
+}
+
+/// `attachmentRetryMax` below `retryLater` counts as that: a file the relay lacks is not asked
+/// for more often.
+#[test]
+fn the_longest_wait_is_never_shorter_than_the_first() {
+    let mut options = downloading(AttachmentDownload::All);
+    options.attachment_retry_max = 1_000;
+    let (mut world, a, b) = devices_with(options);
+    world.pause(b);
+    let address = world.stored(a, "k1", &content(150, 3_000));
+    let gone = BlobAnswer::Refused(ErrorCode::BlobNotFound);
+    world.bad_parts.insert(address, Some(gone));
+    world.go_on(b);
+    world.parts_of(b);
+    world.pass(180);
+    assert_eq!(world.parts_of(b), 3);
+}

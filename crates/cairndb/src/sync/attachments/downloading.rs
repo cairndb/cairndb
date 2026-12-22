@@ -76,7 +76,8 @@ impl SyncHost {
             }
             Ended::Missing => {
                 core::mark_missing(db, &address, length, true);
-                self.end_for_read(stream, later);
+                let at = self.after_a_miss(stream, now);
+                self.end_for_read(stream, at);
             }
             Ended::Failed(error) => {
                 core::download_failed(db, &address, length, error);
@@ -89,6 +90,18 @@ impl SyncHost {
                 self.end_for_read(stream, later);
             }
         }
+    }
+
+    /// When the option asks again for `stream`, which the relay does not have: after
+    /// `retryLater`, then after twice as long each time, up to `attachmentRetryMax`, so that
+    /// content that never comes costs little however long it is wanted.
+    fn after_a_miss(&mut self, stream: Stream, now: u64) -> u64 {
+        let first = self.options.retry_later;
+        let longest = self.options.attachment_retry_max.max(first);
+        let times = 1u64
+            .checked_shl(self.transfers.schedule.missed(stream))
+            .unwrap_or(u64::MAX);
+        now.saturating_add(first.saturating_mul(times).min(longest))
     }
 
     /// A download ended with nothing downloaded. With the option on, it waits until `at`, and a
@@ -169,6 +182,7 @@ impl SyncHost {
         let blob = Blob::GetPart {
             offset,
             length: asked,
+            size: length,
         };
         self.transfer_request(address, blob, job, now);
         Ok(())
@@ -231,12 +245,10 @@ impl SyncHost {
             }
             Ok(Downloaded::Mismatch) => self.not_downloaded(db, stream, true, now),
             Ok(Downloaded::More(_)) => {
-                let parts = self.transfers.schedule.part_came(stream);
-                if parts > length / BYTES_PER_REQUEST + MORE_REQUESTS {
-                    // Too slow: left for later, from the bytes held.
-                    let later = self.later(now);
-                    self.transfers.schedule.wait(stream, later);
-                }
+                // Past so many parts it is too slow: left for later, from the bytes held.
+                let most = length / BYTES_PER_REQUEST + MORE_REQUESTS;
+                let later = self.later(now);
+                self.transfers.schedule.part_came(stream, most, later);
                 Ok(())
             }
             // The content left use, or was released, and its download was removed meanwhile. The

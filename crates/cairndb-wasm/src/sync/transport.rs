@@ -109,8 +109,13 @@ impl Transport for JsTransport {
                 set(&object, "size", &JsValue::from_f64(id_number(*size)));
                 set(&object, "bytes", &Uint8Array::from(bytes.as_slice()).into());
             }
-            Blob::GetPart { offset, length } => {
+            Blob::GetPart {
+                offset,
+                length,
+                size,
+            } => {
                 set(&object, "kind", &"getPart".into());
+                set(&object, "size", &JsValue::from_f64(id_number(*size)));
                 set(&object, "offset", &JsValue::from_f64(id_number(*offset)));
                 set(&object, "length", &JsValue::from_f64(id_number(*length)));
             }

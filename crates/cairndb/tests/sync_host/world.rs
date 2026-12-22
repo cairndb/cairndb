@@ -34,6 +34,9 @@ pub(crate) struct World {
     pub(crate) bad_parts: BTreeMap<[u8; 32], Option<BlobAnswer>>,
     /// What every other request for these blobs is answered: uploads and deletions.
     pub(crate) bad_blobs: BTreeMap<[u8; 32], BlobAnswer>,
+    /// What every part put of these blobs is answered, and how many were.
+    pub(crate) bad_puts: BTreeMap<[u8; 32], BlobAnswer>,
+    pub(crate) puts_refused: usize,
     /// A device that hears no more once it shows the photo of `k1` while it still joins.
     pub(crate) stop_joining: Option<usize>,
     /// The devices' storage may fail: a host's call that says so is no fault.
@@ -111,6 +114,8 @@ impl World {
             last_put: [0; 32],
             bad_parts: BTreeMap::new(),
             bad_blobs: BTreeMap::new(),
+            bad_puts: BTreeMap::new(),
+            puts_refused: 0,
             stop_joining: None,
             storage_fails: false,
             parts_asked: Vec::new(),
@@ -524,6 +529,10 @@ impl World {
                 Ok(None) => BlobAnswer::Refused(ErrorCode::BlobNotFound),
                 Err(code) => BlobAnswer::Refused(code),
             },
+            Blob::PutPart { .. } if self.bad_puts.contains_key(&address) => {
+                self.puts_refused += 1;
+                self.bad_puts[&address].clone()
+            }
             // The relay learns the stream's size from the first part, and fails it.
             Blob::PutPart { .. } if self.hostile == Hostile::TooLarge => {
                 BlobAnswer::Refused(ErrorCode::TooLarge)
@@ -555,7 +564,7 @@ impl World {
                     Err(code) => BlobAnswer::Refused(code),
                 }
             }
-            Blob::GetPart { offset, length } => {
+            Blob::GetPart { offset, length, .. } => {
                 if let Some(Some(answer)) = self.bad_parts.get(&address) {
                     return answer.clone();
                 }

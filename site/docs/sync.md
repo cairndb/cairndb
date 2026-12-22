@@ -116,6 +116,7 @@ Give them to `sync` with `relay`.
 | `reconnect` | `{ first, max }` (ms) | 1,000 and 60,000 | How long to wait before connecting again, doubling each time |
 | `pairingLifetime` | number (ms) | 600,000 | How long a pairing lasts, from 60,000 to 600,000 |
 | `attachmentDownload` | `"onDemand"`, `"all"` or `{ upTo: bytes }` | `"onDemand"` | Which [files](attachments.md#options) are downloaded without a read |
+| `attachmentRetryMax` | number (ms) | 3,600,000 | The longest wait before a [file](attachments.md#options) the relay does not have is asked for again without a read |
 | `attachmentStore` | `"sync"` or `"none"` | `"sync"` | `"none"` keeps each file on the device that put it |
 | `transferTimeout` | number (ms) | 300,000 | How long a request that moves up to 1 MiB of a file waits; for a copy of the database a new device downloads, as long for each MiB |
 | `maxSnapshotBytes` | number | 1 GiB | The largest copy of the database a new device downloads when it joins |

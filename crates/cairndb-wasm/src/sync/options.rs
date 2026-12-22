@@ -82,6 +82,9 @@ pub(super) fn options(value: &JsValue) -> Result<SyncOptions, Error> {
     if let Some(n) = number("transferTimeout")? {
         options.transfer_timeout = n;
     }
+    if let Some(n) = number("attachmentRetryMax")? {
+        options.attachment_retry_max = n;
+    }
     if let Some(n) = number("paddingMinimum")? {
         options.padding_minimum = n;
     }

@@ -105,17 +105,25 @@ function relay(answer: (init: RequestInit) => Response): RequestInit[] {
   return asked;
 }
 
-/** A body of `chunks` chunks of 64 KiB; how many were read. */
-function endless(chunks: number): { body: ReadableStream<Uint8Array>; read: () => number } {
+/** A body of `chunks` chunks of 64 KiB; how many were read, and whether it was cancelled. */
+function endless(chunks: number): {
+  body: ReadableStream<Uint8Array>;
+  read: () => number;
+  cancelled: () => boolean;
+} {
   let read = 0;
+  let cancelled = false;
   const body = new ReadableStream<Uint8Array>({
     pull(controller) {
       if (read === chunks) return controller.close();
       read++;
       controller.enqueue(new Uint8Array(64 * 1024));
     },
+    cancel() {
+      cancelled = true;
+    },
   });
-  return { body, read: () => read };
+  return { body, read: () => read, cancelled: () => cancelled };
 }
 
 test("create returns the recovery words when sync cannot start", () => {
@@ -285,7 +293,7 @@ test("the parts of an attachment go and come with their place in the blob", asyn
         headers: { "content-range": "bytes 4-6/10" },
       }),
   );
-  assert.deepEqual(await d.blob({ kind: "getPart", offset: 4, length: 5 }), {
+  assert.deepEqual(await d.blob({ kind: "getPart", offset: 4, length: 5, size: 10 }), {
     ok: true,
     bytes: new Uint8Array(3),
     size: 10,
@@ -295,15 +303,39 @@ test("the parts of an attachment go and come with their place in the blob", asyn
     relay(
       () => new Response(new Uint8Array(3), { status: 206, headers: { "content-range": range } }),
     );
-    assert.deepEqual(await d.blob({ kind: "getPart", offset: 4, length: 5 }), { ok: false }, range);
+    assert.deepEqual(
+      await d.blob({ kind: "getPart", offset: 4, length: 5, size: 10 }),
+      { ok: false },
+      range,
+    );
   }
+  d.close();
+});
+
+test("the body of a part is not read when the blob has another size", async () => {
+  const d = driver();
+  const body = endless(1024);
+  relay(
+    () => new Response(body.body, { status: 206, headers: { "content-range": "bytes 4-8/3000" } }),
+  );
+  assert.deepEqual(await d.blob({ kind: "getPart", offset: 4, length: 5, size: 10 }), {
+    ok: true,
+    bytes: new Uint8Array(0),
+    size: 3000,
+  });
+  assert.ok(body.cancelled(), "the body was not cancelled");
+  assert.ok(body.read() <= 1, `${body.read()} chunks read`);
   d.close();
 });
 
 test("a refusal reaches the host as the relay sent it, bounded", async () => {
   const d = driver();
   const body = new Uint8Array([1, 2, 3]);
-  for (const request of [part, { kind: "getPart", offset: 0, length: 5 }, { kind: "delete" }]) {
+  for (const request of [
+    part,
+    { kind: "getPart", offset: 0, length: 5, size: 5 },
+    { kind: "delete" },
+  ]) {
     relay(() => new Response(body, { status: 507 }));
     assert.deepEqual(await d.blob(request), { ok: false, refusal: body }, request.kind);
     relay(() => new Response(endless(1024).body, { status: 507 }));
@@ -348,7 +380,9 @@ test("a request the relay never answers ends before `transferTimeout`", async ()
         { status: 206, headers: { "content-range": "bytes 0-9/10" } },
       ),
   );
-  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10 }), { ok: false });
+  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10, size: 10 }), {
+    ok: false,
+  });
   d.close();
 });
 
@@ -356,17 +390,21 @@ test("an empty answer to a part's request says the blob is empty", async () => {
   const d = driver();
   // A relay sends a blob of no bytes whole: a 200 with no `Content-Range`.
   relay(() => new Response(null, { status: 200 }));
-  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10 }), {
+  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10, size: 10 }), {
     ok: true,
     bytes: new Uint8Array(0),
     size: 0,
   });
   // One with bytes does not say which they are.
   relay(() => new Response(new Uint8Array(3), { status: 200 }));
-  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10 }), { ok: false });
+  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10, size: 10 }), {
+    ok: false,
+  });
   const long = endless(1024);
   relay(() => new Response(long.body, { status: 200 }));
-  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10 }), { ok: false });
+  assert.deepEqual(await d.blob({ kind: "getPart", offset: 0, length: 10, size: 10 }), {
+    ok: false,
+  });
   assert.ok(long.read() < 5, `${long.read()} chunks read`);
   d.close();
 });

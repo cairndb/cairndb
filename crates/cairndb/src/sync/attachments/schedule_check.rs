@@ -12,9 +12,9 @@
 //!
 //! **The property.** Once the victim is good, and while it is wanted, only so many requests
 //! that gain nothing go to others, at times it could have gone, before it is sent; and it is
-//! never left with nothing out, no wait and nothing next. That is enough: what holds every
-//! download begins with a download sent while nothing held them, so holds that never end would
-//! be found as well.
+//! never left with nothing out, no wait and nothing next. No stream a read waits for ever waits
+//! longer than `retryLater`. That is enough: what holds every download begins with a download
+//! sent while nothing held them, so holds that never end would be found as well.
 //!
 //! **What it does not cover** is what the schedule does not know: which upload and which deletion
 //! goes when theirs is the turn (`retries`, `deleting`), the parts of one upload, which are one
@@ -22,7 +22,10 @@
 //! host call. `tests/sync_host` tests those. By default everything may happen with two streams, and
 //! with one stream, the uploads and the deletions; two streams with the uploads are checked with
 //! fewer events. `CAIRNDB_SCHEDULE_STREAMS=3` runs everything with three streams, the uploads and
-//! the deletions, for several minutes in a release build.
+//! the deletions, for a long time in a release build: the workflow `long-checks.yml` does.
+//!
+//! How long a stream waits that the relay does not have grows, and the schedule is told the time;
+//! here each such wait may be the shortest or a longer one, which covers any way it can grow.
 //!
 //! Two earlier rules ([`earlier`]) are checked too, and the check must find what is wrong with them.
 
@@ -39,6 +42,9 @@ mod earlier;
 const LATER: u64 = 1;
 const SILENT: u64 = 5;
 
+/// A longer wait, after the relay did not have a stream for some time.
+const LONG: u64 = 3;
+
 /// A candidate, with the streams by number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Who {
@@ -52,12 +58,16 @@ enum Who {
 enum Answer {
     Part,
     Whole,
+    /// A part, after so many of a few bytes that the stream is left for later.
+    Drips,
     Refused,
     /// The relay cannot be reached, or refuses as it would any.
     Holds,
     /// None came: time passed, then as `Holds`.
     Silent,
     Missing,
+    /// The same, and it waits `LONG`.
+    MissingAgain,
     StorageFails,
 }
 
@@ -76,6 +86,10 @@ trait Rule: Clone + Debug {
     fn wants(&self, stream: u8) -> bool;
     /// Whether `stream` could be the next: it waits for nothing.
     fn ready(&self, stream: u8) -> bool;
+    /// Whether a read waits for `stream`, and that waits longer than `LATER`.
+    fn read_waits_long(&self, _stream: u8, _now: u64) -> bool {
+        false
+    }
     /// The state, with times from `now` and turns by their order: all but what it holds of each
     /// stream, and that. Streams of which it holds the same are interchangeable.
     fn key(&self, now: u64) -> Vec<u8>;
@@ -124,14 +138,18 @@ impl Rule for Schedule {
         };
         let (stream, at) = (stream(n), now + LATER);
         match answer {
-            Answer::Part => {
-                self.part_came(stream);
-            }
+            Answer::Part => self.part_came(stream, u64::MAX, at),
+            Answer::Drips => self.part_came(stream, 0, at),
             Answer::Whole => self.done(stream),
             // Too many of them count as `Holds`, which may come at any time here.
             Answer::Refused => self.wait(stream, at),
             Answer::Holds | Answer::Silent => self.hold(stream, at),
-            Answer::Missing | Answer::StorageFails => {
+            Answer::Missing | Answer::MissingAgain | Answer::StorageFails => {
+                let at = if answer == Answer::MissingAgain {
+                    now + LONG
+                } else {
+                    at
+                };
                 if answer == Answer::StorageFails && !self.read_waits(stream) {
                     self.pause_option(at);
                 }
@@ -165,6 +183,11 @@ impl Rule for Schedule {
 
     fn ready(&self, n: u8) -> bool {
         self.could_go(stream(n))
+    }
+
+    fn read_waits_long(&self, n: u8, now: u64) -> bool {
+        let [_, place, _] = self.state_of(stream(n), now);
+        self.read_waits(stream(n)) && (LATER + 1..=LONG).contains(&u64::from(place))
     }
 
     fn key(&self, now: u64) -> Vec<u8> {
@@ -237,10 +260,12 @@ const STREAMS: &[u8] = &[0, 1, 2, 3];
 const ANSWERS: &[Answer] = &[
     Answer::Part,
     Answer::Whole,
+    Answer::Drips,
     Answer::Refused,
     Answer::Holds,
     Answer::Silent,
     Answer::Missing,
+    Answer::MissingAgain,
     Answer::StorageFails,
 ];
 
@@ -414,7 +439,8 @@ impl Check {
             && world.out.is_none()
             && self.wanted(world)
             && world.rule.wakes_at().is_none_or(|at| at <= world.now);
-        stuck || world.fruitless > self.most()
+        let read_waits_long = (0..self.streams).any(|n| world.rule.read_waits_long(n, world.now));
+        stuck || read_waits_long || world.fruitless > self.most()
     }
 
     /// A number for the state of `world`, the same for the same state: the times count from
@@ -501,7 +527,13 @@ fn a_transfer_that_is_good_is_sent_however_the_others_fail() {
             .to_vec(),
         None => vec![
             Check {
-                answers: &[Answer::Part, Answer::Refused, Answer::Holds, Answer::Silent],
+                answers: &[
+                    Answer::Part,
+                    Answer::Drips,
+                    Answer::Refused,
+                    Answer::Holds,
+                    Answer::Silent,
+                ],
                 restarts: false,
                 ..Check::of_all(2, false, Who::Stream(0))
             },

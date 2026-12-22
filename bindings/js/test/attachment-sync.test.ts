@@ -273,7 +273,11 @@ describe("attachments through the relay program", { skip: relayMissing() }, () =
       await c.close();
       await d.close();
     }
-    for (const options of [{ attachmentDownload: "some" }, { attachmentStore: "disk" }]) {
+    for (const options of [
+      { attachmentDownload: "some" },
+      { attachmentStore: "disk" },
+      { attachmentRetryMax: 999 },
+    ]) {
       const db = await device("e", options as never)();
       await assert.rejects(db.sync.create(), new RegExp(Object.keys(options)[0] ?? ""));
       await db.close();

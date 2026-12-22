@@ -264,3 +264,31 @@ fn a_deletion_that_keeps_failing_holds_back_no_other() {
     world.pass(2 * 61);
     assert_eq!(marked_by(&world, a), dropped);
 }
+
+/// Content dropped after several deletions that keep failing is asked for next, not after all of
+/// them.
+#[test]
+fn newly_dropped_content_does_not_wait_for_every_failed_deletion() {
+    let (mut world, a, _) = two_devices();
+    for seed in 40..52 {
+        world.put_photo(a, "k1", &content(seed, 3_000));
+        world.settle();
+        let address = world.address(a, "k1");
+        world.bad_blobs.insert(address, BlobAnswer::Failed);
+    }
+    world.put_photo(a, "k1", &content(52, 3_000));
+    world.settle();
+    let good = world.address(a, "k1");
+    world.report();
+    // Each of the twelve failed, one after another, and the first ones again.
+    world.pass(13 * 61);
+    assert_eq!(marked_by(&world, a), [[0; 32]; 0]);
+    world.put_photo(a, "k1", &content(53, 3_000));
+    world.settle();
+    world.report();
+    world.pass(2 * 61);
+    assert_eq!(marked_by(&world, a), [good]);
+    world.bad_blobs.clear();
+    world.pass(61);
+    assert_eq!(marked_by(&world, a).len(), 13);
+}

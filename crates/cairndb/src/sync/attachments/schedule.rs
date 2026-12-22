@@ -20,9 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A stream: its address, and its length as the attachment that names it says.
 pub(super) type Stream = ([u8; 32], u64);
 
-/// After so many downloads refused in a row, with none that gained anything, the relay is taken
-/// to refuse every one.
-const MAX_REFUSALS: u8 = 8;
+/// After so many different downloads refused in a row, with none that gained anything, the relay is taken
+/// to refuse every one. The same goes for uploads (`retries`).
+pub(super) const MAX_REFUSALS: usize = 8;
 
 /// A candidate for the next request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +67,9 @@ struct Download {
     /// The parts taken since it last waited, to stop at a store that gives a few bytes at a
     /// time.
     parts: u64,
+    /// How often in a row the relay did not have it, since a read last asked for it or every
+    /// wait was ended: the wait after each is longer than the last.
+    misses: u32,
 }
 
 /// The transfers to make, and which is next.
@@ -94,8 +97,8 @@ pub(super) struct Schedule {
     oldest_next: bool,
     /// The request out was the oldest candidate's.
     out_as_oldest: bool,
-    /// The downloads refused in a row.
-    refusals: u8,
+    /// The downloads refused in a row, each once: one that keeps being refused holds no other.
+    refusals: BTreeSet<Stream>,
 }
 
 impl Default for Schedule {
@@ -113,7 +116,7 @@ impl Default for Schedule {
             option_until: None,
             oldest_next: false,
             out_as_oldest: false,
-            refusals: 0,
+            refusals: BTreeSet::new(),
         }
     }
 }
@@ -182,6 +185,7 @@ impl Schedule {
                     option: false,
                     tried: false,
                     parts: 0,
+                    misses: 0,
                 },
             );
         }
@@ -194,6 +198,7 @@ impl Schedule {
         self.add(stream);
         self.change(stream, |download| {
             download.read = true;
+            download.misses = 0;
             if matches!(download.place, Place::Waits(_)) {
                 download.place = Place::Ready;
             }
@@ -294,14 +299,30 @@ impl Schedule {
         self.change(stream, |download| download.place = Place::Ready);
     }
 
-    /// A part of `stream` came: it keeps its turn for the next. Returns how many came since it
-    /// last waited.
-    pub(super) fn part_came(&mut self, stream: Stream) -> u64 {
-        self.refusals = 0;
-        self.change(stream, |download| {
-            download.place = Place::Ready;
+    /// A part of `stream` came: it keeps its turn for the next. If more than `most` came since it
+    /// last waited, the relay gives a few bytes at a time: it waits until `at`, as after a
+    /// request that gained nothing.
+    pub(super) fn part_came(&mut self, stream: Stream, most: u64, at: u64) {
+        self.refusals.clear();
+        let too_many = self.change(stream, |download| {
             download.parts += 1;
-            download.parts
+            let too_many = download.parts > most;
+            if !too_many {
+                download.place = Place::Ready;
+            }
+            too_many
+        });
+        if too_many == Some(true) {
+            self.wait(stream, at);
+        }
+    }
+
+    /// The relay does not have `stream`: how often in a row it did not before.
+    pub(super) fn missed(&mut self, stream: Stream) -> u32 {
+        self.change(stream, |download| {
+            let before = download.misses;
+            download.misses = before.saturating_add(1);
+            before
         })
         .unwrap_or(0)
     }
@@ -324,8 +345,8 @@ impl Schedule {
     /// The relay refused `stream` alone: it waits until `at`, and the others go on, unless too
     /// many were refused in a row.
     pub(super) fn refused(&mut self, stream: Stream, at: u64) {
-        self.refusals += 1;
-        if self.refusals >= MAX_REFUSALS {
+        self.refusals.insert(stream);
+        if self.refusals.len() >= MAX_REFUSALS {
             self.hold(stream, at);
         } else {
             self.wait(stream, at);
@@ -335,14 +356,14 @@ impl Schedule {
     /// The request of `stream` did not reach the relay, or was refused as any would be: no
     /// download starts before `at`.
     pub(super) fn hold(&mut self, stream: Stream, at: u64) {
-        self.refusals = 0;
+        self.refusals.clear();
         self.held_until = Some(at);
         self.wait(stream, at);
     }
 
     /// This device holds `stream` whole.
     pub(super) fn done(&mut self, stream: Stream) {
-        self.refusals = 0;
+        self.refusals.clear();
         self.take(stream);
     }
 
@@ -409,9 +430,12 @@ impl Schedule {
         }
     }
 
-    /// Every wait ends now.
+    /// Every wait ends now, and the next ones are as short as the first.
     pub(super) fn try_again(&mut self) {
-        self.refusals = 0;
+        self.refusals.clear();
+        for download in self.streams.values_mut() {
+            download.misses = 0;
+        }
         self.time(u64::MAX);
     }
 
@@ -457,7 +481,8 @@ impl Schedule {
         ]
     }
 
-    /// The same for `stream`.
+    /// The same for `stream`, but for its counts of parts and of misses: how long a wait is
+    /// comes from outside.
     #[cfg(test)]
     pub(super) fn state_of(&self, stream: Stream, now: u64) -> [u8; 3] {
         let Some(download) = self.streams.get(&stream) else {
@@ -528,7 +553,7 @@ mod tests {
     #[test]
     fn many_refused_in_a_row_hold_every_download() {
         let mut schedule = Schedule::default();
-        let streams = MAX_REFUSALS + 2;
+        let streams = u8::try_from(MAX_REFUSALS).unwrap() + 2;
         for n in 0..streams {
             schedule.option_wants(stream(n));
         }
@@ -542,7 +567,7 @@ mod tests {
         let first = asked(&mut schedule).unwrap();
         schedule.refused(first, 60);
         let good = asked(&mut schedule).unwrap();
-        schedule.part_came(good);
+        schedule.part_came(good, u64::MAX, 60);
         let mut refused = 0;
         while let Some(next) = asked(&mut schedule) {
             schedule.refused(next, 60);
@@ -552,5 +577,40 @@ mod tests {
         assert!(!schedule.looks());
         schedule.time(60);
         assert!(asked(&mut schedule).is_some());
+    }
+
+    /// One stream that is refused again and again holds no other.
+    #[test]
+    fn one_refused_many_times_holds_no_other() {
+        let mut schedule = Schedule::default();
+        schedule.option_wants(stream(1));
+        for _ in 0..3 * MAX_REFUSALS {
+            schedule.time(60);
+            schedule.sent(Candidate::Download(stream(1)));
+            schedule.refused(stream(1), 60);
+            assert!(schedule.looks());
+        }
+    }
+
+    /// The misses of a stream count until a read asks for it or every wait ends; parts that came
+    /// in between, of a stream that turned out to be other bytes, do not end the count.
+    #[test]
+    fn misses_count_until_a_read_or_an_exchange_is_asked_for() {
+        let mut schedule = Schedule::default();
+        schedule.option_wants(stream(1));
+        let miss = |schedule: &mut Schedule| {
+            schedule.time(60);
+            schedule.sent(Candidate::Download(stream(1)));
+            schedule.part_came(stream(1), u64::MAX, 60);
+            schedule.sent(Candidate::Download(stream(1)));
+            let before = schedule.missed(stream(1));
+            schedule.end_for_read(stream(1), 60);
+            before
+        };
+        assert_eq!([0, 1, 2], [(); 3].map(|()| miss(&mut schedule)));
+        schedule.read_asks(stream(1));
+        assert_eq!([0, 1], [(); 2].map(|()| miss(&mut schedule)));
+        schedule.try_again();
+        assert_eq!(miss(&mut schedule), 0);
     }
 }
