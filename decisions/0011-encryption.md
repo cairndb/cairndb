@@ -347,3 +347,7 @@ The rest of the decision stands.
 ### 2026-12-18: a database file that syncs is encrypted, or plain on purpose
 
 Section 9 gave encryption on disk an automatic default: on when the database syncs. That was never built, and building it would need a key that CairnDB makes and keeps itself, which Node has nowhere safe to keep, and a copy of the file when sync starts. The default is now: off for a database that never syncs; a database file that syncs must be encrypted, and syncing a plain one (starting, joining or resuming) fails with `invalidValue` unless the app chose off. The app gives the key or the secret, as for any encrypted database; CairnDB does not make one up. A database in memory is never on disk, and syncs either way. [encryption.md section 11](../spec/encryption.md#11-options) says how each binding spells off and when it checks. The rest of the decision stands.
+
+### 2026-12-22: CairnDB does not keep the recovery root yet
+
+Section 9 lists "Devices keep the recovery root" as an option, and decision 4.1 refers to it. It is not offered yet: CairnDB never stores the root, and an app that wants it again later keeps it itself ([encryption.md section 13](../spec/encryption.md#13-left-to-other-specs)). Keeping it would make a stolen device carry the identity, and no app needs it for the alpha; adding the option later changes nothing for apps that do not turn it on. The rest of the decision stands.

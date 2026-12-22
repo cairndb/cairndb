@@ -61,7 +61,7 @@ fn manifest(content: &str, n: u64) -> AttachmentManifest {
         media_type: "image/png".to_owned(),
         size,
         hash: Sha256::digest(content.as_bytes()).into(),
-        key: AttachmentKey::new(key),
+        key: AttachmentKey::copy_from(&key),
         address: key,
         length: stream_length(size, 4_096).unwrap(),
     }
@@ -411,7 +411,7 @@ fn a_manifest_reads_back_from_its_cbor() {
         media_type: "image/png".into(),
         size: 100,
         hash: [1; 32],
-        key: AttachmentKey::new([2; 32]),
+        key: AttachmentKey::copy_from(&[2; 32]),
         address: [3; 32],
         length: 0x1046,
     };

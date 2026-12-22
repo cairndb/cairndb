@@ -26,6 +26,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::convert::{get, hex};
 use crate::database::WasmDatabase;
+use crate::encryption::key32;
 use crate::errors::{JsResult, invalid, js};
 
 mod key_store;
@@ -61,15 +62,12 @@ pub struct SyncKeyWrap {
 
 #[wasm_bindgen(js_class = SyncKeyWrap)]
 impl SyncKeyWrap {
-    /// Takes 32 bytes; the caller wipes its copy.
+    /// Takes 32 bytes, copied straight from JavaScript into memory that is wiped; the caller
+    /// wipes its copy.
     #[wasm_bindgen(constructor)]
-    pub fn new(bytes: &[u8]) -> JsResult<SyncKeyWrap> {
-        let array: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| js(&invalid("the wrapping key must be 32 bytes")))?;
-        Ok(Self {
-            key: Key::from_bytes(array),
-        })
+    pub fn new(bytes: &Uint8Array) -> JsResult<SyncKeyWrap> {
+        let key = key32(bytes, "the wrapping key").map_err(|e| js(&e))?;
+        Ok(Self { key })
     }
 }
 

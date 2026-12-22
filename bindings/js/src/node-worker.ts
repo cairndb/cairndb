@@ -18,6 +18,8 @@ if (!port) throw new Error("cairndb's node-worker module runs only in a worker t
 let connection: Connection | undefined;
 /** Set once the app was told the open failed: the open stops at its next step. */
 let givenUp = false;
+/** This thread's copy of the app's `deviceKeysKey`, wiped when the database closes. */
+let keyWrap: Uint8Array | undefined;
 
 /** The app thread's answers this thread waits for, by number. */
 const answersWaited = new Map<
@@ -41,6 +43,7 @@ function ask(request: WayRequest): Promise<Uint8Array | undefined> {
 
 async function init(options: (ToWorker & { kind: "init" })["options"]): Promise<void> {
   const { encryption, ...rest } = options;
+  keyWrap = options.sync?.keyWrap;
   const opened = await openHere(
     { ...rest, encryption: encryption ? { data: encryption, functions: new Map() } : undefined },
     {
@@ -57,9 +60,11 @@ async function init(options: (ToWorker & { kind: "init" })["options"]): Promise<
 port.on("message", (message: ToWorker) => {
   switch (message.kind) {
     case "init":
-      init(message.options).catch((error: unknown) =>
-        post({ kind: "failed", error: toErrorData(error) }),
-      );
+      init(message.options).catch((error: unknown) => {
+        keyWrap?.fill(0);
+        keyWrap = undefined;
+        post({ kind: "failed", error: toErrorData(error) });
+      });
       return;
     case "request": {
       const { id } = message;
@@ -77,10 +82,15 @@ port.on("message", (message: ToWorker) => {
       const { id } = message;
       const closing = connection?.close() ?? Promise.resolve();
       connection = undefined;
-      closing.then(
-        () => post({ kind: "response", id, ok: true, value: undefined }),
-        (error: unknown) => post({ kind: "response", id, ok: false, error: toErrorData(error) }),
-      );
+      closing
+        .finally(() => {
+          keyWrap?.fill(0);
+          keyWrap = undefined;
+        })
+        .then(
+          () => post({ kind: "response", id, ok: true, value: undefined }),
+          (error: unknown) => post({ kind: "response", id, ok: false, error: toErrorData(error) }),
+        );
       return;
     }
     case "giveUp":

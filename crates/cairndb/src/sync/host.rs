@@ -156,7 +156,7 @@ impl SyncHost {
                 identity,
                 device,
                 device_ids,
-                epoch_key: Key::from_bytes(*epoch_key),
+                epoch_key: Key::copy_from(&epoch_key),
                 admission: admission.clone(),
             },
             &OsRandom,

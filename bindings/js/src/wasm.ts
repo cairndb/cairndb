@@ -64,7 +64,17 @@ export interface WasmModule {
   /** The encryption build: the challenges of a key file's challenge slots with `identifier`. */
   keyFileChallenges?(keyFile: Uint8Array, identifier: Uint8Array): Uint8Array[];
   keyFileHasKeySlot?(keyFile: Uint8Array, identifier: Uint8Array): boolean;
-  createKeyFile?(path: string, encryption: EncryptionWire, pageSize: number): number;
+  /**
+   * The encryption build: makes the key file of a database not made yet; gives a number to open
+   * with. One there that no way opens is kept aside and replaced, logged to `log`.
+   */
+  createKeyFile?(
+    path: string,
+    name: string,
+    encryption: EncryptionWire,
+    pageSize: number,
+    log?: CallLog,
+  ): number;
   /** The encryption build: unlocks a key file ahead of the open; gives a number to open with. */
   unlockKeyFile?(keyFile: Uint8Array, encryption: EncryptionWire): number;
   /** The encryption build: forgets what `unlockKeyFile` gave. */

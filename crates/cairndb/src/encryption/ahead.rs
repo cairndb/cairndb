@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use cairndb_core::{Error, ErrorKind, FileChange, Platform, Result};
+use cairndb_core::{Error, ErrorKind, FileChange, LogLevel, Platform, Result};
 use cairndb_crypto::{KEY_FILE_LENGTH, Key, KeyFile, SlotKind};
 
 use super::{Encryption, Unlock, key_file};
@@ -93,22 +93,27 @@ pub fn key_file_challenges(key_file: &[u8], identifier: &[u8]) -> Result<Vec<[u8
 /// first open would, section 5.7), and gives the file key to open with. A binding whose other
 /// threads check their ways against the key file (browser tabs) makes it before the database, so
 /// that it is there to check from the start. A key file already there is kept if one of the ways
-/// opens it, and replaced only if none does, as the open does with one a creation left.
-/// `page_size` is the database's, as the open will be given it; a key file kept keeps its own,
-/// which the open then uses, as it does for any key file there.
+/// opens it, and replaced only if none does (`wrongKey` or `keyUnavailable`), as the open does
+/// with one a creation left: it is first kept aside under a new name, and `keyFileReplaced` is
+/// logged through `platform`'s logger, about the database `name`. A key file that cannot be
+/// read, or is damaged, is left as it is and fails with its error. `page_size` is the database's, as the open will be given it;
+/// a key file kept keeps its own, which the open then uses, as it does for any key file there.
 ///
 /// # Errors
 ///
-/// `invalidValue` when a database is already there, or an empty main file beside a WAL that
+/// `invalidValue` for a `name` that is not a database name, when a database is already there, or an empty main file beside a WAL that
 /// holds writes (no CairnDB database), or for a `passphraseCost` or `page_size`
-/// outside its limits; `databaseLocked` when the files are being opened or changed; `storage`
-/// when the key file cannot be written.
+/// outside its limits; `databaseLocked` when the files are being opened or changed; `storage`,
+/// `formatTooNew` or `unsupportedSuite` when the key file there cannot be read; `storage` when
+/// the key file cannot be kept aside or written.
 pub fn create_key_file(
     path: &Path,
+    name: &str,
     platform: &dyn Platform,
     encryption: &Encryption,
     page_size: u32,
 ) -> Result<UnlockedFile> {
+    cairndb_core::Database::check_name(name)?;
     encryption
         .passphrase_cost
         .check()
@@ -121,10 +126,21 @@ pub fn create_key_file(
         ));
     }
     let key_path = key_file::key_path(path);
-    if let Some(bytes) = platform.read_file(&key_path, KEY_FILE_LENGTH)?
-        && let Ok(kept) = unlock_key_file(&bytes, encryption)
-    {
-        return Ok(kept);
+    if let Some(read) = key_file::read(platform, &key_path)? {
+        match key_file::unlock(&read, &encryption.ways) {
+            Ok(kept) => {
+                return Ok(UnlockedFile {
+                    file_key: kept.file_key().clone(),
+                });
+            }
+            Err(error) if key_file::replaceable(&error) => {
+                let message = key_file::replace(platform, &key_path, &error)?;
+                if let Some(logger) = platform.logger() {
+                    logger.send(LogLevel::Warn, name, "keyFileReplaced", |_| message);
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
     let unlocked = key_file::create(
         platform,

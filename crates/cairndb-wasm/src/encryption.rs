@@ -166,7 +166,7 @@ fn bytes(value: &JsValue, what: &str) -> Result<Vec<u8>, Error> {
 }
 
 /// A 32-byte key from a `Uint8Array`, copied straight into memory that is cleared after use.
-fn key32(value: &JsValue, what: &str) -> Result<Key, Error> {
+pub(crate) fn key32(value: &JsValue, what: &str) -> Result<Key, Error> {
     let array = value
         .dyn_ref::<Uint8Array>()
         .ok_or_else(|| invalid(format!("{what} must be a Uint8Array")))?;
@@ -175,7 +175,7 @@ fn key32(value: &JsValue, what: &str) -> Result<Key, Error> {
     }
     let mut bytes = Zeroizing::new([0u8; 32]);
     array.copy_to(bytes.as_mut_slice());
-    Ok(Key::from_bytes(*bytes))
+    Ok(Key::copy_from(&bytes))
 }
 
 /// `{ challenges: [challenge], newFile }` as JavaScript gets them.
@@ -267,17 +267,26 @@ pub fn unlock(key_file: &[u8], encryption: &JsValue) -> JsResult<u32> {
 
 /// Makes the key file of the database not made yet at `path` with the ways of `encryption`, and
 /// gives a number to open with, as [`unlock`] does. The database is then made with `pageSize`
-/// bytes a page, the key file's.
+/// bytes a page, the key file's; `name` is the database's, for the log. A key file there that
+/// none of the ways opens is kept aside and replaced, and `keyFileReplaced` goes to `log` (`{ level, recordData, notify }`), if given.
 ///
 /// # Errors
 ///
-/// As the facade's `create_key_file`: `invalidValue`, `databaseLocked` or `storage`.
+/// As the facade's `create_key_file`: `invalidValue`, `databaseLocked`, `storage`,
+/// `formatTooNew` or `unsupportedSuite`.
 #[wasm_bindgen(js_name = createKeyFile)]
-pub fn create(path: &str, encryption: &JsValue, page_size: u32) -> JsResult<u32> {
+pub fn create(
+    path: &str,
+    name: &str,
+    encryption: &JsValue,
+    page_size: u32,
+    log: &JsValue,
+) -> JsResult<u32> {
     let encryption = from_js(encryption).map_err(|e| js(&e))?;
-    let platform = WebPlatform::in_memory(None);
-    let made =
-        create_key_file(Path::new(path), &platform, &encryption, page_size).map_err(|e| js(&e))?;
+    let (_log, logger) = CallLog::start(log).map_err(|e| js(&e))?;
+    let platform = WebPlatform::in_memory(logger);
+    let made = create_key_file(Path::new(path), name, &platform, &encryption, page_size)
+        .map_err(|e| js(&e))?;
     Ok(keep(made))
 }
 

@@ -62,7 +62,7 @@ pub(super) fn prepare(db: &Database, fill: u8, content: &str) -> (ContentId, Att
         media_type: "image/png".to_owned(),
         size,
         hash: Sha256::digest(content.as_bytes()).into(),
-        key: AttachmentKey::new([fill; 32]),
+        key: AttachmentKey::copy_from(&[fill; 32]),
         address,
         length,
     };
@@ -427,7 +427,7 @@ fn made_up(n: u32) -> AttachmentManifest {
         media_type: "image/png".to_owned(),
         size: 1,
         hash: [1; 32],
-        key: AttachmentKey::new([2; 32]),
+        key: AttachmentKey::copy_from(&[2; 32]),
         address,
         length: stream_length(1, 4_096).unwrap(),
     }
@@ -763,7 +763,7 @@ fn only_the_attachment_found_tampered_is_named() {
         media_type: good.media_type.clone(),
         size: good.size,
         hash: [9; 32],
-        key: AttachmentKey::new(*good.key.as_bytes()),
+        key: AttachmentKey::copy_from(good.key.as_bytes()),
         address: good.address,
         length: good.length,
     };

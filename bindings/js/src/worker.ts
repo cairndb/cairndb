@@ -697,7 +697,13 @@ async function lead(): Promise<void> {
       // A database not made yet: its key file is made now, so that the other tabs can check
       // their `encryption` against it from the start.
       // biome-ignore lint/style/noNonNullAssertion: the encryption build has it
-      const made = wasm.createKeyFile!(DATABASE_FILE, unlocked, options.pageSize ?? 4096);
+      const made = wasm.createKeyFile!(
+        DATABASE_FILE,
+        options.name,
+        unlocked,
+        options.pageSize ?? 4096,
+        logTo(options.log),
+      );
       unlocked = { unlocked: made };
     }
   }

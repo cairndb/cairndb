@@ -178,7 +178,7 @@ impl AttachmentPreparer {
                     media_type: self.media_type,
                     size: self.size,
                     hash,
-                    key: core::AttachmentKey::new(*self.key.as_bytes()),
+                    key: core::AttachmentKey::copy_from(self.key.as_bytes()),
                     address,
                     length: self.sealer.stream_length(),
                 },

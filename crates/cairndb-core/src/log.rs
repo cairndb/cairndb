@@ -96,6 +96,28 @@ impl Logger {
     pub fn enabled(&self, level: LogLevel) -> bool {
         level <= self.level
     }
+
+    /// Sends an entry about `database` if the logger wants `level`, for a binding or facade
+    /// that does something with no database open. `message` gets whether record data may be
+    /// quoted, and is called only when the entry is sent.
+    pub fn send(
+        &self,
+        level: LogLevel,
+        database: &str,
+        event: &'static str,
+        message: impl FnOnce(bool) -> String,
+    ) {
+        if !self.enabled(level) {
+            return;
+        }
+        let message = message(self.record_data);
+        (self.callback)(&LogEntry {
+            level,
+            database,
+            event,
+            message: &message,
+        });
+    }
 }
 
 impl fmt::Debug for Logger {
@@ -129,23 +151,14 @@ pub(crate) fn log_to(
     event: &'static str,
     message: impl FnOnce(bool) -> String,
 ) {
-    let Some(logger) = platform.logger() else {
-        return;
-    };
-    if !logger.enabled(level) {
-        return;
+    if let Some(logger) = platform.logger() {
+        logger.send(level, database, event, message);
     }
-    let message = message(logger.record_data);
-    (logger.callback)(&LogEntry {
-        level,
-        database,
-        event,
-        message: &message,
-    });
 }
 
 /// An error for a log entry: its name, and its message only when record data may be quoted.
-pub(crate) fn describe_error(error: &crate::error::Error, record_data: bool) -> String {
+#[must_use]
+pub fn describe_error(error: &crate::error::Error, record_data: bool) -> String {
     if record_data {
         error.to_string()
     } else {

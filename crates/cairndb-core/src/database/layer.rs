@@ -48,6 +48,12 @@ pub trait FileLayer: Send {
     /// the database removes them after the database file.
     fn files(&self) -> Vec<PathBuf>;
 
+    /// Whether the layer encrypts everything it writes, the database file and its WAL, so that
+    /// the database is not plain on disk ([`Database::plain_on_disk`]).
+    ///
+    /// [`Database::plain_on_disk`]: super::Database::plain_on_disk
+    fn encrypts(&self) -> bool;
+
     /// The log entries the layer has for the app since it was last asked, each an event name
     /// and a message (`spec/data-model.md` section 13). The core logs them at level `warn`
     /// once the database is open.

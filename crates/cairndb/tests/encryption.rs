@@ -820,7 +820,7 @@ fn a_key_file_made_ahead_of_the_database_opens_it_and_is_not_made_twice() {
     let dir = TempDir::new("made-ahead");
     let log = new_log();
     let path = dir.file("a.db");
-    let made = create_key_file(&path, &platform(&dir, &log), &app_key(1), 4096).unwrap();
+    let made = create_key_file(&path, "a", &platform(&dir, &log), &app_key(1), 4096).unwrap();
     // The key file is there before the database, and has a place for the key it was made with.
     let key_file = std::fs::read(dir.file("a.db-key")).unwrap();
     assert!(key_file_has_key_slot(&key_file, b"main").unwrap());
@@ -833,11 +833,11 @@ fn a_key_file_made_ahead_of_the_database_opens_it_and_is_not_made_twice() {
         .unwrap()
         .close()
         .unwrap();
-    let e = create_key_file(&path, &platform(&dir, &log), &app_key(2), 4096).unwrap_err();
+    let e = create_key_file(&path, "a", &platform(&dir, &log), &app_key(2), 4096).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
     // A file key unlocked ahead never makes a key file in place of one gone meanwhile.
     let other = dir.file("b.db");
-    let made = create_key_file(&other, &platform(&dir, &log), &app_key(1), 4096).unwrap();
+    let made = create_key_file(&other, "a", &platform(&dir, &log), &app_key(1), 4096).unwrap();
     std::fs::remove_file(dir.file("b.db-key")).unwrap();
     let only = Encryption::new(made.unlock()).only_existing_key_file();
     let e = open(&dir, "b.db", Some(only), &log).unwrap_err();
@@ -850,11 +850,11 @@ fn a_key_file_made_ahead_is_kept_when_the_ways_open_it_and_a_lone_wal_is_refused
     let dir = TempDir::new("made-ahead-kept");
     let log = new_log();
     let path = dir.file("a.db");
-    let first = create_key_file(&path, &platform(&dir, &log), &app_key(1), 4096).unwrap();
+    let first = create_key_file(&path, "a", &platform(&dir, &log), &app_key(1), 4096).unwrap();
     let bytes = std::fs::read(dir.file("a.db-key")).unwrap();
     // Another tab that takes the files with ways that open it keeps it: the first tab's file key
     // still opens the database.
-    create_key_file(&path, &platform(&dir, &log), &app_key(1), 4096).unwrap();
+    create_key_file(&path, "a", &platform(&dir, &log), &app_key(1), 4096).unwrap();
     assert_eq!(std::fs::read(dir.file("a.db-key")).unwrap(), bytes);
     let only = Encryption::new(first.unlock()).only_existing_key_file();
     open(&dir, "a.db", Some(only), &log)
@@ -864,13 +864,13 @@ fn a_key_file_made_ahead_is_kept_when_the_ways_open_it_and_a_lone_wal_is_refused
     // An empty main file beside a WAL that holds writes is no CairnDB database: it is refused
     // and left as it is, ahead of the open and by the open, with the right key or a wrong one.
     let other = dir.file("b.db");
-    create_key_file(&other, &platform(&dir, &log), &app_key(1), 4096).unwrap();
+    create_key_file(&other, "a", &platform(&dir, &log), &app_key(1), 4096).unwrap();
     let key_file = std::fs::read(dir.file("b.db-key")).unwrap();
     std::fs::write(dir.file("b.db"), b"").unwrap();
     std::fs::write(dir.file("b.db-wal"), [1u8; 64]).unwrap();
     let e = key_file_for_open(&other, &platform(&dir, &log)).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
-    let e = create_key_file(&other, &platform(&dir, &log), &app_key(2), 4096).unwrap_err();
+    let e = create_key_file(&other, "a", &platform(&dir, &log), &app_key(2), 4096).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
     for byte in [1, 2] {
         let e = open(&dir, "b.db", Some(app_key(byte)), &log).unwrap_err();
@@ -879,6 +879,76 @@ fn a_key_file_made_ahead_is_kept_when_the_ways_open_it_and_a_lone_wal_is_refused
     assert_eq!(std::fs::read(dir.file("b.db")).unwrap(), b"");
     assert_eq!(std::fs::read(dir.file("b.db-wal")).unwrap(), [1u8; 64]);
     assert_eq!(std::fs::read(dir.file("b.db-key")).unwrap(), key_file);
+}
+
+#[test]
+fn a_key_file_made_ahead_that_does_not_unlock_is_kept_aside_and_a_damaged_one_is_left() {
+    let dir = TempDir::new("made-ahead-replaced");
+    let log = new_log();
+    let path = dir.file("a.db");
+    create_key_file(&path, "a", &platform(&dir, &log), &app_key(1), 4096).unwrap();
+    let first = std::fs::read(dir.file("a.db-key")).unwrap();
+    // Another tab whose ways do not open it, with still no database: the key file is kept aside
+    // under a new name, never overwritten, and this is logged.
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&names);
+    let naming = SystemPlatform::new(dir.file("device"))
+        .unwrap()
+        .with_logger(Logger::new(LogLevel::Warn, move |entry| {
+            seen.lock().unwrap().push(entry.database.to_owned());
+        }));
+    create_key_file(&dir.file("n.db"), "n", &naming, &app_key(1), 4096).unwrap();
+    create_key_file(&dir.file("n.db"), "n", &naming, &app_key(2), 4096).unwrap();
+    // Logged under the database's name, as the open logs it.
+    assert_eq!(*names.lock().unwrap(), ["n"]);
+    let e = create_key_file(&dir.file("n.db"), "n.db", &naming, &app_key(2), 4096).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
+    let made = create_key_file(&path, "a", &platform(&dir, &log), &app_key(2), 4096).unwrap();
+    assert_eq!(events(&log), ["keyFileReplaced"]);
+    assert!(log.lock().unwrap()[0].contains("a.db-key.replaced-1"));
+    assert_eq!(
+        std::fs::read(dir.file("a.db-key.replaced-1")).unwrap(),
+        first
+    );
+    assert_ne!(std::fs::read(dir.file("a.db-key")).unwrap(), first);
+    log.lock().unwrap().clear();
+    // The new key file opens the database it is made for; the old one, put back, opens with the
+    // first way.
+    let only = Encryption::new(made.unlock()).only_existing_key_file();
+    open(&dir, "a.db", Some(only), &log)
+        .unwrap()
+        .close()
+        .unwrap();
+    std::fs::rename(dir.file("a.db-key.replaced-1"), dir.file("b.db-key")).unwrap();
+    create_key_file(
+        &dir.file("b.db"),
+        "a",
+        &platform(&dir, &log),
+        &app_key(1),
+        4096,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(dir.file("b.db-key")).unwrap(), first);
+    assert_eq!(events(&log), Vec::<String>::new());
+    // A key file that cannot be read fails with its error, and stays as it is, with no copy.
+    std::fs::write(dir.file("c.db-key"), b"not a key file").unwrap();
+    for byte in [1, 2] {
+        let e = create_key_file(
+            &dir.file("c.db"),
+            "a",
+            &platform(&dir, &log),
+            &app_key(byte),
+            4096,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Storage, "{e}");
+    }
+    assert_eq!(
+        std::fs::read(dir.file("c.db-key")).unwrap(),
+        b"not a key file"
+    );
+    assert!(!dir.file("c.db-key.replaced-1").exists());
+    assert_eq!(events(&log), Vec::<String>::new());
 }
 
 /// The workload of the core's tests, in brief, on an encrypted database: inserts, updates,
@@ -1227,7 +1297,7 @@ fn key_material_never_comes_from_the_platform_random_source() {
         // The key file is made as an open makes it. A database cannot open on zeros itself: its
         // device id would be its local id.
         let encryption = || Encryption::new(Unlock::passphrase(passphrase));
-        create_key_file(&dir.file(name), &*zeros(), &encryption(), 4096).unwrap();
+        create_key_file(&dir.file(name), "a", &*zeros(), &encryption(), 4096).unwrap();
         let key_path = dir.file(&format!("{name}-key"));
         let key_file = std::fs::read(&key_path).unwrap();
         let mut db = open(&dir, name, Some(encryption()), &log).unwrap();
@@ -1259,7 +1329,7 @@ fn key_material_never_comes_from_the_platform_random_source() {
     let store = Arc::new(MemoryStore::default());
     for name in ["d.db", "e.db"] {
         let way = Unlock::key_store(name, Arc::clone(&store) as Arc<dyn KeyStore>);
-        create_key_file(&dir.file(name), &*zeros(), &Encryption::new(way), 4096).unwrap();
+        create_key_file(&dir.file(name), "a", &*zeros(), &Encryption::new(way), 4096).unwrap();
     }
     let made: Vec<[u8; 32]> = store.0.lock().unwrap().values().copied().collect();
     assert_eq!(made.len(), 2);

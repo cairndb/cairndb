@@ -62,7 +62,7 @@ pub use error::{Error, ErrorKind, Result};
 pub use export::{EXPORT_FORMAT, ExportOptions};
 pub use import::{DEFAULT_MAX_LINE_BYTES, ImportOptions, ImportReport, MAX_LINE_LIMIT, OnExisting};
 pub use live::{LiveChange, LiveEvent, LiveQuery, LiveResult, LiveUpdate};
-pub use log::{LogCallback, LogEntry, LogLevel, Logger};
+pub use log::{LogCallback, LogEntry, LogLevel, Logger, describe_error};
 pub use merge::WriteId;
 pub use merge::conflicts::{Conflicts, DeleteConflict, Deletion, FieldConflict};
 pub use merge::custom::{CustomInput, RuleFailure, RuleFunction, Rules, Version};

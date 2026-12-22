@@ -336,6 +336,37 @@ pub(super) fn keep_aside(platform: &dyn Platform, key_path: &Path) -> Result<std
     ))
 }
 
+/// Whether a key file with no database beside it that failed to unlock with `error` is replaced
+/// (section 5.7): only when none of the ways unlocks it (`wrongKey` or `keyUnavailable`). One
+/// that cannot be read, or is damaged, is left as it is and fails with its error.
+pub(super) fn replaceable(error: &Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::WrongKey | ErrorKind::KeyUnavailable
+    )
+}
+
+/// Keeps aside, under a new name, a key file with no database beside it that did not unlock
+/// with `error` ([`keep_aside`]), so that a new one can be made, and gives the message to log
+/// as `keyFileReplaced` (section 5.7). The caller takes the message before it makes the new key
+/// file: `create_key_file` logs it at once, so the rename is logged even when that fails; the
+/// open logs it once the database is open.
+///
+/// # Errors
+///
+/// As [`keep_aside`].
+pub(super) fn replace(platform: &dyn Platform, key_path: &Path, error: &Error) -> Result<String> {
+    let aside = keep_aside(platform, key_path)?;
+    let aside = aside
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    Ok(format!(
+        "a key file with no database beside it did not unlock ({}): it was kept aside as \
+         {aside}, and a new one made",
+        error.kind().name()
+    ))
+}
+
 /// The WAL file beside the database file at `path`.
 pub(super) fn wal_path(path: &Path) -> std::path::PathBuf {
     let mut name = path.as_os_str().to_owned();

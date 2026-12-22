@@ -44,7 +44,7 @@ pub use cairndb_core::{
     LiveQuery, LiveResult, LiveUpdate, Location, LogCallback, LogEntry, LogLevel, Logger,
     MAX_LINE_LIMIT, OnExisting, Platform, QuarantineReport, Query, QueryOptions, Read, Record,
     Result, RuleFailure, RuleFunction, Rules, Schema, SetAsideReport, SlowQuery, SlowQueryHandler,
-    Transaction, Value, Version, WriteId,
+    Transaction, Value, Version, WriteId, describe_error,
 };
 pub use cairndb_core::{
     MigrationFailure, MigrationFunction, MigrationProgress, Migrations, OpenOptions,

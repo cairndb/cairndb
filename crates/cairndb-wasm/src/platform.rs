@@ -24,6 +24,8 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use cairndb::{DeviceId, Error, ErrorKind, Logger, Platform, Result, TestPlatform};
+#[cfg(feature = "encryption")]
+use cairndb::{LogLevel, describe_error};
 use rusqlite::{Connection, OptionalExtension, params};
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -63,6 +65,10 @@ enum Store {
 pub(crate) struct WebPlatform {
     store: Mutex<Store>,
     logger: Option<Logger>,
+    /// The name of the database the record serves, for its log entries
+    /// (the encryption build's).
+    #[cfg_attr(not(feature = "encryption"), allow(dead_code))]
+    database: String,
     /// The forwarded request the running transaction belongs to, and its result as JSON. It is
     /// recorded with the write number, just before the transaction commits.
     pending: Mutex<Option<(String, String)>>,
@@ -108,13 +114,14 @@ impl WebPlatform {
                 keys: HashMap::new(),
             }),
             logger,
+            database: String::new(),
             pending: Mutex::new(None),
         }
     }
 
     /// A platform whose record is the SQLite database at `path`, created if missing. The path is
     /// absolute (the package resolves it), so SQLite never reads it as a `file:` URI.
-    pub fn in_file(path: &Path, logger: Option<Logger>) -> Result<Self> {
+    pub fn in_file(path: &Path, database: &str, logger: Option<Logger>) -> Result<Self> {
         let conn = Connection::open(path).map_err(|e| sqlite(&e))?;
         conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))
             .map_err(|e| sqlite(&e))?;
@@ -123,6 +130,10 @@ impl WebPlatform {
         // On the disk before the database's commit, whatever its `durability`
         // (`spec/storage.md` section 4.5).
         conn.execute_batch("PRAGMA synchronous = FULL")
+            .map_err(|e| sqlite(&e))?;
+        // A device key's seed the sync key store replaces (sealed in place of plain) or forgets
+        // is overwritten with zeros, not left in a free page (`set_key`).
+        conn.execute_batch("PRAGMA secure_delete = ON")
             .map_err(|e| sqlite(&e))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS write_numbers (
@@ -137,6 +148,7 @@ impl WebPlatform {
         Ok(Self {
             store: Mutex::new(Store::File(conn)),
             logger,
+            database: database.to_owned(),
             pending: Mutex::new(None),
         })
     }
@@ -158,7 +170,12 @@ impl WebPlatform {
     }
 
     /// Keeps `value` under `identifier` for the sync key store, or forgets it (`None`). On the
-    /// disk when it returns: the record database is written with `synchronous = FULL`.
+    /// disk when it returns: the record database is written with `synchronous = FULL`. The value
+    /// it replaces or forgets leaves no copy in the record's files: its page is rewritten with
+    /// zeros where it was (`secure_delete`), and the WAL, which still holds the old page, is
+    /// copied into the database file and cut to nothing. If that checkpoint fails, the write
+    /// stands, `keyCheckpointFailed` is logged, and the old copy stays in the WAL until the
+    /// next checkpoint or the close.
     #[cfg(feature = "encryption")]
     pub fn set_key(&self, identifier: &[u8], value: Option<&[u8]>) -> Result<()> {
         match (&mut *lock(&self.store), value) {
@@ -170,18 +187,51 @@ impl WebPlatform {
                 keys.remove(identifier);
                 Ok(())
             }
-            (Store::File(conn), Some(value)) => conn
-                .execute(
-                    "INSERT INTO sync_keys (identifier, value) VALUES (?1, ?2)
-                     ON CONFLICT (identifier) DO UPDATE SET value = excluded.value",
-                    params![identifier, value],
-                )
-                .map(|_| ())
-                .map_err(|e| sqlite(&e)),
-            (Store::File(conn), None) => conn
-                .execute("DELETE FROM sync_keys WHERE identifier = ?1", [identifier])
-                .map(|_| ())
-                .map_err(|e| sqlite(&e)),
+            (Store::File(conn), value) => {
+                match value {
+                    Some(value) => conn.execute(
+                        "INSERT INTO sync_keys (identifier, value) VALUES (?1, ?2)
+                         ON CONFLICT (identifier) DO UPDATE SET value = excluded.value",
+                        params![identifier, value],
+                    ),
+                    None => {
+                        conn.execute("DELETE FROM sync_keys WHERE identifier = ?1", [identifier])
+                    }
+                }
+                .map_err(|e| sqlite(&e))?;
+                // The only connection to the record (`locking_mode = EXCLUSIVE`), so no reader
+                // holds the WAL back. The value is stored already: a checkpoint that fails, or
+                // is busy (its first column is 1) and did not cut the WAL, does not fail the
+                // write; it is logged.
+                let checkpoint = conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(|e| sqlite(&e));
+                let reason = match checkpoint {
+                    Ok(0) => return Ok(()),
+                    Ok(_) => None,
+                    Err(error) => Some(error),
+                };
+                if let Some(logger) = &self.logger {
+                    logger.send(
+                        LogLevel::Warn,
+                        &self.database,
+                        "keyCheckpointFailed",
+                        |data| {
+                            let why = reason.map_or_else(
+                                || "busy".to_owned(),
+                                |error| describe_error(&error, data),
+                            );
+                            format!(
+                                "a replaced or forgotten device key may stay in the write-number \
+                             record's WAL until its next checkpoint ({why})"
+                            )
+                        },
+                    );
+                }
+                Ok(())
+            }
         }
     }
 

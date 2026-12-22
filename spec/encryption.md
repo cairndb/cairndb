@@ -334,7 +334,7 @@ Encryption at rest does not detect an older copy of a page, of the WAL or of the
 
 ## 6. The recovery root and the identity
 
-The **recovery root** is 32 random bytes, made when a person first turns on sync, and returned once to the app as bytes. CairnDB does not show or store it unless the app turns on keeping it (section 11); the app decides whether and how to present it (as words, a QR code, a file, or not at all).
+The **recovery root** is 32 random bytes, made when a person first turns on sync, and returned once to the app as bytes. CairnDB never shows or stores it; the app decides whether to keep it, and whether and how to present it (as words, a QR code, a file, or not at all). An option for CairnDB to keep it (`keepRecoveryRoot`, section 11) is planned, not offered yet.
 
 With the option of 12 words, the root is 16 random bytes, and the 32-byte root used everywhere below is `derive(16-byte root, "root-from-16", "")`.
 
@@ -472,7 +472,7 @@ Vectors: `attachment-001` (100 bytes, one chunk), `attachment-002` (150,000 byte
 
 ## 11. Options
 
-CairnDB is a library: it returns keys, words, codes and lists, and the app decides what to show, when and how. Every choice below is an option of the database or of sync, with a default ([ADR 0011 section 9](../decisions/0011-encryption.md#9-options-for-the-app)). The names are API-neutral; each binding spells them in its language's style.
+CairnDB is a library: it returns keys, words, codes and lists, and the app decides what to show, when and how. Every choice below is an option of the database or of sync, with a default, except `keepRecoveryRoot`, which is not offered yet (section 13) ([ADR 0011 section 9](../decisions/0011-encryption.md#9-options-for-the-app)). The names are API-neutral; each binding spells them in its language's style.
 
 | Option | Values | Default | Section |
 |---|---|---|---|
@@ -480,7 +480,7 @@ CairnDB is a library: it returns keys, words, codes and lists, and the app decid
 | `unlock` | one or more of `platform` (the platform's key store; on the web the non-extractable WebCrypto key), `passphrase`, `passkey`, `appKey` (a wrapping key the app gives); each is a key slot. Separately, an app MAY open a database by giving the file key itself, with no slot. Opening tries them in the order the app gives them (5.2). | `platform` | 5.1 |
 | `passphraseCost` | Argon2id memory, passes and lanes for new passphrase slots, within 64 MiB to 1 GiB, 3 to 64 passes and 1 to 16 lanes; outside them, opening fails with `invalidValue` | 64 MiB, 3 passes, 1 lane | 5.1 |
 | `recoveryWords` | `24` (32-byte root) or `12` (16-byte root) | `24` | 6 |
-| `keepRecoveryRoot` | `true`, `false` | `false` | 6 |
+| `keepRecoveryRoot` (not offered yet) | `true`, `false` | `false` | 6 |
 | `paddingMinimum` | a power of two from 4,096 to 1,048,576 bytes | 4,096 | 4.4 |
 
 Helpers, which decide nothing about presentation: the recovery root as bytes when it is made; root to words and words to root (6.1); the fingerprint of the identity and of each device (4.3).
@@ -505,6 +505,7 @@ A key file in a newer version than this CairnDB knows is `formatTooNew` (5.2). A
 
 - **The wire format, the device list, reports, snapshots and pairing** are in [sync.md](sync.md): how sealed batches, grants and reports are framed and exchanged, how the relay authenticates devices, the entries of the device list and how concurrent entries merge, a reset by the identity after a theft, and the pairing codes, with their commitment and comparison code ([ADR 0011 decision 4.5](../decisions/0011-encryption.md#4-keys)).
 - **Backups** made by CairnDB, under the `backup-key` label, come with backups (phase 2).
+- **`keepRecoveryRoot`** (section 11) is not offered yet: CairnDB never keeps the recovery root, and an app that wants it again later keeps it itself ([ADR 0011, amendment of 2026-12-22](../decisions/0011-encryption.md#2026-12-22-cairndb-does-not-keep-the-recovery-root-yet)).
 
 ## 14. Test vectors
 

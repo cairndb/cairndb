@@ -438,27 +438,9 @@ impl Encryption {
         match key_file::unlock(&read, &self.ways) {
             // With no database beside it, the key file is a creation that did not finish, or
             // one a database was moved away from: kept aside, so the moved one still opens.
-            Err(error)
-                if no_database
-                    && matches!(
-                        error.kind(),
-                        ErrorKind::WrongKey | ErrorKind::KeyUnavailable
-                    ) =>
-            {
-                let aside = key_file::keep_aside(platform, key_path)?;
-                let aside = aside
-                    .file_name()
-                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-                // Logged before the new key file is made, so the rename is logged even when
-                // that fails.
-                self.log.push((
-                    "keyFileReplaced",
-                    format!(
-                        "a key file with no database beside it did not unlock ({}): it was kept \
-                         aside as {aside}, and a new one made",
-                        error.kind().name()
-                    ),
-                ));
+            Err(error) if no_database && key_file::replaceable(&error) => {
+                let message = key_file::replace(platform, key_path, &error)?;
+                self.log.push(("keyFileReplaced", message));
                 create()
             }
             result => result,
@@ -549,6 +531,10 @@ impl FileLayer for Encryption {
         // The key file. The lock file stays: another connection may hold or be about to lock
         // it, and a new file at its name would let two lockers each hold a lock.
         self.open.iter().map(|open| open.key_path.clone()).collect()
+    }
+
+    fn encrypts(&self) -> bool {
+        true
     }
 
     fn take_log(&mut self) -> Vec<(&'static str, String)> {

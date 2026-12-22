@@ -215,7 +215,7 @@ impl AttachmentChunks {
                 return Err(unavailable("notFound"));
             }
         }
-        let key = Key::from_bytes(*manifest.key.as_bytes());
+        let key = Key::copy_from(manifest.key.as_bytes());
         let opener = StreamOpener::new(
             &key,
             &header[..STREAM_HEADER_LENGTH],

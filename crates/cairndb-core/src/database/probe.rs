@@ -168,8 +168,8 @@ fn has_journal(path: &Path, platform: &dyn Platform) -> Result<bool> {
 /// Whether the first page of the file at `path` holds the name `cairn_meta`, as the page 1 a
 /// CairnDB create writes does: as a leaf of the list of tables (pages of 8,192 bytes or more),
 /// or, when the list takes more pages, in the bytes page 1 held before it split, which SQLite
-/// leaves in place unless `secure_delete` is on (CairnDB never turns it on). `false` if the
-/// platform cannot read it, which refuses the file.
+/// leaves in place unless `secure_delete` is on (CairnDB never turns it on for a database
+/// file). `false` if the platform cannot read it, which refuses the file.
 fn first_page_names_cairn_meta(path: &Path, platform: &dyn Platform) -> Result<bool> {
     let bytes = match platform.read_file(path, 65_536) {
         Err(e) if e.kind() == ErrorKind::NotSupported => return Ok(false),

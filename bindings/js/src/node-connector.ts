@@ -339,6 +339,12 @@ export async function openHere(
   }
   let encryption: EncryptionWire | undefined;
   let connection: Connection;
+  // This open's own copy of `deviceKeysKey`, wiped when the database closes or the open fails.
+  // The object `sync()` gave the app keeps its copy, so the same options open the database again.
+  const syncWire = options.sync && {
+    ...options.sync,
+    keyWrap: options.sync.keyWrap && new Uint8Array(options.sync.keyWrap),
+  };
   const stopIfGivenUp = async () => {
     // Lets a give-up message from the app's thread arrive first.
     if (hooks.givenUp) await new Promise((resolve) => setImmediate(resolve));
@@ -389,7 +395,7 @@ export async function openHere(
             pageSize: options.pageSize,
             log: options.log,
             encryption,
-            sync: syncConfig(module, options.sync),
+            sync: syncConfig(module, syncWire),
           },
           emit,
           () => {
@@ -408,12 +414,14 @@ export async function openHere(
         },
         release() {
           forget(module, encryption);
+          syncWire?.keyWrap?.fill(0);
           lock?.release();
         },
       },
     );
   } catch (error) {
     forget(module, encryption);
+    syncWire?.keyWrap?.fill(0);
     lock?.release();
     throw error;
   }

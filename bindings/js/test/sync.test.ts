@@ -3,7 +3,9 @@
  * localhost (`relay.ts`), and the option checks.
  */
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, test } from "node:test";
 import { encryption } from "../src/encryption-node.ts";
 import { createDatabase, InvalidValueError } from "../src/node.ts";
@@ -260,5 +262,59 @@ describe("two devices through the relay program", { skip: noRelay }, () => {
     } finally {
       await again.close();
     }
+  });
+
+  test("device keys sealed after they were kept unsealed leave no unsealed copy", async () => {
+    const dir = tempDir();
+    const devices = join(dir, "devices");
+    const options = {
+      name: "notes",
+      path: join(dir, "a.cairndb"),
+      deviceFolder: devices,
+      collections: notes,
+      encryption: false as const,
+      sync: sync({ relay: origin, start: false, deviceKeysKey: false }),
+    };
+    const first = await createDatabase(options);
+    await first.sync.create();
+    await first.close();
+    // The seeds as kept unsealed: a first byte 0, then the 32 bytes.
+    const records = () => readdirSync(devices).filter((name) => name.endsWith(".sqlite"));
+    const seeds: Uint8Array[] = [];
+    for (const name of records()) {
+      const record = new DatabaseSync(join(devices, name), { readOnly: true });
+      try {
+        for (const row of record.prepare("SELECT value FROM sync_keys").all()) {
+          const value = row.value as Uint8Array;
+          if (value[0] === 0) seeds.push(value.subarray(1));
+        }
+      } finally {
+        record.close();
+      }
+    }
+    assert.ok(seeds.length > 0);
+
+    // Opened with a key, the device keys are sealed in place, and none is left in the files.
+    const deviceKeysKey = new Uint8Array(32).fill(9);
+    const sealed = await createDatabase({
+      ...options,
+      sync: sync({ relay: origin, start: false, deviceKeysKey }),
+    });
+    // Checked while the record is still open, before its close checkpoints the WAL, and after.
+    const noSeedLeft = () => {
+      for (const name of readdirSync(devices)) {
+        const bytes = readFileSync(join(devices, name));
+        for (const seed of seeds) {
+          assert.equal(bytes.indexOf(seed), -1, `a seed is left in ${name}`);
+        }
+      }
+    };
+    try {
+      await sealed.sync.fingerprint();
+      noSeedLeft();
+    } finally {
+      await sealed.close();
+    }
+    noSeedLeft();
   });
 });

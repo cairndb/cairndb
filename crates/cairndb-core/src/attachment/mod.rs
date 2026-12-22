@@ -130,7 +130,7 @@ impl AttachmentManifest {
             media_type: media_type.clone(),
             size: *size,
             hash: hash.as_slice().try_into().ok()?,
-            key: AttachmentKey::new(key.as_slice().try_into().ok()?),
+            key: AttachmentKey::copy_from(key.as_slice().try_into().ok()?),
             address: address.as_slice().try_into().ok()?,
             length: *length,
         };
@@ -172,10 +172,13 @@ impl AttachmentManifest {
 pub struct AttachmentKey(Zeroizing<[u8; 32]>);
 
 impl AttachmentKey {
-    /// A key of these bytes.
+    /// A key with a copy of these bytes, made in place in memory that is wiped, with no
+    /// separate array of them left behind on the way (moving the key may still copy it).
     #[must_use]
-    pub fn new(bytes: [u8; 32]) -> Self {
-        Self(Zeroizing::new(bytes))
+    pub fn copy_from(bytes: &[u8; 32]) -> Self {
+        let mut key = Self(Zeroizing::new([0; 32]));
+        key.0.copy_from_slice(bytes);
+        key
     }
 
     /// Its bytes.

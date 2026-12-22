@@ -81,7 +81,7 @@ impl Contents {
             media_type: media_type.to_owned(),
             size,
             hash,
-            key: AttachmentKey::new(key),
+            key: AttachmentKey::copy_from(&key),
             address,
             length: stream_length(size, 4_096).expect("a length"),
         }
@@ -425,7 +425,7 @@ fn encoding_contents(id: &str, vector: &JsonValue) -> BTreeMap<String, Attachmen
                 media_type: String::new(),
                 size,
                 hash: Sha256::digest(&content).into(),
-                key: AttachmentKey::new(to32("attachmentKey")),
+                key: AttachmentKey::copy_from(&to32("attachmentKey")),
                 address: to32("address"),
                 length: stream_length(size, 4_096).expect("a length"),
             },
@@ -451,7 +451,7 @@ fn encoding_vector(vector: &JsonValue) {
             media_type: media_type.to_owned(),
             size: m.size,
             hash: m.hash,
-            key: AttachmentKey::new(*m.key.as_bytes()),
+            key: AttachmentKey::copy_from(m.key.as_bytes()),
             address: m.address,
             length: m.length,
         }

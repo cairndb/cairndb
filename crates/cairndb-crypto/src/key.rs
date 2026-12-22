@@ -18,6 +18,15 @@ impl Key {
         Self(bytes)
     }
 
+    /// A key with a copy of these bytes, made in place, with no separate array of them left
+    /// behind (moving the key may still copy it, as the crate's README says).
+    #[must_use]
+    pub fn copy_from(bytes: &[u8; KEY_LENGTH]) -> Self {
+        let mut key = Self([0; KEY_LENGTH]);
+        key.0.copy_from_slice(bytes);
+        key
+    }
+
     /// The key's bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; KEY_LENGTH] {

@@ -25,13 +25,12 @@ pub(super) fn key_store(
     let wrap = match optional_bytes(&get(config, "keyWrap"), "keyWrap")? {
         None => given,
         Some(bytes) => {
-            let mut bytes = zeroize::Zeroizing::new(bytes);
-            let array: [u8; 32] = bytes
+            let bytes = zeroize::Zeroizing::new(bytes);
+            let array: &[u8; 32] = bytes
                 .as_slice()
                 .try_into()
                 .map_err(|_| invalid("`keyWrap` must be 32 bytes"))?;
-            zeroize::Zeroize::zeroize(&mut *bytes);
-            Some(Key::from_bytes(array))
+            Some(Key::copy_from(array))
         }
     };
     let backing = match &db.platform {
@@ -103,8 +102,8 @@ impl KeyStore for RecordKeyStore {
         let value = zeroize::Zeroizing::new(value);
         match (value.split_first(), &self.wrap) {
             (Some((&PLAIN, seed)), wrap) => {
-                let array: [u8; 32] = seed.try_into().map_err(|_| damaged())?;
-                let key = Key::from_bytes(array);
+                let array: &[u8; 32] = seed.try_into().map_err(|_| damaged())?;
+                let key = Key::copy_from(array);
                 // Kept unsealed before the app gave a key: sealed from now on.
                 if wrap.is_some() {
                     self.put(identifier, &key)?;

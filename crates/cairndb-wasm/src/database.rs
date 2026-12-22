@@ -332,7 +332,7 @@ impl WasmDatabase {
             )
         } else {
             let platform = Arc::new(match &record_path {
-                Some(p) => WebPlatform::in_file(Path::new(p), logger)?,
+                Some(p) => WebPlatform::in_file(Path::new(p), &name, logger)?,
                 None => WebPlatform::in_memory(logger),
             });
             (
@@ -539,7 +539,8 @@ pub fn delete_database_file(
 ) -> JsResult<()> {
     let (_log, logger) = CallLog::start(log).map_err(|e| js(&e))?;
     let platform = match &record_path {
-        Some(record) => WebPlatform::in_file(Path::new(record), logger).map_err(|e| js(&e))?,
+        // Only deleted: it writes no device key, so it logs nothing under a database name.
+        Some(record) => WebPlatform::in_file(Path::new(record), "", logger).map_err(|e| js(&e))?,
         None => WebPlatform::in_memory(logger),
     };
     Database::delete_database_file(Path::new(path), &platform).map_err(|e| js(&e))
