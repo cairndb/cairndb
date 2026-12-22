@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::merge::record_log::{Prefix, RecordLog};
+use crate::sort::sort;
 
 /// Some of a record's writes, made ready to find which of those up to a point no other of them
 /// saw.
@@ -36,7 +37,7 @@ impl Rounds {
         // A transaction's writes share its vector: it is read once.
         let mut read: HashSet<i64> = HashSet::new();
         for (&dev, writes) in &mut by_device {
-            writes.sort_unstable();
+            sort(writes);
             for &(number, w) in writes.iter() {
                 if !read.insert(log.writes[w].txn) {
                     continue;

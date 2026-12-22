@@ -19,6 +19,7 @@ use crate::migrate::translate::{ChangeBytes, change_bytes};
 use crate::platform::DeviceId;
 use crate::schema::chain::FieldId;
 use crate::schema::{FieldDef, FieldType};
+use crate::sort::sort_by_key;
 use crate::storage::derived::role;
 use crate::storage::{kind, op};
 use crate::value::Value;
@@ -245,7 +246,7 @@ impl Database {
         for (path, conflict) in &mut fields {
             let keys = order.remove(path).unwrap_or_default();
             let mut paired: Vec<_> = keys.into_iter().zip(conflict.versions.drain(..)).collect();
-            paired.sort_by_key(|a| a.0);
+            sort_by_key(&mut paired, |a| a.0);
             conflict.versions = paired.into_iter().map(|(_, v)| v).collect();
             conflict.provisional = conflict
                 .versions
@@ -271,7 +272,7 @@ impl Database {
             .into_iter()
             .map(|(dev, number)| write_info(&self.conn, dev, number))
             .collect::<Result<Vec<_>>>()?;
-        infos.sort_by_key(|i| (i.wall, i.count, i.device, i.number));
+        sort_by_key(&mut infos, |i| (i.wall, i.count, i.device, i.number));
         Ok((!infos.is_empty()).then(|| DeleteConflict {
             deletes: infos
                 .iter()

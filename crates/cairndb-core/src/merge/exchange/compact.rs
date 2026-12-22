@@ -23,6 +23,7 @@ use crate::merge::quarantine::may_be_quarantined;
 use crate::merge::record_log::{LogWrite, RecordLog, device_numbers};
 use crate::platform::DeviceId;
 use crate::schema::chain::{CollectionId, FieldId};
+use crate::sort::sort;
 use crate::storage::{kind, op};
 
 /// What [`Database::compact_to`] removed.
@@ -145,7 +146,7 @@ impl Database {
         let mut removed: HashMap<RecordKey, HashSet<(i64, i64)>> = HashMap::new();
         let mut dirty: Vec<RecordKey> = by_record.keys().cloned().collect();
         loop {
-            dirty.sort();
+            sort(&mut dirty);
             dirty.dedup();
             for record in dirty.drain(..) {
                 let going = self.removable_in_record(&record, &candidates, &eligible)?;

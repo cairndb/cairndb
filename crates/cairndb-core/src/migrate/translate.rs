@@ -48,6 +48,7 @@ use crate::migrate::steps::Step;
 use crate::migrate::{MigrationFailure, run, stand_in};
 use crate::schema::chain::{CollectionId, FieldId};
 use crate::schema::{CollectionDef, FieldDef};
+use crate::sort::sort;
 use crate::storage::derived::{Derived, FailureRow, MigratedChange, MigratedRow};
 use crate::storage::{kind, op};
 use crate::value::Value;
@@ -1227,9 +1228,9 @@ pub(crate) fn compute_at(
             .failure_messages
             .insert((write.dev, write.number, failed, step), message);
     }
-    derived.migrated.sort_unstable();
-    derived.migrated_changes.sort();
-    derived.failures.sort_unstable();
+    sort(&mut derived.migrated);
+    sort(&mut derived.migrated_changes);
+    sort(&mut derived.failures);
     Ok(derived)
 }
 
@@ -1464,7 +1465,7 @@ pub(crate) fn held_rows(
             ))
         })?
         .collect::<rusqlite::Result<Vec<MigratedChange>>>()?;
-    changes.sort();
+    sort(&mut changes);
     let failures = db
         .conn
         .prepare_cached(

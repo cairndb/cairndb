@@ -22,6 +22,7 @@ use crate::database::{Database, Durability, set_meta};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::merge::clock::{self, WallCache};
 use crate::schema::chain::CollectionId;
+use crate::sort::{sort, sort_by_key};
 use crate::storage::{derived, kind};
 
 /// The records a taken-in entry touched.
@@ -262,7 +263,7 @@ impl Database {
                     .push(index);
             }
         }
-        first_ready.sort_unstable();
+        sort(&mut first_ready);
         queue
             .ready
             .extend(first_ready.into_iter().map(|(_, _, index)| index));
@@ -305,7 +306,7 @@ impl Database {
                     // In write-number order, as in the first pass: an entry that reuses write
                     // ids is refused before a later one of the same sender is tried, wherever
                     // each is in the list.
-                    woken.sort_unstable_by_key(|i| queue.order(*i));
+                    sort_by_key(&mut woken, |i| queue.order(*i));
                     queue.ready.extend(woken);
                 }
                 Outcome::AlreadyHeld => report.already_held += 1,
@@ -324,7 +325,7 @@ impl Database {
                         for waiter in &woken {
                             queue.queued[*waiter] = true;
                         }
-                        woken.sort_unstable_by_key(|i| queue.order(*i));
+                        sort_by_key(&mut woken, |i| queue.order(*i));
                         queue.ready.extend(woken);
                     }
                     report.refused.push((index, error));
@@ -333,7 +334,7 @@ impl Database {
         }
         // The entries never tried still wait for writes this device lacks.
         report.held_back += entries.len() - tried - undecodable;
-        report.refused.sort_by_key(|(index, _)| *index);
+        sort_by_key(&mut report.refused, |(index, _)| *index);
         Ok(report)
     }
 

@@ -42,6 +42,7 @@ use crate::merge::{WriteId, to_value};
 use crate::migrate::stand_in;
 use crate::schema::chain::FieldId;
 use crate::schema::{FieldDef, FieldType};
+use crate::sort::{sort, sort_by};
 use crate::storage::derived::{ConflictRow, Derived, role};
 use crate::storage::{kind, op};
 use crate::value::Value;
@@ -380,7 +381,7 @@ impl<'a> Context<'a> {
             };
             columns.insert(field, column);
         }
-        conflicts.sort();
+        sort(&mut conflicts);
         // Attachment changes to a collection whose attachments this version does not turn on
         // are kept, and merged once a version turns them on (`spec/storage.md` section 15.2).
         let (attachments, attachment_conflict) = if self.input.view.def.attachments.is_some() {
@@ -496,7 +497,7 @@ impl<'a> Context<'a> {
                     .iter()
                     .map(|&d| (self.write(d).dev, self.write(d).number))
                     .collect();
-                rows.sort_unstable();
+                sort(&mut rows);
                 Some(rows)
             }
             ON_DELETE_DELETE_WINS => None,
@@ -753,7 +754,9 @@ impl FieldContext<'_> {
                 .filter(|w| !collapsed.contains(w))
                 .map(plain),
         );
-        out.sort_by(|a, b| log.writes[a.write].order(&log.writes[b.write]));
+        sort_by(&mut out, |a, b| {
+            log.writes[a.write].order(&log.writes[b.write])
+        });
         Ok(out)
     }
 
@@ -1221,7 +1224,7 @@ mod tests {
                 }
             }
         }
-        values.sort();
+        sort(&mut values);
         values.dedup();
         (life, open, serde_json::to_string(&values).unwrap())
     }

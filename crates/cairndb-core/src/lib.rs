@@ -43,6 +43,7 @@ mod migrate;
 mod platform;
 mod query;
 mod schema;
+mod sort;
 mod storage;
 #[cfg(any(test, feature = "test-platform"))]
 mod test_platform;

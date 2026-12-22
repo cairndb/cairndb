@@ -14,6 +14,7 @@ use crate::encoding::cbor::{self, Item};
 use crate::error::{Error, ErrorKind, Result};
 use crate::platform::DeviceId;
 use crate::schema::chain::{CollectionId, FieldId};
+use crate::sort::{sort, sort_by, sort_by_key};
 
 /// One change of a write: what it does to one field.
 #[derive(Clone, Debug)]
@@ -209,7 +210,7 @@ fn by_device(writes: &[LogWrite]) -> BTreeMap<i64, Vec<(i64, usize)>> {
         out.entry(write.dev).or_default().push((write.number, w));
     }
     for numbers in out.values_mut() {
-        numbers.sort_unstable();
+        sort(numbers);
     }
     out
 }
@@ -306,7 +307,7 @@ impl RecordLog {
                 },
             );
         }
-        writes.sort_by(LogWrite::order);
+        sort_by(&mut writes, LogWrite::order);
         Ok(Self {
             by_device: by_device(&writes),
             writes,
@@ -494,7 +495,9 @@ impl RecordLog {
     fn order(&self) -> &Order {
         self.order.get_or_init(|| {
             let mut writes: Vec<usize> = (0..self.writes.len()).collect();
-            writes.sort_unstable_by_key(|&w| (self.writes[w].txn, self.writes[w].number));
+            sort_by_key(&mut writes, |&w| {
+                (self.writes[w].txn, self.writes[w].number)
+            });
             // How many writes of each device came so far.
             let mut came: HashMap<i64, usize> = HashMap::new();
             let ordered = writes.iter().all(|&w| {
@@ -574,7 +577,7 @@ impl RecordLog {
                 out.push(w);
             }
         }
-        out.sort_unstable_by_key(|&w| self.order().places[w]);
+        sort_by_key(&mut out, |&w| self.order().places[w]);
         Some(out)
     }
 
