@@ -47,7 +47,7 @@ use std::sync::Arc;
 use rusqlite::Connection;
 
 use crate::error::Result;
-use crate::merge::custom::{RuleFailure, RuleFunction};
+use crate::merge::custom::{RuleFailures, RuleFunction};
 use crate::merge::quarantine::QuarantineReport;
 use crate::platform::{DeviceId, Platform};
 use crate::schema::CollectionDef;
@@ -93,7 +93,7 @@ pub struct Database {
     /// Custom rules the app registered, by name.
     pub(crate) rules: BTreeMap<String, Arc<RuleFunction>>,
     /// Custom rule failures not yet taken by the app.
-    pub(crate) rule_failures: RefCell<Vec<RuleFailure>>,
+    pub(crate) rule_failures: RefCell<RuleFailures>,
     /// Quarantines not yet taken by the app.
     pub(crate) quarantine_reports: Vec<QuarantineReport>,
     pub(crate) query_options: crate::query::ActiveQueryOptions,

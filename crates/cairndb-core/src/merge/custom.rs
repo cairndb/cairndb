@@ -1,6 +1,6 @@
 //! Custom merge rules: functions the app registers by name (`spec/merge-rules.md` section 5.6).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::database::Database;
@@ -96,7 +96,7 @@ pub(crate) fn check_rule_name(name: &str) -> Result<()> {
 
 /// A custom rule that failed or returned a value of the wrong type. The field is merged as
 /// `keepBoth` until a later write replaces its versions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RuleFailure {
     /// The collection's name.
     pub collection: String,
@@ -108,6 +108,33 @@ pub struct RuleFailure {
     pub rule: String,
     /// What went wrong.
     pub message: String,
+}
+
+/// The custom rule failures waiting for the app, each once, oldest first.
+#[derive(Debug, Default)]
+pub(crate) struct RuleFailures {
+    found: Vec<RuleFailure>,
+    /// Those of `found`, to know one again without reading the list.
+    known: HashSet<RuleFailure>,
+}
+
+impl RuleFailures {
+    fn add(&mut self, failure: RuleFailure) {
+        if self.known.insert(failure.clone()) {
+            self.found.push(failure);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.found.len()
+    }
+
+    /// Drops all but the first `count`.
+    pub fn truncate(&mut self, count: usize) {
+        for failure in self.found.drain(count.min(self.found.len())..) {
+            self.known.remove(&failure);
+        }
+    }
 }
 
 impl Database {
@@ -142,14 +169,11 @@ impl Database {
 
     /// The custom rule failures found since the last call, oldest first.
     pub fn take_rule_failures(&self) -> Vec<RuleFailure> {
-        std::mem::take(&mut *self.rule_failures.borrow_mut())
+        self.rule_failures.take().found
     }
 
     pub(crate) fn report_rule_failure(&self, failure: RuleFailure) {
-        let mut failures = self.rule_failures.borrow_mut();
-        if !failures.contains(&failure) {
-            failures.push(failure);
-        }
+        self.rule_failures.borrow_mut().add(failure);
     }
 
     /// Computes again every record that has a change merged by one of the rules given at
@@ -199,7 +223,8 @@ impl Database {
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::{CustomInput, Database, Location, Schema, TestPlatform, Value};
+    use super::RuleFailures;
+    use crate::{CustomInput, Database, Location, RuleFailure, Schema, TestPlatform, Value};
 
     fn device(letter: u8, schema: &Schema) -> Database {
         let platform = TestPlatform::new(1_000, u64::from(letter)).with_device_byte(letter);
@@ -221,6 +246,26 @@ mod tests {
             .entries_since(&to.version_vector().expect("vector"))
             .expect("entries");
         to.apply(&entries).expect("applies");
+    }
+
+    #[test]
+    fn a_dropped_failure_can_be_reported_again() {
+        let failure = |key: &str| RuleFailure {
+            collection: "items".to_owned(),
+            key: key.to_owned(),
+            field: "price".to_owned(),
+            rule: "custom:max".to_owned(),
+            message: "no".to_owned(),
+        };
+        let mut failures = RuleFailures::default();
+        for key in ["a", "b", "a", "b"] {
+            failures.add(failure(key));
+        }
+        assert_eq!(failures.len(), 2);
+        failures.truncate(1);
+        failures.add(failure("a"));
+        failures.add(failure("b"));
+        assert_eq!(failures.found, [failure("a"), failure("b")]);
     }
 
     #[test]

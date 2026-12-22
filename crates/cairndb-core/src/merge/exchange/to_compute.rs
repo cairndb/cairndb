@@ -5,12 +5,17 @@
 //! A received write that did not see every write of its record this device holds cannot take
 //! the shortcut of a local edit. Computing its record from the whole log at once, for each such
 //! transaction, would make a long run of them grow with the square of its length; so the record
-//! is noted here and computed once, at the end. So that the list stays small however many
-//! records a call takes in (a snapshot's, say), it is also computed and emptied whenever it
-//! reaches [`ToCompute::BOUND`] records or addresses; a record's run then costs its log at most
-//! once per [`ToCompute::BOUND`] other records.
+//! is noted here and computed once, at the end.
+//!
+//! A snapshot into an empty database notes nothing ([`ToCompute::all`]): every record of the
+//! log is computed at the end, read from the log page by page. Any other call lists the records.
+//! So that the list stays small however many a call takes in, it is also computed and emptied
+//! whenever it holds [`ToCompute::BOUND`] bytes; a record's run then costs its log at most once
+//! for each such list of other records.
 
 use std::collections::BTreeSet;
+
+use rusqlite::params;
 
 use crate::database::Database;
 use crate::error::Result;
@@ -25,29 +30,55 @@ pub(crate) struct ToCompute {
     /// The attachment addresses the taken-in writes name: once the records are computed, those
     /// no record shows go into `cairn_unused`.
     pub(super) named: BTreeSet<[u8; 32]>,
+    /// About how many bytes the two lists take.
+    bytes: usize,
+    /// Whether every record of the log is computed at the end, and nothing is listed: for a
+    /// call that takes in a whole log.
+    pub(super) all: bool,
     /// Whether a computation failed part way: the SQLite transaction must then be rolled back
     /// whole, whatever its callers keep on other errors.
     pub(super) failed: bool,
 }
 
 impl ToCompute {
-    /// The records, or addresses, at which the list is computed and emptied before the end.
+    /// The bytes at which the list is computed and emptied before the end: some 100,000 records.
     #[cfg(not(test))]
-    pub(super) const BOUND: usize = 4_096;
-    /// Small in the crate's unit tests, so that they reach a computation part way with few
-    /// records. The tests in `tests/` are built with the bound above, and do not reach it.
+    const BOUND: usize = 16 << 20;
+    /// Small in the crate's unit tests, so that they reach a computation part way with
+    /// [`ToCompute::FEW`] records. The tests in `tests/` are built with the bound above, and do
+    /// not reach it.
     #[cfg(test)]
-    pub(crate) const BOUND: usize = 16;
+    const BOUND: usize = Self::FEW * Self::ENTRY;
+    #[cfg(test)]
+    pub(crate) const FEW: usize = 16;
+
+    /// About what one record or address takes in its list, without the key.
+    const ENTRY: usize = 128;
+
+    /// Notes a record to compute.
+    pub(super) fn record(&mut self, collection: CollectionId, key: String) {
+        let bytes = Self::ENTRY + key.len();
+        if !self.all && self.records.insert((collection, key)) {
+            self.bytes += bytes;
+        }
+    }
+
+    /// Notes an attachment address a taken-in write names.
+    pub(super) fn name(&mut self, address: [u8; 32]) {
+        if !self.all && self.named.insert(address) {
+            self.bytes += Self::ENTRY;
+        }
+    }
 
     /// Whether the list reached [`ToCompute::BOUND`].
     pub(super) fn is_full(&self) -> bool {
-        self.records.len() >= Self::BOUND || self.named.len() >= Self::BOUND
+        self.bytes >= Self::BOUND
     }
 
     /// Whether the record waits to be computed: its derived rows do not yet show the writes
     /// taken in, so no later write of it may take a shortcut that starts from them.
     pub(super) fn holds(&self, collection: CollectionId, key: &str) -> bool {
-        self.records.contains(&(collection, key.to_owned()))
+        self.all || self.records.contains(&(collection, key.to_owned()))
     }
 }
 
@@ -56,17 +87,81 @@ impl Database {
     /// then marks the named addresses no record shows as out of use. Leaves nothing waiting,
     /// even if it fails; then it marks the list `failed`.
     pub(super) fn compute_received(&mut self) -> Result<()> {
-        let ToCompute { records, named, .. } = std::mem::take(&mut self.to_compute);
-        #[cfg(test)]
-        self.received_computes
-            .set(self.received_computes.get() + u64::try_from(records.len()).unwrap_or(u64::MAX));
-        let computed = derived::recompute(self, records).and_then(|()| {
-            // A put no record shows once the transactions are in, such as one a later write of
-            // it removed, never came into use: its address is out of use from the start.
-            crate::attachment::named_out_of_use(self, named)
-        });
+        let ToCompute {
+            records,
+            named,
+            all,
+            ..
+        } = std::mem::take(&mut self.to_compute);
+        let computed = if all {
+            self.compute_whole_log()
+        } else {
+            self.compute_records(records, named)
+        };
         self.to_compute.failed = computed.is_err();
         computed
+    }
+
+    /// Computes `records`, then marks those of the addresses `named` no record shows as out of
+    /// use.
+    fn compute_records(
+        &self,
+        records: impl IntoIterator<Item = (CollectionId, String)>,
+        named: impl IntoIterator<Item = [u8; 32]>,
+    ) -> Result<()> {
+        let records = records.into_iter();
+        #[cfg(test)]
+        let records = records.inspect(|_| {
+            self.received_computes.set(self.received_computes.get() + 1);
+        });
+        derived::recompute(self, records)?;
+        // A put no record shows once the transactions are in, such as one a later write of it
+        // removed, never came into use: its address is out of use from the start.
+        crate::attachment::named_out_of_use(self, named)
+    }
+
+    /// Computes every record of the log that other devices can hold, once, then marks the
+    /// addresses it names that no record shows as out of use. Reads the keys and the addresses
+    /// a page at a time.
+    fn compute_whole_log(&self) -> Result<()> {
+        /// The rows of a page.
+        const PAGE: i64 = if cfg!(test) { 16 } else { 1_024 };
+        let mut after = (i64::MIN, String::new());
+        loop {
+            let page = self
+                .conn
+                .prepare_cached(
+                    "SELECT DISTINCT collection, key FROM cairn_writes
+                     WHERE (collection, key) > (?1, ?2) ORDER BY collection, key LIMIT ?3",
+                )?
+                .query_map(params![after.0, after.1, PAGE], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(CollectionId, String)>>>()?;
+            let Some(last) = page.last() else { break };
+            after = last.clone();
+            // A local-only collection's records are not of the log taken in.
+            let shared = page.into_iter().filter(|(collection, _)| {
+                (self.view_by_id(*collection)).is_some_and(|view| !view.def.local)
+            });
+            self.compute_records(shared, [])?;
+        }
+        let mut after = Vec::new();
+        loop {
+            let page = self
+                .conn
+                .prepare_cached(
+                    "SELECT DISTINCT address FROM cairn_attachment_changes
+                     WHERE address IS NOT NULL AND address > ?1 ORDER BY address LIMIT ?2",
+                )?
+                .query_map(params![after, PAGE], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<[u8; 32]>>>()?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = last.to_vec();
+            self.compute_records([], page)?;
+        }
     }
 }
 
@@ -178,6 +273,41 @@ mod tests {
         assert_eq!(checked_k(&c), checked_k(&b));
     }
 
+    /// A snapshot whose writes go round many records in turn: each is computed once, however
+    /// many others came between its writes.
+    #[test]
+    fn a_snapshot_that_goes_round_many_records_computes_each_once() {
+        let mut a = open(b'A');
+        let count = 3 * super::ToCompute::FEW + 1;
+        let key = |i: usize| format!("n{i:03}");
+        for i in 0..count {
+            a.insert("notes", &note(&key(i))).unwrap();
+        }
+        for round in 0..3 {
+            for i in 0..count {
+                a.update("notes", &key(i), &text_of(&format!("{round}")))
+                    .unwrap();
+            }
+        }
+        let mut content = Vec::new();
+        a.export_snapshot(&a.version_vector().unwrap(), &mut content)
+            .unwrap();
+        let mut b = open(b'B');
+        b.load_snapshot(&mut content.as_slice(), &SnapshotLoad::default())
+            .unwrap();
+        assert_eq!(b.received_computes.get(), u64::try_from(count).unwrap());
+        assert_eq!(b.received_edits.get(), 0);
+        b.check_derived_tables().unwrap();
+        assert_eq!(
+            b.get("notes", "n007").unwrap(),
+            a.get("notes", "n007").unwrap()
+        );
+        assert_eq!(
+            b.get("notes", "n048").unwrap(),
+            a.get("notes", "n048").unwrap()
+        );
+    }
+
     /// In one call: A's run, which waits to be computed, then C's update of `k`, which saw
     /// every write of it. C's update takes no shortcut from B's rows, which do not show the run.
     #[test]
@@ -201,7 +331,7 @@ mod tests {
     #[test]
     fn many_records_are_computed_part_way_each_once() {
         let mut a = open(b'A');
-        let count = 3 * super::ToCompute::BOUND + 1;
+        let count = 3 * super::ToCompute::FEW + 1;
         for i in 0..count {
             a.insert("notes", &note(&format!("n{i:03}"))).unwrap();
         }
@@ -233,7 +363,7 @@ mod tests {
         one_each.apply(&of_b).unwrap();
 
         a.update("notes", "k", &text_of("a1")).unwrap();
-        for i in 0..super::ToCompute::BOUND {
+        for i in 0..super::ToCompute::FEW {
             a.insert("notes", &note(&format!("n{i:03}"))).unwrap();
         }
         c.apply(&a.entries_since(&BTreeMap::new()).unwrap())
@@ -244,13 +374,13 @@ mod tests {
         let held = a.version_vector().unwrap();
         a.update("notes", "k", &text_of("a2")).unwrap();
         entries.extend(a.entries_since(&held).unwrap());
-        assert_eq!(entries.len(), super::ToCompute::BOUND + 3);
+        assert_eq!(entries.len(), super::ToCompute::FEW + 3);
 
         let (computes, edits) = (b.received_computes.get(), b.received_edits.get());
         assert_eq!(b.apply(&entries).unwrap().applied, entries.len());
         assert_eq!(b.received_edits.get(), edits + 1, "C's update");
         // `k` twice, before C's update and after A's last one, and each other record once.
-        let expected = u64::try_from(super::ToCompute::BOUND + 2).unwrap();
+        let expected = u64::try_from(super::ToCompute::FEW + 2).unwrap();
         assert_eq!(b.received_computes.get(), computes + expected);
         for entry in &entries {
             let report = one_each.apply(std::slice::from_ref(entry)).unwrap();
@@ -270,7 +400,7 @@ mod tests {
     #[test]
     fn a_failure_computing_part_way_stores_nothing() {
         let mut a = open(b'A');
-        for i in 0..2 * super::ToCompute::BOUND {
+        for i in 0..2 * super::ToCompute::FEW {
             a.insert("notes", &note(&format!("n{i:03}"))).unwrap();
         }
         let entries = a.entries_since(&BTreeMap::new()).unwrap();
@@ -378,7 +508,7 @@ mod tests {
                 // Without this table, computing a record fails.
                 db.conn.execute_batch("DROP TABLE cairn_counters")?;
                 let notes = db.view("notes")?.id;
-                db.to_compute.records.insert((notes, "k".to_owned()));
+                db.to_compute.record(notes, "k".to_owned());
                 Ok(())
             });
             assert_eq!(result.unwrap_err().kind(), ErrorKind::Storage);

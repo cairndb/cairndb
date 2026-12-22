@@ -1,8 +1,10 @@
 //! A record's writes as the change log holds them, in write order, and what each write saw
 //! (`spec/storage.md` sections 5.2 to 5.4, `spec/merge-rules.md` sections 3.3 and 4).
 
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use rusqlite::{Connection, params};
@@ -20,7 +22,8 @@ pub(crate) struct LogChange {
     pub op: i64,
     /// The rule's name, for op 1 changes to value fields.
     pub rule: Option<String>,
-    /// The value, deterministic CBOR, as stored.
+    /// The value, deterministic CBOR, as stored. For a step's output that is not kept with
+    /// its write, what stands for it ([`crate::migrate::stand_in`]).
     pub value: Vec<u8>,
     /// The schema version the change counts as made under: its transaction's, or a
     /// migration step's (`spec/storage.md` section 13).
@@ -85,15 +88,75 @@ impl LogWrite {
     }
 }
 
+/// A set of a record's writes that holds, of each device, every write up to one: the number of
+/// that last write by local device number, in their order. What a write saw is such a set
+/// (`spec/storage.md` section 5.4), and so is what several writes all saw, or any of them, so
+/// a few numbers name each exactly.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Prefix(Vec<(i64, i64)>);
+
+impl Prefix {
+    /// The number of the last write of device `dev` in the set, or 0.
+    pub fn up_to(&self, dev: i64) -> i64 {
+        self.0
+            .binary_search_by_key(&dev, |&(d, _)| d)
+            .map_or(0, |i| self.0[i].1)
+    }
+
+    /// The last write of each device, as (local device number, write number).
+    pub fn last(&self) -> &[(i64, i64)] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Adds `write`, and with it the writes of its device before it.
+    pub fn add(&mut self, write: &LogWrite) {
+        self.up_to_at_least(write.dev, write.number);
+    }
+
+    /// Adds every write of `other`.
+    pub fn raise(&mut self, other: &Self) {
+        for &(dev, number) in &other.0 {
+            self.up_to_at_least(dev, number);
+        }
+    }
+
+    fn up_to_at_least(&mut self, dev: i64, number: i64) {
+        match self.0.binary_search_by_key(&dev, |&(d, _)| d) {
+            Ok(i) => self.0[i].1 = self.0[i].1.max(number),
+            Err(i) => self.0.insert(i, (dev, number)),
+        }
+    }
+
+    /// Whether the set holds `write`.
+    pub fn holds(&self, write: &LogWrite) -> bool {
+        write.number <= self.up_to(write.dev)
+    }
+}
+
 /// A record's writes, in write order, with the version vector of each transaction.
 pub(crate) struct RecordLog {
     pub writes: Vec<LogWrite>,
+    /// The numbers of each device's writes, in order, with their places in `writes`.
+    by_device: BTreeMap<i64, Vec<(i64, usize)>>,
     /// What each transaction saw: by local transaction number, the highest write number held
     /// of each other device (by local device number).
     vectors: HashMap<i64, HashMap<i64, i64>>,
+    /// See [`Self::order`], once asked for.
+    order: OnceCell<Order>,
     /// How many times what a write saw was looked at, for tests.
     #[cfg(test)]
     pub looks: std::cell::Cell<u64>,
+}
+
+/// A record's writes in an order that puts each after every write it saw.
+struct Order {
+    writes: Vec<usize>,
+    /// The place of each write in `writes`.
+    places: Vec<usize>,
 }
 
 fn corrupt(what: &str) -> Error {
@@ -137,6 +200,18 @@ pub(crate) fn device_numbers(conn: &Connection) -> Result<HashMap<DeviceId, i64>
         out.insert(id, dev);
     }
     Ok(out)
+}
+
+/// The numbers of each device's writes, in order, with their places in `writes`.
+fn by_device(writes: &[LogWrite]) -> BTreeMap<i64, Vec<(i64, usize)>> {
+    let mut out: BTreeMap<i64, Vec<(i64, usize)>> = BTreeMap::new();
+    for (w, write) in writes.iter().enumerate() {
+        out.entry(write.dev).or_default().push((write.number, w));
+    }
+    for numbers in out.values_mut() {
+        numbers.sort_unstable();
+    }
+    out
 }
 
 impl RecordLog {
@@ -233,8 +308,10 @@ impl RecordLog {
         }
         writes.sort_by(LogWrite::order);
         Ok(Self {
+            by_device: by_device(&writes),
             writes,
             vectors,
+            order: OnceCell::new(),
             #[cfg(test)]
             looks: std::cell::Cell::new(0),
         })
@@ -306,6 +383,18 @@ impl RecordLog {
             .collect()
     }
 
+    /// Whether each write saw every one before it in write order. Seeing the one before it is
+    /// not enough: a faulty device's write may leave out what that one had seen.
+    pub fn is_chain(&self) -> bool {
+        let mut last: BTreeMap<i64, i64> = BTreeMap::new();
+        self.writes.iter().enumerate().all(|(w, write)| {
+            let saw_all = (last.iter()).all(|(&dev, &number)| number <= self.seen_of(w, dev));
+            let number = last.entry(write.dev).or_default();
+            *number = (*number).max(write.number);
+            saw_all
+        })
+    }
+
     /// Whether write `a` saw write `b` (`spec/storage.md` section 5.4).
     pub fn saw(&self, a: usize, b: usize) -> bool {
         self.look();
@@ -321,6 +410,238 @@ impl RecordLog {
             .get(&a.txn)
             .and_then(|v| v.get(&b.dev))
             .is_some_and(|&held| b.number <= held)
+    }
+
+    /// The highest write number of each other device that write `w` saw, by local device number.
+    pub fn saw_of_others(&self, w: usize) -> impl Iterator<Item = (i64, i64)> {
+        self.look();
+        let write = &self.writes[w];
+        self.vectors
+            .get(&write.txn)
+            .into_iter()
+            .flatten()
+            .map(|(&dev, &held)| (dev, held))
+            .filter(|&(dev, _)| dev != write.dev)
+    }
+
+    /// The highest write number of device `dev` that write `w` saw, or 0.
+    pub fn seen_of(&self, w: usize, dev: i64) -> i64 {
+        self.look();
+        let write = &self.writes[w];
+        if write.dev == dev {
+            return write.number - 1;
+        }
+        self.vectors
+            .get(&write.txn)
+            .and_then(|v| v.get(&dev))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The set that holds, of each device, its writes up to the number `up_to` gives for it.
+    fn prefix(&self, up_to: impl Fn(i64) -> i64) -> Prefix {
+        Prefix(
+            self.by_device
+                .iter()
+                .filter_map(|(&dev, numbers)| {
+                    let up_to = up_to(dev);
+                    let count = numbers.partition_point(|&(number, _)| number <= up_to);
+                    Some((dev, numbers.get(count.checked_sub(1)?)?.0))
+                })
+                .collect(),
+        )
+    }
+
+    /// Every write of the record.
+    pub fn whole(&self) -> Prefix {
+        self.prefix(|_| i64::MAX)
+    }
+
+    /// The writes that write `w` saw.
+    pub fn past(&self, w: usize) -> Prefix {
+        self.prefix(|dev| self.seen_of(w, dev))
+    }
+
+    /// The writes that any write in `by` saw.
+    pub fn seen_by_any(&self, by: &[usize]) -> Prefix {
+        let mut up_to: HashMap<i64, i64> = HashMap::new();
+        // A transaction's writes share its vector: it is read once.
+        let mut read: HashSet<i64> = HashSet::new();
+        for &w in by {
+            let write = &self.writes[w];
+            let own = up_to.entry(write.dev).or_default();
+            *own = (*own).max(write.number - 1);
+            if read.insert(write.txn) {
+                for (dev, held) in self.saw_of_others(w) {
+                    let seen = up_to.entry(dev).or_default();
+                    *seen = (*seen).max(held);
+                }
+            }
+        }
+        self.prefix(|dev| up_to.get(&dev).copied().unwrap_or(0))
+    }
+
+    /// The writes in an order that puts each after every write it saw, whatever the clocks say.
+    pub fn in_causal_order(&self) -> &[usize] {
+        &self.order().writes
+    }
+
+    /// The order this device took the writes in. A transaction is taken in only once all it saw
+    /// is held, so each comes after the writes it saw. The one exception is this device's own
+    /// transactions made again on top of a snapshot (`spec/storage.md` section 5.9): they keep
+    /// their place in the log, but now saw the snapshot's. Then the writes are put in order by
+    /// what they saw.
+    fn order(&self) -> &Order {
+        self.order.get_or_init(|| {
+            let mut writes: Vec<usize> = (0..self.writes.len()).collect();
+            writes.sort_unstable_by_key(|&w| (self.writes[w].txn, self.writes[w].number));
+            // How many writes of each device came so far.
+            let mut came: HashMap<i64, usize> = HashMap::new();
+            let ordered = writes.iter().all(|&w| {
+                let after = self.comes_after(w, &came);
+                *came.entry(self.writes[w].dev).or_default() += 1;
+                after
+            });
+            if !ordered {
+                writes = self.ordered_by_what_they_saw();
+            }
+            let mut places = vec![0; writes.len()];
+            for (place, &w) in writes.iter().enumerate() {
+                places[w] = place;
+            }
+            Order { writes, places }
+        })
+    }
+
+    /// Whether every write that `w` saw is among those that `came`: so many of each device.
+    fn comes_after(&self, w: usize, came: &HashMap<i64, usize>) -> bool {
+        let write = &self.writes[w];
+        let all = |dev: i64, up_to: i64| {
+            self.by_device.get(&dev).is_none_or(|numbers| {
+                numbers.partition_point(|&(number, _)| number <= up_to)
+                    <= came.get(&dev).copied().unwrap_or(0)
+            })
+        };
+        all(write.dev, write.number - 1) && self.saw_of_others(w).all(|(dev, held)| all(dev, held))
+    }
+
+    fn ordered_by_what_they_saw(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.writes.len());
+        let mut came: HashMap<i64, usize> = HashMap::new();
+        loop {
+            let before = out.len();
+            for (&dev, numbers) in &self.by_device {
+                let mut next = came.get(&dev).copied().unwrap_or(0);
+                while let Some(&(_, w)) = numbers.get(next)
+                    && self.comes_after(w, &came)
+                {
+                    out.push(w);
+                    next += 1;
+                    came.insert(dev, next);
+                }
+            }
+            if out.len() == before {
+                break;
+            }
+        }
+        // None is left, unless writes saw one another, which no log can hold.
+        for (dev, numbers) in &self.by_device {
+            let next = came.get(dev).copied().unwrap_or(0);
+            out.extend(numbers[next..].iter().map(|&(_, w)| w));
+        }
+        out
+    }
+
+    /// The writes of `set` that `fewer`, a set within it, lacks, each after those it saw;
+    /// `None` if `fewer` is not within it or lacks more than `most`.
+    pub fn lacking(&self, fewer: &Prefix, set: &Prefix, most: usize) -> Option<Vec<usize>> {
+        if fewer.0.iter().any(|&(dev, number)| set.up_to(dev) < number) {
+            return None;
+        }
+        let mut out = Vec::new();
+        for &(dev, up_to) in &set.0 {
+            let from = fewer.up_to(dev);
+            if from == up_to {
+                continue;
+            }
+            let numbers = self.by_device.get(&dev)?;
+            let first = numbers.partition_point(|&(number, _)| number <= from);
+            let lacks = numbers[first..].iter().take_while(|&&(n, _)| n <= up_to);
+            for &(_, w) in lacks {
+                if out.len() == most {
+                    return None;
+                }
+                out.push(w);
+            }
+        }
+        out.sort_unstable_by_key(|&w| self.order().places[w]);
+        Some(out)
+    }
+
+    /// The place of the write of `set` that comes last in [`Self::in_causal_order`]: no other
+    /// write of the set saw it. `None` for the empty set.
+    pub fn last_taken(&self, set: &Prefix) -> Option<usize> {
+        set.0
+            .iter()
+            .filter_map(|&(dev, number)| self.place(dev, number))
+            .max_by_key(|&w| self.order().places[w])
+    }
+
+    /// `set` without the write `w`, the last of its device in it.
+    pub fn without(&self, set: &Prefix, w: usize) -> Prefix {
+        let write = &self.writes[w];
+        let before = self.by_device[&write.dev]
+            .partition_point(|&(number, _)| number < write.number)
+            .checked_sub(1)
+            .map(|i| self.by_device[&write.dev][i].0);
+        let mut out = set.clone();
+        if let Ok(i) = out.0.binary_search_by_key(&write.dev, |&(d, _)| d) {
+            match before {
+                Some(number) => out.0[i].1 = number,
+                None => {
+                    out.0.remove(i);
+                }
+            }
+        }
+        out
+    }
+
+    /// The writes of device `dev` numbered above `after` and up to `up_to`, as their places
+    /// among the device's writes ([`Self::of_device`]).
+    pub fn between(&self, dev: i64, after: i64, up_to: i64) -> Range<usize> {
+        let Some(numbers) = self.by_device.get(&dev) else {
+            return 0..0;
+        };
+        let place = |last: i64| numbers.partition_point(|&(number, _)| number <= last);
+        place(after)..place(up_to)
+    }
+
+    /// The write at `place` among the writes of device `dev`, by number.
+    pub fn of_device(&self, dev: i64, place: usize) -> Option<usize> {
+        Some(self.by_device.get(&dev)?.get(place)?.1)
+    }
+
+    /// The place of write `number` of device `dev`.
+    pub fn place(&self, dev: i64, number: i64) -> Option<usize> {
+        let numbers = self.by_device.get(&dev)?;
+        let i = numbers.binary_search_by_key(&number, |&(n, _)| n).ok()?;
+        Some(numbers[i].1)
+    }
+
+    /// The writes of `set`, in write order.
+    pub fn members(&self, set: &Prefix) -> Vec<usize> {
+        (0..self.writes.len())
+            .filter(|&w| set.holds(&self.writes[w]))
+            .collect()
+    }
+
+    /// The writes of `within` that every write in `by` saw.
+    pub fn seen_by_all(&self, within: &Prefix, by: &[usize]) -> Prefix {
+        self.prefix(|dev| {
+            by.iter()
+                .map(|&w| self.seen_of(w, dev))
+                .fold(within.up_to(dev), i64::min)
+        })
     }
 
     /// Counts one look at what a write saw, for tests.
@@ -339,8 +660,10 @@ impl RecordLog {
     pub fn of(writes: Vec<LogWrite>, vectors: HashMap<i64, HashMap<i64, i64>>) -> Self {
         assert!(writes.is_sorted_by(|a, b| a.order(b) == Ordering::Less));
         Self {
+            by_device: by_device(&writes),
             writes,
             vectors,
+            order: OnceCell::new(),
             looks: std::cell::Cell::new(0),
         }
     }
@@ -349,6 +672,7 @@ impl RecordLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::merge::rounds::Rounds;
     use crate::storage::kind;
     use crate::test_random::Random;
 
@@ -419,6 +743,18 @@ mod tests {
             assert_eq!(
                 log.unseen(&of),
                 log.unseen_by_definition(&of, &of),
+                "case {case}"
+            );
+            // Those up to what one or two writes both saw, as the base of a conflict needs.
+            let both: Vec<usize> = (0..=rng.below(2)).map(|_| rng.below(count)).collect();
+            let within = log.seen_by_all(&log.whole(), &both);
+            let below: Vec<usize> = (of.iter().copied())
+                .filter(|&w| both.iter().all(|&x| log.has_seen(x, w)))
+                .collect();
+            assert!(below.iter().all(|&w| within.holds(&log.writes[w])));
+            assert_eq!(
+                Rounds::new(&log, &of).current(&within),
+                log.unseen_by_definition(&below, &below),
                 "case {case}"
             );
         }

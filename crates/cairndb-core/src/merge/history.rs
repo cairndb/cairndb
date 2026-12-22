@@ -16,6 +16,7 @@ use crate::encoding::typed::decode_field;
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::merge::record_log::RecordLog;
 use crate::merge::{WriteId, to_value};
+use crate::migrate::translate::{ChangeBytes, change_bytes};
 use crate::platform::DeviceId;
 use crate::schema::chain::FieldId;
 use crate::schema::{FieldDef, FieldType, History};
@@ -196,10 +197,10 @@ impl Database {
     pub fn history(&self, collection: &str, key: &str) -> Result<Vec<HistoryEntry>> {
         let view = self.view(collection)?;
         let mut log = RecordLog::load(&self.conn, view.id, key)?;
-        // Each write in its shape at this version (`spec/migrations.md` section 6).
-        crate::migrate::translate::apply_held_shapes(self, &mut log, view.id, key)?;
         let times: Vec<i64> = log.writes.iter().map(|w| w.wall).collect();
         let keep = kept(view.def.history, &times, self.platform.now());
+        // Each write in its shape at this version (`spec/migrations.md` section 6).
+        crate::migrate::translate::apply_held_shapes(self, &mut log, view.id, key, &keep)?;
         let paths: BTreeMap<FieldId, &String> = view.ids.iter().map(|(p, &id)| (id, p)).collect();
         let mut out = Vec::new();
         for (write, keep) in log.writes.iter().zip(keep) {
@@ -304,10 +305,22 @@ fn old_value(
     // The value in the write's shape at this version: a migration step's output if it has one
     // (`spec/data-model.md` section 8.3).
     let bytes = match dev {
-        Some(dev) => crate::migrate::translate::change_bytes(db, dev, number, field)?,
+        Some(dev) => change_bytes(db, dev, number, field)?,
         None => None,
     };
-    let item = decode(&bytes.ok_or_else(not_found)?)?;
+    let bytes = match bytes.ok_or_else(not_found)? {
+        ChangeBytes::Known(bytes) => bytes,
+        ChangeBytes::Unknown => {
+            return err(
+                ErrorKind::MigrationFailed,
+                format!(
+                    "{path}: the value of write {} came from a migration step, is no longer kept, and cannot be worked out again: a migration function or merge rule it needs fails, is not registered, or gives another result than before",
+                    write.number
+                ),
+            );
+        }
+    };
+    let item = decode(&bytes)?;
     Ok(to_value(decode_field(&item, def), def))
 }
 
@@ -321,6 +334,8 @@ impl Transaction<'_> {
     /// - `notFound` if `write` did not set this field of this record, or the record does not
     ///   exist;
     /// - `invalidValue` if the field is unknown, a counter or a set;
+    /// - `migrationFailed` if a migration step gave the value and it cannot be worked out again,
+    ///   since a function or merge rule it needs fails or changed; nothing is written;
     /// - `required` if the old value unsets a required field.
     pub fn restore(
         &mut self,

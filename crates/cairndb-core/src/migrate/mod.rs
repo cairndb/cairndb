@@ -9,6 +9,7 @@
 //! - [`translate`]: a record's writes in their shapes at each version, the merge with them,
 //!   and the derived rows of `cairn_migrated`, `cairn_migrated_changes` and
 //!   `cairn_migration_failures`.
+//! - [`stand_in`]: what stands for a long output whose value is not kept.
 //! - [`moving`]: moving to a version with steps: translating in batches before the move's
 //!   last transaction, progress, development mode, the functions build and retries.
 //! - [`functions`]: the custom functions the app registers.
@@ -19,9 +20,14 @@
 //! rules do.
 
 mod functions;
+#[cfg(test)]
+mod long_logs_tests;
 pub(crate) mod moving;
+#[cfg(test)]
+mod outputs_tests;
 mod reports;
 pub(crate) mod run;
+pub(crate) mod stand_in;
 mod state;
 pub(crate) mod steps;
 pub(crate) mod translate;

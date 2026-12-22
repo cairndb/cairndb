@@ -334,7 +334,8 @@ impl Database {
 }
 
 /// Computes again every record with a failed translation in use, keeping the results that
-/// neither failed nor read a failure (`spec/migrations.md` section 4.4).
+/// neither failed nor read a failure (`spec/migrations.md` section 4.4), and every record with
+/// a conflict whose base could not be worked out again (`spec/storage.md` section 13).
 pub(crate) fn retry(db: &Database) -> Result<()> {
     let tx = SqlTransaction::begin(&db.conn)?;
     recompute_failed(db)?;
@@ -348,7 +349,11 @@ fn recompute_failed(db: &Database) -> Result<()> {
         .prepare(
             "SELECT DISTINCT w.collection, w.key FROM cairn_migration_failures f
              JOIN cairn_writes w ON w.dev = f.dev AND w.number = f.number
-             WHERE f.shape <= ?1",
+             WHERE f.shape <= ?1
+             UNION SELECT c.collection, c.key FROM cairn_conflicts c
+             JOIN cairn_migrated_changes m
+               ON m.dev = c.dev AND m.number = c.number AND m.field = c.field
+             WHERE m.shape <= ?1 AND substr(m.value, 1, 1) = x'ff'",
         )?
         .query_map([db.version], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))

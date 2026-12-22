@@ -549,7 +549,7 @@ fn an_attachment_computed_part_way_and_then_removed_is_out_of_use() {
     let photo = manifest("x", 1);
     a.write(|tx| tx.put_attachment("notes", "k", Some("photo"), &photo))
         .unwrap();
-    for i in 0..ToCompute::BOUND {
+    for i in 0..ToCompute::FEW {
         a.insert("notes", &note(&format!("n{i:03}"))).unwrap();
     }
     c.apply(&all(&a)).unwrap();
@@ -562,7 +562,7 @@ fn an_attachment_computed_part_way_and_then_removed_is_out_of_use() {
     entries.extend(a.entries_since(&held).unwrap());
 
     let edits = b.received_edits.get();
-    assert_eq!(b.apply(&entries).unwrap().applied, ToCompute::BOUND + 3);
+    assert_eq!(b.apply(&entries).unwrap().applied, ToCompute::FEW + 3);
     assert_eq!(b.received_edits.get(), edits + 1, "C's update");
     for entry in &entries {
         let report = one_each.apply(std::slice::from_ref(entry)).unwrap();

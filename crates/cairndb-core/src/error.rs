@@ -45,7 +45,8 @@ pub enum ErrorKind {
     /// `requireIndex` is on and no index is usable for a query (`spec/query.md` section 10.3).
     NoIndex,
     /// In development mode, a migration function failed while the database moved to a new
-    /// version (`spec/migrations.md` section 4.4).
+    /// version (`spec/migrations.md` section 4.4). Also, a restore of a value that a migration
+    /// step gave and that cannot be worked out again.
     MigrationFailed,
     /// The device's storage is full; the transaction was rolled back (`spec/storage.md`
     /// section 4.8).

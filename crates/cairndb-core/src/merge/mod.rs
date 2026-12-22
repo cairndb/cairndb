@@ -6,6 +6,8 @@
 //! - [`record_log`]: a record's writes as the change log holds them, and what each saw.
 //! - [`record`]: computing a record from its writes, by the field rules, with conflicts, delete
 //!   conflicts and counter totals (`spec/storage.md` section 9.3).
+//! - [`rounds`]: a field's current versions at each earlier round of a conflict, for its base.
+//! - [`standing`]: how a record stands after some of its writes, to add one more to them.
 //! - [`attachments`]: merging a record's attachments per attachment id (`spec/merge-rules.md`
 //!   section 5.7).
 //! - [`conflicts`]: reading a record's conflicts, and resolving them.
@@ -20,9 +22,15 @@ pub(crate) mod conflicts;
 pub(crate) mod custom;
 pub(crate) mod exchange;
 pub(crate) mod history;
+#[cfg(test)]
+pub(crate) mod made;
 pub(crate) mod quarantine;
 pub(crate) mod record;
 pub(crate) mod record_log;
+mod rounds;
+#[cfg(test)]
+mod rounds_tests;
+pub(crate) mod standing;
 
 use crate::database::{Database, View};
 use crate::encoding::typed::{FieldValue, column_to_value};

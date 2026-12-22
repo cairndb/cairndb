@@ -46,17 +46,17 @@ Every write also carries a **clock reading**, from a hybrid logical clock: a pai
 - **On a local write**, with the device's current time *now*, taken as 2⁶² if it is larger (the **ceiling**): if *now* > *l*, set (*l*, *c*) to (*now*, 0); otherwise set *c* to *c* + 1, or, if that would reach 2³², set (*l*, *c*) to (*l* + 1, 0). The write gets the new (*l*, *c*). If *l* + 1 would pass 2⁶³ − 1, the write fails with `storage`; a device that keeps the ceiling check on receipt (below) never gets there.
 - **On receiving a write** with reading (*l*′, *c*′): if *l*′ > *l*, set (*l*, *c*) to (*l*′, *c*′); if *l*′ = *l*, set *c* to the larger of *c* and *c*′; otherwise change nothing.
 
-So a write that follows another, on any device, always has a larger reading, even if the device's own clock is behind. The *wall* part is what apps see as a write's time. It stays close to real time unless a device sends a reading far ahead of it: every later write then has at least that reading's *wall*.
+So a write that follows another, on any device that keeps these rules, always has a larger reading, even if the device's own clock is behind. A faulty device can send one that does not, and it is taken in ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)), so write order (section 3.3) does not say what a write saw. The *wall* part is what apps see as a write's time. It stays close to real time unless a device sends a reading far ahead of it: every later write then has at least that reading's *wall*.
 
 A received reading outside these ranges is refused with `invalidValue` ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)). So is one whose *wall* is above the ceiling and above *f* + 1. Here *f* is the largest *wall* the write follows: of every write of each device in the transaction's `saw`, up to the number `saw` gives it (later writes of that device the receiver may hold do not count); of the sending device's earlier writes; and of the earlier writes of the same transaction. A device takes a transaction in only once it holds all of these ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)), so every device computes the same *f* and decides the same, whatever else it holds; the receiving device's own clock plays no part. A reading above the ceiling therefore only ever follows the readings before it, one millisecond at a time. The ceiling is about 146 million years after 1970, so no real clock reaches it; it is there so that a faulty or hostile device cannot send a reading so large that no later write could follow it. Without it, one such reading would make every later write sort before the writes it saw, on every device, for good.
 
 ### 3.3 Write order
 
-Writes are put in one fixed order, the same on every device: by *wall*, then *count*, then device id (byte by byte), then write number. (A device gives its writes increasing readings, so the write number only decides between writes a faulty device sent with the same reading.) "Later" in this document means later in this order.
+Writes are put in one fixed order, the same on every device: by *wall*, then *count*, then device id (byte by byte), then write number. (An honest device gives its writes increasing readings, so the write number only decides between writes a faulty device sent with the same reading.) "Later" in this document means later in this order.
 
 ## 4. What "at the same time" means
 
-A write **saw** another write if the device that made it held that other write at the time. Seeing passes on: if C saw B and B saw A, then C saw A.
+A write **saw** another write if the device that made it held that other write at the time. Seeing passes on: if C saw B and B saw A, then C saw A. (A faulty device can send a write for which this does not hold; what the write itself says it saw then counts, [storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device).)
 
 Two writes to the same field are **concurrent** if neither saw the other. Writes to different fields never compete.
 
@@ -141,6 +141,8 @@ The query flag `hasConflicts` finds records in conflict (query format: `spec/que
 
 The **base** is the value the field showed just before the competing changes: the provisional value of the field when counted with only the writes that every version saw. "Every version" means every current version (section 4), before equal values count as one (section 10): a write counts only if all of them saw it, also those whose value equals another's. If no such write exists (for example, the field was first set by the competing writes), the base is absent.
 
+The base can itself be the result of a rule on several writes, with a base of its own, and so on, once for each round of writes made at the same time. Everything about an earlier round, also whether the record existed before it, is judged with only the writes counted at the round after it. The number of rounds has no limit, so an implementation MUST NOT need stack for each one ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device)): it can go back round by round and then work the values out from the oldest.
+
 ### 6.3 More than two versions
 
 Three or more devices can conflict at once. All their versions are shown, ordered by write order.
@@ -178,6 +180,7 @@ A delete is **open** if no other delete, insert or `resolveDelete(true)` of the 
   - `resolveDelete(true)`. It is an edit against every delete it did not see. So when one device keeps a record and another deletes it again at the same time, the delete conflict opens again;
   - writes to fields this device's schema does not know (written by a device with a newer schema).
 - **Several open deletes.** An edit keeps the record if **any** open delete did not see it. One delete that saw the edit does not cancel another that did not. The delete conflict then lists every open delete; where one device and time is shown, it is the latest delete's (section 3.3).
+- A record none of whose writes is an insert, in its current life, does not exist. Only a faulty device's writes can give this (section 4).
 - With open deletes and no edit that any of them did not see, the record is deleted, with no conflict.
 
 ## 9. Inserts
@@ -199,7 +202,7 @@ Two versions are equal if their values are equal: same type and same content, co
 - Write order by hybrid clock, then device id, then write number (section 3).
 - A received reading above the ceiling at most one past the largest reading it follows (section 3.2).
 - Provisional value: the latest version (section 5.1).
-- Base: the value before the competing changes (section 6.2).
+- Base: the value before the competing changes, worked out without stack for each round (section 6.2); test it with 10,000 rounds.
 - Custom functions: deterministic, computed on read (section 5.6).
 - Attachments: merged per id as fields, equal by media type, size and hash (section 5.7).
 - Every testable rule here has a case in [`vectors/merge/`](vectors/merge/), described in [`vectors/README.md`](vectors/README.md).

@@ -1,0 +1,143 @@
+{
+  "id": "received-004",
+  "description": "A transaction whose saw leaves out what the write it names had seen. It is taken in, and it saw only the writes its saw gives: from its past the record was never inserted, so no step translates it, while it still replaces the value it saw.",
+  "spec": [
+    "storage.md#55-taking-in-a-transaction-from-another-device",
+    "migrations.md#4-translating-a-write"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "notes": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "other": {
+              "type": "string"
+            },
+            "small": {
+              "type": "string",
+              "conflicts": "keepBoth"
+            }
+          }
+        }
+      }
+    },
+    {
+      "version": 2,
+      "collections": {
+        "notes": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "other": {
+              "type": "string"
+            },
+            "small": {
+              "type": "string",
+              "conflicts": "keepBoth"
+            },
+            "copied": {
+              "type": "string"
+            }
+          },
+          "migrate": [
+            {
+              "from": [
+                "small"
+              ],
+              "set": {
+                "copied": {
+                  "copy": "small"
+                }
+              }
+            },
+            {
+              "from": [
+                "small"
+              ],
+              "deleteIf": {
+                "small": "gone"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "version": 3,
+      "collections": {
+        "notes": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "other": {
+              "type": "string"
+            },
+            "small": {
+              "type": "string",
+              "conflicts": "keepBoth"
+            },
+            "copied": {
+              "type": "string"
+            },
+            "upper": {
+              "type": "string"
+            }
+          },
+          "migrate": [
+            {
+              "from": [
+                "copied"
+              ],
+              "set": {
+                "upper": {
+                  "upper": "copied"
+                }
+              }
+            },
+            {
+              "from": [
+                "copied"
+              ],
+              "deleteIf": {
+                "copied": "gone"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "receive": [
+        "86500001000100010001000100010001000101a0015820bde965b1aa7ae5a06573d47cc656fb94fd33e0492e600d52a9dfc5383d04824581871864000101616b0181840301686b656570426f74686161",
+        "86500002000200020002000200020002000201a1500001000100010001000100010001000101015820bde965b1aa7ae5a06573d47cc656fb94fd33e0492e600d52a9dfc5383d048245818718c8000201616b0181840301686b656570426f74686162",
+        "86500003000300030003000300030003000301a1500002000200020002000200020002000201015820bde965b1aa7ae5a06573d47cc656fb94fd33e0492e600d52a9dfc5383d048245818719012c000201616b0181840301686b656570426f74686163"
+      ],
+      "note": "device 00 01.. inserts k with small a; device 00 02.., which saw it, sets small to b; device 00 03.. saw only the second write, and sets small to c",
+      "expect": {
+        "applied": 3,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "export": {},
+      "expect": [
+        "{\"cairndbExport\":1,\"collections\":[\"notes\"],\"database\":\"test\",\"schemaVersion\":3}",
+        "{\"collection\":\"notes\",\"key\":\"k\",\"values\":{\"copied\":\"b\",\"small\":\"c\",\"upper\":\"B\"}}"
+      ]
+    }
+  ]
+}

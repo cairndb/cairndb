@@ -620,8 +620,12 @@ impl Database {
             .map(|a| crate::attachment::address_of(&a.value))
             .collect::<Result<Vec<_>>>()?;
         savepoint.release()?;
-        self.to_compute.records.extend(to_compute);
-        self.to_compute.named.extend(named.into_iter().flatten());
+        for (collection, key) in to_compute {
+            self.to_compute.record(collection, key);
+        }
+        for address in named.into_iter().flatten() {
+            self.to_compute.name(address);
+        }
         self.clock = clock;
         if self.to_compute.is_full() {
             self.compute_received()?;

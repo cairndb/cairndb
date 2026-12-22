@@ -39,19 +39,11 @@ pub(crate) struct Outcome {
     pub own: bool,
 }
 
-/// One transaction row, for finding dependents.
-struct Row {
-    txn: i64,
-    dev: i64,
-    first: i64,
-    saw: HashMap<i64, i64>,
-}
-
 /// Finds and quarantines the transactions a move from version `before` to `version` finds bad
 /// (steps 1 to 3 of `spec/storage.md` section 5.7). The caller computes the touched records
 /// again and takes a new device id if `own`.
 pub(crate) fn run(db: &Database, version: u32, before: u32) -> Result<Outcome> {
-    let mut bad = find_bad(db, version, before)?;
+    let bad = find_bad(db, version, before)?;
     if bad.is_empty() {
         return Ok(Outcome {
             touched: BTreeSet::new(),
@@ -59,19 +51,8 @@ pub(crate) fn run(db: &Database, version: u32, before: u32) -> Result<Outcome> {
             own: false,
         });
     }
-    let all = add_dependents(&db.conn, &mut bad)?;
+    let moved = with_dependents(&db.conn, &bad)?;
     count_log_move(&db.conn)?;
-    let moved: Vec<Moved> = all
-        .iter()
-        .filter_map(|r| {
-            bad.get(&r.txn).map(|&reason| Moved {
-                txn: r.txn,
-                dev: r.dev,
-                first: r.first,
-                reason,
-            })
-        })
-        .collect();
     move_out(db, version, &moved)
 }
 
@@ -145,69 +126,102 @@ fn find_bad(db: &Database, version: u32, before: u32) -> Result<BTreeMap<i64, &'
     Ok(bad)
 }
 
-/// Step 2: adds every transaction that depends on a bad one: a later one of the same device,
-/// or one that saw one of its writes. Returns every transaction row.
-fn add_dependents(
-    conn: &rusqlite::Connection,
-    bad: &mut BTreeMap<i64, &'static str>,
-) -> Result<Vec<Row>> {
-    let devs = device_numbers(conn)?;
-    let mut statement = conn.prepare("SELECT txn, dev, first, saw FROM cairn_transactions")?;
-    let rows = statement
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(statement);
-    let mut all = Vec::with_capacity(rows.len());
-    for (txn, dev, first, saw) in rows {
-        all.push(Row {
-            txn,
-            dev,
-            first,
-            saw: read_vector(&saw, &devs)?,
+/// The transactions, by local number, that a move to a version after the running one can
+/// quarantine: those made under one, those that change a field or write to a collection no
+/// version the device holds knows, which are checked only once a version knows them, and those
+/// that depend on one of them, directly or through others.
+pub(crate) fn may_be_quarantined(db: &Database) -> Result<BTreeSet<i64>> {
+    let conn = &db.conn;
+    let mut bad: BTreeMap<i64, &'static str> = conn
+        .prepare("SELECT txn FROM cairn_transactions WHERE schema > ?1")?
+        .query_map([db.version], |r| Ok((r.get(0)?, "newer")))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut known: BTreeMap<CollectionId, BTreeSet<FieldId>> = BTreeMap::new();
+    for version in 1..=db.version {
+        for (&collection, fields) in &db.chain.version_ids(version).fields {
+            known.entry(collection).or_default().extend(fields.values());
+        }
+    }
+    let mut statement = conn.prepare("SELECT DISTINCT collection FROM cairn_writes")?;
+    let collections = statement
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<CollectionId>>>()?;
+    for collection in collections {
+        let fields = known.get(&collection).map(|fields| {
+            let ids: Vec<String> = fields.iter().map(FieldId::to_string).collect();
+            ids.join(", ")
         });
-    }
-    // For each device row, the lowest first write number of a bad transaction: a transaction
-    // depends on a bad one if it is a later one of the same device, or it saw that write. So
-    // each pass costs one look per device a transaction names, however many are bad.
-    let mut lowest: HashMap<i64, i64> = HashMap::new();
-    for row in all.iter().filter(|r| bad.contains_key(&r.txn)) {
-        lower(&mut lowest, row);
-    }
-    // The log is mostly in causal order, so one pass mostly finds every dependent; more passes
-    // run until none is added.
-    loop {
-        let mut grew = false;
-        for row in &all {
-            if bad.contains_key(&row.txn) {
-                continue;
-            }
-            let depends = lowest.get(&row.dev).is_some_and(|&f| row.first > f)
-                || row
-                    .saw
-                    .iter()
-                    .any(|(dev, &n)| lowest.get(dev).is_some_and(|&f| n >= f));
-            if depends {
-                bad.insert(row.txn, "dependent");
-                lower(&mut lowest, row);
-                grew = true;
-            }
-        }
-        if !grew {
-            return Ok(all);
+        // The ids are whole numbers from the device's own schemas.
+        let sql = match fields {
+            Some(fields) => format!(
+                "SELECT DISTINCT w.txn FROM cairn_writes w
+                 JOIN cairn_changes c ON c.dev = w.dev AND c.number = w.number
+                 WHERE w.collection = ?1 AND c.field NOT IN ({fields})"
+            ),
+            None => "SELECT DISTINCT txn FROM cairn_writes WHERE collection = ?1".to_owned(),
+        };
+        let mut statement = conn.prepare(&sql)?;
+        for txn in statement.query_map([collection], |r| r.get(0))? {
+            bad.entry(txn?).or_insert("unknown");
         }
     }
+    if bad.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let all = with_dependents(conn, &bad)?;
+    Ok(all.into_iter().map(|moved| moved.txn).collect())
 }
 
-fn lower(lowest: &mut HashMap<i64, i64>, row: &Row) {
-    let entry = lowest.entry(row.dev).or_insert(row.first);
-    *entry = (*entry).min(row.first);
+/// Step 2: the bad transactions with every one that depends on them: a later one of the same
+/// device, or one that saw one of its writes; by local number.
+fn with_dependents(
+    conn: &rusqlite::Connection,
+    bad: &BTreeMap<i64, &'static str>,
+) -> Result<Vec<Moved>> {
+    let devs = device_numbers(conn)?;
+    // For each device row, the lowest first write number of a bad transaction: a transaction
+    // depends on a bad one if it is a later one of the same device, or it saw that write. So
+    // each pass costs one look per device a transaction names, however many are bad, and only
+    // these numbers are held.
+    let mut lowest: HashMap<i64, i64> = HashMap::new();
+    // The log is in causal order, but for this device's own transactions made again on top of
+    // a snapshot (section 5.9). So the first pass mostly finds every dependent, and the last
+    // one finds none beyond those.
+    loop {
+        let mut grew = false;
+        let mut found = Vec::new();
+        let mut statement =
+            conn.prepare("SELECT txn, dev, first, saw FROM cairn_transactions ORDER BY txn")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let (txn, dev, first): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            let reason = match bad.get(&txn) {
+                Some(&reason) => reason,
+                None if lowest.get(&dev).is_some_and(|&f| first > f) => "dependent",
+                None => {
+                    let saw = read_vector(&row.get::<_, Vec<u8>>(3)?, &devs)?;
+                    if !(saw.iter()).any(|(dev, n)| lowest.get(dev).is_some_and(|f| n >= f)) {
+                        continue;
+                    }
+                    "dependent"
+                }
+            };
+            let entry = lowest.entry(dev).or_insert(i64::MAX);
+            if first < *entry {
+                *entry = first;
+                grew = true;
+            }
+            found.push(Moved {
+                txn,
+                dev,
+                first,
+                reason,
+            });
+        }
+        if !grew {
+            return Ok(found);
+        }
+    }
 }
 
 /// A transaction to move out of the log.

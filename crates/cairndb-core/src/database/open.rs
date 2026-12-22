@@ -352,7 +352,7 @@ impl Database {
             held,
             clock: (0, 0),
             rules,
-            rule_failures: RefCell::new(Vec::new()),
+            rule_failures: RefCell::default(),
             quarantine_reports: Vec::new(),
             query_options: crate::query::ActiveQueryOptions::default(),
             live: crate::live::Live::default(),

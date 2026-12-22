@@ -210,6 +210,7 @@ Not covered here: a received `saw` that names the receiving device (its id diffe
 | `entry-001` | The canonical encoding and digest of every kind of write, clock readings in a transaction and behind a received one, `saw` with two devices. |
 | `values-001`, `values-002` | Values of every type in deterministic CBOR and in exports; values a write refuses. |
 | `received-001`, `received-002` | Received transactions refused for their encoding (check 1), schema (check 2) or values (check 3), and some that are taken in. |
+| `received-003`, `received-004` | Transactions no honest device makes that are taken in all the same, and translated: a clock that went back, and a `saw` that leaves out what a write it names had seen. |
 | `clock-001` | Ranges of clock readings and the ceiling, on receipt. |
 | `size-001` | The largest transaction on receipt and the largest an app may write. |
 | `export-001`, `counter-001` | Canonical JSON in exports and array columns; counter totals as 16-byte columns and exact decimals. |

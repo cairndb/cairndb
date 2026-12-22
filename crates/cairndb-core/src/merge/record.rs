@@ -22,6 +22,8 @@
 //! section 4). Translation needs the record as an older version shows it, from some of its
 //! writes, so the same merge serves both.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
@@ -32,18 +34,17 @@ use crate::encoding::cbor::{self, Item};
 use crate::encoding::json::Json;
 use crate::encoding::typed::{FieldValue, decode_field, sort_set, total_bytes};
 use crate::error::{Error, ErrorKind, Result};
-use crate::merge::custom::{CustomInput, RuleFailure, Version};
-use crate::merge::record_log::{LogChange, LogWrite, RecordLog};
+use crate::merge::custom::{CustomInput, RuleFailure, RuleFunction, Version};
+use crate::merge::record_log::{LogChange, LogWrite, Prefix, RecordLog};
+use crate::merge::rounds::Rounds;
+use crate::merge::standing::{Competing, ON_DELETE_DELETE_WINS, ON_DELETE_KEEP_BOTH, Standing};
 use crate::merge::{WriteId, to_value};
+use crate::migrate::stand_in;
 use crate::schema::chain::FieldId;
 use crate::schema::{FieldDef, FieldType};
 use crate::storage::derived::{ConflictRow, Derived, role};
 use crate::storage::{kind, op};
 use crate::value::Value;
-
-/// `onDelete` as the log stores it (`spec/storage.md` section 5.2).
-const ON_DELETE_KEEP_BOTH: i64 = 1;
-const ON_DELETE_DELETE_WINS: i64 = 3;
 
 /// CBOR `null`.
 const NULL: [u8; 1] = [0xf6];
@@ -52,9 +53,12 @@ fn corrupt(what: &str) -> Error {
     Error::new(ErrorKind::Storage, format!("the change log holds {what}"))
 }
 
-/// Collapses the current versions of an output that one migration step gave
-/// (`spec/migrations.md` section 4.5).
-pub(crate) trait Collapse {
+/// What a merge of translated writes asks of the translation, for the version and the current
+/// life it merges.
+pub(crate) trait Translation {
+    /// Collapses the current versions of an output that one migration step gave
+    /// (`spec/migrations.md` section 4.5).
+    ///
     /// The computed value of `group`, two or more writes whose changes to `field` come from
     /// the step `(version, place)`: deterministic CBOR, `null` for unset. `None` if the group
     /// stays as it is: the step's inputs conflict, the record does not show, or the step fails.
@@ -64,6 +68,27 @@ pub(crate) trait Collapse {
         field: FieldId,
         step: (u32, u32),
     ) -> Result<Option<Vec<u8>>>;
+
+    /// The value the step `(version, place)` gave `field` in write `w`, where the write's shape
+    /// holds only its stand-in. `None` if it cannot be worked out again: the step, or a
+    /// function or rule that feeds it, now fails or gives something else.
+    fn output(
+        &self,
+        w: usize,
+        field: FieldId,
+        step: (u32, u32),
+        stand_in: &[u8],
+    ) -> Result<Option<Vec<u8>>>;
+
+    /// Says that the merge needed a value that cannot be worked out again, and is not right.
+    fn lose(&self);
+
+    /// What [`Self::keep_base`] kept for `field` and `within`, if it is still held.
+    fn known_base(&self, field: FieldId, within: &Prefix) -> Option<Base>;
+
+    /// Keeps what `field` shows counted with only the writes of `within`: the base of a
+    /// conflict whose versions all saw just those.
+    fn keep_base(&self, field: FieldId, within: Prefix, base: &Base);
 }
 
 /// What a merge counts: some of a record's writes, each in its shape at one schema version.
@@ -80,23 +105,15 @@ pub(crate) struct Input<'a> {
     pub writes: &'a [Rc<LogWrite>],
     /// The writes the merge counts, in write order.
     pub subset: &'a [usize],
-    /// Collapses the versions of migration steps; `None` where no write has a step's change.
-    pub collapse: Option<&'a dyn Collapse>,
+    /// The translation that gave `writes`; `None` where no write has a step's change.
+    pub translation: Option<&'a dyn Translation>,
     /// Whether custom rule failures are reported to the app (not for older versions' states).
     pub report: bool,
 }
 
-/// A merge's result.
-pub(crate) struct Merged {
-    /// The record's derived rows.
-    pub derived: Derived,
-    /// Whether an open delete is a migration delete (`spec/migrations.md` section 4.2).
-    pub open_migration_delete: bool,
-}
-
 /// What a field shows.
 #[derive(Clone, Debug)]
-enum Shown {
+pub(crate) enum Shown {
     /// The value of one write (an index into the record's writes).
     Write(usize),
     /// A value that is no write's value: a custom rule's result or a computed version. `None`
@@ -106,11 +123,19 @@ enum Shown {
 
 /// The base of a conflict (`spec/merge-rules.md` section 6.2, `spec/storage.md` section 8).
 #[derive(Clone, Debug)]
-enum Base {
+pub(crate) enum Base {
     Absent,
     Write(usize),
     /// Deterministic CBOR of the value; `null` for unset.
     Value(Vec<u8>),
+}
+
+/// Why a custom rule gave no value.
+enum Failed {
+    /// The function failed, with its message.
+    Rule(String),
+    /// A value it takes cannot be worked out again ([`Translation::output`]).
+    Unknown,
 }
 
 /// One current version of a field: a write's change, or a **computed version** that stands for
@@ -140,17 +165,109 @@ enum Chosen {
 /// One record being merged.
 struct Context<'a> {
     input: &'a Input<'a>,
-    /// The writes of the current life, in write order.
-    life: Vec<usize>,
+    /// The writes of the current life, in write order, once they are needed.
+    life: OnceCell<Vec<usize>>,
+    /// What is known already of how the record stands after the writes merged.
+    standing: Option<&'a Standing>,
 }
 
-/// Merges the writes of `input`.
-pub(crate) fn merge(input: &Input<'_>) -> Result<Merged> {
-    let context = Context {
-        input,
-        life: current_life(input),
+/// Merges the writes of `input`: the record's derived rows.
+pub(crate) fn merge(input: &Input<'_>) -> Result<Derived> {
+    Context::new(input).derive()
+}
+
+/// How the record stands after the writes of `input`, which are those of `counted`, with the
+/// current versions of the value fields `fields`.
+pub(crate) fn standing(input: &Input<'_>, counted: Prefix, fields: &[FieldId]) -> Standing {
+    let context = Context::new(input);
+    let inserts: Vec<usize> = (input.subset.iter().copied())
+        .filter(|&i| kind::is_insert(input.writes[i].kind))
+        .collect();
+    let open = context.open_deletes();
+    Standing {
+        counted,
+        seen: input.log.seen_by_any(input.subset),
+        ended: input.log.seen_by_any(&inserts),
+        begun: context.begun(),
+        open,
+        current: fields
+            .iter()
+            .map(|&field| (field, input.log.unseen(&context.setting(field))))
+            .filter(|(_, current)| !current.is_empty())
+            .collect(),
+    }
+}
+
+/// What value field `field` shows in a record that stands as `standing`, and whether it has an
+/// open conflict. `input.subset` is not read. `None` if no write of the current life sets it.
+pub(crate) fn show(
+    input: &Input<'_>,
+    standing: &Standing,
+    field: FieldId,
+) -> Result<Option<(Shown, bool)>> {
+    let Some(current) = standing.current.get(&field) else {
+        return Ok(None);
     };
-    context.derive()
+    let record = Context {
+        input,
+        life: OnceCell::new(),
+        standing: Some(standing),
+    };
+    let Some((path, _, def)) = input.view.value_fields().find(|(_, id, _)| *id == field) else {
+        return Ok(None);
+    };
+    let context = FieldContext {
+        record: &record,
+        path,
+        field,
+        def,
+    };
+    context.show(current.clone(), &standing.counted).map(Some)
+}
+
+/// The value `shape`, write `w` in its shape, sets `field` to: deterministic CBOR, `null` for
+/// unset. `None` if the shape does not keep it and it cannot be worked out again.
+pub(crate) fn value_of<'w>(
+    translation: Option<&dyn Translation>,
+    shape: &'w LogWrite,
+    w: usize,
+    field: FieldId,
+) -> Result<Option<Cow<'w, [u8]>>> {
+    let Some(change) = shape.changes.get(&field) else {
+        return Ok(Some(Cow::Borrowed(&NULL)));
+    };
+    match (change.step, translation) {
+        (Some(step), Some(translation)) if stand_in::is_one(&change.value) => {
+            let value = translation.output(w, field, step, &change.value)?;
+            Ok(value.map(Cow::Owned))
+        }
+        _ => Ok(Some(Cow::Borrowed(&change.value))),
+    }
+}
+
+/// The value of field `def` that `shown` stands for; `None` if unset. `of_write` gives the
+/// bytes a write sets the field to.
+pub(crate) fn shown_value<'w>(
+    def: &FieldDef,
+    shown: &Shown,
+    of_write: impl FnOnce(usize) -> Result<Cow<'w, [u8]>>,
+) -> Result<Option<FieldValue>> {
+    match shown {
+        Shown::Write(w) => decode(&of_write(*w)?, def),
+        Shown::Value(value) => Ok(value.clone()),
+    }
+}
+
+/// A value as field `def` holds it; `None` for unset.
+fn decode(bytes: &[u8], def: &FieldDef) -> Result<Option<FieldValue>> {
+    let item =
+        cbor::decode(bytes).map_err(|_| corrupt("a value that is not deterministic CBOR"))?;
+    if matches!(item, Item::Null) {
+        return Ok(None);
+    }
+    decode_field(&item, def)
+        .map(Some)
+        .ok_or_else(|| corrupt("a value that does not fit its field"))
 }
 
 /// The writes of the current life, in write order: those no insert saw.
@@ -164,7 +281,68 @@ fn current_life(input: &Input<'_>) -> Vec<usize> {
     input.log.unseen_by(input.subset, &inserts)
 }
 
-impl Context<'_> {
+impl<'a> Context<'a> {
+    fn new(input: &'a Input<'a>) -> Self {
+        Self {
+            input,
+            life: OnceCell::new(),
+            standing: None,
+        }
+    }
+
+    /// The writes merged, with those of their devices before them.
+    fn counted(&self) -> Prefix {
+        let mut counted = Prefix::default();
+        for &w in self.input.subset {
+            counted.add(self.write(w));
+        }
+        counted
+    }
+
+    /// The writes of the current life, in write order.
+    fn life(&self) -> &[usize] {
+        self.life.get_or_init(|| match self.standing {
+            None => current_life(self.input),
+            Some(standing) => {
+                let mut life = self.input.log.members(&standing.counted);
+                life.retain(|&w| !standing.ended.holds(self.write(w)));
+                life
+            }
+        })
+    }
+
+    /// The writes of the current life that set value field `field`, in write order.
+    fn setting(&self, field: FieldId) -> Vec<usize> {
+        self.life()
+            .iter()
+            .copied()
+            .filter(|&w| {
+                self.write(w)
+                    .changes
+                    .get(&field)
+                    .is_some_and(|c| c.op == op::SET)
+            })
+            .collect()
+    }
+
+    /// Whether the current life has an insert.
+    fn begun(&self) -> bool {
+        (self.life().iter()).any(|&w| kind::is_insert(self.write_kind(w)))
+    }
+
+    /// The edits of the current life some delete in `open` did not see, for the choice of the
+    /// delete rule: every write but a delete is an edit.
+    fn unseen_edits(&self, open: &[usize]) -> Option<Competing> {
+        if open.is_empty() {
+            return None;
+        }
+        let log = self.input.log;
+        let seen = log.seen_by_all(&log.whole(), open);
+        let unseen = (self.life().iter().copied())
+            .filter(|&e| !kind::is_delete(self.write_kind(e)) && !seen.holds(self.write(e)));
+        Competing::of(log, unseen)
+    }
+
     fn write(&self, w: usize) -> &LogWrite {
         &self.input.writes[w]
     }
@@ -173,20 +351,12 @@ impl Context<'_> {
         self.write(w).kind
     }
 
-    fn saw(&self, a: usize, b: usize) -> bool {
-        self.input.log.saw(a, b)
-    }
-
-    fn derive(&self) -> Result<Merged> {
+    fn derive(&self) -> Result<Derived> {
         let counters = self.counters()?;
-        let (existence, open_migration_delete) = self.existence();
-        let Some(delete_conflicts) = existence else {
-            return Ok(Merged {
-                derived: Derived {
-                    counters,
-                    ..Derived::default()
-                },
-                open_migration_delete,
+        let Some(delete_conflicts) = self.existence() else {
+            return Ok(Derived {
+                counters,
+                ..Derived::default()
             });
         };
         let mut columns = BTreeMap::new();
@@ -211,23 +381,18 @@ impl Context<'_> {
         // Attachment changes to a collection whose attachments this version does not turn on
         // are kept, and merged once a version turns them on (`spec/storage.md` section 15.2).
         let (attachments, attachment_conflict) = if self.input.view.def.attachments.is_some() {
-            super::attachments::merge(self.input.log, self.input.writes, &self.life)
+            super::attachments::merge(self.input.log, self.input.writes, self.life())
         } else {
             (Vec::new(), false)
         };
-        Ok(Merged {
-            derived: Derived {
-                row: Some(columns),
-                conflict: !conflicts.is_empty()
-                    || !delete_conflicts.is_empty()
-                    || attachment_conflict,
-                counters,
-                conflicts,
-                delete_conflicts,
-                attachments,
-                ..Derived::default()
-            },
-            open_migration_delete,
+        Ok(Derived {
+            row: Some(columns),
+            conflict: !conflicts.is_empty() || !delete_conflicts.is_empty() || attachment_conflict,
+            counters,
+            conflicts,
+            delete_conflicts,
+            attachments,
+            ..Derived::default()
         })
     }
 
@@ -238,7 +403,7 @@ impl Context<'_> {
             if def.ty != FieldType::Counter {
                 continue;
             }
-            for &w in &self.life {
+            for &w in self.life() {
                 let write = self.write(w);
                 let Some(change) = write.changes.get(&field).filter(|c| c.op == op::ADD) else {
                     continue;
@@ -261,7 +426,7 @@ impl Context<'_> {
     /// them saw.
     fn open_deletes(&self) -> Vec<usize> {
         let (by_users, by_migrations): (Vec<usize>, Vec<usize>) = self
-            .life
+            .life()
             .iter()
             .copied()
             .filter(|&d| kind::is_delete(self.write_kind(d)))
@@ -309,47 +474,20 @@ impl Context<'_> {
     }
 
     /// Whether the record exists (`spec/merge-rules.md` section 8.1): `None` if it does not,
-    /// otherwise the open deletes of its delete conflict (empty without one). Also whether a
-    /// migration delete is open.
-    fn existence(&self) -> (Option<Vec<(i64, i64)>>, bool) {
-        if !self
-            .life
-            .iter()
-            .any(|&w| kind::is_insert(self.write_kind(w)))
-        {
-            return (None, false);
+    /// otherwise the open deletes of its delete conflict (empty without one).
+    fn existence(&self) -> Option<Vec<(i64, i64)>> {
+        if !self.begun() {
+            return None;
         }
-        let open = self.open_deletes();
-        let migration = open.iter().any(|&d| self.write_kind(d) != kind::DELETE);
-        if open.is_empty() {
-            return (Some(Vec::new()), migration);
-        }
-        // Every write but a delete is an edit; it is unseen if an open delete did not see it.
         // A device's delete closes its earlier ones of the same kind, so there are at most two
         // open ones for each device, however many writes the record has.
-        let unseen: Vec<usize> = self
-            .life
-            .iter()
-            .copied()
-            .filter(|&e| !kind::is_delete(self.write_kind(e)))
-            .filter(|&e| open.iter().any(|&d| !self.saw(d, e)))
-            .collect();
-        if unseen.is_empty() {
-            return (None, migration);
+        let open = self.open_deletes();
+        if open.is_empty() {
+            return Some(Vec::new());
         }
         // The delete rule, chosen from the competing writes as a merge rule is.
-        let competing = open.iter().chain(&unseen).map(|&w| self.write(w));
-        let rule = if competing
-            .clone()
-            .any(|w| w.on_delete == ON_DELETE_KEEP_BOTH)
-        {
-            ON_DELETE_KEEP_BOTH
-        } else {
-            competing
-                .max_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.order(b)))
-                .map_or(ON_DELETE_KEEP_BOTH, |w| w.on_delete)
-        };
-        let existence = match rule {
+        let rule = self.unseen_edits(&open)?.rule_with(self.input.log, &open);
+        match rule {
             ON_DELETE_KEEP_BOTH => {
                 let mut rows: Vec<(i64, i64)> = open
                     .iter()
@@ -360,8 +498,7 @@ impl Context<'_> {
             }
             ON_DELETE_DELETE_WINS => None,
             _ => Some(Vec::new()),
-        };
-        (existence, migration)
+        }
     }
 
     /// A set's column: each value some addition of which no removal of it saw
@@ -374,7 +511,7 @@ impl Context<'_> {
         let mut additions: Vec<(usize, Vec<u8>, FieldValue)> = Vec::new();
         // By each removed value's bytes: the writes that removed it, and those that added it.
         let mut removals: HashMap<Vec<u8>, (Vec<usize>, Vec<usize>)> = HashMap::new();
-        for &w in &self.life {
+        for &w in self.life() {
             let Some(change) = self.write(w).changes.get(&field) else {
                 continue;
             };
@@ -429,17 +566,7 @@ impl Context<'_> {
         def: &FieldDef,
         conflicts: &mut Vec<ConflictRow>,
     ) -> Result<SqlValue> {
-        let candidates: Vec<usize> = self
-            .life
-            .iter()
-            .copied()
-            .filter(|&w| {
-                self.write(w)
-                    .changes
-                    .get(&field)
-                    .is_some_and(|c| c.op == op::SET)
-            })
-            .collect();
+        let candidates = self.setting(field);
         if candidates.is_empty() {
             // No write in the record's current life: the default of this version.
             return Ok(def
@@ -491,10 +618,32 @@ impl Context<'_> {
             }
         }
         let value = match evaluation.shown {
-            Shown::Write(w) => field_ctx.decode(field_ctx.bytes_of(w))?,
+            Shown::Write(w) => {
+                if let Some(bytes) = field_ctx.bytes_of(w)? {
+                    field_ctx.decode(&bytes)?
+                } else {
+                    field_ctx.lose();
+                    None
+                }
+            }
             Shown::Value(value) => value,
         };
         Ok(value.as_ref().map_or(SqlValue::Null, FieldValue::to_sql))
+    }
+}
+
+/// The latest of a field's current versions, which are in write order.
+fn latest(versions: &[Ver]) -> Result<&Ver> {
+    versions
+        .last()
+        .ok_or_else(|| corrupt("a field with writes but no current version"))
+}
+
+/// What a field shows, as the base of a conflict above it.
+fn base_of(shown: Shown) -> Base {
+    match shown {
+        Shown::Write(w) => Base::Write(w),
+        Shown::Value(value) => Base::Value(value.map_or_else(|| NULL.to_vec(), |v| v.to_cbor())),
     }
 }
 
@@ -511,14 +660,30 @@ impl FieldContext<'_> {
         self.record.write(w).changes.get(&self.field)
     }
 
-    fn bytes_of(&self, w: usize) -> &[u8] {
-        self.change(w).map_or(&NULL[..], |c| c.value.as_slice())
+    fn bytes_of(&self, w: usize) -> Result<Option<Cow<'_, [u8]>>> {
+        let translation = self.record.input.translation;
+        value_of(translation, self.record.write(w), w, self.field)
     }
 
-    fn bytes<'v>(&'v self, v: &'v Ver) -> &'v [u8] {
+    fn bytes<'v>(&'v self, v: &'v Ver) -> Result<Option<Cow<'v, [u8]>>> {
+        match &v.computed {
+            Some((_, bytes)) => Ok(Some(Cow::Borrowed(bytes))),
+            None => self.bytes_of(v.write),
+        }
+    }
+
+    /// The value of a version, or what stands for it.
+    fn stored<'v>(&'v self, v: &'v Ver) -> &'v [u8] {
         match &v.computed {
             Some((_, bytes)) => bytes,
-            None => self.bytes_of(v.write),
+            None => self.change(v.write).map_or(&NULL, |c| &c.value),
+        }
+    }
+
+    /// Says that a value the merge needed cannot be worked out again.
+    fn lose(&self) {
+        if let Some(translation) = self.record.input.translation {
+            translation.lose();
         }
     }
 
@@ -528,25 +693,9 @@ impl FieldContext<'_> {
             .map_or(self.record.write(v.write).schema, |c| c.made)
     }
 
-    /// Whether a version saw write `w`. A computed version saw what every write of its group
-    /// saw.
-    fn ver_saw(&self, v: &Ver, w: usize) -> bool {
-        match &v.computed {
-            Some((group, _)) => group.iter().all(|&g| self.record.saw(g, w)),
-            None => self.record.saw(v.write, w),
-        }
-    }
-
     /// A value as the field holds it; `None` for unset.
     fn decode(&self, bytes: &[u8]) -> Result<Option<FieldValue>> {
-        let item =
-            cbor::decode(bytes).map_err(|_| corrupt("a value that is not deterministic CBOR"))?;
-        if matches!(item, Item::Null) {
-            return Ok(None);
-        }
-        decode_field(&item, self.def)
-            .map(Some)
-            .ok_or_else(|| corrupt("a value that does not fit its field"))
+        decode(bytes, self.def)
     }
 
     fn shown_of(&self, v: &Ver) -> Result<Shown> {
@@ -556,17 +705,16 @@ impl FieldContext<'_> {
         })
     }
 
-    /// The current versions among `candidates`, in write order, each group of one migration
+    /// The current versions: the writes `current`, in write order, each group of one migration
     /// step collapsed into a computed version where it can be (`spec/migrations.md`
     /// section 4.5). Equal values are not counted as one yet.
-    fn versions(&self, candidates: &[usize]) -> Result<Vec<Ver>> {
+    fn versions(&self, current: Vec<usize>) -> Result<Vec<Ver>> {
         let log = self.record.input.log;
-        let current = log.unseen(candidates);
         let plain = |w: usize| Ver {
             write: w,
             computed: None,
         };
-        let Some(hook) = self.record.input.collapse else {
+        let Some(hook) = self.record.input.translation else {
             return Ok(current.into_iter().map(plain).collect());
         };
         let mut groups: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
@@ -606,8 +754,15 @@ impl FieldContext<'_> {
     /// Equal values count as one: the latest of them stands for them all.
     fn distinct(&self, versions: &[Ver]) -> Vec<Ver> {
         let mut out: Vec<Ver> = Vec::new();
+        let mut values: Vec<Cow<'_, [u8]>> = Vec::new();
+        let short = versions.iter().any(|v| stand_in::is_one(self.stored(v)));
         for v in versions.iter().rev() {
-            if !out.iter().any(|o| self.bytes(o) == self.bytes(v)) {
+            let mut value = Cow::Borrowed(self.stored(v));
+            if short {
+                value = stand_in::short(self.stored(v));
+            }
+            if !values.contains(&value) {
+                values.push(value);
                 out.push(v.clone());
             }
         }
@@ -617,12 +772,9 @@ impl FieldContext<'_> {
 
     /// The merged state of the field, counting only `candidates`: writes to it, in write order.
     fn evaluate(&self, candidates: &[usize]) -> Result<Evaluation> {
-        let all = self.versions(candidates)?;
+        let all = self.versions(self.record.input.log.unseen(candidates))?;
         let versions = self.distinct(&all);
-        let latest = versions
-            .last()
-            .ok_or_else(|| corrupt("a field with writes but no current version"))?;
-        let shown = self.shown_of(latest)?;
+        let shown = self.shown_of(latest(&all)?)?;
         if versions.len() == 1 {
             return Ok(Evaluation {
                 shown,
@@ -638,9 +790,13 @@ impl FieldContext<'_> {
                 shown: shown.clone(),
                 conflict: None,
             }),
-            Chosen::KeepBoth => Ok(keep_both(self.base(candidates, &all)?)),
+            Chosen::KeepBoth => Ok(keep_both(self.base(
+                &self.record.counted(),
+                || candidates.to_vec(),
+                &all,
+            )?)),
             Chosen::Custom(name) => {
-                let base = self.base(candidates, &all)?;
+                let base = self.base(&self.record.counted(), || candidates.to_vec(), &all)?;
                 let Some(function) = self.record.input.db.rules.get(&name) else {
                     // Not registered on this device: keepBoth until it is.
                     return Ok(keep_both(base));
@@ -650,7 +806,15 @@ impl FieldContext<'_> {
                         shown: Shown::Value(value),
                         conflict: None,
                     }),
-                    Err(message) => {
+                    Err(failed) => {
+                        let message = match failed {
+                            Failed::Rule(message) => message,
+                            // The conflict stays open until the value can be worked out.
+                            Failed::Unknown => {
+                                "a value it needs cannot be worked out again by its migration step"
+                                    .to_owned()
+                            }
+                        };
                         if self.record.input.report {
                             self.record.input.db.report_rule_failure(RuleFailure {
                                 collection: self.record.input.view.name.to_owned(),
@@ -667,30 +831,34 @@ impl FieldContext<'_> {
         }
     }
 
-    /// The value the field shows, counting only `candidates`, as [`Self::evaluate`] gives it
-    /// but without the conflict. Only a registered custom rule needs the base, so only then
-    /// does this look further back; failures of the function are not reported here, as the
-    /// value is only a base of a later conflict.
-    fn shown(&self, candidates: &[usize]) -> Result<Shown> {
-        let all = self.versions(candidates)?;
+    /// What the field shows and whether it is in open conflict, given its current versions
+    /// before collapsing: as [`Self::evaluate`] gives them, but without the conflict, whose
+    /// base only a registered custom rule needs. Its failures are not reported here.
+    fn show(&self, current: Vec<usize>, counted: &Prefix) -> Result<(Shown, bool)> {
+        let all = self.versions(current)?;
         let versions = self.distinct(&all);
-        let latest = versions
-            .last()
-            .ok_or_else(|| corrupt("a field with writes but no current version"))?;
-        if versions.len() == 1 {
-            return self.shown_of(latest);
+        let shown = self.shown_of(latest(&all)?)?;
+        if versions.len() == 1 || matches!(self.choose_rule(&all), Chosen::LastWins) {
+            return Ok((shown, false));
         }
-        let Chosen::Custom(name) = self.choose_rule(&all) else {
-            return self.shown_of(latest);
+        let Some((name, function)) = self.registered_rule(&all) else {
+            return Ok((shown, true));
         };
-        let Some(function) = self.record.input.db.rules.get(&name) else {
-            return self.shown_of(latest);
+        let base = self.base(counted, || self.record.setting(self.field), &all)?;
+        let (shown, conflict) = match self.call_custom(name, function, &base, &versions)? {
+            Ok(value) => (Shown::Value(value), false),
+            Err(failed) => {
+                if matches!(failed, Failed::Unknown) {
+                    self.lose();
+                }
+                (shown, true)
+            }
         };
-        let base = self.base(candidates, &all)?;
-        match self.call_custom(&name, function.as_ref(), &base, &versions)? {
-            Ok(value) => Ok(Shown::Value(value)),
-            Err(_) => self.shown_of(latest),
+        // It is the base of the next round.
+        if let Some(translation) = self.record.input.translation {
+            translation.keep_base(self.field, counted.clone(), &base_of(shown.clone()));
         }
+        Ok((shown, conflict))
     }
 
     /// The rule of the current versions (`spec/data-model.md` section 9.2): `keepBoth` if any
@@ -718,65 +886,158 @@ impl FieldContext<'_> {
         }
     }
 
-    /// The base: the field's value counted with only the writes every current version saw.
-    fn base(&self, candidates: &[usize], current: &[Ver]) -> Result<Base> {
-        let seen_by_all = |w: usize| current.iter().all(|v| self.ver_saw(v, w));
-        let below: Vec<usize> = candidates
-            .iter()
-            .copied()
-            .filter(|&w| seen_by_all(w))
-            .collect();
-        if below.is_empty() {
-            // The record existed before the versions, but no write they all saw sets the
-            // field: the base is the field's default, if it has one, of the oldest version
-            // the versions count as made under.
-            if !self.record.life.iter().any(|&w| seen_by_all(w)) {
-                return Ok(Base::Absent);
-            }
-            let input = self.record.input;
-            let oldest = current
-                .iter()
-                .map(|v| self.made(v))
-                .min()
-                .unwrap_or(input.version)
-                .min(input.version);
-            let default = input.db.default_in(oldest, input.view, self.field);
-            return Ok(match default {
-                Some(value) => Base::Value(value.to_cbor()),
-                None => Base::Absent,
-            });
+    /// The base: the field's value counted with only the writes every current version saw. At
+    /// an earlier round, those are also among the writes every later round's versions saw, which
+    /// matters only where a faulty device's `saw` leaves some out.
+    ///
+    /// Where those are in conflict under a registered custom rule, their value depends on a base
+    /// of their own, and so on back, once for each round of conflict. The number of rounds
+    /// comes from the writes received, so they are not worked out inside one another: this goes
+    /// back to the oldest base that needs no other, then runs the rule for each round, oldest
+    /// first.
+    ///
+    /// `counted` holds the writes the merge counts, and `candidates` gives those of the current
+    /// life that set the field.
+    fn base(
+        &self,
+        counted: &Prefix,
+        candidates: impl FnOnce() -> Vec<usize>,
+        current: &[Ver],
+    ) -> Result<Base> {
+        let translation = self.record.input.translation;
+        let known = |within: &Prefix| translation.and_then(|t| t.known_base(self.field, within));
+        let mut within = self.seen_by_all(counted, current);
+        if let Some(base) = known(&within) {
+            return Ok(base);
         }
-        Ok(match self.shown(&below)? {
-            Shown::Write(w) => Base::Write(w),
-            Shown::Value(value) => {
-                Base::Value(value.map_or_else(|| NULL.to_vec(), |v| v.to_cbor()))
+        let rounds = Rounds::new(self.record.input.log, &candidates());
+        // The rounds whose rule still waits for its base, latest first.
+        let mut waiting: Vec<(&str, &RuleFunction, Vec<Ver>, Prefix)> = Vec::new();
+        let mut base = loop {
+            if let Some(base) = known(&within) {
+                break base;
             }
-        })
+            let below = rounds.current(&within);
+            if below.is_empty() {
+                let of = waiting.last().map_or(current, |(_, _, all, _)| all);
+                break self.base_without_write(&within, of);
+            }
+            let all = self.versions(below)?;
+            match self.registered_rule(&all) {
+                Some((name, function)) if self.distinct(&all).len() > 1 => {
+                    let next = self.seen_by_all(&within, &all);
+                    waiting.push((name, function, all, std::mem::replace(&mut within, next)));
+                }
+                // Only a registered custom rule needs the base: any other shows the latest.
+                _ => {
+                    let base = base_of(self.shown_of(latest(&all)?)?);
+                    if let Some(translation) = translation {
+                        translation.keep_base(self.field, within, &base);
+                    }
+                    break base;
+                }
+            }
+        };
+        // A failure of the function is not reported here: the value is only a base of a later
+        // conflict.
+        while let Some((name, function, all, within)) = waiting.pop() {
+            let versions = self.distinct(&all);
+            let shown = match self.call_custom(name, function, &base, &versions)? {
+                Ok(value) => Shown::Value(value),
+                Err(failed) => {
+                    if matches!(failed, Failed::Unknown) {
+                        self.lose();
+                    }
+                    self.shown_of(latest(&all)?)?
+                }
+            };
+            base = base_of(shown);
+            if let Some(translation) = translation {
+                translation.keep_base(self.field, within, &base);
+            }
+        }
+        Ok(base)
     }
 
-    fn base_value(&self, base: &Base) -> Result<Value> {
-        Ok(match base {
-            Base::Absent => Value::Null,
-            Base::Write(w) => to_value(self.decode(self.bytes_of(*w))?, self.def),
-            Base::Value(bytes) => to_value(self.decode(bytes)?, self.def),
-        })
+    /// The writes of `within` that every version saw.
+    fn seen_by_all(&self, within: &Prefix, versions: &[Ver]) -> Prefix {
+        // A computed version saw what every write of its group saw.
+        let writes: Vec<usize> = versions
+            .iter()
+            .flat_map(|v| match &v.computed {
+                Some((group, _)) => group.as_slice(),
+                None => std::slice::from_ref(&v.write),
+            })
+            .copied()
+            .collect();
+        self.record.input.log.seen_by_all(within, &writes)
+    }
+
+    /// The base when no write that all of `current` saw, those of `seen`, sets the field: if
+    /// the record existed before them, the field's default, if it has one, of the oldest
+    /// version they count as made under.
+    fn base_without_write(&self, seen: &Prefix, current: &[Ver]) -> Base {
+        let input = self.record.input;
+        let mut life = self.record.life().iter();
+        if !life.any(|&w| seen.holds(&input.log.writes[w])) {
+            return Base::Absent;
+        }
+        let oldest = current
+            .iter()
+            .map(|v| self.made(v))
+            .min()
+            .unwrap_or(input.version)
+            .min(input.version);
+        match input.db.default_in(oldest, input.view, self.field) {
+            Some(value) => Base::Value(value.to_cbor()),
+            None => Base::Absent,
+        }
+    }
+
+    /// The custom rule that merges `current`, if it is one and the app registered it: its name
+    /// and function.
+    fn registered_rule(&self, current: &[Ver]) -> Option<(&str, &RuleFunction)> {
+        let Chosen::Custom(name) = self.choose_rule(current) else {
+            return None;
+        };
+        let rules = &self.record.input.db.rules;
+        let (name, function) = rules.get_key_value(&name)?;
+        Some((name, function.as_ref()))
+    }
+
+    /// The base's value; `None` if it cannot be worked out again.
+    fn base_value(&self, base: &Base) -> Result<Option<Value>> {
+        let value = match base {
+            Base::Absent => None,
+            Base::Write(w) => match self.bytes_of(*w)? {
+                Some(bytes) => self.decode(&bytes)?,
+                None => return Ok(None),
+            },
+            Base::Value(bytes) => self.decode(bytes)?,
+        };
+        Ok(Some(to_value(value, self.def)))
     }
 
     /// Runs a custom rule. The outer error is a storage failure; the inner one, the
-    /// function's failure, which makes the field `keepBoth` (`spec/merge-rules.md` section 5.6).
+    /// function's failure or a value it cannot be given, which makes the field `keepBoth` (`spec/merge-rules.md` section 5.6).
     fn call_custom(
         &self,
         name: &str,
-        function: &crate::merge::custom::RuleFunction,
+        function: &RuleFunction,
         base: &Base,
         versions: &[Ver],
-    ) -> Result<std::result::Result<Option<FieldValue>, String>> {
-        let base = self.base_value(base)?;
+    ) -> Result<std::result::Result<Option<FieldValue>, Failed>> {
+        let Some(base) = self.base_value(base)? else {
+            return Ok(Err(Failed::Unknown));
+        };
         let mut inputs = Vec::with_capacity(versions.len());
         for v in versions {
             let write = self.record.write(v.write);
+            let Some(bytes) = self.bytes(v)? else {
+                return Ok(Err(Failed::Unknown));
+            };
             inputs.push(Version {
-                value: to_value(self.decode(self.bytes(v))?, self.def),
+                value: to_value(self.decode(&bytes)?, self.def),
                 author: None,
                 device: write.device,
                 time: write.wall,
@@ -802,7 +1063,7 @@ impl FieldContext<'_> {
                 .map_err(|e| format!("custom:{name} returned a value that does not fit: {e}")),
             Err(message) => Err(message),
         };
-        Ok(result)
+        Ok(result.map_err(Failed::Rule))
     }
 }
 
@@ -884,7 +1145,7 @@ mod tests {
             log,
             writes: &writes,
             subset,
-            collapse: None,
+            translation: None,
             report: false,
         })
     }
@@ -1040,11 +1301,8 @@ mod tests {
             });
             let mut check = |input: &Input<'_>| {
                 let (life, open, values) = by_definition(input, field);
-                let context = Context {
-                    input,
-                    life: current_life(input),
-                };
-                assert_eq!(context.life, life, "case {case}: the current life");
+                let context = Context::new(input);
+                assert_eq!(context.life(), life, "case {case}: the current life");
                 assert_eq!(context.open_deletes(), open, "case {case}: open deletes");
                 let (_, _, def) = input.view.value_fields().next().unwrap();
                 assert_eq!(

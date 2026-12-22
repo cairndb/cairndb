@@ -450,6 +450,8 @@ impl Database {
                 "a snapshot is taken in only by an empty database, or to start again",
             ));
         }
+        // Every record is new: each is computed once, when the whole content is in.
+        self.to_compute.all = !used && !options.restart;
         let compacted_refused = || {
             invalid(
                 "a snapshot made by a device that compacted, which this device does not take in \

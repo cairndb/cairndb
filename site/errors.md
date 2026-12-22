@@ -30,6 +30,8 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 `migrationFailed` (`MigrationFailedError`). In development mode, a custom migration function failed, or its examples did not match, while the database moved to a new schema version. Opening fails and the database stays on the version it had. Outside development mode the same name arrives as an event (`db.on("migrationFailed")`), and opening goes on.
 
+`restore` also fails with it when a migration step gave the old value and CairnDB cannot work that value out again, because a migration function or merge rule it needs now fails, is not registered or gives another result. Nothing is written.
+
 **Fix:** Fix the migration function the message names, or its examples; in release builds the step's outputs keep older values until a retry succeeds.
 
 ## Encrypted databases

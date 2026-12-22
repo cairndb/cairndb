@@ -255,6 +255,7 @@ Restoring writes an old value again as a new, ordinary write. It does not undo l
 - The value is the one a given write of the record set the field to, as history shows it: in the write's shape at the device's version, translated by migrations if any are ([migrations.md section 6](migrations.md#6-history)). That write may be any write in the log, from any life of the record, also one the history setting no longer shows: the setting limits what history reads return, not what can be restored.
 - Restoring works on a record that exists; otherwise, or if the write did not set that field of that record, it fails with `notFound`.
 - Only value fields can be restored. Counters and sets change only by additions and removals, so restoring one fails with `invalidValue`.
+- A value that a migration step gave may have to be worked out again ([storage.md section 13](storage.md#13-migrated-writes)). If a function or merge rule it needs fails now, is not registered or gives another result, restoring fails with `migrationFailed` and writes nothing.
 - Restoring "no value" to a `required` field fails with `required`, as any write that unsets it.
 
 ## 9. Schema changes

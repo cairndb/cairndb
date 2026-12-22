@@ -14,6 +14,7 @@ use crate::encoding::typed::{FieldValue, coerce, decode_field};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::merge::custom::Version;
 use crate::merge::{WriteId, to_value};
+use crate::migrate::translate::{ChangeBytes, change_bytes};
 use crate::platform::DeviceId;
 use crate::schema::chain::FieldId;
 use crate::schema::{FieldDef, FieldType};
@@ -102,11 +103,12 @@ fn change_value(
     field: FieldId,
     def: &FieldDef,
 ) -> Result<Value> {
-    let bytes = crate::migrate::translate::change_bytes(db, dev, number, field)?;
-    let Some(bytes) = bytes else {
-        return Ok(Value::Null);
-    };
-    decode_value(&bytes, def)
+    let bytes = change_bytes(db, dev, number, field)?;
+    match bytes {
+        Some(ChangeBytes::Known(bytes)) => decode_value(&bytes, def),
+        // The base of a conflict that its step does not give again shows as no value.
+        Some(ChangeBytes::Unknown) | None => Ok(Value::Null),
+    }
 }
 
 fn decode_value(bytes: &[u8], def: &FieldDef) -> Result<Value> {

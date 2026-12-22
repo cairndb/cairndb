@@ -224,6 +224,8 @@ export class Collection<S extends Shape = AnyShape> {
    * @throws {NotFoundError} if record `key` does not exist, or `write` did not set `field` of
    * it. A write the history setting no longer shows can still be restored.
    * @throws {InvalidValueError} if `field` is a counter or a set, or `write` is not a write id.
+   * @throws {MigrationFailedError} if a migration step gave the value and it cannot be worked out
+   * again: a migration function or merge rule it needs fails, is missing or changed.
    * @throws {RequiredError} if the old value leaves a required field empty.
    */
   async restore(key: string, field: FieldOf<S>, write: WriteId): Promise<void> {

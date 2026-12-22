@@ -19,6 +19,7 @@ use crate::encoding::cbor::Encoder;
 use crate::error::{Error, ErrorKind, Result};
 use crate::merge::clock::WALL_CEILING;
 use crate::merge::history::kept;
+use crate::merge::quarantine::may_be_quarantined;
 use crate::merge::record_log::{LogWrite, RecordLog, device_numbers};
 use crate::platform::DeviceId;
 use crate::schema::chain::{CollectionId, FieldId};
@@ -276,8 +277,8 @@ impl Database {
     }
 
     /// The transactions at or below `limit` whose writes are all updates that only set
-    /// values, made under a version this device holds, and that saw no transaction made under
-    /// a newer one: by local transaction number.
+    /// values, made under a version this device holds, and that do not depend on a transaction
+    /// made under a newer one: by local transaction number.
     ///
     /// Also gives every transaction at or below `limit` that meets the schema conditions,
     /// whatever its writes: only those may hold a replacing write, since a later schema move
@@ -287,17 +288,11 @@ impl Database {
     /// third value is where the next call goes on, or `None` once the scan reached the end.
     fn candidates(&self, limit: &HashMap<i64, i64>) -> Result<Candidates> {
         let cursor = self.compact_cursor()?;
-        let devs = device_numbers(&self.conn)?;
-        let mut statement = self.conn.prepare(
-            "SELECT dev, MIN(first) FROM cairn_transactions WHERE schema > ?1 GROUP BY dev",
-        )?;
-        let newer: HashMap<i64, i64> = statement
-            .query_map([self.version], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let newer = may_be_quarantined(self)?;
         // Streamed, a row at a time; transactions compacted before have no writes and are
         // left out.
         let mut statement = self.conn.prepare(
-            "SELECT t.txn, t.dev, t.first, t.last, t.saw FROM cairn_transactions t
+            "SELECT t.txn, t.dev, t.first, t.last FROM cairn_transactions t
              WHERE t.schema <= ?1 AND EXISTS (SELECT 1 FROM cairn_writes w WHERE w.txn = t.txn)
              ORDER BY t.txn",
         )?;
@@ -318,29 +313,13 @@ impl Database {
         let mut eligible = HashSet::new();
         let (mut examined, mut next) = (0_usize, None);
         while let Some(row) = rows.next()? {
-            let (txn, dev, first, last, saw): (i64, i64, i64, i64, Vec<u8>) = (
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            );
+            let (txn, dev, first, last): (i64, i64, i64, i64) =
+                (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
             if limit.get(&dev).is_none_or(|&n| last > n) {
                 continue;
             }
-            if !newer.is_empty() {
-                let saw = crate::merge::record_log::read_vector(&saw, &devs)?;
-                let saw_newer = newer.iter().any(|(d, nf)| {
-                    let seen = if *d == dev {
-                        first - 1
-                    } else {
-                        saw.get(d).copied().unwrap_or(0)
-                    };
-                    seen >= *nf
-                });
-                if saw_newer {
-                    continue;
-                }
+            if newer.contains(&txn) {
+                continue;
             }
             eligible.insert(txn);
             if txn <= cursor || next.is_some() {
@@ -433,10 +412,10 @@ impl Database {
                 && candidates.contains_key(&write.txn)
                 && !referenced.contains(&(write.dev, write.number))
         };
-        // Each write saw the one before it in write order: then every write saw or was seen by
-        // every other, and one pass from the latest down, keeping the nearest later writer of
-        // each field, finds every replacing write in linear time.
-        if (1..writes.len()).all(|i| log.saw(i, i - 1)) {
+        // Each write saw every one before it in write order: one pass from the latest down,
+        // keeping the nearest later writer of each field, finds every replacing write in
+        // linear time.
+        if log.is_chain() {
             let first_delete = writes
                 .iter()
                 .position(|w| matches!(w.stored_kind, kind::DELETE | kind::KEEP))
@@ -445,8 +424,9 @@ impl Database {
             let mut next_structural: Option<usize> = None;
             for e in (0..writes.len()).rev() {
                 let write = &writes[e];
-                // Every delete and keep must have seen `e`: in a chain, come after it.
-                if e < first_delete && removable(e) {
+                // Every delete and keep must have seen `e`: in a chain, come after it. And `e`
+                // must have seen a write: in a chain, not be the first.
+                if (1..first_delete).contains(&e) && removable(e) {
                     let w = write
                         .changes
                         .keys()
@@ -492,16 +472,20 @@ impl Database {
 /// that saw it and changes one of its fields, provided that
 ///
 /// - it is an update of an `eligible` transaction (at or below the limit, made under a version
-///   this device holds, having seen no transaction made under a newer one) that sets every
+///   this device holds, depending on no transaction made under a newer one) that sets every
 ///   field `e` sets, under the same delete rule and a schema version at least as new;
 /// - every other write of the record that changes one of those fields, or is an insert, a
-///   delete or a keep, saw it or was seen by it, and saw it if it saw `e`: so wherever `e` is
-///   in a write's past, so is the replacing write, and `e` is never a current version or a base;
+///   delete or a keep, saw it or was seen by it;
+/// - so did every other such write that saw `e`, so wherever `e` is in the past of a write to
+///   its fields, so is the replacing write, and `e` is never a current version or a base;
 /// - every delete and keep of the record saw `e`, and every insert saw `e` or was seen by it,
-///   so `e` decides no record life and is never an edit a delete did not see.
+///   so `e` decides no record life and is never an edit a delete did not see;
+/// - `e` saw a write of the record that is still there, and if some write saw `e` but not the
+///   replacing one, every write that saw `e` saw all that `e` saw.
 ///
-/// Other writes (counter additions, set changes and updates of other fields) never read `e`'s
-/// fields, so they do not count.
+/// The last is for the base of a conflict in another field, which also asks whether the record
+/// existed before the conflict's versions: `e` may be all they saw of it where a faulty
+/// device's `saw` leaves out what `e` had seen. An honest device's never does.
 fn replacer(log: &RecordLog, present: &[bool], e: usize, eligible: &HashSet<i64>) -> Option<usize> {
     let writes = &log.writes;
     let old = &writes[e];
@@ -514,7 +498,25 @@ fn replacer(log: &RecordLog, present: &[bool], e: usize, eligible: &HashSet<i64>
     if !replaces(old, &writes[w], eligible) {
         return None;
     }
-    for x in (0..writes.len()).filter(|&x| present[x] && x != w && x != e && relevant(x)) {
+    if !(0..writes.len()).any(|y| present[y] && log.saw(e, y)) {
+        return None;
+    }
+    let past = log.past(e);
+    let saw_all = |x: usize| (past.last().iter()).all(|&(dev, n)| log.seen_of(x, dev) >= n);
+    // Whether a write saw `e` but not `w`, and whether one that saw `e` lacks some of its past.
+    let mut without = false;
+    let mut lacking = !saw_all(w);
+    for x in (0..writes.len()).filter(|&x| present[x] && x != w && x != e) {
+        if log.saw(x, e) {
+            without |= !log.saw(x, w);
+            lacking |= !saw_all(x);
+            if without && lacking {
+                return None;
+            }
+        }
+        if !relevant(x) {
+            continue;
+        }
         if !(log.saw(x, w) || log.saw(w, x)) || (log.saw(x, e) && !log.saw(x, w)) {
             return None;
         }
@@ -546,7 +548,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    use crate::encoding::typed::FieldValue;
     use crate::merge::exchange::Entry;
+    use crate::merge::made::Made;
+    use crate::storage::kind;
     use crate::{Database, ErrorKind, Location, Schema, TestPlatform, Value};
 
     fn schema(history: &str) -> Schema {
@@ -631,6 +636,205 @@ mod tests {
         );
         // Compacting again removes nothing more.
         assert_eq!(b.compact_to(&frontier).unwrap().transactions, 0);
+    }
+
+    /// C's write saw B's, but not the insert B's write saw, as no honest device's would: B's
+    /// write hides the insert's value, so it stays.
+    #[test]
+    fn a_write_that_leaves_out_what_it_follows_replaces_nothing() {
+        let write = |device, kind, saw, text: &str| Made {
+            device,
+            number: 1,
+            saw,
+            wall: i64::from(device),
+            kind,
+            on_delete: 1,
+            set: vec![("text".to_owned(), FieldValue::Str(text.to_owned()))],
+        };
+        let mut db = open(b'D', r#""off""#);
+        let entries: Vec<Entry> = [
+            write(1, kind::INSERT, vec![], "a"),
+            write(2, kind::UPDATE, vec![(1, 1)], "b"),
+            write(3, kind::UPDATE, vec![(2, 1)], "c"),
+        ]
+        .iter()
+        .map(|made| made.entry(&db, "notes", 1))
+        .collect();
+        assert_eq!(db.apply(&entries).unwrap().applied, 3);
+        db.compact_to(&db.version_vector().unwrap()).unwrap();
+        db.check_derived_tables().unwrap();
+        assert_eq!(writes(&db), 3);
+    }
+
+    /// B's writes are updates that saw a write of C, which saw one made under a version this
+    /// device does not hold; B's do not say so, as no honest device's would. A move to that
+    /// version may quarantine them all, so none of their writes goes.
+    #[test]
+    fn a_write_that_depends_on_a_newer_version_unsaid_stays() {
+        let write = |device, number, kind, saw, text: &str| Made {
+            device,
+            number,
+            saw,
+            wall: i64::from(device) * 10 + number,
+            kind,
+            on_delete: 1,
+            set: vec![("text".to_owned(), FieldValue::Str(text.to_owned()))],
+        };
+        let first = schema(r#""off""#);
+        let mut second = first.clone();
+        second.version = 2;
+        let platform = Box::new(TestPlatform::new(1_000, 9));
+        let ahead = Database::open(Location::Memory, "test", &[first, second], platform).unwrap();
+        let mut db = open(b'D', r#""off""#);
+        let entries: Vec<Entry> = [
+            (write(1, 1, kind::INSERT, vec![], "a"), 1),
+            (write(2, 1, kind::UPDATE, vec![(1, 1)], "b"), 2),
+            (write(3, 1, kind::UPDATE, vec![(1, 1), (2, 1)], "c"), 1),
+            (write(4, 1, kind::UPDATE, vec![(1, 1), (3, 1)], "d"), 1),
+            (write(4, 2, kind::UPDATE, vec![(1, 1), (3, 1)], "e"), 1),
+        ]
+        .iter()
+        .map(|(made, schema)| made.entry(&ahead, "notes", *schema))
+        .collect();
+        assert_eq!(db.apply(&entries).unwrap().applied, 5);
+        db.compact_to(&db.version_vector().unwrap()).unwrap();
+        assert_eq!(writes(&db), 5);
+    }
+
+    /// C's write sets a field no version B holds knows, and D's saw it. A later version may
+    /// find that value bad, and quarantine both: neither's writes go, and the move works.
+    #[test]
+    fn a_write_that_depends_on_an_unknown_field_stays() {
+        let version = |version: u32, more: &str| {
+            Schema::parse(&format!(
+                r#"{{"version": {version}, "collections": {{"notes": {{"primaryKey": "id",
+                    "history": "off", "fields": {{"id": {{"type": "string"}},
+                        "text": {{"type": "string"}}{more}}}}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let first = version(1, "");
+        // As the sender has it, the field holds strings; this device's next version has numbers.
+        let strings = version(1, r#", "wider": {"type": "string"}"#);
+        let numbers = version(2, r#", "wider": {"type": "integer"}"#);
+        let open = |schemas: &[Schema]| {
+            let platform = Box::new(TestPlatform::new(1_000, 9));
+            Database::open(Location::Memory, "test", schemas, platform).unwrap()
+        };
+        let sender = open(std::slice::from_ref(&strings));
+        let mut db = open(std::slice::from_ref(&first));
+        let hash = |db: &Database| db.chain.hash(1);
+        let made = |device, number, kind, saw, field: &str, text: &str| Made {
+            device,
+            number,
+            saw,
+            wall: i64::from(device) * 10 + number,
+            kind,
+            on_delete: 1,
+            set: vec![(field.to_owned(), FieldValue::Str(text.to_owned()))],
+        };
+        let entries: Vec<Entry> = [
+            made(1, 1, kind::INSERT, vec![], "text", "a"),
+            made(2, 1, kind::UPDATE, vec![(1, 1)], "wider", "x"),
+            made(3, 1, kind::UPDATE, vec![(1, 1), (2, 1)], "text", "c"),
+            made(3, 2, kind::UPDATE, vec![(1, 1), (2, 1)], "text", "d"),
+        ]
+        .iter()
+        .map(|made| {
+            // Under the hash of this device's version 1.
+            let bytes = made.entry(&sender, "notes", 1).as_bytes().to_vec();
+            let (old, new) = (hash(&sender), hash(&db));
+            let at = bytes.windows(32).position(|part| part == old).unwrap();
+            let mut entry = bytes;
+            entry[at..at + 32].copy_from_slice(&new);
+            Entry::from_bytes(entry)
+        })
+        .collect();
+        assert_eq!(db.apply(&entries).unwrap().applied, 4);
+        db.compact_to(&db.version_vector().unwrap()).unwrap();
+        assert_eq!(writes(&db), 4);
+        db.migrate(&[first, numbers]).unwrap();
+        assert_eq!(writes(&db), 1);
+    }
+
+    /// B's write is all D and E saw of the record, as no honest devices' would be: it shows
+    /// that the record existed before their conflict, whose base is then the field's default.
+    #[test]
+    fn a_write_that_shows_the_record_existed_stays() {
+        let schema = Schema::parse(
+            r#"{"version": 1, "collections": {"notes": {"primaryKey": "id", "history": "off",
+                "fields": {"id": {"type": "string"}, "text": {"type": "string"},
+                    "level": {"type": "string", "default": "low"}}}}}"#,
+        )
+        .unwrap();
+        let platform = Box::new(TestPlatform::new(1_000, 9));
+        let mut db = Database::open(Location::Memory, "test", &[schema], platform).unwrap();
+        let made = |device, kind, saw, field: &str, text: &str| Made {
+            device,
+            number: 1,
+            saw,
+            wall: i64::from(device),
+            kind,
+            on_delete: 1,
+            set: vec![(field.to_owned(), FieldValue::Str(text.to_owned()))],
+        };
+        let entries: Vec<Entry> = [
+            made(1, kind::INSERT, vec![], "text", "a"),
+            made(2, kind::UPDATE, vec![(1, 1)], "text", "b"),
+            made(3, kind::UPDATE, vec![(1, 1), (2, 1)], "text", "c"),
+            made(4, kind::UPDATE, vec![(2, 1)], "level", "d"),
+            made(5, kind::UPDATE, vec![(2, 1)], "level", "e"),
+        ]
+        .iter()
+        .map(|made| made.entry(&db, "notes", 1))
+        .collect();
+        assert_eq!(db.apply(&entries).unwrap().applied, 5);
+        let before = db.conflicts("notes", "k").unwrap();
+        db.compact_to(&db.version_vector().unwrap()).unwrap();
+        db.check_derived_tables().unwrap();
+        assert_eq!(db.conflicts("notes", "k").unwrap(), before);
+        assert_eq!(writes(&db), 5);
+    }
+
+    /// One pair of writes made at the same time, then a long run by one device that updates two
+    /// fields in turn: each write between two updates of a field saw the first and not the
+    /// second, and the run still goes, but for the last of each field.
+    #[test]
+    fn a_run_after_one_concurrent_pair_compacts() {
+        let schema = Schema::parse(
+            r#"{"version": 1, "collections": {"notes": {"primaryKey": "id", "history": "off",
+                "fields": {"id": {"type": "string"}, "text": {"type": "string"},
+                    "level": {"type": "string"}}}}}"#,
+        )
+        .unwrap();
+        let platform = Box::new(TestPlatform::new(1_000, 9));
+        let mut db = Database::open(Location::Memory, "test", &[schema], platform).unwrap();
+        let made = |device, number, kind, saw, field: &str| Made {
+            device,
+            number,
+            saw,
+            wall: number * 10 + i64::from(device),
+            kind,
+            on_delete: 1,
+            set: vec![(field.to_owned(), FieldValue::Str(format!("{number}")))],
+        };
+        let mut all = vec![
+            made(1, 1, kind::INSERT, vec![], "text"),
+            made(2, 1, kind::UPDATE, vec![(1, 1)], "text"),
+            made(1, 2, kind::UPDATE, vec![], "text"),
+        ];
+        all.extend((3..103).map(|n| {
+            let field = if n % 2 == 0 { "text" } else { "level" };
+            made(1, n, kind::UPDATE, vec![(2, 1)], field)
+        }));
+        let entries: Vec<Entry> = all.iter().map(|m| m.entry(&db, "notes", 1)).collect();
+        assert_eq!(db.apply(&entries).unwrap().applied, 103);
+        let before = db.get("notes", "k").unwrap();
+        db.compact_to(&db.version_vector().unwrap()).unwrap();
+        db.check_derived_tables().unwrap();
+        assert_eq!(db.get("notes", "k").unwrap(), before);
+        // The insert and the last write of each field, and no more than the pair with them.
+        assert!(writes(&db) <= 5, "{} writes left", writes(&db));
     }
 
     /// Nothing goes while the history setting still shows it, or above the frontier.
