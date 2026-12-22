@@ -95,55 +95,54 @@ function contentStream(
   signal: AbortSignal | undefined,
 ): ReadableStream<Uint8Array> {
   let stop = () => {};
-  // Names the stream in `letGo`.
+  // Names the source in `letGo`.
   const token = {};
   const over = () => {
     signal?.removeEventListener("abort", stop);
     letGo.unregister(token);
   };
-  const stream = new ReadableStream<Uint8Array>(
-    {
-      start(controller) {
-        // The signal may outlive the stream: its listener must not keep a stream the app let go.
-        const held = new WeakRef(controller);
-        stop = () => {
-          over();
-          endRead(database, handle);
-          held.deref()?.error(signal?.reason);
-        };
-        signal?.addEventListener("abort", stop);
-      },
-      async pull(controller) {
-        let next: { bytes: Uint8Array; done: boolean };
-        try {
-          next = (await database.request({
-            op: "attachmentNext",
-            handle,
-            length: PIECE,
-          })) as typeof next;
-        } catch (error) {
-          over();
-          endRead(database, handle);
-          throw error;
-        }
-        // Stopped meanwhile: the stream has failed already.
-        if (signal?.aborted) return;
-        if (next.bytes.length > 0) controller.enqueue(next.bytes);
-        if (next.done) {
-          over();
-          controller.close();
-        }
-      },
-      cancel() {
+  const source: UnderlyingDefaultSource<Uint8Array> = {
+    start(controller) {
+      // The signal may outlive the stream: its listener must not keep a stream the app let go.
+      const held = new WeakRef(controller);
+      stop = () => {
         over();
         endRead(database, handle);
-      },
+        held.deref()?.error(signal?.reason);
+      };
+      signal?.addEventListener("abort", stop);
     },
-    { highWaterMark: 0 },
-  );
-  // Not a function made here: it would hold what every function here does, the stream if one did.
-  letGo.register(stream, { database, handle }, token);
-  return stream;
+    async pull(controller) {
+      let next: { bytes: Uint8Array; done: boolean };
+      try {
+        next = (await database.request({
+          op: "attachmentNext",
+          handle,
+          length: PIECE,
+        })) as typeof next;
+      } catch (error) {
+        over();
+        endRead(database, handle);
+        throw error;
+      }
+      // Stopped meanwhile: the stream has failed already.
+      if (signal?.aborted) return;
+      if (next.bytes.length > 0) controller.enqueue(next.bytes);
+      if (next.done) {
+        over();
+        controller.close();
+      }
+    },
+    cancel() {
+      over();
+      endRead(database, handle);
+    },
+  };
+  // The source, not the stream: Safari collects the stream's object while a reader or a `Response`
+  // still reads it. The source lives as long as anything can ask it for more. No function made here
+  // may hold it.
+  letGo.register(source, { database, handle }, token);
+  return new ReadableStream(source, { highWaterMark: 0 });
 }
 
 /** The reads that wait for a download, told when the engine says one ended. */

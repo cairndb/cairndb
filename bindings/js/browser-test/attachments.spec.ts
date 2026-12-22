@@ -109,6 +109,32 @@ test("a file is put, listed, read and removed, and kept when the database opens 
   expect(again).toEqual({ same: true, error: "notFound", left: ["notes"] });
 });
 
+test("the garbage collector never ends a read that goes on", async ({ page }) => {
+  await open(page, { storage: await storage(page) });
+  const results = await page.evaluate(async () => {
+    const { db, content } = globalThis as Any;
+    const products = db.collections.products;
+    await products.insert({ id: "tea", name: "Tea" });
+    await products.putAttachment("tea", "photo", new Blob([content(3_000_000)]));
+    // Nothing here holds the stream while it is read, and each read makes garbage.
+    const reads: Record<string, () => Promise<number>> = {
+      blob: async () => (await products.readAttachment("tea", "photo", { as: "blob" })).size,
+      response: async () =>
+        (await new Response(await products.readAttachment("tea", "photo")).arrayBuffer())
+          .byteLength,
+    };
+    const results = new Set<string>();
+    for (let i = 0; i < 12; i++) {
+      for (const [way, read] of Object.entries(reads)) {
+        results.add(`${way}: ${await read().catch(String)}`);
+      }
+    }
+    await db.deleteDatabase();
+    return [...results].sort();
+  });
+  expect(results).toEqual(["blob: 3000000", "response: 3000000"]);
+});
+
 test("attachments in a database of the page itself", async ({ page }) => {
   await page.goto(PAGE);
   await open(page, { storage: "memory", thread: "main" });
