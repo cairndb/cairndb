@@ -38,8 +38,15 @@ export type BlobAnswer =
 
 const FAILED: BlobAnswer = { ok: false };
 
-/** The connection broke in the middle of a body. */
-class BrokenOff extends Error {}
+/** The connection broke in the middle of a body, after `got` bytes of it. */
+class BrokenOff extends Error {
+  readonly got: number;
+
+  constructor(got: number, cause: unknown) {
+    super("the connection broke in the middle of a body", { cause });
+    this.got = got;
+  }
+}
 
 /** What the driver gives the client. */
 export interface BlobClientOptions {
@@ -47,10 +54,14 @@ export interface BlobClientOptions {
   relay: string;
   /** The app's own sign-in token now, sent with each request. */
   appToken(): string | undefined;
+  /** The session token now, if the database is logged in. */
+  sessionToken(): string | undefined;
   /** Stops every request: the database closes. */
   signal: AbortSignal;
   /** The sync option `transferTimeout`, in milliseconds. */
   transferTimeout: number;
+  /** The first wait before a snapshot's download goes on, in milliseconds. Default 1,000. */
+  resumeWait?: number;
 }
 
 /** The longest a timer waits. */
@@ -82,10 +93,18 @@ const MAX_UPLOAD_TRIES = 16;
 const MIN_ANSWER_BYTES = 64 * 1024;
 const EXTRA_REQUESTS = 16;
 
-/** Where a blob is, and what its requests carry. */
+/**
+ * How often in a row a snapshot's download that broke off after some bytes goes on from them,
+ * each time after twice the wait: about a minute in all. The count starts again once
+ * `MIN_ANSWER_BYTES` came. It goes on no more once `transferTimeout` passed without them, as
+ * when the relay answers nothing. A session token that ended waits as long for the next login.
+ */
+const MAX_RESUMES = 6;
+
+/** Where a blob is, and what its next request carries: tokens change while a long one runs. */
 interface Target {
-  url: URL;
-  headers: Record<string, string>;
+  readonly url: URL;
+  readonly headers: Record<string, string>;
 }
 
 /** Carries out the blob requests of one database's sync. */
@@ -106,12 +125,21 @@ export class BlobClient {
   }
 
   #run(request: BlobRequest): Promise<BlobAnswer> {
-    const { relay, appToken } = this.#options;
+    const { relay, appToken, sessionToken } = this.#options;
     const url = new URL(`/v1/blobs/${request.syncId}/${request.address}`, relay);
-    const headers: Record<string, string> = { authorization: `Bearer ${request.token}` };
-    const app = appToken();
-    if (app !== undefined) headers["cairndb-app-token"] = app;
-    const to = { url, headers };
+    let token: string | undefined;
+    const to: Target = {
+      url,
+      get headers() {
+        // The first request goes while the host runs, which cannot be asked meanwhile. With no
+        // login now, the last token is still good for 10 minutes after its connection closed.
+        token = token === undefined ? request.token : (sessionToken() ?? token);
+        const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+        const app = appToken();
+        if (app !== undefined) headers["cairndb-app-token"] = app;
+        return headers;
+      },
+    };
     switch (request.kind) {
       case "put":
         if (request.snapshot) url.searchParams.set("snapshot", "1");
@@ -188,8 +216,10 @@ export class BlobClient {
    * Downloads a blob of `size` bytes in ranges, into one array of `size` bytes, so the client
    * does not hold its parts and the whole at once. Each answer must say which bytes it holds and
    * hold no more, and its body is read only as far as the range. The requests are bounded
-   * (`MIN_ANSWER_BYTES`, `EXTRA_REQUESTS`). It fails if the relay refuses or the connection
-   * breaks, and says so if some bytes came before that. An answer that is complete but wrong
+   * (`MIN_ANSWER_BYTES`, `EXTRA_REQUESTS`). If the connection breaks after some bytes came, or
+   * the relay then answers that it cannot serve now, it goes on from those bytes after a wait
+   * (`MAX_RESUMES`). It fails if that does not help or the relay refuses, and says so if some
+   * bytes came. An answer that is complete but wrong
    * ends it with the bytes before: the host finds that they are not the blob. After either the
    * host asks for it less and less often; a first answer that is wrong before its body is read
    * downloaded nothing, and only fails.
@@ -197,38 +227,96 @@ export class BlobClient {
   async #download(to: Target, size: number): Promise<BlobAnswer> {
     const bytes = new Uint8Array(size);
     let have = 0;
+    let resumes = 0;
+    let since = { bytes: 0, time: performance.now() };
+    let broke = false;
+    let sent: Record<string, string> = {};
     let requests = Math.ceil(size / MIN_ANSWER_BYTES) + EXTRA_REQUESTS;
     do {
       const before: BlobAnswer = { ok: true, bytes: bytes.subarray(0, have) };
-      if (requests-- === 0) return before;
+      if (requests-- === 0) return broke ? { ok: false, brokenOff: true } : before;
       const last = Math.min(size, have + RANGE_BYTES) - 1;
       const ask = async (signal: AbortSignal) => {
+        sent = to.headers;
         const response = await fetch(to.url, {
-          headers: size === 0 ? to.headers : { ...to.headers, range: `bytes=${have}-${last}` },
+          headers: size === 0 ? sent : { ...sent, range: `bytes=${have}-${last}` },
           signal,
           redirect: "error",
         });
         const range = rangeOf(response, have, last, size);
         if (range?.size !== size) {
           await response.body?.cancel();
-          return response.status >= 400 || have === 0 ? "failed" : "wrong";
+          if (response.status === 401) return "loggedOut";
+          if (response.status === 429 || response.status >= 500) return "busy";
+          // A 200 to a request for the rest: what answers here serves no ranges.
+          if (response.status >= 400 || response.status === 200) return "failed";
+          return have === 0 ? "failed" : "wrong";
         }
         const target = bytes.subarray(have, have + range.length);
         return (await readUpTo(response, target)) === range.length ? range.length : "wrong";
       };
-      let got: number | "failed" | "wrong";
+      let got: number | "failed" | "wrong" | "busy" | "loggedOut";
       try {
         got = await this.#inTime(last + 1 - have, ask);
       } catch (error) {
-        if (have === 0 && !(error instanceof BrokenOff)) throw error;
+        if (error instanceof BrokenOff) have += error.got;
+        else if (have === 0) throw error;
+        got = "busy";
+      }
+      if (got === "wrong") return before;
+      broke = typeof got !== "number";
+      if (typeof got === "number") have += got;
+      if (have - since.bytes >= MIN_ANSWER_BYTES) {
+        resumes = 0;
+        since = { bytes: have, time: performance.now() };
+      }
+      if (!broke || have === size) continue;
+      if (have === 0) return FAILED;
+      if (got === "loggedOut") {
+        const until = since.time + this.#options.transferTimeout;
+        if (await this.#newLogin(to, sent, until)) continue;
         return { ok: false, brokenOff: true };
       }
-      if (got === "failed") return have === 0 ? FAILED : { ok: false, brokenOff: true };
-      if (got === "wrong") return before;
-      have += got;
+      const stuck = performance.now() - since.time >= this.#options.transferTimeout;
+      if (got === "failed" || resumes === MAX_RESUMES || stuck) {
+        return { ok: false, brokenOff: true };
+      }
+      await this.#pause(2 ** resumes++);
     } while (have < size);
     return { ok: true, bytes };
   }
+
+  /** Waits for another session token than `sent` had, until `until`; whether one came. */
+  async #newLogin(to: Target, sent: Record<string, string>, until: number): Promise<boolean> {
+    while (performance.now() < until) {
+      if (to.headers.authorization !== sent.authorization) return true;
+      await this.#pause(1);
+    }
+    return false;
+  }
+
+  #pause(waits: number): Promise<void> {
+    const { resumeWait = 1000, signal } = this.#options;
+    return pause(resumeWait * waits, signal);
+  }
+}
+
+/** Waits `ms`, or fails once `signal` aborts. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const stop = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    // In Node, the wait does not keep the process running.
+    (timer as { unref?: () => void }).unref?.();
+    signal.addEventListener("abort", stop, { once: true });
+  });
 }
 
 /** `DELETE`: done, or marked for later (202). */
@@ -384,7 +472,7 @@ async function readUpTo(
     } catch (error) {
       if (got === 0) throw error;
       if (keep) return got;
-      throw new BrokenOff("the connection broke in the middle of a body", { cause: error });
+      throw new BrokenOff(got, error);
     }
     const { done, value } = next;
     if (done) return got;

@@ -10,7 +10,7 @@ use cairndb_sync::batch::OwnChain;
 use cairndb_sync::device_list::{DeviceId, Fingerprint, SyncId, device_id};
 use cairndb_sync::protocol::{
     Action, AttachmentStore, Connection, DatabaseSync, Event, Failed, NewDatabase, PairingError,
-    PairingId, PairingUpdate, State, Status, SyncOptions, SyncState,
+    PairingId, PairingUpdate, SessionToken, State, Status, SyncOptions, SyncState,
 };
 use zeroize::Zeroizing;
 
@@ -375,6 +375,14 @@ impl SyncHost {
     #[must_use]
     pub fn sync_id(&self) -> Option<SyncId> {
         self.sync_id
+    }
+
+    /// The session token of the login now, which blob requests carry; none while there is no
+    /// connection. A request that is long under way takes it again from here: a token ends 10
+    /// minutes after its connection closed (`spec/sync.md` section 7.1).
+    #[must_use]
+    pub fn session_token(&self) -> Option<SessionToken> {
+        self.machine.session_token(&self.sync_id?)
     }
 
     /// The sync status (`spec/sync.md` section 15), once the database syncs. With the

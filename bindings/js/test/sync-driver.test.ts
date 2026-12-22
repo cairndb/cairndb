@@ -47,6 +47,7 @@ function driver(startFails = false, options: Record<string, unknown> = {}) {
     },
     status: () => undefined,
     wakesAt: () => undefined,
+    sessionToken: () => undefined,
     takeUpdates: () => [],
     blobAnswer(_db: unknown, _id: number, answer: Answer) {
       answers.push(answer);
@@ -200,43 +201,6 @@ function cutAfter(length: number): ReadableStream<Uint8Array> {
     },
   });
 }
-
-test("a download that is refused or breaks off says whether bytes came before", async () => {
-  const d = driver();
-  for (const second of [
-    () => new Response(cutAfter(3), { status: 206, headers: { "content-range": "bytes 4-9/10" } }),
-    () => new Response(null, { status: 503 }),
-  ]) {
-    let asked = 0;
-    relay(() =>
-      asked++ === 0
-        ? new Response(new Uint8Array(4), {
-            status: 206,
-            headers: { "content-range": "bytes 0-3/10" },
-          })
-        : second(),
-    );
-    assert.deepEqual(await d.blob({ size: 10 }), { ok: false, brokenOff: true });
-    assert.equal(asked, 2);
-  }
-  // At the first request: a body that breaks off after some bytes, and before any.
-  for (const [came, answer] of [
-    [3, { ok: false, brokenOff: true }],
-    [0, { ok: false }],
-  ] as const) {
-    relay(
-      () =>
-        new Response(cutAfter(came), {
-          status: 206,
-          headers: { "content-range": "bytes 0-9/10" },
-        }),
-    );
-    assert.deepEqual(await d.blob({ size: 10 }), answer);
-  }
-  relay(() => new Response(null, { status: 503 }));
-  assert.deepEqual(await d.blob({ size: 10 }), { ok: false });
-  d.close();
-});
 
 test("a part cut short is what came of it", async () => {
   const d = driver();

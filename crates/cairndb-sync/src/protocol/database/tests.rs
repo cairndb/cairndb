@@ -225,6 +225,31 @@ fn a_change_of_keys_ahead_of_the_clock_holds_off_a_day() {
     assert_eq!(a.take_queued(), [], "held off from the new change");
 }
 
+/// A relay that refuses `fetchReports` for a while does not make a device look forked: the head a
+/// report named was not asked for meanwhile, so it could not come (6.8).
+#[test]
+fn refused_reports_do_not_count_as_exchanges_for_a_head_not_held() {
+    let (_world, mut a, b) = two();
+    a.logged_in();
+    a.heads_due = false;
+    a.grants_due = false;
+    a.outbox_entries.clear();
+    a.outbox_grants.clear();
+    a.want_head([9; 32], b.fingerprint);
+    a.entries_due = false;
+    a.reports.due = true;
+    for now in (1..=5).map(|n| n * 2_000) {
+        a.waits_tick(now);
+        let (_, requested) = a.next_request(now).unwrap();
+        assert!(matches!(requested, super::Requested::Reports));
+        a.reply_came();
+        a.refused(&requested, ErrorCode::RateLimited, now + 1_000);
+        assert!(a.next_request(now).is_none());
+    }
+    assert_eq!(a.notices, []);
+    assert_eq!(a.wanted_heads().count(), 1, "still asked for");
+}
+
 #[test]
 fn an_older_report_than_one_read_is_a_fork_suspected() {
     let (world, mut a, mut b) = two();
@@ -1369,7 +1394,7 @@ fn a_batch_waits_for_its_key_no_longer_than_the_age_limit() {
     assert_eq!(a.waiting.len(), 1);
     assert_eq!(a.fetched.get(&b_id), Some(&1));
     let age = a.options.waiting_batch_age;
-    assert_eq!(a.wakes_at(true), Some(1_000 + age));
+    assert_eq!(a.wakes_at(true, true), Some(1_000 + age));
     a.drop_old_waiting(1_000 + age - 1);
     assert_eq!(a.waiting.len(), 1);
     a.drop_old_waiting(1_000 + age);
@@ -2055,8 +2080,8 @@ fn a_hold_kept_across_a_close_wakes_only_an_open_connection() {
     a.connection_closed();
     a.session = Session::Closed;
     a.hold = 5_000;
-    assert_eq!(a.wakes_at(false), None);
-    assert_eq!(a.wakes_at(true), Some(5_000));
+    assert_eq!(a.wakes_at(false, true), None);
+    assert_eq!(a.wakes_at(true, true), Some(5_000));
 }
 
 /// A batch stored, let go of when memory ran short, and fetched again as another batch signed

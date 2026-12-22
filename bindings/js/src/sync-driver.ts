@@ -30,6 +30,7 @@ export interface WasmSync {
   syncId(): string | undefined;
   fingerprint(): string | undefined;
   status(): unknown;
+  sessionToken(): string | undefined;
   wakesAt(): number | undefined;
   takeUpdates(): { type: string }[];
   start(db: unknown, now: number): void;
@@ -122,6 +123,7 @@ export class SyncDriver {
     this.#blobs = new BlobClient({
       relay: wire.relay,
       appToken: () => this.#appToken,
+      sessionToken: () => (this.#stopped ? undefined : this.#sync.sessionToken()),
       signal: this.#aborts.signal,
       transferTimeout:
         typeof transferTimeout === "number" ? transferTimeout : DEFAULT_TRANSFER_TIMEOUT,

@@ -17,6 +17,7 @@ use tokio::sync::{
     mpsc::{UnboundedReceiver, unbounded_channel},
     oneshot,
 };
+use tokio::time::MissedTickBehavior;
 
 use super::limits::{ADDRESS_FULL_WAIT, AddressSlot};
 use super::read_limit::ReadMeter;
@@ -31,8 +32,17 @@ const WAITING_REQUESTS: usize = 32;
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a connection closed for its unread pushes has to read what was sent to it before.
 const DRAIN_TIME: Duration = Duration::from_mins(5);
-/// How often the relay is told that a client is still reading a message.
+/// How often the relay is told that a client is still reading or sending a message.
 const STILL_READING: Duration = Duration::from_secs(30);
+/// The bytes a client sends in [`STILL_READING`] at 16 KiB a second, the least rate for a long
+/// message, as for uploads.
+const LEAST_SENT: usize = (16 << 10) * 30;
+/// The bytes in [`STILL_READING`] that count as life: three quarters of [`LEAST_SENT`], as a
+/// steady link is not even. A client that sends less is silent until its message is whole.
+const STILL_SENDING: usize = LEAST_SENT / 4 * 3;
+/// How many times in a row they count, with no whole message: the time the largest message takes
+/// at the least rate. So half a message cannot be held for ever.
+const MOST_SIGNS: usize = MAX_MESSAGE_BYTES.div_ceil(LEAST_SENT);
 
 /// What a WebSocket needs to read a request: a place among those waiting for their replies, and
 /// the turn to hand the relay a request, given back once the reply to the last one is made.
@@ -167,10 +177,28 @@ async fn connection(
     };
     tokio::select! {
         () = exchange(socket, &relay, from_relay, &outgoing, &meter) => {}
+        () = tell_while_sending(&relay, &meter) => {}
         () = drained => {}
     }
     // The relay forgets the connection; if it closed it itself, it already has.
     let _ = relay.commands.send(Command::Closed { id: relay.id });
+}
+
+/// Tells the relay that a client is there while a long message of its arrives steadily: the
+/// relay has a message only once it is whole. It does so [`MOST_SIGNS`] times for one message.
+/// Never ends.
+async fn tell_while_sending(relay: &ToRelay, meter: &ReadMeter) {
+    let mut check = tokio::time::interval(STILL_READING);
+    check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut seen = meter.total();
+    loop {
+        check.tick().await;
+        let total = meter.total();
+        if total.wrapping_sub(seen) >= STILL_SENDING && meter.sign_of_life(MOST_SIGNS) {
+            let _ = relay.commands.send(Command::Reading { id: relay.id });
+        }
+        seen = total;
+    }
 }
 
 /// The WebSocket's messages to the relay, and the relay's to it, until either side closes.
@@ -222,6 +250,7 @@ async fn exchange(
                     break;
                 }
                 Some(Ok(WsMessage::Binary(bytes))) => {
+                    meter.message_came();
                     // Only a whole data message starts the count again: a ping or pong may
                     // come between the frames of one, which must not reset its count.
                     if outgoing.logged_in.load(Ordering::Relaxed) {
@@ -454,6 +483,69 @@ mod tests {
             told.push(inbox.try_iter().count());
         }
         assert!(told[0] <= 2 && told[1] >= 10, "{told:?}");
+    }
+
+    /// A WebSocket whose client's messages the test sends.
+    struct Fed(UnboundedReceiver<Vec<u8>>);
+
+    impl Socket for Fed {
+        async fn recv(&mut self) -> Option<Result<WsMessage, axum::Error>> {
+            let message = self.0.recv().await?;
+            Some(Ok(WsMessage::Binary(message.into())))
+        }
+
+        fn send(&mut self, _: WsMessage) -> impl Future<Output = Result<(), axum::Error>> {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    /// The relay hears that a client is there while a long message of its arrives at 16 KiB a
+    /// second, and not when it comes much slower; for no longer than the largest message takes,
+    /// until a message came whole.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_sends_a_long_message_steadily_is_not_silent() {
+        for (rate, told) in [(16 << 10, [4, 13, 17]), (11 << 10, [0, 0, 0])] {
+            let (commands, inbox) = mpsc::channel();
+            let relay = ToRelay {
+                id: 1,
+                commands,
+                budget: Arc::new(Semaphore::new(1)),
+            };
+            let (feed, messages) = unbounded_channel();
+            let (_to, from_relay) = unbounded_channel();
+            let meter = Arc::new(ReadMeter::default());
+            let task = tokio::spawn(connection(
+                Fed(messages),
+                relay,
+                from_relay,
+                Arc::new(Outgoing::default()),
+                meter.clone(),
+                (None, None),
+            ));
+            settle().await;
+            let mut heard = 0;
+            for (seconds, whole, told) in [
+                (125, false, told[0]),
+                (2_000, false, told[1]),
+                (125, true, told[2]),
+            ] {
+                if whole {
+                    feed.send(vec![0]).unwrap();
+                }
+                for _ in 0..seconds {
+                    // The count before a login is not looked at here.
+                    meter.off();
+                    meter.count(rate).unwrap();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                heard += inbox
+                    .try_iter()
+                    .filter(|command| matches!(command, Command::Reading { .. }))
+                    .count();
+                assert_eq!(heard, told, "{rate} bytes a second");
+            }
+            task.abort();
+        }
     }
 
     /// A connection closed for its unread pushes ends 5 minutes later, however much time what

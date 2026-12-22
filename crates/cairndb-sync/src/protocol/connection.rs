@@ -16,6 +16,7 @@ use super::events::{Action, Event, Failed};
 use super::login::login;
 use super::message::{Body, Message, Value};
 use super::options::{MAX_RETRY_WAIT, MIN_RETRY, SyncOptions, When};
+use super::pace::{Patience, Way, may_take_longer};
 use super::pairing::{
     CodeInput, CodeKind, Confirmed, PairingCode, PairingError, PairingId, PairingUpdate, Pairings,
     Replied,
@@ -77,6 +78,19 @@ enum Request {
     Ping,
 }
 
+/// A request waiting for its reply.
+#[derive(Clone, Debug)]
+struct Waiting {
+    request: Request,
+    /// Its place among the requests sent on the connection.
+    order: u64,
+    /// When its wait began: when it was sent, or when the last reply to a request before it
+    /// came. The relay replies in order (4.2), so until then it was not its turn.
+    since: u64,
+    /// Its message's length.
+    length: u64,
+}
+
 /// A device's state machine for one relay: the databases it syncs there, their sessions, and
 /// the connection's keepalive and backoff.
 #[derive(Debug)]
@@ -86,12 +100,20 @@ pub struct Connection {
     phase: Phase,
     databases: BTreeMap<SyncId, DatabaseSync>,
     pairings: Pairings,
-    /// Requests waiting for their replies, by id, with the time each was sent.
-    requests: BTreeMap<u32, (Request, u64)>,
+    /// Requests waiting for their replies, by id.
+    requests: BTreeMap<u32, Waiting>,
+    /// The requests sent so far.
+    sent: u64,
+    /// The longer waits for a large message to the relay, and from it.
+    pub(super) patience_up: Patience,
+    pub(super) patience_down: Patience,
     next_id: u32,
     nonce: Option<([u8; 32], u64)>,
     challenge_asked: bool,
     login_queue: VecDeque<SyncId>,
+    /// The database whose request was waited for when the last connection closed: the others go
+    /// before it, so that one large message does not keep them all from syncing.
+    goes_last: Option<SyncId>,
     logging_in: Option<SyncId>,
     creating: BTreeSet<SyncId>,
     backoff: u64,
@@ -166,10 +188,14 @@ impl Connection {
             databases: BTreeMap::new(),
             pairings: Pairings::new(&options),
             requests: BTreeMap::new(),
+            sent: 0,
+            patience_up: Patience::default(),
+            patience_down: Patience::default(),
             next_id: 1,
             nonce: None,
             challenge_asked: false,
             login_queue: VecDeque::new(),
+            goes_last: None,
             logging_in: None,
             creating: BTreeSet::new(),
             backoff: options.reconnect.first,
@@ -228,7 +254,7 @@ impl Connection {
                 if self
                     .requests
                     .values()
-                    .any(|(r, _)| matches!(r, Request::Database(..))) =>
+                    .any(|w| matches!(w.request, Request::Database(..))) =>
             {
                 ConnectionState::CatchingUp
             }
@@ -252,15 +278,14 @@ impl Connection {
     /// batching window or interval. `None` when nothing is timed.
     #[must_use]
     pub fn wakes_at(&self) -> Option<u64> {
+        // With no room for a request, the reply that frees one wakes what waits to be sent.
+        let room = self.has_room();
         let connection = match self.phase {
             Phase::Waiting => vec![self.retry_at],
             Phase::Open => {
-                let mut times = vec![
-                    self.last_sent.saturating_add(self.options.keep_alive),
-                    self.last_received.saturating_add(self.options.dead_after),
-                ];
-                if let Some(oldest) = self.requests.values().map(|&(_, at)| at).min() {
-                    times.push(oldest.saturating_add(self.options.reply_timeout));
+                let mut times = vec![self.dead_at()];
+                if self.may_ping() {
+                    times.push(self.last_sent.saturating_add(self.options.keep_alive));
                 }
                 if self.challenge_asked && !self.challenge_in_flight() {
                     times.push(self.connected_at.saturating_add(CHALLENGE_WAIT));
@@ -277,9 +302,7 @@ impl Connection {
         let databases = self
             .databases
             .values()
-            .filter_map(|db| db.wakes_at(connected));
-        // With no room for a request, the reply that frees one wakes the pairings.
-        let room = self.requests.len() < MAX_WAITING_REQUESTS;
+            .filter_map(|db| db.wakes_at(connected, room));
         let pairings = self.pairings.wakes_at(self.phase == Phase::Open && room);
         connection
             .into_iter()
@@ -816,6 +839,18 @@ impl Connection {
         if !matches!(self.phase, Phase::Open | Phase::Connecting) {
             return;
         }
+        let first = self.requests.values().min_by_key(|w| w.order);
+        self.goes_last = first.and_then(|waiting| match &waiting.request {
+            Request::Database(sync_id, _) => Some(*sync_id),
+            _ => None,
+        });
+        for waiting in self.requests.values() {
+            if let Request::Database(sync_id, requested) = &waiting.request
+                && let Some(db) = self.databases.get_mut(sync_id)
+            {
+                db.cut_off(requested);
+            }
+        }
         if self.phase == Phase::Open && now.saturating_sub(self.connected_at) >= STEADY {
             self.backoff = self.options.reconnect.first;
         }
@@ -854,10 +889,117 @@ impl Connection {
         self.closed(now, random);
     }
 
+    /// Whether another request may wait for its reply.
+    fn has_room(&self) -> bool {
+        self.requests.len() < MAX_WAITING_REQUESTS
+    }
+
+    /// Whether a ping may go: it leaves a place for a request, and with that many waiting, their
+    /// replies show that the relay lives.
+    fn may_ping(&self) -> bool {
+        self.requests.len() + 1 < MAX_WAITING_REQUESTS
+    }
+
     fn challenge_in_flight(&self) -> bool {
         self.requests
             .values()
-            .any(|(r, _)| matches!(r, Request::Challenge))
+            .any(|w| matches!(w.request, Request::Challenge))
+    }
+
+    /// When the connection is given up (4.2): `deadAfter` with no message, or `replyTimeout`
+    /// after a request's turn came. Both are longer while a message is waited for that was not
+    /// done in time before and cannot be smaller ("Slow links").
+    ///
+    /// A device sees whole messages only, so a relay that sends one a few bytes at a time looks
+    /// like a slow link. These times bound it: one reply is waited for at most
+    /// `LONGEST_WAIT`, or the option if that is longer, and only replies to the requests before
+    /// it, at most 31, start its time again.
+    fn dead_at(&self) -> u64 {
+        let (up, down) = self.large_waiting();
+        let time = |option: u64| {
+            let up = if up {
+                self.patience_up
+            } else {
+                Patience::default()
+            };
+            let down = if down {
+                self.patience_down
+            } else {
+                Patience::default()
+            };
+            up.stretch(down.stretch(option))
+        };
+        let silent = self
+            .last_received
+            .saturating_add(time(self.options.dead_after));
+        let oldest = self.requests.values().map(|w| w.since).min();
+        oldest.map_or(silent, |since| {
+            silent.min(since.saturating_add(time(self.options.reply_timeout)))
+        })
+    }
+
+    /// The time a message has before the connection is given up, with no longer wait.
+    fn message_time(&self) -> u64 {
+        self.options.dead_after.min(self.options.reply_timeout)
+    }
+
+    /// The way of the large message that the device cannot make smaller which `waiting` may be,
+    /// or its reply: entries, grants and reports have no size to ask for, and one batch goes
+    /// whole.
+    fn large_way(&self, waiting: &Waiting) -> Option<Way> {
+        let Request::Database(sync_id, requested) = &waiting.request else {
+            return None;
+        };
+        let db = self.databases.get(sync_id)?;
+        let long = may_take_longer(waiting.length, self.message_time());
+        match requested {
+            Requested::Batches | Requested::Conflict(..) => db.fetches_least().then_some(Way::Down),
+            Requested::Entries | Requested::Grants | Requested::Reports => Some(Way::Down),
+            Requested::Put(sent) => {
+                (long && (sent.len() == 1 || db.sends_least())).then_some(Way::Up)
+            }
+            Requested::Append { .. } => long.then_some(Way::Up),
+            _ => None,
+        }
+    }
+
+    /// Whether such a message is waited for, to the relay and from it.
+    fn large_waiting(&self) -> (bool, bool) {
+        let ways = || self.requests.values().filter_map(|w| self.large_way(w));
+        (
+            ways().any(|way| way == Way::Up),
+            ways().any(|way| way == Way::Down),
+        )
+    }
+
+    /// Whether no database here has anything on its way or due, or waits for its login's turn.
+    fn is_quiet(&self) -> bool {
+        self.phase == Phase::Open
+            && self.logging_in.is_none()
+            && self.login_queue.is_empty()
+            && self.creating.is_empty()
+            && self.databases.values().all(DatabaseSync::is_quiet)
+    }
+
+    /// A reply of `length` bytes to `waiting` came. The wait of the requests after it starts
+    /// now; one sent before it that still waits was passed over, and its time runs on. What the
+    /// two messages say of the link's speed sets how much goes at once from now on.
+    fn note_reply(&mut self, waiting: &Waiting, length: u64, now: u64) {
+        for later in self.requests.values_mut() {
+            if later.order > waiting.order {
+                later.since = now;
+            }
+        }
+        let elapsed = now.saturating_sub(waiting.since);
+        let time = self.message_time();
+        self.patience_up.moved(waiting.length, elapsed, time);
+        self.patience_down.moved(length, elapsed, time);
+        if elapsed <= time / 4
+            && let Request::Database(sync_id, requested) = &waiting.request
+            && let Some(db) = self.databases.get_mut(sync_id)
+        {
+            db.moved_quickly(requested, waiting.length, length);
+        }
     }
 
     /// Timers: connecting again after the backoff, a connection that never opened, keepalive, a
@@ -873,6 +1015,7 @@ impl Connection {
             db.poll_window(now, false, random, out)?;
             db.lifecycle_tick(now);
             db.snapshot_tick(now);
+            db.waits_tick(now);
             db.drop_old_waiting(now);
         }
         for (pairing, sync_id, hash) in self.pairings.waiting_adds() {
@@ -911,17 +1054,17 @@ impl Connection {
                 error: PairingError::NotAdded,
             });
         }
-        let timed_out = self
-            .requests
-            .values()
-            .any(|&(_, at)| now >= at.saturating_add(self.options.reply_timeout));
         match self.phase {
             Phase::Waiting if now >= self.retry_at => self.connect(now, out),
             Phase::Connecting if now >= self.connect_by() => self.fail(now, random, out),
-            Phase::Open
-                if now >= self.last_received.saturating_add(self.options.dead_after)
-                    || timed_out =>
-            {
+            Phase::Open if now >= self.dead_at() => {
+                let (up, down) = self.large_waiting();
+                if up {
+                    self.patience_up.longer(self.message_time());
+                }
+                if down {
+                    self.patience_down.longer(self.message_time());
+                }
                 self.fail(now, random, out);
             }
             Phase::Open => {
@@ -931,7 +1074,8 @@ impl Connection {
                 {
                     self.send(Body::GetChallenge, Request::Challenge, now, out);
                 }
-                if now >= self.last_sent.saturating_add(self.options.keep_alive) {
+                if self.may_ping() && now >= self.last_sent.saturating_add(self.options.keep_alive)
+                {
                     self.send(Body::Ping, Request::Ping, now, out);
                 }
                 if self.options.when == When::Interval && now >= self.next_heads_at {
@@ -958,7 +1102,11 @@ impl Connection {
             return Ok(());
         }
         let mut creates = Vec::new();
-        for (sync_id, db) in &mut self.databases {
+        let mut ids: Vec<SyncId> = self.databases.keys().copied().collect();
+        let after = ids.partition_point(|id| self.goes_last.is_some_and(|last| *id <= last));
+        ids.rotate_left(after);
+        for sync_id in &ids {
+            let db = self.databases.get_mut(sync_id).expect("listed");
             if let Some(body) = db.create_request() {
                 if !self.creating.contains(sync_id) && db.wants_create(now) {
                     db.hold_over();
@@ -987,9 +1135,8 @@ impl Connection {
         for (id, body) in self.pairings.requests(now, room) {
             self.send(body, Request::Pairing(id), now, out);
         }
-        let ids: Vec<SyncId> = self.databases.keys().copied().collect();
         for sync_id in ids {
-            if self.requests.len() >= MAX_WAITING_REQUESTS {
+            if !self.has_room() {
                 break;
             }
             let db = self.databases.get_mut(&sync_id).expect("listed");
@@ -997,6 +1144,12 @@ impl Connection {
             if let Some((body, requested)) = db.next_request(now) {
                 self.send(body, Request::Database(sync_id, requested), now, out);
             }
+        }
+        // All that was large came through: a connection that dies from now on is found in the
+        // normal time.
+        if self.is_quiet() {
+            self.patience_up = Patience::default();
+            self.patience_down = Patience::default();
         }
         Ok(())
     }
@@ -1042,8 +1195,16 @@ impl Connection {
 
     fn send(&mut self, body: Body, request: Request, now: u64, out: &mut Vec<Action>) {
         let id = self.request_id();
-        self.requests.insert(id, (request, now));
-        out.push(Action::Send(Message::new(id, body).encode()));
+        let bytes = Message::new(id, body).encode();
+        self.sent += 1;
+        let waiting = Waiting {
+            request,
+            order: self.sent,
+            since: now,
+            length: bytes.len() as u64,
+        };
+        self.requests.insert(id, waiting);
+        out.push(Action::Send(bytes));
         self.last_sent = now;
     }
 
@@ -1079,9 +1240,10 @@ impl Connection {
         let request = if request_id == 0 {
             None
         } else {
-            self.requests
-                .remove(&request_id)
-                .map(|(request, _)| request)
+            self.requests.remove(&request_id).map(|waiting| {
+                self.note_reply(&waiting, bytes.len() as u64, now);
+                waiting.request
+            })
         };
         match (request, body) {
             (request @ (None | Some(Request::Challenge)), Body::Challenge { version, nonce }) => {
@@ -1232,7 +1394,7 @@ impl Connection {
                 db.report_refused(report_refusal(code).expect("checked above"));
             }
             (requested, Body::Error { code, value }) => {
-                match requested {
+                match &requested {
                     // Sent again by `pump` once the hold is over.
                     Requested::Create => {
                         self.creating.remove(&sync_id);
@@ -1241,7 +1403,7 @@ impl Connection {
                     Requested::Heads => db.ask_for_heads(),
                     _ => {}
                 }
-                self.request_failed(sync_id, code, &value, now, random, out);
+                self.request_failed(sync_id, &requested, code, &value, now, random, out);
             }
             _ => self.fail(now, random, out),
         }
@@ -1329,11 +1491,11 @@ impl Connection {
                     known,
                     ErrorCode::SnapshotConflict | ErrorCode::Gap | ErrorCode::BlobNotFound
                 ) {
-                    self.request_failed(sync_id, code, &value, now, random, out);
+                    self.request_failed(sync_id, requested, code, &value, now, random, out);
                 }
             }
             (_, Body::Error { code, value }) => {
-                self.request_failed(sync_id, code, &value, now, random, out);
+                self.request_failed(sync_id, requested, code, &value, now, random, out);
             }
             _ => self.fail(now, random, out),
         }
@@ -1396,10 +1558,13 @@ impl Connection {
     /// `sessionExpired` log in again; a retry code holds that database back for the time given
     /// (the connection, shared with other databases, stays open); a code to fix, or to report
     /// for one item, holds it back and tries again later; a code that is about the whole
-    /// database stops it until the app asks again.
+    /// database stops it until the app asks again. Refused batches and reports hold back only
+    /// the asking for them: the database's own changes still go.
+    #[expect(clippy::too_many_arguments, reason = "the parts of one refusal")]
     fn request_failed<R: RandomSource + ?Sized>(
         &mut self,
         sync_id: SyncId,
+        requested: &Requested,
         code: u64,
         value: &Value,
         now: u64,
@@ -1421,7 +1586,7 @@ impl Connection {
             db.stop(code);
         } else {
             let until = now.saturating_add(wait);
-            db.hold_until(until);
+            db.refused(requested, code, until);
             db.set_error(code.name(), Some(code), Some(until));
         }
     }

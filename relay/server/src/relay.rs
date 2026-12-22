@@ -261,8 +261,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         }
     }
 
-    /// `connection` is there though it sends nothing, as while it reads a long message: its 90
-    /// seconds of silence start again.
+    /// `connection` is there though no message comes from it, as while it reads or sends a long
+    /// one: its 90 seconds of silence start again.
     pub fn still_there(&mut self, connection: ConnectionId, now: u64) {
         if let Some(open) = self.connections.get_mut(&connection) {
             open.heard = now;

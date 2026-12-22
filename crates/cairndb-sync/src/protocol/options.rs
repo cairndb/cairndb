@@ -112,11 +112,13 @@ pub struct SyncOptions {
     /// 5,000 to 60,000 (the relay closes a connection silent for 90 seconds). Default 25,000.
     pub keep_alive: u64,
     /// `deadAfter`: milliseconds without any message from the relay after which the connection
-    /// is dead and opened again (4.2); from twice `keepAlive` (so that a quiet, healthy
+    /// is dead and opened again (4.2), longer (up to 384 seconds) while a large message that did
+    /// not come in time before is waited for; from twice `keepAlive` (so that a quiet, healthy
     /// connection is not closed) to 600,000. Default 60,000.
     pub dead_after: u64,
-    /// `replyTimeout`: milliseconds a request waits for its reply before the connection is
-    /// closed and opened again, as the relay may have lost it; from 10,000 to 600,000. Default
+    /// `replyTimeout`: milliseconds a request waits for its reply, once those before it are
+    /// answered, before the connection is closed and opened again, as the relay may have lost
+    /// it (longer for a large message, as `deadAfter`); from 10,000 to 600,000. Default
     /// 60,000. A connection gets as long to open, and 30,000 if this is less.
     pub reply_timeout: u64,
     /// `reconnect`: the backoff before connecting again after a close or a failure (4.2). The

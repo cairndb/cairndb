@@ -55,11 +55,15 @@ export interface SyncTuning {
   maxSnapshotBytes?: number;
   /** Milliseconds without sending before a ping, from 5,000 to 60,000. Default 25,000. */
   keepAlive?: number;
-  /** Milliseconds without a message before the connection is dead. Default 60,000. */
+  /**
+   * Milliseconds without a message before the connection is dead. Default 60,000. Up to 384,000
+   * for a large message that did not come in time before, on a slow connection.
+   */
   deadAfter?: number;
   /**
-   * Milliseconds a request waits for its reply, and a connection to open, which gets at least
-   * 30,000. Default 60,000.
+   * Milliseconds a request waits for its reply once those before it are answered, longer for a
+   * large message as for `deadAfter`; and a connection to open, which gets at least 30,000.
+   * Default 60,000.
    */
   replyTimeout?: number;
   /** The wait before connecting again, doubling from `first` to `max` milliseconds. */

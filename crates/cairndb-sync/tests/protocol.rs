@@ -24,6 +24,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 mod relay_server;
+mod slow_link;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};

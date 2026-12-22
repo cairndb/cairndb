@@ -120,7 +120,8 @@ pub(crate) enum Command {
     },
     /// Whether the relay's thread is running: it answers at once.
     Health { reply: oneshot::Sender<()> },
-    /// The client of a connection still reads a message, which takes long: it is not silent.
+    /// The client of a connection still reads or sends a message, which takes long: it is not
+    /// silent.
     Reading { id: ConnectionId },
     /// A connection closed by the device or the network.
     Closed { id: ConnectionId },

@@ -248,6 +248,14 @@ impl WasmSync {
         }
     }
 
+    /// The session token now, in unpadded base64url, for a blob request that is long under way.
+    #[wasm_bindgen(js_name = sessionToken)]
+    #[must_use]
+    pub fn session_token(&self) -> Option<String> {
+        let token = self.host.as_ref()?.session_token()?;
+        Some(transport::base64url(token.as_bytes()))
+    }
+
     /// When to call `tick` next, in milliseconds since the Unix epoch, if ever.
     #[wasm_bindgen(js_name = wakesAt)]
     #[must_use]

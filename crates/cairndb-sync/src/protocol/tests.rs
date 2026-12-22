@@ -2,6 +2,8 @@
 //! keepalive, backoff, `goodbye`, refused messages, and the results of `putBatches`. The
 //! property test in `tests/protocol.rs` runs whole devices against a relay.
 
+mod slow_links;
+
 use std::collections::BTreeMap;
 
 #[cfg(target_family = "wasm")]

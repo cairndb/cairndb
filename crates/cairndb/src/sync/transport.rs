@@ -37,7 +37,8 @@ pub struct BlobRequest {
     /// The request's id, to give back with its answer.
     pub id: u64,
     /// The session token the request carries (`Authorization: Bearer`, in unpadded base64url).
-    /// Its bytes are wiped from memory when the request is dropped.
+    /// Its bytes are wiped from memory when the request is dropped. A request of many parts asks
+    /// [`SyncHost::session_token`](super::SyncHost::session_token) for the one that holds then.
     pub token: SessionToken,
     /// The database.
     pub sync_id: SyncId,
@@ -72,7 +73,8 @@ pub enum Blob {
     /// Download the blob (`GET`, in ranges): `size` bytes, as a header the relay served said.
     /// Answer with [`BlobAnswer::Failed`] if the relay cannot be reached, refuses, or the
     /// connection breaks, and with [`BlobAnswer::BrokenOff`] if some of the bytes came before
-    /// that: the host then waits longer each time. If its answer is complete but wrong (another size, or more or fewer
+    /// that: the host then waits longer each time. It may first go on from the bytes it holds, a
+    /// bounded number of times. If its answer is complete but wrong (another size, or more or fewer
     /// bytes than it says), stop, and answer with the bytes that came: the host finds that they
     /// are not the blob, and asks for it less and less often.
     Get {

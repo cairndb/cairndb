@@ -13,14 +13,9 @@ use crate::device_list::{DeviceId, Entry, Hash};
 use crate::error::Error;
 use crate::protocol::codes::{ErrorCode, Handling};
 use crate::protocol::events::{Action, NewKeysReason};
-use crate::protocol::message::{
-    Body, MAX_FETCH_BYTES, MAX_MESSAGE_BYTES, MAX_PUT_BATCHES, Outcome, Value,
-};
+use crate::protocol::message::{Body, MAX_PUT_BATCHES, Outcome, Value};
 use crate::protocol::options::MAX_RETRY_WAIT;
 use crate::protocol::status::Notice;
-
-/// Room left in a `putBatches` message for its other bytes.
-const PUT_MESSAGE_ROOM: usize = 64 << 10;
 
 /// The exchanges the relay's bytes after `conflict` wait for their epoch's grant before they
 /// count as the relay's fault (7.5 step 1).
@@ -270,8 +265,9 @@ impl DatabaseSync {
     }
 
     /// A `putBatches` with the own batches not acknowledged, each device id in increasing
-    /// number, up to 256 and the message limit; at least one.
+    /// number, up to 256 and 4 MiB, or less on a slow link; at least one.
     pub(super) fn put_request(&self) -> Option<(Body, Requested)> {
+        let most = usize::try_from(self.transfers.put.bytes()).unwrap_or(usize::MAX);
         let mut size = 0;
         let mut sent = Vec::new();
         let mut batches = Vec::new();
@@ -280,8 +276,7 @@ impl DatabaseSync {
                 continue;
             }
             if !batches.is_empty()
-                && (batches.len() == MAX_PUT_BATCHES
-                    || size + batch.object.len() > MAX_MESSAGE_BYTES - PUT_MESSAGE_ROOM)
+                && (batches.len() == MAX_PUT_BATCHES || size + batch.object.len() > most)
             {
                 break;
             }
@@ -402,7 +397,7 @@ impl DatabaseSync {
         let body = Body::FetchBatches {
             sync_id: self.sync_id,
             since,
-            max_bytes: MAX_FETCH_BYTES,
+            max_bytes: self.transfers.fetch.bytes(),
         };
         (body, Requested::Conflict(device_id, number))
     }

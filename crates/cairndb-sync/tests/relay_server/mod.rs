@@ -54,6 +54,11 @@ impl Relay {
         self.logic.close(at as u64, now);
     }
 
+    /// Device `at` still sends a long message.
+    pub fn still_there(&mut self, at: usize, now: u64) {
+        self.logic.still_there(at as u64, now);
+    }
+
     /// A message from device `at`: the reply to it, and what it leads to.
     pub fn receive(
         &mut self,

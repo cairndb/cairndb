@@ -23,6 +23,10 @@ pub(super) struct ReadMeter {
     limit: AtomicUsize,
     /// The bytes read since the count last started again.
     read: AtomicUsize,
+    /// All bytes read, limit or not; it may wrap.
+    total: AtomicUsize,
+    /// The times since the last whole message that the bytes of one counted as life.
+    signs: AtomicUsize,
     /// Whether the limit no longer applies, asked when it is passed: then the meter turns off
     /// instead of failing the read.
     lifted: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
@@ -35,6 +39,8 @@ impl Default for ReadMeter {
         Self {
             limit: AtomicUsize::new(OFF),
             read: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+            signs: AtomicUsize::new(0),
             lifted: OnceLock::new(),
             passed: AtomicBool::new(false),
         }
@@ -66,8 +72,25 @@ impl ReadMeter {
         self.passed.load(Ordering::Relaxed)
     }
 
+    /// All bytes read from the connection so far, wrapping.
+    pub(super) fn total(&self) -> usize {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of a message that is not whole yet came: whether they still count as life. They do
+    /// `most` times for one message: the client may send pings, or parts of no bytes, for ever.
+    pub(super) fn sign_of_life(&self, most: usize) -> bool {
+        self.signs.fetch_add(1, Ordering::Relaxed) < most
+    }
+
+    /// A whole data message came.
+    pub(super) fn message_came(&self) {
+        self.signs.store(0, Ordering::Relaxed);
+    }
+
     /// Counts `bytes` just read; an error when that passes the limit and it is not lifted.
-    fn count(&self, bytes: usize) -> io::Result<()> {
+    pub(super) fn count(&self, bytes: usize) -> io::Result<()> {
+        self.total.fetch_add(bytes, Ordering::Relaxed);
         let limit = self.limit.load(Ordering::Relaxed);
         if limit == OFF {
             return Ok(());

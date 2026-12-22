@@ -27,10 +27,10 @@ use cairndb_crypto::{Key, PrivateKeys, RandomSource, database_key_check, make_gr
 use super::codes::{ErrorCode, Handling};
 use super::events::{Action, KeptHeader, Unacknowledged};
 use super::message::{
-    Body, DatabaseHeads, MAX_APPEND_ENTRIES, MAX_APPEND_GRANTS, MAX_FETCH_BYTES, MAX_FETCH_HASHES,
-    Outcome, Value,
+    Body, DatabaseHeads, MAX_APPEND_ENTRIES, MAX_APPEND_GRANTS, MAX_FETCH_HASHES, Outcome, Value,
 };
 use super::options::{MAX_RETRY_WAIT, SyncOptions};
+use super::pace::Pace;
 use super::state::SyncState;
 use super::status::{
     DeviceStatus, Notice, PendingAttachments, State, Status, StatusError, WaitingFor,
@@ -181,6 +181,18 @@ pub(crate) enum Requested {
     PutSnapshot,
 }
 
+/// How a database fetches and sends batches on a slow link, and what a refusal holds back.
+#[derive(Debug, Default)]
+struct Transfers {
+    /// How much is asked for at once.
+    fetch: Pace,
+    /// How much is sent at once.
+    put: Pace,
+    /// Not before this time are batches asked for again (a refusal); 0 when free. Everything
+    /// else goes on.
+    fetch_after: u64,
+}
+
 /// Where the database's session with the relay is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Session {
@@ -245,6 +257,7 @@ pub struct DatabaseSync {
     blocked: BTreeMap<DeviceId, u64>,
     /// Not before this time is `putBatches` sent again (`rateLimited`); 0 when free.
     put_after: u64,
+    transfers: Transfers,
     /// Not before this time is any request sent (an error to fix or retry); 0 when free.
     hold: u64,
     /// Not before this time is the outbox sent again (an item refused for a while).
@@ -287,6 +300,8 @@ pub struct DatabaseSync {
     grants_due: bool,
     batches_due: bool,
     exchanging: bool,
+    /// Whether the exchange asked for more than reports, which count no exchange when refused.
+    exchanged: bool,
     last_exchange: Option<u64>,
     error: Option<StatusError>,
     notices: Vec<Notice>,
@@ -619,6 +634,7 @@ impl DatabaseSync {
             unacked: VecDeque::new(),
             blocked: BTreeMap::new(),
             put_after: 0,
+            transfers: Transfers::default(),
             hold: 0,
             append_after: 0,
             conflicts: BTreeSet::new(),
@@ -644,6 +660,7 @@ impl DatabaseSync {
             grants_due: false,
             batches_due: false,
             exchanging: false,
+            exchanged: false,
             last_exchange: None,
             error: None,
             notices: Vec::new(),
@@ -756,6 +773,9 @@ impl DatabaseSync {
         }
         self.in_flight = false;
         self.exchanging = false;
+        self.exchanged = false;
+        self.transfers.fetch_after = 0;
+        self.reports_not_fetched(0);
         self.snapshot_connection_closed();
     }
 
@@ -764,6 +784,7 @@ impl DatabaseSync {
     pub(crate) fn stop(&mut self, code: ErrorCode) {
         self.session = Session::Stopped;
         self.in_flight = false;
+        self.reports_not_fetched(0);
         self.set_error(code.name(), Some(code), None);
         if code == ErrorCode::DeviceRemoved {
             self.notice(Notice::DeviceRemoved);
@@ -795,6 +816,84 @@ impl DatabaseSync {
         let until = now.saturating_add(wait);
         self.hold_until(until);
         self.set_error(code.name(), Some(code), Some(until));
+    }
+
+    /// The relay refused `requested` with `code`: what it asked for waits until `until`. For
+    /// batches and reports only the asking waits; any other refusal holds every request back.
+    pub(crate) fn refused(&mut self, requested: &Requested, code: ErrorCode, until: u64) {
+        match requested {
+            Requested::Batches | Requested::Conflict(..) => {
+                if code == ErrorCode::RateLimited {
+                    self.transfers.fetch.slower();
+                }
+                self.transfers.fetch_after = self.transfers.fetch_after.max(until);
+            }
+            Requested::Reports => self.reports_not_fetched(until),
+            _ => self.hold_until(until),
+        }
+    }
+
+    /// The connection closed with `requested` in flight: batches go in smaller parts.
+    pub(crate) fn cut_off(&mut self, requested: &Requested) {
+        match requested {
+            Requested::Batches | Requested::Conflict(..) => self.transfers.fetch.slower(),
+            Requested::Put(_) => self.transfers.put.slower(),
+            _ => {}
+        }
+    }
+
+    /// `requested`, a message of `sent` bytes, and its reply of `received` bytes took little of
+    /// the time they have: batches may go in larger parts.
+    pub(crate) fn moved_quickly(&mut self, requested: &Requested, sent: u64, received: u64) {
+        match requested {
+            Requested::Batches | Requested::Conflict(..) => self.transfers.fetch.faster(received),
+            Requested::Put(_) => self.transfers.put.faster(sent),
+            _ => {}
+        }
+    }
+
+    /// Whether batches are asked for in the smallest parts already.
+    pub(crate) fn fetches_least(&self) -> bool {
+        self.transfers.fetch.is_least()
+    }
+
+    /// Whether batches are sent in the smallest parts already.
+    pub(crate) fn sends_least(&self) -> bool {
+        self.transfers.put.is_least()
+    }
+
+    /// Whether nothing of an exchange is on its way, due or waiting after a refusal. A closed
+    /// database is quiet: it waits to be let in, or the connection has it in its login queue.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.session != Session::Open
+            || (!self.in_flight
+                && !self.exchanging
+                && self.put_after == 0
+                && self.append_after == 0
+                && self.reports.after == 0
+                && self.blocked.values().all(|&until| until == u64::MAX))
+    }
+
+    /// The waits after a refusal that have passed end, also while a hold or a request on its way
+    /// keeps what they held back: a time that is past would wake the caller without pause.
+    pub(crate) fn waits_tick(&mut self, now: u64) {
+        for after in [
+            &mut self.transfers.fetch_after,
+            &mut self.put_after,
+            &mut self.append_after,
+            &mut self.hold,
+        ] {
+            if now >= *after {
+                *after = 0;
+            }
+        }
+        self.blocked.retain(|_, until| *until > now);
+        self.reports_tick(now);
+    }
+
+    /// Whether batches this exchange needs wait after a refusal: the exchange is not over.
+    fn fetch_waits(&self, now: u64) -> bool {
+        now < self.transfers.fetch_after && (self.batches_due || !self.conflicts.is_empty())
     }
 
     /// Holds every request back until `until` (an error to fix, or to retry later).
@@ -864,6 +963,8 @@ impl DatabaseSync {
         }
         self.hold = 0;
         self.put_after = 0;
+        self.transfers.fetch_after = 0;
+        self.reports.after = 0;
         self.blocked.clear();
         self.snapshot_sync_now();
         self.ask_for_heads();
@@ -1033,7 +1134,7 @@ impl DatabaseSync {
         for grant in again_grants.into_iter().rev() {
             self.outbox_grants.push_front(grant);
         }
-        if wait > 0 {
+        if wait > 0 && !(self.outbox_entries.is_empty() && self.outbox_grants.is_empty()) {
             // Only the outbox waits: fetching goes on.
             self.append_after = self.append_after.max(now.saturating_add(wait));
         }
@@ -1054,23 +1155,28 @@ impl DatabaseSync {
         self.hold = 0;
         let request = self.choose_request(now);
         match &request {
-            Some(_) => {
+            Some((_, requested)) => {
                 self.in_flight = true;
                 self.exchanging = true;
+                self.exchanged |= !matches!(requested, Requested::Reports);
             }
-            None if self.exchanging => {
+            None if self.exchanging && !self.fetch_waits(now) => {
                 // The exchange ended: entries kept aside and heads named by reports count it
                 // (6.2, 6.8). An error the device was to retry is over when nothing waits for
-                // its retry.
+                // its retry. Reports refused again and again end no exchange: nothing else was
+                // asked for, so what is waited for could not come.
                 self.exchanging = false;
-                self.last_exchange = Some(now);
-                self.list.end_exchange();
-                self.end_report_exchange();
-                self.end_conflict_waits();
-                self.snapshot_exchange_ended();
+                if std::mem::take(&mut self.exchanged) || self.reports.after == 0 {
+                    self.last_exchange = Some(now);
+                    self.list.end_exchange();
+                    self.end_report_exchange();
+                    self.end_conflict_waits();
+                    self.snapshot_exchange_ended();
+                }
                 if self.blocked.is_empty()
                     && self.put_after == 0
                     && self.append_after == 0
+                    && self.reports.after == 0
                     && !self.snapshot_waits()
                     && self.error.is_some_and(|error| error.retry_at.is_some())
                 {
@@ -1153,18 +1259,20 @@ impl DatabaseSync {
         if let Some(request) = self.snapshot_request() {
             return Some(request);
         }
+        let may_fetch = now >= self.transfers.fetch_after;
         if self.batches_due
+            && may_fetch
             && self.batches_allowed(now)
             && let Some(request) = self.fetch_batches()
         {
             return Some(request);
         }
-        if self.reports.due {
-            self.reports_fetched();
+        if self.reports.due && now >= self.reports.after {
+            self.reports_asked();
             return Some((Body::FetchReports { sync_id }, Requested::Reports));
         }
         // Kept until its reply is judged, so a lost reply asks again.
-        if let Some(&(device_id, number)) = self.conflicts.first() {
+        if may_fetch && let Some(&(device_id, number)) = self.conflicts.first() {
             return Some(self.conflict_request(device_id, number));
         }
         if now >= self.put_after {
@@ -1185,11 +1293,13 @@ impl DatabaseSync {
     /// Whether nothing of an exchange is due: nothing to ask for, fetch, judge or send but a
     /// report.
     fn nothing_due(&self) -> bool {
+        // Reports refused for now do not hold this device's own back.
+        let reports_due = self.reports.due && self.reports.after == 0;
         !self.in_flight
             && !self.heads_due
             && !self.entries_due
             && !self.batches_due
-            && !self.reports.due
+            && !reports_due
             && !self.applying
             && self.outbox_entries.is_empty()
             && self.outbox_grants.is_empty()
@@ -1293,11 +1403,14 @@ impl DatabaseSync {
         })
     }
 
-    /// The bytes of batches to ask for: what is left of `catchUpMemory`, at most 4 MiB.
+    /// The bytes of batches to ask for: what is left of `catchUpMemory`, at most 4 MiB, or less
+    /// on a slow link.
     fn room(&self) -> u64 {
         let used = self.memory_used();
         let left = self.options.catch_up_memory.saturating_sub(used);
-        u64::try_from(left).unwrap_or(u64::MAX).min(MAX_FETCH_BYTES)
+        u64::try_from(left)
+            .unwrap_or(u64::MAX)
+            .min(self.transfers.fetch.bytes())
     }
 
     /// The reply to a request came: the next one may go.
@@ -1306,8 +1419,9 @@ impl DatabaseSync {
     }
 
     /// When the database wants to be woken: the end of the batching window, or, while logged
-    /// in, the time requests or `putBatches` may go again.
-    pub(crate) fn wakes_at(&self, connected: bool) -> Option<u64> {
+    /// in, the time requests or `putBatches` may go again. `room` says whether the connection
+    /// may send a request: if not, the reply that makes room wakes what only waits to be sent.
+    pub(crate) fn wakes_at(&self, connected: bool, room: bool) -> Option<u64> {
         let open = self.session == Session::Open;
         // Held back while logged in, or before logging in (a refused login, joining). A hold
         // kept across a close wakes nothing until the connection is open again: the
@@ -1317,19 +1431,23 @@ impl DatabaseSync {
         let put =
             (open && self.put_after > 0 && !self.unacked.is_empty()).then_some(self.put_after);
         let append = (open && self.append_after > 0).then_some(self.append_after);
+        let fetch = (open && self.transfers.fetch_after > 0).then_some(self.transfers.fetch_after);
         let blocked = self
             .blocked
             .values()
             .copied()
             .filter(|&until| open && until < u64::MAX)
-            .min();
-        let report = self.report_wakes_at().filter(|_| open);
+            .min()
+            // Looked at again only once `putBatches` may go.
+            .map(|until| until.max(self.put_after));
+        let report = self.report_wakes_at().filter(|_| open && room);
         let snapshot = self.snapshot_wakes_at().filter(|_| open);
         [
             self.gatherer.wakes_at(),
             hold,
             put,
             append,
+            fetch,
             blocked,
             report,
             self.lifecycle_wakes_at(),
@@ -1606,6 +1724,7 @@ impl DatabaseSync {
     fn stop_on_fork(&mut self) {
         self.session = Session::Stopped;
         self.in_flight = false;
+        self.reports_not_fetched(0);
         self.set_error("forkSuspected", None, None);
     }
 }

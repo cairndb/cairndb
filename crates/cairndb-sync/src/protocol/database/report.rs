@@ -46,8 +46,12 @@ pub(super) struct Reports {
     /// A sealed report to send, with the current epoch it was sealed in.
     ready: Option<Vec<u8>>,
     ready_epoch: Option<crate::device_list::Epoch>,
-    /// The relay's report counter when the reports were last fetched.
+    /// The relay's report counter when the reports last fetched were asked for.
     counter: Option<u64>,
+    /// The counter when the reports in flight were asked for: `counter` once they come.
+    asked: Option<u64>,
+    /// Not before this time are the reports asked for again (a refusal); 0 when free.
+    pub(super) after: u64,
     /// Whether the reports are to be fetched.
     pub(super) due: bool,
     /// Whether the core has said what it holds ([`Event::CoreState`](crate::protocol::Event::CoreState)):
@@ -114,15 +118,29 @@ impl Reports {
 impl DatabaseSync {
     /// The relay's report counter (7.4 step 4): the reports are fetched when it changed.
     pub(super) fn on_report_counter(&mut self, counter: u64) {
-        if counter > 0 && self.reports.counter != Some(counter) {
+        if counter > 0 && self.reports.asked.or(self.reports.counter) != Some(counter) {
             self.reports.due = true;
         }
     }
 
-    /// A `fetchReports`, noting the counter it answers.
-    pub(super) fn reports_fetched(&mut self) {
+    /// A `fetchReports` goes, for the counter the relay last gave.
+    pub(super) fn reports_asked(&mut self) {
         self.reports.due = false;
-        self.reports.counter = self.relay.as_ref().map(|relay| relay.reports);
+        self.reports.asked = Some(self.relay.as_ref().map_or(0, |relay| relay.reports));
+    }
+
+    /// The reports asked for did not come (a refusal, or the connection closed): they are asked
+    /// for again, not before `after`.
+    pub(super) fn reports_not_fetched(&mut self, after: u64) {
+        self.reports.after = after;
+        self.reports.due |= self.reports.asked.take().is_some();
+    }
+
+    /// The wait after a refusal has passed: the reports are asked for.
+    pub(super) fn reports_tick(&mut self, now: u64) {
+        if now >= self.reports.after {
+            self.reports.after = 0;
+        }
     }
 
     /// The report to send, if one is made.
@@ -155,12 +173,16 @@ impl DatabaseSync {
             && self.own_batches_settled()
     }
 
-    /// When the database wants to be woken to make a report, if one waits for the interval.
+    /// When the database wants to be woken: to make a report, if one waits only for the interval,
+    /// or to ask for reports again after a refusal. While an exchange goes on, its replies wake
+    /// the database.
     pub(super) fn report_wakes_at(&self) -> Option<u64> {
-        let at = self.reports.last_made?;
-        self.reports
-            .wanted
-            .then(|| at.saturating_add(self.options.report_interval))
+        let last = self.reports.last_made;
+        let make = last
+            .map(|at| at.saturating_add(self.options.report_interval))
+            .filter(|&at| self.report_is_due(at));
+        let fetch = (self.reports.after > 0).then_some(self.reports.after);
+        make.into_iter().chain(fetch).min()
     }
 
     /// Makes and seals a report if one is due, and the grants owed to devices that lack a key.
@@ -433,6 +455,7 @@ impl DatabaseSync {
     /// The relay's `reports`: each read with the checks of 8.1.
     pub(crate) fn on_reports(&mut self, reports: &[Vec<u8>], now: u64, out: &mut Vec<Action>) {
         self.reports.now = now;
+        self.reports.counter = self.reports.asked.take().or(self.reports.counter);
         for report in reports {
             self.read_report(report, out);
         }

@@ -387,7 +387,9 @@ fn a_changed_byte_of_content_fails_the_read_before_its_end_and_every_later_read(
     change_file(
         &path,
         "UPDATE cairn_content_parts SET bytes = CAST(
-            substr(bytes, 1, 70000) || x'00' || substr(bytes, 70002) AS BLOB) WHERE offset = 0",
+            substr(bytes, 1, 70000)
+            || CASE substr(bytes, 70001, 1) WHEN x'00' THEN x'01' ELSE x'00' END
+            || substr(bytes, 70002) AS BLOB) WHERE offset = 0",
     );
     let db = open_at(Location::File(&path), &platform);
     let mut reader = db.read_attachment("notes", "n1", "a").unwrap();
