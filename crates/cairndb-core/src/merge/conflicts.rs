@@ -14,6 +14,7 @@ use crate::encoding::typed::{FieldValue, coerce, decode_field};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::merge::custom::Version;
 use crate::merge::{WriteId, to_value};
+use crate::migrate::stand_in;
 use crate::migrate::translate::{ChangeBytes, change_bytes};
 use crate::platform::DeviceId;
 use crate::schema::chain::FieldId;
@@ -230,7 +231,13 @@ impl Database {
                     entry.base = change_value(self, dev, number, field, def)?;
                 }
                 (role::BASE_VALUE, _, _) => {
-                    entry.base = decode_value(&value.unwrap_or_default(), def)?;
+                    let value = value.unwrap_or_default();
+                    // An unknown base shows as no value, as one from a write does.
+                    entry.base = if stand_in::is_one(&value) {
+                        Value::Null
+                    } else {
+                        decode_value(&value, def)?
+                    };
                 }
                 _ => return Err(corrupt("a conflict row of an unknown role")),
             }

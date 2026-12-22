@@ -991,7 +991,7 @@ impl Translation for At<'_, '_> {
     fn keep_base(&self, field: FieldId, within: Prefix, base: &Base) {
         let value = match base {
             Base::Value(bytes) => bytes.len(),
-            Base::Absent | Base::Write(_) => 0,
+            Base::Absent | Base::Write(_) | Base::Unknown => 0,
         };
         let bytes = size_of_set(self.ended) + size_of_set(&within) + value;
         let key = (self.version, field, self.ended.clone(), within);
@@ -1212,6 +1212,13 @@ pub(crate) fn compute_at(
         return compute_at(db, view, key, version, Reuse::None, report);
     }
     for ((w, failed, step), message) in shaper.failures.into_inner() {
+        // Working out a value again also runs older steps for writes whose shape is held. One
+        // that fails now gave its result before, and that result stays (`spec/migrations.md`
+        // section 4.4).
+        let gave = |held: &Held| failed <= held.shape && !held.failures.contains(&(failed, step));
+        if shaper.held.get(&w).is_some_and(gave) {
+            continue;
+        }
         let write = &raw[w];
         derived
             .failures

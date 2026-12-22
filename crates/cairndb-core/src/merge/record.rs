@@ -128,6 +128,9 @@ pub(crate) enum Base {
     Write(usize),
     /// Deterministic CBOR of the value; `null` for unset.
     Value(Vec<u8>),
+    /// The result of a custom rule that needs a value that cannot be worked out again
+    /// ([`Translation::output`]).
+    Unknown,
 }
 
 /// Why a custom rule gave no value.
@@ -608,12 +611,15 @@ impl<'a> Context<'a> {
                         value: None,
                     });
                 }
-                Base::Value(bytes) => conflicts.push(ConflictRow {
+                Base::Value(_) | Base::Unknown => conflicts.push(ConflictRow {
                     field,
                     role: role::BASE_VALUE,
                     dev: None,
                     number: None,
-                    value: Some(bytes.clone()),
+                    value: Some(match base {
+                        Base::Value(bytes) => bytes.clone(),
+                        _ => stand_in::UNKNOWN.to_vec(),
+                    }),
                 }),
             }
         }
@@ -942,16 +948,12 @@ impl FieldContext<'_> {
         // conflict.
         while let Some((name, function, all, within)) = waiting.pop() {
             let versions = self.distinct(&all);
-            let shown = match self.call_custom(name, function, &base, &versions)? {
-                Ok(value) => Shown::Value(value),
-                Err(failed) => {
-                    if matches!(failed, Failed::Unknown) {
-                        self.lose();
-                    }
-                    self.shown_of(latest(&all)?)?
-                }
+            base = match self.call_custom(name, function, &base, &versions)? {
+                Ok(value) => base_of(Shown::Value(value)),
+                Err(Failed::Rule(_)) => base_of(self.shown_of(latest(&all)?)?),
+                // What the rule gave in this round is unknown, and so is each round after it.
+                Err(Failed::Unknown) => Base::Unknown,
             };
-            base = base_of(shown);
             if let Some(translation) = translation {
                 translation.keep_base(self.field, within, &base);
             }
@@ -1014,12 +1016,14 @@ impl FieldContext<'_> {
                 None => return Ok(None),
             },
             Base::Value(bytes) => self.decode(bytes)?,
+            Base::Unknown => return Ok(None),
         };
         Ok(Some(to_value(value, self.def)))
     }
 
     /// Runs a custom rule. The outer error is a storage failure; the inner one, the
-    /// function's failure or a value it cannot be given, which makes the field `keepBoth` (`spec/merge-rules.md` section 5.6).
+    /// function's failure or a value it cannot be given, which makes the field `keepBoth`
+    /// (`spec/merge-rules.md` section 5.6).
     fn call_custom(
         &self,
         name: &str,

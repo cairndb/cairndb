@@ -353,7 +353,8 @@ fn recompute_failed(db: &Database) -> Result<()> {
              UNION SELECT c.collection, c.key FROM cairn_conflicts c
              JOIN cairn_migrated_changes m
                ON m.dev = c.dev AND m.number = c.number AND m.field = c.field
-             WHERE m.shape <= ?1 AND substr(m.value, 1, 1) = x'ff'",
+             WHERE m.shape <= ?1 AND substr(m.value, 1, 1) = x'ff'
+             UNION SELECT collection, key FROM cairn_conflicts WHERE value = x'ff'",
         )?
         .query_map([db.version], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))

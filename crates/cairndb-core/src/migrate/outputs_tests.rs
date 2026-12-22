@@ -207,6 +207,20 @@ fn a_retry_follows_what_a_failure_fed_through_others() {
     assert_eq!(k.values["four"], Value::from("bad B C"));
 }
 
+/// All that reads give of the record: its values, conflicts and history.
+fn shown(db: &Database) -> impl PartialEq + std::fmt::Debug + use<> {
+    (
+        db.get("notes", "k").unwrap(),
+        db.conflicts("notes", "k").unwrap(),
+        db.history("notes", "k").unwrap(),
+    )
+}
+
+fn base_of(db: &Database, field: &str) -> Value {
+    let conflicts = db.conflicts("notes", "k").unwrap().unwrap();
+    conflicts.fields[field].base.clone()
+}
+
 /// Version 2 copies `a` into `two` by a function that keeps no more than `limit` characters:
 /// a value longer than that fails, or is cut where `cuts`. Version 3 joins `two` and `b`.
 fn chained(limit: usize, cuts: bool) -> impl Fn(&mut Database) {
@@ -367,13 +381,6 @@ fn a_base_that_cannot_be_worked_out_hides_nothing_else() {
         };
         let mut good = open();
         apply(&mut good, std::slice::from_ref(&late));
-        let shown = |db: &Database| {
-            (
-                db.get("notes", "k").unwrap(),
-                db.conflicts("notes", "k").unwrap(),
-                db.history("notes", "k").unwrap(),
-            )
-        };
 
         let mut db = open();
         db.register_migration("app.c", function("05")).unwrap();
@@ -397,4 +404,131 @@ fn a_base_that_cannot_be_worked_out_hides_nothing_else() {
         db.check_derived_tables().unwrap();
         assert_eq!(shown(&db), shown(&good), "{rule}");
     }
+}
+
+/// Working out the unknown base of a late write's conflict runs an older version's step for
+/// writes that hold its result, and it fails now. That is no failure of theirs: a retry while
+/// it still fails takes nothing from the record.
+#[test]
+fn working_out_a_base_lists_no_failure_for_shapes_that_are_held() {
+    let rule = "keepBoth";
+    let all = [("a", rule), ("b", rule), ("two", rule), ("three", rule)];
+    let join = r#", "migrate": [{"from": ["two", "b"],
+        "set": {"three": {"join": ["two", "b"], "by": " "}}}]"#;
+    let schemas = [
+        version(1, &all[..2], ""),
+        version(2, &all[..3], &custom_step("a", "two")),
+        version(3, &all, join),
+    ];
+    let long = "x".repeat(1_000);
+    let mut made = vec![write(1, 1, vec![], &[("a", &long), ("b", "01")])];
+    made.extend((2..=8).map(|n| write(1, n, vec![], &[("b", &format!("0{n}"))])));
+    let late = write(2, 1, vec![(1, 5)], &[("three", "late")]);
+    let open = || {
+        let platform = Box::new(TestPlatform::new(1_000, 9).with_device_byte(b'Z'));
+        let mut db = Database::open(Location::Memory, "test", &schemas[..1], platform).unwrap();
+        chained(2_000, false)(&mut db);
+        db.migrate(&schemas).unwrap();
+        apply(&mut db, &made);
+        db
+    };
+    let mut good = open();
+    let entry = late.entry(&good, "notes", 3);
+    assert_eq!(good.apply(&[entry]).unwrap().applied, 1);
+
+    let mut db = open();
+    chained(500, false)(&mut db);
+    let entry = late.entry(&db, "notes", 3);
+    assert_eq!(db.apply(&[entry]).unwrap().applied, 1);
+    let failures = |db: &Database| -> i64 {
+        db.conn
+            .query_row("SELECT count(*) FROM cairn_migration_failures", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(failures(&db), 0);
+    assert_eq!(db.take_migration_failures(), Vec::new());
+    assert_eq!(base_of(&db, "three"), Value::Null);
+    let before = shown(&db);
+    db.retry_migrations().unwrap();
+    assert_eq!(failures(&db), 0);
+    assert_eq!(shown(&db), before);
+    let k = db.get("notes", "k").unwrap().unwrap();
+    assert_eq!(k.values["two"], Value::from(long.clone()));
+
+    chained(2_000, false)(&mut db);
+    db.retry_migrations().unwrap();
+    db.check_derived_tables().unwrap();
+    assert_eq!(base_of(&db, "three"), Value::from(format!("{long} 05")));
+    assert_eq!(shown(&db), shown(&good));
+}
+
+/// Two writes conflict, a third that saw both settles it, and a fourth that saw only the two
+/// comes when their values cannot be worked out: the base is what the rule gave for the two,
+/// so it is unknown, and nothing else is.
+#[test]
+fn a_base_from_an_earlier_round_that_cannot_be_worked_out_hides_nothing_else() {
+    let fields = [("a", "keepBoth"), ("b", "keepBoth"), ("c", "custom:long")];
+    let step = r#", "migrate": [{"from": ["a", "b"], "to": ["c"], "run": "app.c",
+        "examples": [{"input": {"a": "x", "b": "y"}, "output": {"c": "x y"}}]}]"#;
+    let schemas = [version(1, &fields[..2], ""), version(2, &fields, step)];
+    let function = |fails: bool| {
+        move |input: &BTreeMap<String, Value>| match (input.get("a"), input.get("b")) {
+            (Some(Value::String(a)), Some(Value::String(b))) if !(fails && a.len() > 1) => {
+                Ok(Value::Object(BTreeMap::from([(
+                    "c".to_owned(),
+                    Value::from(format!("{a} {b}")),
+                )])))
+            }
+            _ => Err("bad".to_owned()),
+        }
+    };
+    let long = "x".repeat(1_000);
+    let made = [
+        write(1, 1, vec![], &[("a", &long), ("b", "01")]),
+        write(1, 2, vec![], &[("b", "02")]),
+        write(2, 1, vec![(1, 1)], &[("b", "zz")]),
+        write(1, 3, vec![(2, 1)], &[("b", "03")]),
+    ];
+    let late = write(3, 1, vec![(1, 2), (2, 1)], &[("c", "late")]);
+    let open = || {
+        let platform = Box::new(TestPlatform::new(1_000, 9).with_device_byte(b'Z'));
+        let options = OpenOptions::default().with_rules(lengths());
+        let mut db =
+            Database::open_with(Location::Memory, "test", &schemas[..1], platform, options)
+                .unwrap();
+        db.register_migration("app.c", function(false)).unwrap();
+        db.migrate(&schemas).unwrap();
+        apply(&mut db, &made);
+        db
+    };
+    let mut good = open();
+    let entry = late.entry(&good, "notes", 2);
+    assert_eq!(good.apply(&[entry]).unwrap().applied, 1);
+    // The base is the rule's result for the two, over the first write's value.
+    let merged = good.get("notes", "k").unwrap().unwrap().values["c"].clone();
+    assert_eq!(merged, Value::from("23:02 4:te 1003:03"));
+
+    let mut db = open();
+    db.register_migration("app.c", function(true)).unwrap();
+    let entry = late.entry(&db, "notes", 2);
+    assert_eq!(db.apply(&[entry]).unwrap().applied, 1);
+    let conflicts = db.conflicts("notes", "k").unwrap().unwrap();
+    let c = &conflicts.fields["c"];
+    assert_eq!(c.base, Value::Null);
+    let values: Vec<Value> = c.versions.iter().map(|v| v.value.clone()).collect();
+    let current = Value::from(format!("{long} 03"));
+    assert_eq!(values, [Value::from("late"), current.clone()]);
+    let k = db.get("notes", "k").unwrap().unwrap();
+    assert_eq!(k.values["c"], current);
+    assert_eq!(db.take_migration_failures(), Vec::new());
+    let before = shown(&db);
+    db.retry_migrations().unwrap();
+    assert_eq!(shown(&db), before);
+
+    db.register_migration("app.c", function(false)).unwrap();
+    db.retry_migrations().unwrap();
+    db.check_derived_tables().unwrap();
+    assert_eq!(shown(&db), shown(&good));
 }

@@ -16,6 +16,10 @@ pub(crate) const KEPT: usize = 256;
 /// The first byte of a stand-in: no CBOR item starts with it.
 const MARK: u8 = 0xff;
 
+/// Stands for the base of a conflict that cannot be worked out again and is not one write's
+/// value: the mark alone.
+pub(crate) const UNKNOWN: &[u8] = &[MARK];
+
 /// The stand-in of `value`: the mark, then the SHA-256 of the value.
 pub(crate) fn of(value: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(33);
