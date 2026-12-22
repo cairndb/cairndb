@@ -88,7 +88,7 @@ These examples are not run by the site's tests: they were checked with `caddy va
 Your app's server decides who may create a database on the relay, and the relay checks its decision. They share a secret key. The relay's side works today; the device's side, which asks your server for a token and sends it, is not supported from the package yet (see [Sync](sync.md#limits)).
 
 1. Make a key of 32 random bytes, written as 64 hexadecimal digits, for example with `openssl rand -hex 32`.
-2. Give it to the relay with `CAIRNDB_RELAY_ADMISSION=token`, in a file (one key per line) named by `CAIRNDB_RELAY_ADMISSION_KEYS_FILE`, or in `CAIRNDB_RELAY_ADMISSION_KEYS`. A file keeps the key out of the container's settings, where `docker inspect` would show it; on Linux, make it readable by the relay's user only (`chmod 600`), or the relay warns at start. The relay removes `CAIRNDB_RELAY_ADMISSION_KEYS` from its environment once it has read it. With the Docker image, mount it read-only and let the image's user read it (the image runs as user 65532), for example `-v /etc/cairndb/admission-keys:/run/admission-keys:ro -e CAIRNDB_RELAY_ADMISSION_KEYS_FILE=/run/admission-keys`. The relay never prints a key.
+2. Give it to the relay with `CAIRNDB_RELAY_ADMISSION=token`, in a file (one key per line) named by `CAIRNDB_RELAY_ADMISSION_KEYS_FILE`, or in `CAIRNDB_RELAY_ADMISSION_KEYS`. A file keeps the key out of the container's settings, where `docker inspect` would show it; on Linux, make it readable by the relay's user only (`chmod 600`), or the relay warns at start. The relay removes `CAIRNDB_RELAY_ADMISSION_KEYS` from its environment once it has read it, but the system still shows the environment the relay started with to its own user and to root (on Linux, in `/proc/<pid>/environ`), so prefer the file. With the Docker image, mount it read-only and let the image's user read it (the image runs as user 65532), for example `-v /etc/cairndb/admission-keys:/run/admission-keys:ro -e CAIRNDB_RELAY_ADMISSION_KEYS_FILE=/run/admission-keys`. The relay never prints a key.
 3. Give the same key to your app's server. When a signed-in user's device is about to create a database, it sends your server the database's **sync id** (16 random bytes the device chooses for it), and your server makes a token for that sync id.
 
 A token is a few bytes: the sync id, when the token expires, and your own id for the account (the **subject**), sealed with an HMAC (a keyed SHA-256 hash) of the key. In Node.js:
@@ -148,7 +148,7 @@ Set them as environment variables. The origin and admission are required; sizes 
 
 | Name | Type | Default | What it does |
 |---|---|---|---|
-| `CAIRNDB_RELAY_ORIGIN` | URL | required | The relay's public origin, as devices are configured with it |
+| `CAIRNDB_RELAY_ORIGIN` | URL | required | The relay's public origin, as devices are configured with it, such as `https://relay.example.org`; letter case, the default port and a `/` at the end do not matter. With a path, the relay does not start |
 | `CAIRNDB_RELAY_ADMISSION` | `token`, `open` or `closed` | required | Who may create a database |
 | `CAIRNDB_RELAY_ADMISSION_KEYS_FILE` | path | none | With `token`: a file of admission keys, each 64 hexadecimal digits, one per line |
 | `CAIRNDB_RELAY_ADMISSION_KEYS` | keys, separated by commas | none | With `token`: the admission keys, if not in a file (set only one of the two) |
@@ -169,7 +169,8 @@ Set them as environment variables. The origin and admission are required; sizes 
 | `CAIRNDB_RELAY_MAX_CONNECTIONS` | number | 10000 | Connections open at once; keep it well under the process's limit of open files. Each connection can use memory beyond `CAIRNDB_RELAY_BUFFER_BYTES`: about 0.5 MiB before its device logs in, so about 5 GiB for 10,000, and up to about 12 MiB once it has logged in. Lower it on a host with less memory |
 | `CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS` | number | 32 | Connections one client address may hold; raise it when many devices share an address, such as an office |
 | `CAIRNDB_RELAY_TRANSFERS_PER_ADDRESS` | number | 8 | File uploads and downloads one client address may have in flight |
-| `CAIRNDB_RELAY_BUFFER_BYTES` | number, at least 20 MiB | 256 MiB | Memory for requests and answers in flight; past it, requests wait. A message is counted once it has been read, so each connection also uses some memory of its own (see `CAIRNDB_RELAY_MAX_CONNECTIONS`) |
+| `CAIRNDB_RELAY_BUFFER_BYTES` | number, at least 20 MiB | 256 MiB | Memory for requests and answers in flight; past it, requests wait. File uploads and downloads have their own share of it (`CAIRNDB_RELAY_TRANSFER_BYTES`), sync messages the rest, so slow file transfers never hold up sync messages. Other file and snapshot transfers may wait for them. A message is counted once it has been read, so each connection also uses some memory of its own (see `CAIRNDB_RELAY_MAX_CONNECTIONS`) |
+| `CAIRNDB_RELAY_TRANSFER_BYTES` | number, at least 4 MiB | half of `CAIRNDB_RELAY_BUFFER_BYTES` | The share of that memory for file uploads and downloads; at most what leaves 6 MiB for sync messages |
 
 The relay's other limits (logins and pairing requests a minute, changes a second per device, entries in a database's list of devices, the race window, its cache of device lists) are in the [program's README](https://github.com/cairndb/cairndb/blob/main/relay/server/program/README.md#configuration). Those of the protocol's own limits may be lowered, never raised; the race window may be set up to an hour, and the cache as large as you like. A value out of range stops the relay at start with a message that names it.
 
@@ -181,7 +182,7 @@ A web app syncs from a page on its own origin, such as `https://app.example.org`
 CAIRNDB_RELAY_ALLOWED_ORIGINS=https://app.example.org,http://localhost:5173
 ```
 
-With a list, the relay answers a listed origin with that origin (never `*`, and no cookies), and refuses a page on any other origin, its WebSocket connections included. Apps that are not web pages, such as Node, send no origin and are not affected. Without a list, the relay sends no CORS headers and refuses a page on any origin but its own (`CAIRNDB_RELAY_ORIGIN`), its WebSocket connections included, so browsers can sync only from a page on the relay's own origin, and a page elsewhere cannot connect with the person's cookies.
+With a list, the relay answers a listed origin with that origin (never `*`, and no cookies), lets in a page on its own origin (`CAIRNDB_RELAY_ORIGIN`) as without a list, and refuses a page on any other origin, its WebSocket connections included. Apps that are not web pages, such as Node, send no origin and are not affected. Without a list, the relay sends no CORS headers and refuses a page on any origin but its own (`CAIRNDB_RELAY_ORIGIN`), its WebSocket connections included, so browsers can sync only from a page on the relay's own origin, and a page elsewhere cannot connect with the person's cookies.
 
 ## Limits
 

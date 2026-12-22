@@ -526,6 +526,82 @@ fn a_refused_upload_stores_nothing_and_parts_cannot_pass_the_quota() {
     );
 }
 
+/// An upload is checked before any of its bytes: a size over the largest blob or the quota, or
+/// a start that is not where the stored bytes end, is refused and nothing is stored; an upload
+/// to a whole blob has nothing to add and only clears the blob's marks.
+#[test]
+fn an_upload_is_checked_before_its_bytes() {
+    let mut world = World::with(Settings {
+        quota_bytes: Some(20_000),
+        max_blob_bytes: 15_000,
+        ..Settings::new(ORIGIN)
+    });
+    let token = world.token(A);
+    let now = world.now;
+    let mut start = |address: &[u8; 32], offset, size| {
+        world
+            .relay
+            .start_blob_upload(&token, None, &SYNC_ID, address, (offset, size), now)
+    };
+    assert_eq!(start(&[1; 32], 1, 9_000), Err(ErrorCode::Malformed));
+    assert_eq!(start(&[1; 32], 0, 15_001), Err(ErrorCode::TooLarge));
+    assert_eq!(start(&[1; 32], 0, 9_000), Ok(None));
+    assert_eq!(start(&[1; 32], 0, 21_000), Err(ErrorCode::TooLarge));
+    let length = |world: &mut World, address| {
+        world
+            .relay
+            .blob_length(&token, None, &SYNC_ID, address, now)
+    };
+    assert_eq!(length(&mut world, &[1; 32]), Ok(None), "nothing stored yet");
+    let part = BlobUpload {
+        offset: 0,
+        size: 9_000,
+        bytes: b"x",
+        snapshot: false,
+    };
+    world
+        .relay
+        .put_blob(&token, None, &SYNC_ID, &[1; 32], part, now)
+        .unwrap();
+    let mut start = |address: &[u8; 32], offset, size| {
+        world
+            .relay
+            .start_blob_upload(&token, None, &SYNC_ID, address, (offset, size), now)
+    };
+    assert_eq!(start(&[1; 32], 0, 9_000), Err(ErrorCode::Malformed));
+    assert_eq!(start(&[1; 32], 1, 8_000), Err(ErrorCode::Malformed));
+    assert_eq!(start(&[1; 32], 1, 9_000), Ok(None));
+    assert_eq!(start(&[2; 32], 0, 15_000), Err(ErrorCode::QuotaExceeded));
+
+    // A whole attachment, marked by a `DELETE`: an upload to it reads nothing and clears the mark.
+    let content = b"an attachment".to_vec();
+    let address: [u8; 32] = Sha256::digest(&content).into();
+    let whole = BlobUpload {
+        offset: 0,
+        size: content.len() as u64,
+        bytes: &content,
+        snapshot: false,
+    };
+    world
+        .relay
+        .put_blob(&token, None, &SYNC_ID, &address, whole, now)
+        .unwrap();
+    assert_eq!(
+        world
+            .relay
+            .delete_blob(&token, None, &SYNC_ID, &address, now),
+        Ok(Deleted::Marked)
+    );
+    assert_eq!(world.relay.store().blob_marks(&SYNC_ID).unwrap().len(), 1);
+    assert_eq!(
+        world
+            .relay
+            .start_blob_upload(&token, None, &SYNC_ID, &address, (0, 1), now),
+        Ok(Some(content.len() as u64))
+    );
+    assert_eq!(world.relay.store().blob_marks(&SYNC_ID).unwrap().len(), 0);
+}
+
 #[test]
 fn a_sign_out_ends_sessions_and_heads_need_one() {
     let mut world = World::new();

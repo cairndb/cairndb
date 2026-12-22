@@ -1,7 +1,7 @@
 //! Blobs over HTTP with a real session: a blob goes up in parts and comes back by ranges, a
 //! body longer than it says and a WebSocket message over 6 MiB are refused, a large upload is
-//! cut in 4 MiB parts, one over the largest blob is told the limit, and each kind of `DELETE`
-//! gets its answer.
+//! cut in 4 MiB parts, one over the largest blob is told the limit, a refusal reaches a client
+//! that is still sending its part, and each kind of `DELETE` gets its answer.
 
 mod common;
 
@@ -269,4 +269,162 @@ fn a_delete_is_answered_by_what_the_relay_does() {
     assert_eq!(ask("HEAD", &snapshot), "404");
     // A blob the relay does not hold.
     assert_eq!(ask("DELETE", &unfinished), "404");
+}
+
+/// Uploads that stall hold none of the memory WebSocket messages take: with the least buffer,
+/// six uploads that each send most of a 4 MiB part and then stop do not delay a request on the
+/// WebSocket. An upload refused, or one to a blob already whole, is answered before any of its
+/// body is sent.
+#[test]
+fn stalled_uploads_do_not_hold_up_the_websocket() {
+    use base64::Engine;
+    use cairndb_sync::protocol::{Body as Wire, Message as WireMessage};
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::time::Instant;
+
+    let folder = Folder::new("stalled");
+    let port = free_port();
+    let least = ("CAIRNDB_RELAY_BUFFER_BYTES", "20971520");
+    let _relay = RelayProcess::start_with(port, &folder.0.join("relay.sqlite3"), &[least]);
+    let (mut socket, token, keys) = logged_in_as_a(port);
+    // A session token has two transfers in flight at most: three sessions of the same device.
+    let tokens = [
+        token,
+        log_in_again(port, &keys).1,
+        log_in_again(port, &keys).1,
+    ];
+    let hex = |bytes: &[u8]| {
+        bytes.iter().fold(String::new(), |mut text, b| {
+            use std::fmt::Write as _;
+            let _ = write!(text, "{b:02x}");
+            text
+        })
+    };
+    let head = |token: &[u8; 32], address: &str, size: usize| {
+        let bearer = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
+        format!(
+            "PUT /v1/blobs/{}/{address} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {bearer}\r\n\
+             Content-Length: {size}\r\n\r\n",
+            hex(&SYNC_ID)
+        )
+    };
+    let status = |response: &str| response.split(' ').nth(1).unwrap_or_default().to_owned();
+    let blob = b"a whole blob".to_vec();
+    let address = hex(&Sha256::digest(&blob));
+    let mut whole = head(&tokens[0], &address, blob.len()).into_bytes();
+    whole.extend_from_slice(&blob);
+    assert_eq!(status(&http_bytes(port, &whole).unwrap()), "200");
+
+    let mut stalled = Vec::new();
+    for n in 0..6u8 {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let address = format!("{n:02x}").repeat(32);
+        stream
+            .write_all(head(&tokens[usize::from(n / 2)], &address, 4 << 20).as_bytes())
+            .unwrap();
+        stream.write_all(&vec![n; (4 << 20) - 1024]).unwrap();
+        stalled.push(stream);
+    }
+    // The relay has read what it could of them.
+    std::thread::sleep(Duration::from_secs(1));
+    if let MaybeTlsStream::Plain(stream) = socket.get_ref() {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+    }
+    let asked = Instant::now();
+    socket
+        .send(Message::Binary(
+            WireMessage::new(7, Wire::Ping).encode().into(),
+        ))
+        .unwrap();
+    let Message::Binary(reply) = socket.read().unwrap() else {
+        panic!("a reply")
+    };
+    assert_eq!(WireMessage::decode(&reply).unwrap().body, Wire::Pong);
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "the request waited {:?}",
+        asked.elapsed()
+    );
+
+    // Refused, or already whole: answered on the headers alone, while the uploads still stall.
+    let too_large = http(port, &head(&tokens[0], &"ab".repeat(32), 2_000_000_000)).unwrap();
+    assert_eq!(status(&too_large), "413", "{too_large}");
+    let again = http(port, &head(&tokens[0], &address, 1 << 30)).unwrap();
+    assert_eq!(status(&again), "200", "{again}");
+    drop(stalled);
+}
+
+/// A client that sends a whole part before it reads the answer, as devices do, gets the relay's
+/// refusal every time, not a broken connection: over the quota (507) and over the largest blob
+/// (413), each known from the headers alone. A PUT to a blob already whole gets its 200 too.
+#[test]
+fn a_refusal_reaches_a_client_that_is_still_sending_its_part() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    const PART: usize = 1 << 20;
+    let folder = Folder::new("refusals");
+    let port = free_port();
+    let quota = ("CAIRNDB_RELAY_QUOTA_BYTES", "1000");
+    let _relay = RelayProcess::start_with(port, &folder.0.join("relay.sqlite3"), &[quota]);
+    let (_socket, token) = logged_in(port);
+    let bearer = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
+    let hex = |bytes: &[u8]| {
+        bytes.iter().fold(String::new(), |mut text, b| {
+            use std::fmt::Write as _;
+            let _ = write!(text, "{b:02x}");
+            text
+        })
+    };
+    // The answer's status; `None` when the request could not be written or no answer came. The
+    // second half of the body follows the first after `pause`.
+    let put = |address: &str, range: &str, bytes: &[u8], pause: Duration| {
+        let mut request = format!(
+            "PUT /v1/blobs/{}/{address} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {bearer}\r\n\
+             {range}Content-Length: {}\r\n\r\n",
+            hex(&SYNC_ID),
+            bytes.len()
+        )
+        .into_bytes();
+        let (first, rest) = bytes.split_at(bytes.len() / 2);
+        request.extend_from_slice(first);
+        let answer = if pause.is_zero() {
+            request.extend_from_slice(rest);
+            http_bytes(port, &request)?
+        } else {
+            http_pieces(port, &[&request, rest], pause)?
+        };
+        answer.split(' ').nth(1).map(str::to_owned)
+    };
+    let small = b"whole";
+    let whole = hex(&Sha256::digest(small));
+    assert_eq!(
+        put(&whole, "", small, Duration::ZERO).as_deref(),
+        Some("200")
+    );
+
+    let body = vec![7; PART];
+    let other = "ab".repeat(32);
+    let too_large = "Content-Range: bytes 0-1048575/2000000000\r\n";
+    let (at_once, apart) = (Duration::ZERO, Duration::from_millis(50));
+    for (address, range, pause, times, expected) in [
+        (&other, "", apart, 10, "507"),
+        (&other, too_large, apart, 10, "413"),
+        (&whole, "", apart, 10, "200"),
+        (&other, "", at_once, 50, "507"),
+        (&other, too_large, at_once, 50, "413"),
+    ] {
+        let lost: Vec<_> = (0..times)
+            .map(|_| put(address, range, &body, pause))
+            .filter(|status| status.as_deref() != Some(expected))
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "{} of {times} did not get {expected}: {lost:?}",
+            lost.len()
+        );
+    }
 }

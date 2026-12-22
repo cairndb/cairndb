@@ -118,11 +118,23 @@ pub fn http(port: u16, request: &str) -> Option<String> {
 
 /// As [`http`], with a request of any bytes.
 pub fn http_bytes(port: u16, request: &[u8]) -> Option<String> {
+    http_pieces(port, &[request], Duration::ZERO)
+}
+
+/// As [`http_bytes`], with the request written in `pieces`, `pause` apart, as a slower network
+/// brings it. The answer is read only once every piece is written; `None` also when a piece
+/// could not be.
+pub fn http_pieces(port: u16, pieces: &[&[u8]], pause: Duration) -> Option<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    stream.write_all(request).ok()?;
+    for (n, piece) in pieces.iter().enumerate() {
+        if n > 0 {
+            std::thread::sleep(pause);
+        }
+        stream.write_all(piece).ok()?;
+    }
     let mut response = Vec::new();
     let mut buffer = [0; 4096];
     // Up to the end of the headers and the body that `Content-Length` gives, or the close.
@@ -216,6 +228,40 @@ pub fn new_database(sync_id: [u8; 16]) -> (cairndb_sync::protocol::Body, Private
 
 /// A WebSocket on which A created the database and logged in, and A's session token.
 pub fn logged_in(port: u16) -> (WebSocket<MaybeTlsStream<TcpStream>>, [u8; 32]) {
+    let (socket, token, _) = logged_in_as_a(port);
+    (socket, token)
+}
+
+/// A new WebSocket on which the device of `keys` logged in again, with a session of its own, and
+/// that session's token.
+pub fn log_in_again(
+    port: u16,
+    keys: &PrivateKeys,
+) -> (WebSocket<MaybeTlsStream<TcpStream>>, [u8; 32]) {
+    use cairndb_sync::protocol::{Body as Wire, login};
+
+    let mut socket = connect(port).unwrap();
+    if let MaybeTlsStream::Plain(stream) = socket.get_ref() {
+        stream.set_nonblocking(false).unwrap();
+    }
+    let Message::Binary(first) = socket.read().unwrap() else {
+        panic!("a challenge")
+    };
+    let Wire::Challenge { nonce, .. } = cairndb_sync::protocol::Message::decode(&first)
+        .unwrap()
+        .body
+    else {
+        panic!("a challenge")
+    };
+    let body = login(keys, &origin(port), &nonce, SYNC_ID, &OsRandom).unwrap();
+    let Wire::LoginResult { token, .. } = request(&mut socket, 1, body) else {
+        panic!("a login")
+    };
+    (socket, token)
+}
+
+/// As [`logged_in`], with A's keys.
+pub fn logged_in_as_a(port: u16) -> (WebSocket<MaybeTlsStream<TcpStream>>, [u8; 32], PrivateKeys) {
     use cairndb_sync::protocol::{Body as Wire, login};
 
     let identity = PrivateKeys::from_seeds(&Seeds::generate(&OsRandom).unwrap());
@@ -262,5 +308,5 @@ pub fn logged_in(port: u16) -> (WebSocket<MaybeTlsStream<TcpStream>>, [u8; 32]) 
     let Wire::LoginResult { token, .. } = request(&mut socket, 2, body) else {
         panic!("a login")
     };
-    (socket, token)
+    (socket, token, a_keys)
 }

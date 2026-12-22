@@ -15,7 +15,8 @@ use cairndb_relay::address_key;
 /// be told (a WebSocket through a proxy).
 pub(super) const ADDRESS_FULL_WAIT: u64 = 60_000;
 /// Blob uploads and downloads one session token may have in flight at once: each may hold
-/// 4 MiB of the memory for bytes in flight, for minutes when the client is slow.
+/// 4 MiB of the memory for transfers, an upload's part for about 10 seconds, a download until
+/// it is written, which may take a minute when the client is slow.
 pub(super) const TRANSFERS_PER_TOKEN: usize = 2;
 /// How long a client with as many transfers in flight as it may waits to try another.
 pub(super) const TRANSFERS_FULL_WAIT: u64 = 1_000;

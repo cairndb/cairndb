@@ -36,6 +36,7 @@ mldsa
 mmap
 Nikitin
 OPFS
+proc
 PURBs
 Quarkslab
 Reyhanitabar

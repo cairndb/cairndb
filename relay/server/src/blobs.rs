@@ -75,19 +75,10 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 Some(info) => info,
                 None => {
                     // A refused upload stores nothing (10.3): checked before the blob starts.
-                    if upload.offset != 0 || upload.bytes.len() as u64 > upload.size {
+                    if upload.bytes.len() as u64 > upload.size {
                         return Err(ErrorCode::Malformed);
                     }
-                    if upload.size > relay.settings.max_blob_bytes {
-                        return Err(ErrorCode::TooLarge);
-                    }
-                    // The whole size counts against the quota from the first part.
-                    if let Some(quota) = relay.settings.quota_bytes {
-                        let used = relay.store.used(sync_id).map_err(store)?;
-                        if used.saturating_add(upload.size) > quota {
-                            return Err(ErrorCode::QuotaExceeded);
-                        }
-                    }
+                    relay.may_start(sync_id, upload.offset, upload.size)?;
                     let info = BlobInfo {
                         stored: 0,
                         size: upload.size,
@@ -127,6 +118,58 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             }
             Ok(Ok(stored))
         })?
+    }
+
+    /// The checks of [`Relay::put_blob`] for an upload of a blob of `size` bytes from `offset`,
+    /// made before the server reads any of its bytes, so that an upload refused is refused at
+    /// once. `Some` with the blob's size when the blob is already whole: the upload has nothing
+    /// to add, and, as any upload to a blob, it clears the blob's marks. `None` when the
+    /// upload's bytes are to be read and given to [`Relay::put_blob`], which checks again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Relay::put_blob`], but for `addressMismatch`.
+    pub fn start_blob_upload(
+        &mut self,
+        token: &[u8; 32],
+        app_token: Option<&[u8]>,
+        sync_id: &SyncId,
+        address: &Hash,
+        (offset, size): (u64, u64),
+        now: u64,
+    ) -> Result<Option<u64>, ErrorCode> {
+        self.blob_device(token, app_token, sync_id, now)?;
+        self.atomically(|relay| {
+            relay.store.unmark_blob(sync_id, address).map_err(store)?;
+            match relay.store.blob(sync_id, address).map_err(store)? {
+                Some(info) if info.is_complete() => Ok(Some(info.size)),
+                Some(info) if offset != info.stored || size != info.size => {
+                    Err(ErrorCode::Malformed)
+                }
+                Some(_) => Ok(None),
+                None => relay.may_start(sync_id, offset, size).map(|()| None),
+            }
+        })
+    }
+
+    /// Whether a blob of `size` bytes not stored yet may start with a part at `offset`:
+    /// `malformed` unless it starts at 0, `tooLarge` over the relay's largest blob, and
+    /// `quotaExceeded` when its whole size does not fit the database's quota, against which it
+    /// counts from its first part.
+    fn may_start(&self, sync_id: &SyncId, offset: u64, size: u64) -> Result<(), ErrorCode> {
+        if offset != 0 {
+            return Err(ErrorCode::Malformed);
+        }
+        if size > self.settings.max_blob_bytes {
+            return Err(ErrorCode::TooLarge);
+        }
+        if let Some(quota) = self.settings.quota_bytes {
+            let used = self.store.used(sync_id).map_err(store)?;
+            if used.saturating_add(size) > quota {
+                return Err(ErrorCode::QuotaExceeded);
+            }
+        }
+        Ok(())
     }
 
     /// `HEAD /v1/blobs/{syncId}/{address}`: the bytes stored of a blob and its full size, or

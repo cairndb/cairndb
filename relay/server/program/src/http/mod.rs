@@ -5,11 +5,11 @@
 //! HTTP is plain: TLS is ended in front of the relay, by a proxy or the host's load balancer
 //! (the crate's README). Before a request reaches the relay's thread, the program's own limits
 //! apply: connections open at once, overall and per client address (`limits`), requests a
-//! second per address, the memory for bytes in flight, and time limits on reading a request's
+//! second per address, the memory for bytes in flight (blob transfers apart from WebSocket
+//! messages), and time limits on reading a request's
 //! headers (10 seconds) and on writing an answer (`write_deadline`, a minute), and the bytes a
-//! WebSocket reads before a login (`read_limit`). Requests from web pages on other origins are
-//! let through for the origins the operator lists, or with no list from the relay's own
-//! origin only (`cors`).
+//! WebSocket reads before a login (`read_limit`). Requests from web pages are let through from
+//! the relay's own origin and the origins the operator lists (`cors`).
 
 mod blobs;
 pub(crate) mod cors;
@@ -58,8 +58,11 @@ struct Shared {
     /// Whether a connection that is not from a trusted proxy has sent the client address
     /// header: told once, as a sign that the proxy is not listed.
     warned_untrusted: AtomicBool,
-    /// The memory for bytes in flight, one permit a byte.
+    /// The memory for WebSocket messages and replies in flight, one permit a byte.
     budget: Arc<Semaphore>,
+    /// The memory for blob transfers in flight, upload parts and download answers, one permit
+    /// a byte: apart from [`Shared::budget`], so that slow transfers never hold up sync.
+    transfer_budget: Arc<Semaphore>,
     /// The connections each client address holds open.
     addresses: Arc<Addresses>,
     /// The blob uploads and downloads each client address, and each session token, has in
@@ -71,8 +74,7 @@ struct Shared {
     max_blob_bytes: u64,
     /// The cookie that carries the app's token when no header does, for the app's access hook.
     app_token_cookie: String,
-    /// The relay's own origin, as a browser writes it: without a list, the one page origin
-    /// let in (`cors`).
+    /// The relay's own origin, as a browser writes it: always let in (`cors`).
     own_origin: Option<String>,
     /// The web origins whose pages may make requests (`cors`). None: no CORS headers, and a
     /// request with an `Origin` other than [`Shared::own_origin`] is refused.
@@ -104,7 +106,8 @@ struct Client {
 
 /// Serves the relay on `listener` until `stop` is ready; then stops the relay's thread, which
 /// says `goodbye` to every WebSocket and closes the store, and gives the connections a few
-/// seconds to end.
+/// seconds to end. `budget` is the memory for WebSocket messages and replies in flight, which
+/// the relay's thread shares; blob transfers take theirs from a share of their own.
 pub async fn serve(
     listener: TcpListener,
     commands: mpsc::Sender<Command>,
@@ -119,6 +122,7 @@ pub async fn serve(
         trusted_proxies: config.trusted_proxies.clone(),
         warned_untrusted: AtomicBool::new(false),
         budget,
+        transfer_budget: Arc::new(Semaphore::new(config.transfer_bytes)),
         addresses: Arc::new(Addresses::new(config.connections_per_address)),
         transfers: Arc::new(Addresses::transfers(config.transfers_per_address)),
         token_transfers: Arc::new(Addresses::keys(limits::TRANSFERS_PER_TOKEN)),

@@ -30,7 +30,8 @@ use sqlite::SqliteStore;
 ///
 /// # Errors
 ///
-/// A message when the store cannot be opened or the address cannot be listened on.
+/// A message when [`Config::buffer_bytes`] and [`Config::transfer_bytes`] leave a share too
+/// small, the store cannot be opened or the address cannot be listened on.
 pub async fn run(config: Config) -> Result<(), String> {
     run_with(config, Open).await
 }
@@ -57,14 +58,16 @@ pub async fn run_with<A: Access + Send + 'static>(config: Config, access: A) -> 
             "the app token cookie is not a cookie name: {cookie}"
         ));
     }
+    config.check_buffer()?;
     let policy = Policy {
         admission: config.admission.clone(),
         app: access,
     };
     let store = SqliteStore::open(&config.store)
         .map_err(|e| format!("the store {}: {e}", config.store.display()))?;
-    // The memory for bytes in flight, shared by the requests read and the large replies.
-    let memory = Arc::new(tokio::sync::Semaphore::new(config.buffer_bytes));
+    // The memory for WebSocket messages read and large replies in flight; blob transfers have
+    // the rest of the buffer.
+    let memory = Arc::new(tokio::sync::Semaphore::new(config.message_bytes()));
     let relay = Relay::with_access(config.settings.clone(), store, policy);
     let commands = actor::start(relay, memory.clone());
     let listener = tokio::net::TcpListener::bind(config.listen)
@@ -151,6 +154,30 @@ mod tests {
             } else {
                 Admit::Refused
             }
+        }
+    }
+
+    /// A program that sets the shares of the buffer itself gets an error, not a relay on which
+    /// a download or a message waits for ever.
+    #[tokio::test]
+    async fn shares_of_the_buffer_too_small_are_refused_at_start() {
+        let variable = |name: &str| match name {
+            "CAIRNDB_RELAY_ORIGIN" => Some("https://relay.example.org".to_owned()),
+            "CAIRNDB_RELAY_ADMISSION" => Some("closed".to_owned()),
+            _ => None,
+        };
+        for (buffer, transfer) in [
+            (20 << 20, (4 << 20) - 1),
+            (20 << 20, (14 << 20) + 1),
+            (20 << 20, 21 << 20),
+        ] {
+            let mut config = Config::from_variables(variable).unwrap();
+            config.buffer_bytes = buffer;
+            config.transfer_bytes = transfer;
+            // Refused before the store is opened: this folder does not exist.
+            config.store = "no-such-folder/relay.sqlite3".into();
+            let error = run(config).await.unwrap_err();
+            assert!(error.contains("transfer_bytes"), "{error}");
         }
     }
 

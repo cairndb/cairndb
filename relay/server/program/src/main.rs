@@ -55,7 +55,10 @@ fn main() -> ExitCode {
 }
 
 /// Removes `CAIRNDB_RELAY_ADMISSION_KEYS` from the process's environment once it is read, so
-/// that the keys are not left there for the rest of the process's life.
+/// that programs the relay starts do not inherit the keys and nothing in it reads them again.
+/// The system keeps the environment the process started with: on Linux, whoever may read
+/// `/proc/<pid>/environ` (the same user, or root) still sees the keys there. The key file
+/// (`CAIRNDB_RELAY_ADMISSION_KEYS_FILE`) keeps them out of it.
 #[allow(
     unsafe_code,
     reason = "removing a variable from the environment, before any other thread runs"

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use cairndb_crypto::Key;
 use cairndb_relay::{MAX_BLOB_READ, Settings, TokenAdmission};
-use cairndb_sync::protocol::MAX_MESSAGE_BYTES;
+use cairndb_sync::protocol::{Connection, MAX_MESSAGE_BYTES, SyncOptions};
 use zeroize::Zeroizing;
 
 use crate::network::{LOOPBACK, Network};
@@ -60,15 +60,21 @@ pub struct Config {
     /// The memory for request bytes in flight (`CAIRNDB_RELAY_BUFFER_BYTES`, 256 MiB by
     /// default, at least 20 MiB): upload parts, WebSocket messages, download answers and
     /// WebSocket replies over 4 KiB, from when they are read or made until the relay has
-    /// handled them or they are written. Past it,
-    /// requests wait.
+    /// handled them or they are written. Past it, requests wait. It is shared in two: blob
+    /// transfers have [`Config::transfer_bytes`], WebSocket messages and replies the rest
+    /// ([`Config::message_bytes`]), so that slow transfers never hold up sync messages; other
+    /// file and snapshot transfers may wait for them.
     pub buffer_bytes: usize,
+    /// The share of [`Config::buffer_bytes`] for blob transfers in flight, upload parts and
+    /// download answers (`CAIRNDB_RELAY_TRANSFER_BYTES`, half of it by default): at least
+    /// 4 MiB, and at most what leaves 6 MiB for WebSocket messages.
+    pub transfer_bytes: usize,
     /// The origins of the web pages that may make requests (`CAIRNDB_RELAY_ALLOWED_ORIGINS`,
     /// exact origins such as `https://app.example.org`, separated by commas): each gets CORS
     /// headers for the blob requests, and a WebSocket or request from a page on any other
-    /// origin is refused. None by default: no CORS headers, and only pages on the relay's own
-    /// origin (`CAIRNDB_RELAY_ORIGIN`) are let in; a request with no `Origin`, not from a page,
-    /// is not checked.
+    /// origin but the relay's own (`CAIRNDB_RELAY_ORIGIN`), always let in, is refused. None by
+    /// default: no CORS headers, and only pages on the relay's own origin are let in; a request
+    /// with no `Origin`, not from a page, is not checked.
     pub allowed_origins: Vec<String>,
 }
 
@@ -99,7 +105,8 @@ const DEFAULT_TRANSFERS_PER_ADDRESS: usize = 8;
 /// Memory for bytes in flight unless the operator sets another amount: 256 MiB.
 const DEFAULT_BUFFER_BYTES: usize = 256 << 20;
 /// The least memory for bytes in flight: an upload part or a download answer, and a largest
-/// message, twice over.
+/// message, twice over, so that the default halves each hold at least one of the largest they
+/// take.
 const LEAST_BUFFER_BYTES: usize = 2 * (MAX_BLOB_READ + MAX_MESSAGE_BYTES);
 
 /// Each database's quota unless the operator sets one: 1 GiB.
@@ -282,6 +289,28 @@ fn allowed_origins(variable: impl Fn(&str) -> Option<String>) -> Result<Vec<Stri
         .collect()
 }
 
+/// `CAIRNDB_RELAY_ORIGIN` as devices sign it at login (`spec/sync.md` section 7.1): scheme and
+/// host in lower case, the port only if it is not the scheme's default. One `/` at the end is
+/// let pass, as a URL is often written; a path, or anything that is not an origin, stops the
+/// relay at start rather than refuse every login. So does an origin that devices refuse to
+/// connect to, though a browser may know it, such as one with `_` in its host.
+fn relay_origin(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    let bare = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let origin = crate::http::cors::normalize(bare).ok_or(format!(
+        "CAIRNDB_RELAY_ORIGIN: not an origin such as https://relay.example.org: {text}"
+    ))?;
+    // The device's own check, so that the two never differ.
+    if Connection::new(&origin, SyncOptions::default()).is_err() {
+        return Err(format!(
+            "CAIRNDB_RELAY_ORIGIN: devices cannot connect to {text}: the host may have only \
+             letters, digits, `.` and `-` (or be an IPv6 address in brackets), and the port \
+             must be from 1 to 65535"
+        ));
+    }
+    Ok(origin)
+}
+
 /// The settings given in days, kept in milliseconds.
 const IN_DAYS: &[&str] = &[
     "snapshot_grace",
@@ -300,6 +329,7 @@ impl Config {
     pub fn from_variables(variable: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let origin = variable("CAIRNDB_RELAY_ORIGIN")
             .ok_or("CAIRNDB_RELAY_ORIGIN is required: the relay's public origin, such as https://relay.example.org")?;
+        let origin = relay_origin(&origin)?;
         let listen = match variable("CAIRNDB_RELAY_LISTEN") {
             Some(text) => text
                 .parse()
@@ -366,12 +396,7 @@ impl Config {
             DEFAULT_TRANSFERS_PER_ADDRESS,
             1,
         )?;
-        let buffer_bytes = number(
-            &variable,
-            "CAIRNDB_RELAY_BUFFER_BYTES",
-            DEFAULT_BUFFER_BYTES,
-            LEAST_BUFFER_BYTES,
-        )?;
+        let (buffer_bytes, transfer_bytes) = buffer(&variable)?;
         let allowed_origins = allowed_origins(&variable)?;
         if max_connections > most || buffer_bytes > most {
             return Err(format!(
@@ -391,8 +416,22 @@ impl Config {
             connections_per_address,
             transfers_per_address,
             buffer_bytes,
+            transfer_bytes,
             allowed_origins,
         })
+    }
+
+    /// The share of [`Config::buffer_bytes`] for WebSocket messages and replies in flight:
+    /// what [`Config::transfer_bytes`] leaves, 0 if it leaves nothing.
+    #[must_use]
+    pub fn message_bytes(&self) -> usize {
+        self.buffer_bytes.saturating_sub(self.transfer_bytes)
+    }
+
+    /// Checks the two shares of the buffer again, as a program that embeds the relay may set
+    /// them itself.
+    pub(crate) fn check_buffer(&self) -> Result<(), String> {
+        check_shares(self.buffer_bytes, self.transfer_bytes)
     }
 
     /// What looks wrong in how the client's address is found, for the program to print at
@@ -463,6 +502,45 @@ fn number(
             "{name}: a whole number of at least {least}, not {text}"
         )),
     }
+}
+
+/// `CAIRNDB_RELAY_BUFFER_BYTES` and the share of it for blob transfers,
+/// `CAIRNDB_RELAY_TRANSFER_BYTES`: half by default, at least a download answer, and leaving at
+/// least the largest WebSocket message.
+fn buffer(variable: &impl Fn(&str) -> Option<String>) -> Result<(usize, usize), String> {
+    let buffer_bytes = number(
+        variable,
+        "CAIRNDB_RELAY_BUFFER_BYTES",
+        DEFAULT_BUFFER_BYTES,
+        LEAST_BUFFER_BYTES,
+    )?;
+    let transfer_bytes = number(
+        variable,
+        "CAIRNDB_RELAY_TRANSFER_BYTES",
+        buffer_bytes / 2,
+        MAX_BLOB_READ,
+    )?;
+    check_shares(buffer_bytes, transfer_bytes)?;
+    Ok((buffer_bytes, transfer_bytes))
+}
+
+/// Whether each share of the buffer holds the largest item it takes: with less, a download or
+/// a message of that size would wait for ever.
+fn check_shares(buffer_bytes: usize, transfer_bytes: usize) -> Result<(), String> {
+    if transfer_bytes < MAX_BLOB_READ {
+        return Err(format!(
+            "CAIRNDB_RELAY_TRANSFER_BYTES (`transfer_bytes`): at least {MAX_BLOB_READ}, for a \
+             part of a download, not {transfer_bytes}"
+        ));
+    }
+    if buffer_bytes.saturating_sub(transfer_bytes) < MAX_MESSAGE_BYTES {
+        return Err(format!(
+            "CAIRNDB_RELAY_TRANSFER_BYTES (`transfer_bytes`): at most \
+             CAIRNDB_RELAY_BUFFER_BYTES (`buffer_bytes`) less {MAX_MESSAGE_BYTES}, for the \
+             largest WebSocket message"
+        ));
+    }
+    Ok(())
 }
 
 /// Sets the field `field` of `settings`.
@@ -664,7 +742,75 @@ mod tests {
         assert_eq!(config.connections_per_address, 32);
         assert_eq!(config.transfers_per_address, 8);
         assert_eq!(config.buffer_bytes, 256 << 20);
+        assert_eq!(config.transfer_bytes, 128 << 20);
+        assert_eq!(config.message_bytes(), 128 << 20);
         assert_eq!(config.warnings(), Vec::<String>::new());
+    }
+
+    /// The relay's origin is kept as devices sign it, whatever case or trailing `/` it is
+    /// written with; anything that is not an origin stops the relay at start.
+    #[test]
+    fn the_origin_is_kept_as_devices_sign_it() {
+        for given in [
+            "https://relay.example.org",
+            "https://relay.example.org/",
+            "HTTPS://Relay.Example.org:443/",
+            " https://relay.example.org ",
+        ] {
+            let origin = ("CAIRNDB_RELAY_ORIGIN", given);
+            assert_eq!(
+                config(&[origin, OPEN]).unwrap().settings.origin,
+                "https://relay.example.org",
+                "{given}"
+            );
+        }
+        for bad in [
+            "relay.example.org",
+            "https://relay.example.org/sync",
+            "https://relay.example.org//",
+            "ftp://relay.example.org",
+        ] {
+            let origin = ("CAIRNDB_RELAY_ORIGIN", bad);
+            assert!(config(&[origin, OPEN]).is_err(), "{bad}");
+        }
+        // Origins that devices refuse, which would leave a relay no device can use.
+        for bad in [
+            "https://relay_x.example.org",
+            "https://relay.example.org,https://other.example.org",
+            "https://relay,x.example.org",
+            "https://relay\\x.example.org",
+            "https://relay.example.org:0",
+            "https://a:b:8080",
+            "https://[::1]x",
+        ] {
+            let origin = ("CAIRNDB_RELAY_ORIGIN", bad);
+            let error = config(&[origin, OPEN]).unwrap_err();
+            assert!(error.starts_with("CAIRNDB_RELAY_ORIGIN: "), "{error}");
+        }
+        let local = ("CAIRNDB_RELAY_ORIGIN", "http://[::1]:8080");
+        assert!(config(&[local, OPEN]).is_ok());
+    }
+
+    /// Blob transfers have half the buffer unless set, WebSocket messages the rest; each share
+    /// holds at least its largest item.
+    #[test]
+    fn the_buffer_is_shared_in_two() {
+        let odd = ("CAIRNDB_RELAY_BUFFER_BYTES", "20971521");
+        let half = config(&[ORIGIN, OPEN, odd]).unwrap();
+        assert_eq!(half.transfer_bytes + half.message_bytes(), 20_971_521);
+        let set = ("CAIRNDB_RELAY_TRANSFER_BYTES", "4194304");
+        let least = config(&[ORIGIN, OPEN, odd, set]).unwrap();
+        assert_eq!(least.transfer_bytes, 4 << 20);
+        assert_eq!(least.message_bytes(), 20_971_521 - (4 << 20));
+        let most = ("CAIRNDB_RELAY_TRANSFER_BYTES", "14680065");
+        assert_eq!(
+            config(&[ORIGIN, OPEN, odd, most]).unwrap().message_bytes(),
+            6 << 20
+        );
+        for bad in ["4194303", "14680066", "20971521"] {
+            let set = ("CAIRNDB_RELAY_TRANSFER_BYTES", bad);
+            assert!(config(&[ORIGIN, OPEN, odd, set]).is_err(), "{bad}");
+        }
     }
 
     #[test]

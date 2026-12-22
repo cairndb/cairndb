@@ -1,6 +1,7 @@
 //! Requests from web pages on other origins (CORS), for the origins the operator lists in
-//! `CAIRNDB_RELAY_ALLOWED_ORIGINS`. With none listed, the relay sends no CORS headers, and lets
-//! in only pages on its own origin (`CAIRNDB_RELAY_ORIGIN`): a page elsewhere cannot open the
+//! `CAIRNDB_RELAY_ALLOWED_ORIGINS`. Pages on the relay's own origin (`CAIRNDB_RELAY_ORIGIN`)
+//! are always let in, with no CORS headers, which they do not need. With none listed, the
+//! relay sends no CORS headers and lets in only those: a page elsewhere cannot open the
 //! WebSocket with the person's cookies.
 //!
 //! A listed origin gets its own origin back, never `*`, and no credentials: a browser's blob
@@ -25,8 +26,7 @@ const MAX_AGE: &str = "600";
 /// Where a request's `Origin` stands against the list.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Origin {
-    /// No `Origin` (not a page), or a page on the relay's own origin without a list: nothing
-    /// to add.
+    /// No `Origin` (not a page), or a page on the relay's own origin: nothing to add.
     Unchecked,
     /// A listed origin, to give back.
     Allowed(HeaderValue),
@@ -34,19 +34,15 @@ pub(super) enum Origin {
     Refused,
 }
 
-/// Where `headers`' `Origin` stands against `allowed`, or, with no list, against the relay's
-/// own origin `own`.
+/// Where `headers`' `Origin` stands: the relay's own origin `own` is let in, then any of
+/// `allowed`.
 pub(super) fn origin(allowed: &[String], own: Option<&str>, headers: &HeaderMap) -> Origin {
     let Some(value) = headers.get(header::ORIGIN) else {
         return Origin::Unchecked;
     };
     let given = value.to_str().ok().and_then(normalize);
-    if allowed.is_empty() {
-        return if given.is_some() && given.as_deref() == own {
-            Origin::Unchecked
-        } else {
-            Origin::Refused
-        };
+    if given.is_some() && given.as_deref() == own {
+        return Origin::Unchecked;
     }
     if given.is_some_and(|given| allowed.contains(&given)) {
         Origin::Allowed(value.clone())
@@ -109,8 +105,8 @@ pub(crate) fn normalize(text: &str) -> Option<String> {
     let text = text.trim().to_ascii_lowercase();
     let (scheme, rest) = text.split_once("://")?;
     let default = match scheme {
-        "https" => "443",
-        "http" => "80",
+        "https" => 443,
+        "http" => 80,
         _ => return None,
     };
     let bad = |c: char| matches!(c, '/' | '?' | '#' | '@' | '*' | ' ') || c.is_control();
@@ -125,11 +121,16 @@ pub(crate) fn normalize(text: &str) -> Option<String> {
     if host.is_empty() {
         return None;
     }
-    match port {
-        Some(port) if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) => None,
-        Some(port) if port.parse::<u16>().is_err() => None,
-        Some(port) if port == default => Some(format!("{scheme}://{host}")),
-        _ => Some(format!("{scheme}://{rest}")),
+    let Some(port) = port else {
+        return Some(format!("{scheme}://{host}"));
+    };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // The port as a number: `:0443` is the default port too.
+    match port.parse::<u16>().ok()? {
+        port if port == default => Some(format!("{scheme}://{host}")),
+        port => Some(format!("{scheme}://{host}:{port}")),
     }
 }
 
@@ -152,6 +153,14 @@ mod tests {
             Some("http://[::1]:8080")
         );
         assert_eq!(normalize("http://[::1]").as_deref(), Some("http://[::1]"));
+        assert_eq!(
+            normalize("https://app.example.org:0443").as_deref(),
+            Some("https://app.example.org")
+        );
+        assert_eq!(
+            normalize("http://localhost:08080").as_deref(),
+            Some("http://localhost:8080")
+        );
         for bad in [
             "*",
             "null",
@@ -191,6 +200,11 @@ mod tests {
         assert_eq!(
             origin(&allowed, own, &at("https://evil.example.org")),
             Origin::Refused
+        );
+        // The relay's own origin is let in with a list too.
+        assert_eq!(
+            origin(&allowed, own, &at("https://relay.example.org")),
+            Origin::Unchecked
         );
         assert_eq!(origin(&allowed, own, &at("null")), Origin::Refused);
         assert_eq!(origin(&[], own, &at("null")), Origin::Refused);

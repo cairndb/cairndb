@@ -102,6 +102,15 @@ pub(crate) enum Command {
     Health { reply: oneshot::Sender<()> },
     /// A connection closed by the device or the network.
     Closed { id: ConnectionId },
+    /// The checks of an upload of a blob of `size` bytes from `offset`, before any of its
+    /// bytes are read: the blob's size when it is already whole, `None` when the bytes are to
+    /// be read.
+    StartUpload {
+        key: BlobKey,
+        offset: u64,
+        size: u64,
+        reply: oneshot::Sender<Result<Option<u64>, ErrorCode>>,
+    },
     /// A part of a blob's upload, with its share of the memory for bytes in flight; the reply
     /// is the bytes stored so far.
     PutBlob {
@@ -253,6 +262,19 @@ fn handle<S: RelayStore, A: Access>(
             connections.remove(&id);
             relay.close(id, time);
         }
+        blob @ (Command::StartUpload { .. }
+        | Command::PutBlob { .. }
+        | Command::BlobLength { .. }
+        | Command::GetBlob { .. }
+        | Command::DeleteBlob { .. }) => handle_blob(relay, blob, time),
+        Command::Stop { .. } => unreachable!("handled by the loop"),
+    }
+    (Vec::new(), None)
+}
+
+/// A blob request (`spec/sync.md` section 4.1), answered on its reply channel.
+fn handle_blob<S: RelayStore, A: Access>(relay: &mut Relay<S, A>, command: Command, time: u64) {
+    match command {
         Command::PutBlob {
             key,
             offset,
@@ -277,6 +299,22 @@ fn handle<S: RelayStore, A: Access>(
                 time,
             );
             drop((bytes, budget));
+            let _ = reply.send(result);
+        }
+        Command::StartUpload {
+            key,
+            offset,
+            size,
+            reply,
+        } => {
+            let result = relay.start_blob_upload(
+                &key.token,
+                key.app(),
+                &key.sync_id,
+                &key.address,
+                (offset, size),
+                time,
+            );
             let _ = reply.send(result);
         }
         Command::BlobLength { key, reply } => {
@@ -304,9 +342,8 @@ fn handle<S: RelayStore, A: Access>(
             let result = relay.delete_blob(&key.token, key.app(), &key.sync_id, &key.address, time);
             let _ = reply.send(result);
         }
-        Command::Stop { .. } => unreachable!("handled by the loop"),
+        _ => unreachable!("only blob requests come here"),
     }
-    (Vec::new(), None)
 }
 
 /// Hands each output to its connection's task; a closed connection is forgotten. The place of
