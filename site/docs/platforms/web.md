@@ -74,11 +74,23 @@ The package finds its Worker and its WebAssembly file next to its own JavaScript
 
 With `thread: "main"`, the database runs in the page itself, for tests and for pages that cannot start a Worker. It must be in memory: OPFS can be written only from a Worker, so `storage: "opfs"` fails with [`invalidValue`](../generated/errors.md#invalid-value). It is this tab's alone, and a large read or write can make the page pause. Custom rules and migrations can be functions, as in Node. A database that [syncs](../sync.md) needs the Worker: with `sync`, it fails with `invalidValue`.
 
+## Download size
+
+| Your app imports | Compressed with brotli | With gzip |
+|---|---|---|
+| `cairndb` | about 660 KB | about 830 KB |
+| also [sync](../sync.md), [encryption at rest](../encryption-at-rest.md) or [attachments](../attachments.md) | about 1.06 MB | about 1.4 MB |
+
+Nearly all of it is one WebAssembly file, which holds the database engine. A browser downloads one build, never both, and needs it once per version of your app.
+
+- **Compress it.** Serve `.wasm` files with brotli, and with the type `application/wasm`, so that the browser compiles the file while it downloads. Some hosts compress only text by default: look for `content-encoding: br` on the `.wasm` response.
+- **Cache it for good.** Bundlers put a hash in the file's name, so send `Cache-Control: public, max-age=31536000, immutable`.
+- **Start it early.** If the first screen needs data, call `createDatabase` as soon as your app starts, not when a component first asks for a record.
+
 ## Limits
 
 - **The page must be served over `https`, or from `localhost`.** OPFS needs it.
 - **The browser needs OPFS, Web Locks and `BroadcastChannel`.** CairnDB is tested in Chromium, Firefox and WebKit through Playwright. Safari itself is not tested yet, nor are web views in apps.
-- **It adds about 0.9 MB** compressed (gzip) to what a page loads, almost all of it WebAssembly. With [encryption at rest](../encryption-at-rest.md), [sync](../sync.md) or [attachments](../attachments.md), about 1.5 MB.
 - A tab whose database is held by a tab that stopped answering, for example one the browser froze, waits without end, unless you give a [`timeout`](../core/database-options.md#stop-waiting-after-a-time).
 - When a tab closes, its Worker can hold the files for a few seconds. Another tab's open tries 8 times, one second apart, then fails with [`storage`](../generated/errors.md#storage). `opfsRetry` changes either.
 - A tab can [delete a database](../core/database.md#delete-a-database) only while no other tab has it open.

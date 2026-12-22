@@ -44,6 +44,7 @@ mod kind;
 #[cfg(test)]
 mod known_answers;
 mod labels;
+mod nfc;
 mod padding;
 mod pairing;
 mod passphrase;

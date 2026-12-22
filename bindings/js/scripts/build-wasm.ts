@@ -10,14 +10,17 @@
  * in `C:/Program Files/LLVM/bin`, or named by `CLANG_DIR`), and `wasm-bindgen-cli` at the
  * version the workspace pins (`cargo install wasm-bindgen-cli --version 0.2.129 --locked`).
  *
- * Binaryen's `wasm-opt` is not run. Measured on 2026-12-10 (`-Oz`, version 132): the file got 8 %
- * smaller raw but 5 % larger gzipped and brotli-compressed, and apps download it compressed. The
- * Rust profile `wasm` already optimises for size.
+ * Apps download the files compressed, so that is the size that counts (`check-size.ts` keeps it
+ * within limits). The Rust profile `wasm` optimises for size, and `.cargo/config.toml` leaves out
+ * the parts of SQLite that nothing uses. Binaryen's `wasm-opt` is not run: measured on 2026-12-10
+ * and again on 2026-12-22 (`-Oz`, version 132), the files got 8 to 10 % smaller raw but 5 to 9 %
+ * larger compressed.
  *
  * Run: node scripts/build-wasm.ts
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -40,6 +43,56 @@ function findClang(): { clang: string; ar: string } {
 
 const { clang, ar } = findClang();
 
+/**
+ * The compiler flags that shorten the source paths in the file's panic messages: from the folders
+ * of this computer, which hold its user's name, to `<crate>-<version>/src/…` and `library/…`.
+ * Added to the flags the environment gives; cargo then ignores `rustflags` of a cargo config.
+ */
+function rustFlags(): string {
+  const run = (command: string, args: string[]) =>
+    execFileSync(command, args, { cwd: root, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  const metadata = JSON.parse(run("cargo", ["metadata", "--locked", "--format-version", "1"])) as {
+    packages: { source: string | null; manifest_path: string }[];
+  };
+  const folders = new Set(
+    metadata.packages
+      .filter(({ source }) => source !== null)
+      .map(({ manifest_path }) => dirname(dirname(manifest_path))),
+  );
+  const library = `${run("rustc", ["--print", "sysroot"]).trim()}/lib/rustlib/src/rust/library`;
+  // rustc joins a path with either separator on Windows, and compares it by its parts.
+  const given =
+    process.env.CARGO_ENCODED_RUSTFLAGS?.split("\x1f") ?? process.env.RUSTFLAGS?.split(/\s+/) ?? [];
+  return [
+    ...given.filter((flag) => flag !== ""),
+    ...[...folders].map((folder) => `--remap-path-prefix=${folder}=`),
+    `--remap-path-prefix=${library}=library`,
+  ].join("\x1f");
+}
+
+const encodedRustFlags = rustFlags();
+
+/**
+ * Takes the comments out of a glue file. Bundlers copy the glue as it is, since the package loads
+ * it by address, so what is in it is what browsers download.
+ */
+function stripComments(glue: string, dir: string): void {
+  const stripped = `${dir}/stripped`;
+  execFileSync(
+    process.execPath,
+    [
+      fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url)),
+      "--ignoreConfig",
+      ...["--allowJs", "--noCheck", "--removeComments"],
+      ...["--target", "esnext", "--module", "esnext", "--types", ""],
+      ...["--outDir", stripped, glue],
+    ],
+    { stdio: "inherit" },
+  );
+  renameSync(`${stripped}/cairndb_wasm.js`, glue);
+  rmSync(stripped, { recursive: true });
+}
+
 /** Builds the wasm crate with `features` and writes it and its glue into `dir`. */
 function build(features: string[], dir: string): void {
   execFileSync(
@@ -58,7 +111,12 @@ function build(features: string[], dir: string): void {
     {
       cwd: root,
       stdio: "inherit",
-      env: { ...process.env, CC_wasm32_unknown_unknown: clang, AR_wasm32_unknown_unknown: ar },
+      env: {
+        ...process.env,
+        CC_wasm32_unknown_unknown: clang,
+        AR_wasm32_unknown_unknown: ar,
+        CARGO_ENCODED_RUSTFLAGS: encodedRustFlags,
+      },
     },
   );
   mkdirSync(dir, { recursive: true });
@@ -73,6 +131,7 @@ function build(features: string[], dir: string): void {
     ],
     { stdio: "inherit" },
   );
+  stripComments(`${dir}/cairndb_wasm.js`, dir);
   console.log(`wasm build written to ${dir}`);
 }
 

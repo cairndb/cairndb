@@ -2,11 +2,11 @@
 //! Argon2id, version 0x13, of the passphrase in Unicode NFC, within fixed limits of cost.
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
-use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroize;
 
 use crate::error::Error;
 use crate::key::{KEY_LENGTH, Key};
+use crate::nfc::nfc;
 
 /// The Argon2id cost of a passphrase slot: its memory, passes and lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,17 +68,11 @@ pub fn passphrase_secret(
         Some(KEY_LENGTH),
     )
     .map_err(|_| Error::CostOutOfLimits)?;
-    // NFC makes a string at most three times longer (UAX #15), so one allocation holds it and no
-    // outgrown copy is freed unwiped; Argon2 takes at most 4 GiB of it.
-    let capacity = passphrase.len().saturating_mul(3);
-    if u32::try_from(capacity).is_err() {
+    // NFC makes a string at most three times longer (UAX #15), and Argon2 takes at most 4 GiB.
+    if u32::try_from(passphrase.len().saturating_mul(3)).is_err() {
         return Err(Error::PassphraseTooLong);
     }
-    let mut normalised = String::new();
-    normalised
-        .try_reserve_exact(capacity)
-        .map_err(|_| Error::OutOfMemory)?;
-    normalised.extend(passphrase.nfc());
+    let normalised = nfc(passphrase)?;
     // The working memory, owned here so that it is wiped: its last blocks give the secret.
     let mut memory = Vec::new();
     let result = memory
@@ -99,7 +93,6 @@ pub fn passphrase_secret(
             Ok(secret)
         });
     memory.zeroize();
-    normalised.zeroize();
     result
 }
 

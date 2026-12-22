@@ -1,0 +1,27 @@
+# Settings cargo reads for every build in this repository.
+
+[env]
+# The WebAssembly build's SQLite, without optional parts that `sqlite-wasm-rs` turns on and
+# CairnDB does not use: the file is a download, and they were a tenth of it. The crate's build
+# script puts these flags after its own. No part here changes the form of a database file, so a
+# file made by a build with them opens in one without, and the other way round.
+#
+# In order: text search, geometry (R-tree), change sets and the hook they need, four tables that
+# show SQLite's own state (bytecode, pages, page use, statements), the mathematical functions,
+# `sqlite_offset()`, waiting for a shared cache (the crate leaves shared caches out), EXPLAIN of
+# functions SQLite does not know, and the names of the columns a result came from.
+SQLITE_WASM_RS_FLAGS = """
+-USQLITE_ENABLE_FTS5
+-USQLITE_ENABLE_RTREE
+-USQLITE_ENABLE_SESSION
+-USQLITE_ENABLE_PREUPDATE_HOOK
+-USQLITE_ENABLE_BYTECODE_VTAB
+-USQLITE_ENABLE_DBPAGE_VTAB
+-USQLITE_ENABLE_DBSTAT_VTAB
+-USQLITE_ENABLE_STMTVTAB
+-USQLITE_ENABLE_MATH_FUNCTIONS
+-USQLITE_ENABLE_OFFSET_SQL_FUNC
+-USQLITE_ENABLE_UNLOCK_NOTIFY
+-USQLITE_ENABLE_UNKNOWN_SQL_FUNCTION
+-USQLITE_ENABLE_COLUMN_METADATA
+"""

@@ -93,7 +93,7 @@ See all the [options](sync/options.md).
 - **A single large write needs a steady connection.** On a slow connection, CairnDB sends and fetches changes in smaller parts and keeps every part that arrives. But one write goes whole, up to 5 MB, and needs at least 16 KB a second; this device's later changes wait behind it. Keep large content in [attachments](attachments.md), which are sent in parts.
 - Each database opens its own connection to the relay.
 - A relay may send messages of at most 6 MiB. In Node, CairnDB ends the connection before a larger one is in memory, and never accepts compressed messages. A browser cannot be told either limit, so a hostile relay can make the tab that holds the database run out of memory. Your data is not harmed; use a relay you trust to stay up.
-- An app that imports `cairndb/sync` downloads the build that can encrypt, which adds about 600 KB (gzipped) in a browser. [Encryption at rest](encryption-at-rest.md) and [attachments](attachments.md) use the same build.
+- An app that imports `cairndb/sync` downloads the build that can encrypt, which adds about 560 KB (gzipped) in a browser. [Encryption at rest](encryption-at-rest.md) and [attachments](attachments.md) use the same build.
 
 ## Learn more
 

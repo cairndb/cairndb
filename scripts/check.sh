@@ -160,11 +160,21 @@ js_checks() {
   step "js: relay program for the sync tests" cargo build --locked -p cairndb-relay-server
   step "js: tests" "${PNPM[@]}" -r run test
   step "js: build" "${PNPM[@]}" -r --filter '!cairndb-site' run build
+  js_size
   js_readme_node
   js_sync_example
   js_browser_tests
   js_packed_install
   site_checks
+}
+
+# What a browser downloads of the package, against the limits in bindings/js/size-limits.json.
+js_size() {
+  if [ ! -f bindings/js/dist/wasm/encryption/cairndb_wasm_bg.wasm ]; then
+    skip "js: download size" "no wasm build"
+    return
+  fi
+  step "js: download size" node bindings/js/scripts/check-size.ts
 }
 
 # The packed packages installed into a new project, which type-checks and runs the README
