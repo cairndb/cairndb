@@ -58,6 +58,7 @@ mod download_order;
 mod downloading;
 mod flows;
 mod random_downloads;
+mod removed_fields;
 mod support;
 mod world;
 

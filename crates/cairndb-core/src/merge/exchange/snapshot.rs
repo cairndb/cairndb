@@ -30,6 +30,7 @@ use crate::database::{Database, Durability, set_meta};
 use crate::encoding::cbor::{self, Encoder, Item};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::merge::clock::WallCache;
+use crate::merge::quarantine;
 use crate::merge::record_log::device_numbers;
 use crate::platform::DeviceId;
 
@@ -520,6 +521,13 @@ impl Database {
             ));
         }
         self.keep_compacted(&header.compacted, options.restart)?;
+        if report.compacted > 0 && quarantine::may_need_compacted(self)? {
+            return err(
+                ErrorKind::SchemaMismatch,
+                "a compacted transaction depends on one that this device cannot check until it \
+                 has a newer schema version",
+            );
+        }
         Ok((report, moved))
     }
 

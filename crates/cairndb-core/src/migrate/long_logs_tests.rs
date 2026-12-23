@@ -57,6 +57,11 @@ fn open() -> Database {
 /// As [`open`], where the fields merge by the rules given; `custom:join` joins the base and the
 /// versions, so that a value shows every round it came from.
 fn open_custom(small: &str, copied: &str) -> Database {
+    open_list(&schemas(small, copied))
+}
+
+/// As [`open_custom`], with these schema versions.
+fn open_list(schemas: &[Schema]) -> Database {
     let platform = Box::new(TestPlatform::new(1_000, 9).with_device_byte(b'Z'));
     let rules = Rules::new().with("join", |input| {
         let text = |value: &Value| match value {
@@ -72,14 +77,7 @@ fn open_custom(small: &str, copied: &str) -> Database {
         Ok(Value::from(joined))
     });
     let options = OpenOptions::default().with_rules(rules);
-    Database::open_with(
-        Location::Memory,
-        "test",
-        &schemas(small, copied),
-        platform,
-        options,
-    )
-    .unwrap()
+    Database::open_with(Location::Memory, "test", schemas, platform, options).unwrap()
 }
 
 /// Write `number` of `device`, setting `small`; its first inserts the record if it saw nothing.
@@ -399,4 +397,136 @@ fn a_faulty_log_shows_the_same_on_every_device() {
         }
         assert_eq!(read(&other, 3), whole, "case {case}: another order");
     }
+}
+
+/// As [`schemas`], but version 2 removes `small`, the field its steps read.
+fn removing(small: &str, copied: &str) -> Vec<Schema> {
+    let [first, ..] = schemas(small, copied);
+    let version = |version: u32, more: &str, steps: &str| {
+        Schema::parse(&format!(
+            r#"{{"version": {version}, "collections": {{"notes": {{"primaryKey": "id",
+                "fields": {{"id": {{"type": "string"}}, "other": {{"type": "string"}},
+                    "copied": {{"type": "string", "conflicts": "{copied}"}}{more}}}{steps}}}}}}}"#
+        ))
+        .unwrap()
+    };
+    vec![
+        first,
+        version(
+            2,
+            "",
+            r#", "migrate": [{"from": ["small"], "set": {"copied": {"copy": "small"}}},
+                {"from": ["small"], "deleteIf": {"small": "gone"}}]"#,
+        ),
+        version(
+            3,
+            r#", "upper": {"type": "string"}"#,
+            r#", "migrate": [{"from": ["copied"], "set": {"upper": {"upper": "copied"}}},
+                {"from": ["copied"], "deleteIf": {"copied": "gone"}}]"#,
+        ),
+    ]
+}
+
+/// What a device shows of the record, and the steps that failed for it, by write.
+fn everything(db: &Database) -> String {
+    db.check_derived_tables().unwrap();
+    let mut statement = db
+        .conn
+        .prepare(
+            "SELECT hex(d.id), f.number, f.version, f.step FROM cairn_migration_failures f
+             JOIN cairn_devices d ON d.dev = f.dev ORDER BY 1, 2, 3, 4",
+        )
+        .unwrap();
+    let failures: Vec<(String, i64, i64, i64)> = statement
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    format!(
+        "{:?}\n{:?}\n{:?}\n{failures:?}",
+        db.get("notes", "k").unwrap(),
+        db.conflicts("notes", "k").unwrap(),
+        db.history("notes", "k").unwrap()
+    )
+}
+
+/// Random logs with wrong values for the removed field among them: devices at the version
+/// that has it and at the one that removed it refuse those writes and no others, and then show
+/// the same, as if the wrong ones had never been sent.
+#[test]
+fn a_faulty_log_with_wrong_values_of_a_removed_field_shows_the_same() {
+    let mut rng = Random(11);
+    let rules = ["keepBoth", "custom:join"];
+    for case in 0..100 {
+        let list = removing(rules[case % 2], rules[case / 2 % 2]);
+        let log = random_log(&mut rng, case % 8 < 4);
+        let mut mixed: Vec<(Made, bool)> = log.iter().map(|m| (m.clone(), false)).collect();
+        for device in 50..51 + u16::try_from(rng.below(4)).unwrap() {
+            let mut wrong = write(device, 1, vec![(log[0].device, 1)], 20, "");
+            wrong.set[0].1 = FieldValue::Int(7);
+            mixed.insert(1 + rng.below(mixed.len()), (wrong, true));
+        }
+        let read = |log: &[(Made, bool)], versions: usize, calls: usize| {
+            let mut db = open_list(&list[..versions]);
+            for call in log.chunks(calls) {
+                let entries: Vec<_> = call.iter().map(|m| m.0.entry(&db, "notes", 1)).collect();
+                let report = db.apply(&entries).unwrap();
+                let refused: Vec<usize> = report.refused.iter().map(|(at, _)| *at).collect();
+                let wrong: Vec<usize> = (0..call.len()).filter(|&i| call[i].1).collect();
+                assert_eq!(refused, wrong, "case {case}, version {versions}");
+                assert_eq!(report.held_back, 0, "case {case}");
+            }
+            db.migrate(&list).unwrap();
+            everything(&db)
+        };
+        let honest: Vec<(Made, bool)> = log.iter().map(|m| (m.clone(), false)).collect();
+        let expected = read(&honest, 3, honest.len());
+        for (versions, calls) in [(3, mixed.len()), (3, 1), (2, 3), (1, 4)] {
+            assert_eq!(read(&mixed, versions, calls), expected, "case {case}");
+        }
+    }
+}
+
+/// Values that do not fit their field in the log already: the steps that read them fail, as if
+/// their functions had, and the same on a device that moves with the whole log and on one that
+/// takes the rest of it in after its move.
+#[test]
+fn a_wrong_value_in_the_log_fails_the_steps_that_read_it() {
+    let mut rng = Random(12);
+    let rules = ["keepBoth", "custom:join"];
+    let mut failed = 0;
+    for case in 0..100 {
+        let list = removing(rules[case % 2], rules[case / 2 % 2]);
+        let log = random_log(&mut rng, case % 8 < 4);
+        let cut = 1 + rng.below(log.len());
+        let wrong: Vec<&Made> = log[..cut].iter().filter(|_| rng.chance(30)).collect();
+        let read = |first: usize| {
+            let mut db = open_list(&list[..1]);
+            let entries: Vec<_> = log.iter().map(|m| m.entry(&db, "notes", 1)).collect();
+            assert_eq!(db.apply(&entries[..first]).unwrap().applied, first);
+            for m in &wrong {
+                db.conn
+                    .execute(
+                        "UPDATE cairn_changes SET value = x'07'
+                         WHERE number = ?1 AND dev = (SELECT dev FROM cairn_devices WHERE id = ?2)
+                           AND field = ?3",
+                        rusqlite::params![
+                            m.number,
+                            m.device.to_be_bytes().repeat(8),
+                            db.chain.version_ids(1).fields[&1]["small"]
+                        ],
+                    )
+                    .unwrap();
+            }
+            db.migrate(&list).unwrap();
+            for entry in &entries[first..] {
+                assert_eq!(db.apply(std::slice::from_ref(entry)).unwrap().applied, 1);
+            }
+            everything(&db)
+        };
+        let whole = read(log.len());
+        assert_eq!(read(cut), whole, "case {case}");
+        failed += usize::from(!whole.ends_with("[]"));
+    }
+    assert!(failed > 50, "{failed} cases with a failed step");
 }

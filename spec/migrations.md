@@ -166,7 +166,7 @@ A write made under version 1 on a device that runs version 3 is translated twice
 
 ### 4.4 When a function fails
 
-A function **fails** if it throws, returns a value that does not fit its field ([data-model.md section 6.2](data-model.md#62-types)), breaks a rule of section 3.1, or belongs to a custom step whose examples do not match (section 3.4). Then:
+A function **fails** if it throws, returns a value that does not fit its field ([data-model.md section 6.2](data-model.md#62-types)), breaks a rule of section 3.1, or belongs to a custom step whose examples do not match (section 3.4). A step, built-in or custom, also fails, and is not run, if a value it reads does not fit its field. No device takes such a value in ([storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device), check 3), but a log can hold one from before a device made that check. The failure is the step's alone: it MUST NOT fail the call that took the write in, or the move. In the same way, a custom merge rule given such a value fails ([merge-rules.md section 5.6](merge-rules.md#56-custom)). Then:
 
 - a value step gives no change of its own for that write. Each output keeps the write's own kept change to it, if the write changed that field itself (a step that trims `name` into `name` leaves the write's untrimmed value), and otherwise what the other writes give it, or no value (vectors `migrate-011` and `migrate-024`);
 - a delete step counts as returning `false`.

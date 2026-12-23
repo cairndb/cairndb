@@ -56,6 +56,25 @@ pub(crate) fn run(db: &Database, version: u32, before: u32) -> Result<Outcome> {
     move_out(db, version, &moved)
 }
 
+/// The records written by the transactions a move from version `before` to `version` finds bad
+/// itself (step 1), whose values may not fit that version's fields: nothing computes these
+/// records at `version` before [`run`] sets the transactions aside.
+pub(crate) fn bad_records(
+    db: &Database,
+    version: u32,
+    before: u32,
+) -> Result<BTreeSet<(CollectionId, String)>> {
+    let mut statement =
+        (db.conn).prepare("SELECT collection, key FROM cairn_writes WHERE txn = ?1")?;
+    let mut records = BTreeSet::new();
+    for txn in find_bad(db, version, before)?.into_keys() {
+        for record in statement.query_map([txn], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            records.insert(record?);
+        }
+    }
+    Ok(records)
+}
+
 /// Step 1: the transactions made under `version` with another hash, those with a change to a
 /// field the move from `before` makes known that does not fit it, and those with a write to a
 /// local-only collection the move makes known.
@@ -170,6 +189,21 @@ pub(crate) fn may_be_quarantined(db: &Database) -> Result<BTreeSet<i64>> {
     }
     let all = with_dependents(conn, &bad)?;
     Ok(all.into_iter().map(|moved| moved.txn).collect())
+}
+
+/// Whether a transaction whose writes were compacted is among [`may_be_quarantined`]: one that
+/// a move could not quarantine, as its writes are gone. Compaction leaves none, so only a
+/// snapshot's content can bring one (`spec/storage.md` section 5.9).
+pub(crate) fn may_need_compacted(db: &Database) -> Result<bool> {
+    let mut has_writes = db
+        .conn
+        .prepare("SELECT EXISTS (SELECT 1 FROM cairn_writes WHERE txn = ?1)")?;
+    for txn in may_be_quarantined(db)? {
+        if !has_writes.query_row([txn], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Step 2: the bad transactions with every one that depends on them: a later one of the same

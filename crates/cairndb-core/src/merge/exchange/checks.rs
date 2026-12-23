@@ -12,7 +12,8 @@ use crate::schema::{FieldDef, FieldType, ItemType};
 use crate::storage::{kind, op};
 
 impl Database {
-    /// Check 3 of `spec/storage.md` section 5.5, on the fields this device's schema knows.
+    /// Check 3 of `spec/storage.md` section 5.5, on the fields of every schema version this
+    /// device holds: one a later version removed too, as its migration steps read its values.
     pub(super) fn check_values(&self, received: &Received, walls: &mut WallCache) -> Result<()> {
         // The largest wall each write follows: of the writes the transaction saw and the
         // sender's earlier writes (read only when a write is beyond the ceiling, which an
@@ -47,23 +48,21 @@ impl Database {
             check_kind(write)?;
             check_key(&write.key)?;
             check_attachments(write)?;
-            let Some(view) = self.view_by_id(write.collection) else {
+            let Some((name, def)) = self.chain.collection_def(self.version, write.collection)
+            else {
                 continue;
             };
-            if view.def.local {
+            if def.local {
                 // Writes to a local-only collection never leave their device
                 // (`spec/storage.md` section 4.7).
                 return Err(invalid(format!(
-                    "a write to the local-only collection `{}`",
-                    view.name
+                    "a write to the local-only collection `{name}`"
                 )));
             }
             for change in &write.changes {
-                let def = view
-                    .ids
-                    .iter()
-                    .find_map(|(path, &id)| (id == change.field).then(|| &view.def.fields[path]));
-                if let Some(def) = def {
+                if let Some(def) =
+                    (self.chain).field_def(self.version, write.collection, change.field)
+                {
                     check_change(
                         def,
                         write.kind,
@@ -144,7 +143,8 @@ fn check_attachments(write: &ReceivedWrite) -> Result<()> {
     Ok(())
 }
 
-/// Check 3 of `spec/storage.md` section 5.5 for one change to a known field.
+/// Check 3 of `spec/storage.md` section 5.5 for one change to a known field. It reads only what
+/// no schema version can change of a field, so devices at different versions decide the same.
 pub(crate) fn check_change(
     def: &FieldDef,
     write_kind: i64,

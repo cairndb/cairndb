@@ -204,7 +204,12 @@ impl World {
         let options = self.options;
         for at in [from, to] {
             let device = &mut self.devices[at];
-            device.db = Some(open(&device.dir, &device.record, device.zeros));
+            device.db = Some(open(
+                &device.dir,
+                &device.record,
+                device.zeros,
+                &device.schemas,
+            ));
             let transport = Box::new(Pipe(device.wire.clone()));
             let keys = device.keys.clone();
             let host = SyncHost::resume(device.db(), options, keys, transport, true).unwrap();
@@ -265,7 +270,12 @@ impl World {
         *device.wire.borrow_mut() = Wire::default();
         device.down.clear();
         device.db.take().unwrap().close().unwrap();
-        device.db = Some(open(&device.dir, &device.record, device.zeros));
+        device.db = Some(open(
+            &device.dir,
+            &device.record,
+            device.zeros,
+            &device.schemas,
+        ));
         let transport = Box::new(Pipe(device.wire.clone()));
         let keys = device.keys.clone();
         let host = SyncHost::resume(device.db(), options, keys, transport, true).unwrap();
@@ -303,7 +313,12 @@ impl World {
         let device = &mut self.devices[to];
         device.db.take().unwrap().close().unwrap();
         copy_files(&backup.0, &device.dir.0);
-        device.db = Some(open(&device.dir, &device.record, device.zeros));
+        device.db = Some(open(
+            &device.dir,
+            &device.record,
+            device.zeros,
+            &device.schemas,
+        ));
         let transport = Box::new(Pipe(device.wire.clone()));
         let keys = device.keys.clone();
         let host = SyncHost::resume(device.db(), options, keys, transport, true).unwrap();
@@ -320,7 +335,12 @@ impl World {
         device.down.clear();
         device.db.take().unwrap().close().unwrap();
         between(&device.dir.0);
-        device.db = Some(open(&device.dir, &device.record, device.zeros));
+        device.db = Some(open(
+            &device.dir,
+            &device.record,
+            device.zeros,
+            &device.schemas,
+        ));
         let transport = Box::new(Pipe(device.wire.clone()));
         let keys = device.keys.clone();
         let host = SyncHost::resume(device.db(), options, keys, transport, true).unwrap();

@@ -25,6 +25,8 @@ mod checks;
 mod compact;
 mod entry;
 mod queue;
+#[cfg(test)]
+mod removed_fields_tests;
 mod set_aside;
 mod snapshot;
 mod to_compute;

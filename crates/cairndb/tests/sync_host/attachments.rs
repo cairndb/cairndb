@@ -585,7 +585,12 @@ fn content_prepared_while_syncing_is_padded_at_least_as_sync_says() {
         let device = &mut world.devices[a];
         device.host = None;
         device.db.take().unwrap().close().unwrap();
-        device.db = Some(open(&device.dir, &device.record, device.zeros));
+        device.db = Some(open(
+            &device.dir,
+            &device.record,
+            device.zeros,
+            &device.schemas,
+        ));
     }
     world.put_photo(a, "k2", b"de");
     world.restart(a);

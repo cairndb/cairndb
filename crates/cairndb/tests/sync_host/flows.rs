@@ -650,7 +650,12 @@ fn a_database_closed_before_it_started_resumes() {
     let device = &mut world.devices[a];
     device.host = None;
     device.db.take().unwrap().close().unwrap();
-    device.db = Some(open(&device.dir, &device.record, device.zeros));
+    device.db = Some(open(
+        &device.dir,
+        &device.record,
+        device.zeros,
+        &device.schemas,
+    ));
     let transport = Box::new(Pipe(device.wire.clone()));
     let keys = device.keys.clone();
     let host = SyncHost::resume(device.db(), options, keys, transport, true)

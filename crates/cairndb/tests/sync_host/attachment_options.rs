@@ -149,7 +149,12 @@ fn with_no_store_content_stays_on_its_device() {
     let device = &mut world.devices[b];
     device.host = None;
     device.db.take().unwrap().close().unwrap();
-    device.db = Some(open(&device.dir, &device.record, device.zeros));
+    device.db = Some(open(
+        &device.dir,
+        &device.record,
+        device.zeros,
+        &device.schemas,
+    ));
     assert_eq!(world.photo_state(b, "k1"), no_store);
 }
 

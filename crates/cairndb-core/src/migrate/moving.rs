@@ -15,6 +15,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::database::{Database, SqlTransaction, set_meta};
 use crate::error::{ErrorKind, Result, err};
+use crate::merge::quarantine;
 use crate::migrate::MigrationProgress;
 use crate::migrate::translate::{Reuse, Rows, compute_at, replace_rows};
 use crate::schema::chain::CollectionId;
@@ -141,7 +142,8 @@ impl Database {
     }
 
     /// Translates, in batches, the writes a move to `version` translates, as pending rows
-    /// (`spec/storage.md` section 10). Does nothing for a version without steps.
+    /// (`spec/storage.md` section 10). Does nothing for a version without steps. The records of
+    /// transactions the move will quarantine are left to its last transaction.
     pub(crate) fn translate_ahead(&self, version: u32) -> Result<()> {
         let collections = collections_with_steps(self, version);
         if collections.is_empty() {
@@ -159,10 +161,16 @@ impl Database {
         set_meta(&self.conn, "migratingHash", hash)?;
         set_meta(&self.conn, "migratingBuild", self.migrations.build.as_str())?;
         tx.commit()?;
+        let bad = quarantine::bad_records(self, version, self.version)?;
         let mut work = Vec::new();
         let (mut total, mut translated) = (0, 0);
         for &collection in &collections {
             for (key, writes) in records_to_translate(self, collection, version)? {
+                let record = (collection, key);
+                if bad.contains(&record) {
+                    continue;
+                }
+                let (_, key) = record;
                 total += writes;
                 let pending = pending_count(self, collection, &key, version)?;
                 translated += pending;

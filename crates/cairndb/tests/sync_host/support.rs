@@ -296,13 +296,13 @@ impl<P: Platform> Platform for Zeros<P> {
 /// The database in `dir`; with `zeros`, on a platform that gives zeros for random bytes once
 /// it is open.
 /// Opens the database in `dir`, whose platform keeps its records in `record`.
-pub(crate) fn open(dir: &TempDir, record: &Path, zeros: bool) -> Database {
+pub(crate) fn open(dir: &TempDir, record: &Path, zeros: bool, schemas: &[Schema]) -> Database {
     let flag = Arc::new(AtomicBool::new(false));
     let platform = Zeros(SystemPlatform::new(record).unwrap(), flag.clone());
     let db = Database::open(
         Location::File(&dir.0.join("db.cairn")),
         "test",
-        &[schema()],
+        schemas,
         Box::new(platform),
     )
     .unwrap();
@@ -326,14 +326,18 @@ pub(crate) struct Device {
     pub(crate) zeros: bool,
     /// Where its platform keeps the records outside the file.
     pub(crate) record: PathBuf,
+    /// Its app's list of schema versions, from the next time it opens its file.
+    pub(crate) schemas: Vec<Schema>,
 }
 
 impl Device {
     pub(crate) fn new(name: char, zeros: bool) -> Self {
         let dir = TempDir::new(&name.to_string());
         let record = dir.0.join("device");
-        let db = open(&dir, &record, zeros);
+        let schemas = vec![schema()];
+        let db = open(&dir, &record, zeros, &schemas);
         Self {
+            schemas,
             zeros,
             record,
             name,

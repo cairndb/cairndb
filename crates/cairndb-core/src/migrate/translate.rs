@@ -423,7 +423,7 @@ impl<'a> Shaper<'a> {
         counted.add(&self.raw[w]);
         let state = self.state(&counted, version - 1, self.raw[w].dev)?;
         let input = self.input(run, &state, version - 1, &before)?;
-        let result = self.run(run, version, place, &input, &before, &view);
+        let result = self.run(run, version, place, input, &before, &view);
         let mut found = None;
         if let Ok(Outcome::Values(values)) = result {
             for (path, value) in values {
@@ -509,7 +509,7 @@ impl<'a> Shaper<'a> {
                 continue;
             }
             let input = self.input(step, &after, version - 1, &before)?;
-            let result = self.run(step, version, place, &input, &before, &view);
+            let result = self.run(step, version, place, input, &before, &view);
             match result {
                 Ok(Outcome::Delete(true)) => {
                     write_kind = if previous.kind == kind::INSERT {
@@ -559,14 +559,16 @@ impl<'a> Shaper<'a> {
     }
 
     /// The input of a step of the version after `version`: each of its `from` fields that has
-    /// a value in `state`, by path. `before` is the collection at `version`.
+    /// a value in `state`, by path. `before` is the collection at `version`. The inner error
+    /// says that a value does not fit its field: the step fails, as if its function had
+    /// (`spec/migrations.md` section 4.4).
     fn input(
         &self,
         step: &Step,
         state: &State,
         version: u32,
         before: &View<'_>,
-    ) -> Result<BTreeMap<String, Value>> {
+    ) -> Result<std::result::Result<BTreeMap<String, Value>, String>> {
         let mut input = BTreeMap::new();
         for path in &step.from {
             if *path == before.def.primary_key {
@@ -585,9 +587,17 @@ impl<'a> Shaper<'a> {
                         version,
                         ended: &state.standing.ended,
                     };
-                    record::shown_value(def, &shown.shown, |w| {
+                    let value = record::shown_value(def, &shown.shown, |w| {
                         self.value_or_lose(&at, &layer.writes[w], w, field)
-                    })?
+                    })?;
+                    match value {
+                        Ok(value) => value,
+                        Err(record::Misfit) => {
+                            return Ok(Err(format!(
+                                "the value of `{path}` does not fit its field"
+                            )));
+                        }
+                    }
                 }
                 // No write in the current life sets it: the default of this version.
                 None => def.default.clone(),
@@ -596,7 +606,7 @@ impl<'a> Shaper<'a> {
                 input.insert(path.clone(), value);
             }
         }
-        Ok(input)
+        Ok(Ok(input))
     }
 
     /// The value write `w` sets `field` to; unset, and [`Self::lost`] set, if it cannot be
@@ -665,13 +675,13 @@ impl<'a> Shaper<'a> {
         Ok(shown)
     }
 
-    /// Runs one step of `version` on its input.
+    /// Runs one step of `version` on its input, which fails it if a value of it does not fit.
     fn run(
         &self,
         step: &Step,
         version: u32,
         place: u32,
-        input: &BTreeMap<String, Value>,
+        input: std::result::Result<BTreeMap<String, Value>, String>,
         before: &View<'_>,
         view: &View<'_>,
     ) -> std::result::Result<Outcome, String> {
@@ -690,14 +700,14 @@ impl<'a> Shaper<'a> {
                 .iter()
                 .filter_map(|p| Some((p.clone(), input_def(before.def, p)?)))
                 .collect();
-            return run::delete_step(step, input, &inputs, functions).map(Outcome::Delete);
+            return run::delete_step(step, &input?, &inputs, functions).map(Outcome::Delete);
         }
         let outputs: BTreeMap<String, &FieldDef> = step
             .outputs()
             .into_iter()
             .map(|p| (p.to_owned(), &view.def.fields[p]))
             .collect();
-        run::value_step(step, input, &outputs, functions).map(Outcome::Values)
+        run::value_step(step, &input?, &outputs, functions).map(Outcome::Values)
     }
 
     /// The record as `version` shows it from the writes `counted`, each in its shape at
@@ -896,7 +906,9 @@ impl<'a> Shaper<'a> {
             version,
             ended: &standing.ended,
         };
-        let derived = record::merge(&Input {
+        // A value that does not fit its field fails a merge that shows it: there is nothing to
+        // compare with then, and a step that reads it fails.
+        let Ok(derived) = record::merge(&Input {
             db: self.db,
             view: &view,
             version,
@@ -906,7 +918,9 @@ impl<'a> Shaper<'a> {
             subset: &self.log.members(&standing.counted),
             translation: Some(&at),
             report: false,
-        })?;
+        }) else {
+            return Ok(());
+        };
         assert_eq!(derived.row.is_some(), self.exists(state, version));
         for (field, column) in derived.row.iter().flatten() {
             if !self.read[version as usize].contains(field) {
@@ -919,7 +933,8 @@ impl<'a> Shaper<'a> {
                 Some(shown) => (
                     record::shown_value(def, &shown.shown, |w| {
                         self.value_or_lose(&at, &writes[w], w, *field)
-                    })?,
+                    })?
+                    .map_err(|record::Misfit| corrupt("a value that does not fit its field"))?,
                     shown.conflict,
                 ),
                 None => (def.default.clone(), false),
@@ -1032,7 +1047,7 @@ impl Shaper<'_> {
             }
         }
         let input = self.input(step, &state, version - 1, &before)?;
-        let Ok(Outcome::Values(values)) = self.run(step, version, place, &input, &before, &view)
+        let Ok(Outcome::Values(values)) = self.run(step, version, place, input, &before, &view)
         else {
             return Ok(None);
         };

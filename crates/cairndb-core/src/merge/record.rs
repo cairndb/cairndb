@@ -255,23 +255,33 @@ pub(crate) fn shown_value<'w>(
     def: &FieldDef,
     shown: &Shown,
     of_write: impl FnOnce(usize) -> Result<Cow<'w, [u8]>>,
-) -> Result<Option<FieldValue>> {
+) -> Result<std::result::Result<Option<FieldValue>, Misfit>> {
     match shown {
-        Shown::Write(w) => decode(&of_write(*w)?, def),
-        Shown::Value(value) => Ok(value.clone()),
+        Shown::Write(w) => decode_or_misfit(&of_write(*w)?, def),
+        Shown::Value(value) => Ok(Ok(value.clone())),
     }
+}
+
+/// A value that does not fit its field. No device takes one in (`spec/storage.md` section 5.5,
+/// check 3), but a log written before that check covered removed fields can hold one.
+pub(crate) struct Misfit;
+
+/// A value as field `def` holds it, `None` for unset; or that it does not fit.
+fn decode_or_misfit(
+    bytes: &[u8],
+    def: &FieldDef,
+) -> Result<std::result::Result<Option<FieldValue>, Misfit>> {
+    let item =
+        cbor::decode(bytes).map_err(|_| corrupt("a value that is not deterministic CBOR"))?;
+    if matches!(item, Item::Null) {
+        return Ok(Ok(None));
+    }
+    Ok(decode_field(&item, def).map(Some).ok_or(Misfit))
 }
 
 /// A value as field `def` holds it; `None` for unset.
 fn decode(bytes: &[u8], def: &FieldDef) -> Result<Option<FieldValue>> {
-    let item =
-        cbor::decode(bytes).map_err(|_| corrupt("a value that is not deterministic CBOR"))?;
-    if matches!(item, Item::Null) {
-        return Ok(None);
-    }
-    decode_field(&item, def)
-        .map(Some)
-        .ok_or_else(|| corrupt("a value that does not fit its field"))
+    decode_or_misfit(bytes, def)?.map_err(|Misfit| corrupt("a value that does not fit its field"))
 }
 
 /// The writes of the current life, in write order: those no insert saw.
@@ -1010,18 +1020,29 @@ impl FieldContext<'_> {
         Some((name, function.as_ref()))
     }
 
-    /// The base's value; `None` if it cannot be worked out again.
-    fn base_value(&self, base: &Base) -> Result<Option<Value>> {
-        let value = match base {
-            Base::Absent => None,
-            Base::Write(w) => match self.bytes_of(*w)? {
-                Some(bytes) => self.decode(&bytes)?,
-                None => return Ok(None),
-            },
-            Base::Value(bytes) => self.decode(bytes)?,
-            Base::Unknown => return Ok(None),
+    /// The base's value, or why the rule cannot be given it.
+    fn base_value(&self, base: &Base) -> Result<std::result::Result<Value, Failed>> {
+        match base {
+            Base::Absent => Ok(Ok(to_value(None, self.def))),
+            Base::Write(w) => self.rule_input(self.bytes_of(*w)?),
+            Base::Value(bytes) => self.rule_input(Some(Cow::Borrowed(bytes))),
+            Base::Unknown => Ok(Err(Failed::Unknown)),
+        }
+    }
+
+    /// A value given to a custom rule, or why it cannot be: `bytes` is `None` if it cannot be
+    /// worked out again, and a value that does not fit the field fails the rule.
+    fn rule_input(
+        &self,
+        bytes: Option<Cow<'_, [u8]>>,
+    ) -> Result<std::result::Result<Value, Failed>> {
+        let Some(bytes) = bytes else {
+            return Ok(Err(Failed::Unknown));
         };
-        Ok(Some(to_value(value, self.def)))
+        Ok(match decode_or_misfit(&bytes, self.def)? {
+            Ok(value) => Ok(to_value(value, self.def)),
+            Err(Misfit) => Err(Failed::Rule("a value does not fit the field".to_owned())),
+        })
     }
 
     /// Runs a custom rule. The outer error is a storage failure; the inner one, the
@@ -1034,17 +1055,19 @@ impl FieldContext<'_> {
         base: &Base,
         versions: &[Ver],
     ) -> Result<std::result::Result<Option<FieldValue>, Failed>> {
-        let Some(base) = self.base_value(base)? else {
-            return Ok(Err(Failed::Unknown));
+        let base = match self.base_value(base)? {
+            Ok(base) => base,
+            Err(failed) => return Ok(Err(failed)),
         };
         let mut inputs = Vec::with_capacity(versions.len());
         for v in versions {
             let write = self.record.write(v.write);
-            let Some(bytes) = self.bytes(v)? else {
-                return Ok(Err(Failed::Unknown));
+            let value = match self.rule_input(self.bytes(v)?)? {
+                Ok(value) => value,
+                Err(failed) => return Ok(Err(failed)),
             };
             inputs.push(Version {
-                value: to_value(self.decode(&bytes)?, self.def),
+                value,
                 author: None,
                 device: write.device,
                 time: write.wall,
