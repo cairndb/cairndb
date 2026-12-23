@@ -490,10 +490,10 @@ impl RecordLog {
     }
 
     /// The order this device took the writes in. A transaction is taken in only once all it saw
-    /// is held, so each comes after the writes it saw. The one exception is this device's own
-    /// transactions made again on top of a snapshot (`spec/storage.md` section 5.9): they keep
-    /// their place in the log, but now saw the snapshot's. Then the writes are put in order by
-    /// what they saw.
+    /// is held, so each comes after the writes it saw. The exceptions follow a start again from
+    /// a snapshot (`spec/storage.md` section 5.9): this device's originals that come back after
+    /// writes that saw them, and own transactions that an earlier version made again without
+    /// a new place in the log. Then the writes are put in order by what they saw.
     fn order(&self) -> &Order {
         self.order.get_or_init(|| {
             let mut writes: Vec<usize> = (0..self.writes.len()).collect();

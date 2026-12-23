@@ -1,11 +1,13 @@
 //! Devices that write, go offline, restart, crash, are removed, are added and are kept or left out
 //! by resets, in a random order, with clocks that jump and a relay that deletes what a snapshot
 //! covers: they end with the same records and nothing waiting (`spec/sync.md` sections 6.5, 7.5,
-//! 7.7, 7.8 and 8.4).
+//! 7.7, 7.8 and 8.4). At every step, what each of them holds loads into an empty database as a
+//! snapshot (`spec/storage.md` section 5.9).
 
 use super::crash::{self, Crash};
 use super::random_downloads::Random;
 use super::*;
+use cairndb::SnapshotLoad;
 
 /// In milliseconds.
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -216,6 +218,34 @@ fn devices_that_come_and_go_end_with_the_same_records() {
     }
 }
 
+/// Every device's log, as a snapshot, loads into an empty database, which then shows the same.
+/// Only those whose log changed since `checked` are looked at.
+fn check_snapshots(world: &mut World, checked: &mut BTreeMap<usize, BTreeMap<DeviceId, u64>>) {
+    for at in 0..world.devices.len() {
+        let db = world.devices[at].db();
+        let frontier = db.version_vector().unwrap();
+        if checked.get(&at) == Some(&frontier) {
+            continue;
+        }
+        let mut content = Vec::new();
+        db.export_snapshot(&frontier, &mut content)
+            .unwrap_or_else(|e| panic!("device {at} gives no snapshot: {e}"));
+        let platform = Box::new(cairndb::TestPlatform::new(1, 0));
+        let mut empty = Database::open(Location::Memory, "test", &[schema()], platform).unwrap();
+        empty
+            .load_snapshot(&mut content.as_slice(), &SnapshotLoad::default())
+            .unwrap_or_else(|e| panic!("the snapshot of device {at} does not load: {e}"));
+        for key in KEYS {
+            let shown = |db: &Database| {
+                let conflicts = db.conflicts("items", key).unwrap();
+                (db.get("items", key).unwrap(), conflicts)
+            };
+            assert_eq!(shown(&empty), shown(world.devices[at].db()), "device {at}");
+        }
+        checked.insert(at, frontier);
+    }
+}
+
 /// Whether device `at`'s list holds `gone`'s keys, and what `gone` did to the list: the
 /// devices it added and those it removed.
 fn has_seen(
@@ -387,8 +417,10 @@ fn random_devices(seed: u64) {
     // Those that left.
     let mut left = Vec::new();
     let mut made_again = MadeAgain::default();
+    let mut checked = BTreeMap::new();
     for step in 0..STEPS {
         made_again.look(&mut world);
+        check_snapshots(&mut world, &mut checked);
         let pick = |random: &mut Random, from: &[usize]| {
             from[usize::try_from(random.below(from.len() as u64)).unwrap()]
         };
@@ -591,6 +623,7 @@ fn random_devices(seed: u64) {
         assert_eq!(status.waiting_for.transactions, 0, "{shown}");
     }
     assert_same_records(&world, &current);
+    check_snapshots(&mut world, &mut checked);
     // Shown when a run fails.
     println!("made again and the signer went: {}", made_again.signer_went);
     // No update counts twice, but for the documented case that [`MadeAgain`] tells; one that a

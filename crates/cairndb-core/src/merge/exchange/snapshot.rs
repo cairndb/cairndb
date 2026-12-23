@@ -103,6 +103,7 @@ type Limits = (
 struct Row {
     txn: i64,
     dev: i64,
+    first: i64,
     last: i64,
     saw: Vec<u8>,
     schema: i64,
@@ -222,18 +223,27 @@ impl Database {
         out: &mut dyn Write,
     ) -> Result<SnapshotReport> {
         let (frontier, limits, compacted) = self.snapshot_limits(frontier)?;
+        let included = |row: &Row| limits.get(&row.dev).is_some_and(|l| row.last <= *l);
+        // First pass: check that the frontier is closed (every transaction within it saw only
+        // writes within it), count the transactions, gather their schema versions, and see
+        // whether each comes right after its device's earlier ones, and after those it saw.
+        let mut schemas = Schemas::new();
         let ids: HashMap<i64, DeviceId> = device_numbers(&self.conn)?
             .into_iter()
             .map(|(id, dev)| (dev, id))
             .collect();
-        let included = |row: &Row| limits.get(&row.dev).is_some_and(|l| row.last <= *l);
-        // First pass: check that the frontier is closed (every transaction within it saw only
-        // writes within it), count the transactions and gather their schema versions.
-        let mut schemas = Schemas::new();
+        let mut passed: HashMap<DeviceId, u64> = HashMap::new();
+        let mut in_order = true;
         let mut transactions = 0u64;
         self.each_row(|row| {
             if !included(row) {
                 return Ok(());
+            }
+            if row.first < 1 || row.last < row.first {
+                return Err(Error::new(
+                    ErrorKind::Storage,
+                    "a transaction whose last write is before its first",
+                ));
             }
             let saw = read_map(&row.saw, "a transaction's `saw`")?;
             if saw
@@ -253,75 +263,106 @@ impl Database {
                 .map_err(|_| Error::new(ErrorKind::Storage, "a schema hash not of 32 bytes"))?;
             schemas.insert((schema, hash));
             transactions += 1;
+            in_order = in_order
+                && saw
+                    .iter()
+                    .all(|(id, n)| passed.get(id).is_some_and(|passed| passed >= n));
+            let id = ids
+                .get(&row.dev)
+                .ok_or_else(|| Error::new(ErrorKind::Storage, "an unknown device"))?;
+            let before = passed.insert(*id, row.last.unsigned_abs()).unwrap_or(0);
+            in_order = in_order && row.first.unsigned_abs() == before + 1;
             Ok(())
         })?;
-        let mut e = Encoder::new();
-        e.array(5);
-        e.unsigned(SNAPSHOT_FORMAT);
-        write_map(&mut e, &frontier);
-        write_map(&mut e, &compacted);
-        e.array(schemas.len());
-        for (version, hash) in &schemas {
-            e.array(2);
-            e.unsigned(u64::from(*version));
-            e.bytes(hash);
-        }
-        e.unsigned(transactions);
-        write_item(out, &e.into_bytes())?;
-        // Second pass: the transactions, in local order, which is an order they can be taken
-        // in: a transaction enters the log only once it holds what it follows.
+        let header = Header {
+            frontier,
+            compacted,
+            schemas,
+            transactions,
+        };
+        write_item(out, &header.encode())?;
+        // Second pass: the transactions, in an order in which they can be taken in. Local order
+        // mostly is one, and reads the log fastest. If a transaction is missing, neither is: the
+        // walk stops at the gap.
         let mut report = SnapshotReport {
             transactions,
             compacted: 0,
         };
-        self.each_row(|row| {
-            if !included(row) {
-                return Ok(());
-            }
+        let mut written = 0u64;
+        let mut write = |txn: i64| {
+            written += 1;
             let has_writes: bool = self
                 .conn
                 .prepare_cached(of_transaction!("SELECT EXISTS (SELECT 1", ")"))?
-                .query_row([row.txn], |r| r.get(0))?;
+                .query_row([txn], |r| r.get(0))?;
             if has_writes {
-                return write_item(out, &encode_transaction(&self.conn, row.txn)?);
+                return write_item(out, &encode_transaction(&self.conn, txn)?);
             }
             report.compacted += 1;
-            let (first, digest): (i64, Vec<u8>) = self
-                .conn
-                .prepare_cached("SELECT first, digest FROM cairn_transactions WHERE txn = ?1")?
-                .query_row([row.txn], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let device = ids
-                .get(&row.dev)
-                .ok_or_else(|| Error::new(ErrorKind::Storage, "an unknown device"))?;
-            let mut e = Encoder::new();
-            e.array(7);
-            e.bytes(device);
-            e.integer(first);
-            e.integer(row.last);
-            e.raw(&row.saw);
-            e.integer(row.schema);
-            e.bytes(&row.hash);
-            e.bytes(&digest);
-            write_item(out, &e.into_bytes())
-        })?;
+            write_item(out, &self.compacted_item(txn)?)
+        };
+        if in_order {
+            self.each_row(|row| {
+                if included(row) {
+                    write(row.txn)
+                } else {
+                    Ok(())
+                }
+            })?;
+        } else {
+            let mut order = order::CausalOrder::new(&self.conn, &limits)?;
+            while let Some(txn) = order.next()? {
+                write(txn)?;
+            }
+        }
+        if written != transactions {
+            return Err(Error::new(
+                ErrorKind::Storage,
+                "the log lacks a transaction that one within the frontier follows",
+            ));
+        }
         out.flush().map_err(|e| write_error(&e))?;
         Ok(report)
+    }
+
+    /// The item of transaction `txn`, whose writes compaction removed: its row only.
+    fn compacted_item(&self, txn: i64) -> Result<Vec<u8>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT d.id, t.first, t.last, t.saw, t.schema, t.hash, t.digest
+                 FROM cairn_transactions t JOIN cairn_devices d ON d.dev = t.dev
+                 WHERE t.txn = ?1",
+            )?
+            .query_row([txn], |r| {
+                let mut e = Encoder::new();
+                e.array(7);
+                e.bytes(&r.get::<_, Vec<u8>>(0)?);
+                e.integer(r.get(1)?);
+                e.integer(r.get(2)?);
+                e.raw(&r.get::<_, Vec<u8>>(3)?);
+                e.integer(r.get(4)?);
+                e.bytes(&r.get::<_, Vec<u8>>(5)?);
+                e.bytes(&r.get::<_, Vec<u8>>(6)?);
+                Ok(e.into_bytes())
+            })?)
     }
 
     /// Calls `each` with every transaction row of the log, in local order.
     fn each_row(&self, mut each: impl FnMut(&Row) -> Result<()>) -> Result<()> {
         let mut statement = self.conn.prepare(
-            "SELECT txn, dev, last, saw, schema, hash FROM cairn_transactions ORDER BY txn",
+            "SELECT txn, dev, first, last, saw, schema, hash FROM cairn_transactions ORDER BY txn",
         )?;
         let mut rows = statement.query([])?;
         while let Some(r) = rows.next()? {
             each(&Row {
                 txn: r.get(0)?,
                 dev: r.get(1)?,
-                last: r.get(2)?,
-                saw: r.get(3)?,
-                schema: r.get(4)?,
-                hash: r.get(5)?,
+                first: r.get(2)?,
+                last: r.get(3)?,
+                saw: r.get(4)?,
+                schema: r.get(5)?,
+                hash: r.get(6)?,
             })?;
         }
         Ok(())
@@ -804,6 +845,22 @@ impl Database {
 }
 
 impl Header {
+    fn encode(&self) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.array(5);
+        e.unsigned(SNAPSHOT_FORMAT);
+        write_map(&mut e, &self.frontier);
+        write_map(&mut e, &self.compacted);
+        e.array(self.schemas.len());
+        for (version, hash) in &self.schemas {
+            e.array(2);
+            e.unsigned(u64::from(*version));
+            e.bytes(hash);
+        }
+        e.unsigned(self.transactions);
+        e.into_bytes()
+    }
+
     /// Checks that a transaction of the content lies within its frontier, with all it saw,
     /// and was made under a schema version the header names.
     fn covers(
@@ -937,6 +994,7 @@ fn read_item(input: &mut dyn Read, max: usize) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+mod order;
 mod restart;
 
 #[cfg(test)]

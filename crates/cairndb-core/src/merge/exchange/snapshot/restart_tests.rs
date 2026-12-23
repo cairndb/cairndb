@@ -193,6 +193,112 @@ fn a_device_behind_starts_again_and_keeps_its_unsent_writes() {
     assert_eq!(shown(&a), shown(&b));
 }
 
+/// Seals everything B wrote in one batch, so that a start makes it again under a new id.
+fn seal_all(db: &Database) {
+    db.conn
+        .execute(
+            "INSERT INTO cairn_batches (dev, number, first, last, previous, hash)
+             VALUES (?1, 1, 1, ?2, x'00', x'00')",
+            rusqlite::params![db.device_row, i64::try_from(db.held).unwrap()],
+        )
+        .unwrap();
+}
+
+/// Loads a snapshot of all `db` holds into an empty database, which must show the same.
+fn check_snapshot(db: &Database, case: &str) {
+    let content = export(db, &db.version_vector().unwrap());
+    let mut empty = open(b'Z');
+    load(&mut empty, &content, false).unwrap_or_else(|e| panic!("{case}: {e}"));
+    assert_eq!(shown(&empty), shown(db), "{case}");
+}
+
+/// Gives the log's transactions the local numbers `order` makes of theirs.
+pub(super) fn renumber(db: &Database, order: impl Fn(i64) -> i64) {
+    let txns: Vec<i64> = db
+        .conn
+        .prepare("SELECT txn FROM cairn_transactions")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for table in ["cairn_transactions", "cairn_writes"] {
+        // Negative first, so that no two meet.
+        for txn in &txns {
+            db.conn
+                .execute(
+                    &format!("UPDATE {table} SET txn = -?1 WHERE txn = ?2"),
+                    [order(*txn), *txn],
+                )
+                .unwrap();
+        }
+        db.conn
+            .execute(&format!("UPDATE {table} SET txn = -txn"), [])
+            .unwrap();
+    }
+}
+
+/// Writes made again saw the content, which came after them: a snapshot of the device's log,
+/// in place or under a new id, still gives each transaction after those it saw.
+#[test]
+fn a_device_that_started_again_gives_a_snapshot_others_can_load() {
+    for sealed in [false, true] {
+        let (_, mut b, content) = apart();
+        if sealed {
+            seal_all(&b);
+        }
+        load(&mut b, &content, true).unwrap();
+        check_snapshot(&b, &format!("sealed: {sealed}"));
+        // The local order is again one in which the transactions can be taken in.
+        let mut all = open(b'Z');
+        for entry in b.entries_since(&BTreeMap::new()).unwrap() {
+            let report = all.apply(&[entry]).unwrap();
+            assert_eq!(report.applied, 1, "sealed: {sealed}: {report:?}");
+        }
+    }
+}
+
+/// In a database written before starts gave new local numbers, their order can be wrong: its
+/// snapshot loads too.
+#[test]
+fn a_log_out_of_order_gives_a_snapshot_others_can_load() {
+    let (_, mut b, content) = apart();
+    load(&mut b, &content, true).unwrap();
+    let in_order = export(&b, &b.version_vector().unwrap());
+    renumber(&b, |txn| 1_000 - txn);
+    check_snapshot(&b, "reversed");
+    renumber(&b, |txn| 1_000 - txn);
+    assert_eq!(export(&b, &b.version_vector().unwrap()), in_order);
+}
+
+/// B sealed writes that D saw, and starts again from a content that covers neither. When B's
+/// originals come back from D, their local numbers are above that of D's write, which saw them.
+#[test]
+fn originals_that_come_back_give_a_snapshot_others_can_load() {
+    let (_, mut b, content) = apart();
+    let old = b.device_id();
+    seal_all(&b);
+    let mut d = open(b'D');
+    sync(&b, &mut d);
+    d.update("notes", "b", &text("d, saw b's")).unwrap();
+    sync(&d, &mut b);
+    load(&mut b, &content, true).unwrap();
+    assert_ne!(b.device_id(), old);
+    sync(&d, &mut b);
+    let highest = |id: DeviceId| -> i64 {
+        b.conn
+            .query_row(
+                "SELECT max(t.txn) FROM cairn_transactions t JOIN cairn_devices d ON d.dev = t.dev
+                 WHERE d.id = ?1",
+                [id.to_vec()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert!(highest(old) > highest(d.device_id()), "out of order");
+    check_snapshot(&b, "originals back");
+}
+
 #[test]
 fn starting_again_twice_changes_nothing_more() {
     let (_, mut b, content) = apart();
@@ -380,7 +486,8 @@ fn write(db: &mut Database, random: &mut Random) {
 /// Two devices write and sync at random; then B, behind, starts again from A's whole log,
 /// sometimes with its writes sealed in a batch. B keeps its local-only records, and its own
 /// writes: under their numbers, or under a new id when it sealed them. A third device that took
-/// the snapshot and B's writes, and A once it takes them, compute what B does.
+/// the snapshot and B's writes, and A once it takes them, compute what B does. So does one that
+/// loads a snapshot of all B holds, whatever the order of B's local numbers.
 #[test]
 fn starting_again_keeps_what_the_device_wrote() {
     let cases = setting("RESTART", "CASES", 100);
@@ -438,6 +545,10 @@ fn starting_again_keeps_what_the_device_wrote() {
             "case {case}: {report:?}"
         );
         assert_eq!(shown(&c), shown(&b), "case {case}");
+        check_snapshot(&b, &format!("case {case}"));
+        renumber(&b, |txn| 1_000 - txn);
+        check_snapshot(&b, &format!("case {case}, reversed"));
+        renumber(&b, |txn| 1_000 - txn);
         sync(&b, &mut a);
         assert_eq!(shown(&a), shown(&b), "case {case}");
     }

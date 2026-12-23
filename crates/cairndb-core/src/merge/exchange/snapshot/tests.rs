@@ -145,6 +145,41 @@ fn a_snapshot_without_compaction_holds_whole_transactions() {
     assert!(c.compacted().unwrap().is_empty());
 }
 
+/// A log that was compacted and is out of local order gives a snapshot that loads.
+#[test]
+fn a_compacted_log_out_of_order_gives_a_snapshot_others_can_load() {
+    let (_, b, frontier) = compacted_pair();
+    let compacted = load(&mut open(b'C'), &export(&b, &frontier)).unwrap();
+    assert!(compacted.compacted > 0, "{compacted:?}");
+    super::restart_tests::renumber(&b, |txn| 1_000 - txn);
+    let mut c = open(b'C');
+    assert_eq!(load(&mut c, &export(&b, &frontier)).unwrap(), compacted);
+    assert_eq!(c.version_vector().unwrap(), frontier);
+    assert_eq!(c.compacted().unwrap(), b.compacted().unwrap());
+    c.check_derived_tables().unwrap();
+    assert_eq!(shown(&c), shown(&b));
+}
+
+/// A damaged log gives an error, not a content that no device can load, in local order or not:
+/// one that lacks a transaction, and one with a transaction that ends before it starts.
+#[test]
+fn a_damaged_log_gives_no_snapshot() {
+    for reversed in [false, true] {
+        for damage in [
+            "DELETE FROM cairn_transactions WHERE first = 2",
+            "UPDATE cairn_transactions SET last = first - 1 WHERE first = 2",
+        ] {
+            let (a, _, frontier) = compacted_pair();
+            if reversed {
+                super::restart_tests::renumber(&a, |txn| 1_000 - txn);
+            }
+            a.conn.execute(damage, []).unwrap();
+            let error = a.export_snapshot(&frontier, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Storage, "{reversed} {damage}");
+        }
+    }
+}
+
 /// The content cut at any byte, or with a byte more, is refused, and the database stays empty.
 #[test]
 fn a_content_cut_short_or_too_long_is_refused() {

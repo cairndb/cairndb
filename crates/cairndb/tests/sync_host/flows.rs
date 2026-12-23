@@ -694,6 +694,45 @@ fn a_new_device_joins_from_a_snapshot() {
 /// and every device ends with the same records.
 #[test]
 fn a_device_behind_deleted_batches_starts_again_from_a_snapshot() {
+    let (mut world, a, b) = b_started_again();
+    world.write(a, 1);
+    world.settle();
+    assert_same_records(&world, &[a, b]);
+    assert_no_fork(&world, &[a, b]);
+}
+
+/// B started again from a snapshot, with its own write on top. It is then the only device left,
+/// and the relay has no snapshot but the one B makes next, and deletes what that covers. C
+/// joins from it, with every record.
+#[test]
+fn a_device_that_started_again_makes_a_snapshot_a_new_one_joins_from() {
+    let (mut world, _, b) = b_started_again();
+    let (now, identity) = (world.now, PrivateKeys::from_seeds(&world.identity));
+    host!(world, b, |h, db| h.reset(db, identity, &[], now)).unwrap();
+    world.pass(5);
+    world.write(b, 1);
+    world.pass(600);
+    prune_covered(&world, b);
+    let c = world.add('C');
+    world.pair(b, c, CodeKind::Scanned, false);
+    world.pass(600);
+    let status = world.devices[c].status().unwrap();
+    assert_eq!(status.state, State::UpToDate, "{status:?}");
+    assert!(started_from_a_snapshot(&mut world, c));
+    assert_same_records(&world, &[b, c]);
+}
+
+/// The relay deletes every batch its current snapshot covers.
+fn prune_covered(world: &World, at: usize) {
+    let sync_id = world.devices[at].host.as_ref().unwrap().sync_id().unwrap();
+    let header = world.relay.store().inner.snapshot(&sync_id).unwrap();
+    let header = SnapshotHeader::decode(&header.expect("a snapshot is current")).unwrap();
+    let covered = header.body().frontier.iter();
+    *world.pruned.borrow_mut() = Some(covered.map(|(id, (n, _))| (*id, *n)).collect());
+}
+
+/// A and B, which was behind batches the relay deleted, wrote, and started again.
+fn b_started_again() -> (World, usize, usize) {
     let mut opts = options();
     opts.snapshot_transactions = 1;
     let mut world = World::new(opts);
@@ -711,16 +750,7 @@ fn a_device_behind_deleted_batches_starts_again_from_a_snapshot() {
     world.settle();
     world.report();
     world.report();
-    let sync_id = world.devices[a].host.as_ref().unwrap().sync_id().unwrap();
-    let header = world.relay.store().inner.snapshot(&sync_id).unwrap();
-    let header = SnapshotHeader::decode(&header.expect("a snapshot is current")).unwrap();
-    let frontier = header
-        .body()
-        .frontier
-        .iter()
-        .map(|(id, (n, _))| (*id, *n))
-        .collect();
-    *world.pruned.borrow_mut() = Some(frontier);
+    prune_covered(&world, a);
     world.restore(b, &backup);
     world.write(b, 1);
     let now = world.now;
@@ -731,10 +761,7 @@ fn a_device_behind_deleted_batches_starts_again_from_a_snapshot() {
     assert!(state.unwrap().started_from.is_some(), "B started again");
     assert_ne!(world.devices[b].db().device_id(), id, "B took a new id");
     assert_ne!(fingerprint(&world, b), keys, "B has new keys");
-    world.write(a, 1);
-    world.settle();
-    assert_same_records(&world, &[a, b]);
-    assert_no_fork(&world, &[a, b]);
+    (world, a, b)
 }
 
 /// The keys, sync id and epoch key come from the operating system, never from the app's

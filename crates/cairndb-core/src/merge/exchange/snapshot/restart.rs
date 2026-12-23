@@ -276,6 +276,7 @@ impl Database {
             }
         }
         moving.sort_unstable_by_key(|row: &(i64, i64, i64, i64)| row.0);
+        self.number_last(&mut moving)?;
         let Some(device) = plan.new_id else {
             let saw = self.saw_excluding(&self.device)?;
             for &(txn, ..) in &moving {
@@ -294,6 +295,29 @@ impl Database {
         #[cfg(feature = "sync")]
         self.clear_take_mark()?;
         Ok(Some(moved))
+    }
+
+    /// Gives the transactions `moving`, in log order, local numbers after every other's: they
+    /// are about to have seen all of the content, and the log's order puts each transaction
+    /// after those it saw.
+    fn number_last(&self, moving: &mut [(i64, i64, i64, i64)]) -> Result<()> {
+        let mut next: i64 =
+            self.conn
+                .query_row("SELECT max(txn) FROM cairn_transactions", [], |r| r.get(0))?;
+        for (txn, dev, first, last) in moving {
+            next += 1;
+            self.conn
+                .prepare_cached(
+                    "UPDATE cairn_writes SET txn = ?1
+                     WHERE dev = ?2 AND number BETWEEN ?3 AND ?4",
+                )?
+                .execute(params![next, *dev, *first, *last])?;
+            self.conn
+                .prepare_cached("UPDATE cairn_transactions SET txn = ?1 WHERE txn = ?2")?
+                .execute(params![next, *txn])?;
+            *txn = next;
+        }
+        Ok(())
     }
 
     /// The first write number of the first transaction of `dev` above write number `at` that

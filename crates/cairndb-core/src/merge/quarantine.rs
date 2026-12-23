@@ -240,9 +240,9 @@ fn with_dependents(
     // each pass costs one look per device a transaction names, however many are bad, and only
     // these numbers are held.
     let mut lowest: HashMap<i64, i64> = HashMap::new();
-    // The log is in causal order, but for this device's own transactions made again on top of
-    // a snapshot (section 5.9). So the first pass mostly finds every dependent, and the last
-    // one finds none beyond those.
+    // The log is mostly in causal order, but not always after this device made its own
+    // transactions again on top of a snapshot (section 5.9). So the first pass mostly finds
+    // every dependent, and the last one finds none beyond those.
     loop {
         let mut grew = false;
         let mut found = Vec::new();
