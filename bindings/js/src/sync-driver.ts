@@ -23,6 +23,8 @@ export interface WasmSync {
   readonly keysReady: boolean;
   /** Seals the device keys with a key held in wasm memory, in place of `keyWrap`. */
   setKeyWrap(wrap: object): void;
+  /** Opens device keys sealed with `wrap` before `keyWrap` was given, to seal them with that. */
+  setFormerKeyWrap(wrap: object): void;
   create(db: unknown, config: object): string;
   forPairing(db: unknown, config: object): void;
   resume(db: unknown, config: object): boolean;

@@ -4,7 +4,7 @@
 //! database file keeps only the fingerprints (`cairn_meta` `syncKeys` and `syncPreviousKeys`),
 //! so a copy of the file holds no key.
 
-use cairndb_core::{Database, Error, ErrorKind, Result, SyncChange, SyncMeta};
+use cairndb_core::{Database, Error, ErrorKind, Result, SyncChange, SyncMeta, SyncRecord};
 use cairndb_crypto::{OsRandom, PrivateKeys, Seeds};
 use cairndb_sync::device_list::Fingerprint;
 
@@ -133,6 +133,35 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// Reads from `key_store` the keys the database `db` had before its own, which sync keeps for a
+/// copy of the file but never reads. A key store that seals a key again when it reads it (the
+/// JavaScript one, once the app gives `deviceKeysKey`) then has none left as it was. One that is
+/// gone, or that the store cannot read or keep, stops nothing: sync does not need it.
+///
+/// # Errors
+///
+/// `storage` when the database fails or its sync state does not read.
+#[doc(hidden)]
+pub fn read_earlier_keys(db: &Database, key_store: &dyn KeyStore) -> Result<()> {
+    let record = db.read_sync()?;
+    for fingerprint in earlier_keys(&record)? {
+        for part in PARTS {
+            let _ = key_store.get(&identifier(&fingerprint, part));
+        }
+    }
+    Ok(())
+}
+
+/// The fingerprints of the earlier keys that the kept sync state names.
+fn earlier_keys(record: &SyncRecord) -> Result<Vec<Fingerprint>> {
+    let Some(bytes) = record.meta(SyncMeta::State) else {
+        return Ok(Vec::new());
+    };
+    let state = cairndb_sync::protocol::SyncState::decode(bytes)
+        .map_err(|_| Error::new(ErrorKind::Storage, "the sync state does not read"))?;
+    Ok(state.earlier_keys.iter().map(|(f, _)| *f).collect())
+}
+
 /// Forgets every device key the database `db` names in `key_store`: its keys, keys being made,
 /// and its old and earlier keys, but not old or earlier keys the device list kept in the file
 /// shows current (`spec/storage.md` section 15.1). For an app that deletes the database, before
@@ -159,16 +188,7 @@ pub fn forget_device_keys(db: &Database, key_store: &dyn KeyStore) -> Result<()>
     if let Some(bytes) = record.meta(SyncMeta::PreviousKeys) {
         earlier.extend(bytes.as_chunks::<32>().0.iter().copied());
     }
-    if let Some(bytes) = record.meta(SyncMeta::State) {
-        let state = cairndb_sync::protocol::SyncState::decode(bytes)
-            .map_err(|_| Error::new(ErrorKind::Storage, "the sync state does not read"))?;
-        earlier.extend(
-            state
-                .earlier_keys
-                .iter()
-                .map(|(fingerprint, _)| *fingerprint),
-        );
-    }
+    earlier.extend(earlier_keys(&record)?);
     named.extend(
         earlier
             .into_iter()

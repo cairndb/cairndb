@@ -29,7 +29,16 @@ pub(super) fn read(platform: &dyn Platform, key_path: &Path) -> Result<Option<Ke
     }
 }
 
-/// Creates the key file at `key_path` for a new database of `page_size`, with one slot for each
+/// The database a key file is created for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Database {
+    /// One made after its key file (section 5.7).
+    ToBeMade,
+    /// A copy of a database, which its key file is put beside once it is whole (section 5.8).
+    Copied,
+}
+
+/// Creates the key file at `key_path` for a `database` of `page_size`, with one slot for each
 /// way to unlock it, and returns it unlocked. The file key is the one an app gives with no slot,
 /// or random; the file id is random, or `new_file`'s when a challenge was answered for it. The
 /// key file is written whole before it gets its name (section 5.1), before the database file is.
@@ -40,6 +49,7 @@ pub(super) fn create(
     cost: PassphraseCost,
     new_file: Option<&NewFile>,
     page_size: u32,
+    database: Database,
 ) -> Result<UnlockedKeyFile> {
     // Every new encrypted file comes here, the copy that turns encryption on included.
     if page_size < MIN_PAGE_SIZE {
@@ -76,6 +86,9 @@ pub(super) fn create(
         ));
     }
     let mut new = NewKeyFile::new(file_key.clone(), file_id, page_size).map_err(key_file_error)?;
+    if database == Database::Copied {
+        new = new.for_a_made_database();
+    }
     for way in ways {
         if let Way::Challenge {
             identifier,
@@ -230,23 +243,56 @@ pub(super) fn unlock(key_file: &KeyFile, ways: &[Way]) -> Result<UnlockedKeyFile
     }))
 }
 
+/// What [`repair`] found and did.
+pub(super) enum Repair {
+    /// Both copies are whole and equal.
+    NotNeeded,
+    /// The other copy was written again.
+    Done,
+    /// The other copy could not be written; the whole one is as it was.
+    NotWritten(Error),
+}
+
 /// Reads the key file again and, if a copy is damaged or older than the other, rewrites it
-/// from the newest whole copy, writing the copy not read first (sections 5.1 and 5.2). Returns
-/// whether it did. Called only while the database's exclusive lock is held, so that two changes
-/// never start from one read.
-pub(super) fn repair(platform: &dyn Platform, key_path: &Path, file_key: &Key) -> Result<bool> {
+/// from the newest whole copy, writing the copy not read first (sections 5.1 and 5.2). Called
+/// only while the database's exclusive lock is held, so that two changes never start from one
+/// read.
+pub(super) fn repair(platform: &dyn Platform, key_path: &Path, file_key: &Key) -> Result<Repair> {
     let unlocked = read(platform, key_path)?
         .ok_or_else(|| Error::new(ErrorKind::Storage, "the key file is gone"))?
         .unlock(crypto::Unlock::FileKey(file_key))
         .map_err(key_file_error)?;
     if !unlocked.needs_repair() {
-        return Ok(false);
+        return Ok(Repair::NotNeeded);
     }
     let change = unlocked.repair().map_err(key_file_error)?;
     for position in change.order() {
+        if let Err(e) = platform.write_file_at(key_path, position.offset(), change.copy()) {
+            return Ok(Repair::NotWritten(e));
+        }
+    }
+    Ok(Repair::Done)
+}
+
+/// Raises a key file still at sequence number 1, now that its database is made, so that it is
+/// never taken for one a creation left (section 5.7). Written as any change of the key file is,
+/// so a stop leaves a whole copy, and the next open's [`repair`] finishes it. Called as `repair`
+/// is, after it.
+pub(super) fn raise(platform: &dyn Platform, key_path: &Path, file_key: &Key) -> Result<()> {
+    let Some(read) = read(platform, key_path)? else {
+        return Ok(());
+    };
+    if !read.is_as_created() {
+        return Ok(());
+    }
+    let change = read
+        .unlock(crypto::Unlock::FileKey(file_key))
+        .and_then(UnlockedKeyFile::repair)
+        .map_err(key_file_error)?;
+    for position in change.order() {
         platform.write_file_at(key_path, position.offset(), change.copy())?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Whether the database file at `path` is a creation that did not finish (section 5.7): at most
@@ -310,7 +356,7 @@ pub(super) fn no_database(platform: &dyn Platform, path: &Path) -> Result<bool> 
 /// not unlock is not replaced.
 const MOST_KEPT_ASIDE: u32 = 1000;
 
-/// Renames the key file at `key_path`, which did not unlock and has no database beside it, to
+/// Renames the key file at `key_path`, which may be that of a database moved elsewhere, to
 /// `<key file>.replaced-<n>`, with the lowest `n` from 1 that names no file, and returns that
 /// name (section 5.7). A database file moved away from it still opens with it, once it is
 /// renamed back beside that file.
@@ -331,40 +377,79 @@ pub(super) fn keep_aside(platform: &dyn Platform, key_path: &Path) -> Result<std
     }
     Err(Error::new(
         ErrorKind::Storage,
-        "a key file that does not unlock was not replaced: too many key files are already kept \
-         aside beside it",
+        "a key file that may be another database's was not replaced: too many key files are \
+         already kept aside beside it",
     ))
 }
 
-/// Whether a key file with no database beside it that failed to unlock with `error` is replaced
-/// (section 5.7): only when none of the ways unlocks it (`wrongKey` or `keyUnavailable`). One
-/// that cannot be read, or is damaged, is left as it is and fails with its error.
-pub(super) fn replaceable(error: &Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::WrongKey | ErrorKind::KeyUnavailable
-    )
+/// What became of a key file with no database beside it ([`unlock_or_keep_aside`]).
+pub(super) enum LeftKeyFile {
+    /// A creation left it, and one of the ways unlocks it: the new database uses it.
+    Unlocked(UnlockedKeyFile),
+    /// It was kept aside, so a new one is to be made: the message to log as `keyFileReplaced`.
+    KeptAside(String),
 }
 
-/// Keeps aside, under a new name, a key file with no database beside it that did not unlock
-/// with `error` ([`keep_aside`]), so that a new one can be made, and gives the message to log
-/// as `keyFileReplaced` (section 5.7). The caller takes the message before it makes the new key
-/// file: `create_key_file` logs it at once, so the rename is logged even when that fails; the
-/// open logs it once the database is open.
+/// Unlocks `read`, the key file at `key_path` with no database beside it, for the new database if
+/// a creation that did not finish left it (section 5.7). It is kept aside under a new name
+/// ([`keep_aside`]) if its own database was made, whatever unlocks it, for that one may have been
+/// moved elsewhere; or if none of the ways unlocks it (`wrongKey` or `keyUnavailable`). The caller
+/// takes the message before it makes the new key file: `create_key_file` logs it at once, so the
+/// rename is logged even when that fails; the open logs it once the database is open.
+///
+/// # Errors
+///
+/// As [`keep_aside`], and as [`unlock`] for a key file that is damaged, which is left as it is.
+pub(super) fn unlock_or_keep_aside(
+    platform: &dyn Platform,
+    key_path: &Path,
+    read: &KeyFile,
+    ways: &[Way],
+) -> Result<LeftKeyFile> {
+    let why = if read.is_as_created() {
+        match unlock(read, ways) {
+            Ok(unlocked) => return Ok(LeftKeyFile::Unlocked(unlocked)),
+            Err(e) if matches!(e.kind(), ErrorKind::WrongKey | ErrorKind::KeyUnavailable) => {
+                format!("did not unlock ({})", e.kind().name())
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        "is that of a database that was moved elsewhere or lost".to_owned()
+    };
+    let aside = file_name(&keep_aside(platform, key_path)?);
+    Ok(LeftKeyFile::KeptAside(format!(
+        "a key file with no database beside it {why}: it was kept aside as {aside}, and a new \
+         one made"
+    )))
+}
+
+/// Keeps aside, under a new name, whatever is at the name `key_path` of a plain database's key
+/// file ([`keep_aside`]) before encryption is turned on for it (section 5.8), and gives the
+/// message to log as `keyFileReplaced`; `None` when nothing is there. A plain database has no key
+/// file, so the one there may be that of a database moved elsewhere.
 ///
 /// # Errors
 ///
 /// As [`keep_aside`].
-pub(super) fn replace(platform: &dyn Platform, key_path: &Path, error: &Error) -> Result<String> {
-    let aside = keep_aside(platform, key_path)?;
-    let aside = aside
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    Ok(format!(
-        "a key file with no database beside it did not unlock ({}): it was kept aside as \
-         {aside}, and a new one made",
-        error.kind().name()
-    ))
+pub(super) fn keep_another_databases(
+    platform: &dyn Platform,
+    key_path: &Path,
+) -> Result<Option<String>> {
+    if !platform.file_exists(key_path)? {
+        return Ok(None);
+    }
+    let aside = file_name(&keep_aside(platform, key_path)?);
+    Ok(Some(format!(
+        "a key file was beside a plain database, so it was not that database's: it was kept \
+         aside as {aside} before encryption was turned on"
+    )))
+}
+
+/// The file name of `path`, for a message.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
 }
 
 /// The WAL file beside the database file at `path`.

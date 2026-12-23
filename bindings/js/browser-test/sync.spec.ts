@@ -74,6 +74,56 @@ test("a database that syncs keeps its device keys across opens, sealed by the br
   });
 });
 
+test("device keys the browser sealed are sealed again once the app gives `deviceKeysKey`", async ({
+  page,
+  browserName,
+}) => {
+  await page.goto(PAGE);
+  test.skip(!(await hasOpfs(page)), `${browserName} here has no OPFS sync access handles`);
+  const result = await page.evaluate(
+    async ({ PACKAGE, SYNC, NOTES }) => {
+      const { createDatabase, deleteDatabase } = await import(PACKAGE);
+      const { sync } = await import(SYNC);
+      /** The fingerprint with this `deviceKeysKey` (none: the browser's own), or the error. */
+      const fingerprint = async (byte: number | undefined, create = false): Promise<string> => {
+        const deviceKeysKey = byte === undefined ? undefined : new Uint8Array(32).fill(byte);
+        let db: Any;
+        try {
+          db = await createDatabase({
+            name: "resealed",
+            collections: NOTES,
+            encryption: false,
+            sync: sync({ relay: "http://127.0.0.1:9", start: false, deviceKeysKey }),
+          });
+          if (create) await db.sync.create();
+          return await db.sync.fingerprint();
+        } catch (error) {
+          return (error as { code?: string }).code ?? String(error);
+        } finally {
+          await db?.close();
+        }
+      };
+      const first = await fingerprint(undefined, true);
+      const given = (await fingerprint(7)) === first;
+      const again = (await fingerprint(7)) === first;
+      const wrong = await fingerprint(8);
+      const browsersOwn = await fingerprint(undefined);
+      const after = (await fingerprint(7)) === first;
+      await deleteDatabase({ name: "resealed" });
+      return { length: first.length, given, again, wrong, browsersOwn, after };
+    },
+    { PACKAGE, SYNC, NOTES },
+  );
+  expect(result).toEqual({
+    length: 64,
+    given: true,
+    again: true,
+    wrong: "keyUnavailable",
+    browsersOwn: "keyUnavailable",
+    after: true,
+  });
+});
+
 /**
  * Opens the database `notes` in `page` as `globalThis.db`, syncing through `relay`, and
  * defines `globalThis.until(check)`, which waits up to 60 seconds for `check()` to be true.

@@ -99,7 +99,8 @@ impl SlotRandomness {
     }
 }
 
-/// A key file being created (section 5.7, step 1): both copies with sequence number 1.
+/// A key file being created (section 5.7, step 1): both copies with one sequence number, 1
+/// unless its database is already made ([`NewKeyFile::for_a_made_database`]).
 pub struct NewKeyFile {
     contents: Contents,
 }
@@ -126,6 +127,15 @@ impl NewKeyFile {
         })
     }
 
+    /// The key file of a database that is already made, a copy of another: it starts at sequence
+    /// number 2, so that it is never taken for one whose database is still being made
+    /// ([`KeyFile::is_as_created`](super::KeyFile::is_as_created)).
+    #[must_use]
+    pub fn for_a_made_database(mut self) -> Self {
+        self.contents.sequence = 2;
+        self
+    }
+
     /// Adds a slot, and returns its id.
     ///
     /// # Errors
@@ -145,7 +155,7 @@ impl NewKeyFile {
         self.contents.file_id
     }
 
-    /// The key file's 8,192 bytes: both copies, sequence number 1. The caller writes them to a
+    /// The key file's 8,192 bytes: both copies, the same. The caller writes them to a
     /// file with another name, syncs it, renames it to the key file's name and syncs the folder,
     /// all before the first byte of the database file is written.
     #[must_use]
@@ -262,7 +272,8 @@ impl UnlockedKeyFile {
     }
 
     /// Rewrites the key file from the copy read, so that both copies are whole and the same
-    /// (section 5.2): the next copy, with nothing else changed.
+    /// (section 5.2): the next copy, with nothing else changed. A key file is raised from
+    /// sequence number 1 the same way, once its database is made (section 5.7).
     ///
     /// # Errors
     ///

@@ -267,8 +267,9 @@ pub fn unlock(key_file: &[u8], encryption: &JsValue) -> JsResult<u32> {
 
 /// Makes the key file of the database not made yet at `path` with the ways of `encryption`, and
 /// gives a number to open with, as [`unlock`] does. The database is then made with `pageSize`
-/// bytes a page, the key file's; `name` is the database's, for the log. A key file there that
-/// none of the ways opens is kept aside and replaced, and `keyFileReplaced` goes to `log` (`{ level, recordData, notify }`), if given.
+/// bytes a page, the key file's; `name` is the database's, for the log. A key file there whose
+/// database was made, or that none of the ways opens, is kept aside and replaced, and
+/// `keyFileReplaced` goes to `log` (`{ level, recordData, notify }`), if given.
 ///
 /// # Errors
 ///
@@ -318,18 +319,20 @@ pub fn new_file_challenge() -> JsResult<JsValue> {
     Ok(new_file_to_js(new_file))
 }
 
-/// Turns encryption on for the closed plain database at `path` (section 5.8). Log entries go to
-/// `log` (`{ level, recordData, notify }`), if given, as for every copy below.
+/// Turns encryption on for the closed plain database at `path` (section 5.8); `name` is the
+/// database's, for the log. Log entries go to `log` (`{ level, recordData, notify }`), if given,
+/// as for every copy below.
 ///
 /// # Errors
 ///
 /// As the facade's `encrypt_database_file`.
 #[wasm_bindgen(js_name = encryptDatabaseFile)]
-pub fn encrypt(path: &str, encryption: &JsValue, log: &JsValue) -> JsResult<()> {
+pub fn encrypt(path: &str, name: &str, encryption: &JsValue, log: &JsValue) -> JsResult<()> {
     let encryption = from_js(encryption).map_err(|e| js(&e))?;
     let (_log, logger) = CallLog::start(log).map_err(|e| js(&e))?;
     encrypt_database_file(
         Path::new(path),
+        name,
         &WebPlatform::in_memory(logger),
         &encryption,
     )

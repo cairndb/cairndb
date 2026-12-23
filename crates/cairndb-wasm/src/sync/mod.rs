@@ -49,6 +49,8 @@ pub struct WasmSync {
     store: Option<Arc<dyn KeyStore>>,
     /// The wrapping key `setKeyWrap` gave, used in place of `config.keyWrap`.
     wrap: Option<Key>,
+    /// The wrapping key `setFormerKeyWrap` gave.
+    former: Option<Key>,
     /// Blob requests the transport could not hand to the driver, to answer as failed.
     failed: Rc<RefCell<Vec<u64>>>,
 }
@@ -83,7 +85,8 @@ impl WasmSync {
         if let Some(store) = &self.store {
             return Ok(Arc::clone(store));
         }
-        let store = key_store(db, config, self.wrap.clone()).map_err(|e| js(&e))?;
+        let store =
+            key_store(db, config, self.wrap.clone(), self.former.clone()).map_err(|e| js(&e))?;
         self.store = Some(Arc::clone(&store));
         Ok(store)
     }
@@ -111,6 +114,7 @@ impl WasmSync {
             host: None,
             store: None,
             wrap: None,
+            former: None,
             failed: Rc::default(),
         }
     }
@@ -141,6 +145,13 @@ impl WasmSync {
     #[wasm_bindgen(js_name = setKeyWrap)]
     pub fn set_key_wrap(&mut self, wrap: &SyncKeyWrap) {
         self.wrap = Some(wrap.key.clone());
+    }
+
+    /// Opens with `wrap` the device keys that `config.keyWrap` does not open, and seals them again
+    /// under `config.keyWrap`: a browser's own key sealed them until the app gave one.
+    #[wasm_bindgen(js_name = setFormerKeyWrap)]
+    pub fn set_former_key_wrap(&mut self, wrap: &SyncKeyWrap) {
+        self.former = Some(wrap.key.clone());
     }
 
     /// Starts syncing `db`, which has never synced, with the relay `config.origin`: makes the
@@ -204,12 +215,17 @@ impl WasmSync {
         let resumed = SyncHost::resume(
             db.db_mut().map_err(|e| js(&e))?,
             options,
-            store,
+            Arc::clone(&store),
             transport,
             plain,
         )
         .map_err(|e| js(&e))?;
         let synced = resumed.is_some();
+        if synced {
+            // Seals them under the app's key too, if they were kept before it gave one.
+            cairndb::sync::read_earlier_keys(db.db_mut().map_err(|e| js(&e))?, store.as_ref())
+                .map_err(|e| js(&e))?;
+        }
         self.host = resumed;
         Ok(synced)
     }
@@ -473,7 +489,7 @@ impl WasmSync {
     /// database that synced (`forget_device_keys`).
     #[wasm_bindgen(js_name = forgetDeviceKeys)]
     pub fn forget_device_keys(db: &mut WasmDatabase, config: &JsValue) -> JsResult<()> {
-        let store = key_store(db, config, None).map_err(|e| js(&e))?;
+        let store = key_store(db, config, None, None).map_err(|e| js(&e))?;
         cairndb::sync::forget_device_keys(db.db().map_err(|e| js(&e))?, store.as_ref())
             .map_err(|e| js(&e))
     }

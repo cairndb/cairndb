@@ -72,8 +72,9 @@ impl FileChange {
     ///
     /// # Errors
     ///
-    /// `storage` when the copy or its key file is missing (nothing is changed then), or when a
-    /// file cannot be written, renamed or removed.
+    /// `storage` when the copy or its key file is missing, or when a plain database has a key
+    /// file beside it, which is another database's and would be lost (nothing is changed then);
+    /// or when a file cannot be written, renamed or removed.
     pub fn swap(self, path: &Path, platform: &dyn Platform) -> Result<()> {
         check_no_old_files(path, platform)?;
         let next_key = matches!(self, Self::EncryptionOn | Self::NewFileKey);
@@ -86,6 +87,13 @@ impl FileChange {
                  database was not changed",
             ));
         }
+        if self == Self::EncryptionOn && platform.file_exists(&Self::key_file(path))? {
+            return Err(Error::new(
+                ErrorKind::Storage,
+                "a key file is beside the plain database, and is not its own: it must be kept \
+                 aside before the swap; the database was not changed",
+            ));
+        }
         platform.create_file(&suffixed(path, ".swap"), &[self.byte()])?;
         finish_with_marker(path, self, platform)
     }
@@ -93,15 +101,17 @@ impl FileChange {
     /// Finishes a change of the database's files at `path` that a stop interrupted after its
     /// swap marker, or removes the files a change that was not made left beside it (section
     /// 5.8). Opening a database does this first; a copy does it before it starts. The caller
-    /// holds the database's [lock](FileChange::lock_file).
+    /// holds the database's [lock](FileChange::lock_file). Gives whether a change was finished.
     ///
     /// # Errors
     ///
     /// `storage` when a file cannot be read, renamed or removed, or the change cannot be
     /// finished without losing the database (nothing is deleted then).
-    pub fn finish_interrupted(path: &Path, platform: &dyn Platform) -> Result<()> {
+    pub fn finish_interrupted(path: &Path, platform: &dyn Platform) -> Result<bool> {
+        let change = marker(path, platform)? == Marker::Change;
         finish(path, platform)?;
-        check_no_old_files(path, platform)
+        check_no_old_files(path, platform)?;
+        Ok(change && platform.file_exists(path)?)
     }
 
     fn byte(self) -> u8 {
@@ -111,6 +121,72 @@ impl FileChange {
             Self::NewFileKey => 3,
         }
     }
+}
+
+/// What the swap marker `<name>.swap` beside a database file says is under way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Marker {
+    /// No marker is there.
+    None,
+    /// A change of the files (section 5.8), of a kind [`finish`] reads.
+    Change,
+    /// A delete of an encrypted database ([`DELETING`]).
+    Delete,
+}
+
+/// The swap marker's byte while an encrypted database is deleted: once the main file is gone, it
+/// says that the key file left beside it was that database's (`spec/data-model.md` section 2).
+const DELETING: u8 = 4;
+
+/// Turns the marker of a change into that of a delete, where the main file is gone and the copy
+/// that would take its place is about to be removed: from here on a stop leaves a deleted
+/// database, whose key file goes with it. The marker's one byte is written over, for a stop while
+/// the file is replaced could leave none. As in [`delete_with_key_files`], where it cannot be
+/// written the delete goes on, and a stop then leaves the key file.
+pub(super) fn mark_deleted(path: &Path, platform: &dyn Platform) {
+    let _ = platform.write_file_at(&suffixed(path, ".swap"), 0, &[DELETING]);
+}
+
+/// The marker beside the database file at `path`. One that cannot be read on this platform, or
+/// of an unknown kind, is taken for a change of the files.
+pub(super) fn marker(path: &Path, platform: &dyn Platform) -> Result<Marker> {
+    let file = suffixed(path, ".swap");
+    if !platform.file_exists(&file)? {
+        return Ok(Marker::None);
+    }
+    match platform.read_file(&file, 2) {
+        Err(e) if e.kind() == ErrorKind::NotSupported => Ok(Marker::Change),
+        Err(e) => Err(e),
+        Ok(None) => Ok(Marker::None),
+        Ok(Some(bytes)) if bytes == [DELETING] => Ok(Marker::Delete),
+        Ok(Some(_)) => Ok(Marker::Change),
+    }
+}
+
+/// Removes the main file of an encrypted database with `remove_main`, then its key file, with a
+/// marker beside them meanwhile, so that whoever comes after a stop knows whose key file is left.
+/// The marker is only a help: where it cannot be written (a full disk), the delete goes on
+/// without it, and a stop then leaves a key file that nothing deletes.
+pub(super) fn delete_with_key_files(
+    path: &Path,
+    key_files: &[PathBuf],
+    platform: &dyn Platform,
+    remove_main: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let file = suffixed(path, ".swap");
+    let _ = platform.create_file(&file, &[DELETING]);
+    if let Err(e) = remove_main() {
+        // Still there: were it moved elsewhere now, the marker would call the key file it needs
+        // a deleted database's.
+        if platform.file_exists(path) == Ok(true) {
+            let _ = platform.remove_file(&file);
+        }
+        return Err(e);
+    }
+    for key_file in key_files {
+        platform.remove_file(key_file)?;
+    }
+    platform.remove_file(&file)
 }
 
 /// Takes the database's [lock](FileChange::lock_file) for an open of the database file at
@@ -129,12 +205,12 @@ pub(super) fn lock_for_open(
     }
 }
 
-/// Finishes a change of the database's files that a stop interrupted after its swap marker, or
-/// removes the copy a change that was not made left beside the file (section 5.8). Called when
-/// a database file is opened. A platform that keeps no encrypted database's files cannot have
-/// made such a change, and is left alone. Without a marker, `<name>.old` and `<name>.old-key`
-/// are never CairnDB's (a change refuses to start while either exists, and deletes them before
-/// it removes its marker), so they are left alone.
+/// Finishes a change of the database's files, or a delete of an encrypted database, that a stop
+/// interrupted after its swap marker, or removes the copy a change that was not made left beside
+/// the file (section 5.8). Called when a database file is opened. A platform that keeps no
+/// encrypted database's files cannot have made such a change, and is left alone. Without a
+/// marker, `<name>.old` and `<name>.old-key` are never CairnDB's (a change refuses to start while
+/// either exists, and deletes them before it removes its marker), so they are left alone.
 pub(super) fn finish(path: &Path, platform: &dyn Platform) -> Result<()> {
     let marker = match platform.read_file(&suffixed(path, ".swap"), 2) {
         Err(e) if e.kind() == ErrorKind::NotSupported => return Ok(()),
@@ -144,18 +220,31 @@ pub(super) fn finish(path: &Path, platform: &dyn Platform) -> Result<()> {
         Some([1]) => finish_with_marker(path, FileChange::EncryptionOn, platform),
         Some([2]) => finish_with_marker(path, FileChange::EncryptionOff, platform),
         Some([3]) => finish_with_marker(path, FileChange::NewFileKey, platform),
+        Some([DELETING]) => {
+            // With the main file still there, it was not deleted: the database stays.
+            if !platform.file_exists(path)? {
+                platform.remove_file(&FileChange::key_file(path))?;
+            }
+            // Of a change that the delete found half made.
+            remove_copy(path, platform)?;
+            platform.remove_file(&suffixed(path, ".swap"))
+        }
         Some(_) => Err(Error::new(
             ErrorKind::Storage,
             "the marker of a change of the database's files holds no known kind of change; \
              nothing was changed",
         )),
-        None => {
-            for suffix in [".next", ".next-key", ".next-journal"] {
-                platform.remove_file(&suffixed(path, suffix))?;
-            }
-            Ok(())
-        }
+        None => remove_copy(path, platform),
     }
+}
+
+/// Removes the copy a change of the database's files made beside it, with its journal and key
+/// file.
+pub(super) fn remove_copy(path: &Path, platform: &dyn Platform) -> Result<()> {
+    for suffix in [".next", ".next-journal", ".next-key"] {
+        platform.remove_file(&suffixed(path, suffix))?;
+    }
+    Ok(())
 }
 
 /// Section 5.8, steps 6 and 7, from wherever a stop left them: each rename not yet done, then

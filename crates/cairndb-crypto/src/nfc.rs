@@ -29,7 +29,7 @@ pub(crate) fn nfc(text: &str) -> Result<Zeroizing<String>, Error> {
     for c in text.chars() {
         decompose_canonical(c, |d| chars.push(d));
     }
-    order_marks(&mut chars);
+    order_marks(&mut chars)?;
     let kept = compose_in_place(&mut chars);
     let mut normalised = Zeroizing::new(String::new());
     normalised
@@ -41,17 +41,53 @@ pub(crate) fn nfc(text: &str) -> Result<Zeroizing<String>, Error> {
 
 /// Sorts each run of combining marks by combining class, keeping the order of equal ones (the
 /// canonical ordering of the Unicode Standard, section 3.11).
-fn order_marks(chars: &mut [char]) {
+///
+/// # Errors
+///
+/// [`Error::OutOfMemory`] when the device cannot give the memory for a long run.
+fn order_marks(chars: &mut [char]) -> Result<(), Error> {
     for marks in chars.split_mut(|&c| canonical_combining_class(c) == 0) {
-        // In place: a sort with a buffer would leave a copy of the marks in memory. Its time grows
-        // with the square of the run, which is a few marks in any real passphrase (a megabyte of
-        // nothing but marks takes seconds), and the passphrase is the app's own.
+        if marks.len() > LONG_RUN {
+            order_long_run(marks)?;
+            continue;
+        }
+        // In place, in a time that grows with the square of the run.
         for end in 1..marks.len() {
             let class = canonical_combining_class(marks[end]);
             let place = marks[..end].partition_point(|&c| canonical_combining_class(c) <= class);
             marks[place..=end].rotate_right(1);
         }
     }
+    Ok(())
+}
+
+/// The most marks a run is ordered in place with: more than any real text has.
+const LONG_RUN: usize = 64;
+
+/// Orders one run of marks by counting how many each class has, in a time that grows with the
+/// run. Not the standard library's stable sort, whose buffer would keep a copy of the marks.
+fn order_long_run(marks: &mut [char]) -> Result<(), Error> {
+    // Where the next mark of each class goes; wiped too, since it tells what the marks were.
+    let mut places = Zeroizing::new([0usize; 256]);
+    for &c in marks.iter() {
+        places[usize::from(canonical_combining_class(c))] += 1;
+    }
+    let mut start = 0;
+    for place in places.iter_mut() {
+        start += std::mem::replace(place, start);
+    }
+    let mut ordered = Zeroizing::new(Vec::new());
+    ordered
+        .try_reserve_exact(marks.len())
+        .map_err(|_| Error::OutOfMemory)?;
+    ordered.resize(marks.len(), '\0');
+    for &c in marks.iter() {
+        let place = &mut places[usize::from(canonical_combining_class(c))];
+        ordered[*place] = c;
+        *place += 1;
+    }
+    marks.copy_from_slice(&ordered);
+    Ok(())
 }
 
 /// Composes each character with the starter before it where Unicode has the two as one and no
@@ -158,5 +194,20 @@ mod tests {
         check(&"a\u{301}\u{323}".repeat(100));
         check(&format!("e{}", "\u{301}\u{323}\u{327}".repeat(50)));
         check(&"\u{301}\u{323}".repeat(20));
+        // On both sides of the length from which a run is ordered by counting.
+        let marks: Vec<char> = ('\u{300}'..='\u{36f}')
+            .filter(|&c| canonical_combining_class(c) != 0)
+            .rev()
+            .collect();
+        for length in LONG_RUN - 1..=LONG_RUN + 2 {
+            let run: String = marks.iter().cycle().take(length).collect();
+            check(&format!("a{run}e{run}"));
+        }
+    }
+
+    #[test]
+    fn a_megabyte_of_marks_is_ordered_in_step_with_its_length() {
+        // No limit on the time is checked: ordered by insertion, this takes several times as long.
+        check(&"\u{301}\u{323}".repeat(256 * 1024));
     }
 }

@@ -86,18 +86,12 @@ fn deleting_where_there_is_no_database_removes_the_files_a_crash_left() {
     Database::delete_database_file(&path, &platform).unwrap();
     // The side files, and the files an interrupted change of encryption may leave.
     let removed = removed.lock().unwrap();
-    for suffix in [
-        "-wal",
-        "-shm",
-        "-journal",
-        ".next",
-        ".next-key",
-        "-key",
-        ".swap",
-    ] {
+    for suffix in ["-wal", "-shm", "-journal", ".next", ".next-key", ".swap"] {
         let file = PathBuf::from(format!("{}{suffix}", path.display()));
         assert!(removed.contains(&file), "{suffix} not removed");
     }
+    // With no swap marker, a key file may be that of a database moved away.
+    assert!(!removed.contains(&PathBuf::from(format!("{}-key", path.display()))));
     assert!(!removed.contains(&path));
     assert!(!exists(Path::new(&format!("{}.next", path.display()))));
     for suffix in ["-wal", "-shm", "-journal"] {

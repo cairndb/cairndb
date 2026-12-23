@@ -47,4 +47,7 @@ pub use cairndb_sync::protocol::{
 };
 pub use host::{HostUpdate, NewSync, SyncHost};
 pub use keys::forget_device_keys;
+/// For a key store that seals its keys again; not part of the API.
+#[doc(hidden)]
+pub use keys::read_earlier_keys;
 pub use transport::{Blob, BlobAnswer, BlobRequest, Transport};

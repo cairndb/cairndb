@@ -66,7 +66,8 @@ export interface WasmModule {
   keyFileHasKeySlot?(keyFile: Uint8Array, identifier: Uint8Array): boolean;
   /**
    * The encryption build: makes the key file of a database not made yet; gives a number to open
-   * with. One there that no way opens is kept aside and replaced, logged to `log`.
+   * with. One there whose database was made, or that no way opens, is kept aside and replaced,
+   * logged to `log`.
    */
   createKeyFile?(
     path: string,
@@ -82,7 +83,7 @@ export interface WasmModule {
   /** The encryption build: the challenge of a new key file, and the file it is for. */
   newFileChallenge?(): Asked;
   /** The encryption build: the copies of `spec/encryption.md` section 5.8. */
-  encryptDatabaseFile?(path: string, encryption: EncryptionWire, log?: CallLog): void;
+  encryptDatabaseFile?(path: string, name: string, encryption: EncryptionWire, log?: CallLog): void;
   decryptDatabaseFile?(path: string, encryption: EncryptionWire, log?: CallLog): void;
   changeFileKey?(path: string, current: EncryptionWire, next: EncryptionWire, log?: CallLog): void;
 }

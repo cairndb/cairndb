@@ -60,7 +60,7 @@ Each device has keys of its own. Whoever has them can read and change this datab
 
 `deviceKeysKey: false` keeps them unsealed in Node on purpose, without the warning.
 
-If you start giving `deviceKeysKey` later, CairnDB seals the keys and leaves no unsealed copy in its files. A backup of the folder made before still holds one, and so may the disk itself, since many disks do not overwrite in place.
+If you start giving `deviceKeysKey` later, CairnDB seals the keys under it, in Node and in browsers, and leaves no unsealed copy in its files. The first `deviceKeysKey` you give is taken as the right one, so give the same bytes at every open. A backup of the folder made before still holds one, and so may the disk itself, since many disks do not overwrite in place.
 
 The keys belong to the place the database file is in. A file moved or copied elsewhere finds none, and its sync calls fail with [`keyUnavailable`](../generated/errors.md#key-unavailable): pair it again as a new device.
 

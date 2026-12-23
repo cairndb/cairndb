@@ -576,7 +576,7 @@ export const nodeConnector: Connector = {
         ? await waysForNew(to.data, (request) => answerWay(to, request), module)
         : undefined;
       const log = callLog(location.log);
-      if (change === "encrypt" && next) encryptDatabaseFile(path, next, log);
+      if (change === "encrypt" && next) encryptDatabaseFile(path, location.name, next, log);
       else if (change === "decrypt" && current) decryptDatabaseFile(path, current, log);
       else if (change === "changeKey" && current && next) changeFileKey(path, current, next, log);
       else throw new InvalidValueError("invalidValue", `${change} needs other encryption options`);

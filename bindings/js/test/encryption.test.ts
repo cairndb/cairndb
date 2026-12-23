@@ -5,9 +5,10 @@
  */
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import type { WireWay } from "../src/encryption-data.ts";
 import {
   type ChallengeKey,
   changeEncryptionKey,
@@ -26,6 +27,8 @@ import {
   StorageError,
   WrongKeyError,
 } from "../src/node.ts";
+import { nodeFs } from "../src/node-fs.ts";
+import { importGlue } from "../src/wasm.ts";
 import { tempDir } from "./temp-dir.ts";
 import { wasmMissing } from "./wasm-available.ts";
 
@@ -74,6 +77,17 @@ async function read(path: string, unlock: Encryption | undefined): Promise<unkno
   } finally {
     await db.close();
   }
+}
+
+/** Makes the key file of a database not made yet at `path`, as a browser does ahead of the open. */
+async function makeKeyFile(path: string, ways: WireWay[]) {
+  const build = new URL("../src/wasm/encryption/", import.meta.url);
+  const wasm = await importGlue(new URL("cairndb_wasm.js", build).href);
+  wasm.initSync({ module: readFileSync(new URL("cairndb_wasm_bg.wasm", build)) });
+  (globalThis as Record<string, unknown>).__cairndbNodeFs = nodeFs;
+  wasm.installNodefs();
+  // biome-ignore lint/style/noNonNullAssertion: the encryption build has these
+  wasm.forgetUnlocked!(wasm.createKeyFile!(path, "notes", { ways }, 4096));
 }
 
 /** A challenge key that counts how many times it is asked. */
@@ -358,13 +372,8 @@ describe("encryption at rest in Node", { skip }, () => {
   test("a key file a creation left is kept when a way opens it", async () => {
     const dir = tempDir();
     const path = join(dir, "notes.cairndb");
-    await write(path, encryption({ key, challenge: countedKey("one") }));
-    // Only the key file is left, as a creation that stopped leaves it.
-    for (const name of readdirSync(dir)) {
-      if (name.startsWith("notes.cairndb") && !name.endsWith("-key") && !name.endsWith(".lock")) {
-        rmSync(join(dir, name));
-      }
-    }
+    // Only the key file is there, as a creation that stopped leaves it.
+    await makeKeyFile(path, [{ kind: "key", identifier: new Uint8Array(), key }]);
     const bytes = readFileSync(`${path}-key`);
     // A cancelled prompt ends the open and leaves that key file as it is.
     const cancelled = {
@@ -376,7 +385,11 @@ describe("encryption at rest in Node", { skip }, () => {
     await assert.rejects(read(path, encryption({ challenge: cancelled })), KeyUnavailableError);
     assert.deepEqual(readFileSync(`${path}-key`), bytes);
     await write(path, encryption({ key }));
-    assert.deepEqual(readFileSync(`${path}-key`), bytes);
+    // Used, and raised once the database was made (section 5.7): the same file id and slots.
+    const after = readFileSync(`${path}-key`);
+    assert.deepEqual(after.subarray(22, 38), bytes.subarray(22, 38));
+    assert.deepEqual([bytes[21], after[21]], [1, 2]);
+    assert.equal(existsSync(`${path}-key.replaced-1`), false);
     assert.equal(await read(path, encryption({ key })), SECRET);
   });
 
@@ -404,6 +417,56 @@ describe("encryption at rest in Node", { skip }, () => {
     await assert.rejects(write(damaged, encryption({ key })));
     assert.equal(readFileSync(`${damaged}-key`, "utf8"), "not a key file");
     assert.equal(existsSync(`${damaged}-key.replaced-1`), false);
+  });
+
+  test("a plain database encrypted or deleted beside another's key file leaves that file", async () => {
+    const dir = tempDir();
+    const path = join(dir, "notes.cairndb");
+    const moved = join(dir, "moved.cairndb");
+    await write(path, encryption({ key }));
+    const keyFile = readFileSync(`${path}-key`);
+    renameSync(path, moved);
+    // Plain databases made where it was, deleted by name, twice, and while open.
+    await write(path, undefined);
+    await deleteDatabase({ name: "notes", path });
+    await deleteDatabase({ name: "notes", path });
+    assert.equal(existsSync(path), false);
+    const db = await createDatabase({ name: "notes", path, collections: notes });
+    await db.deleteDatabase();
+    assert.deepEqual(readFileSync(`${path}-key`), keyFile);
+    // Turning encryption on keeps it aside, and says so under the database's name.
+    await write(path, undefined);
+    const other = new Uint8Array(32).fill(9);
+    const logged: string[] = [];
+    await encryptDatabase(
+      {
+        name: "notes",
+        path,
+        log: { level: "warn", callback: (e) => logged.push(`${e.database} ${e.event}`) },
+      },
+      encryption({ key: other }),
+    );
+    assert.deepEqual(logged, ["notes keyFileReplaced"]);
+    assert.deepEqual(readFileSync(`${path}-key.replaced-1`), keyFile);
+    assert.equal(await read(path, encryption({ key: other })), SECRET);
+    renameSync(`${path}-key.replaced-1`, `${moved}-key`);
+    assert.equal(await read(moved, encryption({ key })), SECRET);
+  });
+
+  test("a database made with the same key where another was moved away has its own key file", async () => {
+    const dir = tempDir();
+    const path = join(dir, "notes.cairndb");
+    const moved = join(dir, "moved.cairndb");
+    await write(path, encryption({ key }));
+    const keyFile = readFileSync(`${path}-key`);
+    renameSync(path, moved);
+    // The key opens the key file left behind, but that one's database was made already.
+    await write(path, encryption({ key }), "another title");
+    assert.deepEqual(readFileSync(`${path}-key.replaced-1`), keyFile);
+    await deleteDatabase({ name: "notes", path });
+    assert.equal(existsSync(`${path}-key`), false);
+    renameSync(`${path}-key.replaced-1`, `${moved}-key`);
+    assert.equal(await read(moved, encryption({ key })), SECRET);
   });
 
   test("a copy of an open database is refused", async () => {

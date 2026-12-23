@@ -61,6 +61,7 @@ These calls, and `changeEncryptionKey`, make a new copy of the database and then
 
 - The database must be closed in every tab and process. Otherwise they fail with [`databaseLocked`](generated/errors.md#database-locked).
 - A wrong current secret fails with [`wrongKey`](generated/errors.md#wrong-key) and changes nothing.
+- In Node, `encryptDatabase` keeps a key file that another database left there, and so does making a new encrypted database there: the key file gets a new name, ending in `.replaced-1` or the next free number, and is logged as `keyFileReplaced`.
 - In a browser, give the `name`, and the `folder` and `workerUrl` you gave `createDatabase`, if any. Give a `log` callback to get their log entries.
 
 ## Handle a wrong secret
@@ -70,7 +71,7 @@ These calls, and `changeEncryptionKey`, make a new copy of the database and then
 
 ## Delete an encrypted database
 
-`deleteDatabase` deletes a closed encrypted database and its key file, and does not need the secret. See [Delete a database](core/database.md#delete-a-database).
+`deleteDatabase` deletes a closed encrypted database and its key file, and does not need the secret. A key file beside an unencrypted database, or left where a database was moved away, stays: the moved database needs it. See [Delete a database](core/database.md#delete-a-database).
 
 ## Limits
 

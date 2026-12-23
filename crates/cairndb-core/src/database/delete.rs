@@ -15,7 +15,9 @@ use super::probe::{
     Checked, FileKind, Probe, cannot_be_opened, check_file_is_cairndb, file_kind, kind_error,
     not_cairndb, read_immutable,
 };
-use super::swap::{FileChange, suffixed};
+use super::swap::{
+    FileChange, Marker, delete_with_key_files, mark_deleted, marker, remove_copy, suffixed,
+};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::log::{LogLevel, log_to};
 use crate::platform::{DeviceId, Platform};
@@ -49,32 +51,63 @@ fn remove_side_files(platform: &dyn Platform, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What is at the path of a database being deleted, which says whose the key file beside it is.
+#[derive(Clone, Copy)]
+enum MainFile {
+    /// A plain database: a key file beside it is another database's.
+    Plain,
+    /// An encrypted database: the key file is its own.
+    Encrypted,
+    /// Nothing: the key file is a deleted database's only if the marker of a delete says so, or
+    /// if the copy a change was to put in the main file's place is still there.
+    Missing,
+}
+
 /// Removes the database file at `path` and every file beside it that is the database's, in an
 /// order that a stop cannot turn into a database that comes back (`spec/data-model.md` section
 /// 2): the copies an interrupted change of encryption left (`.old`, `.next`, either of which
-/// may be a plain copy, and the plain copy's journal), then the file and SQLite's files beside
-/// it, then the key files, and the swap marker last. `.old` and `.old-key` are the database's
-/// only with a swap marker beside them; without one they are not CairnDB's (an app's own
-/// backup, say) and stay (`spec/encryption.md` section 5.8). The lock file stays (section 5.6).
-fn remove_all(platform: &dyn Platform, path: &Path, main_file: bool) -> Result<()> {
-    let marker = platform.file_exists(&suffixed(path, ".swap"))?;
-    if marker {
+/// may be a plain copy, and the plain copy's journal) and their key files, then the file and
+/// SQLite's files beside it, then its key file, and the swap marker last. `.old` and `.old-key`
+/// are the database's only with the marker of a change beside them; without one they are not
+/// CairnDB's (an app's own backup, say) and stay (`spec/encryption.md` section 5.8). The lock
+/// file stays (section 5.6).
+///
+/// The key file is removed only when it is known to be the database's ([`MainFile`]): a database
+/// moved elsewhere may need the one that is there. So a plain database's marker goes before its
+/// main file: left alone after a stop, it would call that key file the deleted database's.
+fn remove_all(platform: &dyn Platform, path: &Path, main_file: MainFile) -> Result<()> {
+    let marker = marker(path, platform)?;
+    let mut own_key_file = marker == Marker::Delete;
+    if marker == Marker::Change {
         platform.remove_file(&suffixed(path, ".old"))?;
-    }
-    for suffix in [".next", ".next-journal"] {
-        platform.remove_file(&suffixed(path, suffix))?;
-    }
-    if main_file {
-        remove_files(platform, path)?;
-    } else {
-        remove_side_files(platform, path)?;
-    }
-    platform.remove_file(&FileChange::key_file(path))?;
-    platform.remove_file(&FileChange::next_key_file(path))?;
-    if marker {
         platform.remove_file(&suffixed(path, ".old-key"))?;
+        // Until here a stop leaves a change the next open finishes, for its copy is there.
+        // Without the copy, the main file was in its place, and was moved elsewhere since.
+        if matches!(main_file, MainFile::Missing)
+            && platform.file_exists(&FileChange::next_file(path))?
+        {
+            mark_deleted(path, platform);
+            own_key_file = true;
+        }
     }
-    platform.remove_file(&suffixed(path, ".swap"))
+    remove_copy(path, platform)?;
+    let key_file = FileChange::key_file(path);
+    match main_file {
+        MainFile::Plain => {
+            platform.remove_file(&suffixed(path, ".swap"))?;
+            remove_files(platform, path)
+        }
+        MainFile::Encrypted => {
+            delete_with_key_files(path, &[key_file], platform, || remove_files(platform, path))
+        }
+        MainFile::Missing => {
+            remove_side_files(platform, path)?;
+            if own_key_file {
+                platform.remove_file(&key_file)?;
+            }
+            platform.remove_file(&suffixed(path, ".swap"))
+        }
+    }
 }
 
 /// Whether a key file is beside the database file at `path`: a file of a key file's length
@@ -151,7 +184,7 @@ fn delete_encrypted(platform: &dyn Platform, path: &Path) -> Result<()> {
         }
     }
     conn.close().map_err(|(_, e)| Error::from(e))?;
-    remove_all(platform, path, true)
+    remove_all(platform, path, MainFile::Encrypted)
 }
 
 impl Database {
@@ -183,12 +216,15 @@ impl Database {
         // section 5.6), so no open creates a key file or takes the database meanwhile.
         conn.close().map_err(|(_, e)| Error::from(e))?;
         if let Some(path) = &path {
-            remove_files(platform.as_ref(), path)?;
-        }
-        // The layer's files (an encrypted database's key file) go after the database file: a
-        // key file left alone is a creation that did not finish, which a new database replaces.
-        for file in layer.iter().flat_map(|layer| layer.files()) {
-            platform.remove_file(&file)?;
+            let platform = platform.as_ref();
+            // The layer's files (an encrypted database's key file) go after the database file: a
+            // database without its key file could be neither opened nor deleted.
+            match layer.as_ref().map(|layer| layer.files()) {
+                Some(files) if !files.is_empty() => {
+                    delete_with_key_files(path, &files, platform, || remove_files(platform, path))?;
+                }
+                _ => remove_files(platform, path)?,
+            }
         }
         drop(files_lock);
         platform.remove_write_number(&device)?;
@@ -201,7 +237,10 @@ impl Database {
     /// Deletes the database file at `path` without opening it as a database, for example when
     /// it fails to open. The platform removes the files and the write-number record. A path
     /// with nothing at it is not an error: SQLite's journal files left beside it are removed.
-    /// The files an interrupted change of encryption left go too, whatever is at the path.
+    /// The files an interrupted change of encryption left go too, whatever is at the path. A key
+    /// file beside a plain database, or beside nothing, may be that of a database moved
+    /// elsewhere, and stays, unless a delete or a change of encryption that a stop interrupted
+    /// left it.
     /// A database whose create a stop cut off while it committed, which SQLite rolls back to an
     /// empty file, is deleted too.
     ///
@@ -246,7 +285,7 @@ impl Database {
                 }
                 // Nothing to delete, but files a crash or a change of encryption left beside it
                 // go, so that a new database made at the path cannot take in an old log.
-                remove_all(platform, path, false)?;
+                remove_all(platform, path, MainFile::Missing)?;
                 // A database made at the path meanwhile may have lost its journal: say so.
                 if platform.file_exists(path)? {
                     return Err(Error::new(
@@ -289,7 +328,7 @@ impl Database {
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         }
         conn.close().map_err(|(_, e)| Error::from(e))?;
-        remove_all(platform, path, true)?;
+        remove_all(platform, path, MainFile::Plain)?;
         match device {
             Some(device) => platform.remove_write_number(&device),
             None => Ok(()),

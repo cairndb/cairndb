@@ -35,8 +35,8 @@ pub trait FileLayer: Send {
         page_size: u32,
     ) -> Result<LayerSettings>;
 
-    /// Called once the database file is open and this connection holds SQLite's exclusive lock
-    /// on it, before the core reads anything else: no other connection, in this process or
+    /// Called once the database file is open, holds the core's tables (a new one's are committed)
+    /// and this connection holds SQLite's exclusive lock on it: no other connection, in this process or
     /// another, can open the database until it is closed. Encryption changes its key file here.
     ///
     /// # Errors

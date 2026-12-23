@@ -535,17 +535,19 @@ fn a_changed_wal_frame_before_later_ones_is_dropped_and_logged() {
 fn a_creation_that_did_not_finish_is_made_again() {
     let dir = TempDir::new("creation");
     let log = new_log();
+    // A creation that stopped once its key file was there: the next open uses it.
+    let system = platform(&dir, &log);
+    create_key_file(&dir.file("a.db"), "a", &system, &app_key(1), 4096).unwrap();
+    let file_id = || {
+        let bytes = std::fs::read(dir.file("a.db-key")).unwrap();
+        cairndb_crypto::KeyFile::read(&bytes).unwrap().file_id()
+    };
+    let left = file_id();
     open(&dir, "a.db", Some(app_key(1)), &log)
         .unwrap()
         .close()
         .unwrap();
-    // A key file with no database: the next open, with any key, makes a new database. With
-    // another key, the key file it replaces is logged.
-    std::fs::remove_file(dir.file("a.db")).unwrap();
-    open(&dir, "a.db", Some(app_key(1)), &log)
-        .unwrap()
-        .close()
-        .unwrap();
+    assert_eq!(file_id(), left);
     assert_eq!(events(&log), Vec::<String>::new());
     let mut db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
     db.insert("notes", &note("m", "moved", 1)).unwrap();
@@ -579,17 +581,21 @@ fn a_creation_that_did_not_finish_is_made_again() {
     assert_eq!(events(&log), Vec::<String>::new());
 
     // A first page that never opened, with no WAL frame, beside a key file never changed.
-    open(&dir, "b.db", Some(app_key(1)), &log)
-        .unwrap()
-        .close()
-        .unwrap();
+    create_key_file(&dir.file("b.db"), "b", &system, &app_key(1), 4096).unwrap();
+    let as_created = std::fs::read(dir.file("b.db-key")).unwrap();
     std::fs::write(dir.file("b.db"), vec![7u8; 4096]).unwrap();
     let db = open(&dir, "b.db", Some(app_key(1)), &log).unwrap();
     db.close().unwrap();
     assert_eq!(events(&log), ["creationDiscarded"]);
 
-    // Two pages are a database that existed: a storage error, nothing deleted.
+    // Once its database was made, that same page is a damaged database, and so are two pages
+    // beside a key file never changed: a storage error, nothing deleted.
+    std::fs::write(dir.file("b.db"), vec![7u8; 4096]).unwrap();
+    let e = open(&dir, "b.db", Some(app_key(1)), &log).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Storage, "{e}");
+    assert_eq!(std::fs::read(dir.file("b.db")).unwrap().len(), 4096);
     std::fs::write(dir.file("b.db"), vec![7u8; 8192]).unwrap();
+    std::fs::write(dir.file("b.db-key"), as_created).unwrap();
     let e = open(&dir, "b.db", Some(app_key(1)), &log).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Storage, "{e}");
     assert_eq!(std::fs::read(dir.file("b.db")).unwrap().len(), 8192);
@@ -611,13 +617,13 @@ fn encryption_is_turned_on_the_key_changed_and_encryption_turned_off_by_copies()
     }
     db.close().unwrap();
 
-    encrypt_database_file(&path, &platform, &app_key(1)).unwrap();
+    encrypt_database_file(&path, "a", &platform, &app_key(1)).unwrap();
     assert_eq!(dir.names(), ["a.db", "a.db-key", "a.db-lock", "device"]);
     assert!(!contains(&std::fs::read(&path).unwrap(), MARKER.as_bytes()));
     let db = open(&dir, "a.db", Some(app_key(1)), &log).unwrap();
     assert_eq!(title(&db, "n299").unwrap(), format!("{MARKER} 299"));
     // Open: a copy is refused.
-    let e = encrypt_database_file(&path, &platform, &app_key(3)).unwrap_err();
+    let e = encrypt_database_file(&path, "a", &platform, &app_key(3)).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::DatabaseLocked, "{e}");
     db.close().unwrap();
     assert_eq!(dir.names(), ["a.db", "a.db-key", "a.db-lock", "device"]);
@@ -650,7 +656,7 @@ fn encryption_is_turned_on_the_key_changed_and_encryption_turned_off_by_copies()
 
     // Not a database: refused, nothing made but the lock file.
     std::fs::write(dir.file("other"), b"not a database at all").unwrap();
-    let e = encrypt_database_file(&dir.file("other"), &platform, &app_key(1)).unwrap_err();
+    let e = encrypt_database_file(&dir.file("other"), "a", &platform, &app_key(1)).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
     assert_eq!(
         dir.names(),
@@ -709,7 +715,7 @@ fn a_change_of_files_stopped_after_its_marker_is_finished_at_the_next_open() {
     assert!(dir.file("b.db-lock").exists());
     // A change would rename over it: refused, nothing changed.
     let platform = platform(&dir, &log);
-    let e = encrypt_database_file(&dir.file("b.db"), &platform, &app_key(1)).unwrap_err();
+    let e = encrypt_database_file(&dir.file("b.db"), "a", &platform, &app_key(1)).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidValue, "{e}");
     assert_eq!(
         std::fs::read(dir.file("b.db.old")).unwrap(),
@@ -1178,8 +1184,13 @@ fn a_new_encrypted_file_takes_the_page_size_and_512_is_refused() {
     .unwrap();
     plain.insert("notes", &note("b", "plain", 2)).unwrap();
     plain.close().unwrap();
-    let error = encrypt_database_file(&dir.file("plain.db"), &platform(&dir, &log), &app_key(3))
-        .unwrap_err();
+    let error = encrypt_database_file(
+        &dir.file("plain.db"),
+        "plain",
+        &platform(&dir, &log),
+        &app_key(3),
+    )
+    .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
     let db = open(&dir, "plain.db", None, &log).unwrap();
     assert_eq!(title(&db, "b").as_deref(), Some("plain"));
@@ -1250,6 +1261,7 @@ impl Platform for ZeroRandom {
 
 /// What a passphrase key file holds that must be random: its file id, its slot's id, salt and
 /// seal nonce, and the file key the passphrase unlocks.
+#[derive(Debug, PartialEq, Eq)]
 struct Drawn {
     file_id: [u8; 16],
     slot_id: [u8; 8],
@@ -1302,16 +1314,12 @@ fn key_material_never_comes_from_the_platform_random_source() {
         let encryption = || Encryption::new(Unlock::passphrase(passphrase));
         create_key_file(&dir.file(name), "a", &*zeros(), &encryption(), 4096).unwrap();
         let key_path = dir.file(&format!("{name}-key"));
-        let key_file = std::fs::read(&key_path).unwrap();
+        let before = drawn(&key_path, passphrase);
         let mut db = open(&dir, name, Some(encryption()), &log).unwrap();
         db.insert("notes", &note("x", MARKER, 1)).unwrap();
         db.close().unwrap();
-        assert_eq!(
-            std::fs::read(&key_path).unwrap(),
-            key_file,
-            "the key file is kept"
-        );
-        made.push(drawn(&key_path, passphrase));
+        assert_eq!(drawn(&key_path, passphrase), before, "the key file is kept");
+        made.push(before);
     }
     // Neither key file has a part the platform's zeros made, and no two parts are the same:
     // with the platform's random bytes, the two would be the same file.

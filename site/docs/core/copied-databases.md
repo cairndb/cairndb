@@ -38,7 +38,7 @@ Changes made after the backup are not in the restored file. With [sync](../sync.
 ```ts file=samples/run/copied-databases.ts region=encrypted
 ```
 
-A database with [encryption at rest](../encryption-at-rest.md) opens only with its key file, `<path>-key`. Copy both files, keep them together, and put both back. You still need the key or passphrase.
+A database with [encryption at rest](../encryption-at-rest.md) opens only with its key file, `<path>-key`. Copy both files, keep them together, and put both back before you open it: opened without its database file, the key file is set aside as `<path>-key.replaced-1`, or the next free number. You still need the key or passphrase.
 
 ## Copy a database that syncs
 

@@ -16,11 +16,13 @@ use crate::errors::invalid;
 use crate::platform::WebPlatform;
 
 /// The key store for `db`'s device keys: its write-number record, or memory for a test
-/// database; sealed with `config.keyWrap` when the driver gives one.
+/// database; sealed with `config.keyWrap` when the driver gives one, and otherwise with `given`.
+/// `former` is the key that may have sealed them before the app gave its own.
 pub(super) fn key_store(
     db: &WasmDatabase,
     config: &JsValue,
     given: Option<Key>,
+    former: Option<Key>,
 ) -> Result<Arc<dyn KeyStore>, Error> {
     let wrap = match optional_bytes(&get(config, "keyWrap"), "keyWrap")? {
         None => given,
@@ -37,7 +39,11 @@ pub(super) fn key_store(
         DatabasePlatform::Web(platform) => Backing::Record(Arc::clone(platform)),
         DatabasePlatform::Test(_) => Backing::Memory(Mutex::new(HashMap::new())),
     };
-    Ok(Arc::new(RecordKeyStore { backing, wrap }))
+    Ok(Arc::new(RecordKeyStore {
+        backing,
+        wrap,
+        former,
+    }))
 }
 
 /// The device keys' store: the seeds, under the identifiers the host names, in the database's
@@ -46,6 +52,8 @@ pub(super) struct RecordKeyStore {
     backing: Backing,
     /// Seals each seed, with its identifier as associated data, when given.
     wrap: Option<Key>,
+    /// Tried once on a seed `wrap` does not open, which is then sealed again under `wrap`.
+    former: Option<Key>,
 }
 
 /// The first byte of a value in the key store: the seed as it is.
@@ -111,13 +119,22 @@ impl KeyStore for RecordKeyStore {
                 Ok(Some(key))
             }
             (Some((&SEALED_SUITE_1, sealed)), Some(wrap)) => {
-                open_key(wrap, identifier, sealed).map(Some).map_err(|_| {
-                    Error::new(
-                        ErrorKind::KeyUnavailable,
-                        "the device keys of this synced database were sealed with another key: \
-                         the key that seals them is gone or another was given",
-                    )
-                })
+                if let Ok(key) = open_key(wrap, identifier, sealed) {
+                    return Ok(Some(key));
+                }
+                if let Some(former) = &self.former
+                    && let Ok(key) = open_key(former, identifier, sealed)
+                {
+                    // Kept under the browser's own key before the app gave one: under the
+                    // app's from now on.
+                    self.put(identifier, &key)?;
+                    return Ok(Some(key));
+                }
+                Err(Error::new(
+                    ErrorKind::KeyUnavailable,
+                    "the device keys of this synced database were sealed with another key: \
+                     the key that seals them is gone or another was given",
+                ))
             }
             (Some((&SEALED_SUITE_1, _)), None) => Err(Error::new(
                 ErrorKind::KeyUnavailable,

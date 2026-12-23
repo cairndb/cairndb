@@ -132,6 +132,16 @@ impl KeyFile {
         self.newest_readable().file_id
     }
 
+    /// Whether this is a key file as its creation wrote it: both copies readable, with sequence
+    /// number 1. Its database may still be being made; one changed since had its database made
+    /// (section 5.7). Not authenticated until the file is unlocked.
+    #[must_use]
+    pub fn is_as_created(&self) -> bool {
+        self.copies
+            .iter()
+            .all(|copy| copy.as_ref().is_some_and(|copy| copy.sequence == 1))
+    }
+
     /// The slots of the newest readable copy (copy A if both have the same sequence number),
     /// then those of the other copy whose ids it does not have. Not authenticated until the file
     /// is unlocked. A slot that only the older copy has may be one a change removed: it unlocks

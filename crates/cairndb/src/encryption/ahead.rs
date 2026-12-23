@@ -11,6 +11,7 @@ use std::path::Path;
 use cairndb_core::{Error, ErrorKind, FileChange, LogLevel, Platform, Result};
 use cairndb_crypto::{KEY_FILE_LENGTH, Key, KeyFile, SlotKind};
 
+use super::key_file::LeftKeyFile;
 use super::{Encryption, Unlock, key_file};
 
 /// A key file unlocked ahead of the open ([`unlock_key_file`]): the file key, held in memory that
@@ -42,7 +43,7 @@ impl std::fmt::Debug for UnlockedFile {
 pub struct KeyFileAtOpen {
     /// Whether a database is there: a main file that is not empty.
     pub database: bool,
-    /// The key file's bytes, as they are, if there is one.
+    /// The key file's bytes, as they are, if there is one the open would try the ways on.
     pub key_file: Option<Vec<u8>>,
 }
 
@@ -50,7 +51,7 @@ pub struct KeyFileAtOpen {
 /// of the files that a stop interrupted is finished first, under the database's lock
 /// (`spec/encryption.md` section 5.8). With no database, a key file there is one a creation left
 /// (section 5.7): the open tries the app's ways on it first, and makes a new one only if they do
-/// not open it.
+/// not open it. One whose database was made, and is gone, is not given: the open keeps it aside.
 ///
 /// # Errors
 ///
@@ -61,10 +62,15 @@ pub struct KeyFileAtOpen {
 pub fn key_file_for_open(path: &Path, platform: &dyn Platform) -> Result<KeyFileAtOpen> {
     let _lock = platform.lock_file(&FileChange::lock_file(path))?;
     FileChange::finish_interrupted(path, platform)?;
-    Ok(KeyFileAtOpen {
-        database: !key_file::no_database(platform, path)?,
-        key_file: platform.read_file(&key_file::key_path(path), KEY_FILE_LENGTH)?,
-    })
+    let database = !key_file::no_database(platform, path)?;
+    let mut key_file = platform.read_file(&key_file::key_path(path), KEY_FILE_LENGTH)?;
+    if !database
+        && let Some(bytes) = &key_file
+        && KeyFile::read(bytes).is_ok_and(|read| !read.is_as_created())
+    {
+        key_file = None;
+    }
+    Ok(KeyFileAtOpen { database, key_file })
 }
 
 /// The challenges of the challenge slots with `identifier` in the key file `key_file`, newest
@@ -92,9 +98,9 @@ pub fn key_file_challenges(key_file: &[u8], identifier: &[u8]) -> Result<Vec<[u8
 /// Makes the key file of a database not made yet at `path`, with `encryption`'s ways (as the
 /// first open would, section 5.7), and gives the file key to open with. A binding whose other
 /// threads check their ways against the key file (browser tabs) makes it before the database, so
-/// that it is there to check from the start. A key file already there is kept if one of the ways
-/// opens it, and replaced only if none does (`wrongKey` or `keyUnavailable`), as the open does
-/// with one a creation left: it is first kept aside under a new name, and `keyFileReplaced` is
+/// that it is there to check from the start. A key file already there is kept if its
+/// database was never made and one of the ways opens it, as the open does with one a creation
+/// left. Otherwise it is replaced: it is first kept aside under a new name, and `keyFileReplaced` is
 /// logged through `platform`'s logger, about the database `name`. A key file that cannot be
 /// read, or is damaged, is left as it is and fails with its error. `page_size` is the database's, as the open will be given it;
 /// a key file kept keeps its own, which the open then uses, as it does for any key file there.
@@ -127,19 +133,17 @@ pub fn create_key_file(
     }
     let key_path = key_file::key_path(path);
     if let Some(read) = key_file::read(platform, &key_path)? {
-        match key_file::unlock(&read, &encryption.ways) {
-            Ok(kept) => {
+        match key_file::unlock_or_keep_aside(platform, &key_path, &read, &encryption.ways)? {
+            LeftKeyFile::Unlocked(kept) => {
                 return Ok(UnlockedFile {
                     file_key: kept.file_key().clone(),
                 });
             }
-            Err(error) if key_file::replaceable(&error) => {
-                let message = key_file::replace(platform, &key_path, &error)?;
+            LeftKeyFile::KeptAside(message) => {
                 if let Some(logger) = platform.logger() {
                     logger.send(LogLevel::Warn, name, "keyFileReplaced", |_| message);
                 }
             }
-            Err(error) => return Err(error),
         }
     }
     let unlocked = key_file::create(
@@ -149,6 +153,7 @@ pub fn create_key_file(
         encryption.passphrase_cost,
         encryption.new_file.as_ref(),
         page_size,
+        key_file::Database::ToBeMade,
     )?;
     Ok(UnlockedFile {
         file_key: unlocked.file_key().clone(),

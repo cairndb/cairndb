@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use cairndb_core::{Database, Error, ErrorKind, FileChange, Platform, Result};
+use cairndb_core::{Database, Error, ErrorKind, FileChange, LogLevel, Platform, Result};
 use cairndb_crypto::PageKey;
 use rusqlite::{Connection, OpenFlags};
 
@@ -15,25 +15,32 @@ use super::{Encryption, key_file, vfs};
 /// with `encryption`, whose key file has a slot for each of its ways, and swaps the files.
 /// The database must be closed; opening it afterwards needs `encryption`'s ways.
 ///
+/// A key file already beside the plain database is not its own: a database moved elsewhere may
+/// need it. It is kept aside under a new name before the files are swapped, and
+/// `keyFileReplaced` is logged through `platform`'s logger, about the database `name`.
+///
 /// # Errors
 ///
 /// - `databaseLocked` if the database is open, in this process or another;
-/// - `invalidValue` if there is no CairnDB database at `path`, or the passphrase cost is
-///   outside its limits;
+/// - `invalidValue` if there is no CairnDB database at `path`, `name` is not a database name, or
+///   the passphrase cost is outside its limits;
 /// - `storage` if SQLite or the platform fails. Until the files are swapped, the database is
 ///   left as it was.
 pub fn encrypt_database_file(
     path: &Path,
+    name: &str,
     platform: &dyn Platform,
     encryption: &Encryption,
 ) -> Result<()> {
-    copy(
-        path,
-        platform,
-        None,
-        Some(encryption),
-        FileChange::EncryptionOn,
-    )
+    Database::check_name(name)?;
+    // Held until the files are swapped: no open makes a key file beside the plain one meanwhile.
+    let _lock = make_checked_copy(path, platform, None, Some(encryption))?;
+    if let Some(message) = key_file::keep_another_databases(platform, &key_file::key_path(path))?
+        && let Some(logger) = platform.logger()
+    {
+        logger.send(LogLevel::Warn, name, "keyFileReplaced", |_| message);
+    }
+    FileChange::EncryptionOn.swap(path, platform)
 }
 
 /// Turns encryption off for the encrypted database at `path`, unlocked by `encryption`: copies
@@ -48,13 +55,8 @@ pub fn decrypt_database_file(
     platform: &dyn Platform,
     encryption: &Encryption,
 ) -> Result<()> {
-    copy(
-        path,
-        platform,
-        Some(encryption),
-        None,
-        FileChange::EncryptionOff,
-    )
+    let _lock = make_checked_copy(path, platform, Some(encryption), None)?;
+    FileChange::EncryptionOff.swap(path, platform)
 }
 
 /// Changes the file key of the encrypted database at `path`, unlocked by `current`: copies it
@@ -71,23 +73,18 @@ pub fn change_file_key(
     current: &Encryption,
     new: &Encryption,
 ) -> Result<()> {
-    copy(
-        path,
-        platform,
-        Some(current),
-        Some(new),
-        FileChange::NewFileKey,
-    )
+    let _lock = make_checked_copy(path, platform, Some(current), Some(new))?;
+    FileChange::NewFileKey.swap(path, platform)
 }
 
-/// Section 5.8, steps 1 to 7.
-fn copy(
+/// Section 5.8, steps 1 to 4: the checked copy, and the database's lock, which the caller holds
+/// until it has swapped the files (steps 5 to 7).
+fn make_checked_copy(
     path: &Path,
     platform: &dyn Platform,
     from: Option<&Encryption>,
     to: Option<&Encryption>,
-    change: FileChange,
-) -> Result<()> {
+) -> Result<Box<dyn std::any::Any + Send>> {
     Database::check_windows_path(&path.to_string_lossy())?;
     if let Some(to) = to {
         to.passphrase_cost
@@ -96,9 +93,22 @@ fn copy(
     }
     // Held to the end: no open of the database, in this process or another, finishes or
     // cleans up a change, or creates a key file, while this one is made.
-    let _lock = platform.lock_file(&FileChange::lock_file(path))?;
-    FileChange::finish_interrupted(path, platform)?;
-    let (source, source_registration) = open_source(path, platform, from)?;
+    let lock = platform.lock_file(&FileChange::lock_file(path))?;
+    let finished = FileChange::finish_interrupted(path, platform)?;
+    let (source, source_registration) = open_source(path, platform, from).map_err(|e| {
+        if !finished {
+            return e;
+        }
+        // The same change made again, perhaps: it is made already.
+        Error::new(
+            e.kind(),
+            format!(
+                "a change of the database's encryption that had stopped part way was finished \
+                 now, and no other was made: {}",
+                e.message()
+            ),
+        )
+    })?;
     // Step 1: the old WAL holds nothing once the copy is made.
     let busy: i64 = source.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
     if busy != 0 {
@@ -132,8 +142,7 @@ fn copy(
         let _ = platform.remove_file(&next_key);
         return Err(e);
     }
-    // Steps 5 to 7.
-    change.swap(path, platform)
+    Ok(lock)
 }
 
 /// Opens the database at `path` for a copy, through the layer if `from` is given, on a
@@ -211,6 +220,7 @@ fn make_copy(
         to.passphrase_cost,
         to.new_file.as_ref(),
         page_size,
+        key_file::Database::Copied,
     )?;
     let page_key = || PageKey::new(unlocked.file_key(), unlocked.file_id());
     // Step 3: the copy's rollback journal is kept in memory, for this target only.
@@ -309,8 +319,7 @@ fn uri_flags() -> OpenFlags {
 fn not_a_database() -> Error {
     Error::new(
         ErrorKind::InvalidValue,
-        "there is no CairnDB database at the path, or the encryption options do not fit it; \
-         nothing was changed",
+        "there is no CairnDB database at the path, or the encryption options do not fit it",
     )
 }
 

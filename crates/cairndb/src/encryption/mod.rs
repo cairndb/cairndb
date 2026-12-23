@@ -71,6 +71,7 @@ use std::sync::Arc;
 use cairndb_core::{Error, ErrorKind, FileLayer, LayerSettings, Platform, Result};
 use cairndb_crypto::PageKey;
 pub use cairndb_crypto::{Key, PassphraseCost};
+use key_file::{LeftKeyFile, Repair};
 use zeroize::Zeroizing;
 
 pub use ahead::{
@@ -389,9 +390,10 @@ impl Encryption {
 
     /// Reads the key file of the database file at `path` and unlocks it, creating both when
     /// there is no database yet (sections 5.2 and 5.7), a new one for pages of `page_size`.
-    /// A key file that is there, with no database beside it, and that none of the ways unlocks
-    /// (`wrongKey` or `keyUnavailable`) is kept aside under a new name, a new one is made, and
-    /// this is logged (`keyFileReplaced`): a database moved away from it still opens with it.
+    /// A key file that is there, with no database beside it, is used if its database was never
+    /// made and one of the ways unlocks it. Otherwise it is kept aside under a new name, a new
+    /// one is made, and this is logged (`keyFileReplaced`): a database moved away from it still
+    /// opens with it.
     /// A key file that cannot be read, or is damaged, fails the open instead.
     fn unlock_or_create(
         &mut self,
@@ -409,6 +411,7 @@ impl Encryption {
                 self.passphrase_cost,
                 self.new_file.as_ref(),
                 page_size,
+                key_file::Database::ToBeMade,
             )
         };
         if no_database && !self.may_create {
@@ -417,6 +420,7 @@ impl Encryption {
             return key_file::read(platform, key_path)
                 .ok()
                 .flatten()
+                .filter(cairndb_crypto::KeyFile::is_as_created)
                 .and_then(|read| key_file::unlock(&read, &self.ways).ok())
                 .ok_or_else(|| {
                     Error::new(
@@ -435,15 +439,15 @@ impl Encryption {
                 Err(key_file::no_key_file())
             };
         };
-        match key_file::unlock(&read, &self.ways) {
-            // With no database beside it, the key file is a creation that did not finish, or
-            // one a database was moved away from: kept aside, so the moved one still opens.
-            Err(error) if no_database && key_file::replaceable(&error) => {
-                let message = key_file::replace(platform, key_path, &error)?;
+        if !no_database {
+            return key_file::unlock(&read, &self.ways);
+        }
+        match key_file::unlock_or_keep_aside(platform, key_path, &read, &self.ways)? {
+            LeftKeyFile::Unlocked(unlocked) => Ok(unlocked),
+            LeftKeyFile::KeptAside(message) => {
                 self.log.push(("keyFileReplaced", message));
                 create()
             }
-            result => result,
         }
     }
 }
@@ -514,15 +518,28 @@ impl FileLayer for Encryption {
         let Some(open) = &mut self.open else {
             return Ok(());
         };
-        if let Some(file_key) = open.file_key.take()
-            && key_file::repair(platform, &open.key_path, &file_key)?
-        {
-            self.log.push((
+        let Some(file_key) = open.file_key.take() else {
+            return Ok(());
+        };
+        let repaired = key_file::repair(platform, &open.key_path, &file_key)?;
+        // The database opens without it (a full disk, a key file that cannot be written): the
+        // next open tries again.
+        let _ = key_file::raise(platform, &open.key_path, &file_key);
+        match repaired {
+            Repair::NotNeeded => {}
+            Repair::Done => self.log.push((
                 "keyFileRepaired",
                 "a copy of the key file was damaged or older than the other, and was written \
                  again"
                     .to_owned(),
-            ));
+            )),
+            Repair::NotWritten(e) => self.log.push((
+                "keyFileNotRepaired",
+                format!(
+                    "a copy of the key file is damaged or older than the other and could not be \
+                     written ({e}); the other copy opened the database, and the next open tries again"
+                ),
+            )),
         }
         Ok(())
     }

@@ -329,11 +329,11 @@ impl Database {
         }
         // The file is CairnDB's, or becomes it: closing may copy its log into it again.
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
-        if let Some(layer) = &mut layer {
-            layer.opened(platform.as_ref())?;
-        }
         if !exists {
             create(&conn, name, platform.as_ref())?;
+        }
+        if let Some(layer) = &mut layer {
+            layer.opened(platform.as_ref())?;
         }
         crate::storage::format::check_and_upgrade(&conn, platform.as_ref(), name)?;
         // WAL only once the format is known, so a newer file is refused untouched.

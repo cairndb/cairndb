@@ -27,7 +27,7 @@ export type Ask = (request: WayRequest) => Promise<Uint8Array | undefined>;
 export interface KeyFileAtOpen {
   /** Whether a database is there: its main file is not empty. */
   database: boolean;
-  /** The key file's bytes, if there is one. */
+  /** The key file's bytes, if there is one the ways are tried on. */
   keyFile?: Uint8Array;
 }
 
@@ -35,7 +35,8 @@ export interface KeyFileAtOpen {
  * The encryption to open the database at a location with, given what is there (`at`): its key
  * file unlocked by `data`'s ways; or, with no database, the ways a new key file is made with. A
  * key file a creation left there (`spec/encryption.md` section 5.7) is tried first and kept if a
- * way opens it, as the open does, so a key file another tab checked against stays the same.
+ * way opens it, as the open does, so a key file another tab checked against stays the same. One
+ * whose database was made, and is gone, is not in `at`: the open keeps it aside.
  *
  * @throws `invalidValue` if `existing` and there is no database (the source of a change),
  *   before the app is asked anything; otherwise as {@link unlockExisting} and

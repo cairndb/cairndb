@@ -710,16 +710,24 @@ async function lead(): Promise<void> {
   const encryption = options.encryption ? unlocked : undefined;
   const Sync = wasm.Sync;
   if (options.sync && !Sync) throw { code: "invalidValue", message: "this wasm build has no sync" };
-  // The browser's key for the device keys lives in wasm memory: JS keeps only a handle.
+  // The browser's key for the device keys lives in wasm memory: JS keeps only a handle. With a
+  // key of the app's, it only opens what it sealed before the app gave one: none is made then,
+  // and a browser that cannot give it is as one that has none.
+  const appSeals = options.sync?.keyWrap !== undefined;
   let wrap: object | undefined;
-  if (options.sync && !options.sync.keyWrap && !memory && wasm.SyncKeyWrap) {
-    const bytes = await deviceKeyWrap(directoryOf(options, options.name));
-    try {
-      syncKeyWrap?.free();
-      syncKeyWrap = new wasm.SyncKeyWrap(bytes);
-      wrap = syncKeyWrap;
-    } finally {
-      bytes.fill(0);
+  if (options.sync && !memory && wasm.SyncKeyWrap) {
+    const directory = directoryOf(options, options.name);
+    const bytes = appSeals
+      ? await deviceKeyWrap(directory, false).catch(() => undefined)
+      : await deviceKeyWrap(directory, true);
+    if (bytes) {
+      try {
+        syncKeyWrap?.free();
+        syncKeyWrap = new wasm.SyncKeyWrap(bytes);
+        wrap = syncKeyWrap;
+      } finally {
+        bytes.fill(0);
+      }
     }
   }
   const sync =
@@ -728,7 +736,8 @@ async function lead(): Promise<void> {
           wire: options.sync,
           makeSync: () => {
             const made = new Sync();
-            if (wrap) made.setKeyWrap(wrap);
+            if (wrap && appSeals) made.setFormerKeyWrap(wrap);
+            else if (wrap) made.setKeyWrap(wrap);
             return made;
           },
         }
@@ -900,8 +909,9 @@ async function changeClosed(
         const current = from ? await unlockFile(from, "from") : undefined;
         try {
           const next = to ? await waysForNew(to, askPage("to"), wasm) : undefined;
-          if (change === "encrypt" && next) wasm.encryptDatabaseFile!(DATABASE_FILE, next, log);
-          else if (change === "decrypt" && current) {
+          if (change === "encrypt" && next) {
+            wasm.encryptDatabaseFile!(DATABASE_FILE, location.name, next, log);
+          } else if (change === "decrypt" && current) {
             wasm.decryptDatabaseFile!(DATABASE_FILE, current, log);
           } else if (change === "changeKey" && current && next) {
             wasm.changeFileKey!(DATABASE_FILE, current, next, log);
