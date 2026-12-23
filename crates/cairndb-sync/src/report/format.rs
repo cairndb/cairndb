@@ -381,7 +381,7 @@ impl Report {
         }
         let Some(plaintext) = plaintext else {
             // As for batches: wait for the other branch's key of a fork, else refuse.
-            return if keys.lacks_one_of(header.epoch, &list.epoch_key_checks(header.epoch)) {
+            return if keys.lacks_one_of(header.epoch, &list.opening_key_checks(header.epoch)) {
                 Ok(Received::Waiting(Waiting::Key {
                     epoch: header.epoch,
                 }))

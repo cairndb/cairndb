@@ -53,6 +53,7 @@ macro_rules! host {
 mod attachment_options;
 mod attachments;
 mod copies;
+mod crash;
 mod deleting;
 mod download_order;
 mod downloading;
@@ -64,6 +65,7 @@ mod sizes;
 mod support;
 mod traffic;
 mod upload_limits;
+mod void_epochs;
 mod world;
 
 use support::*;

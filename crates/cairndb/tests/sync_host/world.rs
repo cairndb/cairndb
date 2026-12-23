@@ -1,5 +1,6 @@
 //! The world the tests run in: the relay and the devices, and the network between them.
 
+use super::crash::Crash;
 use super::*;
 
 use cairndb::attachments::Attachments;
@@ -14,6 +15,8 @@ pub(crate) struct World {
     /// The identity's seeds, as the recovery words give them.
     pub(crate) identity: Seeds,
     pub(crate) step: u64,
+    /// How often [`World::write`] updated each record: each adds 1 to its `stock`.
+    pub(crate) updates: BTreeMap<&'static str, i64>,
     /// Logins and reports each device sent, in order.
     pub(crate) signed: Vec<Signed>,
     /// How the relay's blob answers go wrong, for the hostile store tests.
@@ -45,6 +48,8 @@ pub(crate) struct World {
     pub(crate) stop_joining: Option<usize>,
     /// A device whose snapshot downloads never end.
     pub(crate) endless_snapshots_of: Option<usize>,
+    /// A device whose app ends at one of its next commits, while it takes in what comes.
+    pub(crate) crash: Option<Crash>,
     /// The devices' storage may fail: a host's call that says so is no fault.
     pub(crate) storage_fails: bool,
     /// The parts of content asked for, by device and address, in order.
@@ -126,6 +131,7 @@ impl World {
             now: 1_000_000,
             identity: Seeds::generate(&OsRandom).unwrap(),
             step: 0,
+            updates: BTreeMap::new(),
             signed: Vec::new(),
             hostile: Hostile::No,
             put_offsets: Vec::new(),
@@ -143,6 +149,7 @@ impl World {
             first_parts: 0,
             stop_joining: None,
             endless_snapshots_of: None,
+            crash: None,
             storage_fails: false,
             parts_asked: Vec::new(),
             snapshots_asked: 0,
@@ -172,6 +179,11 @@ impl World {
             fingerprint,
             report,
         });
+    }
+
+    /// The time on device `at`'s clock.
+    pub(crate) fn clock(&self, at: usize) -> u64 {
+        self.now.saturating_add_signed(self.devices[at].clock_ahead)
     }
 
     /// A new device with an empty database. Returns its place.
@@ -254,6 +266,8 @@ impl World {
                 if exists {
                     let change = BTreeMap::from([("name".to_owned(), Value::from(name.as_str()))]);
                     tx.update("items", key, &change)?;
+                    // A write taken in twice shows.
+                    tx.add("items", key, "stock", &Value::from(1))?;
                 } else {
                     let record = BTreeMap::from([
                         ("id".to_owned(), Value::from(key)),
@@ -264,25 +278,34 @@ impl World {
                 Ok(())
             })
             .unwrap();
+            if exists {
+                *self.updates.entry(key).or_default() += 1;
+            }
             self.step += 1;
         }
-        let now = self.now;
+        let clock = self.clock(at);
         if self.devices[at].host.is_some() {
-            host!(self, at, |h, db| h.local_writes(db, now)).unwrap();
+            host!(self, at, |h, db| h.local_writes(db, clock)).unwrap();
         }
     }
 
     /// Device `at` restarts: its connection drops, its database file closes and opens again,
     /// and its host resumes from what it kept.
     pub(crate) fn restart(&mut self, at: usize) {
+        let device = &mut self.devices[at];
+        device.host = None;
+        device.db.take().unwrap().close().unwrap();
+        self.start_again(at);
+    }
+
+    /// Device `at`, whose app ended, opens its database file, and its host resumes.
+    pub(crate) fn start_again(&mut self, at: usize) {
         let now = self.now;
         let options = self.options;
         self.relay.close(at as u64, now);
         let device = &mut self.devices[at];
-        device.host = None;
         *device.wire.borrow_mut() = Wire::default();
         device.down.clear();
-        device.db.take().unwrap().close().unwrap();
         device.db = Some(open(
             &device.dir,
             &device.record,
@@ -292,8 +315,12 @@ impl World {
         let transport = Box::new(Pipe(device.wire.clone()));
         let keys = device.keys.clone();
         let host = SyncHost::resume(device.db(), options, keys, transport, true).unwrap();
-        device.host = Some(host.expect("the database synced before"));
-        host!(self, at, |h, db| h.start(db, now)).unwrap();
+        // One that never kept the join has nothing to resume.
+        device.host = host;
+        if self.devices[at].host.is_some() {
+            let clock = self.clock(at);
+            host!(self, at, |h, db| h.start(db, clock)).unwrap();
+        }
     }
 
     /// Device `at`'s database file, copied while it is closed (a backup); the device opens it
@@ -383,9 +410,8 @@ impl World {
                 .is_ok_and(|shown| !shown.is_empty())
     }
 
-    /// One turn of the network: connections asked for open, every message and blob request is
-    /// carried, until nothing moves.
-    pub(crate) fn turn(&mut self) {
+    /// Opens and closes the connections as the devices asked.
+    fn open_and_close(&mut self) {
         let now = self.now;
         for at in 0..self.devices.len() {
             let device = &mut self.devices[at];
@@ -409,13 +435,22 @@ impl World {
                     .connect(at as u64, address, None, now, &OsRandom)
                     .unwrap();
                 self.deliver(out);
-                host!(self, at, |h, db| h.connected(db, now)).unwrap();
+                let clock = self.clock(at);
+                host!(self, at, |h, db| h.connected(db, clock)).unwrap();
             } else if wire.connect {
                 wire.connect = false;
                 drop(wire);
-                host!(self, at, |h, db| h.closed(db, now)).unwrap();
+                let clock = self.clock(at);
+                host!(self, at, |h, db| h.closed(db, clock)).unwrap();
             }
         }
+    }
+
+    /// One turn of the network: connections asked for open, every message and blob request is
+    /// carried, until nothing moves.
+    pub(crate) fn turn(&mut self) {
+        self.open_and_close();
+        let now = self.now;
         let mut moved = true;
         while moved {
             moved = false;
@@ -436,9 +471,15 @@ impl World {
                     self.traffic.message(at, Way::Down, &bytes);
                     if bytes.is_empty() {
                         self.devices[at].wire.borrow_mut().open = false;
-                        host!(self, at, |h, db| h.closed(db, now)).unwrap();
+                        let clock = self.clock(at);
+                        host!(self, at, |h, db| h.closed(db, clock)).unwrap();
                     } else if self.devices[at].wire.borrow().open {
-                        let received = host!(self, at, |h, db| h.received(db, &bytes, now));
+                        self.arm(at);
+                        let clock = self.clock(at);
+                        let received = host!(self, at, |h, db| h.received(db, &bytes, clock));
+                        if self.crashed(at) {
+                            continue;
+                        }
                         if !self.storage_fails {
                             received.unwrap();
                         }
@@ -474,7 +515,12 @@ impl World {
                     let answer = self.blob(request);
                     self.traffic.answer(at, &answer);
                     // A device whose storage fails says so, and goes on.
-                    let answered = host!(self, at, |h, db| h.blob_answer(db, id, answer, now));
+                    self.arm(at);
+                    let clock = self.clock(at);
+                    let answered = host!(self, at, |h, db| h.blob_answer(db, id, answer, clock));
+                    if self.crashed(at) {
+                        continue;
+                    }
                     if !self.storage_fails {
                         answered.unwrap();
                     }
@@ -751,11 +797,16 @@ impl World {
                 .host
                 .as_ref()
                 .and_then(SyncHost::wakes_at)
-                .is_some_and(|t| t <= now)
+                .is_some_and(|t| t <= self.clock(at))
             {
                 ticks += 1;
                 assert!(ticks < 100, "the host of device {at} wakes again and again");
-                let ticked = host!(self, at, |h, db| h.tick(db, now));
+                self.arm(at);
+                let clock = self.clock(at);
+                let ticked = host!(self, at, |h, db| h.tick(db, clock));
+                if self.crashed(at) {
+                    continue;
+                }
                 if !self.storage_fails {
                     ticked.unwrap();
                 }
@@ -831,45 +882,64 @@ impl World {
         kind: CodeKind,
         restart_existing: bool,
     ) {
-        let now = self.now;
+        assert!(self.try_pair(existing, new, kind), "a device can be added");
+        if restart_existing {
+            self.restart(existing);
+        }
+    }
+
+    /// As [`World::pair`]; `false` when `existing` cannot add a device now, or learns
+    /// meanwhile that it was removed.
+    pub(crate) fn try_pair(&mut self, existing: usize, new: usize, kind: CodeKind) -> bool {
+        let (clock, new_clock) = (self.clock(existing), self.clock(new));
         let options = self.options;
+        let started = host!(self, existing, |h, db| h.start_pairing(db, kind, clock));
+        let Ok((on_existing, code)) = started else {
+            return false;
+        };
         {
             let device = &mut self.devices[new];
             let new_sync = device.new_sync(options);
             let host = SyncHost::for_pairing(device.db.as_mut().unwrap(), new_sync).unwrap();
             device.host = Some(host);
         }
-        let (on_existing, code) =
-            host!(self, existing, |h, db| h.start_pairing(db, kind, now)).unwrap();
         let (on_new, _) = host!(self, new, |h, db| {
             let input = match &code {
                 PairingCode::Scanned(bytes) => CodeInput::Scanned(bytes),
                 PairingCode::Typed(text) => CodeInput::Typed(text),
             };
-            h.pair_with_code(db, input, now)
+            h.pair_with_code(db, input, new_clock)
         })
         .unwrap();
-        host!(self, new, |h, db| h.start(db, now)).unwrap();
-        self.run_until(|w| asked(w, existing, on_existing));
+        host!(self, new, |h, db| h.start(db, new_clock)).unwrap();
+        let removed = |w: &Self| {
+            let status = w.devices[existing].status();
+            status.is_some_and(|status| status.state == State::Stopped)
+        };
+        self.run_until(|w| removed(w) || asked(w, existing, on_existing));
+        if removed(self) {
+            return false;
+        }
+        let confirmed = self.clock(existing);
         host!(self, existing, |h, db| h.confirm_pairing(
             db,
             on_existing,
-            now
+            confirmed
         ))
         .unwrap();
         if kind == CodeKind::Typed {
             self.run_until(|w| last(w, new, on_new).is_some());
-            host!(self, new, |h, db| h.confirm_pairing(db, on_new, now)).unwrap();
+            let confirmed = self.clock(new);
+            host!(self, new, |h, db| h.confirm_pairing(db, on_new, confirmed)).unwrap();
         }
-        self.run_until(|w| {
+        let added = |w: &Self| {
             matches!(last(w, new, on_new), Some(PairingUpdate::Joining { .. }))
                 && matches!(
                     last(w, existing, on_existing),
                     Some(PairingUpdate::Added { .. })
                 )
-        });
-        if restart_existing {
-            self.restart(existing);
-        }
+        };
+        self.run_until(|w| removed(w) || added(w));
+        added(self)
     }
 }

@@ -77,6 +77,11 @@ pub enum HostUpdate {
 /// source that gives no bytes fails only the call.
 pub struct SyncHost {
     pub(super) machine: Connection,
+    /// The host's time at the last call, and how far it is ahead of the app's clock, which was
+    /// set back since: the host's time never goes back, or its waits would last that much
+    /// longer.
+    last_call: u64,
+    ahead: u64,
     /// The database's sync id; `None` for a device that waits to join by pairing.
     pub(super) sync_id: Option<SyncId>,
     pub(super) origin: String,
@@ -328,6 +333,8 @@ impl SyncHost {
             .map_err(|_| invalid("the relay's origin or the sync options are not valid"))?;
         Ok(Self {
             machine,
+            last_call: 0,
+            ahead: 0,
             sync_id: None,
             origin: new.origin.to_owned(),
             store: new.key_store,
@@ -394,18 +401,40 @@ impl SyncHost {
         let mut status = self.machine.status(&self.sync_id?)?;
         #[cfg(feature = "attachments")]
         self.transfers.add_to(&mut status);
+        if self.ahead > 0 {
+            // As the app's clock reads.
+            let back = |at: &mut Option<u64>| *at = at.map(|at| at.saturating_sub(self.ahead));
+            back(&mut status.last_exchange);
+            if let Some(error) = &mut status.error {
+                back(&mut error.retry_at);
+            }
+        }
         Some(status)
     }
 
     /// When to call [`SyncHost::tick`] next, in milliseconds since the Unix epoch.
     #[must_use]
     pub fn wakes_at(&self) -> Option<u64> {
-        let machine = self.machine.wakes_at();
+        let wakes = self.machine.wakes_at();
         #[cfg(feature = "attachments")]
-        if let Some(at) = self.transfers.wakes_at() {
-            return Some(machine.map_or(at, |m| m.min(at)));
-        }
-        machine
+        let wakes = [wakes, self.transfers.wakes_at()]
+            .into_iter()
+            .flatten()
+            .min();
+        wakes.map(|at| at.saturating_sub(self.ahead))
+    }
+
+    /// A call of the app starts, at `now` on its clock: the host's time, unless the host is
+    /// broken.
+    pub(super) fn begin(&mut self, now: u64) -> Result<u64> {
+        self.usable()?;
+        self.ahead = match self.last_call.checked_sub(now) {
+            // The clock is right again, or was never set back.
+            None | Some(0) => 0,
+            Some(back) => self.ahead.max(back),
+        };
+        self.last_call = now.saturating_add(self.ahead);
+        Ok(self.last_call)
     }
 
     /// The updates for the app since the last call.

@@ -38,6 +38,8 @@ const KEYLESS_ROTATION_EVERY: u64 = 60 * 60 * 1000;
 /// The most grants remembered as given to devices whose reports lacked a key; beyond, they are
 /// forgotten and may be given again.
 const MAX_GRANTED: usize = 4_096;
+/// The most keys of void epoch entries one report asks for (8.1).
+const MAX_MISSING_VOID: usize = 16;
 /// How often one other device's `refused` can make this device ask for new keys: once a day.
 /// A device that keeps refusing every new id this device takes cannot make it change keys
 /// without end; a copy that is really made is still caught by the next day.
@@ -95,6 +97,8 @@ pub(super) struct Reports {
     keyless_after: u64,
     /// That time has passed: the next exchange counts.
     keyless_due: bool,
+    /// Exchanges that ended with a batch waiting for a key no current device holds.
+    lost_key_exchanges: u64,
     /// When this device last added a `rotate` because of them.
     keyless_rotation: Option<u64>,
     /// Heads named by reports and not held: the report's device, and the exchanges ended since.
@@ -281,10 +285,11 @@ impl DatabaseSync {
 
     /// Whether what this device's last report says of its own state is no longer so: the newest
     /// schema version, the transactions quarantined, the ids refused, or the list's heads.
-    /// A device that made none has only the lack of a key to tell.
+    /// A device that made none has only the lack of a key to tell: also of an earlier epoch's,
+    /// which it may need to join, for a batch or a snapshot.
     fn reported_state_changed(&self) -> bool {
         let Some(own) = &self.reports.own else {
-            return self.lacks_the_current_key();
+            return !self.missing_keys().is_empty();
         };
         own.schema != self.reports.schema
             || self.lacks_a_key_not_in(own)
@@ -299,23 +304,10 @@ impl DatabaseSync {
         self.list.state().epoch().is_some() && self.keys.current(&self.list).is_none()
     }
 
-    /// Whether `own`, this device's last report, did not say that it lacks the current epoch's
-    /// key.
+    /// Whether `own`, this device's last report, did not say of a key it lacks that it does.
     fn lacks_a_key_not_in(&self, own: &Content) -> bool {
-        self.lacks_the_current_key()
-            && self
-                .list
-                .state()
-                .epoch()
-                .and_then(|epoch| {
-                    let (check, _) = self
-                        .list
-                        .entry(&epoch.entry)?
-                        .body()
-                        .key_check_and_grant()?;
-                    Some((epoch.number, *check))
-                })
-                .is_some_and(|key| !own.missing.contains(&key))
+        let missing = self.missing_keys();
+        missing.iter().any(|key| !own.missing.contains(key))
     }
 
     /// Whether a device may still have a key for this one: it lacks the current epoch's, or its
@@ -324,20 +316,53 @@ impl DatabaseSync {
         self.lacks_the_current_key() || self.waits_for_a_reported_key()
     }
 
-    /// The exchange ended: one more without the current epoch's key, once this device's report
-    /// said that it lacks one, or no report can (it holds no key at all).
+    /// The exchange ended: one more without the current epoch's key, once a report the relay
+    /// has says that this device lacks one, or no report can (it holds no key at all).
     pub(super) fn count_keyless_exchange(&mut self, now: u64) {
         let reports = &self.reports;
+        // The key of a void entry (6.5) does not count: it never serves to seal.
+        let names_one =
+            |(epoch, check): &(u32, [u8; 32])| self.list.epoch_key_checks(*epoch).contains(check);
         if !self.lacks_the_current_key() {
             self.reports.keyless_exchanges = 0;
             self.reports.keyless_after = 0;
         } else if (reports.keyless_after == 0 || reports.keyless_due)
-            && (self.waits_for_a_reported_key() || self.keys.newest().is_none())
+            && (reports
+                .stored
+                .as_ref()
+                .is_some_and(|r| r.missing.iter().any(names_one))
+                || self.keys.newest(&self.list).is_none())
         {
             self.reports.keyless_exchanges += 1;
             self.reports.keyless_due = false;
             if self.reports.keyless_after == 0 {
                 self.reports.keyless_after = now.saturating_add(SOON);
+            }
+        }
+    }
+
+    /// Advises a reset once a batch waited, at the end of three exchanges, for a key that every
+    /// current device's report names as missing: only a removed device held it, and the recovery
+    /// words open it (7.8).
+    pub(super) fn count_lost_key_exchange(&mut self) {
+        let missing = self.missing_keys();
+        let earlier = self.own_earlier_keys();
+        let current = self.list.state().current_device_ids().keys();
+        let others: Vec<_> = current.filter(|d| !earlier.contains(d)).collect();
+        let nobody_holds = |key: &(u32, [u8; 32])| {
+            let mut reports = others.iter().filter_map(|d| self.reports.latest.get(*d));
+            reports.all(|report| report.missing.contains(key))
+        };
+        let is_lost = |epoch: u32| {
+            let mut keys = missing.iter().filter(|(of, _)| *of == epoch).peekable();
+            keys.peek().is_some() && keys.all(nobody_holds)
+        };
+        if missing.is_empty() {
+            self.reports.lost_key_exchanges = 0;
+        } else if self.epochs_waited_for().into_iter().any(is_lost) {
+            self.reports.lost_key_exchanges += 1;
+            if self.reports.lost_key_exchanges >= KEYLESS_EXCHANGES {
+                self.notice(Notice::ResetAdvised);
             }
         }
     }
@@ -478,7 +503,7 @@ impl DatabaseSync {
         let key = self
             .keys
             .current(&self.list)
-            .or_else(|| self.keys.newest())
+            .or_else(|| self.keys.newest(&self.list))
             .map(|(epoch, key)| (epoch, key.clone()));
         let Some((epoch, key)) = key else {
             return Ok(());
@@ -575,41 +600,44 @@ impl DatabaseSync {
         &self,
         reports: &BTreeMap<Fingerprint, Vec<&Content>>,
     ) -> Stability<Fingerprint, DeviceId> {
-        let (own_ids, cutoffs) = devices_of(self.list.state());
+        let (mut own_ids, cutoffs) = devices_of(self.list.state());
+        own_ids.retain(|device, _| reports.contains_key(device));
         let held: BTreeMap<Fingerprint, Vec<BTreeMap<DeviceId, u64>>> = reports
             .iter()
             .map(|(device, reports)| {
-                let numbers = reports
-                    .iter()
-                    .map(|content| content.held.iter().map(|(id, (n, _))| (*id, *n)).collect())
-                    .collect();
+                let numbers = reports.iter().copied().map(held_numbers).collect();
                 (*device, numbers)
             })
             .collect();
         stability(&own_ids, &cutoffs, &held)
     }
 
+    /// Stability as if the devices `without` were not in the list, with `held` of each other
+    /// device's latest report settled that way, numbers only. Nothing of it is kept.
+    pub(super) fn stability_without(
+        &self,
+        without: &BTreeSet<Fingerprint>,
+    ) -> (
+        Stability<Fingerprint, DeviceId>,
+        BTreeMap<Fingerprint, BTreeMap<DeviceId, u64>>,
+    ) {
+        let mut reports = self.reports_for_stability();
+        reports.retain(|device, _| !without.contains(device));
+        let result = self.stability_of(&reports);
+        let settled = latest_settled(&reports, &result)
+            .map(|(device, content)| (device, held_numbers(content)))
+            .collect();
+        (result, settled)
+    }
+
     /// Stability now (8.2), keeping each device's latest settled report.
     pub(super) fn stability_now(&mut self) -> Stability<Fingerprint, DeviceId> {
         let reports = self.reports_for_stability();
         let result = self.stability_of(&reports);
-        let mut newly_settled = Vec::new();
-        for (device, flags) in &result.settled {
-            let latest_settled = reports
-                .get(device)
-                .into_iter()
-                .flatten()
-                .zip(flags)
-                .filter(|(_, settled)| **settled)
-                .map(|(content, _)| *content)
-                .max_by_key(|content| content.sequence);
-            if let Some(content) = latest_settled {
-                newly_settled.push((*device, content.clone()));
-            }
-        }
-        for (device, content) in newly_settled {
-            self.reports.settled.insert(device, content);
-        }
+        let newly_settled: Vec<(Fingerprint, Content)> = latest_settled(&reports, &result)
+            .map(|(device, content)| (device, content.clone()))
+            .collect();
+        self.reports.settled.extend(newly_settled);
         result
     }
 
@@ -629,10 +657,7 @@ impl DatabaseSync {
             .settled
             .iter()
             .filter(|(device, _)| state.is_current(device))
-            .map(|(device, content)| {
-                let held = content.held.iter().map(|(id, (n, _))| (*id, *n)).collect();
-                (*device, held)
-            })
+            .map(|(device, content)| (*device, held_numbers(content)))
             .collect()
     }
 
@@ -667,7 +692,34 @@ impl DatabaseSync {
     }
 
     /// `missing` (8.1): the epoch entries whose key this device lacks, by epoch and key check.
+    /// Of the void ones only those of an epoch that something here waits to be opened with, and
+    /// at most [`MAX_MISSING_VOID`]: a removed device can sign any number of them.
     pub(super) fn missing_keys(&self) -> Vec<(u32, [u8; 32])> {
+        let mut missing = self.missing_keys_that_count();
+        let void: Vec<(u32, [u8; 32])> = self
+            .epochs_waited_for()
+            .into_iter()
+            .flat_map(|epoch| {
+                let checks = self.list.opening_key_checks(epoch).into_iter();
+                checks.map(move |check| (epoch, check))
+            })
+            .filter(|(epoch, check)| !self.keys.holds_check(*epoch, check))
+            .filter(|key| !missing.contains(key))
+            .take(MAX_MISSING_VOID)
+            .collect();
+        missing.extend(void);
+        missing.sort_unstable();
+        missing
+    }
+
+    /// The epochs of what no key held opens: batches kept waiting, and a snapshot wanted.
+    pub(super) fn epochs_waited_for(&self) -> BTreeSet<u32> {
+        let batches = self.waiting.iter().filter_map(|batch| batch.key_of);
+        batches.chain(self.snapshots.no_key).collect()
+    }
+
+    /// The epoch entries that are not void whose key this device lacks.
+    fn missing_keys_that_count(&self) -> Vec<(u32, [u8; 32])> {
         (1..=self.list.state().highest_epoch())
             .flat_map(|epoch| {
                 self.list
@@ -700,7 +752,7 @@ impl DatabaseSync {
                 self.keys.with_check(*epoch, check),
                 self.list.public_keys(recipient),
                 self.list.state().is_current(recipient),
-                self.list.epoch_key_checks(*epoch).contains(check),
+                self.list.opening_key_checks(*epoch).contains(check),
                 self.lifecycle.holds_for(recipient),
             ) else {
                 continue;
@@ -987,4 +1039,26 @@ impl DatabaseSync {
         // restart: a device that still lacks a key says so in its next report.
         self.reports.owed.clear();
     }
+}
+
+/// `held` of a report, numbers only.
+fn held_numbers(content: &Content) -> BTreeMap<DeviceId, u64> {
+    content.held.iter().map(|(id, (n, _))| (*id, *n)).collect()
+}
+
+/// Each device's latest report of `reports` that `result`, computed from them, shows settled.
+fn latest_settled<'a>(
+    reports: &'a BTreeMap<Fingerprint, Vec<&'a Content>>,
+    result: &'a Stability<Fingerprint, DeviceId>,
+) -> impl Iterator<Item = (Fingerprint, &'a Content)> {
+    result.settled.iter().filter_map(|(device, flags)| {
+        let latest = reports
+            .get(device)?
+            .iter()
+            .zip(flags)
+            .filter(|(_, settled)| **settled)
+            .map(|(content, _)| *content)
+            .max_by_key(|content| content.sequence)?;
+        Some((*device, latest))
+    })
 }

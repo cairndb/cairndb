@@ -10,7 +10,7 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use super::super::tests::{next, two};
 use super::super::{DatabaseSync, Requested};
-use crate::batch::{Link, test_transaction};
+use crate::batch::{Link, OwnChain, test_transaction};
 use crate::device_list::{DeviceId, Fingerprint, Hash};
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, FrontierBatch, NewKeysReason, NotLoaded, QuarantineReason};
@@ -262,7 +262,14 @@ fn snapshot_required_loads_the_snapshot_and_checks_what_follows() {
         .expect("a LoadSnapshot");
     assert_eq!(load, (SNAPSHOT, [3; 32], 10, true));
     let mut out = Vec::new();
-    b.snapshot_loaded(SNAPSHOT, &BTreeMap::from([(A_ID, 4)]), &mut out);
+    b.snapshot_loaded(
+        SNAPSHOT,
+        &[(A_ID, 4)].into(),
+        // B holds A's batch 2 already: what follows the frontier is still judged by it.
+        &[(A_ID, 6)].into(),
+        false,
+        &mut out,
+    );
     assert_eq!(b.processed.get(&A_ID), Some(&1));
     assert!(b.batches_allowed(0));
     out.retain(|action| !matches!(action, Action::Snapshots { .. }));
@@ -328,7 +335,13 @@ fn a_joining_device_takes_the_current_snapshot_first() {
             .any(|a| matches!(a, Action::LoadSnapshot { restart: false, .. }))
     );
     named(&mut b);
-    b.snapshot_loaded(SNAPSHOT, &BTreeMap::from([(A_ID, 4)]), &mut Vec::new());
+    b.snapshot_loaded(
+        SNAPSHOT,
+        &BTreeMap::from([(A_ID, 4)]),
+        &BTreeMap::from([(A_ID, 4)]),
+        false,
+        &mut Vec::new(),
+    );
     let Body::FetchBatches { since, .. } = next(&mut b) else {
         panic!("the batches after it");
     };
@@ -475,7 +488,13 @@ fn a_snapshot_below_the_batch_vector_of_another_id_is_taken() {
         out.iter()
             .any(|action| matches!(action, Action::LoadSnapshot { restart: true, .. }))
     );
-    b.snapshot_loaded(SNAPSHOT, &BTreeMap::from([(A_ID, 4)]), &mut Vec::new());
+    b.snapshot_loaded(
+        SNAPSHOT,
+        &BTreeMap::from([(A_ID, 4)]),
+        &BTreeMap::from([(A_ID, 4)]),
+        false,
+        &mut Vec::new(),
+    );
     assert_eq!(
         b.processed.get(&A_ID),
         Some(&2),
@@ -787,6 +806,27 @@ fn devices_with_no_settled_report_block_compaction() {
     for device in devices {
         assert!(!blocking(&b, device));
     }
+}
+
+/// The relay's snapshot stopped being current, and it may have deleted the batches it covered:
+/// a device from which nothing came may wait for the next one, so its report is not waited for
+/// (8.4, "When").
+#[test]
+fn a_device_that_waits_for_a_snapshot_does_not_hold_it_back() {
+    let (world, a, mut b) = two();
+    stable_a_batch(&world, &a, &mut b);
+    let c = world.fingerprint('C');
+    b.reports.latest.remove(&c);
+    let made = |b: &mut DatabaseSync| {
+        let actions = prepare(&world, b);
+        let makes = |action: &Action| matches!(action, Action::MakeSnapshot { .. });
+        actions.iter().any(makes)
+    };
+    b.options.snapshot_transactions = 1;
+    assert!(!made(&mut b), "no snapshot was ever deleted");
+    b.snapshot_required(&Value::Null, 0);
+    assert!(made(&mut b));
+    assert!(blocking(&b, c), "the person still sees it");
 }
 
 /// The core found one of this device's transactions late: new keys (7.9).
@@ -1215,7 +1255,13 @@ fn the_loaded_header_alone_is_kept_under_its_id() {
     let real = header(&world, &b, 'C', SNAPSHOT);
     b.on_snapshot(Some(real.encode()), 0, &mut Vec::new());
     let mut out = Vec::new();
-    b.snapshot_loaded(SNAPSHOT, &BTreeMap::from([(A_ID, 4)]), &mut out);
+    b.snapshot_loaded(
+        SNAPSHOT,
+        &[(A_ID, 4)].into(),
+        &[(A_ID, 4)].into(),
+        false,
+        &mut out,
+    );
     let Some(Action::Snapshots { headers, .. }) = out
         .iter()
         .find(|action| matches!(action, Action::Snapshots { .. }))
@@ -1294,34 +1340,70 @@ fn a_device_not_joining_starts_again_from_a_snapshot() {
         _ => None,
     });
     assert_eq!(restart, Some(true));
-    b.snapshot_loaded(SNAPSHOT, &BTreeMap::from([(A_ID, 4)]), &mut Vec::new());
+    b.snapshot_loaded(
+        SNAPSHOT,
+        &BTreeMap::from([(A_ID, 4)]),
+        &BTreeMap::from([(A_ID, 4)]),
+        false,
+        &mut Vec::new(),
+    );
     assert!(b.unsealed.is_empty(), "handed again");
     assert_eq!(b.processed.get(&A_ID), Some(&1));
     assert!(b.batches_allowed(0));
 }
 
 /// A joining device that ends joining while its content loads still loaded it as a joiner:
-/// what it was handed stays.
+/// what it was handed stays, unless the caller says it started again, since it held
+/// transactions by then (8.4, "Using one").
 #[test]
-fn a_load_asked_for_while_joining_is_not_a_start_again() {
-    let (world, _a, mut b) = two();
-    b.target = Some(BTreeMap::new());
-    b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
-    next(&mut b);
+fn a_load_asked_for_while_joining_starts_again_only_over_transactions() {
+    for restarted in [false, true] {
+        let (world, _a, mut b) = two();
+        b.target = Some(BTreeMap::new());
+        b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
+        next(&mut b);
+        let mut out = Vec::new();
+        let header = header(&world, &b, 'C', SNAPSHOT).encode();
+        b.on_snapshot(Some(header), 0, &mut out);
+        assert!(
+            out.iter()
+                .any(|action| matches!(action, Action::LoadSnapshot { restart: false, .. }))
+        );
+        b.target = None;
+        b.unsealed.push_back(vec![vec![1, 2, 3]]);
+        let vector = BTreeMap::from([(A_ID, 4)]);
+        b.snapshot_loaded(SNAPSHOT, &vector, &vector, restarted, &mut Vec::new());
+        assert_eq!(b.unsealed.is_empty(), restarted);
+    }
+}
+
+/// The core moved the transactions of an own batch to a new id as it started again: that batch
+/// is fetched as another device's from then on, also when a crash came right after the load.
+#[test]
+fn own_batches_whose_transactions_moved_are_let_go_of() {
+    let (_world, _a, mut b) = two();
+    let own = b.own_ids[0];
+    for (number, last_write) in [(1, 2), (2, 5), (3, 6)] {
+        b.snapshots.own.insert((own, number), ([4; 32], last_write));
+        let mut chain = OwnChain::new(own);
+        (chain.number, chain.hash, chain.last_write) = (number, [4; 32], last_write);
+        b.chains.insert(own, chain);
+    }
+    b.fetched.insert(own, 3);
+    b.processed.insert(own, 3);
+    b.core_vector.insert(own, 6);
     let mut out = Vec::new();
-    b.on_snapshot(
-        Some(header(&world, &b, 'C', SNAPSHOT).encode()),
-        0,
-        &mut out,
-    );
+    b.let_go_of_moved_batches(&mut out);
+    assert_eq!(out, [], "the core holds them all");
+    b.core_vector.insert(own, 3);
+    b.let_go_of_moved_batches(&mut out);
     assert!(
-        out.iter()
-            .any(|action| matches!(action, Action::LoadSnapshot { restart, .. } if !*restart))
+        matches!(&out[..], [Action::OwnBatchesDropped { from: 2, chain, .. }]
+            if (chain.number, chain.last_write) == (1, 2)),
+        "{out:?}"
     );
-    b.target = None;
-    b.unsealed.push_back(vec![vec![1, 2, 3]]);
-    b.snapshot_loaded(SNAPSHOT, &BTreeMap::from([(A_ID, 4)]), &mut Vec::new());
-    assert!(!b.unsealed.is_empty());
+    assert_eq!((b.fetched[&own], b.processed[&own]), (1, 1));
+    assert!(b.batches_due);
 }
 
 /// A device that sealed batches beyond the snapshot's frontier starts again from it too: the
@@ -1332,10 +1414,10 @@ fn a_device_that_sealed_beyond_the_frontier_starts_again() {
     let own = b.own_ids[0];
     b.chains.insert(
         own,
-        crate::batch::OwnChain {
+        OwnChain {
             number: 2,
             last_write: 5,
-            ..crate::batch::OwnChain::new(own)
+            ..OwnChain::new(own)
         },
     );
     b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
@@ -1562,7 +1644,13 @@ fn join_at(
     let signed = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
     b.on_snapshot(Some(signed.encode()), 0, &mut Vec::new());
     let mut out = Vec::new();
-    b.snapshot_loaded(SNAPSHOT, &BTreeMap::from([(A_ID, 4)]), &mut out);
+    b.snapshot_loaded(
+        SNAPSHOT,
+        &[(A_ID, 4)].into(),
+        &[(A_ID, 4)].into(),
+        false,
+        &mut out,
+    );
     out.into_iter()
         .find_map(|action| match action {
             Action::Snapshots { headers, .. } => Some(headers),
@@ -1740,4 +1828,46 @@ fn a_broken_start_names_no_frontier_batch() {
     };
     assert_eq!(b.last_write_accepted(A_ID, &cutoff), 0);
     assert_eq!(removal_of_a(&world, &a, &mut b), (0, None));
+}
+
+/// Writes under an earlier id of this device can be set aside too, as when they saw writes above
+/// a cut-off: a frontier names no batch of them, or no content could be made for it (8.4).
+#[test]
+fn a_frontier_names_no_batch_of_an_own_id_that_was_set_aside() {
+    let (_world, _a, mut b) = two();
+    let earlier = [77; 16];
+    b.snapshots.own.insert((earlier, 1), ([1; 32], 3));
+    b.snapshots.own.insert((earlier, 2), ([2; 32], 5));
+    b.core_vector.remove(&earlier);
+    assert_eq!(b.highest_known(earlier, 1, 2), None);
+    b.core_vector.insert(earlier, 4);
+    assert_eq!(b.highest_known(earlier, 1, 2), Some((1, [1; 32])));
+    b.core_vector.insert(earlier, 5);
+    assert_eq!(b.highest_known(earlier, 1, 2), Some((2, [2; 32])));
+}
+
+/// A snapshot that another covers says nothing of what is late: a device that joined later may
+/// know only the other, and must judge as the rest do (8.4, "Late transactions").
+#[test]
+fn a_covered_snapshot_makes_nothing_late() {
+    let (world, _a, mut b) = two();
+    hold_a_batch(&mut b);
+    let c = world.id('C');
+    let link = Link {
+        hash: [2; 32],
+        previous: [0; 32],
+        first_write: 1,
+        last_write: 3,
+        quarantined: false,
+    };
+    b.held.insert((c, 1), link);
+    let earlier = header(&world, &b, 'C', SNAPSHOT);
+    let mut body = header(&world, &b, 'C', [8; 16]).body().clone();
+    body.frontier.insert(c, (1, [2; 32]));
+    let later = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
+    let mut out = Vec::new();
+    b.snapshots.known = vec![earlier.clone()];
+    assert_eq!(b.late_frontiers(), [[(A_ID, 4)].into()]);
+    b.keep_header(later, &mut out);
+    assert_eq!(b.late_frontiers(), [[(A_ID, 4), (c, 3)].into()]);
 }

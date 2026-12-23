@@ -1163,6 +1163,30 @@ mod tests {
         assert_eq!(b.get("notes", "k").unwrap(), a.get("notes", "k").unwrap());
     }
 
+    /// While what this device's writes saw of an id is capped, its edit does not see all it
+    /// holds: the edit closes no conflict, and takes no shortcut (`spec/storage.md` section 4.5).
+    #[test]
+    fn a_local_edit_takes_no_shortcut_while_what_it_saw_is_capped() {
+        let (mut a, _) = open(b'A');
+        let (mut b, _) = open(b'B');
+        a.insert("notes", &note("k")).unwrap();
+        b.apply(&a.entries_since(&BTreeMap::new()).unwrap())
+            .unwrap();
+        a.update("notes", "k", &text_of("a")).unwrap();
+        b.update("notes", "k", &text_of("b")).unwrap();
+        b.apply(&a.entries_since(&b.version_vector().unwrap()).unwrap())
+            .unwrap();
+        b.conn
+            .execute(
+                "UPDATE cairn_devices SET capped = 1 WHERE id = ?1",
+                [a.device_id().to_vec()],
+            )
+            .unwrap();
+        b.update("notes", "k", &text_of("after")).unwrap();
+        assert!(b.get("notes", "k").unwrap().unwrap().in_conflict);
+        b.check_derived_tables().unwrap();
+    }
+
     /// A `saw` may name writes the sender never held, as long as the receiver holds them. B
     /// holds C's five writes of a record; A, which never held any of C's writes, sends an update
     /// whose `saw` claims all five: B takes the shortcut, and gets what its log gives.

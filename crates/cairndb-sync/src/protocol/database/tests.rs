@@ -3,17 +3,19 @@
 //! this device's id, a key granted to a device whose report lacks it, and `conflict` bytes
 //! that lead to new keys. Whole devices against a relay are in `tests/protocol.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(target_family = "wasm")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
-use cairndb_crypto::{PrivateKeys, Seeds, make_grant};
+use sha2::{Digest, Sha256};
+
+use cairndb_crypto::{Key, PrivateKeys, Seeds, make_grant};
 
 use super::{DatabaseSync, EpochKeys, Session, Stored, SyncState};
 use crate::batch::Link;
 use crate::batch::{OwnChain, test_transaction};
-use crate::device_list::{DeviceId, Entry, Kind, LastBatch};
+use crate::device_list::{DeviceId, Entry, Hash, Kind, LastBatch};
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, NewKeysReason};
 use crate::protocol::message::{Body, DatabaseHeads, Outcome, Value};
@@ -68,6 +70,7 @@ pub(super) fn syncs(mut world: World, entries: &[&Entry]) -> (World, DatabaseSyn
             report_sequence: 0,
             reports: Vec::new(),
             previous_device: None,
+            excluded: BTreeSet::new(),
             snapshots: Vec::new(),
         };
         let mut sync = DatabaseSync::resume(stored).unwrap();
@@ -459,6 +462,14 @@ fn nothing_is_sealed_before_the_list_is_fetched() {
     assert_eq!(seal(&mut b), 0, "more to come");
     b.on_entries(&[], false, 0, &mut Vec::new());
     assert_eq!(seal(&mut b), 1);
+
+    // Stopped, then logged in again on the same connection (`syncNow`): a session anew.
+    b.unacked.clear();
+    b.stop(ErrorCode::QuotaExceeded);
+    b.logged_in();
+    b.own_transactions(vec![test_transaction(b_id, 2, 2)], 0);
+    b.flush_window();
+    assert_eq!(seal(&mut b), 0, "the list may have changed since");
 }
 
 /// A device that lacks the current epoch's key can seal nothing: its report, which names the
@@ -901,7 +912,7 @@ fn a_dropped_own_batch_takes_the_chain_back_to_its_last_write() {
         entries,
         grants: vec![grant],
         batches: Vec::new(),
-        version_vector: BTreeMap::new(),
+        version_vector: BTreeMap::from([(id, 3)]),
         chains: vec![recorded[1].0],
         unacknowledged: recorded
             .iter()
@@ -918,6 +929,7 @@ fn a_dropped_own_batch_takes_the_chain_back_to_its_last_write() {
         report_sequence: 0,
         reports: Vec::new(),
         previous_device: None,
+        excluded: BTreeSet::new(),
         snapshots: Vec::new(),
     };
     let mut restarted = DatabaseSync::resume(stored).unwrap();
@@ -985,6 +997,8 @@ fn a_restart_after_new_keys_for_a_conflict_resumes_and_reports() {
     let device = std::mem::replace(&mut b.device, spare);
     let mut ids = vec![old_id, new_id];
     ids.sort_unstable();
+    // The core still has a cut-off that a reset took away: the app ended before it was told.
+    let lifted = [7; 16];
     let stored = Stored {
         sync_id: SYNC_ID,
         identity: world.identity.public_keys().fingerprint(),
@@ -1004,6 +1018,7 @@ fn a_restart_after_new_keys_for_a_conflict_resumes_and_reports() {
         report_sequence: b.reports.sequence,
         reports: Vec::new(),
         previous_device: None,
+        excluded: BTreeSet::from([lifted]),
         snapshots: Vec::new(),
     };
     let mut resumed = DatabaseSync::resume(stored).unwrap();
@@ -1011,7 +1026,12 @@ fn a_restart_after_new_keys_for_a_conflict_resumes_and_reports() {
     resumed.list_fetched = true;
     resumed.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
     assert_eq!(resumed.own_ids, [new_id]);
-    assert_eq!(resumed.take_queued(), []);
+    let told = Action::Cutoff {
+        sync_id: SYNC_ID,
+        device_id: lifted,
+        last_write: None,
+    };
+    assert_eq!(resumed.take_queued(), [told]);
     let status = resumed.status(crate::protocol::State::Syncing);
     let earlier = status
         .devices
@@ -2153,6 +2173,7 @@ fn a_refused_resets_grants_are_not_sent_again_after_a_restart() {
         report_sequence: b.reports.sequence,
         reports: Vec::new(),
         previous_device: None,
+        excluded: BTreeSet::new(),
         snapshots: Vec::new(),
     };
     let mut b = DatabaseSync::resume(stored).unwrap();
@@ -2387,6 +2408,7 @@ fn a_joining_device_that_caught_up_before_a_restart_resumes_joined() {
             report_sequence: 0,
             reports: Vec::new(),
             previous_device: None,
+            excluded: BTreeSet::new(),
             snapshots: Vec::new(),
         }
     };
@@ -2508,5 +2530,89 @@ fn a_second_batch_after_a_restart_is_an_equivocation() {
             device_id: b_id,
             number: 1
         }]
+    );
+}
+
+/// C, which A removed, signs 20 epochs on the entries from before, all void (6.5): their keys
+/// are asked for, reported and kept only once a batch waits to be opened with one, at most 16 a
+/// report, and never seal anything. B, which did not know of the removal, sealed under one.
+#[test]
+fn many_void_epochs_of_a_removed_device_cost_the_others_nothing() {
+    let world = World::new();
+    let create = world.create();
+    let add_b = world.add('A', 'B', 2, &create);
+    let add_c = world.add('A', 'C', 3, &add_b);
+    let (world, mut a, mut b) = syncs(world, &[&create, &add_b, &add_c]);
+    let to = [a.device.public_keys(), b.device.public_keys()];
+    let void: Vec<(Entry, Vec<Vec<u8>>)> = (0..20)
+        .map(|n| world.rotate('C', 2, &Key::from_bytes([100 + n; 32]), 4, &add_c, &to))
+        .collect();
+    let entries: Vec<Vec<u8>> = void.iter().map(|(entry, _)| entry.encode()).collect();
+    let grants: Vec<Vec<u8>> = void.iter().map(|(_, grants)| grants[0].clone()).collect();
+
+    let b_id = b.own_ids[0];
+    // B takes one of them as the current epoch, and writes under it.
+    b.on_entries(&entries[19..20], false, 0, &mut Vec::new());
+    b.on_grants(&[void[19].1[1].clone()], false, &mut Vec::new());
+    let mut out = Vec::new();
+    write(&mut b, &world, test_transaction(b_id, 1, 1), &mut out);
+    let batch = out
+        .iter()
+        .find_map(|action| match action {
+            Action::RecordOwnBatch { object, .. } => Some(object.clone()),
+            _ => None,
+        })
+        .expect("sealed under the void epoch");
+
+    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+        .unwrap();
+    // The relay has them.
+    let removal = std::mem::take(&mut a.outbox_entries).pop_front().unwrap();
+    a.outbox_grants.clear();
+    let key = |sync: &DatabaseSync| {
+        let (epoch, key) = sync.keys.current(&sync.list).expect("a current key");
+        cairndb_crypto::database_key_check(key, &SYNC_ID, epoch)
+    };
+    let current = key(&a);
+    a.on_entries(&entries, false, 0, &mut Vec::new());
+    assert_eq!(a.list.state().void().len(), 20);
+    let mut out = Vec::new();
+    a.on_grants(&grants, false, &mut out);
+    assert_eq!(out, [], "no grant is kept");
+    assert!(!a.lacks_a_key(), "none is asked for");
+    assert_eq!(a.missing_keys(), []);
+    assert_eq!(a.keys.of_epoch(2).count(), 1);
+
+    // B's batch waits for one of them.
+    a.on_batches(vec![batch], false, 0, &mut Vec::new());
+    assert_eq!(a.status(State::Syncing).state, State::Waiting);
+    assert_eq!(a.missing_keys().len(), 16);
+    let have = (0..5)
+        .find_map(|_| match next(&mut a) {
+            Body::FetchGrants { have, .. } => Some(have),
+            _ => None,
+        })
+        .expect("the grants are asked for again");
+    let seen: Vec<_> = grants
+        .iter()
+        .map(|g| Hash::from(Sha256::digest(g)))
+        .collect();
+    assert!(!have.iter().any(|hash| seen.contains(hash)));
+    a.on_grants(&grants, false, &mut Vec::new());
+    assert!(a.held.contains_key(&(b_id, 1)), "taken in");
+    assert_eq!(a.missing_keys(), [], "and nothing is asked for any more");
+    assert_eq!(key(&a), current, "A seals under its own epoch");
+    assert_eq!(a.keys.newest(&a.list).unwrap().0, 2);
+
+    // B learns of the removal: it seals under A's epoch, and can still give the void key.
+    b.on_entries(&[removal], false, 0, &mut Vec::new());
+    assert!(
+        b.keys.current(&b.list).is_none(),
+        "A's grant is not here yet"
+    );
+    assert_eq!(
+        b.keys.newest(&b.list).unwrap().0,
+        1,
+        "a void key seals nothing"
     );
 }

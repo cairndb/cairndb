@@ -107,9 +107,9 @@ pub enum State {
     Syncing,
     /// Nothing is due.
     UpToDate,
-    /// Waiting before connecting again (backoff, or no network), or for the key of the current
+    /// Waiting before connecting again (backoff, or no network); or for the key of the current
     /// epoch, which another device gives (6.5): until it comes, this device's writes are not
-    /// sent.
+    /// sent; or for a batch that no key held opens, or a current device's that was refused.
     Waiting,
     /// Stopped until the app changes something; [`Status::error`] says why.
     Stopped,
@@ -143,7 +143,8 @@ pub enum Notice {
     DeviceRemoved,
     /// No device is current; only the recovery words can go on (7.8).
     NeedsReset,
-    /// Devices removed each other, or a device signed two histories (6.4 step 9).
+    /// Devices removed each other, or a device signed two histories (6.4 step 9), or only
+    /// removed devices held the key of a batch that counts (7.8).
     ResetAdvised,
     /// A reset kept this device after it had been removed; sync goes on (7.8).
     Reinstated,

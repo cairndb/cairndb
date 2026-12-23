@@ -1425,10 +1425,12 @@ impl Connection {
             Event::SnapshotLoaded {
                 sync_id,
                 snapshot_id,
+                frontier,
                 version_vector,
+                restarted,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.snapshot_loaded(snapshot_id, &version_vector, out);
+                    db.snapshot_loaded(snapshot_id, &frontier, &version_vector, restarted, out);
                 }
             }
             Event::SnapshotNotLoaded {

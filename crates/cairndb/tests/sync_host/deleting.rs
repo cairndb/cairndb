@@ -66,7 +66,7 @@ fn marked_by(world: &World, at: usize) -> Vec<[u8; 32]> {
 /// Device `at` takes new keys (`spec/sync.md` section 7.9): its file is put back from a
 /// backup taken while it held two writes it had not sealed, after it sealed them, so the file
 /// takes a new id when it opens.
-fn take_new_keys(world: &mut World, at: usize) {
+pub(super) fn take_new_keys(world: &mut World, at: usize) {
     let host = world.devices[at].host.take();
     world.write(at, 2);
     world.devices[at].host = host;

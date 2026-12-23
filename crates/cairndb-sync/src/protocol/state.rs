@@ -58,8 +58,7 @@ pub struct SyncState {
     /// The hold on sealing after a refused own epoch entry, from
     /// [`Action::SealingHeld`](super::Action::SealingHeld).
     pub sealing_held: Option<SealingHeld>,
-    /// The snapshot this device started from and the core's version vector after taking it in,
-    /// from [`Event::SnapshotLoaded`](super::Event::SnapshotLoaded).
+    /// The snapshot this device started from and its content's frontier, in write numbers, from [`Event::SnapshotLoaded`](super::Event::SnapshotLoaded).
     pub started_from: Option<(SnapshotId, BTreeMap<DeviceId, u64>)>,
     /// Whether a batch after the frontier of [`SyncState::started_from`] did not chain to it,
     /// from [`Action::StartedBroken`](super::Action::StartedBroken). Cleared when another

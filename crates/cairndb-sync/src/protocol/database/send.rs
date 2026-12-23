@@ -466,7 +466,7 @@ impl DatabaseSync {
                 // its grant, for three exchanges (7.5 step 1). Bytes naming an epoch no entry
                 // starts once entries were fetched are the relay's fault.
                 Ok(Received::Waiting(Waiting::Key { epoch })) => {
-                    let started = !self.list.epoch_key_checks(epoch).is_empty();
+                    let started = !self.list.opening_key_checks(epoch).is_empty();
                     if waited < CONFLICT_GRANT_EXCHANGES && (started || waited == 0) {
                         Verdict::Waits
                     } else {
@@ -540,6 +540,25 @@ impl DatabaseSync {
             .iter()
             .find(|b| b.device_id == device_id && b.number == number)
             .and_then(OwnBatch::before);
+        let mut chain = self
+            .chains
+            .get(&device_id)
+            .copied()
+            .unwrap_or_else(|| OwnChain::new(device_id));
+        if let Some((hash, last_write)) = previous {
+            (chain.number, chain.hash, chain.last_write) = (number - 1, hash, last_write);
+        }
+        self.forget_own_batches(number, chain, out);
+    }
+
+    /// The own batches after `chain`, the last one kept of its id, are let go of.
+    pub(super) fn set_chain_back(&mut self, chain: OwnChain, out: &mut Vec<Action>) {
+        self.forget_own_batches(chain.number + 1, chain, out);
+    }
+
+    /// The own batches from `number` on leave the batches to send, and `chain` is their id's.
+    fn forget_own_batches(&mut self, number: u64, chain: OwnChain, out: &mut Vec<Action>) {
+        let device_id = chain.device_id;
         self.unacked
             .retain(|b| !(b.device_id == device_id && b.number >= number));
         self.blocked.remove(&device_id);
@@ -549,19 +568,9 @@ impl DatabaseSync {
         self.snapshots
             .own
             .retain(|(id, at), _| *id != device_id || *at < number);
-        let mut chain = self
-            .chains
-            .get(&device_id)
-            .copied()
-            .unwrap_or_else(|| OwnChain::new(device_id));
         // The chain goes back whole: number, hash and last write, as the file keeps it after
         // the batches are forgotten, so a restart finds the same chain.
-        if let Some((hash, last_write)) = previous {
-            chain.number = number - 1;
-            chain.hash = hash;
-            chain.last_write = last_write;
-            self.chains.insert(device_id, chain);
-        }
+        self.chains.insert(device_id, chain);
         out.push(Action::OwnBatchesDropped {
             sync_id: self.sync_id,
             device_id,

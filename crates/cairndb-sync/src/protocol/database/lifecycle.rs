@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cairndb_crypto::{Key, PrivateKeys, RandomSource, database_key_check, make_grant};
+use cairndb_crypto::{Key, PrivateKeys, RandomSource, database_key_check, make_grant, open_grant};
 
 use super::{DatabaseSync, PairedAdd, Session};
 use crate::SendError;
@@ -655,6 +655,45 @@ impl DatabaseSync {
             .back()
             .and_then(|bytes| Entry::decode(bytes).ok())
             .map(|entry| entry.hash());
+        self.open_identity_grants(identity, random, out)
+            .map_err(SendError::Random)
+    }
+
+    /// Takes the keys this device lacks from the identity's grants, which every epoch entry
+    /// carries (6.5): a key only removed devices held reaches the others in no other way.
+    fn open_identity_grants<R: RandomSource + ?Sized>(
+        &mut self,
+        identity: &PrivateKeys,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) -> Result<(), R::Error> {
+        let mut opened = Vec::new();
+        for (epoch, check) in self.missing_keys() {
+            let key = self.list.entries().find_map(|entry| {
+                let body = entry.body();
+                let (named, grant) = body.key_check_and_grant()?;
+                if body.epoch() != Some(epoch) || *named != check {
+                    return None;
+                }
+                let maker = self.list.public_keys(&body.signer)?;
+                open_grant(grant, identity, maker, &[check]).ok()
+            });
+            opened.extend(key.map(|(key, _)| (epoch, key)));
+        }
+        if opened.is_empty() {
+            return Ok(());
+        }
+        let own = self.device.public_keys();
+        for (epoch, key) in opened {
+            // Kept as every other key is: as a grant to this device.
+            let grant = make_grant(&self.sync_id, epoch, &key, own, &self.device, random)?;
+            self.keys.insert(epoch, key);
+            out.push(Action::StoreGrant {
+                sync_id: self.sync_id,
+                grant,
+            });
+        }
+        self.key_came(out);
         Ok(())
     }
 
@@ -1123,7 +1162,7 @@ impl DatabaseSync {
             })
             .collect();
         for (epoch, check) in &started {
-            if !list.epoch_key_checks(*epoch).contains(check) {
+            if !list.opening_key_checks(*epoch).contains(check) {
                 self.keys.forget(*epoch, check);
             }
         }

@@ -4,7 +4,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
-use cairndb_crypto::{Key, PrivateKeys, RandomSource, Seeds, database_key_check, make_grant};
+use cairndb_crypto::{
+    Key, PrivateKeys, PublicKeys, RandomSource, Seeds, database_key_check, make_grant,
+};
 use serde_json::Value;
 
 use crate::device_list::{
@@ -219,6 +221,27 @@ impl World {
             }),
         };
         self.sign(self.device(signer), number, &[parent], kind)
+    }
+
+    /// `signer` starts `epoch` with `key` after `parent`, and grants the key to each of `to`.
+    pub(crate) fn rotate(
+        &self,
+        signer: char,
+        epoch: u32,
+        key: &Key,
+        number: u64,
+        parent: &Entry,
+        to: &[&PublicKeys],
+    ) -> (Entry, Vec<Vec<u8>>) {
+        let maker = self.device(signer);
+        let grant = |to| make_grant(&SYNC_ID, epoch, key, to, maker, &self.random).unwrap();
+        let kind = Kind::Rotate(EpochStart {
+            epoch,
+            key_check: database_key_check(key, &SYNC_ID, epoch),
+            identity_grant: grant(self.identity.public_keys()),
+        });
+        let grants = to.iter().map(|keys| grant(keys)).collect();
+        (self.sign(maker, number, &[parent], kind), grants)
     }
 
     /// The identity resets the list after `parent`, keeping A only and cutting `device`'s id

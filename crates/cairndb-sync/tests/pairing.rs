@@ -389,6 +389,7 @@ impl Net {
             report_sequence: kept.report_sequence,
             reports: kept.reports.clone(),
             previous_device: None,
+            excluded: std::collections::BTreeSet::new(),
             snapshots: Vec::new(),
         };
         self.kept = kept;

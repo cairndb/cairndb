@@ -106,12 +106,16 @@ impl EpochKeys {
             .flat_map(|(epoch, keys)| keys.iter().map(move |(_, key)| (*epoch, key)))
     }
 
-    /// The key of the newest epoch held: what a report is sealed under when the device lacks
-    /// the current epoch's key (`spec/sync.md` section 8.1).
+    /// The key of the newest epoch held that an entry of `list` starts which is not void: what
+    /// a report is sealed under when the device lacks the current epoch's key (`spec/sync.md`
+    /// section 8.1).
     #[must_use]
-    pub fn newest(&self) -> Option<(u32, &Key)> {
-        let (epoch, keys) = self.keys.iter().next_back()?;
-        keys.first().map(|(_, key)| (*epoch, key))
+    pub fn newest(&self, list: &DeviceList) -> Option<(u32, &Key)> {
+        self.keys.iter().rev().find_map(|(epoch, keys)| {
+            let checks = list.epoch_key_checks(*epoch);
+            let (_, key) = keys.iter().find(|(held, _)| checks.contains(held))?;
+            Some((*epoch, key))
+        })
     }
 
     /// The key new batches and reports are sealed under: that of the current epoch of `list`

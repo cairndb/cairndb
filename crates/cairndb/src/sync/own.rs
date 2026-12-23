@@ -134,16 +134,7 @@ impl SyncHost {
             },
         ];
         let entries = kept.entries()?;
-        changes.extend(entries.iter().map(|(hash, number, kind, signer, entry)| {
-            SyncChange::Entry {
-                hash: *hash,
-                number: *number,
-                kind: *kind,
-                signer: *signer,
-                entry,
-            }
-        }));
-        changes.extend(kept.grants.iter().map(|grant| SyncChange::Grant(grant)));
+        changes.extend(kept.changes(&entries));
         if let Err(error) = db.write_sync(&changes) {
             // The machine holds the new keys; the file does not: resume from the file.
             self.broken = true;

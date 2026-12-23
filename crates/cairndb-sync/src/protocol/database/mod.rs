@@ -140,6 +140,10 @@ pub struct Stored {
     /// [`Connection::replace_keys`](super::Connection::replace_keys), when `device` became the
     /// new keys, until [`Action::ForgetPreviousKeys`].
     pub previous_device: Option<PrivateKeys>,
+    /// The ids of other devices that the core has a cut-off of, or holds transactions of set
+    /// aside: it is told again of those that have a cut-off no more, which a crash may have kept
+    /// from it.
+    pub excluded: BTreeSet<DeviceId>,
     /// The snapshot headers of the last [`Action::Snapshots`].
     pub snapshots: Vec<KeptHeader>,
 }
@@ -217,17 +221,15 @@ pub struct DatabaseSync {
     keys: EpochKeys,
     /// The SHA-256 of the grants to this device read (opened or refused): `have`.
     grants_seen: BTreeSet<Hash>,
+    /// Those of them for the key of a void epoch entry that nothing waited for, by epoch: read
+    /// again once something does (6.5).
+    grants_aside: BTreeSet<(u32, Hash)>,
     /// The batches held, by device id and number.
     held: BTreeMap<(DeviceId, u64), Link>,
-    /// Batches stored, then let go of to be fetched again (memory ran short, or taken in again
-    /// below a cut-off): the hash stored, and whether another batch at that number was already
-    /// shown. A batch fetched again with another hash is a second batch signed at that number,
-    /// as for one held (6.6).
+    /// Batches stored, then let go of to be fetched again as memory ran short: the hash stored,
+    /// and whether another batch at that number was already shown. A batch fetched again with
+    /// another hash is a second batch signed at that number, as for one held (6.6).
     refetched: BTreeMap<(DeviceId, u64), (Hash, bool)>,
-    /// The batches fetched again that an accepted batch chains back to, by hash: accepted as
-    /// they come, whatever their order, so none is fetched a third time. Forgotten when the
-    /// device list changes, as a cut-off may have moved.
-    accepted_below: BTreeMap<(DeviceId, u64), Hash>,
     /// The fetched vector: stored or kept waiting, every batch up to it.
     fetched: BTreeMap<DeviceId, u64>,
     /// The batch vector: processed, every batch up to it.
@@ -241,6 +243,9 @@ pub struct DatabaseSync {
     /// Device ids with transactions the core held back at the last `Applied`: they wait for
     /// other device ids' batches, which are fetched first.
     stalled: BTreeSet<DeviceId>,
+    /// The device ids with a batch refused since the relay last gave its heads: asked for again
+    /// before that, the relay would give the same one.
+    refused: BTreeSet<DeviceId>,
     /// The transactions of the last `Apply`, by place: (device id, batch number, index).
     handed: Vec<(DeviceId, u64, usize)>,
     /// Whether an `Apply` waits for the caller's `Applied`.
@@ -449,6 +454,7 @@ impl DatabaseSync {
             report_sequence,
             reports,
             previous_device,
+            excluded,
             snapshots,
             state:
                 SyncState {
@@ -512,6 +518,9 @@ impl DatabaseSync {
         // Every cut-off again: a crash may have come between storing an entry and the core
         // carrying out the action it led to.
         let mut out = Vec::new();
+        sync.let_go_of_moved_batches(&mut out);
+        sync.accept_held(&mut out);
+        sync.lift_cutoffs(&excluded, &mut out);
         sync.give_cutoffs(true, &mut out);
         sync.give_late(true, &mut out);
         sync.queued.extend(out);
@@ -600,17 +609,6 @@ impl DatabaseSync {
             .into_iter()
             .map(|(key, link)| (key, (link.hash, false)))
             .collect();
-        // Batches stored as quarantined that an accepted batch after them names were taken in
-        // again before a crash, or were about to be: they are fetched and taken in again.
-        let accepted: Vec<_> = self
-            .held
-            .iter()
-            .filter(|(_, link)| !link.quarantined)
-            .map(|(&(id, number), link)| (id, number, link.previous))
-            .collect();
-        for (id, number, previous) in accepted.into_iter().rev() {
-            self.take_again_below(id, number, previous);
-        }
     }
 
     fn new(
@@ -630,15 +628,16 @@ impl DatabaseSync {
             list,
             keys,
             grants_seen: BTreeSet::new(),
+            grants_aside: BTreeSet::new(),
             held: BTreeMap::new(),
             refetched: BTreeMap::new(),
-            accepted_below: BTreeMap::new(),
             fetched: BTreeMap::new(),
             processed: BTreeMap::new(),
             done: BTreeSet::new(),
             waiting: Vec::new(),
             pending: BTreeMap::new(),
             stalled: BTreeSet::new(),
+            refused: BTreeSet::new(),
             handed: Vec::new(),
             applying: false,
             apply_again: false,
@@ -773,6 +772,7 @@ impl DatabaseSync {
     /// The session opened: ask for the heads, then exchange.
     pub(crate) fn logged_in(&mut self) {
         self.session = Session::Open;
+        self.list_fetched = false;
         self.hold = 0;
         self.heads_due = true;
         self.grants_due = true;
@@ -1003,6 +1003,7 @@ impl DatabaseSync {
     /// without (a push in `interval` or `manual` mode), they only count for the status.
     pub(crate) fn on_heads(&mut self, heads: DatabaseHeads, act: bool) {
         if act {
+            self.refused.clear();
             let own: BTreeSet<&Hash> = self.list.state().heads().iter().collect();
             let theirs: BTreeSet<&Hash> = heads.entry_heads.iter().collect();
             if own != theirs || !self.list.missing_parents().is_empty() {
@@ -1024,6 +1025,7 @@ impl DatabaseSync {
         heads
             .batch_heads
             .iter()
+            .filter(|(id, _)| !self.refused.contains(*id))
             .any(|(id, &n)| n > self.fetched.get(id).copied().unwrap_or(0))
     }
 
@@ -1203,6 +1205,7 @@ impl DatabaseSync {
                     self.list.end_exchange();
                     self.end_report_exchange();
                     self.count_keyless_exchange(now);
+                    self.count_lost_key_exchange();
                     self.end_conflict_waits();
                     self.snapshot_exchange_ended();
                 }
@@ -1409,14 +1412,15 @@ impl DatabaseSync {
         let mut since = self.fetched.clone();
         if let Some(relay) = &self.relay {
             let others_due = relay.batch_heads.iter().any(|(id, &n)| {
-                !self.stalled.contains(id) && n > self.fetched.get(id).copied().unwrap_or(0)
+                !self.stalled.contains(id)
+                    && !self.refused.contains(id)
+                    && n > self.fetched.get(id).copied().unwrap_or(0)
             });
-            if others_due {
-                for id in &self.stalled {
-                    if let Some(&head) = relay.batch_heads.get(id) {
-                        let at = since.entry(*id).or_insert(0);
-                        *at = (*at).max(head);
-                    }
+            let stalled = self.stalled.iter().filter(|_| others_due);
+            for id in self.refused.iter().chain(stalled) {
+                if let Some(&head) = relay.batch_heads.get(id) {
+                    let at = since.entry(*id).or_insert(0);
+                    *at = (*at).max(head);
                 }
             }
         }
@@ -1429,12 +1433,10 @@ impl DatabaseSync {
         Some((body, Requested::Batches))
     }
 
-    /// Whether the list holds an epoch entry whose key this device lacks.
+    /// Whether this device lacks a key it needs: of an epoch entry that is not void, or one
+    /// that something waits to be opened with.
     fn lacks_a_key(&self) -> bool {
-        (1..=self.list.state().highest_epoch()).any(|epoch| {
-            self.keys
-                .lacks_one_of(epoch, &self.list.epoch_key_checks(epoch))
-        })
+        !self.missing_keys().is_empty()
     }
 
     /// The bytes of batches to ask for: what is left of `catchUpMemory`, at most 4 MiB, or less
@@ -1507,6 +1509,7 @@ impl DatabaseSync {
             {
                 State::Waiting
             }
+            Session::Open if self.waits_for_batches() => State::Waiting,
             Session::Open => State::UpToDate,
             Session::Closed => connection,
         };
@@ -1536,11 +1539,14 @@ impl DatabaseSync {
                 }
             })
             .collect();
+        let cutoffs = self.list.state().cutoffs();
         let pending_down = self.relay.as_ref().map_or(0, |relay| {
-            relay
-                .batch_heads
-                .iter()
-                .map(|(id, &n)| n.saturating_sub(self.fetched.get(id).copied().unwrap_or(0)))
+            let heads = relay.batch_heads.iter();
+            // Those above a removed device's cut-off are set aside, if they open at all.
+            let counting =
+                heads.map(|(id, &n)| (id, cutoffs.get(id).map_or(n, |c| n.min(c.number))));
+            counting
+                .map(|(id, n)| n.saturating_sub(self.fetched.get(id).copied().unwrap_or(0)))
                 .sum()
         });
         Status {
@@ -1558,6 +1564,14 @@ impl DatabaseSync {
             snapshot: self.current_snapshot(),
             pending_attachments: PendingAttachments::default(),
         }
+    }
+
+    /// Whether a batch waits here for a key, or a current device's was refused.
+    fn waits_for_batches(&self) -> bool {
+        let current = self.list.state().current_device_ids();
+        let is_current = |id: &DeviceId| current.values().any(|own| own.contains(id));
+        self.waiting.iter().any(|batch| batch.key_of.is_some())
+            || self.refused.iter().any(is_current)
     }
 
     fn waiting_for(&self) -> WaitingFor {
@@ -1580,6 +1594,8 @@ impl DatabaseSync {
     /// After the list changed: notices from its state, batches waiting for an entry or key
     /// tried again by the caller, grants asked for, own transactions sealed if they waited.
     fn after_list_change(&mut self) {
+        // A batch refused may be good by the list as it is now.
+        self.batches_due |= !std::mem::take(&mut self.refused).is_empty();
         let state = self.list.state();
         let (needs_reset, reset_advised) = (state.needs_reset(), state.reset_advised());
         let epoch = state.epoch();
@@ -1592,8 +1608,8 @@ impl DatabaseSync {
             self.notice(Notice::ResetAdvised);
         }
         self.grants_due = true;
-        self.accepted_below.clear();
         let mut out = Vec::new();
+        self.accept_held(&mut out);
         if self.pending.is_empty() {
             self.give_cutoffs(false, &mut out);
             self.give_late(false, &mut out);
@@ -1603,6 +1619,22 @@ impl DatabaseSync {
         }
         self.retry_waiting_reports(&mut out);
         self.queued.extend(out);
+    }
+
+    /// Tells the core of the ids of `excluded` that have no cut-off in the list. Not of this
+    /// device's own: a write set aside there may never have been sent, and taken back, the
+    /// others would wait for it.
+    pub(super) fn lift_cutoffs(&self, excluded: &BTreeSet<DeviceId>, out: &mut Vec<Action>) {
+        let cutoffs = self.list.state().cutoffs();
+        let lifted = excluded.iter().filter(|id| {
+            let own = self.own_ids.contains(id) || self.chains.contains_key(*id);
+            !own && !cutoffs.contains_key(*id)
+        });
+        out.extend(lifted.map(|id| Action::Cutoff {
+            sync_id: self.sync_id,
+            device_id: *id,
+            last_write: None,
+        }));
     }
 
     /// Gives the caller the cut-offs of other devices' ids whose cut-off or last write accepted

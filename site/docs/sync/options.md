@@ -58,7 +58,7 @@ Give them to `sync()`. An option outside its values makes the sync calls fail wi
 
 | Field | What it holds |
 |---|---|
-| `state` | `off`, `joining`, `connecting`, `syncing`, `upToDate`, `waiting` (before trying again, or for a key from another device before it can send) or `stopped` |
+| `state` | `off`, `joining`, `connecting`, `syncing`, `upToDate`, `waiting` (before trying again, for a key from another device before it can send, or for one that opens another device's changes) or `stopped` |
 | `pendingUp` | Transactions of this device the relay has not stored yet |
 | `pendingEntries` | Changes to the device list that this device sends and the relay has not stored yet |
 | `pendingDown` | Batches (groups of transactions) on the relay this device has not taken in yet |

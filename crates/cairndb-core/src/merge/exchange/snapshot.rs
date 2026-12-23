@@ -382,6 +382,37 @@ impl Database {
         input: &mut dyn Read,
         options: &SnapshotLoad,
     ) -> Result<SnapshotReport> {
+        self.load_snapshot_and(input, options, |_, _| Ok(()))
+    }
+
+    /// As [`Database::load_snapshot`], and keeps sync's state in the same SQLite transaction:
+    /// the bytes `state` gives for the content's frontier. So a crash leaves both or neither.
+    ///
+    /// **Unstable**, as [`Database::apply`] is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::load_snapshot`].
+    #[cfg(feature = "sync")]
+    pub fn load_snapshot_keeping(
+        &mut self,
+        input: &mut dyn Read,
+        options: &SnapshotLoad,
+        state: impl FnOnce(BTreeMap<DeviceId, u64>) -> Vec<u8>,
+    ) -> Result<SnapshotReport> {
+        self.load_snapshot_and(input, options, |db, frontier| {
+            let state = state(frontier.clone());
+            set_meta(&db.conn, crate::database::SyncMeta::State.name(), state)
+        })
+    }
+
+    #[cfg(feature = "raw-entries")]
+    fn load_snapshot_and(
+        &mut self,
+        input: &mut dyn Read,
+        options: &SnapshotLoad,
+        keep: impl FnOnce(&Self, &BTreeMap<DeviceId, u64>) -> Result<()>,
+    ) -> Result<SnapshotReport> {
         if self.durability == Durability::Normal {
             return err(
                 ErrorKind::InvalidValue,
@@ -415,8 +446,14 @@ impl Database {
         };
         // Every live query may change: they are told so once, and no list of the records taken
         // in is kept.
-        let loaded = self.in_received_transaction(Partly::Undone, |db, _| {
-            db.load_in_transaction(input, &header, options, &plan)
+        let loaded = self.in_received_transaction(Partly::Undone, |db, touched| {
+            let loaded = db.load_in_transaction(input, &header, options, &plan)?;
+            if options.restart {
+                // What waited in the quarantine for one of the content's transactions.
+                db.take_back_waiting(touched)?;
+            }
+            keep(db, &header.frontier)?;
+            Ok(loaded)
         });
         #[cfg(feature = "sync")]
         if loaded.is_err() && !matches!(self.back_out_take(&plan.moved), Ok(true)) {
@@ -460,7 +497,11 @@ impl Database {
                  while compaction is off",
             )
         };
-        let rules = Rules::read(&self.conn, Replaces::Nothing, &std::cell::Cell::new(false))?;
+        let mut rules = Rules::read(&self.conn, Replaces::Nothing, &std::cell::Cell::new(false))?;
+        // The cut-offs sync gave are of the batches it held, and none that the content covers
+        // may be among them: the content goes in whole, and sync then gives them again.
+        rules.cutoffs.clear();
+        rules.frontiers.clear();
         let mut walls = WallCache::default();
         let mut report = SnapshotReport::default();
         while report.transactions < header.transactions {

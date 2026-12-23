@@ -109,15 +109,23 @@ pub enum Event<'a> {
         snapshot_id: SnapshotId,
     },
     /// The caller downloaded, opened and took in the content of the snapshot
-    /// [`Action::LoadSnapshot`] named, as the database's starting log (8.4, "Using one"). Keep
-    /// the id and the vector in [`SyncState::started_from`](super::SyncState::started_from).
+    /// [`Action::LoadSnapshot`] named, as the database's starting log (8.4, "Using one"). It
+    /// kept the id and the frontier in
+    /// [`SyncState::started_from`](super::SyncState::started_from), in one transaction with the
+    /// content.
     SnapshotLoaded {
         /// The database.
         sync_id: SyncId,
         /// The snapshot's id.
         snapshot_id: SnapshotId,
-        /// The core's version vector after taking the content in.
+        /// The content's frontier: the last write number of each device id it covers.
+        frontier: BTreeMap<DeviceId, u64>,
+        /// The core's version vector after taking the content in: above the frontier where it
+        /// held more.
         version_vector: BTreeMap<DeviceId, u64>,
+        /// Whether the database started again from the content: because the action said so, or
+        /// because it held transactions, which it then must.
+        restarted: bool,
     },
     /// The caller could not download, open or take in the snapshot [`Action::LoadSnapshot`]
     /// named: the machine asks the relay again later.
@@ -241,10 +249,10 @@ pub enum Action {
         /// The grant.
         grant: Vec<u8>,
     },
-    /// Keep this received batch and its link, by its device id and number. The same batch may
+    /// Keep the link of this received batch, by its device id and number. The same batch may
     /// come again: after memory ran short before the core took it in, it is fetched and stored
-    /// again. Write it as an upsert (`spec/storage.md` section 15.1): the later action's link
-    /// replaces the row.
+    /// again, and a change of its cut-off may accept one that was quarantined. Write it as an
+    /// upsert (`spec/storage.md` section 15.1): the later action's link replaces the row.
     StoreBatch {
         /// The database.
         sync_id: SyncId,
@@ -252,8 +260,6 @@ pub enum Action {
         device_id: DeviceId,
         /// Its number.
         number: u64,
-        /// The sealed batch.
-        object: Vec<u8>,
         /// What the batches next to it are checked against.
         link: Link,
     },
@@ -474,7 +480,8 @@ pub enum Action {
         /// compacted`): the `compaction` option. While it is off, such a content is refused.
         compacted: bool,
         /// Whether this device holds a log and starts again from the content
-        /// (`SnapshotLoad::restart`), keeping its own writes above the frontier: it is not
+        /// (`SnapshotLoad::restart`; so it does whenever it holds transactions, whatever this
+        /// says), keeping its own writes above the frontier: it is not
         /// joining.
         /// After [`Event::SnapshotLoaded`], hand the machine those writes again: what it was
         /// handed and had not sealed is dropped, since they were made again on top.

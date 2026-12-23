@@ -19,7 +19,7 @@ impl SyncHost {
     ///
     /// `storage` when the database or the random source fails.
     pub fn start(&mut self, db: &mut Database, now: u64) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         self.started = true;
         #[cfg(feature = "attachments")]
         self.transfers.try_again();
@@ -37,7 +37,7 @@ impl SyncHost {
         // Even a broken host stops downloading: reads say `offline` from now on.
         #[cfg(feature = "attachments")]
         cairndb_core::attachments::set_reachable(db, None);
-        self.usable()?;
+        let now = self.begin(now)?;
         self.started = false;
         #[cfg(feature = "attachments")]
         self.transfers.forget_requests();
@@ -50,7 +50,7 @@ impl SyncHost {
     ///
     /// As [`SyncHost::start`].
     pub fn connected(&mut self, db: &mut Database, now: u64) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         self.handle(db, Event::Connected, now)?;
         self.after(db, now)
     }
@@ -61,7 +61,7 @@ impl SyncHost {
     ///
     /// As [`SyncHost::start`].
     pub fn closed(&mut self, db: &mut Database, now: u64) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         self.handle(db, Event::Closed, now)?;
         self.after(db, now)
     }
@@ -72,7 +72,7 @@ impl SyncHost {
     ///
     /// As [`SyncHost::start`].
     pub fn received(&mut self, db: &mut Database, message: &[u8], now: u64) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         self.handle(db, Event::Received(message), now)?;
         self.after(db, now)
     }
@@ -83,7 +83,7 @@ impl SyncHost {
     ///
     /// As [`SyncHost::start`].
     pub fn tick(&mut self, db: &mut Database, now: u64) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         let handled = self.handle(db, Event::Timer, now);
         #[cfg(feature = "attachments")]
         if handled.is_err() {
@@ -99,7 +99,7 @@ impl SyncHost {
     ///
     /// As [`SyncHost::start`].
     pub fn local_writes(&mut self, db: &mut Database, now: u64) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         self.check_owned(db, now)?;
         self.hand_own(db, now)?;
         // The status counts an attachment just put, and its upload starts, at once.
@@ -114,7 +114,7 @@ impl SyncHost {
     ///
     /// As [`SyncHost::start`].
     pub fn flush(&mut self, db: &mut Database, now: u64) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         let Some(sync_id) = self.sync_id else {
             return Ok(());
         };
@@ -127,7 +127,7 @@ impl SyncHost {
     ///
     /// As [`SyncHost::start`].
     pub fn sync_now(&mut self, db: &mut Database, now: u64) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         #[cfg(feature = "attachments")]
         self.transfers.try_again();
         self.handle(db, Event::SyncNow, now)?;
@@ -146,7 +146,7 @@ impl SyncHost {
     /// As [`SyncHost::start`].
     #[cfg(feature = "attachments")]
     pub fn transfer(&mut self, db: &mut Database, now: u64) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         self.next_transfer(db, now)
     }
 
@@ -162,7 +162,7 @@ impl SyncHost {
         answer: BlobAnswer,
         now: u64,
     ) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         let answered = self.answered(db, id, answer, now);
         if answered.is_err() && self.broken {
             return answered;
@@ -195,7 +195,7 @@ impl SyncHost {
         kind: CodeKind,
         now: u64,
     ) -> Result<(PairingId, PairingCode)> {
-        self.usable()?;
+        let now = self.begin(now)?;
         let sync_id = self
             .sync_id
             .ok_or_else(|| invalid("the database does not sync"))?;
@@ -219,7 +219,7 @@ impl SyncHost {
         code: CodeInput<'_>,
         now: u64,
     ) -> Result<(PairingId, Fingerprint)> {
-        self.usable()?;
+        let now = self.begin(now)?;
         if self.sync_id.is_some() {
             return Err(invalid("the database already syncs"));
         }
@@ -252,7 +252,7 @@ impl SyncHost {
         pairing: PairingId,
         now: u64,
     ) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         let result = self.machine.confirm_pairing(pairing, now, &OsRandom);
         self.finish_step(db, result, now)
     }
@@ -282,7 +282,7 @@ impl SyncHost {
     ///
     /// As [`SyncHost::start`].
     pub fn clear_notices(&mut self, db: &mut Database, now: u64) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         #[cfg(feature = "attachments")]
         self.transfers.clear_notices();
         let Some(sync_id) = self.sync_id else {
@@ -302,7 +302,7 @@ impl SyncHost {
         devices: &[Fingerprint],
         now: u64,
     ) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         let sync_id = self
             .sync_id
             .ok_or_else(|| invalid("the database does not sync"))?;
@@ -318,7 +318,7 @@ impl SyncHost {
     ///
     /// As [`SyncHost::remove_devices`].
     pub fn leave(&mut self, db: &mut Database, now: u64) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         let sync_id = self
             .sync_id
             .ok_or_else(|| invalid("the database does not sync"))?;
@@ -350,7 +350,7 @@ impl SyncHost {
         keep: &[Fingerprint],
         now: u64,
     ) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         let sync_id = self
             .sync_id
             .ok_or_else(|| invalid("the database does not sync"))?;
@@ -364,7 +364,7 @@ impl SyncHost {
     ///
     /// As [`SyncHost::reset`].
     pub fn send_reset(&mut self, db: &mut Database, identity: PrivateKeys, now: u64) -> Result<()> {
-        self.usable()?;
+        let now = self.begin(now)?;
         let sync_id = self
             .sync_id
             .ok_or_else(|| invalid("the database does not sync"))?;

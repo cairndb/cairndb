@@ -409,6 +409,11 @@ pub(crate) fn local_edit(
     changes: &[crate::write::Change],
     dev: i64,
 ) -> Result<bool> {
+    // A write made while what this device saw of an id is capped (`spec/storage.md` section 4.5)
+    // may not have seen every write held here, so it need not replace them.
+    if !db.saw_caps()?.is_empty() {
+        return Ok(false);
+    }
     let changes = changes.iter().map(|c| (c.field, c.op, c.value.as_slice()));
     let done = edit(db, view, key, write_kind, changes, dev, "a local edit")?;
     #[cfg(test)]

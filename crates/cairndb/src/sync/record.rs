@@ -110,6 +110,7 @@ pub(super) fn resume(db: &Database, store: &dyn KeyStore) -> Result<Option<Resum
         report_sequence,
         reports: record.reports.clone(),
         previous_device,
+        excluded: others_excluded(db, &own)?,
         snapshots: record
             .snapshots
             .iter()
@@ -124,6 +125,13 @@ pub(super) fn resume(db: &Database, store: &dyn KeyStore) -> Result<Option<Resum
         origin,
         chains,
     }))
+}
+
+/// The ids the core excludes writes of, without this device's `own` ([`Stored::excluded`]).
+fn others_excluded(db: &Database, own: &[DeviceId]) -> Result<BTreeSet<DeviceId>> {
+    let mut excluded = db.excluded_ids()?;
+    excluded.retain(|id| !own.contains(id));
+    Ok(excluded)
 }
 
 /// This device's own ids that its keys own: those the device list binds to its keys (or its

@@ -49,7 +49,7 @@ pub enum SyncMeta {
 }
 
 impl SyncMeta {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::SyncId => "syncId",
             Self::Identity => "identity",

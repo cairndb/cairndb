@@ -874,6 +874,7 @@ fn stored(device: &Device) -> Stored {
         report_sequence: record.report_sequence,
         reports: record.reports.values().cloned().collect(),
         previous_device: record.previous.as_ref().map(|bytes| keys(&seeds_of(bytes))),
+        excluded: std::collections::BTreeSet::new(),
         snapshots: Vec::new(),
     }
 }

@@ -13,8 +13,8 @@ use cairndb_crypto::{GrantHeader, open_grant};
 use sha2::{Digest, Sha256};
 
 use super::DatabaseSync;
-use crate::batch::{Header, Received, Waiting, open, span, span_and_saw, take_in};
-use crate::device_list::{DeviceId, Entry, Hash, Kind};
+use crate::batch::{Header, Link, Received, Waiting, open, span, span_and_saw, take_in};
+use crate::device_list::{Cutoff, DeviceId, Entry, Hash, Kind};
 use crate::error::Error;
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, QuarantineReason};
@@ -32,8 +32,10 @@ const MAX_WAITING_PER_SLOT: usize = 2;
 #[derive(Debug)]
 pub(super) struct WaitingBatch {
     object: Vec<u8>,
-    device_id: DeviceId,
+    pub(super) device_id: DeviceId,
     number: u64,
+    /// The epoch whose key it waits for; `None` while it waits for an entry.
+    pub(super) key_of: Option<u32>,
     /// When it was fetched.
     since: u64,
 }
@@ -173,6 +175,7 @@ impl DatabaseSync {
     pub(super) fn take_grants(&mut self, grants: &[Vec<u8>], trusted: bool, out: &mut Vec<Action>) {
         let mut opened = false;
         let mut answers = BTreeMap::new();
+        let waited_for = self.epochs_waited_for();
         for grant in grants {
             let hash: Hash = Sha256::digest(grant).into();
             if self.grants_seen.contains(&hash) {
@@ -184,7 +187,15 @@ impl DatabaseSync {
             if header.sync_id != self.sync_id || header.recipient != self.fingerprint {
                 continue;
             }
-            let checks = self.list.epoch_key_checks(header.epoch);
+            // The key of a void entry too: a device that did not know so sealed under it (6.5).
+            // Only while something waits to be opened with it, as a removed device can sign any
+            // number of void entries, and each key is kept.
+            let opens = trusted || waited_for.contains(&header.epoch);
+            let checks = if opens {
+                self.list.opening_key_checks(header.epoch)
+            } else {
+                self.list.epoch_key_checks(header.epoch)
+            };
             let missing = self.keys.lacks_one_of(header.epoch, &checks);
             let allowed = if trusted {
                 // Read before, when it passed step 4: a device removed since still made
@@ -217,13 +228,25 @@ impl DatabaseSync {
             }
             if self.grants_seen.len() < MAX_GRANTS_SEEN {
                 self.grants_seen.insert(hash);
+                let all = self.list.opening_key_checks(header.epoch).len();
+                if !opens && all > checks.len() {
+                    self.grants_aside.insert((header.epoch, hash));
+                }
             }
         }
         if opened {
-            self.snapshot_key_came();
-            self.retry_waiting(out);
-            self.retry_waiting_reports(out);
+            self.key_came(out);
         }
+    }
+
+    /// A key came: what waited for one is tried again.
+    pub(super) fn key_came(&mut self, out: &mut Vec<Action>) {
+        // A batch refused for want of this key is asked for again.
+        self.batches_due |= !self.refused.is_empty();
+        self.refused.clear();
+        self.snapshot_key_came();
+        self.retry_waiting(out);
+        self.retry_waiting_reports(out);
     }
 
     /// The relay's `batches`: each taken in with every check of `spec/encryption.md` 9.4. A
@@ -264,6 +287,7 @@ impl DatabaseSync {
             match self.take(object, &header, out) {
                 Taking::Kept => self.advance_fetched(device_id, number),
                 Taking::Refused => {
+                    self.refused.insert(device_id);
                     dropped.insert(device_id);
                 }
                 Taking::Waits(mut batch) => {
@@ -290,42 +314,36 @@ impl DatabaseSync {
     fn take(&mut self, object: Vec<u8>, header: &Header, out: &mut Vec<Action>) -> Taking {
         let (device_id, number) = (header.device_id, header.number);
         match take_in(&object, &self.keys, &self.list, &self.held) {
-            Ok(Received::Ready(mut taken)) => {
-                if self.accepted_below.remove(&(device_id, number)) == Some(taken.link.hash) {
-                    taken.quarantined = false;
-                    taken.link.quarantined = false;
-                }
+            Ok(Received::Ready(taken)) => {
                 if !self.follows_start(device_id, number, &taken.link) {
                     return Taking::Refused;
                 }
-                if let Some((hash, shown)) = self.refetched.get_mut(&(device_id, number)) {
-                    if *hash != taken.link.hash {
-                        // Not the batch stored before: a second one signed at that number.
-                        if !*shown {
-                            *shown = true;
-                            out.push(Action::StoreProof {
-                                sync_id: self.sync_id,
-                                device_id,
-                                number,
-                                object,
-                            });
-                            self.notice(Notice::Equivocation { device_id, number });
-                        }
-                        return Taking::Refused;
+                if let Some((hash, shown)) = self.refetched.get_mut(&(device_id, number))
+                    && *hash != taken.link.hash
+                {
+                    // Not the batch stored before: a second one signed at that number.
+                    if !*shown {
+                        *shown = true;
+                        out.push(Action::StoreProof {
+                            sync_id: self.sync_id,
+                            device_id,
+                            number,
+                            object,
+                        });
+                        self.notice(Notice::Equivocation { device_id, number });
                     }
-                    self.refetched.remove(&(device_id, number));
+                    return Taking::Refused;
                 }
                 self.reports.wanted = true;
                 let size = (taken.batch.transactions().len(), object.len());
                 self.snapshot_sizes(device_id, number, size.0, size.1);
                 self.held.insert((device_id, number), taken.link);
-                out.push(Action::StoreBatch {
+                let store = Action::StoreBatch {
                     sync_id: self.sync_id,
                     device_id,
                     number,
-                    object,
                     link: taken.link,
-                });
+                };
                 let transactions = taken.batch.into_transactions();
                 if taken.quarantined {
                     self.notice(Notice::Quarantined {
@@ -337,8 +355,11 @@ impl DatabaseSync {
                         transactions,
                         reason: QuarantineReason::Removed,
                     });
+                    // After what it holds: a batch kept as quarantined is never fetched again.
+                    out.push(store);
                     self.mark_done(device_id, number);
                 } else {
+                    out.push(store);
                     let transactions = transactions
                         .into_iter()
                         .filter_map(|bytes| {
@@ -353,22 +374,12 @@ impl DatabaseSync {
                         .collect();
                     self.pending
                         .insert((device_id, number), Pending { transactions });
-                    self.take_again_below(device_id, number, taken.link.previous);
+                    self.accept_below(device_id, number, taken.link.previous, out);
                 }
                 Taking::Kept
             }
-            Ok(Received::Waiting(why)) => {
-                match why {
-                    Waiting::Key { .. } => self.grants_due = true,
-                    Waiting::Device { .. } => self.entries_due = true,
-                }
-                Taking::Waits(WaitingBatch {
-                    object,
-                    device_id,
-                    number,
-                    since: 0,
-                })
-            }
+            Ok(Received::Waiting(why)) => self.keep_waiting(object, device_id, number, &why),
+            Err(Error::Tampered) if self.is_above_cutoff(device_id, number) => Taking::Refused,
             Err(error) => {
                 self.notice(if error == Error::BrokenChain {
                     // Both are signed by the device id's keys: kept as proof (6.6).
@@ -391,15 +402,75 @@ impl DatabaseSync {
         }
     }
 
-    /// Batch `number` of a removed device's id was accepted and names `previous`: the held
-    /// batches below it that were quarantined only because the batch after them was not held yet
-    /// (9.4 step 7) are accepted now. They leave the batches held and are fetched again, to be
-    /// taken in as received transactions (6.6); the batch vector goes back below them.
-    pub(super) fn take_again_below(&mut self, device_id: DeviceId, number: u64, previous: Hash) {
-        if !self.list.state().cutoffs().contains_key(&device_id) {
-            return;
+    /// A batch that no key held opens, or whose device no entry held adds: what it waits for is
+    /// asked for.
+    fn keep_waiting(
+        &mut self,
+        object: Vec<u8>,
+        device_id: DeviceId,
+        number: u64,
+        why: &Waiting,
+    ) -> Taking {
+        let key_of = match *why {
+            Waiting::Key { epoch } => {
+                let checks = self.list.epoch_key_checks(epoch);
+                // Above a cut-off nothing counts: such a batch asks for no void key.
+                if self.is_above_cutoff(device_id, number)
+                    && !self.keys.lacks_one_of(epoch, &checks)
+                {
+                    return Taking::Refused;
+                }
+                self.want_grants_of(epoch);
+                Some(epoch)
+            }
+            Waiting::Device { .. } => {
+                self.entries_due = true;
+                None
+            }
+        };
+        Taking::Waits(WaitingBatch {
+            object,
+            device_id,
+            number,
+            key_of,
+            since: 0,
+        })
+    }
+
+    /// Something waits for a key of `epoch`: the grants are asked for, those set aside as no
+    /// one needed them included.
+    pub(super) fn want_grants_of(&mut self, epoch: u32) {
+        self.grants_due = true;
+        let of_epoch: Vec<(u32, Hash)> = self
+            .grants_aside
+            .range((epoch, [0; 32])..=(epoch, [0xff; 32]))
+            .copied()
+            .collect();
+        for aside in of_epoch {
+            self.grants_aside.remove(&aside);
+            self.grants_seen.remove(&aside.1);
         }
-        let mut lowest = None;
+    }
+
+    /// Whether the batch is above a removed device's cut-off, where nothing counts. One that no
+    /// key opens there is, as a rule, sealed under the key of an epoch the device began itself,
+    /// which its removal made void: no fault to tell the app of.
+    fn is_above_cutoff(&self, device_id: DeviceId, number: u64) -> bool {
+        let cutoffs = self.list.state().cutoffs();
+        cutoffs.get(&device_id).is_some_and(|c| number > c.number)
+    }
+
+    /// Batch `number` of `device_id` was accepted and names `previous`: the held batches it
+    /// chains back to, quarantined because the one after them was not accepted then (9.4 step
+    /// 7), are accepted now. Their transactions are in the core's quarantine, which takes them
+    /// back when it hears of the last write accepted ([`DatabaseSync::give_cutoffs`]).
+    fn accept_below(
+        &mut self,
+        device_id: DeviceId,
+        number: u64,
+        previous: Hash,
+        out: &mut Vec<Action>,
+    ) {
         let mut named = previous;
         let mut below = number;
         while below > 1 {
@@ -407,23 +478,63 @@ impl DatabaseSync {
             match self.held.get(&(device_id, below)) {
                 Some(link) if link.quarantined && link.hash == named => {
                     named = link.previous;
-                    self.refetched
-                        .insert((device_id, below), (link.hash, false));
-                    self.accepted_below.insert((device_id, below), link.hash);
-                    self.held.remove(&(device_id, below));
-                    self.done.remove(&(device_id, below));
-                    lowest = Some(below);
+                    self.accept(device_id, below, out);
                 }
                 _ => break,
             }
         }
-        let Some(lowest) = lowest else {
-            return;
-        };
-        let processed = self.processed.entry(device_id).or_insert(0);
-        *processed = (*processed).min(lowest - 1);
-        self.lower_fetched(device_id, lowest);
-        self.batches_due = true;
+    }
+
+    /// The held batch is quarantined for a cut-off no more: in memory, and with the caller.
+    fn accept(&mut self, device_id: DeviceId, number: u64, out: &mut Vec<Action>) {
+        if let Some(link) = self.held.get_mut(&(device_id, number)) {
+            link.quarantined = false;
+            out.push(Action::StoreBatch {
+                sync_id: self.sync_id,
+                device_id,
+                number,
+                link: *link,
+            });
+        }
+    }
+
+    /// Accepts the batches held as quarantined that no cut-off excludes now: every one of an
+    /// id without a cut-off (a reset kept its device), those the snapshot this device started
+    /// from covers, and those at or below a cut-off that its batch, or an accepted one, chains
+    /// back to (6.6).
+    pub(super) fn accept_held(&mut self, out: &mut Vec<Action>) {
+        let quarantined: BTreeSet<DeviceId> = self
+            .held
+            .iter()
+            .filter(|(_, link)| link.quarantined)
+            .map(|(&(id, _), _)| id)
+            .collect();
+        for id in quarantined {
+            let cutoff = self.list.state().cutoffs().get(&id).cloned();
+            let started = self.started_batch(id).map_or(0, |(number, _)| number);
+            let links: Vec<(u64, Link)> = self
+                .held
+                .range((id, 0)..=(id, u64::MAX))
+                .rev()
+                .map(|(&(_, number), link)| (number, *link))
+                .collect();
+            for (number, link) in links {
+                let is_named = |cutoff: &Cutoff| {
+                    cutoff.number == number
+                        && !cutoff.is_disputed()
+                        && cutoff.hashes.first() == Some(&link.hash)
+                };
+                if link.quarantined && (number <= started || cutoff.as_ref().is_none_or(is_named)) {
+                    self.accept(id, number, out);
+                }
+                let accepted = |link: &Link| !link.quarantined;
+                if cutoff.as_ref().is_some_and(|c| number <= c.number)
+                    && self.held.get(&(id, number)).is_some_and(accepted)
+                {
+                    self.accept_below(id, number, link.previous, out);
+                }
+            }
+        }
     }
 
     /// Tries the waiting batches again, after an entry or a key arrived.
@@ -759,12 +870,15 @@ impl DatabaseSync {
     }
 
     /// Ends joining once every batch up to the partner's batch vector is processed and the list
-    /// holds the entry that adds this device (7.3, 9.1 step 3).
+    /// holds the entry that adds this device (7.3, 9.1 step 3). Of a removed device's, those up
+    /// to its cut-off: one above it may never open here.
     pub(super) fn end_joining_when_caught_up(&mut self) {
+        let cutoffs = self.list.state().cutoffs();
+        let counting = |id: &DeviceId, n: u64| cutoffs.get(id).map_or(n, |c| n.min(c.number));
         if let Some(target) = &self.target
             && target
                 .iter()
-                .all(|(id, &n)| self.processed.get(id).copied().unwrap_or(0) >= n)
+                .all(|(id, &n)| self.processed.get(id).copied().unwrap_or(0) >= counting(id, n))
             && self.holds_own_add()
         {
             self.target = None;
@@ -854,7 +968,7 @@ impl DatabaseSync {
             } else if let Some(batch) = stalled.or(any) {
                 self.pending.remove(&batch);
                 if let Some(link) = self.held.remove(&batch) {
-                    self.refetched.insert(batch, (link.hash, false));
+                    self.refetched.entry(batch).or_insert((link.hash, false));
                 }
                 batch
             } else {
@@ -881,7 +995,8 @@ mod tests {
 
     use cairndb_crypto::{PrivateKeys, Seeds};
 
-    use super::{Pending, PendingTransaction};
+    use super::{Header, Pending, PendingTransaction};
+    use crate::batch::{HEADER_LENGTH, MAX_SEALED_BATCH_BYTES};
     use crate::protocol::database::{DatabaseSync, Joining};
     use crate::protocol::message::{Body, DatabaseHeads};
     use crate::protocol::options::{MIN_CATCH_UP_MEMORY, SyncOptions};
@@ -890,10 +1005,7 @@ mod tests {
     const STALLED: [u8; 16] = [0xa1; 16];
     const OTHER: [u8; 16] = [0xb2; 16];
 
-    /// The memory is full of one device id's batches, whose transactions the core held back:
-    /// the fetch drops the highest of them and asks for the other device id's batches first.
-    #[test]
-    fn held_back_batches_give_way_to_the_ones_they_wait_for() {
+    fn sync() -> DatabaseSync {
         let random = Counter::new();
         let seeds = Seeds::generate(&random).unwrap();
         let options = SyncOptions {
@@ -910,6 +1022,14 @@ mod tests {
         };
         let mut sync = DatabaseSync::join(joining);
         sync.use_options(options);
+        sync
+    }
+
+    /// The memory is full of one device id's batches, whose transactions the core held back:
+    /// the fetch drops the highest of them and asks for the other device id's batches first.
+    #[test]
+    fn held_back_batches_give_way_to_the_ones_they_wait_for() {
+        let mut sync = sync();
         for number in 1..=4 {
             let transaction = PendingTransaction {
                 bytes: vec![0; MIN_CATCH_UP_MEMORY / 4],
@@ -948,5 +1068,41 @@ mod tests {
         );
         assert!(sync.pending.contains_key(&(STALLED, 1)));
         assert_eq!(sync.fetched[&STALLED], 3, "and fetched again later");
+    }
+
+    /// A batch refused is not asked for again until the relay gives its heads again, however
+    /// often the core takes in what waits: the relay would give the same one each time.
+    #[test]
+    fn a_batch_refused_is_not_fetched_again_at_once() {
+        let mut sync = sync();
+        let heads = DatabaseHeads {
+            sync_id: [9; 16],
+            batch_heads: BTreeMap::from([(OTHER, 3)]),
+            entry_heads: Vec::new(),
+            reports: 0,
+            snapshot: None,
+        };
+        sync.on_heads(heads.clone(), true);
+        assert!(sync.batches_due);
+        // Too long.
+        let mut bad = vec![0; MAX_SEALED_BATCH_BYTES + 1];
+        let header = Header {
+            suite: 1,
+            sync_id: [9; 16],
+            device_id: OTHER,
+            number: 1,
+            epoch: 1,
+        };
+        bad[..HEADER_LENGTH].copy_from_slice(&header.to_bytes());
+        for _ in 0..2 {
+            sync.fetch_batches().expect("a fetchBatches");
+            sync.on_batches(vec![bad.clone()], false, 0, &mut Vec::new());
+            assert!(sync.refused.contains(&OTHER));
+            sync.applying = true;
+            sync.applied(BTreeMap::new(), &[], &mut Vec::new());
+            assert!(!sync.batches_due, "not at once");
+            sync.on_heads(heads.clone(), true);
+            assert!(sync.batches_due, "with the next heads");
+        }
     }
 }

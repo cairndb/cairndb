@@ -186,11 +186,24 @@ impl DeviceList {
     /// waits for its grant.
     #[must_use]
     pub fn epoch_key_checks(&self, epoch: u32) -> Vec<[u8; 32]> {
+        self.key_checks(epoch, false)
+    }
+
+    /// As [`DeviceList::epoch_key_checks`], with those of the void entries: a device that did
+    /// not know yet that an entry is void sealed under its key, so the key serves to open what
+    /// it sealed, and to be granted, never to seal (6.5).
+    #[must_use]
+    pub fn opening_key_checks(&self, epoch: u32) -> Vec<[u8; 32]> {
+        self.key_checks(epoch, true)
+    }
+
+    fn key_checks(&self, epoch: u32, with_void: bool) -> Vec<[u8; 32]> {
         let void = self.state().void();
         let mut checks: Vec<[u8; 32]> = self
             .entries
             .iter()
-            .filter(|(hash, entry)| entry.body().epoch() == Some(epoch) && !void.contains(*hash))
+            .filter(|(_, entry)| entry.body().epoch() == Some(epoch))
+            .filter(|(hash, _)| with_void || !void.contains(*hash))
             .filter_map(|(_, entry)| entry.body().key_check_and_grant().map(|(check, _)| *check))
             .collect();
         checks.sort_unstable();

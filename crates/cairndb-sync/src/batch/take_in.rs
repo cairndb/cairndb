@@ -24,7 +24,7 @@ pub trait Devices {
     /// The cut-off of `device_id` if its device is removed (`spec/sync.md` 6.4 step 8).
     fn cutoff(&self, device_id: &DeviceId) -> Option<&Cutoff>;
 
-    /// The key check values of the entries that start `epoch`: a batch that no held key opens
+    /// The key check values of the entries that start `epoch`, void or not: a batch that no held key opens
     /// waits while one of them names a key not held (encryption.md 9.4 step 2).
     fn epoch_key_checks(&self, epoch: u32) -> Vec<[u8; 32]>;
 }
@@ -49,7 +49,7 @@ impl Devices for DeviceList {
     }
 
     fn epoch_key_checks(&self, epoch: u32) -> Vec<[u8; 32]> {
-        DeviceList::epoch_key_checks(self, epoch)
+        self.opening_key_checks(epoch)
     }
 }
 
@@ -66,9 +66,9 @@ pub struct Link {
     /// The last write number of its last transaction.
     pub last_write: u64,
     /// Whether its transactions were quarantined for its removed device's cut-off (9.4 step 7).
-    /// It holds for the cut-offs of the list it was taken in with: when the device list's
-    /// cut-off for this device id appears or changes, the caller takes the held batches of the
-    /// id in again, from the cut-off's number down, before it takes in any other batch of it.
+    /// When the cut-off for this device id changes or goes, the caller sets it to `false` for
+    /// the held batches the new one accepts, and keeps the link again: the batches themselves
+    /// are not taken in again.
     pub quarantined: bool,
 }
 

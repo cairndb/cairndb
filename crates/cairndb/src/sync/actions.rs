@@ -24,11 +24,14 @@ use super::record::{keep_state, storage};
 use super::transport::{Blob, BlobAnswer, BlobRequest};
 
 /// The device list rows a step gives to keep, gathered to keep them with the step's other
-/// changes in one SQLite transaction: its entries, its grants, and its last outbox.
+/// changes in one SQLite transaction: its entries, its grants, the entries it forgets and its
+/// last outbox. So an entry of this device's own is never in the list and not in the outbox,
+/// where nothing would send it.
 #[derive(Default)]
 pub(super) struct Kept {
     entries: Vec<Vec<u8>>,
-    pub grants: Vec<Vec<u8>>,
+    grants: Vec<Vec<u8>>,
+    forgotten: Vec<Hash>,
     pub outbox: Option<Outbox>,
 }
 
@@ -44,6 +47,7 @@ impl Kept {
         match action {
             Action::StoreEntry { entry, .. } => self.entries.push(entry),
             Action::StoreGrant { grant, .. } => self.grants.push(grant),
+            Action::ForgetEntries { hashes, .. } => self.forgotten.extend(hashes),
             Action::Outbox {
                 entries,
                 grants,
@@ -71,6 +75,26 @@ impl Kept {
                     entry.as_slice(),
                 ))
             })
+            .collect()
+    }
+
+    /// The changes that keep the entries (as [`Kept::entries`] gives them), the grants and what
+    /// is forgotten.
+    pub(super) fn changes<'a>(&'a self, entries: &'a [EntryRow<'a>]) -> Vec<SyncChange<'a>> {
+        let stored = entries
+            .iter()
+            .map(|&(hash, number, kind, signer, entry)| SyncChange::Entry {
+                hash,
+                number,
+                kind,
+                signer,
+                entry,
+            });
+        stored
+            .chain(self.grants.iter().map(|grant| SyncChange::Grant(grant)))
+            .chain(
+                (!self.forgotten.is_empty()).then_some(SyncChange::ForgetEntries(&self.forgotten)),
+            )
             .collect()
     }
 }
@@ -111,9 +135,17 @@ impl SyncHost {
         let mut failed = false;
         let generation = self.generation;
         while let Some(action) = queue.pop_front() {
+            // The rows of the device list that the actions after it give are kept with its own.
+            let mut kept = Kept::default();
+            let done = if let Some(action) = kept.take(action) {
+                self.carry_one(db, action, now)
+            } else {
+                queue = queue.into_iter().filter_map(|a| kept.take(a)).collect();
+                self.keep_list(db, kept).map(|()| Vec::new())
+            };
             // The machine counts every action as done: one that fails leaves the file behind
             // it, so the host takes no more calls until it is resumed from the file.
-            let events = self.carry_one(db, action, now).inspect_err(|_| {
+            let events = done.inspect_err(|_| {
                 self.broken = true;
                 #[cfg(feature = "attachments")]
                 cairndb_core::attachments::set_reachable(db, None);
@@ -137,6 +169,23 @@ impl SyncHost {
             }
         }
         if failed { Err(no_random()) } else { Ok(()) }
+    }
+
+    /// Keeps a step's rows of the device list, and its outbox, in one SQLite transaction.
+    fn keep_list(&mut self, db: &mut Database, mut kept: Kept) -> Result<()> {
+        let outbox = kept.outbox.take().map(|outbox| {
+            let (entries, grants, paired_adds) = outbox;
+            self.state.outbox_entries = entries;
+            self.state.outbox_grants = grants;
+            self.state.paired_adds = paired_adds;
+            self.state.encode()
+        });
+        let entries = kept.entries()?;
+        let mut changes = kept.changes(&entries);
+        if let Some(state) = &outbox {
+            changes.push(SyncChange::Meta(SyncMeta::State, Some(state)));
+        }
+        db.write_sync(&changes)
     }
 
     /// Carries out one action; returns the events it leads to.
@@ -221,9 +270,7 @@ impl SyncHost {
                 load.compacted = compacted;
                 load.ids = Some(ids);
                 load.restart = restart;
-                if restart {
-                    load.offset = super::host::take_offset()?;
-                }
+                load.offset = super::host::take_offset()?;
                 let pending = Pending::Load {
                     snapshot_id,
                     address,
@@ -252,19 +299,6 @@ impl SyncHost {
     /// Keeps what an action gives to keep: in the sync tables, the state row, or the key store.
     fn keep(&mut self, db: &mut Database, action: Action) -> Result<()> {
         match action {
-            Action::StoreEntry { entry, .. } => {
-                let decoded = ListEntry::decode(&entry)
-                    .map_err(|_| storage("an entry sync kept does not read"))?;
-                let body = decoded.body();
-                db.write_sync(&[SyncChange::Entry {
-                    hash: decoded.hash(),
-                    number: body.number,
-                    kind: body.kind.number(),
-                    signer: body.signer,
-                    entry: &entry,
-                }])?;
-            }
-            Action::StoreGrant { grant, .. } => db.write_sync(&[SyncChange::Grant(&grant)])?,
             Action::StoreBatch {
                 device_id,
                 number,
@@ -319,9 +353,6 @@ impl SyncHost {
                 number,
                 batch: &object,
             }])?,
-            Action::ForgetEntries { hashes, .. } => {
-                db.write_sync(&[SyncChange::ForgetEntries(&hashes)])?;
-            }
             Action::OwnBatchesDropped {
                 device_id,
                 from,
@@ -349,17 +380,6 @@ impl SyncHost {
     /// and forgets old keys once the machine is done with them.
     fn keep_state_of(&mut self, db: &mut Database, action: Action) -> Result<()> {
         match action {
-            Action::Outbox {
-                entries,
-                grants,
-                paired_adds,
-                ..
-            } => {
-                self.state.outbox_entries = entries;
-                self.state.outbox_grants = grants;
-                self.state.paired_adds = paired_adds;
-                keep_state(db, &self.state)?;
-            }
             Action::Created { .. } => {
                 self.state.created = true;
                 self.state.admission = None;
@@ -560,16 +580,9 @@ impl SyncHost {
                 keys,
                 load,
             } => match answer {
-                BlobAnswer::Bytes(bytes) => self.load_snapshot(
-                    db,
-                    sync_id,
-                    snapshot_id,
-                    bytes,
-                    address,
-                    size,
-                    &keys,
-                    &load,
-                )?,
+                BlobAnswer::Bytes(bytes) => {
+                    self.load_snapshot(db, sync_id, snapshot_id, bytes, address, size, &keys, load)?
+                }
                 BlobAnswer::BrokenOff => not_loaded(sync_id, snapshot_id, NotLoaded::BrokenOff),
                 _ => not_loaded(sync_id, snapshot_id, NotLoaded::Unreached),
             },
@@ -579,9 +592,10 @@ impl SyncHost {
 
     /// Takes a snapshot's content in as the database's starting log (8.4, "Using one"): its
     /// size and address checked, opened with the first key that opens it, and given to the core
-    /// with the ids, the compaction setting and the restart the machine gave, exactly. After a
-    /// restart, the own writes not sealed are handed to the machine again: they were made
-    /// again on top of the content.
+    /// with the ids and the compaction setting the machine gave, exactly. A database that holds
+    /// anything (writes made here while it joins, batches taken in before) starts again on top
+    /// of the content, as when the machine asks for that. After such a restart, the own writes
+    /// not sealed are handed to the machine again: they were made again on top of the content.
     #[allow(clippy::too_many_arguments)]
     fn load_snapshot(
         &mut self,
@@ -592,7 +606,7 @@ impl SyncHost {
         address: [u8; 32],
         size: u64,
         keys: &[ContentKey],
-        load: &SnapshotLoad,
+        mut load: SnapshotLoad,
     ) -> Result<Event<'static>> {
         let not_loaded = |reason| not_loaded(sync_id, snapshot_id, reason);
         if bytes.len() as u64 != size || <[u8; 32]>::from(Sha256::digest(&bytes)) != address {
@@ -607,21 +621,29 @@ impl SyncHost {
         };
         // A snapshot may be 1 GiB: its two forms are in memory together no longer than needed.
         drop(bytes);
-        match db.load_snapshot(&mut content.as_slice(), load) {
+        load.restart |= !db.version_vector()?.is_empty() || db.quarantine_counts()?.0 > 0;
+        let mut state = self.state.clone();
+        state.started_broken = false;
+        let mut frontier = BTreeMap::new();
+        let loaded = db.load_snapshot_keeping(&mut content.as_slice(), &load, |given| {
+            frontier.clone_from(&given);
+            state.started_from = Some((snapshot_id, given));
+            state.encode()
+        });
+        match loaded {
             Ok(_) => {
+                self.state = state;
                 if load.restart {
                     let core = db.device_id();
                     let sealed = self.chains.get(&core).map_or(0, |chain| chain.last_write);
                     self.handed.insert(core, sealed);
                 }
-                let version_vector = db.version_vector()?;
-                self.state.started_from = Some((snapshot_id, version_vector.clone()));
-                self.state.started_broken = false;
-                keep_state(db, &self.state)?;
                 Ok(Event::SnapshotLoaded {
                     sync_id,
                     snapshot_id,
-                    version_vector,
+                    frontier,
+                    version_vector: db.version_vector()?,
+                    restarted: load.restart,
                 })
             }
             // The device's own storage failing may pass; any other refusal is the content's.
@@ -642,13 +664,14 @@ impl SyncHost {
         let entries: Vec<Entry> = transactions.into_iter().map(Entry::from_bytes).collect();
         let report = db.apply(&entries)?;
         let refused = report.refused.iter().map(|(at, _)| *at).collect();
+        // What is set aside first: the machine judges by it what the core held back.
         Ok([
+            self.core_state(db)?,
             Event::Applied {
                 sync_id,
                 version_vector: db.version_vector()?,
                 refused,
             },
-            self.core_state(db)?,
         ])
     }
 

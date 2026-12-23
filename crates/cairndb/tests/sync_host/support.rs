@@ -1,6 +1,7 @@
 //! What the devices are made of: their folders, key stores, side of the network and
 //! platform, the relay's store in memory, and the checks the tests share.
 
+use super::crash;
 use super::*;
 
 pub(crate) const ORIGIN: &str = "https://relay.example.org";
@@ -53,6 +54,7 @@ impl KeyStore for MemoryKeys {
     }
 
     fn put(&self, identifier: &[u8], key: &Key) -> cairndb::Result<()> {
+        crash::still_runs()?;
         let mut fail = self.1.lock().unwrap();
         match *fail {
             Some(0) => {
@@ -74,6 +76,7 @@ impl KeyStore for MemoryKeys {
     }
 
     fn remove(&self, identifier: &[u8]) -> cairndb::Result<()> {
+        crash::still_runs()?;
         self.0.lock().unwrap().remove(identifier);
         Ok(())
     }
@@ -271,6 +274,7 @@ impl<P: Platform> Platform for Zeros<P> {
         self.0.load_write_number(device)
     }
     fn store_write_number(&self, device: &[u8; 16], number: u64) -> cairndb::Result<()> {
+        crash::still_runs()?;
         self.0.store_write_number(device, number)
     }
     fn compare_and_set_write_number(
@@ -279,10 +283,12 @@ impl<P: Platform> Platform for Zeros<P> {
         expected: u64,
         number: u64,
     ) -> cairndb::Result<bool> {
+        crash::still_runs()?;
         self.0
             .compare_and_set_write_number(device, expected, number)
     }
     fn create_write_number(&self, device: &[u8; 16], number: u64) -> cairndb::Result<bool> {
+        crash::still_runs()?;
         self.0.create_write_number(device, number)
     }
     fn remove_file(&self, path: &std::path::Path) -> cairndb::Result<()> {
@@ -321,6 +327,8 @@ pub(crate) struct Device {
     /// Messages from the relay; an empty one says the relay closed the connection.
     pub(crate) down: VecDeque<Vec<u8>>,
     pub(crate) offline: bool,
+    /// Milliseconds by which its clock is ahead of the world's.
+    pub(crate) clock_ahead: i64,
     pub(crate) updates: Vec<HostUpdate>,
     /// Its platform gives zeros for random bytes.
     pub(crate) zeros: bool,
@@ -348,6 +356,7 @@ impl Device {
             wire: Rc::new(RefCell::new(Wire::default())),
             down: VecDeque::new(),
             offline: false,
+            clock_ahead: 0,
             updates: Vec::new(),
         }
     }
@@ -417,13 +426,14 @@ pub(crate) fn copy_files(from: &PathBuf, to: &PathBuf) {
 }
 
 pub(crate) fn fingerprint(world: &World, at: usize) -> [u8; 32] {
-    let status = world.devices[at].status().unwrap();
-    status
-        .devices
-        .iter()
-        .find(|d| d.this_device)
-        .unwrap()
-        .fingerprint
+    own_fingerprint(world, at).unwrap()
+}
+
+/// The fingerprint of device `at`'s keys, once its list holds them.
+pub(crate) fn own_fingerprint(world: &World, at: usize) -> Option<[u8; 32]> {
+    let status = world.devices[at].status()?;
+    let own = status.devices.iter().find(|d| d.this_device)?;
+    Some(own.fingerprint)
 }
 
 pub(crate) fn assert_same_records(world: &World, devices: &[usize]) {

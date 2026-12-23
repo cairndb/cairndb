@@ -56,10 +56,10 @@ pub struct SetAsideReport {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Rules {
     /// For each device id with a cut-off, the last write number it accepts.
-    cutoffs: BTreeMap<DeviceId, u64>,
+    pub(super) cutoffs: BTreeMap<DeviceId, u64>,
     /// The frontiers that make transactions late, each the last write number of every device
     /// id it names; in order, none twice.
-    frontiers: Vec<BTreeMap<DeviceId, u64>>,
+    pub(super) frontiers: Vec<BTreeMap<DeviceId, u64>>,
     /// What compaction removed (`compacted`, `spec/storage.md` section 5.8): a standing late
     /// frontier, so a transaction above it that did not see it is never taken in. Not stored
     /// with the rules.
@@ -146,6 +146,25 @@ impl Database {
                 rules.cutoffs.remove(&device);
             }
         })
+    }
+
+    /// The device ids with a cut-off, as [`Database::cutoff`] gave them, and those with
+    /// transactions quarantined for one, for a late frontier or as dependent.
+    ///
+    /// **Unstable**, as [`Database::cutoff`] is.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when SQLite fails.
+    #[cfg(feature = "sync")]
+    pub fn excluded_ids(&self) -> Result<BTreeSet<DeviceId>> {
+        let rules = Rules::read(&self.conn, Replaces::Nothing, &std::cell::Cell::new(false))?;
+        let set_aside = self.set_aside_from()?;
+        Ok(rules
+            .cutoffs
+            .into_keys()
+            .chain(set_aside.into_keys())
+            .collect())
     }
 
     /// Carries out a change of the snapshots that count (`spec/sync.md` section 8.4, "Late
@@ -1156,6 +1175,8 @@ mod tests {
         assert_eq!(reasons(&a), ["removed", "removed", "dependent"]);
         let all = BTreeMap::from([(b.device_id(), 1), (c.device_id(), 1)]);
         assert_eq!(a.set_aside_from().unwrap(), all);
+        let ids = std::collections::BTreeSet::from([b.device_id(), c.device_id()]);
+        assert_eq!(a.excluded_ids().unwrap(), ids);
         a.check_derived_tables().unwrap();
         // Sent again while the cut-off holds, they are held back, not taken in.
         let report = a.apply(&own_entries(&b)).unwrap();
@@ -1175,6 +1196,7 @@ mod tests {
         assert_eq!((report.quarantined, report.taken_back), (0, 3));
         assert!(has(&a, "b1") && has(&a, "b2") && has(&a, "c1"));
         assert_eq!(reasons(&a), Vec::<String>::new());
+        assert_eq!(a.excluded_ids().unwrap(), std::collections::BTreeSet::new());
         a.check_derived_tables().unwrap();
         // The log is whole again: a fresh device takes it all in.
         let mut fresh = open(b'D');

@@ -1,5 +1,7 @@
 //! Creating, joining, removing, resetting, new keys and snapshots, with restarts between.
 
+use super::crash::{self, Crash};
+use super::random_downloads::Random;
 use super::*;
 
 /// A creates the database with records it wrote before; B joins by a scanned code and C by a
@@ -458,6 +460,209 @@ fn a_join_cut_off_by_a_restart_goes_on_with_the_batches() {
         assert_eq!(started_from_a_snapshot(&mut world, c), pruned);
         assert_same_records(&world, &[a, b, c]);
     }
+}
+
+/// The batches the relay's current snapshot covers are deleted.
+fn delete_covered(world: &World, at: usize) {
+    let sync_id = world.devices[at].host.as_ref().unwrap().sync_id().unwrap();
+    let header = world.relay.store().inner.snapshot(&sync_id).unwrap();
+    let header = SnapshotHeader::decode(&header.expect("a snapshot is current")).unwrap();
+    let frontier = &header.body().frontier;
+    let covered = frontier.iter().map(|(id, (n, _))| (*id, *n)).collect();
+    *world.pruned.borrow_mut() = Some(covered);
+}
+
+/// D's join is cut off at each of its commits in turn, with some of the batches taken in, some
+/// of a removed device, and the relay then deletes those the snapshot covers: D takes the
+/// snapshot on top of what it holds (7.3, 8.4). In every other run D writes meanwhile, which is
+/// kept, and in every third its app ends once more on the way.
+///
+/// By default only the first two commits with another device's batches held are gone on from;
+/// with `CAIRNDB_JOIN_ALL` set, every one is.
+#[test]
+fn a_join_cut_off_at_any_commit_ends_with_the_snapshot() {
+    crash::watch_commits();
+    let all = std::env::var_os("CAIRNDB_JOIN_ALL").is_some();
+    let mut half_done = 0;
+    let mut random = Random(1);
+    for commits in 1_u32.. {
+        println!("cut off at commit {commits}");
+        let mut world = World::new(options());
+        let (a, b, c) = (world.add('A'), world.add('B'), world.add('C'));
+        world.write(a, 3);
+        world.create(a);
+        world.settle();
+        world.pair(a, b, CodeKind::Scanned, false);
+        world.pair(a, c, CodeKind::Scanned, false);
+        for at in [c, b, c] {
+            // So large that D is given one batch at a time.
+            let long: String = (0..700_000)
+                .map(|_| char::from(b' ' + random.below(95) as u8))
+                .collect();
+            let change = BTreeMap::from([("name".to_owned(), Value::from(long.as_str()))]);
+            let db = world.devices[at].db();
+            db.write(|tx| tx.update("items", KEYS[0], &change)).unwrap();
+            let now = world.now;
+            host!(world, at, |h, db| h.local_writes(db, now)).unwrap();
+            world.settle();
+        }
+        let (now, fc) = (world.now, fingerprint(&world, c));
+        host!(world, a, |h, db| h.remove_devices(db, &[fc], now)).unwrap();
+        world.settle();
+        let d = world.add('D');
+        world.crash = Some(Crash {
+            at: d,
+            commits,
+            offline: true,
+        });
+        world.pair(b, d, CodeKind::Scanned, false);
+        world.pass(2);
+        let status = world.devices[d].status();
+        if world.crash.is_some() || status.is_some_and(|s| s.state != State::Joining) {
+            // D had joined by then.
+            assert!(
+                half_done > 0,
+                "the join was never cut off with batches held"
+            );
+            return;
+        }
+        let holds = !world.devices[d].db().version_vector().unwrap().is_empty();
+        half_done += usize::from(holds);
+        if !all && !holds {
+            continue;
+        }
+        if commits.is_multiple_of(2) {
+            world.write(d, 2);
+        }
+        // Only now the others make a snapshot.
+        world.options.snapshot_transactions = 1;
+        world.restart(a);
+        world.restart(b);
+        world.write(a, 2);
+        world.settle();
+        world.report();
+        world.report();
+        delete_covered(&world, a);
+        world.devices[d].offline = false;
+        if commits.is_multiple_of(3) {
+            world.crash = Some(Crash {
+                at: d,
+                commits: commits % 20,
+                offline: false,
+            });
+        }
+        world.pass(200);
+        world.crash = None;
+        assert!(started_from_a_snapshot(&mut world, d));
+        for at in [a, b, d] {
+            let status = world.devices[at].status().unwrap();
+            assert_eq!(status.state, State::UpToDate, "{at}: {status:?}");
+            assert_eq!(status.pending_up, 0, "{at}: {status:?}");
+            let blamed = |n: &Notice| matches!(n, Notice::SnapshotNotTaken { .. });
+            assert!(!status.notices.iter().any(blamed), "{status:?}");
+        }
+        assert_same_records(&world, &[a, b, d]);
+        assert_no_fork(&world, &[a, b, d]);
+        if !all && half_done == 2 {
+            return;
+        }
+    }
+}
+
+/// A clock set back by two hours while the app runs makes no wait longer: what was due in a
+/// minute still is, and a clock set right again changes nothing either.
+#[test]
+fn a_clock_set_back_makes_no_wait_longer() {
+    let mut world = World::new(options());
+    let a = world.add('A');
+    world.write(a, 1);
+    world.create(a);
+    world.now += 24 * 60 * 60 * 1_000;
+    world.settle();
+    let now = world.now;
+    let waits = |world: &mut World, clock: u64| {
+        host!(world, a, |h, db| h.tick(db, clock)).unwrap();
+        let wakes_at = world.devices[a].host.as_ref().unwrap().wakes_at();
+        i128::from(wakes_at.expect("a wait")) - i128::from(clock)
+    };
+    let before = waits(&mut world, now);
+    assert!(before > 0, "{before}");
+    let back = now - 2 * 60 * 60 * 1_000;
+    for clock in [back, back + 1, now + 2] {
+        let after = waits(&mut world, clock);
+        assert!((0..=before).contains(&after), "{after} of {before}");
+    }
+}
+
+/// A removal is cut off at each of its commits in turn: its entry is in the list and waits to
+/// be sent, or neither. So the removal made after it, before anything is sent, goes too: the
+/// relay takes no entry whose parent it lacks.
+#[test]
+fn a_removal_cut_off_at_any_commit_is_sent_or_not_made() {
+    crash::watch_commits();
+    for commits in 1.. {
+        let mut world = World::new(options());
+        let (a, b) = (world.add('A'), world.add('B'));
+        let (c, d) = (world.add('C'), world.add('D'));
+        world.write(a, 1);
+        world.create(a);
+        world.settle();
+        world.pair(a, b, CodeKind::Scanned, false);
+        world.pair(a, c, CodeKind::Scanned, false);
+        world.pair(a, d, CodeKind::Scanned, false);
+        world.settle();
+        world.devices[a].offline = true;
+        world.pass(1);
+        world.crash = Some(Crash {
+            at: a,
+            commits,
+            offline: true,
+        });
+        let (now, fc) = (world.now, fingerprint(&world, c));
+        world.arm(a);
+        let removed = host!(world, a, |h, db| h.remove_devices(db, &[fc], now));
+        if !world.crashed(a) {
+            removed.unwrap();
+            assert!(commits > 1, "a removal commits");
+            return;
+        }
+        let shown = world.devices[a].status().unwrap().devices;
+        let mut left = vec![fingerprint(&world, d)];
+        // Not made: the person removes C again.
+        if shown.iter().any(|d| d.current && d.fingerprint == fc) {
+            left.push(fc);
+        }
+        let now = world.now;
+        host!(world, a, |h, db| h.remove_devices(db, &left, now)).unwrap();
+        world.devices[a].offline = false;
+        world.write(a, 1);
+        world.settle();
+        world.report();
+        for at in [a, b] {
+            let status = world.devices[at].status().unwrap();
+            assert_eq!(status.state, State::UpToDate, "{commits}, {at}: {status:?}");
+            assert_eq!(status.pending_up, 0, "{commits}, {at}: {status:?}");
+            let current = status.devices.iter().filter(|d| d.current).count();
+            assert_eq!(current, 2, "{commits}, {at}: {status:?}");
+        }
+        assert_same_records(&world, &[a, b]);
+    }
+}
+
+/// A new device joins a list with a removed device, whose batches the relay deleted: the
+/// content goes in, though no batch proved its writes yet (6.6).
+#[test]
+fn a_new_device_takes_a_removed_devices_writes_from_a_snapshot() {
+    let (mut world, a, b, c) = a_relay_with_a_snapshot();
+    let (now, fb) = (world.now, fingerprint(&world, b));
+    host!(world, a, |h, db| h.remove_devices(db, &[fb], now)).unwrap();
+    world.settle();
+    world.pair(a, c, CodeKind::Scanned, false);
+    world.pass(5);
+    let status = world.devices[c].status().unwrap();
+    assert_eq!(status.state, State::UpToDate, "{status:?}");
+    assert_eq!(status.notices, [], "{status:?}");
+    assert_same_records(&world, &[a, c]);
 }
 
 /// C pairs and starts from the snapshot (8.4), loading its content into its empty database,
