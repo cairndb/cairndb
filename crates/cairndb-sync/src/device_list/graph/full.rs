@@ -63,18 +63,9 @@ impl Graph {
             .collect();
 
         // 2. Void by a reset: an entry that a reset did not see, of a device the reset knows
-        // and does not keep, unless a reset that saw that one and keeps the device saw the
-        // entry or was seen by it; and an entry of a device none of whose adds that it saw
-        // stands after this step, unless a reset it saw keeps the device. Ancestors come first,
-        // so one pass in index order.
-        let brought_back = |z: &ResetView, device: &Fingerprint, n: usize| {
-            resets.iter().any(|later| {
-                later.at != z.at
-                    && later.saw.contains(z.at)
-                    && keeps(later.at, device)
-                    && (later.saw.contains(n) || later.seen_by.contains(n))
-            })
-        };
+        // and does not keep (none that saw it can keep the device again, 6.3); and an entry of
+        // a device none of whose adds that it saw stands after this step, unless a reset it saw
+        // keeps the device. Ancestors come first, so one pass in index order.
         let mut adds: BTreeMap<Fingerprint, Vec<usize>> = BTreeMap::new();
         for &n in nodes {
             if let Some(device) = node(n).action.added() {
@@ -113,10 +104,7 @@ impl Graph {
                     continue;
                 };
                 let dropped = resets.iter().any(|z| {
-                    !z.saw.contains(n)
-                        && z.known.contains(&signer)
-                        && !keeps(z.at, &signer)
-                        && !brought_back(z, &signer, n)
+                    !z.saw.contains(n) && z.known.contains(&signer) && !keeps(z.at, &signer)
                 });
                 let kept = || {
                     resets
@@ -136,18 +124,11 @@ impl Graph {
                 }
             }
         }
-        // The devices whose entries that saw every reset are void: those some reset drops that
-        // no reset that saw it keeps.
+        // The devices whose entries are void even if they saw every reset: those some reset
+        // drops.
         let doomed: BTreeSet<Fingerprint> = resets
             .iter()
-            .flat_map(|z| {
-                z.known.iter().filter(|device| {
-                    !keeps(z.at, device)
-                        && !resets.iter().any(|later| {
-                            later.at != z.at && later.saw.contains(z.at) && keeps(later.at, device)
-                        })
-                })
-            })
+            .flat_map(|z| z.known.iter().filter(|device| !keeps(z.at, device)))
             .copied()
             .collect();
 

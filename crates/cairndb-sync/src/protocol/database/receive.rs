@@ -124,6 +124,7 @@ impl DatabaseSync {
         }
         self.entries_due = more;
         self.list_fetched |= !more;
+        self.lifecycle.rotation_outdated &= more;
         if changed {
             self.after_list_change();
             self.retry_waiting(out);
@@ -532,7 +533,7 @@ impl DatabaseSync {
     }
 
     /// Accepts the batches held as quarantined that no cut-off excludes now: every one of an
-    /// id without a cut-off (a reset kept its device), those the snapshot this device started
+    /// id without a cut-off (its device's add stands after all), those the snapshot this device started
     /// from covers, and those at or below a cut-off that its batch, or an accepted one, chains
     /// back to (6.6).
     pub(super) fn accept_held(&mut self, out: &mut Vec<Action>) {

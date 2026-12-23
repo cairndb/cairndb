@@ -28,21 +28,20 @@ fn the_state_is_a_function_of_the_set() {
     }
 }
 
-/// Histories with many resets, which reach devices that one reset drops and a later one keeps
-/// (6.4 step 2).
+/// Histories with many resets, some of which did not see each other.
 #[test]
-fn devices_dropped_and_kept_again_by_resets() {
+fn a_device_a_reset_drops_never_comes_back() {
     let cases = env_number("CAIRNDB_DEVICE_LIST_CASES", 400) / 4;
     let seen = check_histories(cases, Mix::ManyResets);
     assert!(
-        seen["keptAgain"] > 0,
-        "no device kept again in {cases}: {seen:?}"
+        seen["dropped"] > 0,
+        "no reset drops a device in {cases}: {seen:?}"
     );
 }
 
 /// Checks `cases` random histories, and counts those that reach each case of the rules.
 fn check_histories(cases: u64, mix: Mix) -> BTreeMap<&'static str, u64> {
-    let first_seed = env_number("CAIRNDB_DEVICE_LIST_SEED", 12);
+    let first_seed = env_number("CAIRNDB_DEVICE_LIST_SEED", 16);
     let longest = env_number("CAIRNDB_DEVICE_LIST_LENGTH", 15);
     let mut random = Random::new(first_seed);
     let mut seen = BTreeMap::<&str, u64>::new();
@@ -69,7 +68,7 @@ fn check_histories(cases: u64, mix: Mix) -> BTreeMap<&'static str, u64> {
         );
         count("addedByRemoved", !state.added_by_removed.is_empty());
         if mix == Mix::ManyResets {
-            count("keptAgain", history.kept_again(&all, &state));
+            count("dropped", !history.dropped(&all).is_empty());
         }
         for _ in 0..3 {
             let picked = random.below(history.nodes.len()) + 1;
@@ -88,7 +87,7 @@ enum Mix {
     /// One entry in eight is the identity's; a quarter of those are resets.
     Plain,
     /// One entry in three is the identity's; half of those are resets, and half the resets
-    /// keep every device known.
+    /// keep every device current.
     ManyResets,
 }
 
@@ -161,14 +160,19 @@ impl History {
                 }
                 3 => {
                     let known: Vec<Fingerprint> = state.ever_added.iter().copied().collect();
-                    // Half the resets keep every device known, so that devices dropped by an
-                    // earlier reset come back and act again.
+                    // Only a current device is kept (6.3): with none, the identity adds one
+                    // first.
+                    if state.current.is_empty() {
+                        continue;
+                    }
+                    // Half the resets keep every current device.
                     let mut keep = BTreeSet::new();
                     if mix == Mix::ManyResets && random.below(2) == 0 {
-                        keep = known.iter().copied().collect();
+                        keep.clone_from(&state.current);
                     }
                     while keep.is_empty() {
-                        keep = known
+                        keep = state
+                            .current
                             .iter()
                             .copied()
                             .filter(|_| random.below(2) == 0)
@@ -230,6 +234,20 @@ impl History {
         out
     }
 
+    /// The devices that some reset of `set` knows and does not keep.
+    fn dropped(&self, set: &BTreeSet<usize>) -> BTreeSet<Fingerprint> {
+        let mut dropped = BTreeSet::new();
+        for &z in set {
+            if let Action::Reset { keep, .. } = &self.nodes[z].action {
+                for i in self.closure(&[z]) {
+                    let added = self.nodes[i].action.added();
+                    dropped.extend(added.filter(|device| !keep.contains(*device)));
+                }
+            }
+        }
+        dropped
+    }
+
     /// The state of a set of entries, given in the order they were made.
     fn state_of(&self, set: &BTreeSet<usize>) -> State {
         let mut feed = Feed::default();
@@ -256,6 +274,11 @@ impl History {
         }
 
         assert!(state.current.is_disjoint(&state.removed));
+        let dropped = self.dropped(set);
+        assert!(
+            dropped.is_subset(&state.removed),
+            "a dropped device is back"
+        );
         let by_hash: BTreeMap<Hash, &Node> = set
             .iter()
             .map(|&i| (self.nodes[i].hash, &self.nodes[i]))
@@ -307,39 +330,6 @@ impl History {
             }
         }
         state
-    }
-
-    /// Whether some entry of `set` that is not void, and that no reset saw, is signed by a
-    /// device that a reset it saw dropped: a device brought back by a later reset, acting again.
-    fn kept_again(&self, set: &BTreeSet<usize>, state: &State) -> bool {
-        let saw: BTreeMap<usize, BTreeSet<usize>> =
-            set.iter().map(|&i| (i, self.closure(&[i]))).collect();
-        let resets: Vec<usize> = set
-            .iter()
-            .copied()
-            .filter(|&z| matches!(self.nodes[z].action, Action::Reset { .. }))
-            .collect();
-        let adds = |z: usize, signer: &Fingerprint| {
-            saw[&z].iter().any(|&a| {
-                matches!(
-                    &self.nodes[a].action,
-                    Action::Create { device, .. } | Action::AddDevice { device, .. } if device == signer
-                )
-            })
-        };
-        set.iter().any(|&i| {
-            let node = &self.nodes[i];
-            let Signer::Device(signer) = node.signer else {
-                return false;
-            };
-            let dropped = resets.iter().any(|&z| {
-                saw[&i].contains(&z)
-                    && matches!(&self.nodes[z].action, Action::Reset { keep, .. } if !keep.contains(&signer))
-                    && adds(z, &signer)
-            });
-            let seen_by_reset = resets.iter().any(|&z| z != i && saw[&z].contains(&i));
-            dropped && !seen_by_reset && !state.void.contains(&node.hash)
-        })
     }
 }
 

@@ -48,8 +48,7 @@ Environment variables. The origin and admission are required.
 | `CAIRNDB_RELAY_REPLY_BYTES` | The share of that memory for WebSocket replies over 8 KiB until they are written, of which one client address may hold a quarter (6 MiB if that is more); what is left is for WebSocket messages. At least 6 MiB (24 MiB or more on the internet, see above), and at most what leaves 6 MiB for messages. Raise it when many devices share an address | half of what `CAIRNDB_RELAY_TRANSFER_BYTES` leaves |
 | `CAIRNDB_RELAY_QUOTA_BYTES` | Bytes one database may use | 1 GiB |
 | `CAIRNDB_RELAY_MAX_BLOB_BYTES` | The largest blob | 1 GiB |
-| `CAIRNDB_RELAY_RACE_WINDOW_MS` | The race window of section 6.7, at most an hour | 600000 |
-| `CAIRNDB_RELAY_ENTRIES_PER_DEVICE_PER_DAY`, `CAIRNDB_RELAY_ENTRIES_PER_DATABASE` | Device list entry limits | 100, 10000 |
+| `CAIRNDB_RELAY_ENTRIES_PER_DEVICE_PER_DAY`, `CAIRNDB_RELAY_ENTRIES_PER_DATABASE` | Device list entry limits. Removals and resets have none. The first one also limits the entries that the recovery words sign, which the second does not count | 100, 10000 |
 | `CAIRNDB_RELAY_LOGINS_PER_MINUTE`, `CAIRNDB_RELAY_MAILBOX_REQUESTS_PER_MINUTE` | Per client address | 10, 60 |
 | `CAIRNDB_RELAY_BATCHES_PER_SECOND`, `CAIRNDB_RELAY_BATCH_BURST` | Per device | 50, 500 |
 | `CAIRNDB_RELAY_DEVICE_LIST_CACHE_BYTES` | Device list entries kept in memory, at least 1 MiB | 64 MiB |
@@ -58,7 +57,7 @@ Environment variables. The origin and admission are required.
 | `CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS` | How long a blob not yet whole is kept after its last part; at least 1 | 7 |
 | `CAIRNDB_RELAY_ACCEPT_CLOCK` | `1` lets the first deletion pass after start accept the clock however far it is past the last pass; for one start only | `0` |
 
-The limits of section 14 may be lowered, never raised (the race window may be set up to an hour, the device list cache to any size of at least 1 MiB), and those that would stop the relay may not be 0: such a value stops the program at start. The largest blob may be at most 2^63 - 1 bytes. A file that is not a relay store, or a store of another format (the older development formats 1 and 2 as well as a newer one), is refused.
+The limits of section 14 may be lowered, never raised (the device list cache may be set to any size of at least 1 MiB), and those that would stop the relay may not be 0: such a value stops the program at start. The largest blob may be at most 2^63 - 1 bytes. A file that is not a relay store, or a store of another format (the older development formats 1 and 2 as well as a newer one), is refused.
 
 - **Not yet:** plain HTTPS requests (4.3).
 - **Container image:** [`Dockerfile`](Dockerfile) builds a small image that runs as a user other than root, keeps its store in the volume `/data`, and checks its health with `cairndb-relay health`. Build it from the repository's root: `docker build -f relay/server/program/Dockerfile -t cairndb-relay .` [`deploy/`](deploy/) holds the examples of the operator guide, which the site's page includes as they are: Caddy with Compose (`compose.yaml`, `Caddyfile`) and nginx (`nginx.conf`).

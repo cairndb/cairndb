@@ -85,7 +85,7 @@ See all the [options](sync/options.md).
 
 ## Limits
 
-- **Writes can count twice.** A device that was away so long that the relay had deleted changes it lacked starts again from a **snapshot** (a sealed copy of the database that a device put on the relay) and makes its unsent writes again. If the device that signed that snapshot is removed later, those writes count twice: a counter addition, an insert. The same happens to a device that was removed and that a reset kept, when it makes its writes again and the snapshot's signer then leaves or is removed. Apps that use counters should expect this until it is fixed, which is planned after the alpha.
+- **Writes can count twice.** A device that was away so long that the relay had deleted changes it lacked starts again from a **snapshot** (a sealed copy of the database that a device put on the relay) and makes its unsent writes again. If the device that signed that snapshot is removed later, those writes count twice: a counter addition, an insert. Apps that use counters should expect this until it is fixed, which is planned after the alpha.
 - **A database stays with its relay.** Moving to another relay is not supported. Given another `relay`, its logins fail until you give the first one again.
 - **A relay with [token admission](relay/access.md#admission-by-token) does not work from the package yet.**
 - **Never restore a machine from a snapshot of its disk and let it sync.** It would give new changes the numbers of old ones. Delete the database on it and pair it again: see [Copied databases](core/copied-databases.md).

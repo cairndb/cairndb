@@ -634,7 +634,7 @@ impl Graph {
             match &node.action {
                 Action::Create { .. } => unreachable!("handled above"),
                 Action::AddDevice { device, ids } => {
-                    // A removed device comes back only by a reset that keeps it.
+                    // A removed device never comes back under the same keys.
                     if state.current.contains(device)
                         || state.removed.contains(device)
                         || ids.len() != 1
@@ -677,7 +677,7 @@ impl Graph {
                         .copied()
                         .collect();
                     if keep.is_empty()
-                        || !keep.is_subset(&state.ever_added)
+                        || !keep.is_subset(&state.current)
                         || !names_exactly(cutoffs, Some(&gone))
                         || *epoch != next_epoch
                     {
@@ -805,7 +805,7 @@ impl Marks {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use super::{Action, Graph, Node, Signer};
+    use super::{Action, Graph, Node, Refusal, Signer};
     use crate::device_list::entry::{Fingerprint, Hash, LastBatch};
 
     fn node(n: u8, parent: Option<u8>, signer: Signer, action: Action) -> Node {
@@ -895,78 +895,64 @@ mod tests {
         }
     }
 
-    /// The identity creates P, P adds L, a reset drops L and a later reset brings it back: L
-    /// acts again, in entries that saw the second reset (`spec/sync.md` 6.4 step 2).
+    /// The identity creates P, P adds L, and a reset drops L: a later reset may not keep L
+    /// (`spec/sync.md` 6.3). P then leaves, so no device is current: the identity still adds a
+    /// new one, and a reset may keep that one.
     #[test]
-    fn a_device_dropped_by_a_reset_and_kept_by_a_later_one_acts_again() {
+    fn a_reset_keeps_only_current_devices() {
         let (p, l, n) = ([1; 32], [2; 32], [3; 32]);
         let mut graph = Graph::default();
-        let reset = |keep: &[[u8; 32]], cutoffs, epoch| Action::Reset {
+        let reset = |keep: &[[u8; 32]], cutoffs: &[[u8; 16]], epoch| Action::Reset {
             keep: keep.iter().copied().collect(),
-            cutoffs,
+            cutoffs: cutoffs.iter().map(|id| (*id, none())).collect(),
             epoch,
         };
-        let nodes = [
-            node(
-                1,
-                None,
-                Signer::Identity,
-                Action::Create {
-                    device: p,
-                    ids: vec![[1; 16]],
-                },
-            ),
-            node(
-                2,
-                Some(1),
-                Signer::Device(p),
-                Action::AddDevice {
-                    device: l,
-                    ids: vec![[2; 16]],
-                },
-            ),
-            node(
-                3,
-                Some(2),
-                Signer::Identity,
-                reset(&[p], BTreeMap::from([([2; 16], none())]), 2),
-            ),
-            node(
-                4,
-                Some(3),
-                Signer::Identity,
-                reset(&[p, l], BTreeMap::new(), 3),
-            ),
-            node(5, Some(4), Signer::Device(l), Action::Rotate { epoch: 4 }),
-            node(
-                6,
-                Some(5),
-                Signer::Device(l),
-                Action::RemoveDevice {
-                    device: p,
-                    cutoffs: BTreeMap::from([([1; 16], none())]),
-                    epoch: Some(5),
-                },
-            ),
-            node(
-                7,
-                Some(6),
-                Signer::Device(l),
-                Action::AddDevice {
-                    device: n,
-                    ids: vec![[3; 16]],
-                },
-            ),
-        ];
-        for node in nodes {
+        let add = |device, id| Action::AddDevice {
+            device,
+            ids: vec![id],
+        };
+        let create = Action::Create {
+            device: p,
+            ids: vec![[1; 16]],
+        };
+        let leave = Action::RemoveDevice {
+            device: p,
+            cutoffs: BTreeMap::from([([1; 16], none())]),
+            epoch: None,
+        };
+        let drop_l = reset(&[p], &[[2; 16]], 2);
+        for (number, parent, signer, action) in [
+            (1, None, Signer::Identity, create),
+            (2, Some(1), Signer::Device(p), add(l, [2; 16])),
+            (3, Some(2), Signer::Identity, drop_l),
+            (5, Some(3), Signer::Device(p), leave),
+            (6, Some(5), Signer::Identity, add(n, [3; 16])),
+        ] {
+            let mut node = node(number, parent, signer, action);
+            if number > 3 {
+                node.number = u64::from(number) - 1;
+            }
+            if number == 5 {
+                let mut keeps_l = node.clone();
+                keeps_l.hash = [4; 32];
+                keeps_l.signer = Signer::Identity;
+                keeps_l.action = reset(&[p, l], &[], 3);
+                assert_eq!(graph.insert(keeps_l, true), Err(Refusal::InvalidEntry));
+            }
             graph.insert(node, true).expect("authorised");
         }
-        let state = graph.state();
-        assert!(state.void.is_empty(), "void: {:?}", state.void);
-        assert_eq!(state.current, [l, n].into_iter().collect());
-        assert_eq!(state.removed, [p].into_iter().collect());
-        assert_eq!(state.epoch.map(|epoch| epoch.number), Some(5));
-        assert_eq!(&graph.computed(), state);
+        assert_eq!(graph.state().current, [n].into_iter().collect());
+        assert_eq!(graph.state().removed, [p, l].into_iter().collect());
+        let mut last = node(
+            7,
+            Some(6),
+            Signer::Identity,
+            reset(&[n], &[[1; 16], [2; 16]], 3),
+        );
+        last.number = 6;
+        graph.insert(last, true).expect("authorised");
+        assert_eq!(graph.state().current, [n].into_iter().collect());
+        assert_eq!(&graph.computed(), graph.state());
     }
 
     /// P removes X naming batch 9; X, already removed, signs on older parents its own removal

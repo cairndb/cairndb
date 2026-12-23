@@ -145,7 +145,7 @@ impl Reference {
             match &node.action {
                 Action::Create { .. } => unreachable!("handled above"),
                 Action::AddDevice { device, ids } => {
-                    // A removed device comes back only by a reset that keeps it.
+                    // A removed device never comes back under the same keys.
                     if state.current.contains(device)
                         || state.removed.contains(device)
                         || ids.len() != 1
@@ -188,7 +188,7 @@ impl Reference {
                         .copied()
                         .collect();
                     if keep.is_empty()
-                        || !keep.is_subset(&state.ever_added)
+                        || !keep.is_subset(&state.current)
                         || !names_exactly(cutoffs, Some(&gone))
                         || *epoch != next_epoch
                     {
@@ -236,8 +236,7 @@ impl Reference {
             .collect();
 
         // 2. Void by a reset: an entry that a reset did not see, of a device the reset knows
-        // and does not keep, unless a reset that saw that one and keeps the device saw the
-        // entry or was seen by it; and an entry of a device whose every add it saw is void by a
+        // and does not keep; and an entry of a device whose every add it saw is void by a
         // reset, unless a reset it saw keeps the device. Ancestors come first, so one pass.
         let mut void = BTreeSet::new();
         for &n in &nodes {
@@ -245,14 +244,7 @@ impl Reference {
                 continue;
             };
             let dropped = resets.iter().any(|&z| {
-                !saw(n, z)
-                    && self.held[z].known_before.contains(&signer)
-                    && !keeps(z, &signer)
-                    && !resets.iter().any(|&later| {
-                        self.held[later].ancestors.contains(z)
-                            && (saw(n, later) || saw(later, n))
-                            && keeps(later, &signer)
-                    })
+                !saw(n, z) && self.held[z].known_before.contains(&signer) && !keeps(z, &signer)
             });
             let unfounded = !resets.is_empty()
                 && !nodes.iter().any(|&a| {

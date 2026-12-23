@@ -1,6 +1,6 @@
 {
   "id": "devicelist-035",
-  "description": "P adds Q; the identity resets, keeping P only. On the parents before the reset, Q adds Y: the add is void, since the reset did not see it and does not keep Q. Y is neither current nor removed. Then the identity resets again, after both, keeping P and Y: a reset that keeps a device counts as an add of it that stands, so Y is current, and its entries after that reset count; Y adds Z on top of it, and Z is current too.",
+  "description": "P adds Q; the identity resets, keeping P only. On the parents before the reset, Q adds Y: the add is void, since the reset did not see it and does not keep Q. Y is neither current nor removed. A reset that saw both and names Y in `keep` is refused: Y is not current. One that keeps P only is taken, and Y is removed.",
   "spec": [
     "sync.md#64-the-state-of-a-set-of-entries",
     "sync.md#65-epochs"
@@ -92,17 +92,28 @@
     },
     {
       "name": "e6",
-      "hash": "4186a90c6ddebde680e8a6c264749d5cace5af3ab62296738267abdf6a516c25",
-      "number": 5,
+      "hash": "badb7c91f0f53d9522dd1b2dda317ffec1c89df3fb5522a8c21d4622aaa3135f",
+      "number": 4,
       "parents": [
-        "e5"
+        "e3",
+        "e4"
       ],
-      "signer": "Y",
-      "kind": "addDevice",
-      "device": "Z",
-      "ids": [
-        "z1"
-      ]
+      "signer": "identity",
+      "kind": "reset",
+      "keep": [
+        "P"
+      ],
+      "cutoffs": {
+        "q1": [
+          3,
+          "q1#3"
+        ],
+        "y1": [
+          0,
+          null
+        ]
+      },
+      "epoch": 3
     }
   ],
   "steps": [
@@ -113,38 +124,38 @@
         "e3"
       ],
       "expect": {
+        "addedByRemoved": {},
         "current": [
           "P"
         ],
-        "removed": [
-          "Q"
-        ],
-        "void": [],
-        "refused": {},
-        "ids": {
-          "P": [
-            "p1"
-          ]
-        },
         "cutoffs": {
           "q1": [
             3,
             "q1#3"
           ]
         },
-        "superseded": [],
-        "untrusted": [],
         "epoch": {
           "entry": "e3",
           "number": 2
         },
-        "needsRotation": false,
-        "needsReset": false,
-        "resetAdvised": false,
-        "addedByRemoved": {},
         "heads": [
           "e3"
-        ]
+        ],
+        "ids": {
+          "P": [
+            "p1"
+          ]
+        },
+        "needsReset": false,
+        "needsRotation": false,
+        "refused": {},
+        "removed": [
+          "Q"
+        ],
+        "resetAdvised": false,
+        "superseded": [],
+        "untrusted": [],
+        "void": []
       }
     },
     {
@@ -152,40 +163,40 @@
         "e4"
       ],
       "expect": {
+        "addedByRemoved": {},
         "current": [
           "P"
         ],
-        "removed": [
-          "Q"
-        ],
-        "void": [
-          "e4"
-        ],
-        "refused": {},
-        "ids": {
-          "P": [
-            "p1"
-          ]
-        },
         "cutoffs": {
           "q1": [
             3,
             "q1#3"
           ]
         },
-        "superseded": [],
-        "untrusted": [],
         "epoch": {
           "entry": "e3",
           "number": 2
         },
-        "needsRotation": false,
-        "needsReset": false,
-        "resetAdvised": false,
-        "addedByRemoved": {},
         "heads": [
           "e4",
           "e3"
+        ],
+        "ids": {
+          "P": [
+            "p1"
+          ]
+        },
+        "needsReset": false,
+        "needsRotation": false,
+        "refused": {},
+        "removed": [
+          "Q"
+        ],
+        "resetAdvised": false,
+        "superseded": [],
+        "untrusted": [],
+        "void": [
+          "e4"
         ]
       }
     },
@@ -194,45 +205,42 @@
         "e5"
       ],
       "expect": {
+        "addedByRemoved": {},
         "current": [
-          "P",
-          "Y"
+          "P"
         ],
-        "removed": [
-          "Q"
-        ],
-        "void": [
-          "e4"
-        ],
-        "refused": {},
-        "ids": {
-          "P": [
-            "p1"
-          ],
-          "Y": [
-            "y1"
-          ]
-        },
         "cutoffs": {
           "q1": [
             3,
             "q1#3"
           ]
         },
-        "superseded": [
+        "epoch": {
+          "entry": "e3",
+          "number": 2
+        },
+        "heads": [
+          "e4",
           "e3"
         ],
-        "untrusted": [],
-        "epoch": {
-          "entry": "e5",
-          "number": 3
+        "ids": {
+          "P": [
+            "p1"
+          ]
         },
-        "needsRotation": false,
         "needsReset": false,
+        "needsRotation": false,
+        "refused": {
+          "e5": "invalidEntry"
+        },
+        "removed": [
+          "Q"
+        ],
         "resetAdvised": false,
-        "addedByRemoved": {},
-        "heads": [
-          "e5"
+        "superseded": [],
+        "untrusted": [],
+        "void": [
+          "e4"
         ]
       }
     },
@@ -241,49 +249,48 @@
         "e6"
       ],
       "expect": {
+        "addedByRemoved": {},
         "current": [
-          "P",
-          "Y",
-          "Z"
+          "P"
         ],
-        "removed": [
-          "Q"
-        ],
-        "void": [
-          "e4"
-        ],
-        "refused": {},
-        "ids": {
-          "P": [
-            "p1"
-          ],
-          "Y": [
-            "y1"
-          ],
-          "Z": [
-            "z1"
-          ]
-        },
         "cutoffs": {
           "q1": [
             3,
             "q1#3"
+          ],
+          "y1": [
+            0,
+            null
           ]
         },
+        "epoch": {
+          "entry": "e6",
+          "number": 3
+        },
+        "heads": [
+          "e6"
+        ],
+        "ids": {
+          "P": [
+            "p1"
+          ]
+        },
+        "needsReset": false,
+        "needsRotation": false,
+        "refused": {
+          "e5": "invalidEntry"
+        },
+        "removed": [
+          "Q",
+          "Y"
+        ],
+        "resetAdvised": false,
         "superseded": [
           "e3"
         ],
         "untrusted": [],
-        "epoch": {
-          "entry": "e5",
-          "number": 3
-        },
-        "needsRotation": false,
-        "needsReset": false,
-        "resetAdvised": false,
-        "addedByRemoved": {},
-        "heads": [
-          "e6"
+        "void": [
+          "e4"
         ]
       }
     }

@@ -436,7 +436,7 @@ fn actions(who: Who, state: &State, helpers: u8) -> Vec<Action> {
         let known: Vec<Fingerprint> = [Who::P, Who::Q]
             .iter()
             .map(|w| w.fingerprint())
-            .filter(|d| state.ever_added.contains(d))
+            .filter(|d| state.current.contains(d))
             .collect();
         for mask in 1..(1_u32 << known.len()) {
             let keep: BTreeSet<Fingerprint> = (0..known.len())

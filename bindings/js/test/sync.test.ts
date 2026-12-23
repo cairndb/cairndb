@@ -249,6 +249,39 @@ describe("two devices through the relay program", { skip: noRelay }, () => {
     }
   });
 
+  test("the last device leaves only when told to, and a leave can be given up", async () => {
+    const a = await device("l");
+    const change = async () => (await a.sync.status())?.change;
+    try {
+      await a.sync.create();
+      assert.equal(await change(), null);
+      await assert.rejects(a.sync.cancelChange(), InvalidValueError);
+      await a.sync.leave();
+      assert.deepEqual(await change(), {
+        kind: "leave",
+        devices: [],
+        keep: [],
+        waitsFor: "connection",
+      });
+      await a.sync.start();
+      await until(
+        "the leave to wait for another device",
+        async () => (await change())?.waitsFor === "otherDevice",
+      );
+      await a.sync.cancelChange();
+      assert.equal(await change(), null);
+      const other = "ab".repeat(32);
+      await assert.rejects(a.sync.removeDevices([other], { anyway: true }), InvalidValueError);
+      await a.sync.leave({ anyway: true });
+      await until(
+        "the device to have left",
+        async () => (await a.sync.status())?.state === "stopped",
+      );
+    } finally {
+      await a.close();
+    }
+  });
+
   test("a device that synced resumes when it opens again", async () => {
     const dir = tempDir();
     const options = {

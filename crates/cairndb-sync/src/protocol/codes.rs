@@ -65,6 +65,11 @@ pub enum ErrorCode {
     BadSignature = 28,
     /// 29: an object of a suite the receiver does not know.
     UnsupportedSuite = 29,
+    /// 30: a removal, a reset or a snapshot made on an older device list than the relay's.
+    ListChanged = 30,
+    /// 31: a removal or a reset with a cut-off below what the relay deleted or its snapshot
+    /// holds.
+    CutoffTooLow = 31,
 }
 
 /// The kind of `value` an error code carries (`spec/sync.md` section 13, column "Value").
@@ -97,7 +102,7 @@ pub enum Handling {
 }
 
 /// Every code, in the order of their numbers, from 1.
-const ALL: [ErrorCode; 29] = [
+const ALL: [ErrorCode; 31] = [
     ErrorCode::Malformed,
     ErrorCode::UnsupportedVersion,
     ErrorCode::Unauthenticated,
@@ -127,6 +132,8 @@ const ALL: [ErrorCode; 29] = [
     ErrorCode::AddressMismatch,
     ErrorCode::BadSignature,
     ErrorCode::UnsupportedSuite,
+    ErrorCode::ListChanged,
+    ErrorCode::CutoffTooLow,
 ];
 
 impl ErrorCode {
@@ -176,6 +183,8 @@ impl ErrorCode {
             Self::AddressMismatch => "addressMismatch",
             Self::BadSignature => "badSignature",
             Self::UnsupportedSuite => "unsupportedSuite",
+            Self::ListChanged => "listChanged",
+            Self::CutoffTooLow => "cutoffTooLow",
         }
     }
 
@@ -191,7 +200,9 @@ impl ErrorCode {
             | Self::UnknownDevice
             | Self::UnknownParent
             | Self::SnapshotRequired
-            | Self::SnapshotConflict => Handling::Fix,
+            | Self::SnapshotConflict
+            | Self::ListChanged
+            | Self::CutoffTooLow => Handling::Fix,
             Self::BeyondCutoff => Handling::Drop,
             Self::RateLimited | Self::Unavailable | Self::Internal | Self::AddressMismatch => {
                 Handling::Retry
@@ -237,7 +248,7 @@ mod tests {
             assert_eq!(ErrorCode::from_code(n), Some(code));
         }
         assert_eq!(ErrorCode::from_code(0), None);
-        assert_eq!(ErrorCode::from_code(30), None);
+        assert_eq!(ErrorCode::from_code(32), None);
         assert_eq!(ErrorCode::from_code(u64::MAX), None);
         assert_eq!(ErrorCode::Gap.name(), "gap");
         assert_eq!(ErrorCode::UnsupportedSuite.code(), 29);

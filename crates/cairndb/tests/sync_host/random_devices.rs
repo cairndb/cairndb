@@ -1,8 +1,8 @@
-//! Devices that write, go offline, restart, crash, are removed, are added and are kept or left out
-//! by resets, in a random order, with clocks that jump and a relay that deletes what a snapshot
-//! covers: they end with the same records and nothing waiting (`spec/sync.md` sections 6.5, 7.5,
-//! 7.7, 7.8 and 8.4). At every step, what each of them holds loads into an empty database as a
-//! snapshot (`spec/storage.md` section 5.9).
+//! Devices that write, go offline, restart, crash, are removed, leave, are added and are kept or
+//! left out by resets, in a random order, with clocks that jump, a relay that deletes what a
+//! snapshot covers, and in some runs a thief at one of them: they end with the same records and
+//! nothing waiting (`spec/sync.md` sections 6.3, 6.5, 7.5, 7.7, 7.8 and 8.4). At every step,
+//! what each of them holds loads into an empty database as a snapshot (`spec/storage.md` section 5.9).
 
 use super::crash::{self, Crash};
 use super::random_downloads::Random;
@@ -30,12 +30,10 @@ impl World {
     }
 }
 
-/// A, offline, removes C, which starts epoch 2 for A and B; B pairs D meanwhile, so D has the
-/// key of epoch 1 only. D's write cannot be sealed before a device that holds epoch 2's key
-/// learns that D lacks it: D's report says so although the write waits, and D is not up to
-/// date meanwhile (6.5, "Grants", and 8.1).
+/// A, offline, is asked to remove C; B pairs D meanwhile. A makes the removal on the list that
+/// has D, so D gets the new epoch's key with it, and its write is not held back (6.5 and 7.7).
 #[test]
-fn a_device_that_lacks_the_current_key_gets_it_while_its_write_waits() {
+fn a_device_added_while_a_removal_waits_gets_its_key() {
     let mut world = World::new(options());
     let (a, b, c, d) = (
         world.add('A'),
@@ -53,7 +51,7 @@ fn a_device_that_lacks_the_current_key_gets_it_while_its_write_waits() {
     let now = world.now;
     let fc = fingerprint(&world, c);
     world.lose_network(a);
-    host!(world, a, |h, db| h.remove_devices(db, &[fc], now)).unwrap();
+    host!(world, a, |h, db| h.remove_devices(db, &[fc], false, now)).unwrap();
     world.pair(b, d, CodeKind::Scanned, false);
     world.settle();
     world.regain_network(a);
@@ -71,8 +69,9 @@ fn a_device_that_lacks_the_current_key_gets_it_while_its_write_waits() {
     assert_same_records(&world, &[a, b, d]);
 }
 
-/// A, offline, removes C while B takes in a later write of C's and writes after it: A and B
-/// both set that write aside, and wait for nothing (6.6).
+/// A, offline, is asked to remove C without its last batches (`anyway`), while B takes in a later
+/// write of C's and writes after it: A and B both set that write aside, and wait for nothing
+/// (6.6).
 #[test]
 fn a_write_that_saw_a_removed_devices_cut_write_is_set_aside_everywhere() {
     let mut world = World::new(options());
@@ -85,7 +84,7 @@ fn a_write_that_saw_a_removed_devices_cut_write_is_set_aside_everywhere() {
     world.settle();
     let (now, fc) = (world.now, fingerprint(&world, c));
     world.lose_network(a);
-    host!(world, a, |h, db| h.remove_devices(db, &[fc], now)).unwrap();
+    host!(world, a, |h, db| h.remove_devices(db, &[fc], true, now)).unwrap();
     world.write(c, 1);
     world.settle();
     world.write(b, 1);
@@ -132,7 +131,7 @@ fn a_device_joins_a_list_with_a_removed_device() {
         world.settle();
     }
     let (now, fc) = (world.now, fingerprint(&world, c));
-    host!(world, a, |h, db| h.remove_devices(db, &[fc], now)).unwrap();
+    host!(world, a, |h, db| h.remove_devices(db, &[fc], false, now)).unwrap();
     world.settle();
     world.pair(b, d, CodeKind::Scanned, false);
     world.restart(d);
@@ -141,60 +140,6 @@ fn a_device_joins_a_list_with_a_removed_device() {
     assert_eq!(status.state, State::UpToDate, "{status:?}");
     assert_eq!(status.pending_down, 0, "{status:?}");
     assert_same_records(&world, &[a, b, d]);
-}
-
-/// A, offline, removes C, whose two later writes B took in; B's reset keeps A and C, and later B
-/// removes C again. C's writes were set aside on A, and count there as on B after that: with
-/// a restart of A in between or none, and with a further write of C or none (6.6).
-#[test]
-fn a_device_removed_kept_by_a_reset_and_removed_again_ends_the_same_everywhere() {
-    for (restarts, writes) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut world = World::new(options());
-        let (a, b, c) = (world.add('A'), world.add('B'), world.add('C'));
-        world.write(a, 1);
-        world.create(a);
-        world.settle();
-        world.pair(a, b, CodeKind::Scanned, false);
-        world.pair(a, c, CodeKind::Scanned, false);
-        world.write(c, 1);
-        world.settle();
-        world.report();
-        let (now, fa, fc) = (world.now, fingerprint(&world, a), fingerprint(&world, c));
-        world.lose_network(a);
-        host!(world, a, |h, db| h.remove_devices(db, &[fc], now)).unwrap();
-        for _ in 0..2 {
-            world.write(c, 1);
-            world.settle();
-        }
-        world.regain_network(a);
-        world.pass(5);
-        let identity = PrivateKeys::from_seeds(&world.identity);
-        let now = world.now;
-        host!(world, b, |h, db| h.reset(db, identity, &[fa, fc], now)).unwrap();
-        world.pass(5);
-        // Refused as removed meanwhile, C logs in once a day (7.8).
-        world.now += DAY;
-        world.pass(5);
-        if restarts {
-            world.restart(a);
-        }
-        if writes {
-            world.write(c, 1);
-        }
-        world.pass(200);
-        assert_same_records(&world, &[a, b, c]);
-        let (now, fc) = (world.now, fingerprint(&world, c));
-        host!(world, b, |h, db| h.remove_devices(db, &[fc], now)).unwrap();
-        world.pass(200);
-        for at in [a, b] {
-            let status = world.devices[at].status().unwrap();
-            assert_eq!(status.state, State::UpToDate, "{status:?}");
-        }
-        assert_same_records(&world, &[a, b]);
-        world.restart(a);
-        world.pass(5);
-        assert_same_records(&world, &[a, b]);
-    }
 }
 
 /// Whatever the order, every device still current ends with the same records and nothing
@@ -246,31 +191,6 @@ fn check_snapshots(world: &mut World, checked: &mut BTreeMap<usize, BTreeMap<Dev
     }
 }
 
-/// Whether device `at`'s list holds `gone`'s keys, and what `gone` did to the list: the
-/// devices it added and those it removed.
-fn has_seen(
-    world: &World,
-    at: usize,
-    gone: usize,
-    added: &[(usize, usize)],
-    removed: &[(usize, usize)],
-) -> bool {
-    let list = world.devices[at].status().unwrap().devices;
-    let shows = |device: usize, current: Option<bool>| {
-        let print = own_fingerprint(world, device);
-        list.iter().any(|d| {
-            Some(d.fingerprint) == print && current.is_none_or(|current| d.current == current)
-        })
-    };
-    let by = |pairs: &[(usize, usize)]| {
-        let of: Vec<usize> = pairs.iter().filter(|p| p.0 == gone).map(|p| p.1).collect();
-        of
-    };
-    shows(gone, Some(true))
-        && by(added).into_iter().all(|new| shows(new, None))
-        && by(removed).into_iter().all(|old| shows(old, Some(false)))
-}
-
 /// What device `at`'s list shows: every device's keys, and whether it is current.
 fn list_of(world: &World, at: usize) -> Vec<(Fingerprint, bool)> {
     let status = world.devices[at].status().unwrap();
@@ -281,14 +201,6 @@ fn list_of(world: &World, at: usize) -> Vec<(Fingerprint, bool)> {
         .collect();
     list.sort_unstable();
     list
-}
-
-/// The devices that `at`'s list shows as current.
-fn current_by(world: &World, at: usize) -> Vec<usize> {
-    let list = list_of(world, at);
-    let shown =
-        |i: &usize| own_fingerprint(world, *i).is_some_and(|print| list.contains(&(print, true)));
-    (0..world.devices.len()).filter(shown).collect()
 }
 
 /// The relay's grace period passes: it has deleted every batch the current snapshot covers.
@@ -306,29 +218,117 @@ fn delete_covered(world: &World) {
     }
 }
 
-/// Device `at` resets the list with the recovery words. It keeps all, none or some of the
-/// removed devices, and nearly every current one. Returns whether the device could: not while a
-/// reset or a change of keys is under way.
+/// The person at device `at` asks for a reset that keeps nearly every current device. Refused
+/// while another change is pending, or when the device was removed.
 fn reset(world: &mut World, at: usize, random: &mut Random) -> bool {
-    let list = list_of(world, at);
-    let which = random.below(3);
-    let mut keep = Vec::new();
-    for other in 0..world.devices.len() {
-        let Some(print) = own_fingerprint(world, other).filter(|_| other != at) else {
-            continue;
-        };
-        let kept = match list.iter().find(|(shown, _)| *shown == print) {
-            Some((_, true)) => random.below(8) > 0,
-            Some((_, false)) => which == 0 || which == 1 && random.below(2) == 0,
-            None => false,
-        };
-        if kept {
-            keep.push(print);
-        }
-    }
+    let own = own_fingerprint(world, at);
+    let keep: Vec<_> = list_of(world, at)
+        .into_iter()
+        .filter(|&(print, current)| current && Some(print) != own && random.below(8) > 0)
+        .map(|(print, _)| print)
+        .collect();
     let clock = world.clock(at);
     let identity = PrivateKeys::from_seeds(&world.identity);
-    host!(world, at, |h, db| h.reset(db, identity, &keep, clock)).is_ok()
+    host!(world, at, |h, db| h
+        .reset(db, identity, &keep, false, clock))
+    .is_ok()
+}
+
+/// The person at device `at` asks to remove `gone`; tells whether the device took it. Nobody
+/// says `anyway` on a device that has not loaded the database: that can lose all of it.
+fn remove(world: &mut World, at: usize, gone: usize, anyway: bool) -> bool {
+    let anyway = anyway && world.devices[at].status().unwrap().state != State::Joining;
+    let Some(print) = own_fingerprint(world, gone) else {
+        return false;
+    };
+    let clock = world.clock(at);
+    host!(world, at, |h, db| h.remove_devices(
+        db,
+        &[print],
+        anyway,
+        clock
+    ))
+    .is_ok()
+}
+
+/// The list as the relay holds it, watched for what its checks rule out: a cut-off that changes,
+/// or one below the frontier of a snapshot that counts (6.3 and 8.4).
+struct RelayList {
+    list: DeviceList,
+    entries: usize,
+    cutoffs: BTreeMap<DeviceId, u64>,
+    /// Whether an entry since the start removed a device: one that did not leave by itself.
+    removes: bool,
+}
+
+impl RelayList {
+    fn new(world: &World) -> Self {
+        let sync_id = world.devices[0].host.as_ref().unwrap().sync_id().unwrap();
+        let identity = PrivateKeys::from_seeds(&world.identity)
+            .public_keys()
+            .fingerprint();
+        Self {
+            list: DeviceList::new(sync_id, identity),
+            entries: 0,
+            cutoffs: BTreeMap::new(),
+            removes: false,
+        }
+    }
+
+    fn look(&mut self, world: &World) {
+        let sync_id = world.devices[0].host.as_ref().unwrap().sync_id().unwrap();
+        let store = &world.relay.store().inner;
+        let entries = store.entries(&sync_id).unwrap();
+        for entry in &entries[self.entries..] {
+            self.list.receive(&entry.bytes).unwrap();
+            let entry = Entry::decode(&entry.bytes).unwrap();
+            let body = entry.body();
+            self.removes |= match &body.kind {
+                Kind::RemoveDevice { device, .. } => *device != body.signer,
+                Kind::Reset { .. } => true,
+                _ => false,
+            };
+        }
+        self.entries = entries.len();
+        let state = self.list.state();
+        assert!(state.untrusted().is_empty(), "every removal saw the others");
+        let now: BTreeMap<_, _> = state
+            .cutoffs()
+            .iter()
+            .map(|(id, cutoff)| (*id, cutoff.number))
+            .collect();
+        for (id, number) in &self.cutoffs {
+            assert_eq!(now.get(id), Some(number), "a cut-off changed");
+        }
+        self.cutoffs = now;
+        for kept in store.snapshots(&sync_id).unwrap() {
+            let header = SnapshotHeader::decode(&kept.header).unwrap();
+            if !state.snapshot_signer_counts(&header.body().signer) {
+                continue;
+            }
+            for (id, &(number, _)) in &header.body().frontier {
+                let cutoff = self.cutoffs.get(id).copied().unwrap_or(u64::MAX);
+                assert!(cutoff >= number, "a cut-off lies below a snapshot");
+            }
+        }
+    }
+
+    fn is_current(&self, world: &World, at: usize) -> bool {
+        own_fingerprint(world, at).is_some_and(|print| self.list.state().is_current(&print))
+    }
+
+    /// The devices of `joined` that are current at the relay, or that it does not know yet.
+    fn current(&self, world: &World, joined: &[usize]) -> Vec<usize> {
+        let state = self.list.state();
+        let is_in = |at: &usize| {
+            own_fingerprint(world, *at).is_some_and(|print| {
+                state.is_current(&print)
+                    || !state.removed().contains(&print)
+                        && world.devices[*at].status().unwrap().state != State::Stopped
+            })
+        };
+        joined.iter().copied().filter(is_in).collect()
+    }
 }
 
 /// The devices that made their own writes again on top of a snapshot, under a new id. The others
@@ -386,6 +386,132 @@ impl MadeAgain {
     }
 }
 
+/// One of the devices is a thief's from some step on: it writes without pause, removes the
+/// others and adds devices of the thief's own.
+#[derive(Default)]
+struct Thieves(Vec<usize>);
+
+impl Thieves {
+    /// What the thieves do before each step.
+    fn act(
+        &mut self,
+        world: &mut World,
+        relay: &RelayList,
+        joined: &mut Vec<usize>,
+        random: &mut Random,
+    ) {
+        for at in self.0.clone() {
+            if world.devices[at].status().unwrap().state == State::Stopped {
+                continue;
+            }
+            if world.devices[at].offline {
+                world.regain_network(at);
+            }
+            world.write(at, 1);
+            let honest: Vec<usize> = relay
+                .current(world, joined)
+                .into_iter()
+                .filter(|other| !self.0.contains(other))
+                .collect();
+            match random.below(12) {
+                0 if !honest.is_empty() => {
+                    let gone = pick(random, &honest);
+                    let taken = remove(world, at, gone, true);
+                    println!("thief {at} removes {gone}: {taken}");
+                }
+                1 if self.0.len() < 3 => {
+                    if let Some(new) = add(world, at, None) {
+                        println!("thief {at} adds {new}");
+                        joined.push(new);
+                        self.0.push(new);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn pick(random: &mut Random, from: &[usize]) -> usize {
+    from[usize::try_from(random.below(from.len() as u64)).unwrap()]
+}
+
+/// Device `at` adds a new one, whose app ends at a commit of the join if `crash` says so; `None`
+/// when it cannot: it has a change of devices pending, changes its keys or was removed.
+fn add(world: &mut World, at: usize, crash: Option<(u32, bool)>) -> Option<usize> {
+    let new = world.add(char::from(
+        b'A' + u8::try_from(world.devices.len()).unwrap(),
+    ));
+    world.crash = crash.map(|(commits, offline)| Crash {
+        at: new,
+        commits,
+        offline,
+    });
+    if world.try_pair(at, new, CodeKind::Scanned) {
+        return Some(new);
+    }
+    world.relay.close(new as u64, world.now);
+    world.devices.pop();
+    world.crash = None;
+    None
+}
+
+/// Gives the recovery words again to the devices that ask for them after a restart (7.8).
+fn give_words(world: &mut World) {
+    for at in 0..world.devices.len() {
+        let change = world.devices[at].status().unwrap().change;
+        if change.is_some_and(|change| change.waits_for == ChangeWait::Words) {
+            let clock = world.clock(at);
+            let identity = PrivateKeys::from_seeds(&world.identity);
+            host!(world, at, |h, db| h.send_reset(db, identity, clock)).unwrap();
+        }
+    }
+}
+
+/// Three days, a few minutes of each online.
+fn days(world: &mut World, made_again: &mut MadeAgain) {
+    for _ in 0..3 {
+        give_words(world);
+        world.now += DAY;
+        world.pass(200);
+        made_again.look(world);
+    }
+}
+
+/// People take the thieves' devices out, whose software goes on writing all the while. Returns
+/// whether an honest device is left: a thief who removes every other first has won until the
+/// recovery words can take the database back.
+fn remove_thieves(
+    world: &mut World,
+    relay: &mut RelayList,
+    joined: &mut Vec<usize>,
+    thieves: &mut Thieves,
+    random: &mut Random,
+) -> bool {
+    for _ in 0..60 {
+        relay.look(world);
+        let current = relay.current(world, joined);
+        let (theirs, honest): (Vec<usize>, Vec<usize>) =
+            current.into_iter().partition(|at| thieves.0.contains(at));
+        if honest.is_empty() {
+            return false;
+        }
+        if theirs.is_empty() {
+            return true;
+        }
+        for gone in theirs {
+            // Refused while another change of that device's is pending.
+            remove(world, pick(random, &honest), gone, random.below(2) == 0);
+        }
+        give_words(world);
+        for _ in 0..10 {
+            thieves.act(world, relay, joined, random);
+            world.pass(1);
+        }
+    }
+    panic!("a thief stays: {:?}", relay.current(world, joined));
+}
+
 #[allow(clippy::too_many_lines, reason = "one step after another")]
 fn random_devices(seed: u64) {
     const STEPS: usize = 60;
@@ -396,40 +522,42 @@ fn random_devices(seed: u64) {
     let mut world = World::new(opts);
     // As on a real clock: it can go back.
     world.now = 1_700_000_000_000;
-    let mut current = vec![world.add('A')];
+    let mut joined = vec![world.add('A')];
     world.write(0, 2);
     world.create(0);
     world.settle();
     for name in ['B', 'C'] {
         let new = world.add(name);
         world.pair(0, new, CodeKind::Scanned, false);
-        current.push(new);
+        joined.push(new);
     }
-    // The device whose removal or reset may not have reached the relay: no second one goes
-    // meanwhile, so no two devices remove each other.
-    let mut last_remover = None;
-    // The last device that made a reset: current whatever the others did meanwhile.
-    let mut last_reset = None;
-    // Which device added and which removed each: a removal that has not seen what its target
-    // did leaves the list needing a reset (6.4), so the one that removes must have seen it.
-    let mut added = vec![(0, 1), (0, 2)];
-    let mut removed: Vec<(usize, usize)> = Vec::new();
-    // Those that left.
-    let mut left = Vec::new();
+    let mut relay = RelayList::new(&world);
+    let mut thieves = Thieves::default();
+    // In every fourth run a device is stolen.
+    let stolen_at = (seed % 4 == 3).then(|| usize::try_from(random.below(50)).unwrap());
     let mut made_again = MadeAgain::default();
     let mut checked = BTreeMap::new();
     for step in 0..STEPS {
         made_again.look(&mut world);
         check_snapshots(&mut world, &mut checked);
-        let pick = |random: &mut Random, from: &[usize]| {
-            from[usize::try_from(random.below(from.len() as u64)).unwrap()]
-        };
+        thieves.act(&mut world, &relay, &mut joined, &mut random);
+        relay.look(&world);
+        let mut current = relay.current(&world, &joined);
+        if stolen_at == Some(step) {
+            thieves.0.push(pick(&mut random, &current));
+        }
+        current.retain(|at| !thieves.0.contains(at));
+        if current.is_empty() {
+            break;
+        }
+        // Its owner, or another person, misses the stolen device.
+        if !thieves.0.is_empty() && random.below(5) == 0 {
+            let (by, gone) = (pick(&mut random, &current), pick(&mut random, &thieves.0));
+            let taken = remove(&mut world, by, gone, random.below(2) == 0);
+            println!("{by} removes the thief's {gone}: {taken}");
+        }
         let at = pick(&mut random, &current);
-        let syncs = !matches!(
-            world.devices[at].status().unwrap().state,
-            State::Joining | State::Stopped
-        );
-        let action = random.below(27);
+        let action = random.below(30);
         // Shown when a run fails.
         println!("step {step}: device {at}, action {action}, of {current:?}");
         match action {
@@ -437,69 +565,54 @@ fn random_devices(seed: u64) {
             8..=10 if world.devices[at].offline => world.regain_network(at),
             8..=10 => world.lose_network(at),
             11 | 12 => world.restart(at),
-            13 if last_remover.is_none() && current.len() > 2 && syncs => {
-                let from: Vec<usize> = current.iter().copied().filter(|&i| i != at).collect();
-                let gone = pick(&mut random, &from);
-                let print = own_fingerprint(&world, gone);
-                let known = if last_reset.is_some() {
-                    list_of(&world, at) == list_of(&world, gone)
-                } else {
-                    print.is_some() && has_seen(&world, at, gone, &added, &removed)
-                };
-                let print = print.unwrap_or_default();
-                let now = world.clock(at);
-                if known && host!(world, at, |h, db| h.remove_devices(db, &[print], now)).is_ok() {
-                    current.retain(|&i| i != gone);
-                    last_remover = Some(at);
-                    removed.push((at, gone));
+            // One device removes another, connected or not, sometimes while that one removes a
+            // third or the first.
+            13 | 28 if current.len() > 2 => {
+                let mut by = at;
+                for _ in 0..=usize::from(random.below(4) == 0) {
+                    let from: Vec<usize> = current.iter().copied().filter(|&i| i != by).collect();
+                    let gone = pick(&mut random, &from);
+                    let taken = remove(&mut world, by, gone, random.below(4) == 0);
+                    println!("{by} removes {gone}: {taken}");
+                    by = gone;
                 }
             }
-            // A device that still joins cannot add another.
-            // Nor can one that a reset removes meanwhile, or did unheard of.
-            14 | 15
-                if current.len() < 5
-                    && (last_remover.is_none() || last_reset.is_none())
-                    && !world.devices[at].offline
-                    && syncs
-                    && last_reset.is_none_or(|by| list_of(&world, at) == list_of(&world, by)) =>
-            {
-                let new = world.add(char::from(b'A' + world.devices.len() as u8));
+            // A device comes back after a long time, and its person at once removes another.
+            27 if current.len() > 2 => {
+                if !world.devices[at].offline {
+                    world.lose_network(at);
+                }
+                let others: Vec<usize> = current.iter().copied().filter(|&i| i != at).collect();
+                for _ in 0..=random.below(4) {
+                    world.write(pick(&mut random, &others), 1);
+                    world.now += random.below(5 * DAY);
+                    world.pass(200);
+                    if random.below(3) == 0 {
+                        delete_covered(&world);
+                    }
+                }
+                let gone = pick(&mut random, &others);
+                world.regain_network(at);
+                let taken = remove(&mut world, at, gone, false);
+                println!("{at}, just back, removes {gone}: {taken}");
+            }
+            14 | 15 if joined.len() < 12 && current.len() < 5 && !world.devices[at].offline => {
                 // Half of them are cut off at some commit of the join.
-                world.crash = (random.below(2) == 0).then(|| Crash {
-                    at: new,
-                    commits: random.below(30) as u32 + 1,
-                    offline: random.below(2) == 0,
-                });
-                if world.try_pair(at, new, CodeKind::Scanned) {
-                    current.push(new);
-                    added.push((at, new));
-                } else {
-                    // It has a reset or a change of keys under way, or was removed.
-                    world.relay.close(new as u64, world.now);
-                    world.devices.pop();
-                    world.crash = None;
-                }
+                let crash = (random.below(2) == 0)
+                    .then(|| (random.below(30) as u32 + 1, random.below(2) == 0));
+                joined.extend(add(&mut world, at, crash));
             }
-            16 if last_remover.is_none() && syncs => {
-                if reset(&mut world, at, &mut random) {
-                    (last_remover, last_reset) = (Some(at), Some(at));
-                }
-            }
+            16 => println!("{at} resets: {}", reset(&mut world, at, &mut random)),
             17 | 18 => delete_covered(&world),
-            // It may meet a removal made offline that has not arrived.
-            26 if current.len() > 2
-                && syncs
-                && !world.devices[at].offline
-                && last_remover != Some(at)
-                && last_reset != Some(at) =>
-            {
+            26 if current.len() > 2 => {
                 let clock = world.clock(at);
-                if host!(world, at, |h, db| h.leave(db, clock)).is_ok() {
-                    current.retain(|&i| i != at);
-                    removed.push((at, at));
-                    left.push(at);
-                    world.pass(3);
-                }
+                let taken = host!(world, at, |h, db| h.leave(db, false, clock)).is_ok();
+                println!("{at} leaves: {taken}");
+            }
+            29 => {
+                let clock = world.clock(at);
+                let taken = host!(world, at, |h, db| h.cancel_change(db, clock)).is_ok();
+                println!("{at} gives up its change: {taken}");
             }
             19 => {
                 world.crash = Some(Crash {
@@ -518,53 +631,40 @@ fn random_devices(seed: u64) {
             21 => world.now += random.below(2 * DAY),
             _ => world.pass(1 + random.below(120)),
         }
-        if let Some(at) = last_remover
-            && !world.devices[at].offline
-        {
-            world.pass(3);
-            last_remover = None;
-            if last_reset == Some(at) {
-                current = current_by(&world, at);
-            }
-        }
     }
     world.crash = None;
     for at in 0..world.devices.len() {
         world.regain_network(at);
     }
+    give_words(&mut world);
+    if !remove_thieves(
+        &mut world,
+        &mut relay,
+        &mut joined,
+        &mut thieves,
+        &mut random,
+    ) {
+        println!("the thief has won");
+        return;
+    }
     made_again.look(&mut world);
     world.pass(1_200);
     made_again.look(&mut world);
-    // One that left learns of a reset that kept it only after a restart (7.7).
-    for &at in &left {
-        world.restart(at);
+    days(&mut world, &mut made_again);
+    relay.look(&world);
+    // The last device leaves only when the person says so: here it stays.
+    let mut left = relay.current(&world, &joined);
+    if let [last] = left[..]
+        && let Some(change) = world.devices[last].status().unwrap().change
+    {
+        assert_eq!(change.kind, ChangeKind::Leave, "{change:?}");
+        let clock = world.clock(last);
+        host!(world, last, |h, db| h.cancel_change(db, clock)).unwrap();
     }
-    // One that a reset kept logs in once a day (7.8).
-    for _ in 0..3 {
-        // A reset not sent before a restart waits for the recovery words again
-        // (`identityNeeded`, 7.8).
-        for at in 0..world.devices.len() {
-            if world.devices[at].status().unwrap().identity_needed {
-                let clock = world.clock(at);
-                let identity = PrivateKeys::from_seeds(&world.identity);
-                host!(world, at, |h, db| h.send_reset(db, identity, clock)).unwrap();
-            }
-        }
-        world.now += DAY;
-        world.pass(200);
-        made_again.look(&mut world);
-    }
-    // The list one device that syncs shows is the one all of them must follow.
-    let syncs = |world: &World| {
-        let up = |at: &usize| {
-            let state = world.devices[*at].status().unwrap().state;
-            matches!(state, State::UpToDate | State::Waiting)
-        };
-        (0..world.devices.len()).find(up).expect("a device syncs")
-    };
     // A reset may keep the keys a device replaced meanwhile. No device has them any more, so
     // they hold back every snapshot (`blocksCompaction`) until the person removes them.
-    let sure = syncs(&world);
+    left.retain(|&at| relay.is_current(&world, at));
+    let sure = *left.first().expect("a device is left");
     let own: Vec<_> = (0..world.devices.len())
         .filter_map(|at| own_fingerprint(&world, at))
         .collect();
@@ -574,23 +674,21 @@ fn random_devices(seed: u64) {
         .map(|(print, _)| print)
         .collect();
     if !gone.is_empty() {
+        println!("old keys");
         let clock = world.clock(sure);
-        host!(world, sure, |h, db| h.remove_devices(db, &gone, clock)).unwrap();
-        for _ in 0..3 {
-            world.now += DAY;
-            world.pass(200);
-        }
+        host!(world, sure, |h, db| h
+            .remove_devices(db, &gone, false, clock))
+        .unwrap();
+        days(&mut world, &mut made_again);
     }
-    // Only a device that left held the key of a batch: the recovery words open it.
-    let sure = syncs(&world);
-    if world.devices[sure].status().unwrap().state == State::Waiting {
-        world.now += DAY;
-        world.pass(200);
-        let status = world.devices[sure].status().unwrap();
+    // Only a device that is gone held the key of a batch: the recovery words open it.
+    let status = world.devices[sure].status().unwrap();
+    if status.state == State::Waiting {
         assert!(
             status.notices.contains(&Notice::ResetAdvised),
             "seed {seed}: {status:?}"
         );
+        println!("a reset is advised");
         let keep: Vec<_> = list_of(&world, sure)
             .into_iter()
             .filter(|(_, current)| *current)
@@ -598,26 +696,36 @@ fn random_devices(seed: u64) {
             .collect();
         let clock = world.clock(sure);
         let identity = PrivateKeys::from_seeds(&world.identity);
-        host!(world, sure, |h, db| h.reset(db, identity, &keep, clock)).unwrap();
-        for _ in 0..3 {
-            world.now += DAY;
-            world.pass(200);
+        host!(world, sure, |h, db| h
+            .reset(db, identity, &keep, false, clock))
+        .unwrap();
+        days(&mut world, &mut made_again);
+    }
+    // A report may be on its way in the last second.
+    let is_syncing = |device: &Device| {
+        device
+            .status()
+            .is_some_and(|status| status.state == State::Syncing)
+    };
+    for _ in 0..10 {
+        if world.devices.iter().any(is_syncing) {
+            world.pass(1);
         }
     }
     made_again.look(&mut world);
-    let current = current_by(&world, syncs(&world));
+    relay.look(&world);
+    let current: Vec<usize> = (0..world.devices.len())
+        .filter(|&at| relay.is_current(&world, at))
+        .collect();
     for at in 0..world.devices.len() {
         let status = world.devices[at].status().unwrap();
         let shown = format!("seed {seed}, {at} of {current:?}: {status:?}");
         if !current.contains(&at) {
             assert_eq!(status.state, State::Stopped, "{shown}");
-            // `notDevice`: a reset came before the entry that adds it.
-            let says = status.error.map(|error| error.name);
-            let removed = says.is_none_or(|says| ["deviceRemoved", "notDevice"].contains(&says));
-            assert!(removed && (says.is_some() || left.contains(&at)), "{shown}");
             continue;
         }
         assert_eq!(status.state, State::UpToDate, "{shown}");
+        assert_eq!(status.change, None, "{shown}");
         assert_eq!(status.pending_up, 0, "{shown}");
         assert_eq!(status.pending_down, 0, "{shown}");
         assert_eq!(status.waiting_for.transactions, 0, "{shown}");
@@ -627,7 +735,8 @@ fn random_devices(seed: u64) {
     // Shown when a run fails.
     println!("made again and the signer went: {}", made_again.signer_went);
     // No update counts twice, but for the documented case that [`MadeAgain`] tells; one that a
-    // removal, a reset or a snapshot sets aside not at all.
+    // removal, a reset or a snapshot sets aside not at all. When devices only left, each update
+    // counts.
     for record in world.devices[current[0]].records().into_iter().flatten() {
         let Value::Decimal(stock) = &record.values["stock"] else {
             panic!("{record:?}");
@@ -640,6 +749,10 @@ fn random_devices(seed: u64) {
         };
         assert!(
             stock.units() <= (made + twice).into(),
+            "seed {seed}: {made} updates, {record:?}"
+        );
+        assert!(
+            relay.removes || !made_again.under.is_empty() || stock.units() == made.into(),
             "seed {seed}: {made} updates, {record:?}"
         );
     }

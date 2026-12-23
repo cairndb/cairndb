@@ -3,13 +3,12 @@
 
 use cairndb_core::{Database, Error, ErrorKind, Result};
 use cairndb_crypto::{OsRandom, PrivateKeys};
-use cairndb_sync::SendError;
 use cairndb_sync::device_list::Fingerprint;
-use cairndb_sync::protocol::{CodeInput, CodeKind, Event, Failed, PairingCode, PairingId};
+use cairndb_sync::protocol::{CodeInput, CodeKind, Event, PairingCode, PairingId};
 
 use super::host::{SyncHost, check_empty, invalid, send_error};
+use super::keys;
 use super::transport::BlobAnswer;
-use super::{keys, record};
 
 impl SyncHost {
     /// Starts sync: the host connects, and sends the transactions the database holds that it
@@ -291,15 +290,21 @@ impl SyncHost {
         self.handle(db, Event::ClearNotices { sync_id }, now)
     }
 
-    /// Removes the current devices `devices` (`spec/sync.md` section 7.7).
+    /// Removes the current devices `devices` (`spec/sync.md` section 7.7). The removal is kept at
+    /// once and made once this device is connected and holds what the relay has of them; until
+    /// then [`Status::change`](cairndb_sync::protocol::Status::change) shows it and what it waits
+    /// for. With `anyway` it does not wait for the last batches of `devices`, nor until this
+    /// device has loaded the database: if no other device has the records, they are lost.
     ///
     /// # Errors
     ///
-    /// `invalidValue` when a device is not current, or a reset or change of keys is under way.
+    /// `invalidValue` when a device is not current, or while a leave or a reset is pending;
+    /// `deviceRemoved` when this device is removed.
     pub fn remove_devices(
         &mut self,
         db: &mut Database,
         devices: &[Fingerprint],
+        anyway: bool,
         now: u64,
     ) -> Result<()> {
         let now = self.begin(now)?;
@@ -308,53 +313,64 @@ impl SyncHost {
             .ok_or_else(|| invalid("the database does not sync"))?;
         let result = self
             .machine
-            .remove_devices(&sync_id, devices, now, &OsRandom);
+            .remove_devices(&sync_id, devices, anyway, now, &OsRandom);
         self.finish_step(db, result, now)
     }
 
-    /// This device leaves the database (`spec/sync.md` section 7.7), once what it wrote is sent.
+    /// This device leaves the database (`spec/sync.md` section 7.7), once what it wrote is sent
+    /// and another device has reported that it holds everything this one holds; with `anyway`,
+    /// without that report, and without its unsent writes once their number has not gone
+    /// down for 2 minutes connected.
     ///
     /// # Errors
     ///
     /// As [`SyncHost::remove_devices`].
-    pub fn leave(&mut self, db: &mut Database, now: u64) -> Result<()> {
+    pub fn leave(&mut self, db: &mut Database, anyway: bool, now: u64) -> Result<()> {
         let now = self.begin(now)?;
         let sync_id = self
             .sync_id
             .ok_or_else(|| invalid("the database does not sync"))?;
-        let result = self.machine.leave(&sync_id, now, &OsRandom);
-        // The machine keeps a leave that failed for want of random bytes, and tries it again.
-        if matches!(
-            result,
-            Ok(_)
-                | Err(Failed {
-                    error: SendError::Random(_),
-                    ..
-                })
-        ) {
-            self.state.leaving = true;
-            record::keep_state(db, &self.state)?;
-        }
+        let result = self.machine.leave(&sync_id, anyway, now, &OsRandom);
         self.finish_step(db, result, now)
     }
 
-    /// A reset with the recovery words (`spec/sync.md` section 7.8), keeping `keep`.
+    /// Gives up the removal, leave or reset that is pending, if it is not signed yet. Giving up a
+    /// reset leaves a removal it took the place of pending: give that up in turn.
     ///
     /// # Errors
     ///
-    /// As [`SyncHost::remove_devices`]; also when `identity` is not the database's.
+    /// `invalidValue` when none is pending or it is on its way to the relay.
+    pub fn cancel_change(&mut self, db: &mut Database, now: u64) -> Result<()> {
+        let now = self.begin(now)?;
+        let sync_id = self
+            .sync_id
+            .ok_or_else(|| invalid("the database does not sync"))?;
+        let result = self.machine.cancel_change(&sync_id, now, &OsRandom);
+        self.finish_step(db, result, now)
+    }
+
+    /// A reset with the recovery words (`spec/sync.md` section 7.8), keeping `keep`, all of them
+    /// current devices, and this one; `anyway` as for a removal.
+    ///
+    /// # Errors
+    ///
+    /// As [`SyncHost::remove_devices`]; `deviceRemoved` also when `keep` names a removed device,
+    /// which has to be paired again; also when `identity` is not the database's.
     pub fn reset(
         &mut self,
         db: &mut Database,
         identity: PrivateKeys,
         keep: &[Fingerprint],
+        anyway: bool,
         now: u64,
     ) -> Result<()> {
         let now = self.begin(now)?;
         let sync_id = self
             .sync_id
             .ok_or_else(|| invalid("the database does not sync"))?;
-        let result = self.machine.reset(&sync_id, identity, keep, now, &OsRandom);
+        let result = self
+            .machine
+            .reset(&sync_id, identity, keep, anyway, now, &OsRandom);
         self.finish_step(db, result, now)
     }
 

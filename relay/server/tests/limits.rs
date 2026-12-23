@@ -155,20 +155,19 @@ fn snapshot_headers_count_against_the_quota() {
 }
 
 #[test]
-fn snapshot_heads_name_entries_the_relay_holds_but_a_few() {
+fn snapshot_heads_name_entries_the_relay_holds() {
     let mut world = World::new();
     world.ready_for_snapshots();
-    // 17 made-up heads: the 17th it lacks, in the order of the sorted heads, is named.
-    let header = world.header(1, None, 17);
+    // The first it lacks, in the order of the sorted heads, is named.
+    let header = world.header(1, None, 2);
     assert_eq!(
         world.put_snapshot(header),
         Body::Error {
             code: ErrorCode::UnknownParent.code(),
-            value: Value::Bytes(made_up_hash(16).to_vec()),
+            value: Value::Bytes(made_up_hash(0).to_vec()),
         }
     );
-    // 16 are entries its signer may not have sent yet.
-    let header = world.header(1, None, 16);
+    let header = world.header(1, None, 0);
     assert_eq!(world.put_snapshot(header), Body::Ok);
 }
 

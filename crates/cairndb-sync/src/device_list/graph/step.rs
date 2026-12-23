@@ -5,7 +5,7 @@
 //!
 //! - `e` saw every entry of the set (the list grows at its end). No reset saw `e`, and `e` saw
 //!   every reset, so it is void by a reset (step 2) exactly when some reset knows its signer and
-//!   does not keep it, and no reset that saw that one keeps it (`doomed`). Its signer is
+//!   does not keep it (`doomed`). Its signer is
 //!   current, so it has an add that stands among `e`'s ancestors and no removal point: `e`
 //!   stands (step 4). An `addDevice` adds a device that is neither current nor removed, so no
 //!   entry of that device stands or is a removal point yet, and it becomes current. A

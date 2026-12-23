@@ -13,6 +13,7 @@ export type {
   DatabaseSync,
   PairingCode,
   PairingEvent,
+  PendingChange,
   SyncDevice,
   SyncNotice,
   SyncState,

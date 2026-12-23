@@ -437,13 +437,15 @@ impl WasmSync {
             .map_err(|e| js(&e))
     }
 
-    /// Removes the current devices of `fingerprints` (64 hex digits each).
+    /// Removes the current devices of `fingerprints` (64 hex digits each); with `anyway`,
+    /// without waiting for their last batches, nor until this device has loaded the database.
     #[wasm_bindgen(js_name = removeDevices)]
     #[allow(clippy::needless_pass_by_value)]
     pub fn remove_devices(
         &mut self,
         db: &mut WasmDatabase,
         fingerprints: Vec<String>,
+        anyway: bool,
         now: f64,
     ) -> JsResult<()> {
         let devices = fingerprints
@@ -452,21 +454,31 @@ impl WasmSync {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| js(&e))?;
         self.call(db, |host, db| {
-            host.remove_devices(db, &devices, millis(now))
+            host.remove_devices(db, &devices, anyway, millis(now))
         })
     }
 
-    pub fn leave(&mut self, db: &mut WasmDatabase, now: f64) -> JsResult<()> {
-        self.call(db, |host, db| host.leave(db, millis(now)))
+    /// This device leaves; with `anyway`, without another device's report that it holds
+    /// everything this one holds, and without its own writes that it cannot send.
+    pub fn leave(&mut self, db: &mut WasmDatabase, anyway: bool, now: f64) -> JsResult<()> {
+        self.call(db, |host, db| host.leave(db, anyway, millis(now)))
     }
 
-    /// A reset with the recovery words, keeping the devices of `keep`.
+    /// Gives up the removal, leave or reset that is pending.
+    #[wasm_bindgen(js_name = cancelChange)]
+    pub fn cancel_change(&mut self, db: &mut WasmDatabase, now: f64) -> JsResult<()> {
+        self.call(db, |host, db| host.cancel_change(db, millis(now)))
+    }
+
+    /// A reset with the recovery words, keeping the devices of `keep`; with `anyway`, without
+    /// waiting for the last batches of the others.
     #[allow(clippy::needless_pass_by_value)]
     pub fn reset(
         &mut self,
         db: &mut WasmDatabase,
         words: &str,
         keep: Vec<String>,
+        anyway: bool,
         now: f64,
     ) -> JsResult<()> {
         let identity = identity(words).map_err(|e| js(&e))?;
@@ -475,10 +487,12 @@ impl WasmSync {
             .map(|f| fingerprint(f))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| js(&e))?;
-        self.call(db, |host, db| host.reset(db, identity, &keep, millis(now)))
+        self.call(db, |host, db| {
+            host.reset(db, identity, &keep, anyway, millis(now))
+        })
     }
 
-    /// The recovery words again, for a reset that waits after a restart (`identityNeeded`).
+    /// The recovery words again, for a reset that waits for them after a restart (`words`).
     #[wasm_bindgen(js_name = sendReset)]
     pub fn send_reset(&mut self, db: &mut WasmDatabase, words: &str, now: f64) -> JsResult<()> {
         let identity = identity(words).map_err(|e| js(&e))?;

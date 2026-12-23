@@ -104,6 +104,8 @@ pub(super) struct Snapshots {
     cannot_make: bool,
     /// The frontier the relay refused as below what it deleted: it is not offered again.
     pub(super) too_low: Frontier,
+    /// The relay refused a header with `listChanged` since one was last stored.
+    signed_again: bool,
     /// The epoch of a snapshot this device wants and holds no key for.
     pub(super) no_key: Option<u32>,
     /// The frontier the core compacted to (8.3).
@@ -882,10 +884,15 @@ impl DatabaseSync {
     /// Whether the relay had batches this device lacks and gives none of them: a snapshot made
     /// here would lie below what the relay deleted.
     fn lacks_deleted_batches(&self) -> bool {
+        self.lacks_deleted_batches_but(&[])
+    }
+
+    /// The same, of other device ids than `ids`.
+    pub(super) fn lacks_deleted_batches_but(&self, ids: &[DeviceId]) -> bool {
         self.snapshots.behind
             && self.frontier_ceiling().iter().any(|(id, head)| {
                 let held = self.processed.get(id).max(self.fetched.get(id));
-                held.is_none_or(|held| held < head) && *head > 0
+                held.is_none_or(|held| held < head) && *head > 0 && !ids.contains(id)
             })
     }
 
@@ -1271,6 +1278,7 @@ impl DatabaseSync {
         };
         self.snapshots.current = Some(header.body().snapshot_id);
         self.snapshots.current_key = Some(header.hash());
+        self.snapshots.signed_again = false;
         self.snapshots.null_required = false;
         self.snapshots.fork_floor = None;
         self.snapshots.tried.clear();
@@ -1283,25 +1291,27 @@ impl DatabaseSync {
 
     /// The relay refused this device's snapshot (8.4, "Upload"; section 13). After a retry
     /// code, a code to log in again, `unknownEpoch` or `unknownDevice`, the same header goes
-    /// again once the hold is over, or the login, or the entries the relay lacks (sent first).
+    /// again (after `listChanged`, one signed anew over the same content) once the hold is over, or the login, or the entries the relay lacks (sent first).
     /// Otherwise it is dropped, with its content's blob: after `snapshotConflict` the current
     /// one is fetched, after `gap` the relay's heads, and a duty is tried again at the next
     /// exchange, with a frontier the relay holds. Other errors go on as for any request.
     ///
     /// `snapshotConflict` naming this header's own snapshot means an earlier send of it was
     /// stored and its reply lost: it is taken as stored, and its content kept.
+    ///
+    /// Whether the database waits as after any refused request, before it goes on.
     pub(crate) fn snapshot_refused(
         &mut self,
         code: ErrorCode,
         value: &Value,
         out: &mut Vec<Action>,
-    ) {
+    ) -> bool {
         if code == ErrorCode::SnapshotConflict
             && let Some((header, _)) = &self.snapshots.putting
             && matches!(value, Value::Bytes(id) if id[..] == header.body().snapshot_id[..])
         {
             self.snapshot_stored(out);
-            return;
+            return false;
         }
         if code == ErrorCode::SnapshotConflict
             && let Some((header, _)) = &self.snapshots.putting
@@ -1316,15 +1326,27 @@ impl DatabaseSync {
             }
         }
         let Some((header, _)) = self.snapshots.putting.take() else {
-            return;
+            return false;
         };
+        if code == ErrorCode::ListChanged {
+            // The header is signed again over the same content, once the newest list is here.
+            let body = header.body();
+            let making = Making {
+                id: body.snapshot_id,
+                frontier: body.frontier.clone(),
+                epoch: body.epoch,
+            };
+            self.snapshots.made = Some((making, body.address, body.size, body.content));
+            self.entries_due = true;
+            return std::mem::replace(&mut self.snapshots.signed_again, true);
+        }
         let lacks_entry = matches!(code, ErrorCode::UnknownEpoch | ErrorCode::UnknownDevice);
         if lacks_entry || matches!(code.handling(), Handling::Retry | Handling::Login) {
             self.snapshots.putting = Some((header, false));
             if lacks_entry {
                 self.send_entries_relay_lacks(out);
             }
-            return;
+            return true;
         }
         if code != ErrorCode::BlobNotFound {
             self.drop_blob(header.body().address, out);
@@ -1345,6 +1367,10 @@ impl DatabaseSync {
                 .collect();
         }
         self.set_error(code.name(), Some(code), None);
+        !matches!(
+            code,
+            ErrorCode::SnapshotConflict | ErrorCode::Gap | ErrorCode::BlobNotFound
+        )
     }
 
     /// Signs the header of content made, and looks at making, the compaction gate and the
@@ -1377,14 +1403,23 @@ impl DatabaseSync {
             self.drop_blob(header.body().address, out);
             self.snapshots.check_due = true;
         }
-        if let Some((making, address, size, content)) = self.snapshots.made.take() {
+        // Signed on the relay's list as it is here: not while entries are on their way.
+        let may_sign = !self.entries_due && !self.in_flight;
+        if may_sign && let Some((making, address, size, content)) = self.snapshots.made.take() {
+            if self.is_above_a_cutoff(&making.frontier) {
+                // A removal came since: the content holds what it cut off.
+                self.drop_blob(address, out);
+                self.snapshots.check_due = true;
+                return Ok(());
+            }
             let body = HeaderBody {
                 sync_id: self.sync_id,
                 snapshot_id: making.id,
                 previous: self
                     .current_header()
                     .map(|header| header.body().snapshot_id),
-                heads: self.list.state().heads().iter().copied().collect(),
+                // As the relay holds it: it refuses a head it does not know.
+                heads: self.heads_without_outbox(),
                 frontier: making.frontier.clone(),
                 epoch: making.epoch,
                 address,
@@ -1582,8 +1617,8 @@ impl DatabaseSync {
     /// The devices that may go on only once there is a snapshot (8.4, "When"), so that waiting
     /// for their report would wait for good: the relay has none now, but may have had one,
     /// before a removal or a reset, and have deleted the batches it covered. They are those from
-    /// which nothing came, neither a report of any batch nor a batch, and those whose last report is behind
-    /// an earlier snapshot: a reset kept them after they were removed.
+    /// which nothing came, neither a report of any batch nor a batch, and those whose last report
+    /// is behind an earlier snapshot, one made beyond what was stable.
     fn waiting_for_a_snapshot(&self) -> BTreeSet<Fingerprint> {
         let state = self.list.state();
         let had_one = self.snapshots.null_required || state.highest_epoch() > 1;
@@ -1640,7 +1675,8 @@ impl DatabaseSync {
     }
 
     /// Whether this device may make a snapshot now: current and settled, joined, and with no
-    /// other snapshot under way.
+    /// other snapshot under way. Not while a cut-off is disputed or its removal not trusted
+    /// (6.4): the reset that settles it may name a lower one than the snapshot would.
     fn may_make_snapshot(&self) -> bool {
         self.snapshots.making.is_none()
             && self.snapshots.made.is_none()
@@ -1650,7 +1686,16 @@ impl DatabaseSync {
             && self.is_current_device()
             && self.lifecycle.is_settled()
             && !self.lifecycle.is_new_keys_needed()
+            && !self.list.state().reset_advised()
             && !self.lacks_deleted_batches()
+    }
+
+    /// Whether `frontier` names a batch above a cut-off.
+    fn is_above_a_cutoff(&self, frontier: &Frontier) -> bool {
+        let cutoffs = self.list.state().cutoffs();
+        frontier
+            .iter()
+            .any(|(id, (n, _))| cutoffs.get(id).is_some_and(|cutoff| *n > cutoff.number))
     }
 
     /// The highest batch a frontier may name for each id: what the relay holds, and for a

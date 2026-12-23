@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use super::change::AskedChange;
 use super::codes::ErrorCode;
 use super::events::{FrontierBatch, NewKeysReason, SealingHeld};
 use crate::cbor::Item;
@@ -39,12 +40,9 @@ pub struct SyncState {
     pub outbox_entries: Vec<Vec<u8>>,
     /// The grants of the last [`Action::Outbox`](super::Action::Outbox).
     pub outbox_grants: Vec<Vec<u8>>,
-    /// Whether the app asked this device to leave
-    /// ([`Connection::leave`](super::Connection::leave)): set when `leave` returns `Ok`, or
-    /// `Failed` with [`SendError::Random`](crate::SendError::Random), and kept; the leave is
-    /// made once nothing waits to be sent. Once this device shows as removed in the status the
-    /// field has no effect, and the caller may clear it.
-    pub leaving: bool,
+    /// The change of devices the app asked for that the relay has not taken yet, from
+    /// [`Action::Change`](super::Action::Change).
+    pub change: Option<AskedChange>,
     /// Why new keys are needed: from [`Action::NewKeysNeeded`](super::Action::NewKeysNeeded)
     /// until the caller gives them with
     /// [`Connection::replace_keys`](super::Connection::replace_keys) (it is not read while
@@ -96,7 +94,7 @@ mod key {
     pub(super) const PAIRED_ADDS: u64 = 6;
     pub(super) const OUTBOX_ENTRIES: u64 = 7;
     pub(super) const OUTBOX_GRANTS: u64 = 8;
-    pub(super) const LEAVING: u64 = 9;
+    pub(super) const CHANGE: u64 = 9;
     pub(super) const NEW_KEYS_NEEDED: u64 = 10;
     pub(super) const EARLIER_KEYS: u64 = 11;
     pub(super) const SEALING_HELD: u64 = 12;
@@ -133,7 +131,7 @@ impl SyncState {
             list(&self.outbox_entries, |b| bytes(b)),
         );
         put(key::OUTBOX_GRANTS, list(&self.outbox_grants, |b| bytes(b)));
-        put(key::LEAVING, self.leaving.then_some(Item::Bool(true)));
+        put(key::CHANGE, self.change.as_ref().map(AskedChange::item));
         put(
             key::NEW_KEYS_NEEDED,
             self.new_keys_needed
@@ -228,7 +226,7 @@ impl SyncState {
                 key::PAIRED_ADDS => state.paired_adds = some_of(item, fixed)?,
                 key::OUTBOX_ENTRIES => state.outbox_entries = some_of(item, read_bytes)?,
                 key::OUTBOX_GRANTS => state.outbox_grants = some_of(item, read_bytes)?,
-                key::LEAVING => state.leaving = only_true(item)?,
+                key::CHANGE => state.change = Some(AskedChange::read(item)?),
                 key::NEW_KEYS_NEEDED => {
                     state.new_keys_needed = Some(reason_of(unsigned(item)?)?);
                 }

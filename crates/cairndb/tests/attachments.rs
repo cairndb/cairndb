@@ -424,8 +424,8 @@ fn a_changed_last_byte_gives_no_end_of_content() {
     // The padding's last bytes, in the only chunk: nothing at all comes.
     change_file(
         &path,
-        "UPDATE cairn_content_parts SET bytes = CAST(
-            substr(bytes, 1, length(bytes) - 1) || x'ff' AS BLOB) WHERE offset = 0",
+        "UPDATE cairn_content_parts SET bytes = CAST(substr(bytes, 1, length(bytes) - 1)
+            || iif(substr(bytes, -1) = x'ff', x'00', x'ff') AS BLOB) WHERE offset = 0",
     );
     let db = open_at(Location::File(&path), &platform);
     let mut out = Vec::new();

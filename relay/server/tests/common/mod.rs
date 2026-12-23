@@ -110,13 +110,7 @@ impl World {
             now: 1_000_000,
             next_id: 0,
         };
-        for (connection, last) in [(A, 1), (B, 2), (X, 3)] {
-            let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, last));
-            world
-                .relay
-                .connect(connection, address, None, world.now, &SEEDED)
-                .unwrap();
-        }
+        world.connect();
         let created = world.request(
             A,
             Body::CreateDatabase {
@@ -134,6 +128,22 @@ impl World {
     }
 
     /// Sends `body` from `connection` and returns the reply.
+    /// The relay stops and starts again on its store, and the devices connect again.
+    pub fn restart(&mut self) {
+        self.relay = Relay::new(Settings::new(ORIGIN), self.relay.store().clone());
+        self.connect();
+    }
+
+    /// Opens the connections, none logged in.
+    fn connect(&mut self) {
+        for (connection, last) in [(A, 1), (B, 2), (X, 3)] {
+            let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, last));
+            self.relay
+                .connect(connection, address, None, self.now, &SEEDED)
+                .unwrap();
+        }
+    }
+
     pub fn request(&mut self, connection: u64, body: Body) -> Body {
         self.next_id += 1;
         let bytes = Message::new(self.next_id, body).encode();

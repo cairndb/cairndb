@@ -6,14 +6,14 @@ use super::flows::started_from_a_snapshot;
 use super::*;
 
 /// The header of the relay's current snapshot.
-fn current_header(world: &World, at: usize) -> Option<SnapshotHeader> {
+pub(crate) fn current_header(world: &World, at: usize) -> Option<SnapshotHeader> {
     let sync_id = world.devices[at].host.as_ref().unwrap().sync_id().unwrap();
     let header = world.relay.store().inner.snapshot(&sync_id).unwrap();
     header.map(|header| SnapshotHeader::decode(&header).unwrap())
 }
 
 /// The relay deletes, for every id, the batches the current snapshot covers and `more`.
-fn delete_covered_and(world: &World, at: usize, more: u64) {
+pub(crate) fn delete_covered_and(world: &World, at: usize, more: u64) {
     let header = current_header(world, at).expect("a snapshot is current");
     let frontier = &header.body().frontier;
     let deleted = frontier.iter().map(|(id, (n, _))| (*id, *n + more));
@@ -21,7 +21,7 @@ fn delete_covered_and(world: &World, at: usize, more: u64) {
 }
 
 /// A and B with a current snapshot, and C, not paired yet.
-fn with_a_snapshot() -> (World, [usize; 3]) {
+pub(crate) fn with_a_snapshot() -> (World, [usize; 3]) {
     with_a_snapshot_under(options())
 }
 
@@ -59,7 +59,7 @@ fn write_2_mb(world: &mut World, at: usize) {
     host!(world, at, |h, db| h.local_writes(db, clock)).unwrap();
 }
 
-fn assert_up_to_date(world: &World, devices: &[usize]) {
+pub(crate) fn assert_up_to_date(world: &World, devices: &[usize]) {
     for &at in devices {
         let status = world.devices[at].status().unwrap();
         assert_eq!(status.state, State::UpToDate, "{at}: {status:?}");
@@ -96,57 +96,51 @@ fn a_snapshot_below_what_the_relay_deleted_is_downloaded_once() {
     }
 }
 
-/// C, offline, is removed; a snapshot covers later batches and the relay deletes those. A reset
-/// keeps C and removes the snapshot's signer, so the relay has no current snapshot. C lacks
-/// what was deleted, and makes none; the device that holds it does. D joins from it, and all
-/// end with every record.
+/// C is paired and loses the network before it loaded anything; a snapshot is current and the
+/// relay deleted what it covers. A reset removes its signer, so the relay has none. C lacks what
+/// was deleted, and makes none; the device that holds it does. D joins from it, and all end with
+/// every record.
 #[test]
 fn a_device_that_lacks_deleted_batches_leaves_the_snapshot_to_one_that_holds_them() {
     for restarts in [false, true] {
         let (mut world, [a, b, c]) = with_a_snapshot();
-        world.pair(a, c, CodeKind::Scanned, false);
-        world.settle();
-        world.report();
-        world.lose_network(c);
-        let (now, fc) = (world.now, fingerprint(&world, c));
-        host!(world, a, |h, db| h.remove_devices(db, &[fc], now)).unwrap();
-        let before = current_header(&world, a).unwrap().body().snapshot_id;
-        for at in [a, b] {
-            world.write(at, 2);
-            world.settle();
-        }
-        world.report();
-        world.report();
-        let header = current_header(&world, a).expect("a snapshot is current");
-        assert_ne!(header.body().snapshot_id, before, "a later one");
         delete_covered_and(&world, a, 0);
-        let signer = header.body().signer;
+        world.endless_snapshots_of = Some(c);
+        world.pair(a, c, CodeKind::Scanned, false);
+        world.lose_network(c);
+        world.restart(c);
+        world.endless_snapshots_of = None;
+        let signer = current_header(&world, a).unwrap().body().signer;
         let stays = if fingerprint(&world, a) == signer {
             b
         } else {
             a
         };
         world.snapshots_asked = 0;
-        // C is back first: it is refused as removed.
-        world.regain_network(c);
-        world.pass(5);
-        let (now, identity) = (world.now, PrivateKeys::from_seeds(&world.identity));
-        host!(world, stays, |h, db| h.reset(db, identity, &[fc], now)).unwrap();
-        world.pass(1);
-        assert!(current_header(&world, stays).is_none(), "its signer went");
+        let (now, fc) = (world.now, fingerprint(&world, c));
+        let identity = PrivateKeys::from_seeds(&world.identity);
+        host!(world, stays, |h, db| h.reset(
+            db,
+            identity,
+            &[fc],
+            false,
+            now
+        ))
+        .unwrap();
+        world.run_until(|world| current_header(world, stays).is_none());
         // C is alone for a while, and told that the relay has no snapshot to give.
         world.lose_network(stays);
+        world.regain_network(c);
         if restarts {
+            world.pass(2);
             world.restart(c);
             world.restart(stays);
         }
         world.write(c, 1);
-        // Refused as removed meanwhile, C logs in once a day (7.8).
-        world.now += 24 * 60 * 60 * 1_000;
         world.pass(400);
         assert!(current_header(&world, c).is_none(), "C makes none");
         let status = world.devices[c].status().unwrap();
-        assert_eq!(status.state, State::Waiting, "{status:?}");
+        assert_ne!(status.state, State::UpToDate, "{status:?}");
         assert_eq!(status.error.unwrap().name, "snapshotRequired");
         world.regain_network(stays);
         world.pass(400);
@@ -177,9 +171,8 @@ fn a_device_left_alone_makes_the_snapshot_a_new_one_joins_from() {
             a
         };
         let (now, identity) = (world.now, PrivateKeys::from_seeds(&world.identity));
-        host!(world, stays, |h, db| h.reset(db, identity, &[], now)).unwrap();
-        world.pass(5);
-        assert!(current_header(&world, stays).is_none(), "its signer went");
+        host!(world, stays, |h, db| h.reset(db, identity, &[], false, now)).unwrap();
+        world.run_until(|world| current_header(world, stays).is_none());
         for _ in 0..writes {
             world.write(stays, 2);
             world.pass(100);
@@ -258,9 +251,15 @@ fn a_device_that_cannot_make_a_snapshot_so_large_waits_until_the_option_is_raise
         assert_eq!(current.body().signer, signer);
         let now = world.now;
         if leaves {
-            host!(world, goes, |h, db| h.leave(db, now)).unwrap();
+            host!(world, goes, |h, db| h.leave(db, false, now)).unwrap();
         } else {
-            host!(world, stays, |h, db| h.remove_devices(db, &[signer], now)).unwrap();
+            host!(world, stays, |h, db| h.remove_devices(
+                db,
+                &[signer],
+                false,
+                now
+            ))
+            .unwrap();
         }
         world.pass(5);
         assert!(current_header(&world, stays).is_none(), "its signer went");

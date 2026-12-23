@@ -10,6 +10,7 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 use super::{RemovedWork, SyncState};
 use crate::cbor::Item;
 use crate::error::Error;
+use crate::protocol::change::{AskedChange, ChangeKind};
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{FrontierBatch, NewKeysReason, SealingHeld};
 
@@ -49,6 +50,28 @@ fn list<T>(value: Option<&Value>, read: impl Fn(&Value) -> T) -> Vec<T> {
     })
 }
 
+/// The change of devices asked for that a vector case gives.
+fn change(value: &Value) -> AskedChange {
+    let kind = match value["kind"].as_str().unwrap() {
+        "remove" => ChangeKind::Remove,
+        "leave" => ChangeKind::Leave,
+        "reset" => ChangeKind::Reset,
+        other => panic!("change {other}"),
+    };
+    let anyway = |value: &Value| value["anyway"].as_bool().unwrap();
+    let removes = list(value.get("removes"), |v| (fixed(&v["device"]), anyway(v)));
+    AskedChange {
+        kind,
+        anyway: anyway(value),
+        removes: removes.into_iter().collect(),
+        keep: list(value.get("keep"), fixed),
+        known: list(value.get("known"), fixed),
+        target: vector(&value["target"]),
+        arrived: value["arrived"].as_u64().unwrap(),
+        waited: vector(&value["waited"]),
+    }
+}
+
 /// The state a vector case gives, its parts named as the spec names them.
 fn state_of(case: &Value) -> SyncState {
     let part = |name: &str| case.get(name);
@@ -61,7 +84,7 @@ fn state_of(case: &Value) -> SyncState {
         other => panic!("reason {other}"),
     };
     let code = |name: &str| {
-        (1..=29)
+        (1..=31)
             .filter_map(ErrorCode::from_code)
             .find(|code| code.name() == name)
             .unwrap()
@@ -75,7 +98,7 @@ fn state_of(case: &Value) -> SyncState {
         paired_adds: list(part("pairedAdds"), fixed),
         outbox_entries: list(part("outboxEntries"), |v| hex(v.as_str().unwrap())),
         outbox_grants: list(part("outboxGrants"), |v| hex(v.as_str().unwrap())),
-        leaving: part("leaving").is_some_and(|v| v.as_bool().unwrap()),
+        change: part("change").map(change),
         new_keys_needed: part("newKeysNeeded").map(|v| reason(v.as_str().unwrap())),
         earlier_keys: list(part("earlierKeys"), |pair| {
             (fixed(&pair[0]), pair[1].as_u64().unwrap())
@@ -181,17 +204,44 @@ fn every_part_goes_round_and_back() {
     }
 }
 
+/// The CBOR of a map of `pairs`.
+fn map(pairs: Vec<(u64, Item)>) -> Vec<u8> {
+    let pairs = pairs.into_iter();
+    Item::Map(
+        pairs
+            .map(|(key, item)| (Item::Unsigned(key), item))
+            .collect(),
+    )
+    .encode()
+}
+
+/// A change asked for has a known kind, its devices in order, and only the lists its kind has.
+#[test]
+fn a_change_in_another_form_is_refused() {
+    let asked = |kind, devices: &[u8], known: &[u8]| {
+        let list =
+            |ids: &[u8]| Item::Array(ids.iter().map(|&b| Item::Bytes(vec![b; 32])).collect());
+        Item::Array(vec![
+            Item::Unsigned(kind),
+            Item::Bool(false),
+            list(devices),
+            list(known),
+        ])
+    };
+    for (change, why) in [
+        (asked(4, &[], &[]), "an unknown kind of change"),
+        (asked(1, &[], &[]), "a removal of no device"),
+        (asked(2, &[1], &[]), "a leave that names a device"),
+        (asked(1, &[2, 1], &[]), "devices out of order"),
+        (asked(3, &[1], &[]), "a reset with no known device"),
+    ] {
+        let bytes = map(vec![(9, change)]);
+        assert_eq!(SyncState::decode(&bytes), Err(Error::Malformed), "{why}");
+    }
+}
+
 #[test]
 fn other_encodings_are_refused() {
-    let map = |pairs: Vec<(u64, Item)>| {
-        Item::Map(
-            pairs
-                .into_iter()
-                .map(|(key, item)| (Item::Unsigned(key), item))
-                .collect(),
-        )
-        .encode()
-    };
     let bytes32 = Item::Bytes(vec![1; 32]);
     for (bytes, why) in [
         (Item::Array(Vec::new()).encode(), "not a map"),
@@ -202,10 +252,6 @@ fn other_encodings_are_refused() {
         (
             map(vec![(1, Item::Bool(false))]),
             "created written as false",
-        ),
-        (
-            map(vec![(9, Item::Bool(false))]),
-            "leaving written as false",
         ),
         (
             map(vec![(15, Item::Bool(false))]),
@@ -261,7 +307,7 @@ fn other_encodings_are_refused() {
     }
     // Keys out of order are refused by the reader.
     assert_eq!(
-        SyncState::decode(&hex("a209f501f5")),
+        SyncState::decode(&hex("a20ff501f5")),
         Err(Error::Malformed),
         "keys out of order"
     );

@@ -179,6 +179,7 @@ export type SyncCall =
   | "cancelPairing"
   | "removeDevices"
   | "leave"
+  | "cancelChange"
   | "reset"
   | "sendReset";
 

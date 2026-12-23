@@ -13,8 +13,8 @@
 //! does (a refused login, a removed device, a session expired, 90 seconds of silence).
 //!
 //! Further tests start from such a world and go on with a device's lifetime: a device removed
-//! while its late work is on the relay (others set it aside), a reset with the recovery words
-//! that brings a removed device back, and a database copied to another machine that makes new
+//! while its late work is on the relay (others set it aside), a removal and a leave that wait, a reset
+//! with the recovery words, and a database copied to another machine that makes new
 //! keys, and new devices that join by pairing (section 9). Reports go between the devices
 //! throughout (8.1).
 //!
@@ -36,9 +36,10 @@ use cairndb_crypto::{Key, PrivateKeys, RandomSource, Seeds, make_grant};
 use cairndb_sync::batch::{Link, OwnChain};
 use cairndb_sync::device_list::{Body, DeviceId, Entry, Fingerprint, KeyBytes, Kind, device_id};
 use cairndb_sync::protocol::{
-    Action, Body as MessageBody, CodeInput, CodeKind, Connection, DatabaseSync, Event, Joining,
-    Message, NewDatabase, NewKeysReason, Notice, PairingCode, PairingId, PairingUpdate,
-    SealingHeld, State, Stored, SyncOptions, SyncState, Unacknowledged,
+    Action, AskedChange, Body as MessageBody, ChangeKind, ChangeWait, CodeInput, CodeKind,
+    Connection, DatabaseSync, Event, Joining, Message, NewDatabase, NewKeysReason, Notice,
+    PairingCode, PairingId, PairingUpdate, SealingHeld, State, Stored, SyncOptions, SyncState,
+    Unacknowledged,
 };
 use cairndb_sync::report::ReportHeader;
 
@@ -181,8 +182,8 @@ struct Record {
     earlier_keys: Vec<(Fingerprint, u64)>,
     /// The old keys' seeds while a change of keys waits (`Stored::previous_device`).
     previous: Option<[[u8; 32]; 3]>,
-    /// Whether the app asked to leave (`SyncState::leaving`).
-    leaving: bool,
+    /// The change of devices asked for (`SyncState::change`).
+    change: Option<AskedChange>,
     sealing_held: Option<SealingHeld>,
 }
 
@@ -250,6 +251,7 @@ impl Record {
             }),
             Action::NewKeysNeeded { reason, .. } => self.new_keys_needed = Some(*reason),
             Action::SealingHeld { held, .. } => self.sealing_held.clone_from(held),
+            Action::Change { change, .. } => self.change.clone_from(change),
             Action::ForgetPreviousKeys {
                 fingerprint,
                 sequence,
@@ -867,7 +869,7 @@ fn stored(device: &Device) -> Stored {
             target: (!device.writes).then(BTreeMap::new),
             outbox_entries: record.outbox.0.clone(),
             outbox_grants: record.outbox.1.clone(),
-            leaving: record.leaving,
+            change: record.change.clone(),
             new_keys_needed: record.new_keys_needed,
             earlier_keys: record.earlier_keys.clone(),
             sealing_held: record.sealing_held.clone(),
@@ -1152,8 +1154,8 @@ const A: usize = 0;
 const B: usize = 1;
 const C: usize = 2;
 
-/// C's late work reaches the relay while A and B are away; A, still away, removes C from the
-/// batches it holds (7.7). A sends the removal, then B comes back. A and B set C's late work
+/// C's late work reaches the relay while A and B are away; A, still away, removes C and does not
+/// wait for its batches (`anyway`, 7.7). A sends the removal, then B comes back. A and B set C's late work
 /// aside and end with the same records; C, back online, learns it was removed and stops.
 #[test]
 fn a_removed_devices_late_work_is_set_aside() {
@@ -1168,7 +1170,7 @@ fn a_removed_devices_late_work_is_set_aside() {
         let c = world.fingerprint(C);
         let actions = world.devices[A]
             .machine
-            .remove_devices(&SYNC_ID, &[c], world.now, &random)
+            .remove_devices(&SYNC_ID, &[c], true, world.now, &random)
             .unwrap();
         world.carry(A, actions);
         // A's removal reaches the relay before B comes back. (Had B taken C's late work in
@@ -1212,48 +1214,85 @@ fn a_removed_devices_late_work_is_set_aside() {
     });
 }
 
-/// A removes B; B, stopped, resets with the recovery words and keeps A (7.8). C, not kept, is
-/// removed by the reset. B is reinstated, and A and B go on writing to the same records.
+/// The state of device `at`'s change of devices, as its app is shown it.
+fn change(world: &World<'_>, at: usize) -> Option<(ChangeKind, ChangeWait)> {
+    let status = world.devices[at].machine.status(&SYNC_ID).unwrap();
+    status.change.map(|change| (change.kind, change.waits_for))
+}
+
+/// A, away, removes C, which goes on writing: until A is back and holds what the relay had of C
+/// then, C stays current and the app is shown that the removal waits (7.7). A restart keeps it.
+/// Nothing C wrote before is set aside.
 #[test]
-fn a_reset_brings_a_removed_device_back() {
+fn a_removal_waits_for_a_connection_and_the_devices_batches() {
+    cases(|seed| {
+        let random = Random(Cell::new(seed));
+        let (mut world, _) = world(seed, &random);
+        world.go_offline(A);
+        let c = world.fingerprint(C);
+        let actions = world.devices[A]
+            .machine
+            .remove_devices(&SYNC_ID, &[c], false, world.now, &random)
+            .unwrap();
+        world.carry(A, actions);
+        world.write(C, 3);
+        world.write(A, 1);
+        world.settle();
+        let waiting = Some((ChangeKind::Remove, ChangeWait::Connection));
+        assert_eq!(change(&world, A), waiting);
+        if seed % 2 == 1 {
+            world.restart(A);
+            assert_eq!(change(&world, A), waiting);
+        }
+        let status = world.devices[A].machine.status(&SYNC_ID).unwrap();
+        assert!(status.devices.iter().all(|d| d.current));
+        assert_eq!(status.pending_up, 1, "nothing is sealed meanwhile");
+        assert_eq!(world.devices[A].record.outbox.0.len(), 0);
+
+        world.go_online(A);
+        world.settle();
+        world.write(B, 1);
+        world.settle();
+        assert_eq!(change(&world, A), None);
+        for at in [A, B] {
+            assert_eq!(world.devices[at].quarantined, 0);
+        }
+        let status = world.devices[C].machine.status(&SYNC_ID).unwrap();
+        assert_eq!(status.state, State::Stopped);
+        assert_same_records(&world, A, &[C]);
+    });
+}
+
+/// B resets with the recovery words and keeps A (7.8): C is removed, and A and B go on writing
+/// to the same records. A restart before the reset is made keeps it asked for, and asks for the
+/// words again; B goes on syncing meanwhile.
+#[test]
+fn a_reset_removes_the_devices_it_does_not_keep() {
     cases(|seed| {
         let random = Random(Cell::new(seed));
         let (mut world, identity) = world_on(seed, &random, Relay::new(3));
         let (a, b) = (world.fingerprint(A), world.fingerprint(B));
-        let actions = world.devices[A]
-            .machine
-            .remove_devices(&SYNC_ID, &[b], world.now, &random)
-            .unwrap();
-        world.carry(A, actions);
-        world.settle();
-        let status = world.devices[B].machine.status(&SYNC_ID).unwrap();
-        assert_eq!(status.state, State::Stopped);
-        assert!(status.notices.contains(&Notice::DeviceRemoved));
-
-        // In one case of two B restarts before its reset is made: nothing was signed and the
-        // identity's keys are gone, so the app asks again.
         let restarts = seed % 2 == 1;
         world.go_offline(B);
         let actions = world.devices[B]
             .machine
-            .reset(&SYNC_ID, keys(&identity), &[a], world.now, &random)
+            .reset(&SYNC_ID, keys(&identity), &[a], false, world.now, &random)
             .unwrap();
         world.carry(B, actions);
-        assert_eq!(
-            world.devices[B].record.outbox.0.len(),
-            0,
-            "the reset is made only once the relay's list is fetched"
-        );
+        assert_eq!(world.devices[B].record.outbox.0.len(), 0);
         if restarts {
             world.restart(B);
+            let words = Some((ChangeKind::Reset, ChangeWait::Words));
+            assert_eq!(change(&world, B), words);
             world.go_online(B);
             for _ in 0..300 {
                 world.step();
             }
+            assert_eq!(change(&world, B), words);
             assert_eq!(world.devices[B].record.outbox.0.len(), 0);
             let actions = world.devices[B]
                 .machine
-                .reset(&SYNC_ID, keys(&identity), &[a], world.now, &random)
+                .send_reset(&SYNC_ID, keys(&identity), world.now, &random)
                 .unwrap();
             world.carry(B, actions);
         } else {
@@ -1266,9 +1305,6 @@ fn a_reset_brings_a_removed_device_back() {
         world.report();
 
         assert_same_records(&world, A, &[C]);
-        let status = world.devices[B].machine.status(&SYNC_ID).unwrap();
-        assert_ne!(status.state, State::Stopped);
-        assert!(status.notices.contains(&Notice::Reinstated));
         for at in [A, B] {
             let status = world.devices[at].machine.status(&SYNC_ID).unwrap();
             let current: Vec<_> = status
@@ -1280,10 +1316,41 @@ fn a_reset_brings_a_removed_device_back() {
             let mut expected = vec![a, b];
             expected.sort_unstable();
             assert_eq!(current, expected, "device {}", world.devices[at].name);
-            assert_eq!(status.pending_up, 0);
+            assert_eq!((status.pending_up, status.change), (0, None));
         }
         let status = world.devices[C].machine.status(&SYNC_ID).unwrap();
         assert_eq!(status.state, State::Stopped);
+    });
+}
+
+/// A removes B while B removes A: the relay takes one, and the other device learns it was
+/// removed. Nothing is left pending, and a device is left to go on.
+#[test]
+fn of_two_devices_that_remove_each_other_one_stays() {
+    cases(|seed| {
+        let random = Random(Cell::new(seed));
+        let (mut world, _) = world(seed, &random);
+        for (at, other) in [(A, B), (B, A)] {
+            let other = world.fingerprint(other);
+            let actions = world.devices[at]
+                .machine
+                .remove_devices(&SYNC_ID, &[other], false, world.now, &random)
+                .unwrap();
+            world.carry(at, actions);
+        }
+        world.settle();
+        world.write(C, 1);
+        world.settle();
+        let stopped: Vec<usize> = [A, B, C]
+            .into_iter()
+            .filter(|&at| {
+                assert_eq!(change(&world, at), None);
+                world.devices[at].machine.status(&SYNC_ID).unwrap().state == State::Stopped
+            })
+            .collect();
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
+        assert_ne!(stopped, [C]);
+        assert_same_records(&world, C, &stopped);
     });
 }
 
@@ -1363,6 +1430,40 @@ fn a_copied_database_makes_new_keys() {
     });
 }
 
+/// The relay refuses entries that would leave the list with too many heads (6.7). A pairing and
+/// the rotation after a device left make their entries again on the newest list and end well.
+#[test]
+fn a_pairing_and_a_rotation_go_on_when_the_list_has_many_heads() {
+    cases(|seed| {
+        let random = Random(Cell::new(seed));
+        let (mut world, _) = world(seed, &random);
+        let d = world.new_device('D', seed.wrapping_mul(7).wrapping_add(3));
+        world.relay.many_heads = 2;
+        world.pair(A, d, CodeKind::Scanned);
+        world.settle();
+        assert_eq!(world.relay.many_heads, 0);
+        world.relay.many_heads = 2;
+        let actions = world.devices[C]
+            .machine
+            .leave(&SYNC_ID, false, world.now, &random)
+            .unwrap();
+        world.carry(C, actions);
+        world.settle();
+        assert_eq!(world.relay.many_heads, 0);
+        for at in [A, B, d] {
+            world.write(at, 1);
+        }
+        world.settle();
+        assert_same_records(&world, A, &[C]);
+        for at in [A, B, d] {
+            let status = world.devices[at].machine.status(&SYNC_ID).unwrap();
+            assert_eq!(status.notices, [], "{at}");
+            assert_eq!((status.error, status.pending_up), (None, 0), "{at}");
+            assert_eq!(status.devices.iter().filter(|d| d.current).count(), 3);
+        }
+    });
+}
+
 /// C leaves by itself (7.7): its removal names no epoch, so the list needs a rotation, which
 /// A or B adds (6.5). C stops once its entry is sent; A and B go on writing to the same records.
 #[test]
@@ -1373,7 +1474,7 @@ fn a_device_that_leaves_by_itself_is_rotated_away() {
         let c = world.fingerprint(C);
         let actions = world.devices[C]
             .machine
-            .leave(&SYNC_ID, world.now, &random)
+            .leave(&SYNC_ID, false, world.now, &random)
             .unwrap();
         world.carry(C, actions);
         world.settle();
@@ -1418,14 +1519,14 @@ fn a_leave_asked_before_a_restart_still_happens() {
         world.write(C, 2);
         let actions = world.devices[C]
             .machine
-            .leave(&SYNC_ID, world.now, &random)
+            .leave(&SYNC_ID, false, world.now, &random)
             .unwrap();
         world.carry(C, actions);
-        world.devices[C].record.leaving = true;
         let status = world.devices[C].machine.status(&SYNC_ID).unwrap();
-        assert!(status.leaving && status.pending_up > 0);
+        assert!(status.change.is_some() && status.pending_up > 0);
         world.restart(C);
-        assert!(world.devices[C].machine.status(&SYNC_ID).unwrap().leaving);
+        let waits = Some((ChangeKind::Leave, ChangeWait::Connection));
+        assert_eq!(change(&world, C), waits);
         world.go_online(C);
         world.settle();
         world.write(A, 2);
@@ -1434,7 +1535,7 @@ fn a_leave_asked_before_a_restart_still_happens() {
 
         let status = world.devices[C].machine.status(&SYNC_ID).unwrap();
         assert_eq!(status.state, State::Stopped);
-        assert!(!status.leaving);
+        assert_eq!(status.change, None);
         assert_eq!(status.pending_up, 0, "its writes went before it left");
         assert_same_records(&world, A, &[C]);
         for at in [A, B] {
@@ -1458,7 +1559,7 @@ fn several_devices_removed_at_once() {
         let (b, c) = (world.fingerprint(B), world.fingerprint(C));
         let actions = world.devices[A]
             .machine
-            .remove_devices(&SYNC_ID, &[b, c], world.now, &random)
+            .remove_devices(&SYNC_ID, &[b, c], false, world.now, &random)
             .unwrap();
         world.carry(A, actions);
         world.settle();
@@ -1487,48 +1588,37 @@ fn several_devices_removed_at_once() {
     });
 }
 
-/// A removes B; B, stopped, logs in once a day (7.8). A resets keeping B: at B's next daily
-/// login it learns the reset, is reinstated, and goes on writing to the same records as A.
+/// B and C leave, one after the other, then A, the last device: with no other device to report,
+/// A's leave waits until the app says to leave anyway (7.7).
 #[test]
-fn a_removed_device_learns_of_a_reset_at_its_daily_login() {
+fn the_last_device_leaves_only_when_told_to() {
     cases(|seed| {
         let random = Random(Cell::new(seed));
-        let (mut world, identity) = world_on(seed, &random, Relay::new(3));
-        let b = world.fingerprint(B);
-        let actions = world.devices[A]
-            .machine
-            .remove_devices(&SYNC_ID, &[b], world.now, &random)
-            .unwrap();
-        world.carry(A, actions);
+        let (mut world, _) = world(seed, &random);
+        let leave = |world: &mut World<'_>, at: usize, anyway| {
+            let actions = world.devices[at]
+                .machine
+                .leave(&SYNC_ID, anyway, world.now, &random)
+                .unwrap();
+            world.carry(at, actions);
+        };
+        for at in [B, C] {
+            leave(&mut world, at, false);
+            world.settle();
+        }
+        leave(&mut world, A, false);
+        for _ in 0..3_000 {
+            world.step();
+        }
+        world.run_until(|world| {
+            change(world, A) == Some((ChangeKind::Leave, ChangeWait::OtherDevice))
+        });
+        leave(&mut world, A, true);
         world.settle();
-        assert_eq!(
-            world.devices[B].machine.status(&SYNC_ID).unwrap().state,
-            State::Stopped
-        );
-        let actions = world.devices[A]
-            .machine
-            .reset(&SYNC_ID, keys(&identity), &[b], world.now, &random)
-            .unwrap();
-        world.carry(A, actions);
-        world.settle();
-        let status = world.devices[B].machine.status(&SYNC_ID).unwrap();
-        assert_eq!(
-            status.state,
-            State::Stopped,
-            "B learns nothing before its login"
-        );
-
-        world.now += 24 * 60 * 60 * 1000 + 1;
-        world.timers();
-        world.settle();
-        let status = world.devices[B].machine.status(&SYNC_ID).unwrap();
-        assert_ne!(status.state, State::Stopped);
-        assert!(status.notices.contains(&Notice::Reinstated));
-        world.write(A, 2);
-        world.write(B, 2);
-        world.settle();
-        world.report();
-        assert_same_records(&world, A, &[C]);
+        for at in [A, B, C] {
+            let status = world.devices[at].machine.status(&SYNC_ID).unwrap();
+            assert_eq!((status.state, status.change), (State::Stopped, None));
+        }
     });
 }
 

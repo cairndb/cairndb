@@ -1,6 +1,9 @@
 //! The host's status, notices and updates as the JSON the package reads.
 
-use cairndb::sync::{HostUpdate, Notice, PairingError, PairingUpdate, State, Status};
+use cairndb::sync::{
+    ChangeKind, ChangeWait, HostUpdate, Notice, PairingError, PairingUpdate, PendingChange, State,
+    Status,
+};
 use cairndb_sync::protocol::{AttachmentRef, ErrorCode, QuarantineReason};
 use serde_json::{Value as JsonValue, json};
 use wasm_bindgen::prelude::*;
@@ -37,8 +40,7 @@ pub(super) fn status_json(status: &Status) -> JsonValue {
             "streams": status.pending_attachments.streams,
             "bytes": status.pending_attachments.bytes,
         },
-        "identityNeeded": status.identity_needed,
-        "leaving": status.leaving,
+        "change": status.change.as_ref().map(change_json),
         "snapshot": status.snapshot.map(|id| hex(&id)),
         "waitingFor": {
             "transactions": status.waiting_for.transactions,
@@ -63,6 +65,29 @@ pub(super) fn status_json(status: &Status) -> JsonValue {
             "earlierKeysOfThisDevice": d.earlier_keys_of_this_device,
             "blocksCompaction": d.blocks_compaction,
         })).collect::<Vec<_>>(),
+    })
+}
+
+fn change_json(change: &PendingChange) -> JsonValue {
+    json!({
+        "kind": match change.kind {
+            ChangeKind::Remove => "remove",
+            ChangeKind::Leave => "leave",
+            ChangeKind::Reset => "reset",
+            _ => "unknown",
+        },
+        "devices": change.devices.iter().map(|f| hex(f)).collect::<Vec<_>>(),
+        "keep": change.keep.iter().map(|f| hex(f)).collect::<Vec<_>>(),
+        "waitsFor": match change.waits_for {
+            ChangeWait::Connection => "connection",
+            ChangeWait::Words => "words",
+            ChangeWait::Batches => "batches",
+            ChangeWait::Loading => "loading",
+            ChangeWait::OwnWrites => "ownWrites",
+            ChangeWait::OtherDevice => "otherDevice",
+            ChangeWait::Relay => "relay",
+            _ => "unknown",
+        },
     })
 }
 

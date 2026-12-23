@@ -36,7 +36,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     ) -> Result<(), Refusal> {
         self.opened(connection, &sync_id)?;
         let highest_epoch = self.database(&sync_id)?.list.state().highest_epoch();
-        let session = self.session(connection, &sync_id, false, false)?;
+        let session = self.session(connection, &sync_id, false)?;
         let header = ReportHeader::read(report)
             .ok()
             .filter(|h| h.sync_id == sync_id)
@@ -68,7 +68,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         sync_id: SyncId,
     ) -> Result<Body, Refusal> {
         self.database(&sync_id)?;
-        let asker = self.session(connection, &sync_id, false, false)?.signer;
+        let asker = self.session(connection, &sync_id, false)?.signer;
         let reports = self.store.reports(&sync_id).map_err(internal)?;
         Ok(Body::Reports {
             sync_id,

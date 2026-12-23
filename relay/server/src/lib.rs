@@ -7,7 +7,7 @@
 //!   `heads` pushes at most once a second, `goodbye` and closing.
 //! - `login`: challenges, logins of devices and of the identity (7.1), `findDatabases`.
 //! - `database`: creating a database (7.2), the device list's entries and grants with the
-//!   checks of 6.2 and 6.7 (devices removed since, the race window, the entry limits),
+//!   checks of 6.2 and 6.7 (devices removed since, removals made on an older list, the entry limits),
 //!   `fetchEntries` and `fetchGrants`.
 //! - `batches`: `putBatches` with the results of 10.2, `fetchBatches`, `heads`.
 //! - `reports`, `snapshots`: `putReport` and `fetchReports` (8.1), `putSnapshot` and
@@ -49,6 +49,6 @@ pub use memory::MemoryStore;
 pub use relay::{ConnectionId, Output, Relay};
 pub use settings::{InvalidSetting, Settings};
 pub use store::{
-    BlobInfo, BlobMark, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry,
+    BlobInfo, BlobMark, DatabaseRecord, LowCutoff, RelayStore, Reports, SessionRecord, StoredEntry,
     StoredSnapshot,
 };

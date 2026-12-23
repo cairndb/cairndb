@@ -79,7 +79,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         let mut results = BTreeMap::new();
         let mut opened = BTreeMap::new();
         for sync_id in sync_ids {
-            match self.check_signer(body, signer, sync_id, sync_ids.len(), &nonce, now) {
+            match self.check_signer(body, signer, sync_id, sync_ids.len(), &nonce) {
                 Ok(identity) => {
                     results.insert(*sync_id, 0);
                     opened.insert(
@@ -126,9 +126,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         })
     }
 
-    /// One sync id of a login: the database, the signer current or its identity (a removed
-    /// device within the race window too, 6.7), and the signature. Returns whether the signer
-    /// is the identity.
+    /// One sync id of a login: the database, the signer current or its identity, and the
+    /// signature. Returns whether the signer is the identity.
     fn check_signer(
         &mut self,
         body: &Body,
@@ -136,9 +135,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         sync_id: &SyncId,
         ids: usize,
         nonce: &[u8; 32],
-        now: u64,
     ) -> Result<bool, Refusal> {
-        let race_window = self.settings.race_window;
         let origin = self.settings.origin.clone();
         let db = self.database(sync_id)?;
         let identity = *signer == db.record.identity;
@@ -149,10 +146,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 return Err(ErrorCode::NotDevice.into());
             }
             if state.removed().contains(signer) {
-                if !db.within_race_window(signer, race_window, now) {
-                    return Err(ErrorCode::DeviceRemoved.into());
-                }
-            } else if !state.is_current(signer) {
+                return Err(ErrorCode::DeviceRemoved.into());
+            }
+            if !state.is_current(signer) {
                 return Err(ErrorCode::NotDevice.into());
             }
         }

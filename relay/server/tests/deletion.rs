@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -57,6 +58,15 @@ impl World {
             };
             self.log_in(connection, &keys);
         }
+    }
+
+    /// The identity logs in as connection X.
+    fn connect_identity(&mut self) {
+        let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+        self.relay
+            .connect(X, address, None, self.now, &SEEDED)
+            .unwrap();
+        self.log_in(X, &self.identity.clone());
     }
 
     /// `connection`'s device uploads `content`, as snapshot content or not; returns its
@@ -128,9 +138,13 @@ impl World {
 
     /// Appends `entry`, signed by `keys`, from A.
     fn append(&mut self, entry: EntryBody, keys: &PrivateKeys) {
+        self.append_from(A, entry, keys);
+    }
+
+    fn append_from(&mut self, connection: u64, entry: EntryBody, keys: &PrivateKeys) {
         let entry = Entry::sign(entry, keys, &SEEDED).unwrap().encode();
         let reply = self.request(
-            A,
+            connection,
             Body::AppendEntries {
                 sync_id: SYNC_ID,
                 entries: vec![entry],
@@ -220,24 +234,12 @@ fn covered_batches_and_old_snapshots_go_after_the_grace_period() {
     assert_eq!(databases[0].batch_heads[&a_id], 3);
 }
 
-/// B's removal of itself, with the cut-off of its id at `cutoff`, or A's racing one, which
-/// starts epoch 2.
+/// B's removal of itself, with the cut-off of its id at `cutoff`, or A's, which starts
+/// epoch 2.
 fn removal(world: &World, signer: &PrivateKeys, cutoff: u64) -> EntryBody {
     let b = world.b.public_keys().fingerprint();
     let leaving = signer.public_keys().fingerprint() == b;
-    let epoch = (!leaving).then(|| EpochStart {
-        epoch: 2,
-        key_check: [0; 32],
-        identity_grant: make_grant(
-            &SYNC_ID,
-            2,
-            &Key::from_bytes([2; 32]),
-            world.identity.public_keys(),
-            signer,
-            &SEEDED,
-        )
-        .unwrap(),
-    });
+    let epoch = (!leaving).then(|| epoch_2(world, signer));
     EntryBody {
         sync_id: SYNC_ID,
         number: 3,
@@ -254,6 +256,41 @@ fn removal(world: &World, signer: &PrivateKeys, cutoff: u64) -> EntryBody {
             )]),
             epoch,
         },
+    }
+}
+
+/// A reset after `parent` that keeps A alone, with the cut-off of B's id at `cutoff`.
+fn reset(world: &World, parent: [u8; 32], cutoff: u64) -> EntryBody {
+    let Kind::RemoveDevice { cutoffs, .. } = removal(world, &world.b, cutoff).kind else {
+        unreachable!("a removal");
+    };
+    EntryBody {
+        sync_id: SYNC_ID,
+        number: 4,
+        parents: vec![parent],
+        signer: world.identity.public_keys().fingerprint(),
+        kind: Kind::Reset {
+            keep: vec![world.a.public_keys().fingerprint()],
+            cutoffs,
+            epoch: epoch_2(world, &world.identity),
+        },
+    }
+}
+
+/// The start of epoch 2 by `signer`.
+fn epoch_2(world: &World, signer: &PrivateKeys) -> EpochStart {
+    EpochStart {
+        epoch: 2,
+        key_check: [0; 32],
+        identity_grant: make_grant(
+            &SYNC_ID,
+            2,
+            &Key::from_bytes([2; 32]),
+            world.identity.public_keys(),
+            signer,
+            &SEEDED,
+        )
+        .unwrap(),
     }
 }
 
@@ -295,11 +332,13 @@ fn a_cutoff_moved_later_counts_its_90_days_from_the_move() {
     let b = world.b.clone();
     world.append(removal(&world, &b, 2), &b);
     let removed = world.now;
-    // On day 80, A's racing removal lowers the cut-off to 1.
+    // On day 80, a reset names 1 as the cut-off.
     world.tick_until(removed + 80 * DAY);
-    world.reconnect(&[A]);
-    let a = world.a.clone();
-    world.append(removal(&world, &a, 1), &a);
+    world.connect_identity();
+    let head = Entry::sign(removal(&world, &b, 2), &b, &SEEDED)
+        .unwrap()
+        .hash();
+    world.append_from(X, reset(&world, head, 1), &world.identity.clone());
     let moved = world.now;
     world.tick_until(removed + 90 * DAY);
     assert_eq!(world.head(&b_id), 4, "the cut-off moved 10 days ago");
@@ -472,6 +511,7 @@ fn a_snapshot_below_what_was_deleted_is_refused() {
         let reply = world.request(from, body);
         assert!(matches!(reply, Body::Results { .. }), "{reply:?}");
     }
+    let head = Cell::new(Entry::decode(&world.add_b).unwrap().hash());
     let put = |world: &mut World, signer: u64, content: &[u8], a_through: u64, b_through: u64| {
         world.upload(signer, content, true);
         let keys = if signer == A { &world.a } else { &world.b }.clone();
@@ -479,7 +519,7 @@ fn a_snapshot_below_what_was_deleted_is_refused() {
             sync_id: SYNC_ID,
             snapshot_id: [content[0]; 16],
             previous: None,
-            heads: vec![Entry::decode(&world.add_b).unwrap().hash()],
+            heads: vec![head.get()],
             frontier: BTreeMap::from([(a_id, (a_through, [0; 32]))]),
             epoch: 1,
             address: Sha256::digest(content).into(),
@@ -505,9 +545,25 @@ fn a_snapshot_below_what_was_deleted_is_refused() {
     let deleted = world.relay.store().deleted(&SYNC_ID).unwrap();
     assert_eq!(deleted, BTreeMap::from([(a_id, 2), (b_id, 5)]));
 
-    // A removes B, of whose batches it holds 3.
+    // A removes B, of whose batches it holds 3: taken once A has tried for ten minutes.
     let keys = world.a.clone();
-    world.append(removal(&world, &keys, 3), &keys);
+    let entry = Entry::sign(removal(&world, &keys, 3), &keys, &SEEDED).unwrap();
+    let body = Body::AppendEntries {
+        sync_id: SYNC_ID,
+        entries: vec![entry.encode()],
+        grants: Vec::new(),
+    };
+    for minute in (0..=10).step_by(2) {
+        let result = if minute < 10 {
+            refused(ErrorCode::CutoffTooLow, Value::Null)
+        } else {
+            stored(0)
+        };
+        let results = vec![result];
+        assert_eq!(world.request(A, body.clone()), Body::Results { results });
+        world.now += 2 * MINUTE;
+    }
+    head.set(entry.hash());
     let none = |code: ErrorCode| Body::Error {
         code: code.code(),
         value: Value::Null,
@@ -521,8 +577,8 @@ fn a_snapshot_below_what_was_deleted_is_refused() {
         world.fetch(BTreeMap::from([(a_id, 2), (b_id, 2)])),
         required
     );
-    let held = BTreeMap::from([(a_id, 2), (b_id, 3)]);
-    assert_eq!(world.fetch(held), Ok(vec![3]), "nothing above the cut-off");
+    let since = BTreeMap::from([(a_id, 2), (b_id, 3)]);
+    assert_eq!(world.fetch(since), Ok(vec![3]), "nothing above the cut-off");
 
     let conflict = none(ErrorCode::SnapshotConflict);
     assert_eq!(put(&mut world, A, b"\x02 below A's", 1, 3), conflict);

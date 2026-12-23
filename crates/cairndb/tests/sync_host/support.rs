@@ -160,6 +160,8 @@ pub(crate) struct Changed {
     pub(crate) snapshot: Option<Vec<u8>>,
     /// Batches, by device id and number.
     pub(crate) batches: BTreeMap<(DeviceId, u64), Vec<u8>>,
+    /// The device whose grants the relay lost.
+    pub(crate) no_grants_to: Option<Fingerprint>,
 }
 
 /// The highest batch number deleted per device id, once the test deletes some.
@@ -202,6 +204,17 @@ impl RelayStore for Store {
         }
     }
 
+    fn grant_hashes(
+        &self,
+        sync_id: &SyncId,
+        recipient: &Fingerprint,
+    ) -> Result<Vec<Hash>, Infallible> {
+        if self.changed.borrow().no_grants_to == Some(*recipient) {
+            return Ok(Vec::new());
+        }
+        self.inner.grant_hashes(sync_id, recipient)
+    }
+
     fn batches_from(
         &self,
         sync_id: &SyncId,
@@ -221,10 +234,10 @@ impl RelayStore for Store {
 
     pass! {
         fn database(&self, sync_id: &SyncId) -> Option<DatabaseRecord>;
+        fn low_cutoff(&self, sync_id: &SyncId, signer: &Fingerprint) -> Option<LowCutoff>;
         fn databases_of(&self, identity: &Fingerprint) -> Vec<SyncId>;
         fn admitted(&self, admission: &Hash) -> u64;
         fn entries(&self, sync_id: &SyncId) -> Vec<StoredEntry>;
-        fn grant_hashes(&self, sync_id: &SyncId, recipient: &Fingerprint) -> Vec<Hash>;
         fn grant_count(&self, sync_id: &SyncId, recipient: &Fingerprint) -> u64;
         fn grant_count_in_epoch(&self, sync_id: &SyncId, recipient: &Fingerprint, epoch: u32) -> u64;
         fn grant(&self, sync_id: &SyncId, hash: &Hash) -> Option<Vec<u8>>;
@@ -270,6 +283,13 @@ impl RelayStore for Store {
         fn mark_blob(&mut self, sync_id: &SyncId, mark: BlobMark) -> ();
         fn unmark_blob(&mut self, sync_id: &SyncId, address: &Hash) -> ();
         fn unmark_device(&mut self, sync_id: &SyncId, device: &Fingerprint) -> ();
+        fn put_low_cutoff(
+            &mut self,
+            sync_id: &SyncId,
+            signer: &Fingerprint,
+            cutoff: LowCutoff
+        ) -> ();
+        fn forget_low_cutoff(&mut self, sync_id: &SyncId, signer: &Fingerprint) -> ();
     }
 }
 

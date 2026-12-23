@@ -53,6 +53,7 @@ fn content(value: &Value) -> Content {
                 )
             })
             .collect(),
+        leaving: items[9].as_bool().unwrap(),
     }
 }
 

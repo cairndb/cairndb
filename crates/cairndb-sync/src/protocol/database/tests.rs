@@ -12,10 +12,12 @@ use sha2::{Digest, Sha256};
 
 use cairndb_crypto::{Key, PrivateKeys, Seeds, make_grant};
 
-use super::{DatabaseSync, EpochKeys, Session, Stored, SyncState, WaitingBatch};
+use super::{Change, DatabaseSync, EpochKeys, Session, Stored, SyncState, WaitingBatch};
 use crate::batch::Link;
 use crate::batch::{OwnChain, test_transaction};
 use crate::device_list::{DeviceId, Entry, Hash, Kind, LastBatch};
+use crate::error::Error;
+use crate::protocol::change::{AskedChange, ChangeKind, ChangeWait};
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, NewKeysReason};
 use crate::protocol::message::{Body, DatabaseHeads, Outcome, Value};
@@ -23,6 +25,15 @@ use crate::protocol::options::{MIN_CATCH_UP_MEMORY, SyncOptions};
 use crate::protocol::state::RemovedWork;
 use crate::protocol::status::{Notice, State};
 use crate::testing::{A_ID, SYNC_ID, World};
+
+/// A batch of one write, as a device holds it.
+const LINK: Link = Link {
+    hash: [7; 32],
+    previous: [0; 32],
+    first_write: 1,
+    last_write: 1,
+    quarantined: false,
+};
 
 /// A's and B's syncs of a list where A created the database and added B and C, each holding
 /// the grants of epoch 1, and the world that made them. A's and B's keys move into the syncs:
@@ -123,9 +134,7 @@ fn reset_now(
     keep: &[crate::device_list::Fingerprint],
     random: &crate::testing::Counter,
 ) {
-    sync.reset(identity, keep, random, &mut Vec::new()).unwrap();
-    sync.session = Session::Open;
-    sync.list_fetched = true;
+    sync.log_in_to_reset(identity, keep);
     let Body::FetchEntries { .. } = next(sync) else {
         panic!("logged in as the identity, the database fetches first");
     };
@@ -183,7 +192,7 @@ fn refused_ids_force_new_keys_at_most_once_a_day_across_restarts() {
     b.core_state(1, 0, 0, vec![A_ID], BTreeMap::new());
     let earlier = world.fingerprint('C');
     // Keys changed at time 10_000 (the report sequence then), as kept by the caller.
-    a.resume_lifecycle(false, None, vec![(earlier, 10_000)], None);
+    a.resume_lifecycle(None, vec![(earlier, 10_000)], None);
     let refusing = report(&world, &mut b, 20_000);
     a.restore_reports(std::slice::from_ref(&refusing));
     assert_eq!(a.take_queued(), [], "a restart forces nothing");
@@ -209,7 +218,7 @@ fn a_change_of_keys_ahead_of_the_clock_holds_off_a_day() {
     const DAY: u64 = 24 * 60 * 60 * 1000;
     let (world, mut a, mut b) = two();
     b.core_state(1, 0, 0, vec![A_ID], BTreeMap::new());
-    a.resume_lifecycle(false, None, vec![(world.fingerprint('C'), 10 * DAY)], None);
+    a.resume_lifecycle(None, vec![(world.fingerprint('C'), 10 * DAY)], None);
     let refusing = report(&world, &mut b, 1_000);
     a.on_reports(&[refusing], 1_000, &mut Vec::new());
     assert_eq!(a.take_queued(), [], "held off from now");
@@ -227,12 +236,7 @@ fn a_change_of_keys_ahead_of_the_clock_holds_off_a_day() {
     );
     // Another change of keys in the same run, its sequence still ahead of the clock: the day
     // starts again from when it is first seen.
-    a.resume_lifecycle(
-        false,
-        None,
-        vec![(world.fingerprint('C'), 10 * DAY + 5)],
-        None,
-    );
+    a.resume_lifecycle(None, vec![(world.fingerprint('C'), 10 * DAY + 5)], None);
     let refusing = report(&world, &mut b, 2 * DAY);
     a.on_reports(&[refusing], 2 * DAY, &mut Vec::new());
     assert_eq!(a.take_queued(), [], "held off from the new change");
@@ -308,11 +312,25 @@ fn a_report_goes_within_a_minute_only_when_a_device_waits_for_it() {
     assert_eq!(next(many), MINUTE);
     // A removes C: B's list has other heads, and B lacks the new epoch's key.
     let removal = |world: &World, a: &mut DatabaseSync, b: &mut DatabaseSync| {
-        a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+        a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
             .unwrap();
         b.on_entries(&[a.outbox_entries[0].clone()], false, 0, &mut Vec::new());
     };
     assert_eq!(next(removal), MINUTE);
+    // A waits to leave, and holds a batch B's last report did not name.
+    let leaving = |world: &World, a: &mut DatabaseSync, b: &mut DatabaseSync| {
+        a.leave(false, &mut Vec::new()).unwrap();
+        a.heads_due = false;
+        a.processed.insert(A_ID, 1);
+        a.held.insert((A_ID, 1), LINK);
+        let theirs = report(world, a, 0);
+        b.on_reports(&[theirs], 0, &mut Vec::new());
+        assert_eq!(b.next_report_at(), None, "B holds nothing new");
+        b.processed.insert(A_ID, 1);
+        b.held.insert((A_ID, 1), LINK);
+        b.reports.wanted = true;
+    };
+    assert_eq!(next(leaving), MINUTE);
     // An interval below a minute counts for every report.
     let short = |_: &World, _: &mut DatabaseSync, b: &mut DatabaseSync| {
         b.options.report_interval = 10_000;
@@ -327,7 +345,7 @@ fn a_report_goes_within_a_minute_only_when_a_device_waits_for_it() {
 fn a_report_goes_within_a_minute_while_a_key_or_a_cut_off_waits_for_it() {
     const MINUTE: u64 = 60 * 1000;
     let (world, mut a, mut b) = two();
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     b.on_entries(&[a.outbox_entries[0].clone()], false, 0, &mut Vec::new());
     report(&world, &mut b, 0);
@@ -483,7 +501,7 @@ fn a_device_without_the_current_key_reports_while_its_writes_wait() {
     report(&world, &mut b, 0);
     let b_id = b.own_ids[0];
     b.own_transactions(vec![test_transaction(b_id, 1, 1)], 0);
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     b.on_entries(&[a.outbox_entries[0].clone()], false, 0, &mut Vec::new());
     // A batch the waiting write has not seen.
@@ -535,11 +553,12 @@ fn exchange(world: &World, sync: &mut DatabaseSync, now: u64) {
 #[test]
 fn two_devices_left_without_the_current_key_end_with_the_same() {
     let (world, mut a, mut b) = two();
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     b.on_entries(&[a.outbox_entries[0].clone()], false, 0, &mut Vec::new());
     a.outbox_entries.clear();
     a.outbox_grants.clear();
+    a.cancel_change(&mut Vec::new()).unwrap();
     a.keys = EpochKeys::new(SYNC_ID);
     for sync in [&mut a, &mut b] {
         sync.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
@@ -578,7 +597,7 @@ fn two_devices_left_without_the_current_key_end_with_the_same() {
 fn a_device_left_without_the_current_key_starts_an_epoch() {
     const MINUTE: u64 = 60 * 1000;
     let (world, mut a, mut b) = two();
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     b.on_entries(&[a.outbox_entries[0].clone()], false, 0, &mut Vec::new());
     b.own_transactions(vec![test_transaction(b.own_ids[0], 1, 1)], 0);
@@ -700,7 +719,7 @@ fn a_key_a_report_lacks_is_granted() {
     let (world, mut a, mut b) = two();
     // A removes C: epoch 2, whose grant B has not fetched.
     let mut out = Vec::new();
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut out)
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut out)
         .unwrap();
     let removal = a.outbox_entries[0].clone();
     b.on_entries(&[removal], false, 0, &mut Vec::new());
@@ -1046,12 +1065,13 @@ fn a_restart_after_new_keys_for_a_conflict_resumes_and_reports() {
     report(&world, &mut resumed, 10_000);
 }
 
+/// The relay refuses A's removal of C: the entry leaves A's list, and the removal stays asked
+/// for. Nothing is sealed under the key C holds until the removal, made again, is stored (7.7).
 #[test]
-fn a_removal_the_relay_refuses_leaves_the_list_and_holds_writes_back() {
-    let (world, mut a, b) = two();
+fn a_refused_removal_stays_asked_for_and_holds_writes_back() {
+    let (world, mut a, _) = two();
     let c = world.fingerprint('C');
-    a.remove_devices(&[c], &world.random, &mut Vec::new())
-        .unwrap();
+    a.remove_now(&[c], &world.random, &mut Vec::new()).unwrap();
     let removal = Entry::decode(&a.outbox_entries[0]).unwrap().hash();
     assert!(!a.list.state().is_current(&c));
     // C's id has a cut-off now: the core is told (6.6).
@@ -1062,50 +1082,45 @@ fn a_removal_the_relay_refuses_leaves_the_list_and_holds_writes_back() {
     };
     assert!(a.take_queued().contains(&cutoff(Some(0))));
     let grants = a.outbox_grants.len();
-    let mut results = vec![crate::protocol::message::Outcome {
-        code: crate::protocol::codes::ErrorCode::InvalidEntry.code(),
-        value: crate::protocol::message::Value::Uint(0),
-    }];
+    let mut results = vec![refused()];
     results.extend((0..grants).map(|_| stored()));
     let mut out = Vec::new();
     a.appended(1, grants, &results, 0, &mut out);
-    // The removal did not happen: C is current again in A's list, as in everyone else's, and
-    // A writes nothing under the epoch key C holds until an entry of its own starting an epoch
-    // is stored.
     assert!(a.list.entry(&removal).is_none());
     assert!(a.list.state().is_current(&c));
     assert!(
         a.take_queued().contains(&cutoff(None)),
         "C's work is taken back"
     );
-    assert!(a.lifecycle.is_epoch_refused());
-    assert_eq!(
-        a.status(crate::protocol::State::Syncing)
-            .error
-            .map(|e| e.name),
-        Some("invalidEntry")
+    let status = a.status(State::UpToDate);
+    assert_eq!(status.error.map(|e| e.name), Some("invalidEntry"));
+    assert_eq!(status.state, State::Waiting);
+    assert_eq!(status.change.unwrap().devices, [c]);
+    write(
+        &mut a,
+        &world,
+        test_transaction(A_ID, 1, 1),
+        &mut Vec::new(),
     );
-    // An epoch entry of A's that removes another device does not end the hold: C, which
-    // holds the old key, is current in A's list and was granted the new one too.
-    let send_stored = |a: &mut DatabaseSync| {
-        let grants = a.outbox_grants.len();
-        let results: Vec<Outcome> = (0..=grants).map(|_| stored()).collect();
-        a.appended(1, grants, &results, 0, &mut Vec::new());
-    };
-    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
-        .unwrap();
-    send_stored(&mut a);
-    assert!(a.lifecycle.is_epoch_refused(), "C is still current");
-    a.remove_devices(&[c], &world.random, &mut Vec::new())
-        .unwrap();
-    send_stored(&mut a);
-    assert!(!a.lifecycle.is_epoch_refused(), "C is removed again");
-    let ended = a.take_queued();
-    assert!(ended.contains(&Action::SealingHeld {
+    assert!(a.unacked.is_empty(), "sealed under a key C holds");
+
+    // The relay answers with what it holds, and the removal is made again after the wait.
+    a.heads_due = false;
+    a.on_heads(heads_of(&a, &[], 0), true);
+    a.on_entries(&[], false, 0, &mut Vec::new());
+    a.prepare(29_999, &world.random, &mut Vec::new()).unwrap();
+    assert!(a.outbox_entries.is_empty());
+    a.prepare(30_000, &world.random, &mut Vec::new()).unwrap();
+    let grants = a.outbox_grants.len();
+    let mut out = Vec::new();
+    a.appended(1, grants, &vec![stored(); 1 + grants], 0, &mut out);
+    assert!(out.contains(&Action::Change {
         sync_id: SYNC_ID,
-        held: None
+        change: None,
     }));
-    drop(b);
+    a.seal(0, &world.random, &mut Vec::new()).unwrap();
+    assert_eq!(a.unacked.len(), 1);
+    assert_eq!(a.status(State::UpToDate).change, None);
 }
 
 /// Nothing is sealed under the key of an epoch this device started until the relay stores
@@ -1116,8 +1131,7 @@ fn the_key_of_a_refused_own_epoch_is_never_used() {
     let (world, mut a, b) = two();
     let c = world.fingerprint('C');
     let a_id = a.own_ids[0];
-    a.remove_devices(&[c], &world.random, &mut Vec::new())
-        .unwrap();
+    a.remove_now(&[c], &world.random, &mut Vec::new()).unwrap();
     let removal = Entry::decode(&a.outbox_entries[0]).unwrap();
     let (epoch, check) = (
         removal.body().epoch().unwrap(),
@@ -1151,48 +1165,46 @@ fn the_key_of_a_refused_own_epoch_is_never_used() {
     drop(b);
 }
 
-/// Two removals the relay refuses add up: the hold ends only once neither device is current,
-/// and it is kept across a restart, since the refused entries left the stored list (7.9).
+/// Two removals asked for one after the other are one change, and a restart keeps it: nothing
+/// is sealed until the relay stored both (7.7).
 #[test]
-fn refused_removals_add_up_and_their_hold_survives_a_restart() {
+fn removals_asked_for_add_up_and_survive_a_restart() {
     let (world, mut a, b) = two();
     let c = world.fingerprint('C');
-    let refuse = |a: &mut DatabaseSync| {
-        let grants = a.outbox_grants.len();
-        let mut results = vec![refused()];
-        results.extend((0..grants).map(|_| stored()));
-        let mut out = Vec::new();
-        a.appended(1, grants, &results, 0, &mut out);
-        out.into_iter().find_map(|action| match action {
-            Action::SealingHeld { held, .. } => held,
-            _ => None,
-        })
+    let mut out = Vec::new();
+    a.remove_devices(&[c], false, &mut out).unwrap();
+    a.remove_devices(&[b.fingerprint], false, &mut out).unwrap();
+    let Some(Action::Change { change, .. }) = out.pop() else {
+        panic!("the change is kept");
     };
-    a.remove_devices(&[c], &world.random, &mut Vec::new())
-        .unwrap();
-    refuse(&mut a).unwrap();
-    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
-        .unwrap();
-    let held = refuse(&mut a).unwrap();
-    assert_eq!(held.entries.len(), 2);
-    assert_eq!(held.devices.len(), 2, "C is still held for: {held:?}");
-    // A restart: the hold comes back from what the caller kept.
-    a.lifecycle.epoch_refused = None;
-    a.resume_lifecycle(false, None, Vec::new(), Some(held));
-    assert!(a.lifecycle.is_epoch_refused());
-    assert_eq!(
-        a.status(crate::protocol::State::Syncing)
-            .error
-            .map(|e| e.name),
-        Some("invalidEntry")
+    a.change = Change::default();
+    a.resume_change(change);
+    let mut both = vec![b.fingerprint, c];
+    both.sort_unstable();
+    let pending = a.status(State::UpToDate).change.unwrap();
+    assert_eq!(pending.devices, both);
+    assert_eq!(pending.waits_for, ChangeWait::Relay);
+    write(
+        &mut a,
+        &world,
+        test_transaction(A_ID, 1, 1),
+        &mut Vec::new(),
     );
-    // Removing B again, stored, does not end it: C is current.
-    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
-        .unwrap();
+    assert!(a.unacked.is_empty());
+
+    a.heads_due = false;
+    a.on_heads(heads_of(&a, &[], 0), true);
+    a.on_entries(&[], false, 0, &mut Vec::new());
+    a.prepare(0, &world.random, &mut Vec::new()).unwrap();
+    assert_eq!(a.outbox_entries.len(), 2, "one for each");
+    let refused_change = a.remove_devices(&[a.fingerprint], false, &mut Vec::new());
+    assert_eq!(refused_change, Err(Error::InvalidValue));
     let grants = a.outbox_grants.len();
-    let results: Vec<Outcome> = (0..=grants).map(|_| stored()).collect();
-    a.appended(1, grants, &results, 0, &mut Vec::new());
-    assert!(a.lifecycle.is_epoch_refused(), "C is still current");
+    let mut out = Vec::new();
+    a.appended(2, grants, &vec![stored(); 2 + grants], 0, &mut out);
+    assert_eq!(a.status(State::UpToDate).change, None);
+    a.seal(0, &world.random, &mut Vec::new()).unwrap();
+    assert_eq!(a.unacked.len(), 1);
 }
 
 /// The last write a cut-off accepts counts only batches proven on its chain: a batch held but
@@ -1212,8 +1224,7 @@ fn a_cutoff_accepts_only_batches_proven_on_its_chain() {
     };
     a.held.insert((c_id, 1), link(false));
     a.processed.insert(c_id, 1);
-    a.remove_devices(&[c], &world.random, &mut Vec::new())
-        .unwrap();
+    a.remove_now(&[c], &world.random, &mut Vec::new()).unwrap();
     let cutoff = |last_write| Action::Cutoff {
         sync_id: SYNC_ID,
         device_id: c_id,
@@ -1324,7 +1335,7 @@ fn a_new_keys_login_the_relay_refuses_is_checked_before_keys_are_dropped() {
 fn a_removal_of_several_devices_grants_none_of_them() {
     let (world, mut a, b) = two();
     let c = world.fingerprint('C');
-    a.remove_devices(&[b.fingerprint, c], &world.random, &mut Vec::new())
+    a.remove_now(&[b.fingerprint, c], &world.random, &mut Vec::new())
         .unwrap();
     assert_eq!(a.outbox_entries.len(), 2);
     let recipients: Vec<_> = a
@@ -1342,7 +1353,7 @@ fn a_report_sealed_before_an_own_new_epoch_is_made_again() {
     a.reports.wanted = true;
     a.make_reports_and_grants(1_000, &world.random, &mut Vec::new())
         .unwrap();
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     assert_eq!(a.take_report(), None);
     assert!(a.reports.wanted);
@@ -1494,34 +1505,28 @@ fn a_reset_names_a_device_its_removed_adder_removed() {
     );
 }
 
-/// A adds B and C. C removes B naming batch 1; B, removed, removes C on the parents before
-/// that, so the two removed each other: neither removal stands, and B's cut-off is `[0, null]`.
-/// A reset that keeps C vouches for C's removal of B and names its batch, not what A holds of B
-/// (7.8 step 3).
+/// B removes C naming batch 1. A device C added there, unseen, removes C too, naming nothing: C's
+/// cut-off falls to `[0, null]`. A reset names the batch of the trusted removal again, not what A
+/// holds of C (7.8 step 3).
 #[test]
-fn a_reset_names_the_cutoff_a_kept_device_named() {
-    let world = World::new();
+fn a_reset_names_the_cutoff_a_trusted_removal_named() {
+    let world = World::with_devices(4);
     let create = world.create();
     let add_b = world.add('A', 'B', 2, &create);
     let first = LastBatch {
         number: 1,
         hash: Some([7; 32]),
     };
-    let zero = LastBatch {
-        number: 0,
-        hash: None,
-    };
     let add_c = world.add('A', 'C', 3, &add_b);
-    let c_removes_b = world.remove('C', 'B', first, 2, 4, &add_c);
-    let b_removes_c = world.remove('B', 'C', zero, 2, 4, &add_c);
-    let b_id = world.id('B');
-    let (mut world, mut a, _) = syncs(
+    let b_removes_c = world.remove('B', 'C', first, 2, 4, &add_c);
+    let add_d = world.add('C', 'D', 4, &add_c);
+    let d_removes_c = world.remove('D', 'C', NOTHING_HELD, 2, 5, &add_d);
+    let c_id = world.id('C');
+    let (mut world, mut a, b) = syncs(
         world,
-        &[&create, &add_b, &add_c, &c_removes_b, &b_removes_c],
+        &[&create, &add_b, &add_c, &b_removes_c, &add_d, &d_removes_c],
     );
-    let state = a.list.state();
-    assert_eq!(state.cutoffs()[&b_id].number, 0);
-    assert!(state.untrusted().contains(&c_removes_b.hash()));
+    assert_eq!(a.list.state().cutoffs()[&c_id].number, 0);
     let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
     let identity = std::mem::replace(&mut world.identity, spare);
     for number in 1..=3 {
@@ -1532,16 +1537,16 @@ fn a_reset_names_the_cutoff_a_kept_device_named() {
             last_write: u64::from(number),
             quarantined: false,
         };
-        a.held.insert((b_id, u64::from(number)), held);
+        a.held.insert((c_id, u64::from(number)), held);
     }
-    a.processed.insert(b_id, 3);
-    let keep = [world.fingerprint('C')];
+    a.processed.insert(c_id, 3);
+    let keep = [b.fingerprint];
     reset_now(&mut a, identity, &keep, &world.random);
     let reset = Entry::decode(a.outbox_entries.back().unwrap()).unwrap();
     let Kind::Reset { cutoffs, .. } = &reset.body().kind else {
         panic!("a reset");
     };
-    assert_eq!(cutoffs[&b_id], first);
+    assert_eq!(cutoffs[&c_id], first);
 }
 
 /// A removed device adds a diamond of devices 30 levels deep: each level's two devices are
@@ -1722,7 +1727,7 @@ fn conflict_bytes_under_an_epoch_no_entry_starts_are_a_relay_fault() {
 #[test]
 fn conflict_bytes_wait_for_their_epochs_grant() {
     let (world, mut a, mut b) = two();
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     // B sealed its batch 1 under epoch 1, then learns of epoch 2.
     let b_id = b.own_ids[0];
@@ -1857,124 +1862,93 @@ fn a_report_too_large_to_send_is_not_made() {
     assert_ne!(a.session, Session::Stopped);
 }
 
-/// B, removed by A, resets keeping itself; the relay refuses the reset for good. B is not
-/// reinstated: the reset leaves its list, the identity's session ends, and the error says why.
+/// The relay refuses B's reset, as A removed C meanwhile: the reset and its grants are given up,
+/// and another is made from the list the relay holds, in the same session (7.8).
 #[test]
-fn a_refused_reset_does_not_reinstate() {
+fn a_refused_reset_is_made_again_on_the_newest_list() {
     let (mut world, mut a, mut b) = two();
-    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
-        .unwrap();
-    let removal = a.outbox_entries[0].clone();
-    b.on_entries(&[removal], false, 0, &mut Vec::new());
-    assert_eq!(b.session, Session::Stopped);
     let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
     let identity = std::mem::replace(&mut world.identity, spare);
-    reset_now(&mut b, identity, &[], &world.random);
-    assert!(b.lifecycle.is_identity_session());
-    assert!(b.status(crate::protocol::State::Syncing).pending_entries > 0);
-    let reset = Entry::decode(b.outbox_entries.back().unwrap())
-        .unwrap()
-        .hash();
-    let entries = b.outbox_entries.len();
+    reset_now(&mut b, identity, &[a.fingerprint], &world.random);
+    assert!(b.status(State::Syncing).pending_entries > 0);
+    let first = Entry::decode(b.outbox_entries.back().unwrap()).unwrap();
     let grants = b.outbox_grants.len();
-    let mut results = vec![stored(); entries + grants];
-    results[entries - 1] = refused();
+    assert_ne!(grants, 0);
+    let changed = Outcome {
+        code: ErrorCode::ListChanged.code(),
+        value: Value::Null,
+    };
+    let mut results = vec![stored(); 1 + grants];
+    results[0] = changed;
     let mut out = Vec::new();
-    b.appended(entries, grants, &results, 0, &mut out);
-    assert!(b.list.entry(&reset).is_none());
-    assert!(!b.lifecycle.is_identity_session());
-    assert!(!b.notices.contains(&Notice::Reinstated));
-    assert!(!b.list.state().is_current(&b.fingerprint));
-    assert_eq!(
-        b.status(crate::protocol::State::Syncing)
-            .error
-            .map(|e| e.name),
-        Some("invalidEntry")
-    );
-}
+    b.appended(1, grants, &results, 0, &mut out);
+    assert!(b.list.entry(&first.hash()).is_none());
+    assert!(b.outbox_entries.is_empty() && b.outbox_grants.is_empty());
+    assert!(b.lifecycle.is_identity_session());
+    let status = b.status(State::Syncing);
+    assert_eq!(status.error, None);
+    assert_eq!(status.change.unwrap().kind, ChangeKind::Reset);
 
-/// B learns of its removal from the relay alone (`deviceRemoved`), before it holds A's
-/// `removeDevice`: `syncNow` does not log it in again (7.8). B then resets keeping itself and A.
-/// Logged in as the identity, it fetches what the relay holds first, so its one reset sees the
-/// removal and B is current after it; `reinstated` comes once the relay stores it.
-#[test]
-fn a_reset_on_the_relays_word_is_made_after_the_removal_is_fetched() {
-    let (mut world, mut a, mut b) = two();
-    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     let removal = Entry::decode(&a.outbox_entries[0]).unwrap();
-    b.stop(ErrorCode::DeviceRemoved);
-    b.sync_now();
-    assert_eq!(b.session, Session::Stopped, "removed: one login a day");
-
-    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
-    let identity = std::mem::replace(&mut world.identity, spare);
-    b.reset(identity, &[a.fingerprint], &world.random, &mut Vec::new())
-        .unwrap();
-    assert!(
-        b.outbox_entries.is_empty(),
-        "nothing is signed before the fetch"
-    );
-    b.session = Session::Open;
-    b.list_fetched = true;
     let Body::FetchEntries { .. } = next(&mut b) else {
         panic!("the identity fetches first");
     };
     b.on_entries(&[removal.encode()], false, 0, &mut Vec::new());
     b.prepare(0, &world.random, &mut Vec::new()).unwrap();
-    assert_eq!(b.outbox_entries.len(), 1, "one reset");
     let reset = Entry::decode(&b.outbox_entries[0]).unwrap();
-    assert!(reset.body().parents.contains(&removal.hash()));
-    assert!(b.list.state().is_current(&b.fingerprint));
-    assert!(!b.notices.contains(&Notice::Reinstated));
-
-    let Body::AppendEntries {
-        entries, grants, ..
-    } = next(&mut b)
-    else {
-        panic!("then the reset goes");
-    };
-    let results = vec![stored(); entries.len() + grants.len()];
-    b.appended(entries.len(), grants.len(), &results, 0, &mut Vec::new());
-    assert!(b.next_request(0).is_none());
-    assert!(b.notices.contains(&Notice::Reinstated));
+    assert_eq!(reset.body().parents, [removal.hash()]);
+    let grants = b.outbox_grants.len();
+    let mut out = Vec::new();
+    b.appended(1, grants, &vec![stored(); 1 + grants], 0, &mut out);
     assert!(!b.lifecycle.is_identity_session());
+    assert_eq!(b.status(State::Syncing).change, None);
 }
 
-/// B resets keeping A and C; meanwhile A removed C. The list changed under the person's
-/// choice: nothing is signed, the identity's session ends, and the app is told why.
+/// Only a current device resets, and it keeps only current ones: a removed device is paired
+/// again as a new one (7.8).
 #[test]
-fn a_reset_whose_chosen_device_was_removed_meanwhile_is_not_made() {
+fn a_reset_by_or_for_a_removed_device_is_refused() {
+    let (world, mut a, mut b) = two();
+    let c = world.fingerprint('C');
+    let reset = |sync: &mut DatabaseSync, keep: &[_]| {
+        // The world's keys are the same each time it is made.
+        sync.reset(World::new().identity, keep, false, &mut Vec::new())
+    };
+    assert_eq!(reset(&mut a, &[[9; 32]]), Err(Error::InvalidValue));
+    a.remove_now(&[c, b.fingerprint], &world.random, &mut Vec::new())
+        .unwrap();
+    assert_eq!(reset(&mut a, &[c]), Err(Error::DeviceRemoved));
+    let removals = a.outbox_entries.make_contiguous().to_vec();
+    b.on_entries(&removals, false, 0, &mut Vec::new());
+    assert_eq!(reset(&mut b, &[]), Err(Error::DeviceRemoved));
+    assert_eq!(b.session, Session::Stopped);
+}
+
+/// B resets keeping A and C; meanwhile A removed C. The reset is made without C: a reset keeps
+/// no removed device (6.3).
+#[test]
+fn a_reset_leaves_out_a_chosen_device_removed_meanwhile() {
     let (mut world, mut a, mut b) = two();
     let c = world.fingerprint('C');
-    a.remove_devices(&[c], &world.random, &mut Vec::new())
-        .unwrap();
+    a.remove_now(&[c], &world.random, &mut Vec::new()).unwrap();
     let removal = a.outbox_entries[0].clone();
     let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
     let identity = std::mem::replace(&mut world.identity, spare);
-    b.reset(
-        identity,
-        &[a.fingerprint, c],
-        &world.random,
-        &mut Vec::new(),
-    )
-    .unwrap();
-    b.session = Session::Open;
-    b.list_fetched = true;
+    b.log_in_to_reset(identity, &[a.fingerprint, c]);
     next(&mut b);
     b.on_entries(std::slice::from_ref(&removal), false, 0, &mut Vec::new());
     b.prepare(0, &world.random, &mut Vec::new()).unwrap();
-    assert!(b.outbox_entries.is_empty(), "nothing signed");
-    assert!(b.notices.contains(&Notice::ResetNotMade {
-        reason: "listChanged"
-    }));
-    assert!(!b.lifecycle.is_identity_session());
-    assert!(!b.list.state().is_current(&c));
+    let reset = Entry::decode(&b.outbox_entries[0]).unwrap();
+    assert!(matches!(&reset.body().kind, Kind::Reset { keep, .. } if keep.len() == 2));
+    let state = b.list.state();
+    assert!(state.is_current(&a.fingerprint) && !state.is_current(&c));
 }
 
 /// B's list is stale: it holds only the create and B's add. Meanwhile A added tablet C; C was
 /// stolen, added the thief's D, and removed B and A. The person resets from B keeping A: the
-/// fetched list shows A removed, so no reset is signed, and the thief's devices are never kept.
+/// fetched list shows B removed, so no reset is signed, and the thief's devices are never kept.
 /// Pushes from the relay afterwards never make the identity sign anything.
 #[test]
 #[allow(clippy::too_many_lines)] // the thief's history is built in place
@@ -2049,14 +2023,10 @@ fn a_reset_never_keeps_a_thiefs_devices() {
     );
     let (mut world, a, mut b) = syncs(world, &[&create, &add_b]);
     assert_eq!(a.fingerprint, fa);
-    b.stop(ErrorCode::DeviceRemoved);
     let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
     let identity = std::mem::replace(&mut world.identity, spare);
     let identity_fingerprint = identity.public_keys().fingerprint();
-    b.reset(identity, &[fa], &world.random, &mut Vec::new())
-        .unwrap();
-    b.session = Session::Open;
-    b.list_fetched = true;
+    b.log_in_to_reset(identity, &[fa]);
     let Body::FetchEntries { .. } = next(&mut b) else {
         panic!("fetch first");
     };
@@ -2075,10 +2045,10 @@ fn a_reset_never_keeps_a_thiefs_devices() {
     assert_eq!(
         signed_by_identity(&b),
         0,
-        "A was removed: nothing is signed"
+        "B itself was removed: nothing is signed"
     );
     assert!(b.notices.contains(&Notice::ResetNotMade {
-        reason: "listChanged"
+        reason: "deviceRemoved"
     }));
     assert!(
         !b.lifecycle.is_identity_session(),
@@ -2100,8 +2070,7 @@ fn a_reset_never_keeps_a_thiefs_devices() {
     assert_eq!(signed_by_identity(&b), 0);
 }
 
-/// B's list is stale: it holds only the create and B's add. Meanwhile A added C, which was
-/// stolen and removed B. The person resets from B keeping A, who is still current; but C is
+/// B's list is stale: it holds only the create and B's add. Meanwhile A added C. The person resets from B keeping A, who is still current; but C is
 /// current and the person was never shown it: nothing is signed, and the app is told.
 #[test]
 fn a_reset_does_not_cut_off_a_device_the_person_was_never_shown() {
@@ -2109,27 +2078,12 @@ fn a_reset_does_not_cut_off_a_device_the_person_was_never_shown() {
     let create = world.create();
     let add_b = world.add('A', 'B', 2, &create);
     let add_c = world.add('A', 'C', 3, &add_b);
-    let rm_b = world.remove(
-        'C',
-        'B',
-        LastBatch {
-            number: 0,
-            hash: None,
-        },
-        2,
-        4,
-        &add_c,
-    );
     let (mut world, a, mut b) = syncs(world, &[&create, &add_b]);
-    b.stop(ErrorCode::DeviceRemoved);
     let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
     let identity = std::mem::replace(&mut world.identity, spare);
-    b.reset(identity, &[a.fingerprint], &world.random, &mut Vec::new())
-        .unwrap();
-    b.session = Session::Open;
-    b.list_fetched = true;
+    b.log_in_to_reset(identity, &[a.fingerprint]);
     next(&mut b);
-    b.on_entries(&[add_c.encode(), rm_b.encode()], false, 0, &mut Vec::new());
+    b.on_entries(&[add_c.encode()], false, 0, &mut Vec::new());
     assert!(b.list.state().is_current(&a.fingerprint));
     b.prepare(0, &world.random, &mut Vec::new()).unwrap();
     assert_eq!(b.outbox_entries.len(), 0, "nothing signed");
@@ -2139,20 +2093,17 @@ fn a_reset_does_not_cut_off_a_device_the_person_was_never_shown() {
     assert!(!b.lifecycle.is_identity_session());
 }
 
-/// B makes its reset and restarts before it is sent; given the identity again, it sends it, and
-/// the relay refuses it for good, with its grants: they are not sent again after the restart.
+/// B makes its reset and restarts before it is sent. The entry is signed, so B sends it as
+/// itself, without the recovery words, and goes on syncing. The relay refuses it for good, with
+/// its grants: they are not sent again, and another reset needs the words.
 #[test]
-fn a_refused_resets_grants_are_not_sent_again_after_a_restart() {
-    let (mut world, mut a, mut b) = two();
-    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
-        .unwrap();
-    let removal = a.outbox_entries[0].clone();
-    b.on_entries(&[removal], false, 0, &mut Vec::new());
+fn a_reset_signed_before_a_restart_is_sent_without_the_words() {
+    let (mut world, a, mut b) = two();
     let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
     let identity = std::mem::replace(&mut world.identity, spare);
     reset_now(&mut b, identity, &[a.fingerprint], &world.random);
     assert_ne!(b.outbox_grants.len(), 0);
-    // The restart loses the identity's keys; the app gives them again.
+    // The restart loses the identity's keys.
     let identity = b.lifecycle.take_identity().unwrap();
 
     let entries: Vec<Vec<u8>> = b.list.entries().map(Entry::encode).collect();
@@ -2171,6 +2122,11 @@ fn a_refused_resets_grants_are_not_sent_again_after_a_restart() {
         unacknowledged: Vec::new(),
         state: SyncState {
             created: true,
+            change: Some(AskedChange {
+                keep: vec![a.fingerprint],
+                known: b.list.state().known_device_ids().keys().copied().collect(),
+                ..AskedChange::new(ChangeKind::Reset, false)
+            }),
             outbox_entries: b.outbox_entries.iter().cloned().collect(),
             outbox_grants: b.outbox_grants.iter().cloned().collect(),
             ..SyncState::default()
@@ -2183,14 +2139,16 @@ fn a_refused_resets_grants_are_not_sent_again_after_a_restart() {
     };
     let mut b = DatabaseSync::resume(stored).unwrap();
     b.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
-    assert!(b.lifecycle.is_identity_needed());
-    b.give_identity(identity).unwrap();
+    let wait = |b: &DatabaseSync| b.status(State::Syncing).change.map(|c| c.waits_for);
+    let asked = |action: &Action| matches!(action, Action::IdentityNeeded { .. });
+    assert_eq!(wait(&b), Some(ChangeWait::Connection));
+    assert!(!b.take_queued().iter().any(asked));
+    assert!(b.wants_login(0));
+    assert_eq!(b.login_keys().public_keys().fingerprint(), b.fingerprint);
     b.session = Session::Open;
     b.list_fetched = true;
-    let Body::FetchEntries { .. } = next(&mut b) else {
-        panic!("the identity fetches first");
-    };
-    b.on_entries(&[], false, 0, &mut Vec::new());
+    b.heads_due = false;
+    assert_eq!(wait(&b), Some(ChangeWait::Relay));
     b.prepare(0, &world.random, &mut Vec::new()).unwrap();
     let Body::AppendEntries {
         entries, grants, ..
@@ -2207,7 +2165,12 @@ fn a_refused_resets_grants_are_not_sent_again_after_a_restart() {
     b.appended(entries.len(), grants.len(), &results, 0, &mut Vec::new());
     assert_eq!(b.outbox_entries.len(), 0);
     assert_eq!(b.outbox_grants.len(), 0, "the reset's grants are dropped");
-    assert!(!b.lifecycle.is_identity_session());
+    assert_eq!(wait(&b), Some(ChangeWait::Words));
+    assert!(b.take_queued().iter().any(asked));
+    b.give_identity(identity).unwrap();
+    assert_eq!(wait(&b), Some(ChangeWait::Relay), "tried again");
+    b.cancel_change(&mut Vec::new()).unwrap();
+    assert_eq!(wait(&b), None);
 }
 
 /// Once its one reset is made, a relay's pushes and new entries never make the identity sign a
@@ -2215,10 +2178,9 @@ fn a_refused_resets_grants_are_not_sent_again_after_a_restart() {
 #[test]
 fn pushes_never_make_a_second_identity_entry() {
     let (mut world, mut a, mut b) = two();
-    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     let removal = a.outbox_entries[0].clone();
-    b.stop(ErrorCode::DeviceRemoved);
     let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
     let identity = std::mem::replace(&mut world.identity, spare);
     reset_now(&mut b, identity, &[a.fingerprint], &world.random);
@@ -2235,54 +2197,28 @@ fn pushes_never_make_a_second_identity_entry() {
     }
 }
 
-/// The relay refuses the reset for good, and its grants with a code to fix: the grants are not
-/// sent again, and the identity's session ends.
+/// B adds D, and A, which has not seen that, removes B: D is removed with it. C's removal of B
+/// saw D's add, so D is current after all: it goes on (6.4). Only a store that checks nothing
+/// holds such a list.
 #[test]
-fn a_refused_resets_grants_are_not_sent_again() {
-    let (mut world, mut a, mut b) = two();
-    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
-        .unwrap();
-    let removal = a.outbox_entries[0].clone();
-    b.on_entries(&[removal], false, 0, &mut Vec::new());
-    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
-    let identity = std::mem::replace(&mut world.identity, spare);
-    reset_now(&mut b, identity, &[a.fingerprint], &world.random);
-    let Body::AppendEntries {
-        entries, grants, ..
-    } = next(&mut b)
-    else {
-        panic!("the reset goes");
-    };
-    assert_ne!(grants.len(), 0);
-    let fix = Outcome {
-        code: ErrorCode::UnknownParent.code(),
-        value: Value::Null,
-    };
-    let mut results = vec![fix; entries.len() + grants.len()];
-    results[0] = refused();
-    b.appended(entries.len(), grants.len(), &results, 0, &mut Vec::new());
-    assert!(b.outbox_entries.is_empty());
-    assert!(b.outbox_grants.is_empty(), "the reset's grants are dropped");
-    assert!(b.next_request(0).is_none());
-    assert!(!b.lifecycle.is_identity_session());
-}
-
-/// B, stopped on the relay's word alone, learns at a later login of A's removal and of a reset
-/// that keeps it, in one reply: it is `reinstated`, though its list never showed it removed.
-#[test]
-fn a_reset_learned_after_the_relays_word_reinstates() {
-    let (mut world, mut a, mut b) = two();
-    a.remove_devices(&[b.fingerprint], &world.random, &mut Vec::new())
-        .unwrap();
-    let removal = a.outbox_entries[0].clone();
-    b.stop(ErrorCode::DeviceRemoved);
-    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
-    let identity = std::mem::replace(&mut world.identity, spare);
-    reset_now(&mut a, identity, &[b.fingerprint], &world.random);
-    let reset = a.outbox_entries.back().unwrap().clone();
-    b.session = Session::Open;
-    b.list_fetched = true;
-    b.on_entries(&[removal, reset], false, 0, &mut Vec::new());
+fn a_device_whose_add_stands_after_all_goes_on() {
+    let world = World::new();
+    let create = world.create();
+    let add_c = world.add('A', 'C', 2, &create);
+    let add_b = world.add('C', 'B', 3, &add_c);
+    let a_removes_c = world.remove('A', 'C', NOTHING_HELD, 2, 3, &add_c);
+    let b_removes_c = world.remove('A', 'C', NOTHING_HELD, 2, 4, &add_b);
+    let (_, _, mut b) = syncs(world, &[&create, &add_c, &add_b]);
+    b.on_entries(&[a_removes_c.encode()], false, 0, &mut Vec::new());
+    assert_eq!(b.session, Session::Stopped);
+    assert!(b.notices.contains(&Notice::DeviceRemoved));
+    b.sync_now();
+    assert_eq!(
+        b.session,
+        Session::Closed,
+        "asked by the app, it looks again"
+    );
+    b.on_entries(&[b_removes_c.encode()], false, 0, &mut Vec::new());
     assert!(b.list.state().is_current(&b.fingerprint));
     assert!(b.notices.contains(&Notice::Reinstated));
 }
@@ -2596,11 +2532,13 @@ fn many_void_epochs_of_a_removed_device_cost_the_others_nothing() {
         })
         .expect("sealed under the void epoch");
 
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     // The relay has them.
     let removal = std::mem::take(&mut a.outbox_entries).pop_front().unwrap();
     a.outbox_grants.clear();
+    a.change = Change::default();
+    a.heads_due = false;
     let key = |sync: &DatabaseSync| {
         let (epoch, key) = sync.keys.current(&sync.list).expect("a current key");
         cairndb_crypto::database_key_check(key, &SYNC_ID, epoch)
@@ -2846,7 +2784,7 @@ fn quarantined_batches_are_opened_a_few_at_a_time() {
     a.options.catch_up_memory = MIN_CATCH_UP_MEMORY;
     let c_id = world.id('C');
     let batches = work_of_c(&world, &a, COUNT, SIZE);
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     a.take_queued();
 
@@ -2876,19 +2814,41 @@ fn quarantined_batches_are_opened_a_few_at_a_time() {
 }
 
 /// Of what a removed device sent above its cut-off, a device sets aside a fixed amount, also
-/// over restarts; the batches beyond are not asked for. Once a reset brings the device back,
-/// they are, and the app does not read `upToDate` before they came (6.6).
+/// over restarts; the batches beyond are not asked for. Here a device that C added unseen removed
+/// C too, naming nothing. Once a reset names the batch that B's removal of C named, all are asked
+/// for, and the app does not read `upToDate` before they came (6.6).
 #[test]
-fn work_of_a_removed_device_beyond_the_amount_is_left_out_until_it_is_back() {
+fn work_of_a_removed_device_beyond_the_amount_is_left_out_until_it_counts() {
     const COUNT: u64 = 12;
     const SIZE: usize = 2 << 20;
-    let (mut world, mut a, _) = two();
+    let world = World::with_devices(4);
     let c_id = world.id('C');
+    let create = world.create();
+    let add_b = world.add('A', 'B', 2, &create);
+    let add_c = world.add('A', 'C', 3, &add_b);
+    let (mut world, mut a, mut b) = syncs(world, &[&create, &add_b, &add_c]);
     let batches = work_of_c(&world, &a, COUNT, SIZE);
+    b.on_batches(batches.clone(), false, 0, &mut Vec::new());
+    let last = LastBatch {
+        number: COUNT,
+        hash: Some(b.held[&(c_id, COUNT)].hash),
+    };
+    b.held
+        .retain(|&(id, number), _| id != c_id || number <= COUNT);
+    b.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+        .unwrap();
+    let removal = Entry::decode(&b.outbox_entries[0]).unwrap();
+    assert!(
+        matches!(&removal.body().kind, Kind::RemoveDevice { cutoffs, .. }
+        if cutoffs[&c_id] == last)
+    );
+    let add_d = world.add('C', 'D', 4, &add_c);
+    let d_removes_c = world.remove('D', 'C', NOTHING_HELD, 2, 5, &add_d);
     a.session = Session::Open;
     a.list_fetched = true;
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
-        .unwrap();
+    let entries = [removal.encode(), add_d.encode(), d_removes_c.encode()];
+    a.on_entries(&entries, false, 0, &mut Vec::new());
+    assert_eq!(a.list.state().cutoffs()[&c_id].number, 0);
     a.take_queued();
     let heads = |a: &DatabaseSync| DatabaseHeads {
         sync_id: SYNC_ID,
@@ -2921,10 +2881,10 @@ fn work_of_a_removed_device_beyond_the_amount_is_left_out_until_it_is_back() {
     assert_eq!(quarantined(&out), 0);
     assert_eq!(a.fetched[&c_id], held);
 
-    // C is back: the rest is asked for, and taken in with what was set aside.
+    // The reset names B's cut-off: the rest is asked for, and taken in with what was set aside.
     let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
     let identity = std::mem::replace(&mut world.identity, spare);
-    let keep = [a.fingerprint, world.fingerprint('C')];
+    let keep = [a.fingerprint, b.fingerprint];
     reset_now(&mut a, identity, &keep, &world.random);
     assert!(!a.is_above_cutoff(c_id, COUNT));
     assert!(a.batches_due);
@@ -3026,7 +2986,7 @@ fn work_of_devices_that_removed_each_other_is_set_aside() {
 }
 
 /// Beside the amount for each device id there is one for all: once it is reached, the batches
-/// of every removed device are left out, until a reset brings some back (6.6).
+/// of every removed device are left out (6.6).
 #[test]
 fn work_of_all_removed_devices_together_has_a_limit() {
     const NAMES: [char; 5] = ['C', 'D', 'E', 'F', 'G'];
@@ -3035,11 +2995,11 @@ fn work_of_all_removed_devices_together_has_a_limit() {
     for (name, number) in ('B'..='G').zip(2..) {
         entries.push(world.add('A', name, number, entries.last().unwrap()));
     }
-    let (mut world, mut a, _) = syncs(world, &entries.iter().collect::<Vec<_>>());
+    let (world, mut a, _) = syncs(world, &entries.iter().collect::<Vec<_>>());
     a.session = Session::Open;
     a.list_fetched = true;
     let removed = NAMES.map(|name| world.fingerprint(name));
-    a.remove_devices(&removed, &world.random, &mut Vec::new())
+    a.remove_now(&removed, &world.random, &mut Vec::new())
         .unwrap();
     a.take_queued();
     let ids = NAMES.map(|name| world.id(name));
@@ -3068,17 +3028,6 @@ fn work_of_all_removed_devices_together_has_a_limit() {
     a.on_heads(heads_of(&a, &[g_id], 2), true);
     assert!(!a.batches_due);
     assert_eq!(asked_after(&mut a, g_id), 2);
-
-    // C is back: what it had set aside is room for the others.
-    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
-    let identity = std::mem::replace(&mut world.identity, spare);
-    let keep = [a.fingerprint, removed[0]];
-    reset_now(&mut a, identity, &keep, &world.random);
-    assert!(a.batches_due);
-    assert_eq!(asked_after(&mut a, g_id), 1);
-    let mut out = Vec::new();
-    a.on_batches(batches[1..].to_vec(), false, 0, &mut out);
-    assert_eq!(quarantined(&out), 1_000);
 }
 
 /// A removed device's batch above its cut-off in a compression this version does not know is
@@ -3111,7 +3060,7 @@ fn a_removed_devices_batch_in_an_unknown_compression_is_refused_in_silence() {
     plaintext[38..at].copy_from_slice(&signature.unwrap());
     let sealed = cairndb_crypto::seal(&key, header, &plaintext, &world.random).unwrap();
     let batch = [header, &sealed].concat();
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     let told = |sync: &mut DatabaseSync| {
         sync.on_batches(vec![batch.clone()], false, 0, &mut Vec::new());

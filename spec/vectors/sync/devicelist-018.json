@@ -1,6 +1,6 @@
 {
   "id": "devicelist-018",
-  "description": "Snapshots count while their signer is current in the device's own state: X's snapshot stops counting when X is removed, and counts again when a reset keeps X; Q's counts throughout.",
+  "description": "Snapshots count while their signer is current in the device's own state: X's snapshot stops counting when X is removed, and still does not count after a reset that saw the removal; Q's counts throughout.",
   "spec": [
     "sync.md#64-the-state-of-a-set-of-entries",
     "sync.md#65-epochs",
@@ -78,10 +78,14 @@
       "kind": "reset",
       "keep": [
         "P",
-        "Q",
-        "X"
+        "Q"
       ],
-      "cutoffs": {},
+      "cutoffs": {
+        "x1": [
+          5,
+          "hash x1#5"
+        ]
+      },
       "epoch": 3
     }
   ],
@@ -103,14 +107,24 @@
         "e3"
       ],
       "expect": {
+        "addedByRemoved": {},
+        "countingSnapshots": [
+          "sq",
+          "sx"
+        ],
         "current": [
           "P",
           "Q",
           "X"
         ],
-        "removed": [],
-        "void": [],
-        "refused": {},
+        "cutoffs": {},
+        "epoch": {
+          "entry": "e1",
+          "number": 1
+        },
+        "heads": [
+          "e3"
+        ],
         "ids": {
           "P": [
             "p1"
@@ -122,24 +136,14 @@
             "x1"
           ]
         },
-        "cutoffs": {},
+        "needsReset": false,
+        "needsRotation": false,
+        "refused": {},
+        "removed": [],
+        "resetAdvised": false,
         "superseded": [],
         "untrusted": [],
-        "epoch": {
-          "number": 1,
-          "entry": "e1"
-        },
-        "needsRotation": false,
-        "needsReset": false,
-        "resetAdvised": false,
-        "addedByRemoved": {},
-        "heads": [
-          "e3"
-        ],
-        "countingSnapshots": [
-          "sq",
-          "sx"
-        ]
+        "void": []
       }
     },
     {
@@ -147,15 +151,27 @@
         "e4"
       ],
       "expect": {
+        "addedByRemoved": {},
+        "countingSnapshots": [
+          "sq"
+        ],
         "current": [
           "P",
           "Q"
         ],
-        "removed": [
-          "X"
+        "cutoffs": {
+          "x1": [
+            5,
+            "hash x1#5"
+          ]
+        },
+        "epoch": {
+          "entry": "e4",
+          "number": 2
+        },
+        "heads": [
+          "e4"
         ],
-        "void": [],
-        "refused": {},
         "ids": {
           "P": [
             "p1"
@@ -164,28 +180,16 @@
             "q1"
           ]
         },
-        "cutoffs": {
-          "x1": [
-            5,
-            "hash x1#5"
-          ]
-        },
+        "needsReset": false,
+        "needsRotation": false,
+        "refused": {},
+        "removed": [
+          "X"
+        ],
+        "resetAdvised": false,
         "superseded": [],
         "untrusted": [],
-        "epoch": {
-          "number": 2,
-          "entry": "e4"
-        },
-        "needsRotation": false,
-        "needsReset": false,
-        "resetAdvised": false,
-        "addedByRemoved": {},
-        "heads": [
-          "e4"
-        ],
-        "countingSnapshots": [
-          "sq"
-        ]
+        "void": []
       }
     },
     {
@@ -193,45 +197,47 @@
         "e5"
       ],
       "expect": {
+        "addedByRemoved": {},
+        "countingSnapshots": [
+          "sq"
+        ],
         "current": [
           "P",
-          "Q",
-          "X"
+          "Q"
         ],
-        "removed": [],
-        "void": [],
-        "refused": {},
+        "cutoffs": {
+          "x1": [
+            5,
+            "hash x1#5"
+          ]
+        },
+        "epoch": {
+          "entry": "e5",
+          "number": 3
+        },
+        "heads": [
+          "e5"
+        ],
         "ids": {
           "P": [
             "p1"
           ],
           "Q": [
             "q1"
-          ],
-          "X": [
-            "x1"
           ]
         },
-        "cutoffs": {},
+        "needsReset": false,
+        "needsRotation": false,
+        "refused": {},
+        "removed": [
+          "X"
+        ],
+        "resetAdvised": false,
         "superseded": [
           "e4"
         ],
         "untrusted": [],
-        "epoch": {
-          "number": 3,
-          "entry": "e5"
-        },
-        "needsRotation": false,
-        "needsReset": false,
-        "resetAdvised": false,
-        "addedByRemoved": {},
-        "heads": [
-          "e5"
-        ],
-        "countingSnapshots": [
-          "sq",
-          "sx"
-        ]
+        "void": []
       }
     }
   ]

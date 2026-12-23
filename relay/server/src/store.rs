@@ -41,7 +41,7 @@ pub struct DatabaseRecord {
 pub struct StoredEntry {
     /// The entry's bytes.
     pub bytes: Vec<u8>,
-    /// When the relay stored it: the race window (6.7) and the entry limits count from it.
+    /// When the relay stored it: the entry limits (6.7) and the 90 days of a cut-off count from it.
     pub stored: u64,
 }
 
@@ -83,6 +83,17 @@ pub struct BlobMark {
     pub device: Fingerprint,
     /// When it first asked.
     pub at: u64,
+}
+
+/// A removal or a reset whose cut-off is too low, tried and refused (6.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LowCutoff {
+    /// The device to remove; `None` for a reset.
+    pub device: Option<Fingerprint>,
+    /// For how long it has been tried, in milliseconds (6.7).
+    pub tried: u64,
+    /// When it was last refused.
+    pub last: u64,
 }
 
 /// A snapshot header as stored: the current one, or one it replaced (8.4).
@@ -482,6 +493,42 @@ pub trait RelayStore {
     ///
     /// The store's error.
     fn unmark_device(&mut self, sync_id: &SyncId, device: &Fingerprint) -> Result<(), Self::Error>;
+
+    // Cut-offs that are too low.
+
+    /// The removal or reset of `signer` last refused for a cut-off that is too low, if any.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn low_cutoff(
+        &self,
+        sync_id: &SyncId,
+        signer: &Fingerprint,
+    ) -> Result<Option<LowCutoff>, Self::Error>;
+
+    /// Stores it, in place of the one `signer` had.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn put_low_cutoff(
+        &mut self,
+        sync_id: &SyncId,
+        signer: &Fingerprint,
+        cutoff: LowCutoff,
+    ) -> Result<(), Self::Error>;
+
+    /// Removes the one `signer` had, if any.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn forget_low_cutoff(
+        &mut self,
+        sync_id: &SyncId,
+        signer: &Fingerprint,
+    ) -> Result<(), Self::Error>;
 
     // The deletion pass.
 

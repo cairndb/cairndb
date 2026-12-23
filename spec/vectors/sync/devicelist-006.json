@@ -79,7 +79,12 @@
         "P",
         "Q"
       ],
-      "cutoffs": {},
+      "cutoffs": {
+        "t1": [
+          2,
+          "hash t1#2"
+        ]
+      },
       "epoch": 3
     },
     {
@@ -111,17 +116,24 @@
         "e5"
       ],
       "expect": {
+        "addedByRemoved": {},
         "current": [
           "P",
           "Q"
         ],
-        "removed": [
-          "T"
-        ],
-        "void": [],
-        "refused": {
-          "e5": "invalidEntry"
+        "cutoffs": {
+          "t1": [
+            2,
+            "hash t1#2"
+          ]
         },
+        "epoch": {
+          "entry": "e5",
+          "number": 3
+        },
+        "heads": [
+          "e5"
+        ],
         "ids": {
           "P": [
             "p1"
@@ -130,25 +142,18 @@
             "q1"
           ]
         },
-        "cutoffs": {
-          "t1": [
-            2,
-            "hash t1#2"
-          ]
-        },
-        "superseded": [],
-        "untrusted": [],
-        "epoch": {
-          "number": 2,
-          "entry": "e4"
-        },
-        "needsRotation": false,
         "needsReset": false,
+        "needsRotation": false,
+        "refused": {},
+        "removed": [
+          "T"
+        ],
         "resetAdvised": false,
-        "addedByRemoved": {},
-        "heads": [
+        "superseded": [
           "e4"
-        ]
+        ],
+        "untrusted": [],
+        "void": []
       }
     },
     {
@@ -156,49 +161,46 @@
         "e6"
       ],
       "expect": {
+        "addedByRemoved": {},
         "current": [
+          "P",
           "Q"
         ],
-        "removed": [
-          "P",
-          "T"
-        ],
-        "void": [],
-        "refused": {
-          "e5": "invalidEntry"
+        "cutoffs": {
+          "t1": [
+            2,
+            "hash t1#2"
+          ]
         },
+        "epoch": {
+          "entry": "e5",
+          "number": 3
+        },
+        "heads": [
+          "e6",
+          "e5"
+        ],
         "ids": {
+          "P": [
+            "p1"
+          ],
           "Q": [
             "q1"
           ]
         },
-        "cutoffs": {
-          "p1": [
-            0,
-            null
-          ],
-          "t1": [
-            0,
-            null
-          ]
-        },
-        "superseded": [],
-        "untrusted": [
-          "e4",
-          "e6"
-        ],
-        "epoch": null,
-        "needsRotation": true,
         "needsReset": false,
-        "resetAdvised": true,
-        "addedByRemoved": {
-          "P": [
-            "Q"
-          ]
-        },
-        "heads": [
-          "e6",
+        "needsRotation": false,
+        "refused": {},
+        "removed": [
+          "T"
+        ],
+        "resetAdvised": false,
+        "superseded": [
           "e4"
+        ],
+        "untrusted": [],
+        "void": [
+          "e6"
         ]
       }
     }

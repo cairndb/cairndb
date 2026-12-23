@@ -30,6 +30,7 @@ fn content(world: &World, device: char, list: &DeviceList) -> Content {
         quarantined: 0,
         refused: vec![[4; 16], [5; 16]],
         missing: vec![(2, [6; 32])],
+        leaving: true,
     }
 }
 

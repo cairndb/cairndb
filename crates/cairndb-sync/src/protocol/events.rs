@@ -2,6 +2,7 @@
 //! The machine does no input or output: the caller moves the bytes, keeps the time, stores
 //! what it is told to, and hands transactions to the core.
 
+use super::change::AskedChange;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairndb_crypto::{Key, check_values_match};
@@ -363,6 +364,16 @@ pub enum Action {
         /// Why.
         reason: NewKeysReason,
     },
+    /// The change of devices the app asked for, as it stands now, or none once it is made or
+    /// given up (7.7, 7.8): keep it in [`SyncState::change`](super::SyncState::change), in one
+    /// transaction with the entries and the outbox of the same step, so that a crash never
+    /// leaves a change made and still asked for.
+    Change {
+        /// The database.
+        sync_id: SyncId,
+        /// The change, or none.
+        change: Option<AskedChange>,
+    },
     /// Sealing is held, or no longer held, because the relay refused for good an entry of this
     /// device that starts an epoch (7.9). Keep `held` in
     /// [`SyncState::sealing_held`](super::SyncState::sealing_held), replacing what was kept, so the
@@ -583,10 +594,10 @@ pub enum Action {
         /// is dropped while one does.
         quarantined: bool,
     },
-    /// A reset waits in the outbox but the identity's keys are gone, because the caller
-    /// restarted the machine before it was sent (7.8): give them again with
-    /// [`Connection::send_reset`](super::Connection::send_reset), from the recovery words. The
-    /// database does not log in until then.
+    /// A reset waits but the identity's keys are gone, because the caller restarted the machine
+    /// before the relay took it (7.8): give them again with
+    /// [`Connection::send_reset`](super::Connection::send_reset), from the recovery words. Until
+    /// then nothing is sealed, and once the reset is signed the database does not log in.
     IdentityNeeded {
         /// The database.
         sync_id: SyncId,

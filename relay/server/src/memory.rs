@@ -9,7 +9,7 @@ use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 
 use crate::relay::sha256;
 use crate::store::{
-    BlobInfo, BlobMark, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry,
+    BlobInfo, BlobMark, DatabaseRecord, LowCutoff, RelayStore, Reports, SessionRecord, StoredEntry,
     StoredSnapshot,
 };
 
@@ -54,6 +54,7 @@ struct Database {
     blobs: BTreeMap<Hash, (BlobInfo, Vec<u8>)>,
     /// Marks by blob and device, with when each was made.
     marks: BTreeMap<(Hash, Fingerprint), u64>,
+    low_cutoffs: BTreeMap<Fingerprint, LowCutoff>,
     sweep_at: Option<u64>,
 }
 
@@ -131,6 +132,7 @@ impl RelayStore for MemoryStore {
                 snapshots: Vec::new(),
                 blobs: BTreeMap::new(),
                 marks: BTreeMap::new(),
+                low_cutoffs: BTreeMap::new(),
                 sweep_at: None,
             },
         );
@@ -509,6 +511,35 @@ impl RelayStore for MemoryStore {
 
     fn unmark_device(&mut self, sync_id: &SyncId, device: &Fingerprint) -> Result<(), Infallible> {
         self.db_mut(sync_id).marks.retain(|(_, by), _| by != device);
+        Ok(())
+    }
+
+    fn low_cutoff(
+        &self,
+        sync_id: &SyncId,
+        signer: &Fingerprint,
+    ) -> Result<Option<LowCutoff>, Infallible> {
+        Ok(self
+            .db(sync_id)
+            .and_then(|db| db.low_cutoffs.get(signer).copied()))
+    }
+
+    fn put_low_cutoff(
+        &mut self,
+        sync_id: &SyncId,
+        signer: &Fingerprint,
+        cutoff: LowCutoff,
+    ) -> Result<(), Infallible> {
+        self.db_mut(sync_id).low_cutoffs.insert(*signer, cutoff);
+        Ok(())
+    }
+
+    fn forget_low_cutoff(
+        &mut self,
+        sync_id: &SyncId,
+        signer: &Fingerprint,
+    ) -> Result<(), Infallible> {
+        self.db_mut(sync_id).low_cutoffs.remove(signer);
         Ok(())
     }
 

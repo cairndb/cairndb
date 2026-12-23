@@ -50,7 +50,7 @@ fn a_removed_device_stops_and_the_others_go_on() {
     let fc = fingerprint(&world, c);
     let now = world.now;
     world.devices[a].offline = true;
-    host!(world, a, |h, db| h.remove_devices(db, &[fc], now)).unwrap();
+    host!(world, a, |h, db| h.remove_devices(db, &[fc], false, now)).unwrap();
     world.restart(a);
     world.devices[a].offline = false;
     world.settle();
@@ -72,12 +72,12 @@ fn a_removed_device_stops_and_the_others_go_on() {
     }
 }
 
-/// A removes B. B, stopped, restarts, then resets with the recovery words keeping A (7.8): it
-/// is reinstated, and A and B go on writing to the same records.
+/// A removes B by mistake. B, stopped, cannot reset the list, and no reset can keep it (7.8): the
+/// person pairs it again as a new device, with a new database.
 #[test]
-fn a_reset_brings_a_removed_device_back() {
+fn a_removed_device_is_paired_again_as_a_new_one() {
     let mut world = World::new(options());
-    let (a, b) = (world.add('A'), world.add('B'));
+    let (a, b, c) = (world.add('A'), world.add('B'), world.add('C'));
     world.write(a, 1);
     world.create(a);
     world.settle();
@@ -86,22 +86,28 @@ fn a_reset_brings_a_removed_device_back() {
     world.settle();
     let (fa, fb) = (fingerprint(&world, a), fingerprint(&world, b));
     let now = world.now;
-    host!(world, a, |h, db| h.remove_devices(db, &[fb], now)).unwrap();
+    host!(world, a, |h, db| h.remove_devices(db, &[fb], false, now)).unwrap();
+    world.settle();
+    // Its app is opened again, and the relay refuses it.
+    world.restart(b);
+    world.pass(2);
+    for (at, keep) in [(b, fa), (a, fb)] {
+        let identity = PrivateKeys::from_seeds(&world.identity);
+        let refused = host!(world, at, |h, db| h.reset(
+            db,
+            identity,
+            &[keep],
+            false,
+            now
+        ));
+        assert_eq!(refused.unwrap_err().kind(), ErrorKind::DeviceRemoved);
+    }
     world.settle();
     assert_eq!(world.devices[b].status().unwrap().state, State::Stopped);
-    world.restart(b);
-    let identity = PrivateKeys::from_seeds(&world.identity);
-    let now = world.now;
-    host!(world, b, |h, db| h.reset(db, identity, &[fa], now)).unwrap();
+    world.pair(a, c, CodeKind::Scanned, false);
+    world.write(c, 1);
     world.settle();
-    world.write(a, 2);
-    world.write(b, 2);
-    world.settle();
-    world.report();
-    assert_same_records(&world, &[a, b]);
-    let status = world.devices[b].status().unwrap();
-    assert_ne!(status.state, State::Stopped);
-    assert!(status.notices.contains(&Notice::Reinstated));
+    assert_same_records(&world, &[a, c]);
 }
 
 /// The core sets this device's own writes aside under a cut-off on its own id, and moves to a
@@ -149,7 +155,7 @@ fn a_cut_off_on_this_devices_own_id_makes_new_keys() {
 }
 
 /// B's keys change after a cut-off on its own id; its earlier keys' seeds stay in the key
-/// store when A removes them, since a reset may keep them and bring them back, and go once B
+/// store when A removes them, since a reset may restate the cut-off, and go once B
 /// leaves, as the list no longer shows them current; `forget_device_keys` forgets the rest
 /// when the app deletes the database. The
 /// removal's cut-off names B's own last batch under the earlier id: B keeps the writes it
@@ -185,15 +191,21 @@ fn earlier_keys_are_kept_until_this_device_leaves() {
     world.restart(b);
     assert_eq!(stored(&world), 6);
     let now = world.now;
-    host!(world, a, |h, db| h.remove_devices(db, &[earlier], now)).unwrap();
+    host!(world, a, |h, db| h.remove_devices(
+        db,
+        &[earlier],
+        false,
+        now
+    ))
+    .unwrap();
     world.settle();
-    assert_eq!(stored(&world), 6, "kept: a reset may bring them back");
+    assert_eq!(stored(&world), 6, "kept: a reset may restate the cut-off");
     world.write(b, 1);
     world.write(a, 1);
     world.settle();
     assert_same_records(&world, &[a, b]);
     let now = world.now;
-    host!(world, b, |h, db| h.leave(db, now)).unwrap();
+    host!(world, b, |h, db| h.leave(db, false, now)).unwrap();
     world.settle();
     assert!(
         !world.devices[b]
@@ -262,7 +274,7 @@ fn a_copys_leave_keeps_the_keys_the_other_copy_uses() {
     };
     assert_eq!(held(&world), 3);
     let now = world.now;
-    host!(world, b, |h, db| h.leave(db, now)).unwrap();
+    host!(world, b, |h, db| h.leave(db, false, now)).unwrap();
     world.settle();
     assert_eq!(held(&world), 3, "B's leave keeps A's keys");
     let keys = world.devices[b].keys.clone();
@@ -514,7 +526,7 @@ fn a_join_cut_off_at_any_commit_ends_with_the_snapshot() {
             world.settle();
         }
         let (now, fc) = (world.now, fingerprint(&world, c));
-        host!(world, a, |h, db| h.remove_devices(db, &[fc], now)).unwrap();
+        host!(world, a, |h, db| h.remove_devices(db, &[fc], false, now)).unwrap();
         world.settle();
         let d = world.add('D');
         world.crash = Some(Crash {
@@ -627,7 +639,7 @@ fn a_removal_cut_off_at_any_commit_is_sent_or_not_made() {
         });
         let (now, fc) = (world.now, fingerprint(&world, c));
         world.arm(a);
-        let removed = host!(world, a, |h, db| h.remove_devices(db, &[fc], now));
+        let removed = host!(world, a, |h, db| h.remove_devices(db, &[fc], false, now));
         if !world.crashed(a) {
             removed.unwrap();
             assert!(commits > 1, "a removal commits");
@@ -640,7 +652,7 @@ fn a_removal_cut_off_at_any_commit_is_sent_or_not_made() {
             left.push(fc);
         }
         let now = world.now;
-        host!(world, a, |h, db| h.remove_devices(db, &left, now)).unwrap();
+        host!(world, a, |h, db| h.remove_devices(db, &left, false, now)).unwrap();
         world.devices[a].offline = false;
         world.write(a, 1);
         world.settle();
@@ -662,7 +674,7 @@ fn a_removal_cut_off_at_any_commit_is_sent_or_not_made() {
 fn a_new_device_takes_a_removed_devices_writes_from_a_snapshot() {
     let (mut world, a, b, c) = a_relay_with_a_snapshot();
     let (now, fb) = (world.now, fingerprint(&world, b));
-    host!(world, a, |h, db| h.remove_devices(db, &[fb], now)).unwrap();
+    host!(world, a, |h, db| h.remove_devices(db, &[fb], false, now)).unwrap();
     world.settle();
     world.pair(a, c, CodeKind::Scanned, false);
     world.pass(5);
@@ -708,7 +720,7 @@ fn a_device_behind_deleted_batches_starts_again_from_a_snapshot() {
 fn a_device_that_started_again_makes_a_snapshot_a_new_one_joins_from() {
     let (mut world, _, b) = b_started_again();
     let (now, identity) = (world.now, PrivateKeys::from_seeds(&world.identity));
-    host!(world, b, |h, db| h.reset(db, identity, &[], now)).unwrap();
+    host!(world, b, |h, db| h.reset(db, identity, &[], false, now)).unwrap();
     world.pass(5);
     world.write(b, 1);
     world.pass(600);

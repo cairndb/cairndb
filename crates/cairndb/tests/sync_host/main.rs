@@ -1,6 +1,6 @@
 //! The sync host (`cairndb::sync`) on real database files, through the relay's own logic
 //! (`cairndb-relay`) over a store in memory: two and three devices create a database, join by
-//! pairing, edit, remove a device, reset with the recovery words, and join from a snapshot.
+//! pairing, edit, remove a device, leave, reset with the recovery words, and join from a snapshot.
 //! Devices restart in the middle of each flow: the database file is closed and opened again,
 //! and the host resumes from what it kept in the file and the key store.
 
@@ -20,19 +20,20 @@ use std::sync::{Arc, Mutex};
 
 use cairndb::encryption::{Key, KeyStore};
 use cairndb::sync::{
-    Blob, BlobAnswer, BlobRequest, CodeInput, CodeKind, HostUpdate, NewSync, Notice, PairingCode,
-    PairingId, PairingUpdate, State, SyncHost, SyncMeta, SyncOptions, Transport,
+    Blob, BlobAnswer, BlobRequest, ChangeKind, ChangeWait, CodeInput, CodeKind, HostUpdate,
+    NewSync, Notice, PairingCode, PairingId, PairingUpdate, State, SyncHost, SyncMeta, SyncOptions,
+    Transport,
 };
 use cairndb::{
     Database, Durability, ErrorKind, Location, OpenOptions, Platform, Schema, SystemPlatform, Value,
 };
 use cairndb_crypto::{OsRandom, PrivateKeys, Seeds};
 use cairndb_relay::{
-    BlobInfo, BlobMark, BlobUpload, DatabaseRecord, Deleted, MemoryStore, Output, Relay,
+    BlobInfo, BlobMark, BlobUpload, DatabaseRecord, Deleted, LowCutoff, MemoryStore, Output, Relay,
     RelayStore, Reports, SessionRecord, Settings, StoredEntry, StoredSnapshot,
 };
 use cairndb_sync::Compression;
-use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
+use cairndb_sync::device_list::{DeviceId, DeviceList, Entry, Fingerprint, Hash, Kind, SyncId};
 use cairndb_sync::protocol::{Body, ErrorCode, Message};
 use cairndb_sync::report::ReportHeader;
 use cairndb_sync::snapshot::SnapshotHeader;
@@ -64,6 +65,7 @@ mod flows;
 mod memory;
 mod random_devices;
 mod random_downloads;
+mod removals;
 mod removed_fields;
 mod removed_work;
 mod sizes;

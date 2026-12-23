@@ -19,6 +19,7 @@
 //! - `state`: [`SyncState`], the small parts of a database's sync the caller keeps across a
 //!   restart, and their encoding (`spec/storage.md` section 15.1).
 
+mod change;
 mod codes;
 mod connection;
 mod database;
@@ -33,6 +34,7 @@ mod status;
 #[cfg(test)]
 mod tests;
 
+pub use change::{AskedChange, ChangeKind, ChangeWait, PendingChange};
 pub use codes::{ErrorCode, Handling};
 pub use connection::{Connection, ConnectionState, SessionToken};
 pub use database::{DatabaseSync, Joining, NewDatabase, Stored};

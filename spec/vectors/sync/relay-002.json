@@ -1,6 +1,6 @@
 {
   "id": "relay-002",
-  "description": "Entries sent to a relay one by one: what it stores and what it refuses (an entry of a device removed meanwhile, an unknown parent, a wrong epoch), and a removal by a device removed meanwhile that arrives within the race window.",
+  "description": "Entries sent to a relay one by one: what it stores and what it refuses: an entry of a device removed meanwhile, also a removal, an unknown parent, a wrong epoch, and a removal whose parents are not the relay's heads, which is stored once it is made again on them.",
   "spec": [
     "sync.md#62-checking-an-entry-on-receipt",
     "sync.md#67-what-the-relay-stores"
@@ -162,6 +162,42 @@
         ]
       },
       "epoch": 2
+    },
+    {
+      "name": "e12",
+      "hash": "d4203dd1673faad99f361d21657d23d2328b6d6e45c8de8abd41398fec6aa70e",
+      "number": 6,
+      "parents": [
+        "e6"
+      ],
+      "signer": "Q",
+      "kind": "removeDevice",
+      "device": "N",
+      "cutoffs": {
+        "n1": [
+          0,
+          null
+        ]
+      },
+      "epoch": 3
+    },
+    {
+      "name": "e13",
+      "hash": "216c8777272d0cbb63d5c8b0212bc279857f42e1e7495c9bbe56faf18ffe8ee2",
+      "number": 7,
+      "parents": [
+        "e10"
+      ],
+      "signer": "Q",
+      "kind": "removeDevice",
+      "device": "N",
+      "cutoffs": {
+        "n1": [
+          0,
+          null
+        ]
+      },
+      "epoch": 4
     }
   ],
   "missing": [
@@ -210,8 +246,15 @@
     },
     {
       "entry": "e11",
-      "expect": "stored",
-      "withinRaceWindow": true
+      "expect": "deviceRemoved"
+    },
+    {
+      "entry": "e12",
+      "expect": "listChanged"
+    },
+    {
+      "entry": "e13",
+      "expect": "stored"
     }
   ]
 }

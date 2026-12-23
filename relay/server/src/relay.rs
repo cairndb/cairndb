@@ -64,6 +64,10 @@ pub struct Relay<S, A = Open> {
     /// Counts reads of `databases`, to tell which list was used least recently.
     pub(crate) database_reads: u64,
     pub(crate) limits: Limits,
+    /// Until when each database takes only removals, resets and the identity's entries: one of
+    /// the first two was just refused with `listChanged`, and is signed again on the newest
+    /// list (6.7). Kept in memory, and not with the lists, which leave it when others are read.
+    pub(crate) removals_first: HashMap<SyncId, u64>,
     /// When [`Relay::tick`] next runs the deletion pass.
     pub(crate) next_sweep: u64,
     /// How far past the last deletion pass the clock was when a pass was last held back, until
@@ -195,6 +199,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             databases: HashMap::new(),
             database_reads: 0,
             limits: Limits::default(),
+            removals_first: HashMap::new(),
             next_sweep: 0,
             held: None,
         }
@@ -547,8 +552,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
 
     /// The session of `sync_id` on `connection`, for a request that a device sends: refused
     /// with `unauthenticated` when the database is not open there, and with `notDevice` when
-    /// the identity opened it and the request is not one the identity may send (7.1). A device
-    /// removed within the race window may send only `appendEntries` (6.7).
+    /// the identity opened it and the request is not one the identity may send (7.1).
     /// `unauthenticated` unless `sync_id` is open on `connection`; checked before the database
     /// is read, so a request with no session learns nothing of it.
     pub(crate) fn opened(&self, connection: ConnectionId, sync_id: &SyncId) -> Result<(), Refusal> {
@@ -564,7 +568,6 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         connection: ConnectionId,
         sync_id: &SyncId,
         identity_may: bool,
-        removed_may: bool,
     ) -> Result<Session, Refusal> {
         let session = self
             .connections
@@ -583,16 +586,14 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .databases
             .get(sync_id)
             .is_some_and(|db| db.list.state().is_current(&session.signer));
-        if !current && !removed_may {
+        if !current {
             return Err(Refusal::new(ErrorCode::DeviceRemoved));
         }
         Ok(session)
     }
 
     /// Pushes `heads` of `sync_id` to every connection that has it open but `sender`, at most
-    /// once a second each (5.2); the rest wait for [`Relay::tick`]. A device removed, logged in
-    /// within the race window to send its own removal (6.7), gets none: it learns of a reset
-    /// that keeps it by logging in again.
+    /// once a second each (5.2); the rest wait for [`Relay::tick`].
     fn push_heads(
         &mut self,
         sync_id: SyncId,

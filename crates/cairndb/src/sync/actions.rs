@@ -13,7 +13,8 @@ use cairndb_sync::Compression;
 use cairndb_sync::batch::OwnChain;
 use cairndb_sync::device_list::{DeviceId, Entry as ListEntry, Hash, SyncId};
 use cairndb_sync::protocol::{
-    Action, ContentKey, Event, Failed, NewKeysReason, NotLoaded, QuarantineReason,
+    Action, AskedChange, ContentKey, Event, Failed, NewKeysReason, NotLoaded, QuarantineReason,
+    SyncState,
 };
 use cairndb_sync::report::ReportHeader;
 use cairndb_sync::snapshot::{
@@ -28,16 +29,21 @@ use super::record::{keep_state, storage};
 use super::transport::{Blob, BlobAnswer, BlobRequest};
 
 /// The device list rows a step gives to keep, gathered to keep them with the step's other
-/// changes in one SQLite transaction: its entries, its grants, the entries it forgets and its
-/// last outbox. So an entry of this device's own is never in the list and not in the outbox,
-/// where nothing would send it.
+/// changes in one SQLite transaction: its entries, its grants, the entries it forgets, its
+/// last outbox and the change of devices asked for. So an entry of this device's own is never in
+/// the list and not in the outbox, where nothing would send it, and a removal asked for is
+/// either still asked for or signed, never both and never neither.
 #[derive(Default)]
 pub(super) struct Kept {
     entries: Vec<Vec<u8>>,
     grants: Vec<Vec<u8>>,
     forgotten: Vec<Hash>,
-    pub outbox: Option<Outbox>,
+    outbox: Option<Outbox>,
+    change: Option<NowAsked>,
 }
+
+/// The change of devices asked for from now on; none once it is made or given up.
+struct NowAsked(Option<AskedChange>);
 
 /// An outbox: its entries, its grants and its paired `addDevice` entries' hashes.
 pub(super) type Outbox = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Hash>);
@@ -58,9 +64,27 @@ impl Kept {
                 paired_adds,
                 ..
             } => self.outbox = Some((entries, grants, paired_adds)),
+            Action::Change { change, .. } => self.change = Some(NowAsked(change)),
             other => return Some(other),
         }
         None
+    }
+
+    /// Moves what the state record holds of the step into `state`; returns whether there was
+    /// anything.
+    pub(super) fn put_in(&mut self, state: &mut SyncState) -> bool {
+        let outbox = self.outbox.take();
+        let change = self.change.take();
+        let any = outbox.is_some() || change.is_some();
+        if let Some((entries, grants, paired_adds)) = outbox {
+            state.outbox_entries = entries;
+            state.outbox_grants = grants;
+            state.paired_adds = paired_adds;
+        }
+        if let Some(NowAsked(change)) = change {
+            state.change = change;
+        }
+        any
     }
 
     /// The entries taken, as rows.
@@ -179,16 +203,10 @@ impl SyncHost {
 
     /// Keeps a step's rows of the device list, and its outbox, in one SQLite transaction.
     fn keep_list(&mut self, db: &mut Database, mut kept: Kept) -> Result<()> {
-        let outbox = kept.outbox.take().map(|outbox| {
-            let (entries, grants, paired_adds) = outbox;
-            self.state.outbox_entries = entries;
-            self.state.outbox_grants = grants;
-            self.state.paired_adds = paired_adds;
-            self.state.encode()
-        });
+        let state = kept.put_in(&mut self.state).then(|| self.state.encode());
         let entries = kept.entries()?;
         let mut changes = kept.changes(&entries);
-        if let Some(state) = &outbox {
+        if let Some(state) = &state {
             changes.push(SyncChange::Meta(SyncMeta::State, Some(state)));
         }
         db.write_sync(&changes)

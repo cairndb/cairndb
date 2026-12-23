@@ -64,7 +64,7 @@ On a host with little memory, lower `CAIRNDB_RELAY_MAX_CONNECTIONS` first.
 
 ## Other limits
 
-The relay's other limits (logins and pairing requests a minute, changes a second per device, entries in a database's list of devices, the race window, its cache of device lists) are in the [program's README](https://github.com/cairndb/cairndb/blob/main/relay/server/program/README.md#configuration). Those of the protocol's own limits may be lowered, never raised; the race window may be set up to an hour, and the cache as large as you like. A value out of range stops the relay at start with a message that names it.
+The relay's other limits (logins and pairing requests a minute, changes a second per device, entries in a database's list of devices, its cache of device lists) are in the [program's README](https://github.com/cairndb/cairndb/blob/main/relay/server/program/README.md#configuration). Those of the protocol's own limits may be lowered, never raised; the cache may be as large as you like. A value out of range stops the relay at start with a message that names it.
 
 ## Learn more
 

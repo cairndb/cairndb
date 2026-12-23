@@ -3,18 +3,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cairndb_sync::device_list::{DeviceId, Hash, SyncId};
+use cairndb_sync::device_list::{Cutoff, DeviceId, Hash, SyncId};
 use cairndb_sync::protocol::{Body, ErrorCode, Value};
 use cairndb_sync::snapshot::{HeaderBody, MAX_SNAPSHOT_HEADER_BYTES, SnapshotHeader};
 
 use crate::access::Access;
 use crate::relay::{Answer, ConnectionId, Refusal, Relay, internal};
-use crate::settings::{MAX_KEPT_SNAPSHOTS, MAX_UNKNOWN_HEADS};
+use crate::settings::MAX_KEPT_SNAPSHOTS;
 use crate::store::{RelayStore, StoredSnapshot};
 
 impl<S: RelayStore, A: Access> Relay<S, A> {
     /// `putSnapshot` (8.4): the header's form, its signer current and its signature, its
-    /// `heads` held but for a few, `previous` the current snapshot, no frontier number below
+    /// `heads` held and with every removal behind them, no frontier
+    /// number above a cut-off, `previous` the current snapshot, no frontier number below
     /// the current snapshot's, below what the relay deleted or above what it had, its blob
     /// stored, and the quota; then it is current, and the oldest replaced header goes if the
     /// relay keeps as many as it may.
@@ -43,7 +44,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     ) -> Result<(), Refusal> {
         self.opened(connection, &sync_id)?;
         self.database(&sync_id)?;
-        self.session(connection, &sync_id, false, false)?;
+        self.session(connection, &sync_id, false)?;
         if bytes.len() > MAX_SNAPSHOT_HEADER_BYTES {
             let limit = Value::Uint(MAX_SNAPSHOT_HEADER_BYTES as u64);
             return Err(Refusal::with(ErrorCode::TooLarge, limit));
@@ -76,18 +77,27 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         header
             .verify(keys)
             .map_err(|_| Refusal::new(ErrorCode::BadSignature))?;
-        // `heads` name entries the relay holds, but for a few the signer may not have sent
-        // yet: made-up hashes cannot fill a header (section 14).
-        if let Some(missing) = body
-            .heads
-            .iter()
-            .filter(|head| db.list.entry(head).is_none())
-            .nth(MAX_UNKNOWN_HEADS)
-        {
+        // `heads` name entries the relay holds: made-up hashes cannot fill a header (section
+        // 14), nor hide which removals its signer had seen.
+        if let Some(missing) = body.heads.iter().find(|h| db.list.entry(h).is_none()) {
             return Err(Refusal::with(
                 ErrorCode::UnknownParent,
                 Value::Bytes(missing.to_vec()),
             ));
+        }
+        // One whose signer lacked a removal may hold what the removal cut off: a device that
+        // started from it could not take that out again.
+        if !db.saw_every_removal(&body.heads) {
+            return Err(ErrorCode::ListChanged.into());
+        }
+        let above = |(id, last): &(&DeviceId, &Cutoff)| {
+            body.frontier
+                .get(*id)
+                .is_some_and(|(n, _)| *n > last.number)
+        };
+        if let Some((_, last)) = state.cutoffs().iter().find(above) {
+            let cutoff = Value::Uint(last.number);
+            return Err(Refusal::with(ErrorCode::BeyondCutoff, cutoff));
         }
         let kept = self.store.snapshots(&sync_id).map_err(internal)?;
         let needed = self.deleted_below_cutoffs(&sync_id)?;
@@ -223,7 +233,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         sync_id: SyncId,
     ) -> Result<Body, Refusal> {
         self.database(&sync_id)?;
-        self.session(connection, &sync_id, false, false)?;
+        self.session(connection, &sync_id, false)?;
         let header = self.store.snapshot(&sync_id).map_err(internal)?;
         Ok(Body::Snapshot { sync_id, header })
     }

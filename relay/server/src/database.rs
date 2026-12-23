@@ -1,19 +1,26 @@
 //! A database's device list on the relay (`spec/sync.md` sections 6.2, 6.7, 7.2 and 10.3):
 //! creating a database, storing entries and grants with the checks of 6.2 and the relay's own
-//! of 6.7 (devices removed since, the race window, the entry limits), and giving them back with
+//! of 6.7 (devices removed since, removals and resets made on an older list or with too low a
+//! cut-off, the entry limits), and giving them back with
 //! `fetchEntries` and `fetchGrants`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairndb_crypto::GrantHeader;
 use cairndb_sync::Error;
-use cairndb_sync::device_list::{DeviceId, DeviceList, Entry, Fingerprint, Hash, Kind, SyncId};
+use cairndb_sync::device_list::{
+    Body as EntryBody, Cutoff, DeviceId, DeviceList, Entry, Fingerprint, Hash, Kind, SyncId,
+};
 use cairndb_sync::protocol::{Body, ErrorCode, MAX_GRANT_HASHES, Outcome, Value};
+use cairndb_sync::snapshot::SnapshotHeader;
 
 use crate::access::{Access, AdmissionRequest, Admit};
 use crate::relay::{Answer, ConnectionId, Refusal, Relay, internal, sha256};
-use crate::settings::{BEYOND_CUTOFF_KEPT, DAY, MAX_GRANTS_PER_EPOCH, MAX_REPLY_OBJECTS};
-use crate::store::{DatabaseRecord, RelayStore, StoredEntry};
+use crate::settings::{
+    BEYOND_CUTOFF_KEPT, DAY, LOW_CUTOFF_GAP, LOW_CUTOFF_WAIT, MAX_GRANTS_PER_EPOCH, MAX_HEADS,
+    MAX_REPLY_OBJECTS, REMOVALS_FIRST,
+};
+use crate::store::{DatabaseRecord, LowCutoff, RelayStore, StoredEntry};
 
 /// The grants of an `appendEntries`'s recipients, read once per request: to each recipient,
 /// and to each recipient of each epoch's key.
@@ -29,8 +36,6 @@ pub(crate) struct Database {
     pub(crate) list: DeviceList,
     /// Each entry, in the order stored: its hash, parents, signer and when it was stored.
     entries: Vec<Stored>,
-    /// When the relay stored the entry that removed each removed device (6.7).
-    removed_at: BTreeMap<Fingerprint, u64>,
     /// Each cut-off of the list, by device id, with when the relay stored the entry that last
     /// set or moved it: the batches above it are deleted 90 days after (6.7, 10.3). Worked out
     /// again from the stored entries' times when the list is read, so it survives a restart.
@@ -46,6 +51,7 @@ struct Stored {
     bytes: Vec<u8>,
     parents: Vec<Hash>,
     signer: Fingerprint,
+    removes: bool,
     time: u64,
 }
 
@@ -56,7 +62,6 @@ impl Database {
             list: DeviceList::new(record.sync_id, record.identity),
             record,
             entries: Vec::new(),
-            removed_at: BTreeMap::new(),
             cutoffs: BTreeMap::new(),
             bytes: 0,
             read_at: 0,
@@ -77,27 +82,17 @@ impl Database {
         db
     }
 
-    /// Records an entry the list just kept, when each device it removed was removed, and when
-    /// each cut-off it set or moved changed. Returns the devices it removed.
-    fn keep(&mut self, entry: &Entry, bytes: Vec<u8>, time: u64) -> Vec<Fingerprint> {
+    /// Records an entry the list just kept, and when each cut-off it set or moved changed.
+    fn keep(&mut self, entry: &Entry, bytes: Vec<u8>, time: u64) {
         self.bytes += bytes.len();
         self.entries.push(Stored {
             hash: entry.hash(),
             bytes,
             parents: entry.body().parents.clone(),
             signer: entry.body().signer,
+            removes: removes_devices(&entry.body().kind),
             time,
         });
-        let removed = self.list.state().removed().clone();
-        // A reset may bring a removed device back: it is no longer removed.
-        self.removed_at.retain(|device, _| removed.contains(device));
-        let mut newly = Vec::new();
-        for device in removed {
-            self.removed_at.entry(device).or_insert_with(|| {
-                newly.push(device);
-                time
-            });
-        }
         let now: BTreeMap<DeviceId, u64> = self
             .list
             .state()
@@ -113,7 +108,25 @@ impl Database {
             };
             self.cutoffs.insert(id, (number, since));
         }
-        newly
+    }
+
+    /// Whether `heads` and the entries they are built on hold every removal and reset of the
+    /// list.
+    pub(crate) fn saw_every_removal(&self, heads: &[Hash]) -> bool {
+        let entries: BTreeMap<Hash, &Stored> = self.entries.iter().map(|e| (e.hash, e)).collect();
+        let mut seen = BTreeSet::new();
+        let mut next: Vec<Hash> = heads.to_vec();
+        while let Some(hash) = next.pop() {
+            if let Some(entry) = entries.get(&hash)
+                && seen.insert(hash)
+            {
+                next.extend(&entry.parents);
+            }
+        }
+        self.entries.iter().all(|entry| {
+            let removes = |entry: &Entry| removes_devices(&entry.body().kind);
+            seen.contains(&entry.hash) || !self.list.entry(&entry.hash).is_some_and(removes)
+        })
     }
 
     /// Each cut-off by device id: its batch number, and when the relay stored the entry that
@@ -122,21 +135,15 @@ impl Database {
         &self.cutoffs
     }
 
-    /// Whether `device`'s removal was stored less than `window` before `now`.
-    pub(crate) fn within_race_window(&self, device: &Fingerprint, window: u64, now: u64) -> bool {
-        self.removed_at
-            .get(device)
-            .is_some_and(|at| now < at.saturating_add(window))
-    }
-
     /// The relay's checks of one received entry, before the list's own (6.2 step 2, 6.7):
-    /// parents held, signer current in everything held, and the entry limits.
+    /// parents held, signer current in everything held, a removal or a reset made on the newest
+    /// list, no other entry until `removals_first` while one of those is signed again, few heads,
+    /// and the entry limits.
     fn check_entry(
         &self,
         entry: &Entry,
-        race_window: u64,
-        per_device_per_day: u64,
-        per_database: u64,
+        (per_device_per_day, per_database): (u64, u64),
+        removals_first: u64,
         now: u64,
     ) -> Result<(), Refusal> {
         let body = entry.body();
@@ -155,22 +162,38 @@ impl Database {
         // or one whose add a reset voided. One no entry adds is left to the list's checks.
         let known = state.known_device_ids().contains_key(&body.signer);
         if !identity && known && !state.is_current(&body.signer) {
-            // A removal by a device removed meanwhile counts if it races its own (6.7).
-            let racing = matches!(body.kind, Kind::RemoveDevice { .. })
-                && state.removed().contains(&body.signer)
-                && self.within_race_window(&body.signer, race_window, now);
-            if !racing {
-                return Err(ErrorCode::DeviceRemoved.into());
-            }
+            return Err(ErrorCode::DeviceRemoved.into());
         }
-        if self.entries.len() as u64 >= per_database {
+        // A removal or a reset that did not see every entry could cut off a device the signer
+        // never heard of, or cross another removal.
+        let removes = removes_devices(&body.kind);
+        if removes && !body.parents.iter().eq(state.heads()) {
+            return Err(ErrorCode::ListChanged.into());
+        }
+        if !removes && !identity && now < removals_first {
+            let wait = Value::Uint(removals_first - now);
+            return Err(Refusal::with(ErrorCode::RateLimited, wait));
+        }
+        // A list with more heads than an entry has room for parents could take no removal. One
+        // that already has more takes what leaves it no more than before.
+        let heads = state.heads();
+        let kept = heads.iter().filter(|head| !body.parents.contains(head));
+        let after = kept.count() + 1;
+        if after > MAX_HEADS && after > heads.len() {
+            return Err(ErrorCode::ListChanged.into());
+        }
+        // Neither limit holds a removal or a reset back: a thief could fill them. Each removal
+        // takes a device out of the list, so there are never more than devices were added.
+        // Nor do they hold back the identity, with which a person takes the database back: it
+        // has only a limit a day of its own.
+        if !removes && !identity && self.entries.len() as u64 >= per_database {
             return Err(Refusal::with(ErrorCode::RateLimited, Value::Uint(DAY)));
         }
-        if !identity {
+        if !removes {
             let today: Vec<u64> = self
                 .entries
                 .iter()
-                .filter(|e| e.signer == body.signer && e.time + DAY > now)
+                .filter(|e| e.signer == body.signer && !e.removes && e.time + DAY > now)
                 .map(|e| e.time)
                 .collect();
             if today.len() as u64 >= per_device_per_day {
@@ -367,8 +390,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     }
 
     /// `appendEntries` (10.3): each entry checked as 6.2 and 6.7 say, in order, then each grant,
-    /// with the quota and the limits of grants per recipient; results in order, entries first. A
-    /// device removed within the race window may send only this request.
+    /// with the quota and the limits of grants per recipient; results in order, entries first.
     pub(crate) fn append(
         &mut self,
         connection: ConnectionId,
@@ -380,15 +402,16 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if let Err(refusal) = self.database(&sync_id) {
             return Answer::reply(Err(refusal));
         }
-        if let Err(refusal) = self.session(connection, &sync_id, true, true) {
-            return Answer::reply(Err(refusal));
-        }
+        let sender = match self.session(connection, &sync_id, true) {
+            Ok(session) => session.signer,
+            Err(refusal) => return Answer::reply(Err(refusal)),
+        };
         let cutoffs_before = self.databases[&sync_id].list.state().cutoffs().clone();
         let mut results = Vec::new();
         let mut removed = Vec::new();
         let mut changed = false;
         for bytes in entries {
-            match self.append_entry(&sync_id, bytes, now) {
+            match self.append_entry(&sync_id, &sender, bytes, now) {
                 Ok((new, gone)) => {
                     changed |= new;
                     removed.extend(gone.into_iter().map(|device| (sync_id, device)));
@@ -400,11 +423,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 Err(refusal) => results.push(outcome(refusal)),
             }
         }
-        // Grants come from a current device or the identity, or with a racing removal this
-        // request stored (6.7: the removal's new epoch is granted with it); a device removed
-        // within the race window sends no others.
+        // A device that leaves is no longer current once its entry is stored.
         let session = self
-            .session(connection, &sync_id, true, false)
+            .session(connection, &sync_id, true)
             .map(|_| ())
             .or_else(|refusal| if changed { Ok(()) } else { Err(refusal) });
         let mut used = match self.store.used(&sync_id) {
@@ -432,12 +453,14 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         // A removed device's requests to delete attachment content fall with it (4.1), a
         // reset that does not keep it included.
         for (_, device) in &removed {
-            if self.store.unmark_device(&sync_id, device).is_err() {
+            if self.store.unmark_device(&sync_id, device).is_err()
+                || self.store.forget_low_cutoff(&sync_id, device).is_err()
+            {
                 return Answer::reply(Err(Refusal::new(ErrorCode::Internal)));
             }
         }
-        // Batches stored above a cut-off are deleted 90 days after it is set or moved: by a new
-        // removal, a racing one that lowers it, or a reset that restates it.
+        // Batches stored above a cut-off are deleted 90 days after a removal sets it, or a reset
+        // moves it.
         let cutoffs_moved = self.databases[&sync_id].list.state().cutoffs() != &cutoffs_before;
         if cutoffs_moved
             && self
@@ -454,10 +477,12 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         }
     }
 
-    /// One entry of `appendEntries`: whether it was new, and the devices it removed.
+    /// One entry of `appendEntries`, sent by `sender`: whether it was new, and the devices it
+    /// removed.
     fn append_entry(
         &mut self,
         sync_id: &SyncId,
+        sender: &Fingerprint,
         bytes: &[u8],
         now: u64,
     ) -> Result<(bool, Vec<Fingerprint>), Refusal> {
@@ -467,13 +492,23 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if db.list.entry(&entry.hash()).is_some() {
             return Ok((false, Vec::new()));
         }
-        db.check_entry(
-            &entry,
-            settings.race_window,
+        let limits = (
             settings.entries_per_device_per_day,
             settings.entries_per_database,
-            now,
-        )?;
+        );
+        let removals_first = self.removals_first.get(sync_id).copied().unwrap_or(0);
+        if let Err(refusal) = db.check_entry(&entry, limits, removals_first, now) {
+            if refusal.code == ErrorCode::ListChanged
+                && removes_devices(&entry.body().kind)
+                && entry.body().signer == *sender
+            {
+                self.let_removals_first(sync_id, now);
+            }
+            return Err(refusal);
+        }
+        self.check_cutoffs(sync_id, sender, &entry, now)?;
+        let db = self.databases.get_mut(sync_id).expect("read by the caller");
+        let before = db.list.state().removed().clone();
         let receipt = db.list.receive(bytes).map_err(entry_refusal)?;
         if receipt.kept.is_empty() {
             // Its parents are all held, so it cannot wait: nothing new.
@@ -484,9 +519,117 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             stored: now,
         };
         self.store.put_entry(sync_id, stored).map_err(internal)?;
+        self.forget_low_cutoff_of(sync_id, entry.body())?;
         let db = self.databases.get_mut(sync_id).expect("read by the caller");
-        let removed = db.keep(&entry, bytes.to_vec(), now);
-        Ok((true, removed))
+        db.keep(&entry, bytes.to_vec(), now);
+        let removed = db.list.state().removed().difference(&before);
+        Ok((true, removed.copied().collect()))
+    }
+
+    /// The cut-offs a removal or a reset names (6.7): `cutoffTooLow` for one below the current
+    /// snapshot's frontier, whose signer stays, or below a batch the relay deleted (of a device
+    /// removed before, no more than its cut-off). A device that started from that snapshot, or
+    /// from one gone since, holds more than such a cut-off accepts and cannot take it back out.
+    ///
+    /// It is taken once the signer has tried for [`LOW_CUTOFF_WAIT`]: a thief can put a batch
+    /// that no device can read under a snapshot, of its own or of another device it added, and
+    /// must not become impossible to remove.
+    fn check_cutoffs(
+        &mut self,
+        sync_id: &SyncId,
+        sender: &Fingerprint,
+        entry: &Entry,
+        now: u64,
+    ) -> Result<(), Refusal> {
+        let body = entry.body();
+        let (cutoffs, device) = match &body.kind {
+            Kind::RemoveDevice {
+                cutoffs, device, ..
+            } => (cutoffs, Some(*device)),
+            Kind::Reset { cutoffs, .. } => (cutoffs, None),
+            _ => return Ok(()),
+        };
+        let stays = |signer: &Fingerprint| match &body.kind {
+            Kind::Reset { keep, .. } => keep.contains(signer),
+            _ => device != Some(*signer),
+        };
+        let current = self.store.snapshot(sync_id).map_err(internal)?;
+        let frontier = current
+            .and_then(|header| SnapshotHeader::decode(&header).ok())
+            .filter(|header| stays(&header.body().signer))
+            .map(|header| header.body().frontier.clone())
+            .unwrap_or_default();
+        let named = |id: &DeviceId| cutoffs.get(id).map(|last| last.number);
+        let below = |(id, floor): (&DeviceId, u64)| named(id).is_some_and(|n| n < floor);
+        let deleted = self.deleted_below_cutoffs(sync_id)?;
+        if !frontier.iter().any(|(id, (n, _))| below((id, *n)))
+            && !deleted.iter().any(|(id, n)| below((id, *n)))
+        {
+            return Ok(());
+        }
+        // Nothing is noted for an entry another device sends: its signature is not checked yet.
+        if body.signer == *sender
+            && self.waited_with_low_cutoff(sync_id, body.signer, device, now)?
+        {
+            return Ok(());
+        }
+        Err(ErrorCode::CutoffTooLow.into())
+    }
+
+    /// Notes a removal or a reset refused with `listChanged`: for [`REMOVALS_FIRST`], no entry
+    /// that another device makes in between is taken, so that one adding entries without pause
+    /// cannot keep it out.
+    fn let_removals_first(&mut self, sync_id: &SyncId, now: u64) {
+        // As long without one after each, so that a device cannot keep other entries out by
+        // sending removals made on an old list.
+        self.removals_first
+            .retain(|_, until| now < until.saturating_add(REMOVALS_FIRST));
+        self.removals_first
+            .entry(*sync_id)
+            .or_insert(now.saturating_add(REMOVALS_FIRST));
+    }
+
+    /// Whether `signer` has tried a removal of `device` (or a reset, with none) for
+    /// [`LOW_CUTOFF_WAIT`], each time refused with `cutoffTooLow`. The time between two tries
+    /// counts for [`LOW_CUTOFF_GAP`] at most: a refusal days ago is no reason to take the next
+    /// try. It is stored, for one device for each current signer, so that no device can make the
+    /// relay forget another's, nor a restart.
+    fn waited_with_low_cutoff(
+        &mut self,
+        sync_id: &SyncId,
+        signer: Fingerprint,
+        device: Option<Fingerprint>,
+        now: u64,
+    ) -> Result<bool, Refusal> {
+        let noted = self.store.low_cutoff(sync_id, &signer).map_err(internal)?;
+        let tried = noted.filter(|noted| noted.device == device).map_or(0, |n| {
+            let gap = now.saturating_sub(n.last).min(LOW_CUTOFF_GAP);
+            n.tried.saturating_add(gap)
+        });
+        let note = LowCutoff {
+            device,
+            tried,
+            last: now,
+        };
+        let kept = self.store.put_low_cutoff(sync_id, &signer, note);
+        kept.map_err(internal)?;
+        Ok(tried >= LOW_CUTOFF_WAIT)
+    }
+
+    /// Forgets the note of [`Relay::waited_with_low_cutoff`] once the change it is of is stored.
+    fn forget_low_cutoff_of(&mut self, sync_id: &SyncId, body: &EntryBody) -> Result<(), Refusal> {
+        let device = match &body.kind {
+            Kind::RemoveDevice { device, .. } => Some(*device),
+            Kind::Reset { .. } => None,
+            _ => return Ok(()),
+        };
+        let signer = &body.signer;
+        let noted = self.store.low_cutoff(sync_id, signer).map_err(internal)?;
+        if noted.is_some_and(|noted| noted.device == device) {
+            let forgotten = self.store.forget_low_cutoff(sync_id, signer);
+            forgotten.map_err(internal)?;
+        }
+        Ok(())
     }
 
     /// One grant of `appendEntries`: its result and whether it is new, or `internal`. A grant
@@ -553,16 +696,22 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         Ok((stored(!new), new))
     }
 
-    /// After an entry removed devices: no current snapshot if its signer is among them (8.4).
+    /// After an entry removed devices: no current snapshot if its signer is among them, or if it
+    /// names a batch above a cut-off, which a device starting from it could not apply (8.4).
     fn drop_removed_snapshot(&mut self, sync_id: &SyncId, now: u64) -> Result<(), Refusal> {
         let Some(header) = self.store.snapshot(sync_id).map_err(internal)? else {
             return Ok(());
         };
-        let signer = cairndb_sync::snapshot::SnapshotHeader::decode(&header)
-            .map(|h| h.body().signer)
-            .ok();
-        let db = self.databases.get(sync_id).expect("read by the caller");
-        if signer.is_none_or(|s| !db.list.state().is_current(&s)) {
+        let header = SnapshotHeader::decode(&header).ok();
+        let state = self.databases[sync_id].list.state();
+        let stays = header.is_some_and(|header| {
+            let frontier = &header.body().frontier;
+            let is_above = |(id, cutoff): (&DeviceId, &Cutoff)| {
+                frontier.get(id).is_some_and(|(n, _)| *n > cutoff.number)
+            };
+            state.is_current(&header.body().signer) && !state.cutoffs().iter().any(is_above)
+        });
+        if !stays {
             self.store
                 .set_snapshot(sync_id, None, now)
                 .map_err(internal)?;
@@ -582,7 +731,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     ) -> Result<Body, Refusal> {
         self.opened(connection, &sync_id)?;
         self.database(&sync_id)?;
-        self.session(connection, &sync_id, true, false)?;
+        self.session(connection, &sync_id, true)?;
         let db = &self.databases[&sync_id];
         let parents: BTreeMap<Hash, &Vec<Hash>> =
             db.entries.iter().map(|e| (e.hash, &e.parents)).collect();
@@ -618,7 +767,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         have: &[Hash],
     ) -> Result<Body, Refusal> {
         self.database(&sync_id)?;
-        let signer = self.session(connection, &sync_id, false, false)?.signer;
+        let signer = self.session(connection, &sync_id, false)?.signer;
         let have: BTreeSet<&Hash> = have.iter().collect();
         let mut grants = Vec::new();
         let mut size = 0;
@@ -649,6 +798,11 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             more: false,
         })
     }
+}
+
+/// Whether an entry of `kind` takes devices out of the list.
+fn removes_devices(kind: &Kind) -> bool {
+    matches!(kind, Kind::RemoveDevice { .. } | Kind::Reset { .. })
 }
 
 /// Objects in order until the next would pass `max` bytes (at least one), and whether any were

@@ -81,7 +81,7 @@ impl ReportHeader {
 }
 
 /// What a report says (8.1): `[fingerprint, sequence, time, held, heads, schema, quarantined,
-/// refused, missing]`.
+/// refused, missing, leaving]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Content {
     /// The fingerprint of the device that made it.
@@ -103,6 +103,9 @@ pub struct Content {
     pub refused: Vec<DeviceId>,
     /// The epoch entries whose key it lacks, by epoch and key check value, sorted.
     pub missing: Vec<(u32, [u8; 32])>,
+    /// It waits to leave the database until another device reports that it holds what it holds
+    /// (7.7).
+    pub leaving: bool,
 }
 
 impl Content {
@@ -143,6 +146,7 @@ impl Content {
                     })
                     .collect(),
             ),
+            Item::Bool(self.leaving),
         ])
         .encode()
     }
@@ -167,7 +171,8 @@ impl Content {
             quarantined,
             Item::Array(refused),
             Item::Array(missing),
-        ] = <[Item; 9]>::try_from(items).map_err(|_| Error::Malformed)?
+            Item::Bool(leaving),
+        ] = <[Item; 10]>::try_from(items).map_err(|_| Error::Malformed)?
         else {
             return Err(Error::Malformed);
         };
@@ -207,6 +212,7 @@ impl Content {
             quarantined: unsigned(&quarantined)?,
             refused,
             missing,
+            leaving,
         })
     }
 

@@ -42,7 +42,7 @@ pub fn frontier_held(frontier: &Frontier, held: &dyn HeldBatches) -> FrontierHel
 /// counts on a device whose device list has `state` and which holds `held`: its signer is
 /// current in that state, and the device holds every batch its frontier names, with the hash
 /// named (taken in, or named by the snapshot it started from). A snapshot whose signer is
-/// removed stops counting, and counts again if a reset keeps its signer.
+/// removed stops counting.
 #[must_use]
 pub fn counts(
     signer: &Fingerprint,

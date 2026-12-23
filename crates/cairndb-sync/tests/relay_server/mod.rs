@@ -10,7 +10,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use cairndb_crypto::RandomSource;
 use cairndb_relay::{MemoryStore, Output, Relay as Logic, Settings};
-use cairndb_sync::protocol::{Body, ErrorCode, Message, Value};
+use cairndb_sync::device_list::{Entry, Kind};
+use cairndb_sync::protocol::{Body, ErrorCode, Message, Outcome, Value};
 
 /// The relay's public origin.
 pub const ORIGIN: &str = "https://relay.example.org";
@@ -18,6 +19,9 @@ pub const ORIGIN: &str = "https://relay.example.org";
 pub struct Relay {
     logic: Logic<MemoryStore>,
     devices: usize,
+    /// How many more entries that remove nothing are refused with `listChanged`, as on a list
+    /// that has as many heads as the relay takes (6.7).
+    pub many_heads: u32,
 }
 
 /// Messages to devices by place; an empty one closes the device's connection.
@@ -25,12 +29,11 @@ type Out = Vec<(usize, Vec<u8>)>;
 
 impl Relay {
     pub fn new(devices: usize) -> Self {
-        // The default race window: within it a removed device may still log in, and every
-        // request but a racing removal is refused (6.7).
         let settings = Settings::new(ORIGIN);
         Self {
             logic: Logic::new(settings, MemoryStore::new()),
             devices,
+            many_heads: 0,
         }
     }
 
@@ -83,6 +86,24 @@ impl Relay {
                     value: Value::Uint(500),
                 };
                 return vec![(at, Message::new(request_id, busy).encode())];
+            }
+            if let Body::AppendEntries {
+                entries, grants, ..
+            } = &body
+                && self.many_heads > 0
+                && entries.first().is_some_and(|entry| {
+                    let entry = Entry::decode(entry).unwrap();
+                    matches!(entry.body().kind, Kind::AddDevice { .. } | Kind::Rotate(_))
+                })
+            {
+                self.many_heads -= 1;
+                let refused = Outcome {
+                    code: ErrorCode::ListChanged.code(),
+                    value: Value::Null,
+                };
+                let results = vec![refused; entries.len() + grants.len()];
+                let answer = Body::Results { results };
+                return vec![(at, Message::new(request_id, answer).encode())];
             }
         }
         to_devices(self.logic.receive(at as u64, bytes, now, random))

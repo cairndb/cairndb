@@ -4,6 +4,7 @@
 use crate::device_list::{DeviceId, Fingerprint, Hash};
 use crate::snapshot::SnapshotId;
 
+use super::change::PendingChange;
 use super::codes::ErrorCode;
 use super::events::QuarantineReason;
 
@@ -32,12 +33,9 @@ pub struct Status {
     /// reset, new keys, entries from pairing) and those it passes on because the relay lacks
     /// them.
     pub pending_entries: usize,
-    /// A reset waits to be sent and the identity's keys are gone (a restart): the app asks for
-    /// the recovery words and gives them back (7.8).
-    pub identity_needed: bool,
-    /// The app asked this device to leave, and the entry is not made yet: it waits for
-    /// `pending_up` to reach 0 (7.7).
-    pub leaving: bool,
+    /// The change of devices the app asked for that the relay has not taken yet, and what it
+    /// waits for (7.7, 7.8). Until it is made, the devices it removes are current.
+    pub change: Option<PendingChange>,
     /// The relay's current snapshot, as its heads last named it (8.4).
     pub snapshot: Option<SnapshotId>,
     /// Attachment content this device must still upload (7.10). The sync machine knows
@@ -111,7 +109,8 @@ pub enum State {
     /// epoch, which another device gives (6.5): until it comes, this device's writes are not
     /// sent; or for a batch that no key held opens, or a current device's that was refused;
     /// or for a snapshot, when the relay deleted batches this device lacks, or when another
-    /// device waits for one that this device cannot make (8.4).
+    /// device waits for one that this device cannot make (8.4); or a change of devices is
+    /// pending ([`Status::change`]).
     Waiting,
     /// Stopped until the app changes something; [`Status::error`] says why.
     Stopped,
@@ -148,14 +147,15 @@ pub enum Notice {
     /// Devices removed each other, or a device signed two histories (6.4 step 9), or only
     /// removed devices held the key of a batch that counts (7.8).
     ResetAdvised,
-    /// A reset kept this device after it had been removed; sync goes on (7.8).
+    /// Entries that came later show that this device, removed only with the one that added it,
+    /// is current after all (6.4); sync goes on.
     Reinstated,
     /// The reset the app asked for was not made, and nothing was signed (7.8 step 4): the
-    /// list the relay holds changed under the person's choice (`listChanged`: a device chosen
-    /// to keep is no longer current), or the error's name. The status shows the list as it is
+    /// list the relay holds names a device the person was not shown (`listChanged`), this device
+    /// was removed meanwhile (`deviceRemoved`), or the error's name. The status shows the list as it is
     /// now, for the person to choose again.
     ResetNotMade {
-        /// `listChanged`, or the error's name.
+        /// `listChanged`, `deviceRemoved`, or the error's name.
         reason: &'static str,
     },
     /// The relay holds other bytes under this device's batch number (7.5).

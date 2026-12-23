@@ -1,6 +1,6 @@
 {
   "id": "syncstate-001",
-  "description": "The sync state a device keeps as the syncState row of cairn_meta: a database created here and not yet stored by the relay (every part at its default), a joining database whose partner held no batch, and a state with every part set, each with its deterministic CBOR.",
+  "description": "The sync state a device keeps as the syncState row of cairn_meta: a database created here and not yet stored by the relay (every part at its default), a joining database whose partner held no batch, a state with every part set, a leave and a reset not made yet, each with its deterministic CBOR.",
   "spec": [
     "storage.md#151-tables-for-sync-and-encryption-phase-2"
   ],
@@ -35,29 +35,118 @@
         "pairedAdds": [
           "abababababababababababababababababababababababababababababababab"
         ],
-        "outboxEntries": ["01020304"],
-        "outboxGrants": ["0506"],
-        "leaving": true,
+        "outboxEntries": [
+          "01020304"
+        ],
+        "outboxGrants": [
+          "0506"
+        ],
+        "change": {
+          "kind": "remove",
+          "anyway": false,
+          "removes": [
+            {
+              "device": "ebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebeb",
+              "anyway": false
+            },
+            {
+              "device": "ecececececececececececececececececececececececececececececececec",
+              "anyway": true
+            }
+          ],
+          "keep": [],
+          "known": [],
+          "target": {
+            "edededededededededededededededed": 7
+          },
+          "arrived": 4,
+          "waited": {
+            "edededededededededededededededed": 30000
+          }
+        },
         "newKeysNeeded": "batchConflict",
         "earlierKeys": [
-          ["cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", 7]
+          [
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            7
+          ]
         ],
         "sealingHeld": {
-          "entries": ["dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"],
-          "devices": ["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"],
+          "entries": [
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          ],
+          "devices": [
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          ],
           "rotation": false,
           "error": "invalidEntry"
         },
         "startedFrom": {
           "snapshotId": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
-          "versionVector": { "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a": 40 }
+          "versionVector": {
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a": 40
+          }
         },
-        "compacted": { "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a": [2, 40] },
+        "compacted": {
+          "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a": [
+            2,
+            40
+          ]
+        },
         "startedBroken": true,
         "snapshotTried": true,
-        "removedWork": { "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c": [7, 16777316] }
+        "removedWork": {
+          "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c": [
+            7,
+            16777316
+          ]
+        }
       },
-      "cbor": "b101f5024561646d697403a2500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a03500b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00045820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa051b000001a3186577c006815820abababababababababababababababababababababababababababababababab07814401020304088142050609f50a020b81825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc070c84815820dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd815820eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeef40f0d82505e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a18280ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a820218280ff510f511a1500c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c82071a01000064"
+      "cbor": "b101f5024561646d697403a2500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a03500b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00045820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa051b000001a3186577c006815820abababababababababababababababababababababababababababababababab078144010203040881420506098801f4a25820ebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebf45820ececececececececececececececececececececececececececececececececf58080a150edededededededededededededededed0704a150edededededededededededededededed1975300a020b81825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc070c84815820dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd815820eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeef40f0d82505e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a18280ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a820218280ff510f511a1500c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c82071a01000064"
+    },
+    {
+      "name": "a leave without another device's report",
+      "state": {
+        "created": true,
+        "change": {
+          "kind": "leave",
+          "anyway": true,
+          "removes": [],
+          "keep": [],
+          "known": [],
+          "target": {},
+          "arrived": 0,
+          "waited": {}
+        }
+      },
+      "cbor": "a201f5098802f5a08080a000a0"
+    },
+    {
+      "name": "a reset not made yet",
+      "state": {
+        "created": true,
+        "change": {
+          "kind": "reset",
+          "anyway": false,
+          "removes": [
+            {
+              "device": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b",
+              "anyway": false
+            }
+          ],
+          "keep": [
+            "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
+          ],
+          "known": [
+            "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+            "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b"
+          ],
+          "target": {},
+          "arrived": 0,
+          "waited": {}
+        }
+      },
+      "cbor": "a201f5098803f4a158201b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1bf48158201a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a8258201a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a58201b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1ba000a0"
     }
   ]
 }

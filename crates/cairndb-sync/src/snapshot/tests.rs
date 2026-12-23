@@ -140,8 +140,8 @@ fn headers_out_of_form_are_refused() {
 }
 
 /// A snapshot counts while its signer is current and every batch its frontier names is held
-/// with the hash named; it stops counting when its signer is removed, and counts again when a
-/// reset keeps it (8.4, `devicelist-018`).
+/// with the hash named; it stops counting when its signer is removed (8.4,
+/// `devicelist-018`).
 #[test]
 fn a_snapshot_counts_while_its_signer_is_current_and_its_batches_are_held() {
     let world = World::new();
@@ -159,7 +159,6 @@ fn a_snapshot_counts_while_its_signer_is_current_and_its_batches_are_held() {
         4,
         &add_c,
     );
-    let reset = world.reset_keeping(&['A', 'B'], 'C', 3, 5, &remove_b);
     let frontier = Frontier::from([(A_ID, (2, [7; 32]))]);
     let signer = world.fingerprint('B');
     let mut held: BTreeMap<(DeviceId, u64), Link> = BTreeMap::new();
@@ -184,11 +183,6 @@ fn a_snapshot_counts_while_its_signer_is_current_and_its_batches_are_held() {
     assert!(
         !counts(&signer, &frontier, removed.state(), &held),
         "B removed"
-    );
-    let kept = world.list(&[&create, &add_b, &add_c, &remove_b, &reset]);
-    assert!(
-        counts(&signer, &frontier, kept.state(), &held),
-        "kept by a reset"
     );
 }
 

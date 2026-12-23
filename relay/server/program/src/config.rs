@@ -127,7 +127,6 @@ const DEFAULT_QUOTA: u64 = 1 << 30;
 const VARIABLES: &[(&str, &str)] = &[
     ("CAIRNDB_RELAY_QUOTA_BYTES", "quota_bytes"),
     ("CAIRNDB_RELAY_MAX_BLOB_BYTES", "max_blob_bytes"),
-    ("CAIRNDB_RELAY_RACE_WINDOW_MS", "race_window"),
     (
         "CAIRNDB_RELAY_ENTRIES_PER_DEVICE_PER_DAY",
         "entries_per_device_per_day",
@@ -593,7 +592,6 @@ fn set(settings: &mut Settings, field: &str, value: u64) -> Result<(), ()> {
     match field {
         "quota_bytes" => settings.quota_bytes = Some(value),
         "max_blob_bytes" => settings.max_blob_bytes = value,
-        "race_window" => settings.race_window = value,
         "entries_per_device_per_day" => settings.entries_per_device_per_day = value,
         "entries_per_database" => settings.entries_per_database = value,
         "logins_per_minute" => settings.logins_per_minute = small(value)?,

@@ -8,7 +8,7 @@ use cairndb_core::{Database, Result, SyncChange, SyncMeta};
 use cairndb_crypto::OsRandom;
 use cairndb_sync::SendError;
 use cairndb_sync::device_list::{DeviceId, Fingerprint, device_id};
-use cairndb_sync::protocol::{Action, Event, Failed};
+use cairndb_sync::protocol::{Action, DatabaseSync, Event, Failed};
 
 use super::actions::Kept;
 use super::host::{SyncHost, no_random, take_offset};
@@ -16,22 +16,23 @@ use super::keys;
 
 impl SyncHost {
     /// Forgets the seeds of this device's earlier keys once this device has left the
-    /// database: until then a reset may keep a removed fingerprint and bring it back, and a
-    /// copy on this machine may still find its keys by it (`spec/storage.md` section 15.1).
+    /// database: until then a copy on this machine may still find its keys by them
+    /// (`spec/storage.md` section 15.1).
     /// Earlier keys the device list still shows current stay even then: a copy on this
     /// machine uses them. The current keys stay, for [`SyncHost::resume`];
     /// [`forget_device_keys`](super::forget_device_keys) forgets them when the database is
     /// deleted.
     pub(super) fn forget_removed_keys(&mut self) -> Result<()> {
-        if !self.state.leaving {
+        let left = self
+            .sync_id
+            .and_then(|sync_id| self.machine.database(&sync_id))
+            .is_some_and(DatabaseSync::has_left);
+        if !left {
             return Ok(());
         }
         let Some(status) = self.status() else {
             return Ok(());
         };
-        if !status.devices.iter().any(|d| d.this_device && !d.current) {
-            return Ok(());
-        }
         // Earlier keys the list still shows current are another copy's on this machine, which
         // shares the key store: they stay for it.
         let current: BTreeSet<Fingerprint> = status
@@ -116,11 +117,7 @@ impl SyncHost {
             .collect();
         let mut state = self.state.clone();
         state.new_keys_needed = None;
-        if let Some((entries, grants, paired_adds)) = kept.outbox.take() {
-            state.outbox_entries = entries;
-            state.outbox_grants = grants;
-            state.paired_adds = paired_adds;
-        }
+        kept.put_in(&mut state);
         let encoded = state.encode();
         let mut changes = vec![
             SyncChange::Meta(SyncMeta::PreviousKeys, Some(&old)),

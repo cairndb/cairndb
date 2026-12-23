@@ -52,6 +52,34 @@ export interface SyncDevice {
   blocksCompaction: boolean;
 }
 
+/** A removal, leave or reset that is asked for and not made yet (`spec/sync.md` section 7.7). */
+export interface PendingChange {
+  kind: "remove" | "leave" | "reset";
+  /** Fingerprints of the devices to remove. Empty for a leave and a reset. */
+  devices: string[];
+  /** For a reset, fingerprints of the devices it keeps besides this one. Else empty. */
+  keep: string[];
+  /**
+   * What it waits for:
+   *
+   * - `connection`: a connection to the relay.
+   * - `words`: the recovery words again, after a restart (`sendReset`).
+   * - `batches`: the last changes of the devices that go. It ends by itself: after two minutes
+   *   online in which none came, the change goes on without them, or at once when asked again
+   *   with `anyway`.
+   * - `loading`: this device has not loaded the database yet, and the devices that go may be the
+   *   only ones that can give it. It does not end by itself: bring another device online. Asking
+   *   again with `anyway` can lose all records for good.
+   * - `ownWrites`: this device's own changes, on their way to the relay. With `anyway`, a leave
+   *   goes on once the number that waits has not gone down for two minutes online, also when
+   *   the app writes new ones as fast as they are sent.
+   * - `otherDevice`: another device's report that it holds everything this one holds. `leave`
+   *   with `anyway` does not wait for it.
+   * - `relay`: the relay's newest device list, or its answer.
+   */
+  waitsFor: "connection" | "words" | "batches" | "loading" | "ownWrites" | "otherDevice" | "relay";
+}
+
 /** The sync status of the database (`spec/sync.md` section 15). */
 export interface SyncStatus {
   state: SyncState;
@@ -64,10 +92,8 @@ export interface SyncStatus {
   /** Files this device put that the relay does not hold yet: how many, and their bytes
    * once encrypted and padded. */
   pendingAttachments: { streams: number; bytes: number };
-  /** A reset waits and needs the recovery words again: call `sendReset`. */
-  identityNeeded: boolean;
-  /** This device leaves once what it wrote is sent. */
-  leaving: boolean;
+  /** The removal, leave or reset that is asked for and not made yet. */
+  change: PendingChange | null;
   /** The relay's current snapshot, 32 hex digits, if any. */
   snapshot: string | null;
   /** Transactions held back, and the device ids they wait for. */
@@ -136,8 +162,8 @@ export class DatabaseSync {
   /**
    * Starts syncing this database, which has never synced, as the first device. Returns the
    * recovery words: show them to the person once, to write down; CairnDB does not keep them.
-   * On a device that still holds the database, they reset its device list, when a device is
-   * lost and no other can remove it, or when this one was removed (`reset`). They cannot yet
+   * On a device that still holds the database, they reset its device list (`reset`), for
+   * example when a thief keeps adding devices. They cannot yet
    * bring the database back on a new device: if every device is lost, so is the data, even
    * with the words. Sync starts at once.
    */
@@ -223,25 +249,56 @@ export class DatabaseSync {
     return ((await this.#call("cancelPairing", pairing)) as string | null) ?? undefined;
   }
 
-  /** Removes current devices, by their fingerprints. */
-  async removeDevices(fingerprints: string[]): Promise<void> {
-    await this.#call("removeDevices", [...fingerprints]);
+  /**
+   * Removes current devices, by their fingerprints. The removal is kept at once, also offline and
+   * across restarts, and made once this device is connected and holds what the relay has from
+   * them; until then the status shows it as `change`. Devices of
+   * several calls add up, each with its own `anyway`.
+   *
+   * With `anyway` it waits neither for their last changes nor until this device has loaded the
+   * database. Changes of theirs that this device does not hold yet are set aside everywhere. **If
+   * this device has not loaded the database and no other device holds the records, all records
+   * are lost for good.**
+   */
+  async removeDevices(fingerprints: string[], options: { anyway?: boolean } = {}): Promise<void> {
+    await this.#call("removeDevices", [...fingerprints], options.anyway === true);
   }
 
-  /** This device leaves the database, once what it wrote is sent. */
-  async leave(): Promise<void> {
-    await this.#call("leave");
+  /**
+   * This device leaves the database, once what it wrote is sent and another device has reported
+   * that it holds everything this one holds. Until then the status shows it as `change`. With
+   * `anyway` it leaves without that report, and once the number of unsent changes has
+   * not gone down for two minutes online, also without sending the rest: what only this device holds is lost to the
+   * others.
+   */
+  async leave(options: { anyway?: boolean } = {}): Promise<void> {
+    await this.#call("leave", options.anyway === true);
+  }
+
+  /**
+   * Gives up the removal, leave or reset that waits (`change`), unless it is on its way. If a
+   * reset took the place of a removal, that removal waits again: call this again to give it up.
+   */
+  async cancelChange(): Promise<void> {
+    await this.#call("cancelChange");
   }
 
   /**
    * A reset with the recovery words (`spec/sync.md` section 7.8): every device not in `keep`
-   * (fingerprints) is removed, and those kept go on.
+   * (fingerprints) is removed, and those kept go on. This device and all of `keep` must be
+   * current: a removed device is paired again as a new one (`deviceRemoved`). `anyway` is as for
+   * `removeDevices`, with the same loss. A removal that waits is replaced; if the reset is not
+   * made, it waits again.
    */
-  async reset(recoveryWords: string, keep: string[]): Promise<void> {
-    await this.#call("reset", recoveryWords, [...keep]);
+  async reset(
+    recoveryWords: string,
+    keep: string[],
+    options: { anyway?: boolean } = {},
+  ): Promise<void> {
+    await this.#call("reset", recoveryWords, [...keep], options.anyway === true);
   }
 
-  /** The recovery words again, when the status says `identityNeeded`. */
+  /** The recovery words again, when `change` waits for `words` (`syncIdentityNeeded`). */
   async sendReset(recoveryWords: string): Promise<void> {
     await this.#call("sendReset", recoveryWords);
   }

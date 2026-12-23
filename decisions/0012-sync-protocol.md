@@ -223,3 +223,30 @@ The state costs O(d n ⌈x / 64⌉) to compute, for n entries and d devices, whe
 - Node's own WebSocket with a check of each message's size. The check comes after the message is in memory.
 - A WebSocket of our own on Node's sockets. It would be new code that reads hostile input, for no gain.
 - A range of versions, so that apps get fixes at once. An app would then run a version that the tests of the hostile relay never saw. This can change if a fix ever has to reach apps faster than a release does.
+
+### 2026-12-23: the relay orders removals, and a removed device does not come back
+
+- **Status of this amendment:** accepted 2026-12-23. It replaces the race window (section 6), rule 5.4.1 where the relay makes the checks below, the resets of removed devices in section 5.5, the part of rule 5.4.4 and of its amendment of 2026-12-19 that lets a reset keep a removed device, and the time at which a device makes a removal. The rest of this decision stands.
+
+**Why.** Random histories of honest devices ended with different records on different devices, and with devices that waited for good. Each time, one of these was behind it: two removals that did not see each other, a removed device that a reset brought back after its batches were gone, a cut-off below what a snapshot covers, or a removal signed long before the relay got it. Fixing each case made the rules longer. It is simpler to keep them from arising.
+
+**What changes.**
+
+1. **A removal or a reset goes on the relay's newest list only**, with cut-offs no lower than what the relay deleted and what the current snapshot covers ([sync.md section 6.7](../spec/sync.md#67-what-the-relay-stores)). So removals come one after the other, each is trusted, and no cut-off changes. The race window is gone. The relay checks a new snapshot in the same way.
+2. **A removal, a leave or a reset is kept as asked, and signed only when it can go** ([sync.md section 7.7](../spec/sync.md#77-removing-a-device-and-leaving)): on an open connection, after the relay answered, with the last batches of the devices that go, or without them after a bounded wait. A device that has not loaded the database waits until it has, since the devices that go may be the last that can give it the records. The app sees what it waits for, can go on `anyway`, or can give it up.
+3. **A leave waits for another device's report** that covers everything the leaver holds. Otherwise a device that had not loaded yet could find neither the batches nor a snapshot.
+4. **A reset keeps only devices that are current, and only a current device or a new one that the identity adds makes it.** A removed device is paired again as a new one. What only it held must be exported from it first.
+
+The rules of 5.4 for sets with untrusted removals stay. A relay that does not check, or storage of the developer's own, can still bring such sets about.
+
+**What this costs.**
+
+- Of two devices that remove each other, the one the relay hears first stays. Before, both were removed, so a thief could not win. Now a thief who removes the person's devices first keeps the database, and the person cannot reset from a device that was removed. The remedy is recovery on a new device with the recovery words, which is not built yet. Before, a thief could remove the person's devices too, but a reset brought them back.
+- A removal needs a connection. Before, it was signed at once, also offline, on a list that could be old.
+- A relay can hold up a removal by refusing it. It could hold it back before; now the status shows it.
+
+**Considered and not chosen.**
+
+- Asking for the newest batch of the removed device in the cut-off. A thief who writes without pause could hold off the removal for good.
+- Never taking a cut-off below the current snapshot. A thief can cover a batch that no device can read with a snapshot of another device of the thief's, and could not be removed then. So the relay takes such a cut-off after 10 minutes of trying.
+- A replacement snapshot from a device that leaves. It would need the grants and reports of the devices that stay, and waiting for one report does the same.

@@ -196,8 +196,7 @@
               "required": ["entry", "expect"],
               "properties": {
                 "entry": { "type": "string" },
-                "expect": { "enum": ["stored", "deviceRemoved", "invalidEntry", "unknownParent"] },
-                "withinRaceWindow": { "type": "boolean" }
+                "expect": { "enum": ["stored", "deviceRemoved", "invalidEntry", "unknownParent", "listChanged"] }
               }
             }
           }
@@ -408,7 +407,32 @@
                     "pairedAdds": { "type": "array", "items": { "$ref": "#/$defs/hash" }, "minItems": 1 },
                     "outboxEntries": { "type": "array", "items": { "$ref": "#/$defs/hex" }, "minItems": 1 },
                     "outboxGrants": { "type": "array", "items": { "$ref": "#/$defs/hex" }, "minItems": 1 },
-                    "leaving": { "const": true },
+                    "change": {
+                      "type": "object",
+                      "required": ["kind", "anyway", "removes", "keep", "known", "target", "arrived", "waited"],
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": { "enum": ["remove", "leave", "reset"] },
+                        "anyway": { "type": "boolean" },
+                        "removes": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": ["device", "anyway"],
+                            "additionalProperties": false,
+                            "properties": {
+                              "device": { "$ref": "#/$defs/hash" },
+                              "anyway": { "type": "boolean" }
+                            }
+                          }
+                        },
+                        "keep": { "type": "array", "items": { "$ref": "#/$defs/hash" } },
+                        "known": { "type": "array", "items": { "$ref": "#/$defs/hash" } },
+                        "target": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+                        "arrived": { "type": "integer", "minimum": 0 },
+                        "waited": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } }
+                      }
+                    },
                     "newKeysNeeded": { "enum": ["refused", "batchConflict", "equivocation", "keysRefused", "late"] },
                     "earlierKeys": { "type": "array", "minItems": 1 },
                     "sealingHeld": { "type": "object", "required": ["entries", "devices", "rotation", "error"] },

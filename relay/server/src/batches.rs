@@ -128,7 +128,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         now: u64,
     ) -> Result<(Vec<Outcome>, bool), Refusal> {
         let facts = ListFacts::of(self.database(&sync_id)?.list.state());
-        let session = self.session(connection, &sync_id, false, false)?;
+        let session = self.session(connection, &sync_id, false)?;
         let mut highest = self.store.batch_heads(&sync_id).map_err(internal)?;
         for (id, gone) in self.store.deleted(&sync_id).map_err(internal)? {
             let head = highest.entry(id).or_default();
@@ -187,7 +187,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         max_bytes: u64,
     ) -> Result<Body, Refusal> {
         self.database(&sync_id)?;
-        self.session(connection, &sync_id, true, false)?;
+        self.session(connection, &sync_id, true)?;
         let deleted = self.deleted_below_cutoffs(&sync_id)?;
         if deleted
             .iter()
@@ -234,7 +234,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
 
     /// The highest batch number deleted per device id, as far as anyone still needs it: for a
     /// removed device's id no more than its cut-off, since no device takes in what is above
-    /// (8.4). A device that a reset kept can then go on without batches nobody has.
+    /// (8.4).
     pub(crate) fn deleted_below_cutoffs(
         &mut self,
         sync_id: &SyncId,
@@ -261,7 +261,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         for sync_id in &sync_ids {
             self.opened(connection, sync_id)?;
             self.database(sync_id)?;
-            self.session(connection, sync_id, false, false)?;
+            self.session(connection, sync_id, false)?;
             databases.push(self.heads(sync_id)?);
         }
         Ok(Body::Heads { databases })

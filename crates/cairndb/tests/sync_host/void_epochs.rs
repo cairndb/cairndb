@@ -19,11 +19,11 @@ fn sealed_under_a_void_epoch(c_offline: bool) -> (World, [usize; 4]) {
     world.report();
     let (now, fb) = (world.now, fingerprint(&world, b));
     world.lose_network(a);
-    host!(world, a, |h, db| h.remove_devices(db, &[fb], now)).unwrap();
+    host!(world, a, |h, db| h.remove_devices(db, &[fb], false, now)).unwrap();
     // B is the one that starts the epoch: C does not hear of the leaving before it did.
     world.lose_network(c);
     let now = world.now;
-    host!(world, d, |h, db| h.leave(db, now)).unwrap();
+    host!(world, d, |h, db| h.leave(db, false, now)).unwrap();
     if c_offline {
         world.write(c, 1);
     }
@@ -82,9 +82,9 @@ fn what_was_sealed_under_a_void_epoch_is_taken_in_everywhere() {
     }
 }
 
-/// B, offline, removes C and writes under the epoch it starts. A changes its keys before it
-/// hears of it, so B's grant to A's old keys opens nothing, and B leaves before A can say so.
-/// Only the recovery words open what B wrote.
+/// B removes C and writes under the epoch it starts. The relay loses the epoch's grant to A,
+/// which is offline, and B leaves without waiting for A's report (`anyway`). Only the recovery
+/// words open what B wrote.
 #[test]
 fn a_key_only_a_device_that_left_held_comes_back_with_a_reset() {
     let mut world = World::new(options());
@@ -97,18 +97,15 @@ fn a_key_only_a_device_that_left_held_comes_back_with_a_reset() {
     }
     world.settle();
     world.report();
-    world.lose_network(b);
-    let (now, fc) = (world.now, fingerprint(&world, c));
-    host!(world, b, |h, db| h.remove_devices(db, &[fc], now)).unwrap();
-    world.write(b, 1);
-    super::deleting::take_new_keys(&mut world, a);
-    world.pass(200);
     world.lose_network(a);
-    world.regain_network(b);
-    world.pass(30);
+    let (now, fc) = (world.now, fingerprint(&world, c));
+    host!(world, b, |h, db| h.remove_devices(db, &[fc], false, now)).unwrap();
+    world.pass(5);
+    world.write(b, 1);
     let now = world.now;
-    host!(world, b, |h, db| h.leave(db, now)).unwrap();
+    host!(world, b, |h, db| h.leave(db, true, now)).unwrap();
     world.pass(30);
+    world.changed.borrow_mut().no_grants_to = Some(fingerprint(&world, a));
     world.regain_network(a);
     for _ in 0..3 {
         world.now += 24 * 60 * 60 * 1_000;
@@ -118,10 +115,11 @@ fn a_key_only_a_device_that_left_held_comes_back_with_a_reset() {
     assert_eq!(status.state, State::Waiting, "{status:?}");
     assert!(status.notices.contains(&Notice::ResetAdvised), "{status:?}");
 
+    world.changed.borrow_mut().no_grants_to = None;
     let clock = world.clock(a);
     let identity = PrivateKeys::from_seeds(&world.identity);
     let before = world.devices[a].records().into_iter().flatten().count();
-    host!(world, a, |h, db| h.reset(db, identity, &[], clock)).unwrap();
+    host!(world, a, |h, db| h.reset(db, identity, &[], false, clock)).unwrap();
     world.pass(200);
     let written = world.devices[a].records().into_iter().flatten().count();
     assert_eq!(written, before + 1, "B's write came");

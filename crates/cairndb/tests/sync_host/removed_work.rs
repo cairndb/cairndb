@@ -1,6 +1,5 @@
 //! What a removed device sent before the relay learned of its removal: a device sets aside a
-//! fixed amount of it, a few batches in memory at a time, and takes the rest in only once a
-//! reset brings the device back (`spec/sync.md` sections 6.6 and 7.6).
+//! fixed amount of it, a few batches in memory at a time (`spec/sync.md` sections 6.6 and 7.6).
 
 use super::*;
 
@@ -57,10 +56,10 @@ fn a_removed_devices_work_takes_little_memory_and_disk() {
     world.pair(a, b, CodeKind::Scanned, false);
     world.settle();
 
-    // A removes B while offline; B's writes reach the relay first.
+    // A, offline, is asked to remove B without its last batches; B's writes reach the relay first.
     world.lose_network(a);
     let (now, fb) = (world.now, fingerprint(&world, b));
-    host!(world, a, |h, db| h.remove_devices(db, &[fb], now)).unwrap();
+    host!(world, a, |h, db| h.remove_devices(db, &[fb], true, now)).unwrap();
     for word in 0..TEXTS {
         write_repeated(&mut world, b, word);
         world.pass(15);
@@ -90,24 +89,4 @@ fn a_removed_devices_work_takes_little_memory_and_disk() {
         assert_eq!(fetched.map(|(_, count)| count.messages).sum::<u64>(), 0);
         assert_eq!(set_aside(&mut world, a), kept);
     }
-
-    // A reset keeps B: A is up to date only once it has every write.
-    let identity = PrivateKeys::from_seeds(&world.identity);
-    let now = world.now;
-    host!(world, a, |h, db| h.reset(db, identity, &[fb], now)).unwrap();
-    for _ in 0..60 {
-        world.turn();
-        let status = world.devices[a].status().unwrap();
-        let back = status
-            .devices
-            .iter()
-            .any(|d| d.fingerprint == fb && d.current);
-        if back && status.state == State::UpToDate && status.pending_entries == 0 {
-            break;
-        }
-        world.second();
-    }
-    assert_eq!(world.devices[a].status().unwrap().state, State::UpToDate);
-    assert_same_records(&world, &[b, a]);
-    assert_eq!(set_aside(&mut world, a), 0);
 }

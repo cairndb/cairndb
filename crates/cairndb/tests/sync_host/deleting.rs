@@ -103,7 +103,7 @@ fn content_marked_under_keys_since_removed_is_asked_again_under_the_new_ones() {
     let new = fingerprint(&world, a);
     assert_ne!(new, old, "A has new keys");
     let now = world.now;
-    host!(world, a, |h, db| h.remove_devices(db, &[old], now)).unwrap();
+    host!(world, a, |h, db| h.remove_devices(db, &[old], false, now)).unwrap();
     world.settle();
     world.report();
     let sync_id = world.devices[a].host.as_ref().unwrap().sync_id().unwrap();
@@ -153,7 +153,7 @@ fn no_deletion_is_asked_in_a_session_of_the_old_keys() {
     world.report();
     assert_ne!(fingerprint(&world, b), old, "B has new keys");
     let now = world.now;
-    host!(world, a, |h, db| h.remove_devices(db, &[old], now)).unwrap();
+    host!(world, a, |h, db| h.remove_devices(db, &[old], false, now)).unwrap();
     world.settle();
     world.report();
     assert_eq!(marked_by(&world, b), dropped);

@@ -52,9 +52,10 @@ export interface WasmSync {
   pairWithCode(db: unknown, code: Uint8Array | string, now: number): unknown;
   confirmPairing(db: unknown, pairing: number, now: number): void;
   cancelPairing(pairing: number): string | undefined;
-  removeDevices(db: unknown, fingerprints: string[], now: number): void;
-  leave(db: unknown, now: number): void;
-  reset(db: unknown, words: string, keep: string[], now: number): void;
+  removeDevices(db: unknown, fingerprints: string[], anyway: boolean, now: number): void;
+  leave(db: unknown, anyway: boolean, now: number): void;
+  cancelChange(db: unknown, now: number): void;
+  reset(db: unknown, words: string, keep: string[], anyway: boolean, now: number): void;
   sendReset(db: unknown, words: string, now: number): void;
   free(): void;
 }
@@ -273,11 +274,24 @@ export class SyncDriver {
             case "confirmPairing":
               return this.#sync.confirmPairing(database, args[0] as number, now);
             case "removeDevices":
-              return this.#sync.removeDevices(database, args[0] as string[], now);
+              return this.#sync.removeDevices(
+                database,
+                args[0] as string[],
+                args[1] as boolean,
+                now,
+              );
             case "leave":
-              return this.#sync.leave(database, now);
+              return this.#sync.leave(database, args[0] as boolean, now);
+            case "cancelChange":
+              return this.#sync.cancelChange(database, now);
             case "reset":
-              return this.#sync.reset(database, args[0] as string, args[1] as string[], now);
+              return this.#sync.reset(
+                database,
+                args[0] as string,
+                args[1] as string[],
+                args[2] as boolean,
+                now,
+              );
             case "sendReset":
               return this.#sync.sendReset(database, args[0] as string, now);
           }

@@ -287,7 +287,8 @@ impl DatabaseSync {
     }
 
     /// Whether what this device's last report says of its own state is no longer so: the newest
-    /// schema version, the transactions quarantined, the ids refused, or the list's heads.
+    /// schema version, the transactions quarantined, the ids refused, the list's heads, or
+    /// whether it is leaving.
     /// A device that made none has only the lack of a key to tell: also of an earlier epoch's,
     /// which it may need to join, for a batch or a snapshot.
     fn reported_state_changed(&self) -> bool {
@@ -298,6 +299,7 @@ impl DatabaseSync {
             || self.lacks_a_key_not_in(own)
             || own.quarantined != self.reports.quarantined
             || own.refused != self.reports.refused
+            || own.leaving != self.is_leaving()
             || !own.heads.iter().eq(self.list.state().heads())
     }
 
@@ -445,11 +447,26 @@ impl DatabaseSync {
         let (transactions, bytes) = self.reports.unreported;
         self.reported_state_changed()
             || self.waits_for_a_reported_key()
+            || self.is_waited_for_by_a_leaving_device(own)
             || transactions > self.options.snapshot_transactions
             || bytes > self.options.snapshot_bytes
             || self.list.state().cutoffs().keys().any(|id| {
                 self.processed.get(id).copied().unwrap_or(0)
                     > own.held.get(id).map_or(0, |(number, _)| *number)
+            })
+    }
+
+    /// Whether a current device waits to leave until another says it holds what that one holds
+    /// (7.7), and `own`, this device's last report, does not say so.
+    fn is_waited_for_by_a_leaving_device(&self, own: &Content) -> bool {
+        let current = self.list.state().current().iter();
+        current
+            .filter_map(|device| self.reports.latest(device))
+            .any(|report| {
+                report.leaving
+                    && report.held.iter().any(|(id, (number, _))| {
+                        own.held.get(id).is_none_or(|(held, _)| held < number)
+                    })
             })
     }
 
@@ -544,6 +561,7 @@ impl DatabaseSync {
             quarantined: self.reports.quarantined,
             refused: self.reports.refused.clone(),
             missing: self.missing_keys(),
+            leaving: self.is_leaving(),
         };
         self.reports.void_asked = match self.missing_void_keys().len() {
             0 => 0,
@@ -797,7 +815,7 @@ impl DatabaseSync {
                 self.list.public_keys(recipient),
                 self.list.state().is_current(recipient),
                 self.list.opening_key_checks(*epoch).contains(check),
-                self.lifecycle.holds_for(recipient),
+                self.lifecycle.holds_for(recipient) || self.is_going(recipient),
             ) else {
                 continue;
             };

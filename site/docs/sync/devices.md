@@ -69,17 +69,58 @@ The keys belong to the place the database file is in. A file moved or copied els
 ```ts file=samples/types/sync.ts region=remove
 ```
 
-Give the fingerprints of the devices to remove. Call `syncNow()` first, and remove once the status is `upToDate`: writes of the removed device that this one has not received yet are set aside.
+Give the fingerprints of the devices to remove. You can call this at any time, also with no connection. CairnDB keeps the request, and makes the removal once it is connected and has what the removed device sent so far.
 
 | Call | Use it when |
 |---|---|
-| `removeDevices(fingerprints)` | another device was lost, sold or replaced |
-| `leave()` | this device should stop syncing; it first sends what it wrote |
-| `reset(recoveryWords, keep)` | a device is lost and no other can remove it: removes every device except those in `keep` |
+| `removeDevices(fingerprints, { anyway }?)` | another device was lost, sold or replaced |
+| `leave({ anyway }?)` | this device should stop syncing |
+| `reset(recoveryWords, keep, { anyway }?)` | a thief keeps adding devices: removes every device except this one and those in `keep` |
+| `cancelChange()` | the person changed their mind before the removal, leave or reset was made |
 
-**Bring a removed device back with `reset` within 90 days, or not at all.** After that the relay has deleted what the device wrote after its removal. If you still keep it, it can no longer send its changes, and your other devices can show different records with no sign of it. If that happened, reset again without the device, and pair it as a new one. A device keeps at most 16 MiB of what a removed device wrote after its removal (64 MiB for all removed devices together, and nothing for a device that a removed device added); the rest is on the relay only.
+**A removed device cannot come back.** To use it again, [pair it](#add-a-device) as a new device, with an empty database. So if a device was removed by mistake or by a thief, first [export](../core/export-import.md) **everything** from it, not only the changes it had not sent. A removal can also set aside changes that the device did send: the other devices then no longer show them, and a reset does not bring them back. Save its [attachments](../attachments.md) yourself, since an export leaves them out.
 
-A device that was removed gets [`deviceRemoved`](../generated/errors.md#device-removed) from calls that need a current device.
+A device that was removed gets [`deviceRemoved`](../generated/errors.md#device-removed) from calls that need a current device. Its records stay readable, and it can still write, but nothing it writes reaches the others.
+
+### While a removal waits
+
+The status field `change` holds the removal, leave or reset that is not made yet, and `change.waitsFor` says why:
+
+| `waitsFor` | What is missing | What helps |
+|---|---|---|
+| `connection` | A connection to the relay | Go online |
+| `batches` | The last changes the removed devices sent | Nothing to do: it goes on without them after two minutes online with no progress. To go on at once, call again with `{ anyway: true }`. Changes that did not arrive are set aside |
+| `loading` | This device has not loaded the database, and the devices it removes may be the only ones that can give it the records | Open the app on another device. This wait does not end by itself. `{ anyway: true }` ends it, but **if no other device holds the records, all of them are lost for good** |
+| `ownWrites` | A device that leaves still sends what it wrote | Stay online. With `leave({ anyway: true })` it leaves once the number of unsent changes has not gone down for two minutes online. An app that writes as fast as it sends gets there too, so stop writing first. The other devices never get what was not sent |
+| `otherDevice` | Another device has not said yet that it holds everything a leaving device holds | Open the app on another device. Or call `leave({ anyway: true })` |
+| `words` | A reset waits for the recovery words again, after a restart. A `syncIdentityNeeded` event says so too | Call `sendReset(recoveryWords)` |
+| `relay` | The relay's answer | Stay online |
+
+If you call `removeDevices` again while a removal waits, the devices add up. `anyway` counts only for the devices you give it for: the others still wait for their last changes.
+
+A reset takes the place of a removal that waits. If the reset is not made, or you cancel it, that removal waits again; call `cancelChange()` once more to give it up too.
+
+What this device writes while a removal or a reset waits is stored as always, and sent once the change is made. The removed device cannot read it.
+
+### Leave
+
+`leave()` first sends what this device wrote. Then it waits until another device says that it holds everything this one does, which takes about a minute while another device is online. The two minutes in the table add up over connections, so they also pass in an app that is opened for a minute at a time.
+
+The last device of a database has no other to wait for, so it leaves only with `leave({ anyway: true })`. After that no device can sync the database. If another device exists but has not loaded everything yet, `anyway` can lose for it what only this device held.
+
+### Two removals at once
+
+The relay takes one change to the device list after the other. If two devices remove each other, the first removal to reach the relay counts, and the other device is removed.
+
+So **remove a stolen device soon**: a thief with an unlocked device can remove the person's devices too, if they are first. Writing without pause does not save a thief's device from being removed, and neither does adding devices. Both can delay it: the relay may take up to 10 minutes to accept a removal when the thief's devices sent changes that no other device can read. The devices a thief added stay in the list until you remove them too, and each can go on adding others. If you cannot keep up with removing them one by one, use `reset`, which removes them all at once.
+
+If a thief has removed all the person's other devices, nothing can take the synced database back yet, not even the recovery words: that is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md). Until then:
+
+1. On a device that was removed, [export](../core/export-import.md) the records, and save the attachments. It still holds them.
+2. Create a new database, import the records, and call `create()` for new recovery words.
+3. Pair the person's other devices with the new database.
+
+The thief keeps what the old database held.
 
 ### What removing does not do
 
@@ -87,8 +128,8 @@ Removing a device protects **what is written after the other devices learn of it
 
 - **It keeps what it read**, and the keys it had. With the relay's help it can still fetch old changes and read them.
 - **A device that is offline** goes on encrypting under the old keys until it learns of the removal, and the removed device can read what it writes meanwhile.
-- **A relay that works with the removed device can let it go on.** It can hide the removal from other devices, which notice only when they compare their device lists. Such a device, or a thief with a device, can also remove the person's other devices, until the person resets with the recovery words.
-- **A relay can refuse a removal for good.** This device then seals nothing more, so the removed device reads none of its writes, but they wait to be sent, with no other sign, until you remove that device again or reset.
+- **A relay that works with the removed device can let it go on.** It can hide the removal from other devices, which notice only when they compare their device lists. Through such a relay, a removed device can also remove the person's other devices, and set aside what they wrote. A reset with the recovery words, made on a device that is still in the list, brings those writes back; the devices that were removed are paired again.
+- **A relay can keep refusing a removal.** This device then sends nothing more, so the removed device reads none of its writes. The status shows the removal in `change` and the relay's answer in `error`, and CairnDB tries again until you call `cancelChange()`.
 - **There is no forward secrecy**: a key taken today also reads what was sealed under it before. Whoever gets one of the database's keys can read every change made under it until the key changes, at a removal, a reset, or after a `batchConflict`.
 
 [Claims and limits](../security/claims.md#what-a-removed-device-keeps) has the full list.
@@ -97,8 +138,8 @@ Removing a device protects **what is written after the other devices learn of it
 
 `create` gives 24 words (`create({ words: 12 })` gives 12) that only the person keeps.
 
-- **What they do:** a device that still has the database resets its device list with them, when another device is lost and no device can remove it.
-- **What they do not do yet:** bring the database back on a new device. If every device is lost, the data is lost, even with the words. This is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+- **What they do:** a device that is still in the device list resets the list with them, for example when a thief keeps adding devices.
+- **What they do not do yet:** bring the database back on a new device. If every device is lost, or a thief removed them all, the words do not help yet. This is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
 - **Do not store them on the device.** A thief who gets them holds the person's identity and can reset the device list whenever they like.
 
 If syncing cannot start, `create` still returns the words, and a `syncStartFailed` event gives the error. Call `start()` to try again.

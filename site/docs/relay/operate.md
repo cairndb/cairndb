@@ -43,7 +43,7 @@ Once an hour, the relay deletes what no device should need any more:
 |---|---|
 | Changes that a **snapshot** covers (one device's packed copy of the database, which a new device downloads instead of every change since the start) | once the snapshot has been current for 30 days (`CAIRNDB_RELAY_SNAPSHOT_GRACE_DAYS`) |
 | Snapshots that are no longer current | after the same time, or earlier, the oldest first, once 64 are kept |
-| Changes a removed device sent past its **cut-off** (the last change of it that the other devices keep) | 90 days after the cut-off was last set or changed |
+| Changes a removed device sent past its **cut-off** (the last change of it that the other devices keep) | 90 days after the removal |
 | Attachment files the devices no longer need | 30 days after the first request to delete them that still stands (`CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS`). The requests of a device removed before then do not count, so a stolen device removed in time deletes nothing |
 | Unfinished uploads | after 7 days (`CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS`) |
 

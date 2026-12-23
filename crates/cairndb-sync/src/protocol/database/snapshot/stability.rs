@@ -67,6 +67,21 @@ impl DatabaseSync {
         Some((number, link))
     }
 
+    /// Whether a cut-off names a batch below the frontier of the snapshot this device started
+    /// from, which it never held: it cannot tell which of that device's writes stay, so it takes
+    /// in none, and shows fewer records than the others for good (6.6).
+    pub(in crate::protocol::database) fn starts_above_a_cutoff(&self) -> bool {
+        self.list.state().cutoffs().iter().any(|(id, cutoff)| {
+            cutoff.number > 0
+                && !self.own_ids.contains(id)
+                && self
+                    .started_batch(*id)
+                    .is_some_and(|(number, _)| cutoff.number < number)
+                && self.received_link(*id, cutoff.number).is_none()
+                && self.own_batch_named(*id, cutoff).is_none()
+        })
+    }
+
     /// The signer of the snapshot this device started from, while it is not broken.
     pub(in crate::protocol::database) fn started_signer(&self) -> Option<Fingerprint> {
         self.snapshots

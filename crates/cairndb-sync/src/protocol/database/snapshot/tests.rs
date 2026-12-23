@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use super::super::receive::{Pending, WaitingBatch};
-use super::super::tests::{next, two};
+use super::super::tests::{next, syncs, two};
 use super::super::{DatabaseSync, Requested, Session};
 use crate::batch::{Header, Link, OwnChain, test_transaction};
 use crate::compression::Compression;
-use crate::device_list::{DeviceId, Fingerprint, Hash};
+use crate::device_list::{DeviceId, Fingerprint, Hash, LastBatch};
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, FrontierBatch, NewKeysReason, NotLoaded, QuarantineReason};
 use crate::protocol::message::{Body, DatabaseHeads, Value};
@@ -75,6 +75,7 @@ fn content(sync: &DatabaseSync, device: Fingerprint, sequence: u64) -> Content {
         quarantined: 0,
         refused: Vec::new(),
         missing: Vec::new(),
+        leaving: false,
     }
 }
 
@@ -157,7 +158,7 @@ fn a_snapshot_counts_until_its_signer_is_removed() {
         "A's own after its frontier"
     );
     // A removes C, the signer: the snapshot counts no more.
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     let removal = a.outbox_entries[0].clone();
     b.on_entries(&[removal], false, 0, &mut Vec::new());
@@ -782,7 +783,7 @@ fn a_compacted_frontier_no_snapshot_covers_is_snapshotted_again() {
     );
     prepare(&world, &mut b);
     assert!(!b.snapshots.compacted.is_empty());
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     let removal = a.outbox_entries[0].clone();
     b.on_entries(&[removal], false, 0, &mut Vec::new());
@@ -1388,7 +1389,7 @@ fn a_removed_signers_header_prunes_nothing() {
     let (world, mut a, mut b) = two();
     let own = b.own_ids[0];
     b.snapshots.own.insert((own, 2), ([4; 32], 7));
-    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     let removal = a.outbox_entries[0].clone();
     b.on_entries(&[removal], false, 0, &mut Vec::new());
@@ -2061,9 +2062,54 @@ fn a_cutoff_below_the_frontier_accepts_nothing() {
     assert_eq!(b.last_write_accepted(A_ID, &cutoff), 0);
 }
 
+/// Then the device shows fewer records than the others and nothing it does can change that: it
+/// says so, and is not up to date.
+#[test]
+fn a_device_that_started_above_a_cutoff_says_so() {
+    let (world, _a, mut b) = two();
+    // Made elsewhere by a device that holds A's batch 1 only.
+    let (other_world, a, mut other) = two();
+    hold_a_batch(&mut other);
+    assert_eq!(removal_of_a(&other_world, &a, &mut other).0, 1);
+    let removal = other.outbox_entries[0].clone();
+    join_at(&world, &mut b, 3);
+    b.on_entries(&[removal], false, 0, &mut Vec::new());
+    b.in_flight = false;
+    let status = b.status(State::UpToDate);
+    assert_eq!(status.error.unwrap().name, "cutoffBelowSnapshot");
+    assert_ne!(status.state, State::UpToDate);
+}
+
+/// While a cut-off is disputed or its removal is not trusted, no snapshot is made, whoever
+/// waits for one: the reset that settles it may cut below its frontier.
+#[test]
+fn no_snapshot_is_made_while_a_cutoff_is_not_settled() {
+    let world = World::with_devices(4);
+    let create = world.create();
+    let add_b = world.add('A', 'B', 2, &create);
+    let add_c = world.add('A', 'C', 3, &add_b);
+    let add_d = world.add('A', 'D', 4, &add_c);
+    let (world, a, mut b) = syncs(world, &[&create, &add_b, &add_c, &add_d]);
+    stable_a_batch(&world, &a, &mut b);
+    let report = content(&b, world.fingerprint('D'), 10);
+    b.reports.latest.insert(world.fingerprint('D'), report);
+    assert!(b.may_make_snapshot());
+    // C and D remove one another in entries that did not see each other.
+    let nothing_held = LastBatch {
+        number: 0,
+        hash: None,
+    };
+    for (signer, gone) in [('C', 'D'), ('D', 'C')] {
+        let entry = world.remove(signer, gone, nothing_held, 2, 5, &add_d);
+        b.on_entries(&[entry.encode()], false, 0, &mut Vec::new());
+    }
+    assert!(b.list.state().reset_advised());
+    assert!(!b.may_make_snapshot());
+}
+
 /// The number and hash B's removal of A names for A's id.
 fn removal_of_a(world: &World, a: &DatabaseSync, b: &mut DatabaseSync) -> (u64, Option<Hash>) {
-    b.remove_devices(&[a.fingerprint], &world.random, &mut Vec::new())
+    b.remove_now(&[a.fingerprint], &world.random, &mut Vec::new())
         .unwrap();
     let removal = crate::device_list::Entry::decode(&b.outbox_entries[0]).unwrap();
     let crate::device_list::Kind::RemoveDevice { cutoffs, .. } = &removal.body().kind else {

@@ -28,6 +28,18 @@ pub(crate) const MAX_REPLY_OBJECTS: usize = 4 << 20;
 /// How long the batches a removed device stored above its cut-off are kept after the cut-off
 /// was last set or moved (6.7): a reset may yet restate it.
 pub(crate) const BEYOND_CUTOFF_KEPT: u64 = 90 * DAY;
+/// After a removal or a reset was refused with `listChanged`: how long no other entry of a
+/// device is taken, so that it is signed again on a list that stands still (6.7).
+pub(crate) const REMOVALS_FIRST: u64 = 30_000;
+/// The most heads an entry may leave the list with (6.7). Well below the 256 parents an entry
+/// holds, so that a removal, which names every head, can always be made; devices that add to
+/// one list at the same moment leave a few.
+pub(crate) const MAX_HEADS: usize = 64;
+/// The most that the time between two tries of such a removal counts. Longer than a device waits
+/// between them: 30 seconds, and 2 minutes for batches that do not come (7.7).
+pub(crate) const LOW_CUTOFF_GAP: u64 = 3 * 60 * 1000;
+/// How long a device tries a removal whose cut-off is too low before the relay takes it (6.7).
+pub(crate) const LOW_CUTOFF_WAIT: u64 = 10 * MINUTE;
 /// The most snapshot headers the relay keeps for one database: the current one and those it
 /// replaced, until the grace period deletes them or a new one takes the oldest's place
 /// (section 14).
@@ -37,9 +49,6 @@ pub(crate) const MAX_KEPT_SNAPSHOTS: usize = 64;
 /// epoch only, and the epoch its removal starts has room again. One that also starts and fills
 /// 256 epochs reaches the 16,384, which outlasts its removal (threat-model.md 5.3).
 pub(crate) const MAX_GRANTS_PER_EPOCH: u64 = 64;
-/// The most hashes in a snapshot header's `heads` that name no entry the relay holds: entries
-/// its signer made and has not sent yet (8.4).
-pub(crate) const MAX_UNKNOWN_HEADS: usize = 16;
 /// How far past the last deletion pass the clock may be before the next pass takes it for a
 /// clock set wrong and is held back: a day, in milliseconds.
 pub(crate) const CLOCK_JUMP: u64 = DAY;
@@ -51,9 +60,6 @@ pub struct Settings {
     /// The relay's public origin, as devices configure it (7.1 step 2), for example
     /// `https://relay.example.org`. Logins are checked against it.
     pub origin: String,
-    /// How long after the relay stored a device's removal that device may still send a
-    /// `removeDevice` authorised in its own state (6.7). 10 minutes by default.
-    pub race_window: u64,
     /// The largest sealed batch the relay takes, at most 5 MiB (section 14).
     pub max_batch_bytes: usize,
     /// The largest blob the relay takes (section 14: snapshots up to the operator's quota).
@@ -68,9 +74,10 @@ pub struct Settings {
     /// `None` for no limit. A floor for a relay whose admission is open: it is counted in
     /// memory, so a restart forgets it, and it does not stop someone with many addresses.
     pub databases_per_address: Option<u32>,
-    /// Device list entries a device may add in a day (6.7). 100 by default.
+    /// Device list entries a device may add in a day, and the identity too (6.7). 100 by default.
     pub entries_per_device_per_day: u64,
-    /// Device list entries a database may hold (6.7). 10,000 by default.
+    /// Device list entries a database may hold before no device adds more (6.7). The identity
+    /// still does, and removals and resets are always taken. 10,000 by default.
     pub entries_per_database: u64,
     /// Logins a minute from one address (section 14). 10 by default.
     pub logins_per_minute: u32,
@@ -112,7 +119,6 @@ impl Settings {
     pub fn new(origin: &str) -> Self {
         Self {
             origin: origin.to_owned(),
-            race_window: 10 * MINUTE,
             max_batch_bytes: cairndb_sync::batch::MAX_SEALED_BATCH_BYTES,
             max_blob_bytes: 1 << 30,
             quota_bytes: None,
@@ -134,9 +140,9 @@ impl Settings {
     }
 
     /// Checks the limits of section 14: each may be lowered, never raised, and none that
-    /// would stop the relay from working may be 0; the race window is at most an hour (6.7),
-    /// the largest blob fits a signed 64-bit size, the device-list cache is at least 1 MiB, and
-    /// the snapshot grace period and the life of an unfinished blob are at least a day. The
+    /// would stop the relay from working may be 0; the largest blob fits a signed 64-bit size,
+    /// the device-list cache is at least 1 MiB, and the snapshot grace period and the life of an
+    /// unfinished blob are at least a day. The
     /// program that serves the relay calls it before [`Relay::new`](crate::Relay::new).
     ///
     /// # Errors
@@ -145,7 +151,7 @@ impl Settings {
     pub fn check(&self) -> Result<(), InvalidSetting> {
         let spec = Self::new(&self.origin);
         let one = |field, value: u64, most: u64| (field, value, 1, most);
-        let ranges: [(&'static str, u64, u64, u64); 16] = [
+        let ranges: [(&'static str, u64, u64, u64); 15] = [
             one(
                 "max_batch_bytes",
                 self.max_batch_bytes as u64,
@@ -181,8 +187,6 @@ impl Settings {
                 self.batch_burst.into(),
                 spec.batch_burst.into(),
             ),
-            // Section 6.7: at most an hour, so a removed device's window stays short.
-            ("race_window", self.race_window, 0, MAX_RACE_WINDOW),
             // Stores keep sizes as signed 64-bit integers.
             one("max_blob_bytes", self.max_blob_bytes, i64::MAX as u64),
             (
@@ -240,8 +244,6 @@ pub struct InvalidSetting {
     pub most: u64,
 }
 
-/// The longest race window (section 6.7).
-const MAX_RACE_WINDOW: u64 = 60 * MINUTE;
 /// The smallest cache of device lists: 1 MiB.
 const MIN_DEVICE_LIST_CACHE: u64 = 1 << 20;
 

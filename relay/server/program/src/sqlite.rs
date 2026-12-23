@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use cairndb_relay::{
-    BlobInfo, BlobMark, DatabaseRecord, RelayStore, Reports, SessionRecord, StoredEntry,
+    BlobInfo, BlobMark, DatabaseRecord, LowCutoff, RelayStore, Reports, SessionRecord, StoredEntry,
     StoredSnapshot,
 };
 use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
@@ -38,8 +38,9 @@ const APPLICATION_ID: i64 = 0x4344_4252;
 /// The store's format, in `user_version`. A later format comes with its upgrade from this one.
 /// Formats 1 (before each blob kept its hash state) and 2 (before the deletion pass kept its
 /// times) were never released, and are refused; formats 3 (before blobs kept their marks) and
-/// 4 (before grants were found by recipient and kept their epoch) are upgraded at open.
-const FORMAT: i64 = 5;
+/// 4 (before grants were found by recipient and kept their epoch) and 5 (before cut-offs that
+/// are too low were kept) are upgraded at open.
+const FORMAT: i64 = 6;
 
 /// What format 3 lacks.
 const MARKS: &str = "
@@ -49,6 +50,18 @@ CREATE TABLE IF NOT EXISTS blob_marks (
     device BLOB NOT NULL,
     at INTEGER NOT NULL,
     PRIMARY KEY (sync_id, address, device)
+) WITHOUT ROWID;
+";
+
+/// What format 5 lacks.
+const LOW_CUTOFFS: &str = "
+CREATE TABLE IF NOT EXISTS low_cutoffs (
+    sync_id BLOB NOT NULL,
+    signer BLOB NOT NULL,
+    device BLOB,
+    tried INTEGER NOT NULL,
+    last INTEGER NOT NULL,
+    PRIMARY KEY (sync_id, signer)
 ) WITHOUT ROWID;
 ";
 
@@ -241,16 +254,20 @@ impl SqliteStore {
         if application == 0 && version == 0 && tables == 0 {
             db.execute_batch(SCHEMA)?;
             db.execute_batch(MARKS)?;
+            db.execute_batch(LOW_CUTOFFS)?;
             db.execute_batch(GRANTS_BY_RECIPIENT)?;
             db.pragma_update(None, "application_id", APPLICATION_ID)?;
             db.pragma_update(None, "user_version", FORMAT)?;
             return Ok(());
         }
-        if application == APPLICATION_ID && (version == 3 || version == 4) {
+        if application == APPLICATION_ID && (3..=5).contains(&version) {
             db.execute_batch(MARKS)?;
-            db.execute_batch(GRANT_EPOCHS)?;
-            fill_grant_epochs(db)?;
-            db.execute_batch(GRANTS_BY_RECIPIENT)?;
+            db.execute_batch(LOW_CUTOFFS)?;
+            if version < 5 {
+                db.execute_batch(GRANT_EPOCHS)?;
+                fill_grant_epochs(db)?;
+                db.execute_batch(GRANTS_BY_RECIPIENT)?;
+            }
             db.pragma_update(None, "user_version", FORMAT)?;
             return Ok(());
         }
@@ -821,6 +838,57 @@ impl RelayStore for SqliteStore {
         Ok(())
     }
 
+    fn low_cutoff(
+        &self,
+        sync_id: &SyncId,
+        signer: &Fingerprint,
+    ) -> rusqlite::Result<Option<LowCutoff>> {
+        self.db
+            .prepare_cached(
+                "SELECT device, tried, last FROM low_cutoffs WHERE sync_id = ?1 AND signer = ?2",
+            )?
+            .query_row(params![sync_id, signer], |row| {
+                Ok(LowCutoff {
+                    device: row.get(0)?,
+                    tried: row.get(1)?,
+                    last: row.get(2)?,
+                })
+            })
+            .optional()
+    }
+
+    fn put_low_cutoff(
+        &mut self,
+        sync_id: &SyncId,
+        signer: &Fingerprint,
+        cutoff: LowCutoff,
+    ) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO low_cutoffs (sync_id, signer, device, tried, last)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                sync_id,
+                signer,
+                cutoff.device,
+                cutoff.tried,
+                cutoff.last
+            ])?;
+        Ok(())
+    }
+
+    fn forget_low_cutoff(
+        &mut self,
+        sync_id: &SyncId,
+        signer: &Fingerprint,
+    ) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached("DELETE FROM low_cutoffs WHERE sync_id = ?1 AND signer = ?2")?
+            .execute(params![sync_id, signer])?;
+        Ok(())
+    }
+
     fn delete_unfinished_blobs_until(
         &mut self,
         time: u64,
@@ -1144,29 +1212,33 @@ mod tests {
     fn older_formats_gain_what_they_lack_at_open() {
         let dir = std::env::temp_dir().join(format!("cairndb-relay-f3-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for format in [3, 4] {
+        for format in [3, 4, 5] {
             let path = dir.join(format!("format{format}.sqlite3"));
             drop(SqliteStore::open(&path).unwrap());
             let old = Connection::open(&path).unwrap();
-            // The grants table as format 4 kept it, without epochs, holding one grant of
-            // epoch 3.
-            old.execute_batch(
-                "DROP TABLE grants;
-                 CREATE TABLE grants (
-                     sync_id BLOB NOT NULL,
-                     seq INTEGER NOT NULL,
-                     recipient BLOB NOT NULL,
-                     hash BLOB NOT NULL,
-                     bytes BLOB NOT NULL,
-                     PRIMARY KEY (sync_id, seq),
-                     UNIQUE (sync_id, hash)
-                 );",
-            )
-            .unwrap();
+            old.execute_batch("DROP TABLE low_cutoffs").unwrap();
+            if format < 5 {
+                // The grants table as format 4 kept it, without epochs, holding one grant of
+                // epoch 3.
+                old.execute_batch(
+                    "DROP TABLE grants;
+                     CREATE TABLE grants (
+                         sync_id BLOB NOT NULL,
+                         seq INTEGER NOT NULL,
+                         recipient BLOB NOT NULL,
+                         hash BLOB NOT NULL,
+                         bytes BLOB NOT NULL,
+                         PRIMARY KEY (sync_id, seq),
+                         UNIQUE (sync_id, hash)
+                     );",
+                )
+                .unwrap();
+            }
             let mut grant = vec![0; 100];
             grant[19..23].copy_from_slice(&3_u32.to_be_bytes());
+            let epoch = if format < 5 { "" } else { ", 3" };
             old.execute(
-                "INSERT INTO grants VALUES (?1, 1, ?2, ?3, ?4)",
+                &format!("INSERT INTO grants VALUES (?1, 1, ?2, ?3, ?4{epoch})"),
                 params![SYNC_ID, [7_u8; 32], [9_u8; 32], grant],
             )
             .unwrap();
@@ -1183,6 +1255,15 @@ mod tests {
             };
             store.mark_blob(&SYNC_ID, mark).unwrap();
             assert_eq!(store.blob_marks(&SYNC_ID).unwrap(), [mark]);
+            let low = LowCutoff {
+                device: None,
+                tried: 4,
+                last: 9,
+            };
+            store.put_low_cutoff(&SYNC_ID, &[1; 32], low).unwrap();
+            assert_eq!(store.low_cutoff(&SYNC_ID, &[1; 32]).unwrap(), Some(low));
+            store.forget_low_cutoff(&SYNC_ID, &[1; 32]).unwrap();
+            assert_eq!(store.low_cutoff(&SYNC_ID, &[1; 32]).unwrap(), None);
             assert_eq!(
                 store.grant_count_in_epoch(&SYNC_ID, &[7; 32], 3).unwrap(),
                 1

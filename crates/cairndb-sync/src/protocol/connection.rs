@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use cairndb_crypto::{PrivateKeys, RandomSource};
 
 use super::codes::{ErrorCode, Handling};
-use super::database::{DatabaseSync, Joining, Requested};
+use super::database::{AddAnswer, DatabaseSync, Joining, Requested};
 use super::events::{Action, Event, Failed};
 use super::login::login;
 use super::message::{Body, Message, Value};
@@ -345,81 +345,112 @@ impl Connection {
         }
     }
 
-    /// Removes the current devices `devices` from a database (`spec/sync.md` section 7.7):
-    /// one `removeDevice` each, sent at the next chance. Returns what the caller does, as
-    /// [`Connection::handle`] does. The devices each removed device added stay current; the
-    /// status names them ([`DeviceStatus::added`](super::DeviceStatus::added)) for the app to
-    /// offer removing them too.
+    /// Asks to remove the current devices `devices` from a database (`spec/sync.md` section
+    /// 7.7). The request is kept ([`Action::Change`]) and shown in
+    /// [`Status::change`](super::Status::change) until the relay has the removal. It is signed
+    /// while connected, once this device holds what the relay had of those devices when it
+    /// answered next, or got nothing more of it for two minutes; with `anyway`, without waiting
+    /// for that. Returns what the caller does, as [`Connection::handle`] does. The devices each
+    /// removed device added stay current; the status names them
+    /// ([`DeviceStatus::added`](super::DeviceStatus::added)) for the app to offer removing them
+    /// too.
     ///
     /// # Errors
     ///
-    /// [`Failed`], holding the actions up to the failure, which the caller still carries out
-    /// (entries already made stay made), and as its error: [`SendError::Refused`] with
-    /// [`crate::Error::InvalidValue`] for an unknown database, a device not current, or while
-    /// a reset or a change of keys is under way, or [`crate::Error::DeviceRemoved`] when this
-    /// device is removed; [`SendError::Random`] when the random source fails.
+    /// [`Failed`], holding the actions up to the failure, which the caller still carries out,
+    /// and as its error: [`SendError::Refused`] with [`crate::Error::InvalidValue`] for an
+    /// unknown database, a device not current, or while a leave or a reset is pending, or
+    /// [`crate::Error::DeviceRemoved`] when this device is removed; [`SendError::Random`] when
+    /// the random source fails: the request stays, and is tried again at the next event.
     pub fn remove_devices<R: RandomSource + ?Sized>(
         &mut self,
         sync_id: &SyncId,
         devices: &[Fingerprint],
+        anyway: bool,
         now: u64,
         random: &R,
     ) -> Result<Vec<Action>, Failed<SendError<R::Error>>> {
         self.lifecycle_step(sync_id, now, random, |db, out| {
-            db.remove_devices(devices, random, out)
+            db.remove_devices(devices, anyway, out)
+                .map_err(SendError::Refused)
         })
     }
 
-    /// This device leaves a database by itself (7.7). The `removeDevice` is made once every
-    /// own transaction is sealed and acknowledged (`pendingUp` is 0; the app stops writing to
-    /// the database and may end the batching window), and the database stops once it is sent;
-    /// another device rotates. This device's earlier keys
+    /// Asks to leave a database (7.7). Kept and shown as a removal is. The `removeDevice` is made
+    /// once every own transaction is stored by the relay (the app stops writing to the database
+    /// and may end the batching window) and another current device has reported that it holds
+    /// everything this one holds; with `anyway`, without that report: what only this device
+    /// holds is then lost to the others. The database stops once the relay has it; another
+    /// device rotates. This device's earlier keys
     /// ([`DeviceStatus::earlier_keys_of_this_device`](super::DeviceStatus::earlier_keys_of_this_device))
     /// are not removed with it: another copy may use them, and the app removes them if the
-    /// person says so. The caller sets [`SyncState::leaving`](super::SyncState::leaving) so
-    /// that a restart before then still leaves. A database that left does not log in again to
-    /// learn of a reset, until a restart; the app turns its sync off.
+    /// person says so.
     ///
     /// # Errors
     ///
-    /// As [`Connection::remove_devices`].
+    /// As [`Connection::remove_devices`]; [`crate::Error::InvalidValue`] while a removal or a
+    /// reset is pending.
     pub fn leave<R: RandomSource + ?Sized>(
+        &mut self,
+        sync_id: &SyncId,
+        anyway: bool,
+        now: u64,
+        random: &R,
+    ) -> Result<Vec<Action>, Failed<SendError<R::Error>>> {
+        self.lifecycle_step(sync_id, now, random, |db, out| {
+            db.leave(anyway, out).map_err(SendError::Refused)
+        })
+    }
+
+    /// Gives up the removal, leave or reset that is pending
+    /// ([`Status::change`](super::Status::change)), if it is not signed yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::remove_devices`]; [`crate::Error::InvalidValue`] when none is pending,
+    /// or it is on its way: the relay may have it already.
+    pub fn cancel_change<R: RandomSource + ?Sized>(
         &mut self,
         sync_id: &SyncId,
         now: u64,
         random: &R,
     ) -> Result<Vec<Action>, Failed<SendError<R::Error>>> {
-        self.lifecycle_step(sync_id, now, random, |db, out| db.leave(random, out))
+        self.lifecycle_step(sync_id, now, random, |db, out| {
+            db.cancel_change(out).map_err(SendError::Refused)
+        })
     }
 
-    /// A reset of a database with the recovery words (7.8): `identity` is the identity's keys,
-    /// derived from them, and `keep` the devices the reset keeps besides this one. The database
-    /// logs in as the identity, fetches the list the relay holds, makes the reset from it and
-    /// sends it, then forgets `identity` and logs in again as this device. If a device in `keep`
-    /// that was current is not current in the fetched list, or a device is current there that the
-    /// list held here did not know, nothing is signed and
+    /// Asks for a reset of a database with the recovery words (7.8): `identity` is the
+    /// identity's keys, derived from them, and `keep` the devices the reset keeps besides this
+    /// one. Kept and shown as a removal is, and waits as one does for the batches of the devices
+    /// that go, or not, with `anyway`. Then the database logs in as the identity, fetches the list the relay holds,
+    /// makes the reset from it and sends it, forgets `identity` and logs in again as this device.
+    /// A device of `keep` removed meanwhile is not kept. If a device that stays added one this
+    /// device did not know, nothing is signed and
     /// [`Notice::ResetNotMade`](super::Notice::ResetNotMade) says so: the app shows the list
     /// again and asks.
     ///
-    /// After a restart before the reset was made, nothing was signed: the app asks again. After
-    /// a restart once it was made but not sent, [`Action::IdentityNeeded`] asks for the
-    /// identity's keys again: give them with [`Connection::send_reset`].
+    /// `identity` is kept in memory only: after a restart before the relay has the reset,
+    /// [`Action::IdentityNeeded`] asks for it again: give it with [`Connection::send_reset`].
     ///
     /// # Errors
     ///
-    /// As [`Connection::remove_devices`]; [`crate::Error::InvalidValue`] also when `identity` is
-    /// not the database's, `keep` names a device no entry adds, or no entry adds this device (a
-    /// device recovering on a new install joins first, 7.3).
+    /// As [`Connection::remove_devices`]; [`crate::Error::DeviceRemoved`] also when `keep` names
+    /// a removed device, which must be paired again as a new one; [`crate::Error::InvalidValue`]
+    /// also when `identity` is not the database's, `keep` names a device no entry adds, or a
+    /// leave or a removal already signed is pending.
     pub fn reset<R: RandomSource + ?Sized>(
         &mut self,
         sync_id: &SyncId,
         identity: PrivateKeys,
         keep: &[Fingerprint],
+        anyway: bool,
         now: u64,
         random: &R,
     ) -> Result<Vec<Action>, Failed<SendError<R::Error>>> {
         self.lifecycle_step(sync_id, now, random, |db, out| {
-            db.reset(identity, keep, random, out)
+            db.reset(identity, keep, anyway, out)
+                .map_err(SendError::Refused)
         })
     }
 
@@ -444,9 +475,8 @@ impl Connection {
         })
     }
 
-    /// The identity's keys again, from the recovery words, for a reset that waits in the
-    /// outbox after a restart ([`Action::IdentityNeeded`], 7.8): the database logs in as the
-    /// identity, sends the reset, then forgets them and logs in as this device.
+    /// The identity's keys again, from the recovery words, for a reset that waits after a
+    /// restart ([`Action::IdentityNeeded`], 7.8), which then goes on.
     ///
     /// # Errors
     ///
@@ -1008,18 +1038,26 @@ impl Connection {
     /// interval.
     fn tick<R: RandomSource + ?Sized>(&mut self, now: u64, random: &R, out: &mut Vec<Action>) {
         for db in self.databases.values_mut() {
-            db.lifecycle_tick(now);
             db.snapshot_tick(now);
             db.waits_tick(now);
             db.drop_old_waiting(now);
         }
         for (pairing, sync_id, hash) in self.pairings.waiting_adds() {
-            let answer = match self.databases.get_mut(&sync_id) {
-                Some(db) => db.take_paired_add(&hash),
-                None => Some(false),
+            let Some(db) = self.databases.get_mut(&sync_id) else {
+                self.pairings.add_answered(pairing, false, now, out);
+                continue;
             };
-            if let Some(stored) = answer {
-                self.pairings.add_answered(pairing, stored, now, out);
+            match db.take_paired_add(&hash) {
+                None => {}
+                Some(AddAnswer::Stored) => self.pairings.add_answered(pairing, true, now, out),
+                Some(AddAnswer::Refused) => self.pairings.add_answered(pairing, false, now, out),
+                Some(AddAnswer::Outdated(keys)) => match db.add_paired_device(&keys, random, out) {
+                    Ok(hash) => {
+                        let held = db.batch_vector().clone();
+                        self.pairings.added(pairing, hash, held);
+                    }
+                    Err(_) => self.pairings.add_answered(pairing, false, now, out),
+                },
             }
         }
         self.pairings.tick(now, out);
@@ -1106,12 +1144,8 @@ impl Connection {
                     db.hold_over();
                     creates.push((*sync_id, body));
                 }
-            } else if db.wants_login(now)
-                && self.logging_in != Some(*sync_id)
-                && !self.login_queue.contains(sync_id)
-            {
-                db.hold_over();
-                self.login_queue.push_back(*sync_id);
+            } else {
+                self.queue_login(sync_id, now);
             }
         }
         for (sync_id, body) in creates {
@@ -1129,7 +1163,7 @@ impl Connection {
         for (id, body) in self.pairings.requests(now, room) {
             self.send(body, Request::Pairing(id), now, out);
         }
-        for sync_id in ids {
+        for &sync_id in &ids {
             if !self.has_room() {
                 break;
             }
@@ -1139,6 +1173,11 @@ impl Connection {
                 self.send(body, Request::Database(sync_id, requested), now, out);
             }
         }
+        // A database whose reset is due logs in as the identity now.
+        for sync_id in &ids {
+            self.queue_login(sync_id, now);
+        }
+        self.try_login(now, random, out)?;
         // All that was large came through: a connection that dies from now on is found in the
         // normal time.
         if self.is_quiet() {
@@ -1146,6 +1185,18 @@ impl Connection {
             self.patience_down = Patience::default();
         }
         Ok(())
+    }
+
+    /// Queues the login of a database that wants one.
+    fn queue_login(&mut self, sync_id: &SyncId, now: u64) {
+        let db = self.databases.get_mut(sync_id).expect("listed");
+        if db.wants_login(now)
+            && self.logging_in != Some(*sync_id)
+            && !self.login_queue.contains(sync_id)
+        {
+            db.hold_over();
+            self.login_queue.push_back(*sync_id);
+        }
     }
 
     /// Logs the next database in, with the challenge's nonce, or asks for a fresh challenge:
@@ -1484,11 +1535,7 @@ impl Connection {
             (Requested::PutSnapshot, Body::Ok) => db.snapshot_stored(out),
             (Requested::PutSnapshot, Body::Error { code, value }) => {
                 let known = ErrorCode::from_code(code).unwrap_or(ErrorCode::Internal);
-                db.snapshot_refused(known, &value, out);
-                if !matches!(
-                    known,
-                    ErrorCode::SnapshotConflict | ErrorCode::Gap | ErrorCode::BlobNotFound
-                ) {
+                if db.snapshot_refused(known, &value, out) {
                     self.request_failed(sync_id, requested, code, &value, now, random, out);
                 }
             }

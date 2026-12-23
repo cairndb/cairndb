@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use cairndb_crypto::PrivateKeys;
 use cairndb_relay::{BlobUpload, Deleted, Output, RelayStore, Settings};
-use cairndb_sync::device_list::{Body as EntryBody, Entry, Fingerprint, Kind, device_id};
+use cairndb_sync::device_list::{Body as EntryBody, Entry, Kind, LastBatch, device_id};
 use cairndb_sync::protocol::{Body, ErrorCode, Message, Value, login};
 use sha2::{Digest, Sha256};
 
@@ -55,92 +55,34 @@ fn a_forged_entry_is_refused() {
 fn a_removed_devices_entries_and_logins_are_refused() {
     let mut world = World::new();
     let head = Entry::decode(&world.add_b).unwrap().hash();
-    let b_fingerprint = world.b.public_keys().fingerprint();
-    let b_id = device_id(&SYNC_ID, &b_fingerprint);
-    let removal = EntryBody {
-        sync_id: SYNC_ID,
-        number: 3,
-        parents: vec![head],
-        signer: world.a.public_keys().fingerprint(),
-        kind: Kind::RemoveDevice {
-            device: b_fingerprint,
-            cutoffs: BTreeMap::from([(
-                b_id,
-                cairndb_sync::device_list::LastBatch {
-                    number: 0,
-                    hash: None,
-                },
-            )]),
-            epoch: None,
-        },
-    };
     // A removal by someone other than the device removed needs an epoch; this one names none.
-    let entry = Entry::sign(removal, &world.a, &SEEDED).unwrap().encode();
-    let reply = world.request(
-        A,
-        Body::AppendEntries {
-            sync_id: SYNC_ID,
-            entries: vec![entry],
-            grants: Vec::new(),
-        },
-    );
+    let entry = removal(&world.a, &world.b, head);
+    let refused_with = |code| Body::Results {
+        results: vec![refused(code, Value::Null)],
+    };
     assert_eq!(
-        reply,
-        Body::Results {
-            results: vec![refused(ErrorCode::InvalidEntry, Value::Null)]
-        }
+        world.request(A, one_entry(entry)),
+        refused_with(ErrorCode::InvalidEntry)
     );
     // B removes itself (a leave, no epoch): stored, and B's connection gets `goodbye`.
-    let leave = EntryBody {
-        sync_id: SYNC_ID,
-        number: 3,
-        parents: vec![head],
-        signer: b_fingerprint,
-        kind: Kind::RemoveDevice {
-            device: b_fingerprint,
-            cutoffs: BTreeMap::from([(
-                b_id,
-                cairndb_sync::device_list::LastBatch {
-                    number: 0,
-                    hash: None,
-                },
-            )]),
-            epoch: None,
-        },
-    };
-    let leave = Entry::sign(leave, &world.b, &SEEDED).unwrap().encode();
+    let leave = removal(&world.b, &world.b, head);
+    let left = Entry::decode(&leave).unwrap().hash();
     world.next_id += 1;
-    let bytes = Message::new(
-        world.next_id,
-        Body::AppendEntries {
-            sync_id: SYNC_ID,
-            entries: vec![leave.clone()],
-            grants: Vec::new(),
-        },
-    )
-    .encode();
+    let bytes = Message::new(world.next_id, one_entry(leave)).encode();
     let out = world.relay.receive(B, &bytes, world.now, &SEEDED);
     assert!(out.contains(&Output::Close {
         connection: B,
         code: 1000
     }));
-    // Past the race window, B's entries and logins are refused.
-    world.now += 11 * 60_000;
-    let late = add_entry(&world.b, &keys(), 4, Entry::decode(&leave).unwrap().hash());
-    let reply = world.request(
-        A,
-        Body::AppendEntries {
-            sync_id: SYNC_ID,
-            entries: vec![late],
-            grants: Vec::new(),
-        },
-    );
-    assert_eq!(
-        reply,
-        Body::Results {
-            results: vec![refused(ErrorCode::DeviceRemoved, Value::Null)]
-        }
-    );
+    // From then on, B's entries and logins are refused, also a removal made before it knew.
+    let racing = removal(&world.b, &world.a, head);
+    let late = add_entry(&world.b, &keys(), 4, left);
+    for entry in [racing, late] {
+        assert_eq!(
+            world.request(A, one_entry(entry)),
+            refused_with(ErrorCode::DeviceRemoved)
+        );
+    }
     world
         .relay
         .connect(
@@ -156,6 +98,37 @@ fn a_removed_devices_entries_and_logins_are_refused() {
     };
     let body = login(&world.b.clone(), ORIGIN, &nonce, SYNC_ID, &SEEDED).unwrap();
     assert_eq!(world.request(B, body), error(ErrorCode::DeviceRemoved));
+}
+
+/// The removal by `signer` of `removed`, with none of its batches, after `parent`; it starts no
+/// epoch.
+fn removal(signer: &PrivateKeys, removed: &PrivateKeys, parent: [u8; 32]) -> Vec<u8> {
+    let device = removed.public_keys().fingerprint();
+    let nothing = LastBatch {
+        number: 0,
+        hash: None,
+    };
+    let body = EntryBody {
+        sync_id: SYNC_ID,
+        number: 3,
+        parents: vec![parent],
+        signer: signer.public_keys().fingerprint(),
+        kind: Kind::RemoveDevice {
+            device,
+            cutoffs: BTreeMap::from([(device_id(&SYNC_ID, &device), nothing)]),
+            epoch: None,
+        },
+    };
+    Entry::sign(body, signer, &SEEDED).unwrap().encode()
+}
+
+/// The request that sends `entry`.
+fn one_entry(entry: Vec<u8>) -> Body {
+    Body::AppendEntries {
+        sync_id: SYNC_ID,
+        entries: vec![entry],
+        grants: Vec::new(),
+    }
 }
 
 #[test]
@@ -396,85 +369,6 @@ fn logins_that_must_fail() {
     )
     .unwrap();
     assert_eq!(world.request(B, body), error(ErrorCode::BadLogin));
-}
-
-#[test]
-fn a_removed_device_races_its_removal_within_the_window_only() {
-    let mut world = World::new();
-    let head = Entry::decode(&world.add_b).unwrap().hash();
-    let a_fingerprint = world.a.public_keys().fingerprint();
-    let a_id = device_id(&SYNC_ID, &a_fingerprint);
-    let leave = |signer: &PrivateKeys, device: Fingerprint, id, last: u64| {
-        let body = EntryBody {
-            sync_id: SYNC_ID,
-            number: 3,
-            parents: vec![head],
-            signer: signer.public_keys().fingerprint(),
-            kind: Kind::RemoveDevice {
-                device,
-                cutoffs: BTreeMap::from([(
-                    id,
-                    cairndb_sync::device_list::LastBatch {
-                        number: last,
-                        hash: (last > 0).then_some([2; 32]),
-                    },
-                )]),
-                epoch: None,
-            },
-        };
-        Entry::sign(body, signer, &SEEDED).unwrap().encode()
-    };
-    // A leaves; within the window, A's racing removal of itself made in its own state, a
-    // second entry on the same parent, is still taken.
-    let first = leave(&world.a.clone(), a_fingerprint, a_id, 0);
-    let reply = world.request(
-        B,
-        Body::AppendEntries {
-            sync_id: SYNC_ID,
-            entries: vec![first],
-            grants: Vec::new(),
-        },
-    );
-    assert_eq!(
-        reply,
-        Body::Results {
-            results: vec![stored(0)]
-        }
-    );
-    // Another removal of A by A, with another cut-off, made in A's own state: racing.
-    world.now += 5 * 60_000;
-    let racing = leave(&world.a.clone(), a_fingerprint, a_id, 1);
-    let reply = world.request(
-        B,
-        Body::AppendEntries {
-            sync_id: SYNC_ID,
-            entries: vec![racing],
-            grants: Vec::new(),
-        },
-    );
-    assert_eq!(
-        reply,
-        Body::Results {
-            results: vec![stored(0)]
-        }
-    );
-    // Past the window it is refused.
-    world.now += 6 * 60_000;
-    let late = leave(&world.a.clone(), a_fingerprint, a_id, 2);
-    let reply = world.request(
-        B,
-        Body::AppendEntries {
-            sync_id: SYNC_ID,
-            entries: vec![late],
-            grants: Vec::new(),
-        },
-    );
-    assert_eq!(
-        reply,
-        Body::Results {
-            results: vec![refused(ErrorCode::DeviceRemoved, Value::Null)]
-        }
-    );
 }
 
 #[test]

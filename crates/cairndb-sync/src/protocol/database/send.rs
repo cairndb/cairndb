@@ -108,7 +108,8 @@ impl DatabaseSync {
     /// acknowledged. Until then they wait together, since each batch costs its signature for
     /// good (7.5, "Batching").
     ///
-    /// A removed device seals nothing more; one that needs new keys seals nothing under its id,
+    /// Nothing is sealed under a key that a device about to be removed holds. A removed device
+    /// seals nothing more; one that needs new keys seals nothing under its id,
     /// and one changing its keys seals under the new id once the relay holds the entry that adds
     /// it (7.9).
     pub(super) fn may_seal(&self) -> bool {
@@ -120,6 +121,8 @@ impl DatabaseSync {
             && !self.lifecycle.is_new_keys_needed()
             && !self.lifecycle.is_epoch_refused()
             && !self.own_epoch_unstored()
+            && !self.is_new_epoch_pending()
+            && !self.lifecycle.rotation_outdated
             && self.own_batches_acknowledged()
             && self.keys.current(&self.list).is_some()
     }
@@ -152,7 +155,7 @@ impl DatabaseSync {
             return Ok(());
         }
         // Its own removal waits for what this device wrote (7.7).
-        if self.lifecycle.is_leaving() {
+        if self.is_leaving() {
             self.gatherer.flush();
         }
         let most = usize::try_from(self.transfers.put.bytes()).unwrap_or(usize::MAX);
