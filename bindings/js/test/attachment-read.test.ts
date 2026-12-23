@@ -149,3 +149,86 @@ test("a stream that is read fails when its signal is aborted", async () => {
   await assert.rejects(reader.read(), /enough/);
   assert.equal(asked.at(-1), "attachmentEnd");
 });
+
+/** Fails the test if `read` is not over within a second. */
+async function ends<T>(read: Promise<T>, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`the read never ended: ${what}`)), 1000);
+  });
+  try {
+    return await Promise.race([read, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test("a read whose signal is aborted at any moment ends", async () => {
+  const reason = new Error("enough");
+  // Each count of microtasks is another moment of the read, some of them between the opening and
+  // the first pull.
+  for (const as of ["blob", "stream"] as const) {
+    for (let turns = 0; turns <= 13; turns++) {
+      const what = `${as}, after ${turns}`;
+      const stop = new AbortController();
+      const asked: string[] = [];
+      const database = {
+        downloads: new Downloads(),
+        async request({ op }: { op: string }) {
+          asked.push(op);
+          // Content that never ends, so that only the signal ends the read.
+          return op === "attachmentNext"
+            ? { bytes: new Uint8Array([1]), done: false }
+            : { type: "image/png" };
+        },
+      } as unknown as DatabaseInternals;
+      const read = (async () => {
+        const content = await readAttachment(database, name, { as, signal: stop.signal });
+        if (content instanceof Blob) return;
+        for await (const _ of content);
+      })();
+      read.catch(() => {});
+      for (let n = 0; n < turns; n++) await Promise.resolve();
+      stop.abort(reason);
+      await assert.rejects(ends(read, what), (error) => error === reason, what);
+      assert.equal(asked.filter((op) => op === "attachmentEnd").length, 1, what);
+    }
+  }
+});
+
+test("a signal the app keeps does not keep the listener of a stream let go", async () => {
+  const kept = new AbortController();
+  const listeners = new Set<unknown>();
+  const { signal } = kept;
+  const add = signal.addEventListener.bind(signal);
+  const remove = signal.removeEventListener.bind(signal);
+  signal.addEventListener = (type: string, listener: EventListener) => {
+    listeners.add(listener);
+    add(type, listener);
+  };
+  signal.removeEventListener = (type: string, listener: EventListener) => {
+    listeners.delete(listener);
+    remove(type, listener);
+  };
+  const { database, asked } = failingAt("none");
+  await (async () => {
+    await readAttachment(database, name, { signal });
+  })();
+  assert.equal(listeners.size, 1);
+  const end = Date.now() + 10_000;
+  while (listeners.size > 0 && Date.now() < end) await collect();
+  assert.equal(listeners.size, 0);
+  assert.equal(asked.at(-1)?.op, "attachmentEnd");
+});
+
+test("a stream held only by a listener on its signal ends once both are let go", async () => {
+  const { database, asked } = failingAt("none");
+  await (async () => {
+    const { signal } = new AbortController();
+    const stream = (await readAttachment(database, name, { signal })) as ReadableStream;
+    signal.addEventListener("abort", () => stream.cancel());
+  })();
+  const end = Date.now() + 10_000;
+  while (asked.at(-1)?.op !== "attachmentEnd" && Date.now() < end) await collect();
+  assert.equal(asked.at(-1)?.op, "attachmentEnd");
+});

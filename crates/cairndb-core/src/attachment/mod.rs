@@ -15,6 +15,8 @@ mod content;
 #[cfg(test)]
 mod content_tests;
 #[cfg(feature = "attachments")]
+mod damaged;
+#[cfg(feature = "attachments")]
 mod not_held;
 #[cfg(test)]
 mod not_held_tests;

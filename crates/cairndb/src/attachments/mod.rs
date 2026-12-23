@@ -401,10 +401,9 @@ impl Attachments for Database {
 
     fn attachments(&self, collection: &str, key: &str) -> Result<Vec<Attachment>> {
         core::check_collection(self, collection)?;
-        core::attachments(self, collection, key)?
+        core::all_manifests(self, collection, key)?
             .into_iter()
-            .map(|info| {
-                let manifests = core::manifests(self, collection, key, &info.id)?;
+            .map(|(info, manifests)| {
                 let content = content_state(self, &manifests)?;
                 Ok(Attachment { info, content })
             })
@@ -466,7 +465,7 @@ pub(super) fn not_held(db: &Database, manifest: &AttachmentManifest) -> Result<C
 fn content_state(db: &Database, manifests: &[AttachmentManifest]) -> Result<ContentState> {
     let mut first = None;
     for manifest in manifests {
-        let state = if core::is_tampered(db, manifest) {
+        let state = if core::is_tampered(db, manifest) || core::is_damaged(db, &manifest.address) {
             ContentState::Unavailable(Unavailable::Tampered)
         } else {
             match core::content(db, &manifest.address)? {

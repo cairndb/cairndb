@@ -41,11 +41,13 @@ Two other failures: [`storageFull`](../generated/errors.md#storage-full) or [`st
 
 In [`attachments()`](../attachments.md#list-and-remove-files), a file whose `state` is `unavailable` can also have the reason `tampered`: its content does not match it.
 
-**When it tries again.** With `"all"` or `upTo`, a file the relay does not have is asked for again after a minute, then less and less often, at the least every hour (`attachmentRetryMax`). `syncNow` asks at once, and so does a read. If the relay sent bytes that were not the file's, the device waits an hour, then twice as long each time, and only a read asks sooner, so that a faulty relay does not use up your users' data.
+**When it tries again.** With `"all"` or `upTo`, a file the relay does not have is asked for again after a minute, then less and less often, at the least every hour (`attachmentRetryMax`). `syncNow` asks at once, and so does a read. If the relay sent bytes that were not the file's, the device waits an hour, then twice as long each time, and only a read asks sooner, so that a faulty relay does not use up your users' data. Uploads are limited too: if the relay refuses a file that is right, the device sends it again after a minute, then waits twice as long each time. Opening the database again ends that wait; `syncNow` does not.
 
 ## Show what is still uploading
 
 The [status](../sync/options.md#status) counts the files the relay does not have yet in `pendingAttachments`: how many (`streams`), and their `bytes` once encrypted and padded. Its `notices` tell of a file the relay refused (`attachmentNotUploaded`) or that came damaged (`attachmentNotDownloaded`), each with the `attachments` and a `reason`.
+
+The reason `tampered` in `attachmentNotUploaded` means that the file on this device was damaged, by its disk for example. It is not sent again until your app opens the database again. If the relay has the whole file, the device downloads it and replaces the damaged one, also with `"onDemand"`. If that fails, it tries again by itself, and a read tries at once. If the relay does not have the file, the damaged one stays, and only putting the file again helps. In an [encrypted database](../encryption-at-rest.md), damage on the disk gives the error `storage` instead, and the file is not repaired from the relay yet.
 
 ## Free space on the device
 
@@ -61,7 +63,7 @@ The [status](../sync/options.md#status) counts the files the relay does not have
 | Name | Type | Default | What it does |
 |---|---|---|---|
 | `attachmentDownload` | `"onDemand"`, `"all"` or `{ upTo: bytes }` | `"onDemand"` | Which files are downloaded without a read, as above |
-| `attachmentRetryMax` | number (ms) | 3,600,000 | The longest wait before a file that `attachmentDownload` wants, and the relay does not have, is asked for again. From 1,000 to 24 hours. Lower it if files that are uploaded late must arrive sooner; it costs a request for each missing file each time. After the relay sent wrong bytes, this is the first wait, and each is twice the last |
+| `attachmentRetryMax` | number (ms) | 3,600,000 | The longest wait before a file that `attachmentDownload` wants, and the relay does not have, is asked for again. From 1,000 to 24 hours. Lower it if files that are uploaded late must arrive sooner; it costs a request for each missing file each time. After the relay sent wrong bytes, this is the first wait, and each is twice the last. |
 | `attachmentStore` | `"sync"` or `"none"` | `"sync"` | `"none"` keeps each file on the device that put it. Give the same on every device. Files uploaded before you change it to `"none"` stay on the relay |
 | `transferTimeout` | number (ms) | 300,000 | How long a request for a part of a file, 1 MiB at most, waits for its answer. From 10,000 to 24 hours; raise it for links slower than about 4 KB/s |
 

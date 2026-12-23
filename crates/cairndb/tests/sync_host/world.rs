@@ -37,6 +37,10 @@ pub(crate) struct World {
     /// What every part put of these blobs is answered, and how many were.
     pub(crate) bad_puts: BTreeMap<[u8; 32], BlobAnswer>,
     pub(crate) puts_refused: usize,
+    /// What every `DELETE` is answered, if not by the relay.
+    pub(crate) bad_deletes: Option<BlobAnswer>,
+    /// How many first parts a [`Hostile::AnySize`] relay gave.
+    pub(crate) first_parts: usize,
     /// A device that hears no more once it shows the photo of `k1` while it still joins.
     pub(crate) stop_joining: Option<usize>,
     /// The devices' storage may fail: a host's call that says so is no fault.
@@ -80,6 +84,16 @@ pub(crate) enum Hostile {
     RefuseOneHead,
     /// Every part put is refused with `tooLarge`.
     TooLarge,
+    /// A download's first part comes at whatever size was asked for; any other is refused.
+    AnySize,
+    /// The relay takes every part of an upload but the last, and has none at the next `HEAD`.
+    LosesParts,
+    /// The relay refuses the last part of an upload, and then says at `HEAD` that it holds a blob
+    /// of another size.
+    OtherSizeAfter,
+    /// The relay refuses the parts of an upload with `addressMismatch` and `internal` in turn, and
+    /// has none at `HEAD`.
+    RefusesInTurn,
 }
 
 /// A login or a report a device sent, with the keys it was under.
@@ -123,6 +137,8 @@ impl World {
             bad_blobs: BTreeMap::new(),
             bad_puts: BTreeMap::new(),
             puts_refused: 0,
+            bad_deletes: None,
+            first_parts: 0,
             stop_joining: None,
             storage_fails: false,
             parts_asked: Vec::new(),
@@ -512,7 +528,8 @@ impl World {
                 BlobAnswer::Bytes(bytes)
             }
             Blob::Delete => {
-                if let Some(answer) = self.bad_blobs.get(&address) {
+                let bad = self.bad_deletes.as_ref();
+                if let Some(answer) = bad.or_else(|| self.bad_blobs.get(&address)) {
                     return answer.clone();
                 }
                 match self
@@ -542,6 +559,9 @@ impl World {
             && let Some(answer) = self.bad_blobs.get(&address)
         {
             return answer.clone();
+        }
+        if let Some(answer) = self.invented(&blob) {
+            return answer;
         }
         match blob {
             _ if self.hostile == Hostile::Down => BlobAnswer::Failed,
@@ -634,6 +654,81 @@ impl World {
                 }
             }
             Blob::Put { .. } | Blob::Get { .. } | Blob::Delete => unreachable!("snapshot requests"),
+        }
+    }
+
+    /// The answer of a relay that makes its answers up and never asks its store
+    /// ([`Hostile::AnySize`], [`Hostile::LosesParts`]).
+    fn invented(&mut self, blob: &Blob) -> Option<BlobAnswer> {
+        match (self.hostile, blob) {
+            (
+                Hostile::AnySize,
+                Blob::GetPart {
+                    offset: 0,
+                    length,
+                    size,
+                },
+            ) => {
+                self.first_parts += 1;
+                Some(BlobAnswer::Part {
+                    bytes: vec![0; usize::try_from(*length).unwrap()],
+                    size: *size,
+                    out_of_time: false,
+                })
+            }
+            (Hostile::AnySize, Blob::GetPart { .. }) => {
+                Some(BlobAnswer::Refused(ErrorCode::Internal))
+            }
+            (Hostile::OtherSizeAfter, Blob::Head) => Some(BlobAnswer::Length {
+                stored: 1,
+                size: self.last_put_size + 1,
+            }),
+            (
+                Hostile::OtherSizeAfter,
+                Blob::PutPart {
+                    offset,
+                    size,
+                    bytes,
+                },
+            ) => {
+                self.put_offsets.push(*offset);
+                self.last_put_size = *size;
+                let stored = offset + bytes.len() as u64;
+                Some(if stored == *size {
+                    BlobAnswer::Refused(ErrorCode::Internal)
+                } else {
+                    BlobAnswer::Stored(stored)
+                })
+            }
+            (Hostile::RefusesInTurn, Blob::PutPart { offset, .. }) => {
+                self.put_offsets.push(*offset);
+                let odd = self.put_offsets.len() % 2 == 1;
+                Some(BlobAnswer::Refused(if odd {
+                    ErrorCode::AddressMismatch
+                } else {
+                    ErrorCode::Internal
+                }))
+            }
+            (Hostile::LosesParts | Hostile::RefusesInTurn, Blob::Head) => {
+                Some(BlobAnswer::Refused(ErrorCode::BlobNotFound))
+            }
+            (
+                Hostile::LosesParts,
+                Blob::PutPart {
+                    offset,
+                    size,
+                    bytes,
+                },
+            ) => {
+                self.put_offsets.push(*offset);
+                let stored = offset + bytes.len() as u64;
+                Some(if stored == *size {
+                    BlobAnswer::Failed
+                } else {
+                    BlobAnswer::Stored(stored)
+                })
+            }
+            _ => None,
         }
     }
 

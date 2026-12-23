@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use cairndb_core::attachments::{self as core, MAX_PART_BYTES};
-use cairndb_core::{Database, Result};
+use cairndb_core::{Database, ErrorKind, Result};
 use cairndb_sync::device_list::Fingerprint;
 use cairndb_sync::protocol::{AttachmentRef, ErrorCode, Notice, PendingAttachments, Status};
 
@@ -450,7 +450,7 @@ impl SyncHost {
             } => {
                 let upload = (address, length, replaced, requests);
                 let taken = self.uploaded(db, upload, step, answer, now);
-                if taken.is_err() {
+                if taken.is_err() && !self.transfers.retries.waits(&address) {
                     // The storage failed: not asked again at once, only to fail again.
                     self.upload_waits(address, Held::Alone, now);
                 }
@@ -472,6 +472,14 @@ impl SyncHost {
     ) -> Result<()> {
         let part_sent = matches!(step, Step::Put(_));
         let stored = match (step, answer) {
+            // The relay was too busy to delete it before: nothing is sent until it did.
+            (Step::Head, BlobAnswer::Length { stored, size })
+                if (stored, size) != (length, length)
+                    && self.transfers.retries.owes_deletion(&address) =>
+            {
+                self.upload_request(address, length, true, requests, Blob::Delete, now);
+                return Ok(());
+            }
             (Step::Head, BlobAnswer::Length { stored, size }) if size == length => {
                 if stored > length {
                     // Not a blob any relay holds: tried again later.
@@ -480,60 +488,62 @@ impl SyncHost {
                 }
                 stored
             }
-            // Another device started the blob with other bytes: deleted once, then sent
-            // again.
+            // Another device started the blob with other bytes, or the bytes here are damaged. In
+            // the first case it is deleted once, then sent again.
             (Step::Head, BlobAnswer::Length { .. })
             | (
                 Step::Put(_),
                 BlobAnswer::Refused(ErrorCode::Malformed | ErrorCode::AddressMismatch),
             ) => {
-                if replaced {
-                    self.not_uploaded(db, &address, ErrorCode::AddressMismatch, now)?;
-                    return Ok(());
+                if part_sent && !stored_fits(db, &address) {
+                    return self.upload_is_damaged(db, address);
+                }
+                if replaced || !self.transfers.retries.may_start_again(address) {
+                    return self.relay_is_wrong(db, address, ErrorCode::AddressMismatch, now);
                 }
                 self.upload_request(address, length, true, requests, Blob::Delete, now);
                 return Ok(());
             }
             (Step::Head | Step::Delete, BlobAnswer::Refused(ErrorCode::BlobNotFound))
-            | (Step::Delete, BlobAnswer::Done) => 0,
+            | (Step::Delete, BlobAnswer::Done) => {
+                self.transfers.retries.holds_nothing(&address);
+                0
+            }
             (Step::Put(from), BlobAnswer::Stored(stored)) if stored > from && stored <= length => {
                 stored
             }
             (Step::Put(_), BlobAnswer::Refused(code @ ErrorCode::TooLarge)) => {
                 self.transfers.schedule.failed(Candidate::Upload);
                 self.transfers.retries.too_large(address);
-                let attachments = shown(db, &address)?;
-                self.transfers.notice(Notice::AttachmentNotUploaded {
-                    attachments,
-                    reason: code.name(),
-                });
-                return Ok(());
+                return self.not_uploaded(db, &address, code.name());
             }
-            (Step::Put(_), BlobAnswer::Refused(code @ ErrorCode::QuotaExceeded))
-            | (Step::Delete, BlobAnswer::Refused(code)) => {
-                self.not_uploaded(db, &address, code, now)?;
-                return Ok(());
+            (Step::Put(_), BlobAnswer::Refused(code @ ErrorCode::QuotaExceeded)) => {
+                return self.quota_exceeded(db, address, code, now);
+            }
+            (Step::Delete, BlobAnswer::Refused(code)) if !downloading::of_the_relay(code) => {
+                return self.relay_is_wrong(db, address, code, now);
             }
             (Step::Delete, BlobAnswer::Marked) => {
-                self.not_uploaded(db, &address, ErrorCode::Conflict, now)?;
-                return Ok(());
+                return self.relay_is_wrong(db, address, ErrorCode::Conflict, now);
             }
             (_, answer) => {
-                let held = match answer {
-                    BlobAnswer::Failed => Held::All,
-                    BlobAnswer::Refused(code) if downloading::of_the_relay(code) => Held::All,
-                    _ => Held::Refused,
-                };
-                self.upload_waits(address, held, now);
+                self.upload_waits(address, held_by(&answer), now);
                 return Ok(());
             }
         };
+        if !part_sent && self.transfers.retries.lost(&address, stored) {
+            // Sending the bytes again as fast as the relay loses them would never end.
+            self.upload_waits_longer(address, now);
+            return Ok(());
+        }
+        if part_sent {
+            self.transfers.retries.took(address, stored);
+        }
         if part_sent || stored == length {
             self.transfers.retries.gained();
         }
         if stored == length {
-            self.transfers.retries.over(&address);
-            return core::uploaded(db, &address);
+            return self.relay_holds(db, (address, length), part_sent);
         }
         // A relay that stores a few bytes at a time is left for later.
         let requests = requests + 1;
@@ -570,6 +580,27 @@ impl SyncHost {
         Ok(())
     }
 
+    /// The relay says it holds the upload `stream` whole; `sent` if this device just sent its end.
+    fn relay_holds(&mut self, db: &Database, stream: Stream, sent: bool) -> Result<()> {
+        let (address, _) = stream;
+        // A storage that cannot say is not taken to hold it: the relay's copy may be the only one.
+        let fits = sent
+            || match core::check_stored(db, &address) {
+                // It left use meanwhile.
+                Err(e) if e.kind() == ErrorKind::NotFound => true,
+                checked => checked?,
+            };
+        if fits {
+            self.transfers.retries.over(&address);
+            return core::uploaded(db, &address);
+        }
+        // This device's bytes are damaged: good ones are fetched, and these stay until they came.
+        self.transfers.schedule.failed(Candidate::Upload);
+        self.transfers.retries.damaged(address);
+        self.transfers.schedule.option_wants(stream);
+        Ok(())
+    }
+
     /// An upload that failed or was refused is tried again after `retryLater`, behind every
     /// other; `held` says whether the others wait as long.
     fn upload_waits(&mut self, address: [u8; 32], held: Held, now: u64) {
@@ -590,26 +621,64 @@ impl SyncHost {
         }
     }
 
-    /// An upload the relay refused: the content is kept, the app hears of it, and it is tried
-    /// again after `retryLater`; past the quota, every upload waits.
+    /// The relay refused content past the quota: it is kept, the app hears of it, and every
+    /// upload waits `retryLater`.
+    fn quota_exceeded(
+        &mut self,
+        db: &Database,
+        address: [u8; 32],
+        code: ErrorCode,
+        now: u64,
+    ) -> Result<()> {
+        self.not_uploaded(db, &address, code.name())?;
+        self.upload_waits(address, Held::All, now);
+        Ok(())
+    }
+
+    /// The relay refused content that is right, sent whole, or keeps other bytes at its address:
+    /// the content is kept, the app hears of it, and it is tried again later, and later each time.
+    fn relay_is_wrong(
+        &mut self,
+        db: &Database,
+        address: [u8; 32],
+        code: ErrorCode,
+        now: u64,
+    ) -> Result<()> {
+        self.upload_waits_longer(address, now);
+        self.not_uploaded(db, &address, code.name())
+    }
+
+    /// The upload at `address` waits `retryLater`, then twice as long each time, with no
+    /// longest. Neither the app asking for an exchange nor sync that starts again ends the wait:
+    /// each try may cost the traffic of the whole content.
+    fn upload_waits_longer(&mut self, address: [u8; 32], now: u64) {
+        let times = self.transfers.retries.wrong(address);
+        self.upload_waits(address, Held::Refused, now);
+        let wait = downloading::doubled(self.options.retry_later, times);
+        let at = now.saturating_add(wait);
+        self.transfers.retries.keep_waiting(address, at);
+    }
+
+    /// The bytes this device holds are not the content they were: they are not sent again while
+    /// the database is open. They stay, and the app hears of it.
+    fn upload_is_damaged(&mut self, db: &Database, address: [u8; 32]) -> Result<()> {
+        self.transfers.schedule.failed(Candidate::Upload);
+        self.transfers.retries.damaged(address);
+        self.not_uploaded(db, &address, "tampered")
+    }
+
+    /// Tells the app of the attachments whose content at `address` was not uploaded.
     fn not_uploaded(
         &mut self,
         db: &Database,
         address: &[u8; 32],
-        reason: ErrorCode,
-        now: u64,
+        reason: &'static str,
     ) -> Result<()> {
         let attachments = shown(db, address)?;
         self.transfers.notice(Notice::AttachmentNotUploaded {
             attachments,
-            reason: reason.name(),
+            reason,
         });
-        let held = if reason == ErrorCode::QuotaExceeded {
-            Held::All
-        } else {
-            Held::Refused
-        };
-        self.upload_waits(*address, held, now);
         Ok(())
     }
 
@@ -659,6 +728,21 @@ impl SyncHost {
             blob,
         });
     }
+}
+
+/// Which uploads wait after `answer`, which says nothing about the bytes of the one it is for.
+fn held_by(answer: &BlobAnswer) -> Held {
+    match answer {
+        BlobAnswer::Failed => Held::All,
+        BlobAnswer::Refused(code) if downloading::of_the_relay(*code) => Held::All,
+        _ => Held::Refused,
+    }
+}
+
+/// Whether the bytes this device holds of an upload the relay refused are what its address says.
+/// When the storage cannot say, the relay is taken to be wrong, whose wait ends.
+fn stored_fits(db: &Database, address: &[u8; 32]) -> bool {
+    core::check_stored(db, address).unwrap_or(true)
 }
 
 /// The attachments records show with the content at `address`.

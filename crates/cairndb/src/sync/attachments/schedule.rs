@@ -72,16 +72,26 @@ struct Download {
     /// How often in a row the relay did not have it, or gave a few bytes at a time, since a read
     /// last asked for it or every wait was ended: the wait after each is longer than the last.
     misses: u32,
-    /// How often bytes that came were thrown away since it was first wanted, by downloads no
-    /// read asked for, and the first by one that a read did. Nothing but its end resets this:
-    /// each time costs the traffic of the download again.
-    discards: u32,
+}
+
+/// What came of the streams at one address and was thrown away. It is kept by address, not by
+/// stream: attachments that name one address with many lengths make no more downloads than one.
+#[derive(Clone, Copy, Debug, Default)]
+struct Discards {
+    /// How often, since a stream at the address was first wanted, by downloads no read asked for,
+    /// and the first by one that a read did. Nothing resets this while one is wanted: each time
+    /// costs the traffic of the download again.
+    times: u32,
+    /// No stream at the address is asked for before this time unless a read asks.
+    until: u64,
 }
 
 /// The transfers to make, and which is next.
 #[derive(Clone, Debug)]
 pub(super) struct Schedule {
     streams: BTreeMap<Stream, Download>,
+    /// The addresses of streams wanted of which bytes that came were thrown away.
+    discards: BTreeMap<[u8; 32], Discards>,
     /// The ready streams a read waits for, and those only the option wants, by turn.
     reads: BTreeMap<u64, Stream>,
     others: BTreeMap<u64, Stream>,
@@ -111,6 +121,7 @@ impl Default for Schedule {
     fn default() -> Self {
         Self {
             streams: BTreeMap::new(),
+            discards: BTreeMap::new(),
             reads: BTreeMap::new(),
             others: BTreeMap::new(),
             waits: BTreeSet::new(),
@@ -178,21 +189,28 @@ impl Schedule {
         self.streams.insert(stream, download);
     }
 
-    /// Adds `stream` at the back if it is not there.
+    /// Adds `stream` at the back if it is not there. It waits as the others at its address do
+    /// after bytes were thrown away.
     fn add(&mut self, stream: Stream) {
         if !self.streams.contains_key(&stream) {
             let turn = self.new_turn();
+            let place = self
+                .discards
+                .get(&stream.0)
+                .map_or(Place::Ready, |discards| Place::Waits {
+                    until: discards.until,
+                    kept: true,
+                });
             self.put(
                 stream,
                 Download {
-                    place: Place::Ready,
+                    place,
                     turn,
                     read: false,
                     option: false,
                     tried: false,
                     parts: 0,
                     misses: 0,
-                    discards: 0,
                 },
             );
         }
@@ -334,22 +352,54 @@ impl Schedule {
     /// Only a download that no read asked for makes that more, so that the wait stays in
     /// proportion to how long the relay has been wrong, however often an app reads the file.
     pub(super) fn discarded(&mut self, stream: Stream) -> u32 {
-        self.change(stream, |download| {
-            if !download.read || download.discards == 0 {
-                download.discards = download.discards.saturating_add(1);
-            }
-            download.discards - 1
-        })
-        .unwrap_or(0)
+        let read = self.read_waits(stream);
+        let discards = self.discards.entry(stream.0).or_default();
+        if !read || discards.times == 0 {
+            discards.times = discards.times.saturating_add(1);
+        }
+        discards.times - 1
     }
 
-    /// Only a read ends the wait of `stream` before its time, not [`try_again`](Self::try_again).
-    pub(super) fn keep_waiting(&mut self, stream: Stream) {
-        self.change(stream, |download| {
-            if let Place::Waits { kept, .. } = &mut download.place {
-                *kept = true;
-            }
-        });
+    /// After bytes of a stream at `address` were thrown away and its download ended: every stream
+    /// there waits until `at`, but one that a read waits for or whose request is out. Only a read
+    /// ends that wait before its time, not [`try_again`](Self::try_again).
+    pub(super) fn keep_waiting(&mut self, address: [u8; 32], at: u64) {
+        let there: Vec<Stream> = self.at_address(address).collect();
+        if there.is_empty() {
+            // None is wanted any more: the count ends with them.
+            self.discards.remove(&address);
+            return;
+        }
+        if let Some(discards) = self.discards.get_mut(&address) {
+            discards.until = at;
+        }
+        for stream in there {
+            self.change(stream, |download| {
+                if !download.read && download.place != Place::Out {
+                    download.place = Place::Waits {
+                        until: at,
+                        kept: true,
+                    };
+                }
+            });
+        }
+    }
+
+    /// The streams at `address`, of every length.
+    fn at_address(&self, address: [u8; 32]) -> impl Iterator<Item = Stream> + '_ {
+        self.streams
+            .range((address, 0)..=(address, u64::MAX))
+            .map(|(stream, _)| *stream)
+    }
+
+    /// `stream` is wanted no more: with the last one at its address, the count of what was thrown
+    /// away there ends.
+    fn end(&mut self, stream: Stream) -> Option<Download> {
+        let ended = self.take(stream);
+        if self.at_address(stream.0).next().is_none() {
+            self.discards.remove(&stream.0);
+        }
+        ended
     }
 
     /// The relay does not have `stream`, or gives a few bytes at a time: how often in a row it
@@ -402,12 +452,14 @@ impl Schedule {
     /// This device holds `stream` whole.
     pub(super) fn done(&mut self, stream: Stream) {
         self.refusals.clear();
-        self.take(stream);
+        self.end(stream);
+        // The relay gave what the address says.
+        self.discards.remove(&stream.0);
     }
 
     /// Nothing can be downloaded of `stream`: no record shows it, say.
     pub(super) fn gone(&mut self, stream: Stream) {
-        if self.take(stream).is_some_and(|d| d.place == Place::Out) {
+        if self.end(stream).is_some_and(|d| d.place == Place::Out) {
             self.gained_nothing();
         }
     }
@@ -454,6 +506,7 @@ impl Schedule {
         self.others.clear();
         self.waits.clear();
         self.untried = 0;
+        self.discards.clear();
         std::mem::take(&mut self.streams).into_keys().collect()
     }
 
@@ -667,6 +720,36 @@ mod tests {
         assert_eq!(miss(&mut schedule), 0);
     }
 
+    /// What was thrown away counts by address: every length waits, a new one too, but not one a
+    /// read waits for; and the count ends with the last of them.
+    #[test]
+    fn a_discard_counts_for_every_length_at_its_address() {
+        let mut schedule = Schedule::default();
+        let [first, second, third] = [100, 200, 300].map(|length| (stream(1).0, length));
+        schedule.option_wants(first);
+        schedule.option_wants(second);
+        for (stream, times, at) in [(first, 0, 60), (second, 1, 120)] {
+            schedule.time(at - 60);
+            schedule.read_asks(stream);
+            schedule.sent(Candidate::Download(stream));
+            schedule.end_for_read(stream, at);
+            assert_eq!(schedule.discarded(stream), times);
+            schedule.keep_waiting(stream.0, at);
+            schedule.try_again();
+            assert_eq!((schedule.next(NONE), schedule.wakes_at()), (None, Some(at)));
+        }
+        schedule.option_wants(third);
+        assert_eq!(schedule.next(NONE), None);
+        schedule.read_asks(third);
+        assert_eq!(schedule.next(NONE), Some(Candidate::Download(third)));
+        for stream in [first, second, third] {
+            schedule.gone(stream);
+        }
+        schedule.option_wants(first);
+        assert_eq!(schedule.next(NONE), Some(Candidate::Download(first)));
+        assert_eq!(schedule.discarded(first), 0);
+    }
+
     /// The wait after a discard goes on when every other ends; only a read ends it.
     #[test]
     fn only_a_read_ends_the_wait_after_a_discard() {
@@ -677,7 +760,7 @@ mod tests {
         }
         assert_eq!(schedule.discarded(stream(1)), 0);
         schedule.end_for_read(stream(1), 60);
-        schedule.keep_waiting(stream(1));
+        schedule.keep_waiting(stream(1).0, 60);
         schedule.end_for_read(stream(2), 60);
         schedule.try_again();
         assert_eq!(schedule.next(NONE), Some(Candidate::Download(stream(2))));

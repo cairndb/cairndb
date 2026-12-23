@@ -15,14 +15,32 @@ enum Wait {
     Over,
     /// This time.
     Until(u64),
+    /// The same, which nothing ends sooner: the relay was wrong about content that is right, and
+    /// each try may cost the traffic of all of it.
+    Kept(u64),
     /// Sync to start again, or the app to ask for an exchange: it is too large for the relay.
     Asked,
+    /// The database to open again: what the device holds is damaged.
+    Damaged,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Retry {
     wait: Wait,
     turn: u64,
+}
+
+/// What the relay said of an upload that is not over.
+#[derive(Clone, Copy, Debug, Default)]
+struct Said {
+    /// How many bytes it last said it stored after a part.
+    taken: u64,
+    /// How often it was wrong.
+    wrong: u32,
+    /// The content was sent again from its start after a deletion, and no longer wait came since.
+    sent_again: bool,
+    /// The deletion before it is sent again was asked for, and not answered as done.
+    owes_deletion: bool,
 }
 
 /// The uploads that failed since they were last whole at the relay.
@@ -32,9 +50,81 @@ pub(super) struct Retries {
     last_turn: u64,
     /// The uploads refused in a row, each once: one that keeps being refused holds no other.
     refusals: BTreeSet<[u8; 32]>,
+    said: BTreeMap<[u8; 32], Said>,
 }
 
 impl Retries {
+    /// The relay stored the upload at `address` up to `stored`.
+    pub(super) fn took(&mut self, address: [u8; 32], stored: u64) {
+        self.said.entry(address).or_default().taken = stored;
+    }
+
+    /// Whether the relay, which now says it holds `stored` bytes of the upload at `address`, had
+    /// taken more.
+    pub(super) fn lost(&self, address: &[u8; 32], stored: u64) -> bool {
+        self.said
+            .get(address)
+            .is_some_and(|said| said.taken > stored)
+    }
+
+    /// This device is to delete what the relay holds of the upload at `address`, and to send all
+    /// of it again. Returns whether it may: once, and once more after each longer wait
+    /// ([`wrong`](Self::wrong)), whatever came in between, as each costs the whole content.
+    #[must_use]
+    pub(super) fn may_start_again(&mut self, address: [u8; 32]) -> bool {
+        let said = self.said.entry(address).or_default();
+        if said.sent_again {
+            return false;
+        }
+        said.sent_again = true;
+        said.owes_deletion = true;
+        said.taken = 0;
+        true
+    }
+
+    /// Whether a deletion of what the relay holds of the upload at `address` did not get through.
+    pub(super) fn owes_deletion(&self, address: &[u8; 32]) -> bool {
+        self.said
+            .get(address)
+            .is_some_and(|said| said.owes_deletion)
+    }
+
+    /// The relay holds nothing of the upload at `address`.
+    pub(super) fn holds_nothing(&mut self, address: &[u8; 32]) {
+        if let Some(said) = self.said.get_mut(address) {
+            said.owes_deletion = false;
+        }
+    }
+
+    /// The relay was wrong about the upload at `address`, whose content is right, or lost bytes
+    /// it had taken: how often it was before.
+    pub(super) fn wrong(&mut self, address: [u8; 32]) -> u32 {
+        let said = self.said.entry(address).or_default();
+        let before = said.wrong;
+        *said = Said {
+            wrong: before.saturating_add(1),
+            ..Said::default()
+        };
+        before
+    }
+
+    /// The upload at `address` waits until `at`, whatever the app asks for.
+    pub(super) fn keep_waiting(&mut self, address: [u8; 32], at: u64) {
+        self.add(address, Wait::Kept(at));
+    }
+
+    /// Whether the upload at `address` failed and waits.
+    pub(super) fn waits(&self, address: &[u8; 32]) -> bool {
+        self.failed
+            .get(address)
+            .is_some_and(|retry| retry.wait != Wait::Over)
+    }
+
+    /// What the device holds of the upload at `address` is not its content.
+    pub(super) fn damaged(&mut self, address: [u8; 32]) {
+        self.add(address, Wait::Damaged);
+    }
+
     /// The upload at `address` failed: it goes behind every other, and waits until `at`.
     pub(super) fn failed(&mut self, address: [u8; 32], at: Option<u64>) {
         self.add(address, at.map_or(Wait::Over, Wait::Until));
@@ -70,6 +160,7 @@ impl Retries {
     /// The upload at `address` is over.
     pub(super) fn over(&mut self, address: &[u8; 32]) {
         self.failed.remove(address);
+        self.said.remove(address);
     }
 
     pub(super) fn len(&self) -> usize {
@@ -99,22 +190,26 @@ impl Retries {
     pub(super) fn keep(&mut self, uploads: &[Upload]) {
         let kept: BTreeSet<&[u8; 32]> = uploads.iter().map(|(address, _)| address).collect();
         self.failed.retain(|address, _| kept.contains(address));
+        self.said.retain(|address, _| kept.contains(address));
     }
 
     /// The waits over by `now` end.
     pub(super) fn time(&mut self, now: u64) {
         for retry in self.failed.values_mut() {
-            if matches!(retry.wait, Wait::Until(at) if at <= now) {
+            if matches!(retry.wait, Wait::Until(at) | Wait::Kept(at) if at <= now) {
                 retry.wait = Wait::Over;
             }
         }
     }
 
-    /// Every wait ends now. Each keeps its turn.
+    /// Every wait ends now but those of content that is damaged, or that the relay was wrong
+    /// about. Each keeps its turn.
     pub(super) fn try_again(&mut self) {
         self.refusals.clear();
         for retry in self.failed.values_mut() {
-            retry.wait = Wait::Over;
+            if matches!(retry.wait, Wait::Until(_) | Wait::Asked) {
+                retry.wait = Wait::Over;
+            }
         }
     }
 
@@ -123,8 +218,8 @@ impl Retries {
         self.failed
             .values()
             .filter_map(|retry| match retry.wait {
-                Wait::Until(at) => Some(at),
-                Wait::Over | Wait::Asked => None,
+                Wait::Until(at) | Wait::Kept(at) => Some(at),
+                Wait::Over | Wait::Asked | Wait::Damaged => None,
             })
             .min()
     }
@@ -162,5 +257,30 @@ mod tests {
         assert_eq!(retries.next(&uploads[2..]), Some(uploads[2]));
         retries.over(&uploads[2].0);
         assert_eq!(retries.len(), 1);
+    }
+
+    /// The app asking for an exchange ends neither the wait after the relay was wrong nor that of
+    /// damaged content, and time ends only the first. The count ends with the upload.
+    #[test]
+    fn asking_does_not_end_the_wait_after_the_relay_was_wrong() {
+        let uploads = [([1; 32], 10), ([2; 32], 10)];
+        let mut retries = Retries::default();
+        retries.took(uploads[0].0, 7);
+        assert!(!retries.lost(&uploads[0].0, 7));
+        assert!(retries.lost(&uploads[0].0, 6));
+        assert_eq!(retries.wrong(uploads[0].0), 0);
+        assert!(!retries.lost(&uploads[0].0, 0), "told once");
+        retries.keep_waiting(uploads[0].0, 60);
+        retries.damaged(uploads[1].0);
+        retries.try_again();
+        assert_eq!(retries.next(&uploads), None);
+        assert_eq!(retries.wakes_at(), Some(60));
+        retries.time(60);
+        assert_eq!(retries.next(&uploads), Some(uploads[0]));
+        assert_eq!(retries.wrong(uploads[0].0), 1);
+        retries.over(&uploads[0].0);
+        assert_eq!(retries.wrong(uploads[0].0), 0);
+        retries.time(u64::MAX);
+        assert_eq!(retries.next(&uploads[1..]), None);
     }
 }

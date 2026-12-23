@@ -112,7 +112,8 @@ impl AttachmentChunks {
         let mut missing = None;
         let mut not_held = Vec::new();
         for manifest in manifests {
-            if core::is_tampered(db, &manifest) {
+            let damaged = core::is_damaged(db, &manifest.address);
+            if core::is_tampered(db, &manifest) && !damaged {
                 found_tampered = true;
                 continue;
             }
@@ -132,6 +133,12 @@ impl AttachmentChunks {
                 continue;
             }
             if !held.whole() {
+                not_held.push(manifest);
+                continue;
+            }
+            if damaged {
+                // Good bytes may be had: it is asked for as content not held is.
+                found_tampered = true;
                 not_held.push(manifest);
                 continue;
             }
@@ -179,26 +186,41 @@ impl AttachmentChunks {
             }
             return Err(coming(db));
         }
+        let store_lacks = matches!(
+            wanted,
+            Some((_, ContentState::Unavailable(Unavailable::NotFound)))
+        );
         if found_tampered {
+            if store_lacks {
+                not_held.retain(|m| core::is_damaged(db, &m.address));
+                if Self::ask_again(db, &not_held, read_try) {
+                    return Err(coming(db));
+                }
+            }
             return Err(tampered());
         }
         if let Some(error) = missing {
             return Err(error);
         }
-        if let Some((_, ContentState::Unavailable(Unavailable::NotFound))) = wanted {
-            // Each is asked for again: a device that put one may have uploaded it since.
-            if read_try != ReadTry::Again {
-                for manifest in &not_held {
-                    core::want_download(db, manifest);
-                }
-            }
-            let waits = read_try != ReadTry::Only;
-            if waits && not_held.iter().any(|m| core::is_asked(db, m)) {
-                return Err(coming(db));
-            }
-            return Err(unavailable("notFound"));
+        if store_lacks {
+            return Err(if Self::ask_again(db, &not_held, read_try) {
+                coming(db)
+            } else {
+                unavailable("notFound")
+            });
         }
         Err(unavailable("noStore"))
+    }
+
+    /// Asks again for each of `lacking`, which the remote store did not have: a device that put one
+    /// may have uploaded it since. Returns whether the read waits for one.
+    fn ask_again(db: &Database, lacking: &[AttachmentManifest], read_try: ReadTry) -> bool {
+        if read_try != ReadTry::Again {
+            for manifest in lacking {
+                core::want_download(db, manifest);
+            }
+        }
+        read_try != ReadTry::Only && lacking.iter().any(|m| core::is_asked(db, m))
     }
 
     /// Reads the stream's header and checks it against `manifest`: the opener, and the bytes

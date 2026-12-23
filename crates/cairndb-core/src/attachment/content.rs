@@ -54,6 +54,18 @@ pub enum Downloaded {
     Mismatch,
 }
 
+pub(super) const NOT_NEXT: &str =
+    "downloaded bytes that do not follow the bytes held, or go past the stream's length";
+
+/// What is wrong with the parts of a stream.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Unfit {
+    /// They are not parts this device wrote.
+    Parts(&'static str),
+    /// Their SHA-256 is not the address.
+    Bytes,
+}
+
 /// Whether a row of `cairn_attachments` names `address`: one lookup in the rows' address
 /// index.
 pub(super) fn in_use(db: &Database, address: &[u8; 32]) -> Result<bool> {
@@ -166,7 +178,7 @@ impl Database {
     }
 
     /// The device store's row of a stream being prepared or held, by number.
-    fn content_row(&self, content: i64) -> Result<(Option<Vec<u8>>, u64, u64)> {
+    pub(super) fn content_row(&self, content: i64) -> Result<(Option<Vec<u8>>, u64, u64)> {
         let row: Option<(Option<Vec<u8>>, i64, i64)> = self
             .conn
             .prepare_cached(
@@ -431,6 +443,42 @@ impl Database {
         Ok(0)
     }
 
+    /// Whether the parts of `content`, read back one at a time, are the `length` bytes whose
+    /// SHA-256 is `address`; the inner error says what is wrong with them.
+    pub(super) fn parts_fit(
+        &self,
+        content: i64,
+        length: u64,
+        address: &[u8; 32],
+    ) -> Result<std::result::Result<(), Unfit>> {
+        use sha2::{Digest, Sha256};
+        let mut statement = self.conn.prepare_cached(
+            "SELECT offset, CASE WHEN length(bytes) BETWEEN 1 AND ?2 THEN bytes END
+             FROM cairn_content_parts WHERE content = ?1 ORDER BY offset",
+        )?;
+        let mut rows = statement.query(params![content, to_i64(MAX_PART_BYTES as u64)?])?;
+        let mut hasher = Sha256::new();
+        let mut next = 0;
+        while let Some(r) = rows.next()? {
+            let start: i64 = r.get(0)?;
+            // A part of another size is not loaded: it is not one this device wrote.
+            let Ok(part) = r.get_ref(1)?.as_blob() else {
+                return Ok(Err(Unfit::Parts(
+                    "a part that is not bytes of an allowed size",
+                )));
+            };
+            if to_u64(start)? != next {
+                return Ok(Err(Unfit::Parts("parts with a gap or an overlap")));
+            }
+            hasher.update(part);
+            next += part.len() as u64;
+        }
+        if next != length || <[u8; 32]>::from(hasher.finalize()) != *address {
+            return Ok(Err(Unfit::Bytes));
+        }
+        Ok(Ok(()))
+    }
+
     fn insert_download(&self, address: &[u8; 32], length: u64) -> Result<()> {
         self.conn
             .prepare_cached(
@@ -455,7 +503,6 @@ impl Database {
         offset: u64,
         bytes: &[u8],
     ) -> Result<Downloaded> {
-        use sha2::{Digest, Sha256};
         if bytes.is_empty() || bytes.len() > MAX_PART_BYTES {
             return err(ErrorKind::InvalidValue, "a part is 1 byte to 1 MiB");
         }
@@ -488,10 +535,7 @@ impl Database {
             || stored == length
             || end.is_none_or(|end| end > length)
         {
-            return err(
-                ErrorKind::InvalidValue,
-                "downloaded bytes that do not follow the bytes held, or go past the stream's length",
-            );
+            return err(ErrorKind::InvalidValue, NOT_NEXT);
         }
         let end = end.unwrap_or(length);
         self.conn
@@ -506,29 +550,11 @@ impl Database {
             tx.commit()?;
             return Ok(Downloaded::More(end));
         }
-        let mut hasher = Sha256::new();
-        let mut next = 0;
-        {
-            let mut statement = self.conn.prepare_cached(
-                "SELECT offset, CASE WHEN length(bytes) BETWEEN 1 AND ?2 THEN bytes END
-                 FROM cairn_content_parts WHERE content = ?1 ORDER BY offset",
-            )?;
-            let mut rows = statement.query(params![content, to_i64(MAX_PART_BYTES as u64)?])?;
-            while let Some(r) = rows.next()? {
-                let start: i64 = r.get(0)?;
-                // A part of another size is not loaded: it is not one this device wrote.
-                let part = r
-                    .get_ref(1)?
-                    .as_blob()
-                    .map_err(|_| corrupt("a part that is not bytes of an allowed size"))?;
-                if to_u64(start)? != next {
-                    return Err(corrupt("parts with a gap or an overlap"));
-                }
-                hasher.update(part);
-                next += part.len() as u64;
-            }
+        let fits = self.parts_fit(content, length, address)?;
+        if let Err(Unfit::Parts(what)) = fits {
+            return Err(corrupt(what));
         }
-        if next != length || <[u8; 32]>::from(hasher.finalize()) != *address {
+        if fits.is_err() {
             self.conn
                 .prepare_cached("DELETE FROM cairn_content_parts WHERE content = ?1")?
                 .execute([content])?;

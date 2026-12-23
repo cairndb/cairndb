@@ -27,6 +27,10 @@ pub(crate) struct Transfers {
     /// The addresses of attachments a read found tampered since the database opened, each
     /// once, not yet taken by sync to tell the app.
     pub tampered: Vec<[u8; 32]>,
+    /// The content this device holds whole whose bytes are not what its address says
+    /// ([`Database::content_check`](crate::Database)), and the row its good bytes are downloaded
+    /// into, once that began: the bytes held stay until those are whole.
+    pub damaged: BTreeMap<[u8; 32], Option<i64>>,
     /// Whether a write named content the device does not hold since sync last asked.
     pub named: bool,
 }

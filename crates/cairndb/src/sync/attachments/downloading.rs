@@ -64,7 +64,9 @@ impl SyncHost {
     /// always heard before it leaves.
     fn end_download(&mut self, db: &Database, stream: Stream, ended: &Ended<'_>, now: u64) {
         let (address, length) = stream;
-        let later = self.later(now);
+        // Good bytes for damaged content are wanted until they came, whatever the option says.
+        let repairs =
+            core::is_damaged(db, &address) && self.transfers.schedule.option_wanted(stream);
         match ended {
             Ended::Held => {
                 core::mark_missing(db, &address, length, false);
@@ -78,11 +80,11 @@ impl SyncHost {
                 core::mark_missing(db, &address, length, true);
                 if *discarded {
                     let at = self.after_a_discard(stream, now);
-                    self.end_for_read(stream, at);
-                    self.transfers.schedule.keep_waiting(stream);
+                    self.end_for_read(stream, at, repairs);
+                    self.transfers.schedule.keep_waiting(address, at);
                 } else {
                     let at = self.after_a_miss(stream, now);
-                    self.end_for_read(stream, at);
+                    self.end_for_read(stream, at, repairs);
                 }
             }
             Ended::Failed(error) => {
@@ -91,9 +93,15 @@ impl SyncHost {
                 // store may be larger than what the option wants: an app that reads it again
                 // and again does not stop the option.
                 if !self.transfers.schedule.read_waits(stream) {
+                    let later = self.later(now);
                     self.transfers.schedule.pause_option(later);
                 }
-                self.end_for_read(stream, later);
+                let at = if repairs {
+                    self.after_a_miss(stream, now)
+                } else {
+                    self.later(now)
+                };
+                self.end_for_read(stream, at, repairs);
             }
         }
     }
@@ -112,7 +120,7 @@ impl SyncHost {
 
     /// When the option asks again for `stream`, of which bytes that came were thrown away:
     /// after `attachmentRetryMax`, then after twice as long each time it did so by itself, with
-    /// no longest. Each time may cost the traffic of the whole stream, up to 4 GiB, so a request
+    /// no longest; bytes of a stream of another length at its address count too. Each time may cost the traffic of the whole stream, up to 4 GiB, so a request
     /// an hour for ever would be too many.
     fn after_a_discard(&mut self, stream: Stream, now: u64) -> u64 {
         let times = self.transfers.schedule.discarded(stream);
@@ -126,9 +134,10 @@ impl SyncHost {
     }
 
     /// A download ended with nothing downloaded. With the option on, it waits until `at`, and a
-    /// look finds out before then whether the option wants it, if none did yet.
-    fn end_for_read(&mut self, stream: Stream, at: u64) {
-        if self.options.attachment_download == AttachmentDownload::OnDemand {
+    /// look finds out before then whether the option wants it, if none did yet. One that `repairs`
+    /// damaged content waits without the option too.
+    fn end_for_read(&mut self, stream: Stream, at: u64, repairs: bool) {
+        if self.options.attachment_download == AttachmentDownload::OnDemand && !repairs {
             self.transfers.schedule.gone(stream);
             return;
         }
@@ -158,6 +167,10 @@ impl SyncHost {
         let asked = match core::shown_at(db, &stream.0) {
             Ok(shown) if shown.is_empty() || !self.transfers.schedule.option_wanted(stream) => {
                 self.transfers.schedule.gone(stream);
+                if shown.is_empty() && core::is_damaged(db, &stream.0) {
+                    // What came of a repair has no use now.
+                    return core::download_drop(db, &stream.0, stream.1);
+                }
                 return Ok(());
             }
             Ok(_) => self.ask_next_part(db, stream, now),
@@ -179,6 +192,17 @@ impl SyncHost {
     /// Asks for the next part of `stream`, from the bytes held, or ends its download.
     fn ask_next_part(&mut self, db: &Database, stream: Stream, now: u64) -> Result<()> {
         let (address, length) = stream;
+        match core::download_finish(db, &address, length) {
+            Ok(None) => {}
+            Ok(Some(Downloaded::Mismatch)) => {
+                return self.not_downloaded(db, stream, length, true, now);
+            }
+            Ok(Some(_)) => return self.download_is_whole(db, stream, now),
+            Err(e) => {
+                self.end_download(db, stream, &Ended::Failed(&e), now);
+                return Err(e);
+            }
+        }
         let offset = match core::download_begin(db, &address, length) {
             Ok(offset) if offset == length => {
                 self.end_download(db, stream, &Ended::Held, now);
@@ -260,14 +284,14 @@ impl SyncHost {
         if bytes.is_empty() || bytes.len() as u64 > asked {
             return self.not_downloaded(db, stream, offset, true, now);
         }
-        match core::download_part(db, &address, length, offset, &bytes) {
-            Ok(Downloaded::Whole) => {
-                self.end_download(db, stream, &Ended::Held, now);
-                let attachments = shown(db, &address)?;
-                self.updates
-                    .push(HostUpdate::AttachmentDownloaded { attachments });
-                Ok(())
-            }
+        let replaced = replaced_by(db, stream, offset);
+        let taken = core::download_part(db, &address, length, offset, &bytes);
+        if let (Some(lost), Ok(Downloaded::More(_) | Downloaded::Mismatch)) = (replaced, &taken) {
+            // The relay had given another length: what came of that is thrown away.
+            self.end_download(db, lost, &Ended::Missing { discarded: true }, now);
+        }
+        match taken {
+            Ok(Downloaded::Whole) => self.download_is_whole(db, stream, now),
             Ok(Downloaded::Mismatch) => self.not_downloaded(db, stream, offset, true, now),
             Ok(Downloaded::More(_)) => {
                 // Past so many parts it is too slow: left for later, from the bytes held, and
@@ -299,6 +323,15 @@ impl SyncHost {
         }
     }
 
+    /// The device holds `stream` whole now: the app hears of it.
+    fn download_is_whole(&mut self, db: &Database, stream: Stream, now: u64) -> Result<()> {
+        self.end_download(db, stream, &Ended::Held, now);
+        let attachments = shown(db, &stream.0)?;
+        self.updates
+            .push(HostUpdate::AttachmentDownloaded { attachments });
+        Ok(())
+    }
+
     /// A download that found at `offset` that the relay does not hold the stream, or, with
     /// `wrong_bytes`, holds other bytes: what it held is dropped, and the content counts as
     /// missing until it is asked for again. Wrong bytes are never `tampered`: the store's fault
@@ -327,8 +360,19 @@ impl SyncHost {
     }
 }
 
+/// The unfinished download at another length whose bytes the first part of `stream` replaces. If
+/// the storage cannot say, none: adding the part says so.
+fn replaced_by(db: &Database, (address, length): Stream, offset: u64) -> Option<Stream> {
+    if offset > 0 {
+        return None;
+    }
+    let held = core::content(db, &address).ok()??;
+    let replaced = !held.checked() && held.length != length && held.stored > 0;
+    replaced.then_some((address, held.length))
+}
+
 /// `wait` doubled `times` times.
-fn doubled(wait: u64, times: u32) -> u64 {
+pub(super) fn doubled(wait: u64, times: u32) -> u64 {
     let factor = 1u64.checked_shl(times).unwrap_or(u64::MAX);
     wait.saturating_mul(factor)
 }

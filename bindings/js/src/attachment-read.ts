@@ -79,14 +79,28 @@ function endRead(database: DatabaseInternals, handle: string): void {
   database.request({ op: "attachmentEnd", handle }).catch(() => {});
 }
 
+/** What ends the read of a stream the app let go. */
+interface OpenRead {
+  database: DatabaseInternals;
+  handle: string;
+  /**
+   * The app's signal and its listener. Held weakly: another listener of the app's on the same
+   * signal may hold the stream, which would then never be collected.
+   */
+  signal?: WeakRef<AbortSignal>;
+  stop?: WeakRef<() => void>;
+}
+
 /**
  * Ends the read of a stream the app let go without reading it to its end or cancelling it: the
  * engine would keep the attachment's key until the database closes. The garbage collector says
  * when, so it may take long.
  */
-const letGo = new FinalizationRegistry<{ database: DatabaseInternals; handle: string }>(
-  ({ database, handle }) => endRead(database, handle),
-);
+const letGo = new FinalizationRegistry<OpenRead>(({ database, handle, signal, stop }) => {
+  const listener = stop?.deref();
+  if (listener) signal?.deref()?.removeEventListener("abort", listener);
+  endRead(database, handle);
+});
 
 /** The content opened under `handle` as a stream. */
 function contentStream(
@@ -97,6 +111,7 @@ function contentStream(
   let stop = () => {};
   // Names the source in `letGo`.
   const token = {};
+  const open: OpenRead = { database, handle };
   const over = () => {
     signal?.removeEventListener("abort", stop);
     letGo.unregister(token);
@@ -110,7 +125,15 @@ function contentStream(
         endRead(database, handle);
         held.deref()?.error(signal?.reason);
       };
-      signal?.addEventListener("abort", stop);
+      if (!signal) return;
+      // Aborted since the content was opened: the event is over, and no listener hears it.
+      if (signal.aborted) {
+        stop();
+        return;
+      }
+      signal.addEventListener("abort", stop);
+      open.signal = new WeakRef(signal);
+      open.stop = new WeakRef(stop);
     },
     async pull(controller) {
       let next: { bytes: Uint8Array; done: boolean };
@@ -125,8 +148,8 @@ function contentStream(
         endRead(database, handle);
         throw error;
       }
-      // Stopped meanwhile: the stream has failed already.
-      if (signal?.aborted) return;
+      // Stopped meanwhile. A pull that gave nothing and did not fail would leave the reader waiting.
+      if (signal?.aborted) throw signal.reason;
       if (next.bytes.length > 0) controller.enqueue(next.bytes);
       if (next.done) {
         over();
@@ -141,7 +164,7 @@ function contentStream(
   // The source, not the stream: Safari collects the stream's object while a reader or a `Response`
   // still reads it. The source lives as long as anything can ask it for more. No function made here
   // may hold it.
-  letGo.register(source, { database, handle }, token);
+  letGo.register(source, open, token);
   return new ReadableStream(source, { highWaterMark: 0 });
 }
 

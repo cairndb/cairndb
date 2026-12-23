@@ -173,7 +173,7 @@ impl Rule for Schedule {
                 if self.option_wanted(stream) {
                     self.end_for_read(stream, at);
                     if answer == Answer::Discarded {
-                        self.keep_waiting(stream);
+                        self.keep_waiting(stream.0, at);
                     }
                 } else {
                     self.gone(stream);

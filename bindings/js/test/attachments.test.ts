@@ -218,6 +218,27 @@ describe("attachments", { skip: wasmMissing() }, () => {
     await assert.rejects(collect(unread), code("databaseClosed"));
   });
 
+  test("a read aborted while another call is awaited ends", { timeout: 60_000 }, async () => {
+    const db = await open();
+    const c = db.collections.products;
+    await c.insert({ id: "tea", name: "Green tea" });
+    await c.putAttachment("tea", "photo", bytes(100_000));
+    const reason = new Error("stopped");
+    for (let turn = 0; turn < 20; turn++) {
+      const stop = new AbortController();
+      const other = c.get("tea");
+      const read = c.readAttachment("tea", "photo", { as: "blob", signal: stop.signal });
+      read.catch(() => {});
+      await other;
+      for (let n = 0; n < turn; n++) await Promise.resolve();
+      stop.abort(reason);
+      // It may have been over already.
+      const content = await read.catch((error: unknown) => error);
+      assert.ok(content === reason || (content as Blob).size === 100_000);
+    }
+    await db.close();
+  });
+
   test("two devices that replace one attachment conflict, and one resolves it", async () => {
     const options = { collections: products, attachments: attachments() };
     const a = await createTestDatabase({ ...options, device: "A", time: 1000 });

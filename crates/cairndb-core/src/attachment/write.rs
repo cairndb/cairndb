@@ -7,7 +7,7 @@
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
-use super::read::rows;
+use super::read::{Rows, rows_of};
 use super::{AttachmentManifest, NULL, check_id, length_allowed, media_type_fits};
 use crate::database::View;
 use crate::error::{ErrorKind, Result, err};
@@ -194,9 +194,7 @@ impl Transaction<'_> {
         let view = db.view(collection)?;
         let settings = settings(&view)?;
         self.must_exist(&view, key)?;
-        let held = rows(db, &view, key)?;
-        let present = held
-            .get(id)
+        let present = rows_of(db, &view, key, id)?
             .is_some_and(|rows| rows.shown().is_some() || rows.conflict());
         if !present {
             return err(
@@ -243,8 +241,7 @@ impl Transaction<'_> {
         let view = db.view(collection)?;
         let settings = settings(&view)?;
         self.must_exist(&view, key)?;
-        let held = rows(db, &view, key)?;
-        let Some(rows) = held.get(id).filter(|rows| rows.conflict()) else {
+        let Some(rows) = rows_of(db, &view, key, id)?.filter(Rows::conflict) else {
             return err(
                 ErrorKind::NoConflict,
                 format!("attachment `{id}` of `{key}` has no open conflict"),

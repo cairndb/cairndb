@@ -127,6 +127,25 @@ pub fn manifests(
     db.attachment_manifests(collection, key, id)
 }
 
+/// Each attachment a record shows, in order of id, with what [`manifests`] gives for it, from one
+/// read of the record: for a list, where a [`manifests`] of each would look the record up again
+/// every time.
+///
+/// # Errors
+///
+/// As [`attachments`].
+pub fn all_manifests(
+    db: &Database,
+    collection: &str,
+    key: &str,
+) -> Result<Vec<(AttachmentInfo, Vec<AttachmentManifest>)>> {
+    Ok(db
+        .all_attachment_manifests(collection, key)?
+        .into_iter()
+        .map(|(id, manifests)| (super::read::info(&id, &manifests[0]), manifests))
+        .collect())
+}
+
 /// Prepared content in the device store, by its local number (`spec/storage.md` section
 /// 15.2). It names nothing outside this database and this device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +244,24 @@ pub fn release(db: &Database, address: &[u8; 32]) -> Result<bool> {
     Ok(super::content::has_store(db)? && db.content_release(address)?)
 }
 
+/// Whether the bytes the device store holds of the stream at `address`, held whole, are what the
+/// address says. If not, they stay, but they are [damaged](is_damaged) until the database closes
+/// or good ones are downloaded: a download of the stream keeps those beside them, and they take
+/// their place once they are whole and match the address.
+///
+/// # Errors
+///
+/// `notFound` if the device store does not hold it whole; `storage` if SQLite fails.
+pub fn check_stored(db: &Database, address: &[u8; 32]) -> Result<bool> {
+    db.content_check(address)
+}
+
+/// Whether [`check_stored`] found the content at `address` damaged.
+#[must_use]
+pub fn is_damaged(db: &Database, address: &[u8; 32]) -> bool {
+    db.content_is_damaged(address)
+}
+
 /// Starts, or goes on with, downloading the stream at `address` of `length` bytes, and
 /// returns how many of its bytes, from the start, the device holds (`spec/sync.md` section
 /// 7.10). The stream counts as whole only once [`download_part`] has checked it against its
@@ -235,6 +272,9 @@ pub fn release(db: &Database, address: &[u8; 32]) -> Result<bool> {
 /// `notFound` if no record shows content at `address`; `invalidValue` if the device store
 /// holds it at another length; `storage` if SQLite fails.
 pub fn download_begin(db: &Database, address: &[u8; 32], length: u64) -> Result<u64> {
+    if let Some(stored) = db.replacement_begin(address, length)? {
+        return Ok(stored);
+    }
     db.content_download_begin(address, length)
 }
 
@@ -256,7 +296,49 @@ pub fn download_part(
     offset: u64,
     bytes: &[u8],
 ) -> Result<Downloaded> {
+    if let Some(done) = db.replacement_part(address, length, offset, bytes)? {
+        return replaced(db, address, done);
+    }
     db.content_download_part(address, length, offset, bytes)
+}
+
+/// Puts the good bytes of [damaged](is_damaged) content in their place when they came whole and
+/// the storage failed to do that in [`download_part`]; `None` when there is nothing to do.
+///
+/// # Errors
+///
+/// `storage` or `storageFull` if SQLite fails again: the good bytes stay for the next call.
+pub fn download_finish(
+    db: &Database,
+    address: &[u8; 32],
+    length: u64,
+) -> Result<Option<Downloaded>> {
+    db.replacement_finish(address, length)?
+        .map(|done| replaced(db, address, done))
+        .transpose()
+}
+
+fn replaced(db: &Database, address: &[u8; 32], done: Downloaded) -> Result<Downloaded> {
+    if done == Downloaded::Whole {
+        forget_tampered(db, address)?;
+    }
+    Ok(done)
+}
+
+/// Forgets which attachments that name `address` a read found tampered: it read damaged bytes,
+/// and there are others now.
+fn forget_tampered(db: &Database, address: &[u8; 32]) -> Result<()> {
+    let values = db
+        .conn
+        .prepare_cached("SELECT value FROM cairn_attachment_changes WHERE address = ?1")?
+        .query_map([&address[..]], |r| r.get::<_, Vec<u8>>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for value in values {
+        if let Ok(Some(attachment)) = AttachmentManifest::from_stored(&value) {
+            db.tampered.borrow_mut().remove(&tamper_mark(&attachment));
+        }
+    }
+    Ok(())
 }
 
 /// Removes what an unfinished download holds of the stream at `address` of `length` bytes;
@@ -266,6 +348,7 @@ pub fn download_part(
 ///
 /// `storage` if SQLite fails.
 pub fn download_drop(db: &Database, address: &[u8; 32], length: u64) -> Result<()> {
+    db.end_replacement(address)?;
     db.content_download_drop(address, length)
 }
 

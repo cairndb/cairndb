@@ -13,6 +13,7 @@ use crate::database::{Database, View};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::merge::WriteId;
 use crate::platform::DeviceId;
+use crate::sort::sort_by_key;
 use crate::storage::derived::attachment_role;
 
 /// An attachment as the app sees it.
@@ -101,6 +102,21 @@ impl Rows {
     pub fn shown(&self) -> Option<&AttachmentManifest> {
         self.versions.last()?.value.as_ref()
     }
+
+    /// The attachment the record shows, then every version equal to it, the latest first;
+    /// nothing if it shows none.
+    fn into_manifests(self) -> Vec<AttachmentManifest> {
+        if self.shown().is_none() {
+            return Vec::new();
+        }
+        let mut out: Vec<AttachmentManifest> = Vec::with_capacity(self.versions.len());
+        for m in self.versions.into_iter().rev().filter_map(|v| v.value) {
+            if out.first().is_none_or(|shown| m.same_content(shown)) {
+                out.push(m);
+            }
+        }
+        out
+    }
 }
 
 fn corrupt(what: &str) -> Error {
@@ -116,19 +132,38 @@ pub(crate) fn info(id: &str, manifest: &AttachmentManifest) -> AttachmentInfo {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many rows [`rows`] and [`rows_of`] read on this thread, for the tests of their cost.
+    pub(super) static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The rows of a record's attachments, without their order or their record.
+const ROWS: &str = "SELECT a.id, a.role, w.wall, w.count, d.id, a.number, c.value
+     FROM cairn_attachments a
+     JOIN cairn_writes w ON w.dev = a.dev AND w.number = a.number
+     JOIN cairn_devices d ON d.dev = a.dev
+     JOIN cairn_attachment_changes c ON c.dev = a.dev AND c.number = a.number AND c.id = a.id
+     WHERE a.collection = ?1 AND a.key = ?2";
+
 /// A record's attachment rows, by id.
-pub(super) fn rows(db: &Database, view: &View<'_>, key: &str) -> Result<BTreeMap<String, Rows>> {
-    let mut statement = db.conn.prepare_cached(
-        "SELECT a.id, a.role, w.wall, w.count, d.id, a.number, c.value
-         FROM cairn_attachments a
-         JOIN cairn_writes w ON w.dev = a.dev AND w.number = a.number
-         JOIN cairn_devices d ON d.dev = a.dev
-         JOIN cairn_attachment_changes c ON c.dev = a.dev AND c.number = a.number AND c.id = a.id
-         WHERE a.collection = ?1 AND a.key = ?2",
-    )?;
+fn rows(db: &Database, view: &View<'_>, key: &str) -> Result<BTreeMap<String, Rows>> {
+    let mut statement = db.conn.prepare_cached(ROWS)?;
+    by_id(statement.query(params![view.id, key])?)
+}
+
+/// The rows of the attachment `id` of a record, if it has any. It reads those only, so that a
+/// step for each attachment of a record costs no more for each when there are many.
+pub(super) fn rows_of(db: &Database, view: &View<'_>, key: &str, id: &str) -> Result<Option<Rows>> {
+    let mut statement = db.conn.prepare_cached(&format!("{ROWS} AND a.id = ?3"))?;
+    Ok(by_id(statement.query(params![view.id, key, id])?)?.remove(id))
+}
+
+fn by_id(mut found: rusqlite::Rows<'_>) -> Result<BTreeMap<String, Rows>> {
     let mut out: BTreeMap<String, Rows> = BTreeMap::new();
-    let mut found = statement.query(params![view.id, key])?;
     while let Some(r) = found.next()? {
+        #[cfg(test)]
+        ROWS_READ.set(ROWS_READ.get() + 1);
         let id: String = r.get(0)?;
         let device: Vec<u8> = r.get(4)?;
         let value: Vec<u8> = r.get(6)?;
@@ -153,7 +188,7 @@ pub(super) fn rows(db: &Database, view: &View<'_>, key: &str) -> Result<BTreeMap
         }
     }
     for rows in out.values_mut() {
-        rows.versions.sort_by_key(Row::order_key);
+        sort_by_key(&mut rows.versions, Row::order_key);
     }
     Ok(out)
 }
@@ -311,25 +346,36 @@ impl Database {
     ) -> Result<Vec<AttachmentManifest>> {
         let view = self.view(collection)?;
         self.must_have_record(&view, key)?;
-        let mut all = rows(self, &view, key)?;
-        let Some(mut versions) = all
-            .remove(id)
-            .filter(|r| r.shown().is_some())
-            .map(|r| r.versions)
-        else {
+        let manifests = rows_of(self, &view, key, id)?.map_or_else(Vec::new, Rows::into_manifests);
+        if manifests.is_empty() {
             return err(
                 ErrorKind::NotFound,
                 format!("`{key}` shows no attachment `{id}`"),
             );
-        };
-        let mut out: Vec<AttachmentManifest> = Vec::with_capacity(versions.len());
-        while let Some(v) = versions.pop() {
-            let Some(m) = v.value else { continue };
-            if out.first().is_none_or(|shown| m.same_content(shown)) {
-                out.push(m);
-            }
         }
-        Ok(out)
+        Ok(manifests)
+    }
+
+    /// What [`Database::attachment_manifests`] gives for each attachment a record shows, in
+    /// order of id, from one read of the record's rows.
+    ///
+    /// **For the attachments add-on only**, as that is.
+    ///
+    /// # Errors
+    ///
+    /// As [`attachments`](super::api::attachments).
+    pub(crate) fn all_attachment_manifests(
+        &self,
+        collection: &str,
+        key: &str,
+    ) -> Result<Vec<(String, Vec<AttachmentManifest>)>> {
+        let view = self.view(collection)?;
+        self.must_have_record(&view, key)?;
+        Ok(rows(self, &view, key)?
+            .into_iter()
+            .map(|(id, rows)| (id, rows.into_manifests()))
+            .filter(|(_, manifests)| !manifests.is_empty())
+            .collect())
     }
 
     /// Fails with `notFound` if the record does not exist.

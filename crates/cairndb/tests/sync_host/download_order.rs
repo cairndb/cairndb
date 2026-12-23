@@ -128,6 +128,32 @@ fn a_false_length_never_drops_the_bytes_of_a_download() {
     assert!(world.parts_of(b) <= 3);
 }
 
+/// A relay that gives the first part of one address at every length asked, so that each length
+/// throws away what came of the other, is asked for it no more often than one that gives wrong
+/// bytes.
+#[test]
+fn two_lengths_at_one_address_are_no_way_round_the_wait_after_a_discard() {
+    let mut options = downloading(AttachmentDownload::All);
+    options.retry_later = 5_000;
+    options.attachment_retry_max = 40_000;
+    let (mut world, a, b) = devices_with(options);
+    world.pause(b);
+    let photo = content(124, 2_500_000);
+    world.stored(a, "k1", &photo);
+    world.name_at_another_length(a, "k1", "k2", 5_000_000);
+    world.hostile = Hostile::AnySize;
+    world.go_on(b);
+    world.pass(620);
+    // One of each at first, and one after 40, 120, 280 and 600 seconds.
+    assert!(world.first_parts <= 7, "{}", world.first_parts);
+    assert!(world.first_parts >= 3, "{}", world.first_parts);
+    // A read still gets the file, once the relay is right.
+    world.hostile = Hostile::No;
+    world.look(b, "k1", ReadTry::First);
+    world.pass(6);
+    assert_eq!(world.read_photo(b, "k1").unwrap(), photo);
+}
+
 /// A relay that refuses every file, each for a reason of its own, is not asked for all of them
 /// every time; one that says this device has no part in the database is asked once.
 #[test]

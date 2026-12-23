@@ -65,9 +65,10 @@ impl Database {
             };
             let mut held = false;
             for manifest in &manifests {
-                held |= self
-                    .content_state(&manifest.address)?
-                    .is_some_and(|c| c.whole());
+                held |= !self.content_is_damaged(&manifest.address)
+                    && self
+                        .content_state(&manifest.address)?
+                        .is_some_and(|c| c.whole());
             }
             if !held {
                 page.found.push((shown.address, shown.length));
