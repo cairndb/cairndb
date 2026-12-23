@@ -6,6 +6,7 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { flushedWhenHidden } from "../src/browser-connector.ts";
 import type { EngineEvent } from "../src/protocol.ts";
 import { SyncDriver, type WasmSync } from "../src/sync-driver.ts";
 
@@ -48,6 +49,7 @@ function driver(startFails = false, options: Record<string, unknown> = {}) {
     status: () => undefined,
     wakesAt: () => undefined,
     sessionToken: () => undefined,
+    flush: () => calls.push("flush"),
     takeUpdates: () => [],
     blobAnswer(_db: unknown, _id: number, answer: Answer) {
       answers.push(answer);
@@ -55,7 +57,7 @@ function driver(startFails = false, options: Record<string, unknown> = {}) {
     connected: () => calls.push("connected"),
     received: () => calls.push("received"),
     closed: () => calls.push("closed"),
-    free() {},
+    free: () => calls.push("free"),
   } as unknown as WasmSync;
   const made = new SyncDriver(
     sync,
@@ -126,6 +128,38 @@ function endless(chunks: number): {
   });
   return { body, read: () => read, cancelled: () => cancelled };
 }
+
+test("closing sends the writes still gathered first", () => {
+  const { calls, close } = driver();
+  close();
+  assert.deepEqual(calls, ["flush", "free"]);
+});
+
+test("a page that is hidden sends the writes still gathered", async () => {
+  const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const globals = globalThis as { document?: unknown };
+  globals.document = page;
+  try {
+    const requests: unknown[] = [];
+    const connection = flushedWhenHidden({
+      request: async (request) => requests.push(request),
+      listen() {},
+      close: async () => {},
+    });
+    const change = (state: string) => {
+      page.visibilityState = state;
+      page.dispatchEvent(new Event("visibilitychange"));
+    };
+    change("hidden");
+    change("visible");
+    assert.deepEqual(requests, [{ op: "sync", call: "flush", args: [] }]);
+    await connection.close();
+    change("hidden");
+    assert.equal(requests.length, 1);
+  } finally {
+    delete globals.document;
+  }
+});
 
 test("create returns the recovery words when sync cannot start", () => {
   const { words, events, close } = driver(true);

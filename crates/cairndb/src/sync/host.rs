@@ -476,6 +476,7 @@ impl SyncHost {
             self.state.target = None;
             self.state.added_by = None;
             self.state.added_before = None;
+            self.state.snapshot_tried = false;
             record::keep_state(db, &self.state)?;
         }
         if joining {

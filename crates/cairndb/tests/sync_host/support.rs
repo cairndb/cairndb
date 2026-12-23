@@ -445,6 +445,7 @@ pub(crate) fn assert_same_records(world: &World, devices: &[usize]) {
 pub(crate) fn options() -> SyncOptions {
     let mut options = SyncOptions::default();
     options.batch_window = 0;
+    options.report_interval = 60_000;
     options
 }
 

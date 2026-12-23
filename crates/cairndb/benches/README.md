@@ -6,9 +6,15 @@ What CairnDB costs beside plain SQLite doing the same work, as [ADR 0006](../../
 |---|---|
 | [`compare.rs`](compare.rs) | Writes, receiving another device's transactions, queries and a live query update, each beside plain SQLite. Files on disk. |
 | [`slow_spots.rs`](slow_spots.rs) | Costs that grow: a write as its record's history grows, a commit as the log grows, listing transactions for another device, a schema move, concurrent writes on one record, one record's long run of writes taken in from another device, migrations. In memory, so the numbers are the core's own work. |
-| [`size.rs`](size.rs) | Size on disk of 100,000 records. Prints a table; not a criterion benchmark. |
+| [`size.rs`](size.rs) | Size on disk of 100,000 records. Prints a table, and the size of each table and index; not a criterion benchmark. |
 | [`encryption.rs`](encryption.rs) | What encryption at rest costs: one write per transaction and a cold query, on a plain and an encrypted database file. |
 | [`workload/`](workload/) | The workload they share: the schema, records, databases and plain SQLite table. |
+
+The bytes sync sends and keeps are counted by the ignored tests in [`sizes.rs`](../tests/sync_host/sizes.rs), which run devices through the relay's own code: typing in a note, a day of small edits, an import, an idle day, and a device that joins. Each join takes about three minutes, the rest together less than one (skip the joins with `--skip joining`):
+
+```sh
+cargo test -p cairndb --release --test sync_host -- --ignored --show-output --test-threads=1 sizes::
+```
 
 ## Running them
 
@@ -75,14 +81,14 @@ The first three rows grow as they run: each timed step is taken at a size from *
 
 ### Size on disk (`size.rs`)
 
-100,000 records, main file and WAL after closing. Taken again after the index `cairn_writes_txn` was added (before: 26.3 MB and 63.0 MB for the three CairnDB rows).
+100,000 records, main file and WAL after closing. Taken again on 2026-12-22, after the index `cairn_writes_txn` was removed (with it: 27.6 MB and 70.1 MB).
 
 | Case | MB | × plain SQLite |
 |---|---|---|
 | Plain SQLite (5 writes per record, updated in place) | 10.7 | 1.0 |
-| CairnDB, 1 write per record | 27.6 | 2.6 |
-| CairnDB, 5 writes per record, `history: "forever"` | 69.8 | 6.5 |
-| CairnDB, 5 writes per record, `history: "off"` | 69.8 | 6.5 |
+| CairnDB, 1 write per record | 26.4 | 2.5 |
+| CairnDB, 5 writes per record, `history: "forever"` | 63.4 | 5.9 |
+| CairnDB, 5 writes per record, `history: "off"` | 63.4 | 5.9 |
 
 Storage format 2 keeps every log entry whatever the history setting ([ADR 0009](../../../decisions/0009-format-1-keeps-the-whole-log.md)), so `off` saves nothing on disk yet.
 
@@ -113,7 +119,7 @@ One database file on `SystemPlatform`, release build, taken on 2026-12-10 on the
 
 Fixed after the first measurements:
 
-- **The log is indexed by transaction** (`cairn_writes_txn`). Finding a transaction's writes, on each commit (the digest) and for each transaction listed for another device, scanned the whole log, so listing grew with the square of the log. Now listing grows in step with it (about 33 µs per transaction), and an insert no longer slows as the log grows.
+- **A transaction's writes are found by their numbers** (first an index, `cairn_writes_txn`; now the primary key, since a transaction's writes have the numbers from its first to its last). Before, finding a transaction's writes, on each commit (the digest) and for each transaction listed for another device, scanned the whole log, so listing grew with the square of the log. Now listing grows in step with it (about 33 µs per transaction), and an insert no longer slows as the log grows.
 - **Less work per write**: SQLite keeps its temporary tables in memory, the connection keeps 128 prepared statements instead of 16, and a database that never translated a write skips deleting a record's migration rows (`replace_rows` in `crates/cairndb-core/src/migrate/translate.rs`).
 - **Applying** takes in all the transactions of one call in one SQLite transaction, a savepoint each, instead of committing and flushing each.
 - **A plain local edit updates its record in place** (`local_edit` in `crates/cairndb-core/src/storage/derived.rs`): a local update of value fields or counters no longer computes the record from its whole log, so it costs the same whatever the record's history. Records with a delete write, collections with migration steps and databases with custom rules still take the full computation. The partial index `cairn_writes_deletes` finds a record's deletes in one lookup.

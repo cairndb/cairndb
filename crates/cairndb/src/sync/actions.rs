@@ -378,6 +378,10 @@ impl SyncHost {
                 self.state.started_broken = true;
                 keep_state(db, &self.state)?;
             }
+            Action::SnapshotTried { .. } => {
+                self.state.snapshot_tried = true;
+                keep_state(db, &self.state)?;
+            }
             Action::SealingHeld { held, .. } => {
                 self.state.sealing_held = held;
                 keep_state(db, &self.state)?;
@@ -673,6 +677,7 @@ impl SyncHost {
             quarantined,
             schema_mismatch,
             refused,
+            set_aside: db.set_aside_from()?,
         })
     }
 }

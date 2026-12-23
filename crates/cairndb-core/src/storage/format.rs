@@ -13,7 +13,7 @@ use crate::log::{LogLevel, log_to};
 use crate::platform::Platform;
 use crate::storage::{
     CREATE_ATTACHMENT_ADDRESS_INDEXES, CREATE_ATTACHMENT_TABLES, CREATE_SYNC_TABLES,
-    CREATE_WRITES_DELETES_INDEX, CREATE_WRITES_TXN_INDEX, FORMAT,
+    CREATE_WRITES_DELETES_INDEX, DROP_WRITES_TXN_INDEX, FORMAT,
 };
 
 /// Checks the format of an open database file and upgrades it to [`FORMAT`] if it is older.
@@ -38,10 +38,10 @@ pub(crate) fn check_and_upgrade(
         );
     }
     if format == FORMAT {
-        // Format 2 files made before the indexes `cairn_writes_txn` and `cairn_writes_deletes`
-        // were part of the format gain them here. They change nothing an older core of format 2
+        // Format 2 files made before the first release: they lose the index `cairn_writes_txn`
+        // and gain `cairn_writes_deletes` here. That changes nothing an older core of format 2
         // would misread.
-        conn.execute_batch(CREATE_WRITES_TXN_INDEX)?;
+        conn.execute_batch(DROP_WRITES_TXN_INDEX)?;
         conn.execute_batch(CREATE_WRITES_DELETES_INDEX)?;
         let tx = SqlTransaction::begin(conn)?;
         add_sync_layout(conn)?;
@@ -55,7 +55,7 @@ pub(crate) fn check_and_upgrade(
         upgrade_from(conn, platform, from)?;
     }
     // Also after an upgrade from an early format 2 file, once there is a format 3.
-    conn.execute_batch(CREATE_WRITES_TXN_INDEX)?;
+    conn.execute_batch(DROP_WRITES_TXN_INDEX)?;
     conn.execute_batch(CREATE_WRITES_DELETES_INDEX)?;
     add_sync_layout(conn)?;
     conn.execute_batch(CREATE_ATTACHMENT_TABLES)?;
@@ -70,8 +70,7 @@ pub(crate) fn check_and_upgrade(
 }
 
 /// The part of the step from format 1 to 2 for data migrations: the three tables of section 13,
-/// and `cairn_conflicts` made again with role 4 allowed, its rows kept; then the index of
-/// section 5 that finds a transaction's writes.
+/// and `cairn_conflicts` made again with role 4 allowed, its rows kept.
 const MIGRATIONS_1_TO_2: &str = "
 CREATE TABLE cairn_migrated (
   dev    INTEGER NOT NULL,
@@ -119,7 +118,6 @@ INSERT INTO cairn_conflicts_2 SELECT collection, key, field, role, dev, number, 
 DROP TABLE cairn_conflicts;
 ALTER TABLE cairn_conflicts_2 RENAME TO cairn_conflicts;
 CREATE INDEX cairn_conflicts_record ON cairn_conflicts (collection, key, field);
-CREATE INDEX cairn_writes_txn ON cairn_writes (txn, number);
 ";
 
 /// What sync keeps in the file (`spec/storage.md` section 15.1): the `own`, `claimed`,

@@ -48,22 +48,15 @@ pub(super) fn options(value: &JsValue) -> Result<SyncOptions, Error> {
     let size = |name: &str| -> Result<Option<usize>, Error> {
         Ok(number(name)?.map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
     };
-    match get(value, "when").as_string().as_deref() {
-        None => {}
-        Some("live") => options.when = When::Live,
-        Some("interval") => options.when = When::Interval,
-        Some("manual") => options.when = When::Manual,
-        Some(_) => {
-            return Err(invalid(
-                "`when` must be \"live\", \"interval\" or \"manual\"",
-            ));
-        }
-    }
+    options.when = when(&get(value, "when"), options.when)?;
     if let Some(n) = number("interval")? {
         options.interval = n;
     }
     if let Some(n) = number("batchWindow")? {
         options.batch_window = n;
+    }
+    if let Some(n) = number("steadyBatchWindow")? {
+        options.steady_batch_window = n;
     }
     if let Some(n) = size("maxBatchBytes")? {
         options.max_batch_bytes = n;
@@ -131,6 +124,19 @@ pub(super) fn options(value: &JsValue) -> Result<SyncOptions, Error> {
         ))
     })?;
     Ok(options)
+}
+
+/// `when`; left out, or not a string, it is `default`.
+fn when(given: &JsValue, default: When) -> Result<When, Error> {
+    match given.as_string().as_deref() {
+        None => Ok(default),
+        Some("live") => Ok(When::Live),
+        Some("interval") => Ok(When::Interval),
+        Some("manual") => Ok(When::Manual),
+        Some(_) => Err(invalid(
+            "`when` must be \"live\", \"interval\" or \"manual\"",
+        )),
+    }
 }
 
 /// `attachmentStore`: `"sync"` (also when left out) or `"none"`.

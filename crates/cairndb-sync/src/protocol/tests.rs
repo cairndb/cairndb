@@ -443,6 +443,55 @@ fn a_message_that_is_not_valid_closes_the_connection() {
     assert_eq!(f.receive(ping[0].request_id, Body::Ok), [Action::Close]);
 }
 
+/// Writes that cannot be sent yet wait together: a batch costs its signatures for good (7.5).
+#[test]
+fn writes_made_offline_or_while_a_batch_is_on_its_way_go_in_one_batch() {
+    let mut f = Fixture::new();
+    let write = |n| Event::Transactions {
+        sync_id: SYNC_ID,
+        transactions: vec![test_transaction(DEVICE_ID, n, 1)],
+    };
+    f.logged_in();
+    f.handle(Event::Closed);
+    for n in 1..=3 {
+        f.now += 10;
+        assert_eq!(f.handle(write(n)), []);
+    }
+    assert_eq!(f.connection.status(&SYNC_ID).unwrap().pending_up, 3);
+    let batches = |messages: &[Message]| match &messages[0].body {
+        Body::PutBatches { batches, .. } => batches.len(),
+        other => panic!("putBatches, not {other:?}"),
+    };
+    let heads = f.reconnect();
+    let put = sent(&f.reply_heads(heads, BTreeMap::new()));
+    assert_eq!(batches(&put), 1);
+    // More than a window later the first is still not acknowledged.
+    for n in 4..=6 {
+        f.now += 3_000;
+        assert_eq!(sent(&f.handle(write(n))), []);
+    }
+    let acked = Body::Results {
+        results: vec![Outcome {
+            code: 0,
+            value: Value::Uint(0),
+        }],
+    };
+    let put = sent(&f.receive(put[0].request_id, acked.clone()));
+    assert_eq!(batches(&put), 1);
+    f.receive(put[0].request_id, acked.clone());
+    // `flushSync` and `syncNow` do not wait for the window.
+    assert_eq!(sent(&f.handle(write(7))), []);
+    let put = sent(&f.handle(Event::Flush { sync_id: SYNC_ID }));
+    assert_eq!(batches(&put), 1);
+    f.receive(put[0].request_id, acked);
+    assert_eq!(sent(&f.handle(write(8))), []);
+    let now = f.handle(Event::SyncNow);
+    assert!(
+        now.iter()
+            .any(|a| matches!(a, Action::RecordOwnBatch { .. }))
+    );
+}
+
 #[test]
 fn own_batches_go_in_order_and_a_conflict_is_judged_from_the_relays_bytes() {
     let mut f = Fixture::new();
@@ -561,6 +610,7 @@ fn a_report_follows_the_first_acknowledged_batch() {
         quarantined: 0,
         schema_mismatch: 0,
         refused: Vec::new(),
+        set_aside: BTreeMap::new(),
     });
     let put = sent(&f.handle(Event::Transactions {
         sync_id: SYNC_ID,

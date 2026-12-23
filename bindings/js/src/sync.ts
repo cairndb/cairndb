@@ -42,7 +42,7 @@ export interface SyncDevice {
   added: string[];
   /** For a removed device, when its remover's report says it was removed. */
   removedAt: number | null;
-  /** The time of its latest report. */
+  /** The time of its latest report: up to `reportInterval` old while the device syncs. */
   reportTime: number | null;
   /** The schema version its latest report names. */
   reportSchema: number | null;

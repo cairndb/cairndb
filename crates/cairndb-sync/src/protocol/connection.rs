@@ -505,9 +505,8 @@ impl Connection {
     fn first_actions<R: RandomSource + ?Sized>(&mut self, now: u64, random: &R) -> Vec<Action> {
         let mut out = Vec::new();
         self.take_queued(&mut out);
-        if self.tick(now, random, &mut out).is_ok() {
-            let _ = self.pump(now, random, &mut out);
-        }
+        self.tick(now, random, &mut out);
+        let _ = self.pump(now, random, &mut out);
         self.take_queued(&mut out);
         out
     }
@@ -599,9 +598,8 @@ impl Connection {
             }
         }
         .and_then(|()| {
-            self.tick(now, random, &mut out)
-                .and_then(|()| self.pump(now, random, &mut out))
-                .map_err(SendError::Random)
+            self.tick(now, random, &mut out);
+            self.pump(now, random, &mut out).map_err(SendError::Random)
         });
         self.take_queued(&mut out);
         match result {
@@ -688,9 +686,8 @@ impl Connection {
             Some(db) => step(db, &mut out),
         }
         .and_then(|()| {
-            self.tick(now, random, &mut out)
-                .and_then(|()| self.pump(now, random, &mut out))
-                .map_err(SendError::Random)
+            self.tick(now, random, &mut out);
+            self.pump(now, random, &mut out).map_err(SendError::Random)
         });
         self.take_queued(&mut out);
         match result {
@@ -740,7 +737,7 @@ impl Connection {
                 transactions,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.own_transactions(transactions, now, random, out)?;
+                    db.own_transactions(transactions, now);
                 }
             }
             Event::Applied {
@@ -754,11 +751,12 @@ impl Connection {
             }
             Event::Flush { sync_id } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.poll_window(now, true, random, out)?;
+                    db.flush_window();
                 }
             }
             Event::SyncNow => {
                 for db in self.databases.values_mut() {
+                    db.flush_window();
                     db.sync_now();
                 }
                 if self.phase == Phase::Waiting {
@@ -787,9 +785,10 @@ impl Connection {
                 quarantined,
                 schema_mismatch,
                 refused,
+                set_aside,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.core_state(schema, quarantined, schema_mismatch, refused);
+                    db.core_state(schema, quarantined, schema_mismatch, refused, set_aside);
                 }
             }
             Event::IdNotOwned { sync_id } => {
@@ -803,7 +802,7 @@ impl Connection {
             | Event::SnapshotNotLoaded { .. }
             | Event::OwnTransactionLate { .. }) => self.snapshot_event(event, now, out),
         }
-        self.tick(now, random, out)?;
+        self.tick(now, random, out);
         self.pump(now, random, out)
     }
 
@@ -1003,16 +1002,10 @@ impl Connection {
     }
 
     /// Timers: connecting again after the backoff, a connection that never opened, keepalive, a
-    /// dead connection or a reply that never came, the pushed challenge that never came, the
-    /// batching windows, and the interval.
-    fn tick<R: RandomSource + ?Sized>(
-        &mut self,
-        now: u64,
-        random: &R,
-        out: &mut Vec<Action>,
-    ) -> Result<(), R::Error> {
+    /// dead connection or a reply that never came, the pushed challenge that never came, and the
+    /// interval.
+    fn tick<R: RandomSource + ?Sized>(&mut self, now: u64, random: &R, out: &mut Vec<Action>) {
         for db in self.databases.values_mut() {
-            db.poll_window(now, false, random, out)?;
             db.lifecycle_tick(now);
             db.snapshot_tick(now);
             db.waits_tick(now);
@@ -1087,7 +1080,6 @@ impl Connection {
             }
             _ => {}
         }
-        Ok(())
     }
 
     /// Sends what is due: `createDatabase` for new databases, logins, and each open
@@ -1388,8 +1380,8 @@ impl Connection {
                     reports,
                 },
             ) if id == sync_id => db.on_reports(&reports, now, out),
-            (Requested::Report, Body::Ok) => {}
-            // A refused report is not sent again: the next one goes after the interval (8.1).
+            (Requested::Report, Body::Ok) => db.report_stored(out),
+            // A refused report is not sent again: another is made, after the interval (8.1).
             (Requested::Report, Body::Error { code, .. }) if report_refusal(code).is_some() => {
                 db.report_refused(report_refusal(code).expect("checked above"));
             }
@@ -1679,9 +1671,10 @@ fn is_about_snapshots(requested: &Requested, body: &Body) -> bool {
 }
 
 /// The code of a refused report that the device notes and goes on from: any but those that
-/// log in again.
+/// log in again or say to wait.
 fn report_refusal(code: u64) -> Option<ErrorCode> {
-    ErrorCode::from_code(code).filter(|code| code.handling() != Handling::Login)
+    ErrorCode::from_code(code)
+        .filter(|code| !matches!(code.handling(), Handling::Login | Handling::Retry))
 }
 
 /// Whether an error is about the database as a whole, not one request or item: the device

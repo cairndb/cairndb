@@ -24,6 +24,11 @@ jobs:
         run: cargo test --locked --release -p cairndb --all-features --test sync_host random_downloads
         env:
           CAIRNDB_DOWNLOAD_CASES: "100"
+      - name: Devices that come and go in a random order
+        run: cargo test --locked --release -p cairndb --all-features --test sync_host random_devices
+        env:
+          CAIRNDB_DEVICE_CASES: "200"
+
       - name: Hostile transactions against devices at three schema versions
         run: cargo test --locked --release -p cairndb-core --all-features --lib devices_at_any_version
         env:

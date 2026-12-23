@@ -584,11 +584,41 @@ impl Database {
                 report.refused += 1;
             }
             if taken == 0 || left.is_empty() {
-                // What is left waits for a transaction no part holds; it stays quarantined.
+                // What is left waits for a transaction no part holds; it stays quarantined
+                // until that one comes ([`Database::take_back_waiting`]).
+                for (dev, first) in left {
+                    self.conn.execute(
+                        "UPDATE cairn_quarantine SET reason = 'waiting'
+                         WHERE dev = ?1 AND first = ?2 AND reason != 'waiting'",
+                        params![dev, first],
+                    )?;
+                }
                 return Ok(());
             }
             back = left;
         }
+    }
+
+    /// Takes back the quarantined transactions that no rule excludes and that waited for one
+    /// this device now holds. Whether any went in.
+    pub(super) fn take_back_waiting(&mut self, touched: &mut Vec<TouchedRecords>) -> Result<bool> {
+        let waiting = self
+            .conn
+            .prepare_cached(
+                "SELECT dev, first FROM cairn_quarantine WHERE reason = 'waiting'
+                 ORDER BY dev, first",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
+        if waiting.is_empty() {
+            return Ok(false);
+        }
+        let mut report = SetAsideReport::default();
+        self.take_back(waiting, touched, &mut report)?;
+        if report.taken_back > 0 {
+            count_log_move(&self.conn)?;
+        }
+        Ok(report.taken_back > 0)
     }
 
     /// Whether the log holds the transaction of `dev` from write `first`.
@@ -737,8 +767,13 @@ fn excluded(txns: &[Txn], rules: &Rules) -> Vec<Option<&'static str>> {
         })
         .collect();
     // For each device id, the lowest first write number set aside: a transaction depends on a
-    // set-aside one if it is a later one of the same device, or it saw that write.
-    let mut lowest: BTreeMap<DeviceId, i64> = BTreeMap::new();
+    // set-aside one if it is a later one of the same device, or it saw that write. A write above
+    // a cut-off counts whether this device holds it or not: it never goes in.
+    let mut lowest: BTreeMap<DeviceId, i64> = rules
+        .cutoffs
+        .iter()
+        .map(|(device, &last)| (*device, number(last).saturating_add(1)))
+        .collect();
     for (txn, reason) in txns.iter().zip(&reasons) {
         if reason.is_some() {
             lower(&mut lowest, txn);
@@ -1113,10 +1148,14 @@ mod tests {
             (1, 0, false)
         );
         assert!(has(&a, "b1") && !has(&a, "b2") && has(&a, "c1"));
+        let above = BTreeMap::from([(b.device_id(), 2)]);
+        assert_eq!(a.set_aside_from().unwrap(), above);
         let report = a.cutoff(b.device_id(), Some(0)).unwrap();
         assert_eq!((report.quarantined, report.taken_back), (2, 0));
         assert!(!has(&a, "b1") && !has(&a, "c1"));
         assert_eq!(reasons(&a), ["removed", "removed", "dependent"]);
+        let all = BTreeMap::from([(b.device_id(), 1), (c.device_id(), 1)]);
+        assert_eq!(a.set_aside_from().unwrap(), all);
         a.check_derived_tables().unwrap();
         // Sent again while the cut-off holds, they are held back, not taken in.
         let report = a.apply(&own_entries(&b)).unwrap();
@@ -1172,6 +1211,45 @@ mod tests {
         assert!(has(&a, "b1") && has(&a, "b2"));
         assert_eq!(reasons(&a), Vec::<String>::new());
         a.check_derived_tables().unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "sync")]
+    fn a_transaction_taken_back_before_one_it_saw_waits_and_then_goes_in() {
+        let mut c = open(b'C');
+        c.insert("notes", &note("c1")).unwrap();
+        let mut b = open(b'B');
+        b.insert("notes", &note("b1")).unwrap();
+        b.apply(&own_entries(&c)).unwrap();
+        b.insert("notes", &note("b2")).unwrap();
+        b.insert("notes", &note("b3")).unwrap();
+        let [b1, b2, b3] = &own_entries(&b)[..] else {
+            panic!("three writes")
+        };
+        let mut a = open(b'A');
+        a.cutoff(b.device_id(), Some(0)).unwrap();
+        a.quarantine_received(&[b1.clone(), b2.clone()], false)
+            .unwrap();
+        // B's writes are accepted after all, before C's came.
+        let report = a.cutoff(b.device_id(), Some(9)).unwrap();
+        assert_eq!(report.taken_back, 1);
+        assert_eq!(reasons(&a), ["waiting"]);
+        assert_eq!(a.set_aside_from().unwrap(), BTreeMap::new());
+        let mut entries = vec![b3.clone()];
+        entries.extend(own_entries(&c));
+        let report = a.apply(&entries).unwrap();
+        assert_eq!((report.applied, report.held_back), (2, 0));
+        assert!(has(&a, "b2") && has(&a, "b3"));
+        assert_eq!(reasons(&a), Vec::<String>::new());
+        a.check_derived_tables().unwrap();
+
+        // One that saw a write above a cut-off this device never held is set aside, not waiting.
+        let mut d = open(b'D');
+        d.cutoff(c.device_id(), Some(0)).unwrap();
+        d.quarantine_received(&[b1.clone(), b2.clone()], false)
+            .unwrap();
+        assert_eq!(d.cutoff(b.device_id(), Some(9)).unwrap().taken_back, 1);
+        assert_eq!(reasons(&d), ["dependent"]);
     }
 
     #[cfg(feature = "sync")]

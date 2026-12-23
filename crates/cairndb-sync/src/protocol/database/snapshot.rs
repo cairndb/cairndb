@@ -63,6 +63,8 @@ pub(super) struct Snapshots {
     putting: Option<(SnapshotHeader, bool)>,
     /// `snapshotRequired` came for batches asked for.
     required: Option<Required>,
+    /// Whether this device, joining, takes the snapshot by its own choice.
+    choice: Choice,
     /// A snapshot's content asked for with [`Action::LoadSnapshot`].
     /// With its header's key, and whether it starts this device again.
     loading: Option<(SnapshotId, Hash, bool)>,
@@ -95,6 +97,8 @@ pub(super) struct Snapshots {
     pub(super) own: BTreeMap<(DeviceId, u64), (Hash, u64)>,
     /// After a snapshot was not made, "When" counts from its frontier.
     tried: BTreeMap<DeviceId, u64>,
+    /// When this device's turn to make a snapshot comes ([`TURN`]); 0 while it waits for none.
+    turn_at: u64,
     /// Whether making, the compaction gate and the duties are to be looked at again.
     check_due: bool,
     /// Not before this time are batches fetched again (`snapshotRequired` with no snapshot).
@@ -104,6 +108,17 @@ pub(super) struct Snapshots {
     /// What [`Action::Stable`] last said.
     told_stable: Option<(Writes, bool)>,
 }
+
+/// About what one write takes in a sealed batch, for a batch whose size is not known.
+const WRITE_BYTES: u64 = 50;
+
+/// How much longer each current device waits than the one before it in the order of
+/// fingerprints, before it makes a snapshot nobody needs yet: else all would make one at the
+/// same moment, and the relay keeps one.
+const TURN: u64 = 30_000;
+/// The longest any device waits for its turn, however many come before it: one whose app is
+/// open for a few minutes at a time makes a snapshot too.
+const LONGEST_TURN: u64 = 5 * 60 * 1000;
 
 /// The longest wait after a content that came was not taken in, and after wrong bytes.
 const LONGEST_WAIT: u64 = 3_600_000;
@@ -138,6 +153,20 @@ struct Making {
     id: SnapshotId,
     frontier: Frontier,
     epoch: u32,
+}
+
+/// A joining device's choice of the current snapshot over the batches, while the relay may
+/// still have them all. It is made once in a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Choice {
+    /// Not made.
+    #[default]
+    Open,
+    /// The snapshot `required` holds is chosen: whatever keeps the device from it, the device
+    /// fetches the batches instead.
+    Chosen,
+    /// Over: the snapshot was taken, or could not be, or the relay required one.
+    Over,
 }
 
 /// What `snapshotRequired` named.
@@ -324,6 +353,58 @@ impl DatabaseSync {
         }
     }
 
+    /// A device that joins and has fetched nothing yet takes the current snapshot, then the
+    /// batches after it: every batch from the start costs its signatures as well (7.3). Not with
+    /// `compaction` on, where a content would bring its signer's `compacted` with it.
+    pub(super) fn choose_snapshot(&mut self, named: Option<SnapshotId>) {
+        if self.target.is_some()
+            && self.snapshots.choice == Choice::Open
+            && !self.options.compaction
+            && self.snapshots.required.is_none()
+            && self.fetched.values().all(|&number| number == 0)
+            // A restart may have come with a part of a first batch in the core.
+            && self.core_vector.values().all(|&write| write == 0)
+            && let Some(id) = named
+            && !self.snapshots.not_taken.contains(&id)
+        {
+            self.snapshots.choice = Choice::Chosen;
+            self.require(id);
+        }
+    }
+
+    /// Batches are asked for: no snapshot is chosen after that, since the core takes one only
+    /// while it is empty.
+    pub(super) fn batches_chosen(&mut self) {
+        self.snapshots.choice = Choice::Over;
+    }
+
+    /// The relay refused `fetchSnapshot` for now: a chosen snapshot is given up, and one the
+    /// relay requires is asked for again after the wait.
+    pub(super) fn snapshot_not_fetched(&mut self) {
+        if !self.end_choice() && matches!(self.snapshots.required, Some(Required::Snapshot(_))) {
+            self.snapshots.fetch_due = true;
+        }
+    }
+
+    /// Fetches the snapshot `id` and judges it; batches wait for it.
+    fn require(&mut self, id: SnapshotId) {
+        self.batches_due = false;
+        self.snapshots.required = Some(Required::Snapshot(id));
+        self.snapshots.required_until = 0;
+        self.snapshots.unread = None;
+        self.snapshots.fetch_due = true;
+    }
+
+    /// A chosen snapshot cannot be taken: the batches are fetched at once. Whether there was one.
+    fn end_choice(&mut self) -> bool {
+        let chosen = self.snapshots.choice == Choice::Chosen;
+        if chosen {
+            self.snapshots.choice = Choice::Over;
+            self.stop_waiting_for_heads();
+        }
+        chosen
+    }
+
     /// Records the size of a batch taken in or sealed, for "When" (8.4).
     pub(super) fn snapshot_sizes(
         &mut self,
@@ -333,9 +414,17 @@ impl DatabaseSync {
         bytes: usize,
     ) {
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-        self.snapshots
+        let size = (count(transactions), count(bytes));
+        if self
+            .snapshots
             .sizes
-            .insert((device_id, number), (count(transactions), count(bytes)));
+            .insert((device_id, number), size)
+            .is_none()
+        {
+            let unreported = &mut self.reports.unreported;
+            unreported.0 = unreported.0.saturating_add(size.0);
+            unreported.1 = unreported.1.saturating_add(size.1);
+        }
     }
 
     /// The connection closed: a `putSnapshot` or `fetchSnapshot` in flight is lost, and goes
@@ -411,6 +500,9 @@ impl DatabaseSync {
     /// Batches are not fetched before `retryLater`; the status says that the relay needs a
     /// snapshot taken first, and that it is tried again at `retry_at`, or then.
     fn batches_wait(&mut self, now: u64, retry_at: Option<u64>) {
+        if self.end_choice() {
+            return;
+        }
         let after = now.saturating_add(self.options.retry_later);
         self.snapshots.batches_after = after;
         self.set_error(
@@ -452,10 +544,11 @@ impl DatabaseSync {
         ended
     }
 
-    /// When batches are fetched again after `snapshotRequired`, or the wait for the heads of the
-    /// snapshot it named ends.
+    /// When batches are fetched again after `snapshotRequired`, the wait for the heads of the
+    /// snapshot it named ends, or this device's turn to make one comes.
     pub(super) fn snapshot_wakes_at(&self) -> Option<u64> {
-        [self.snapshots.batches_after, self.snapshots.required_until]
+        let waits = &self.snapshots;
+        [waits.batches_after, waits.required_until, waits.turn_at]
             .into_iter()
             .filter(|&at| at > 0)
             .min()
@@ -573,6 +666,7 @@ impl DatabaseSync {
     /// be read, is no use: batches are asked for again later, and the relay says what it needs.
     /// For the entries the right one waits for, there is a time limit too.
     pub(crate) fn on_snapshot(&mut self, header: Option<Vec<u8>>, now: u64, out: &mut Vec<Action>) {
+        let error = self.error;
         let read = self.take_snapshot(header, now, out);
         let Some(Required::Snapshot(id)) = self.snapshots.required else {
             return;
@@ -587,6 +681,10 @@ impl DatabaseSync {
         self.snapshots.required = None;
         if read.is_some() {
             return self.batches_wait(now, None);
+        }
+        if self.end_choice() {
+            self.error = error;
+            return;
         }
         // The error says what is wrong with the header.
         self.snapshots.batches_after = after;
@@ -690,6 +788,7 @@ impl DatabaseSync {
     /// and asks again.
     pub(crate) fn snapshot_required(&mut self, value: &Value, now: u64) {
         self.batches_due = false;
+        self.snapshots.choice = Choice::Over;
         match value {
             Value::Bytes(bytes) => {
                 let Ok(id) = SnapshotId::try_from(bytes.as_slice()) else {
@@ -709,10 +808,7 @@ impl DatabaseSync {
                     *after = until.min(*after);
                     return;
                 }
-                self.snapshots.required = Some(Required::Snapshot(id));
-                self.snapshots.required_until = 0;
-                self.snapshots.unread = None;
-                self.snapshots.fetch_due = true;
+                self.require(id);
             }
             _ => self.no_snapshot_to_take(now),
         }
@@ -739,7 +835,14 @@ impl DatabaseSync {
         };
         let body = header.body();
         let id = body.snapshot_id;
-        if !self.list.state().is_current(&body.signer) {
+        let current = self.list.state().is_current(&body.signer);
+        // One a joining device chose is opened in memory only where batches would take as much.
+        let most = u64::try_from(self.options.catch_up_memory).unwrap_or(u64::MAX);
+        if self.snapshots.choice == Choice::Chosen && (!current || body.size > most) {
+            self.end_choice();
+            return;
+        }
+        if !current {
             self.notice(Notice::ForkSuspected {
                 device: body.signer,
             });
@@ -766,6 +869,9 @@ impl DatabaseSync {
         }
         // Its content is opened in memory: one larger than the app allows is not taken.
         if body.size > self.options.max_snapshot_bytes {
+            if self.end_choice() {
+                return;
+            }
             self.not_taken(id, "tooLarge");
             self.snapshots.required = None;
             self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
@@ -782,12 +888,19 @@ impl DatabaseSync {
             // Its epoch's key comes with the grants; judged again when the relay names it.
             self.grants_due = true;
             self.snapshots.required = None;
-            self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
+            if !self.end_choice() {
+                self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
+            }
             return;
         }
         self.snapshots.required = Some(Required::Loading);
         let restart = self.target.is_none();
         self.snapshots.loading = Some((id, header_key, restart));
+        if self.snapshots.choice == Choice::Chosen {
+            out.push(Action::SnapshotTried {
+                sync_id: self.sync_id,
+            });
+        }
         out.push(Action::LoadSnapshot {
             sync_id: self.sync_id,
             snapshot_id: id,
@@ -818,6 +931,7 @@ impl DatabaseSync {
         };
         self.snapshots.loading = None;
         self.snapshots.required = None;
+        self.snapshots.choice = Choice::Over;
         self.snapshots.failed.remove(&id);
         if restart {
             // Started again: the own transactions handed and not sealed were made again on
@@ -825,6 +939,7 @@ impl DatabaseSync {
             self.gatherer =
                 Gatherer::new(self.options.gather()).expect("checked by `Connection::new`");
             self.unsealed.clear();
+            self.reports.claim = None;
         }
         // Other headers of this id are not the one taken in, and are forgotten with the caller
         // too, so that at a restart the id names this header alone.
@@ -1066,6 +1181,7 @@ impl DatabaseSync {
     /// The random source's error; what was due stays due.
     pub(super) fn snapshot_prepare<R: RandomSource + ?Sized>(
         &mut self,
+        now: u64,
         random: &R,
         out: &mut Vec<Action>,
     ) -> Result<(), R::Error> {
@@ -1109,13 +1225,14 @@ impl DatabaseSync {
                 }
             }
         }
-        if !std::mem::take(&mut self.snapshots.check_due) {
+        let turn_came = self.snapshots.turn_at > 0 && now >= self.snapshots.turn_at;
+        if !std::mem::take(&mut self.snapshots.check_due) && !turn_came {
             return Ok(());
         }
         let stability = self.stability_now();
         self.compaction_gate(&stability, out);
         self.tell_stable(&stability, out);
-        if let Err(error) = self.make_snapshot_if_due(&stability, random, out) {
+        if let Err(error) = self.make_snapshot_if_due(&stability, now, random, out) {
             self.snapshots.check_due = true;
             return Err(error);
         }
@@ -1127,9 +1244,12 @@ impl DatabaseSync {
     fn make_snapshot_if_due<R: RandomSource + ?Sized>(
         &mut self,
         stability: &Stability<Fingerprint, DeviceId>,
+        now: u64,
         random: &R,
         out: &mut Vec<Action>,
     ) -> Result<(), R::Error> {
+        // The wait goes on only if this look finds that a snapshot is still worth making.
+        let turn_at = std::mem::take(&mut self.snapshots.turn_at);
         if !self.may_make_snapshot() {
             return Ok(());
         }
@@ -1194,10 +1314,16 @@ impl DatabaseSync {
         if !must {
             let mut since = current_numbers;
             raise(&mut since, &self.snapshots.tried);
-            let (transactions, bytes) = self.sizes_between(&since, &numbers);
-            if transactions <= self.options.snapshot_transactions
-                && bytes <= self.options.snapshot_bytes
-            {
+            if !self.is_worth_a_snapshot(&since, &numbers) {
+                return Ok(());
+            }
+            let turn_at = if turn_at > 0 {
+                turn_at
+            } else {
+                now.saturating_add(self.turn())
+            };
+            if now < turn_at {
+                self.snapshots.turn_at = turn_at;
                 return Ok(());
             }
         }
@@ -1205,7 +1331,11 @@ impl DatabaseSync {
             return Ok(());
         };
         let mut id = [0; 16];
-        random.fill_random(&mut id)?;
+        if let Err(error) = random.fill_random(&mut id) {
+            // Its turn has come all the same: the next try does not wait again.
+            self.snapshots.turn_at = turn_at;
+            return Err(error);
+        }
         let content_key = snapshot_key(&key, &self.sync_id, epoch, &id);
         self.snapshots.making = Some(Making {
             id,
@@ -1219,6 +1349,17 @@ impl DatabaseSync {
             key: ContentKey(content_key),
         });
         Ok(())
+    }
+
+    /// How long this device leaves the others before it to make a snapshot.
+    fn turn(&self) -> u64 {
+        let state = self.list.state();
+        let before = state
+            .current_device_ids()
+            .keys()
+            .filter(|&device| *device < self.fingerprint)
+            .count();
+        turn_after(before)
     }
 
     /// Whether this device may make a snapshot now: current and settled, joined, and with no
@@ -1284,14 +1425,81 @@ impl DatabaseSync {
             .max_by_key(|(n, _)| *n)
     }
 
-    /// The transactions and sealed bytes of the batches above `from` and up to `to`, as far as
-    /// their sizes are known.
+    /// Whether the batches above `from` and up to `to` are enough for a new snapshot (8.4,
+    /// "When"): more than the options say, and at least as large as the current snapshot, so
+    /// that all the snapshots a database ever makes cost no more than its batches. As many
+    /// writes as the current one covers count as as large: a false size in its header, which
+    /// nothing but the blob would show, then does not put off the next one for good.
+    fn is_worth_a_snapshot(
+        &self,
+        from: &BTreeMap<DeviceId, u64>,
+        to: &BTreeMap<DeviceId, u64>,
+    ) -> bool {
+        let (transactions, bytes) = self.sizes_between(from, to);
+        let current = self.current_header().map_or(0, |header| header.body().size);
+        let is_as_large = || {
+            let covered = self
+                .current_header()
+                .map_or(0, |header| self.writes_at(&header.body().frontier));
+            self.writes_between(from, to) >= covered
+        };
+        (bytes >= current || is_as_large())
+            && (transactions > self.options.snapshot_transactions
+                || bytes > self.options.snapshot_bytes)
+    }
+
+    /// The last write of batch `number` of `id`, another device's or an own one, if it is known.
+    fn last_write_of(&self, id: DeviceId, number: u64) -> Option<u64> {
+        let held = self.held.get(&(id, number)).map(|link| link.last_write);
+        held.or_else(|| self.snapshots.own.get(&(id, number)).map(|(_, last)| *last))
+            .or_else(|| {
+                let started = self.snapshots.started.as_ref()?;
+                let (at, _) = started.frontier.get(&id)?;
+                (*at == number).then(|| started.writes.get(&id).copied())?
+            })
+    }
+
+    /// The writes a frontier covers, of the batches this device knows the last write of.
+    fn writes_at(&self, frontier: &Frontier) -> u64 {
+        frontier
+            .iter()
+            .filter_map(|(id, (number, _))| self.last_write_of(*id, *number))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The writes of the batches above `from` and up to `to`.
+    fn writes_between(&self, from: &BTreeMap<DeviceId, u64>, to: &BTreeMap<DeviceId, u64>) -> u64 {
+        to.iter()
+            .map(|(id, &top)| {
+                let low = from.get(id).copied().unwrap_or(0);
+                let before = self.last_write_of(*id, low).unwrap_or(0);
+                let last = self.last_write_of(*id, top).unwrap_or(before);
+                last.saturating_sub(before)
+            })
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The bytes a write is taken to need in a batch whose size is not known: as many as one
+    /// has in the current snapshot, and no fewer than [`WRITE_BYTES`].
+    fn bytes_of_a_write(&self) -> u64 {
+        self.current_header().map_or(WRITE_BYTES, |header| {
+            let body = header.body();
+            body.size
+                .checked_div(self.writes_at(&body.frontier))
+                .unwrap_or(WRITE_BYTES)
+                .max(WRITE_BYTES)
+        })
+    }
+
+    /// The transactions and sealed bytes of the batches above `from` and up to `to`. The file
+    /// keeps no size of a batch: one this run did not see is counted from its writes.
     fn sizes_between(
         &self,
         from: &BTreeMap<DeviceId, u64>,
         to: &BTreeMap<DeviceId, u64>,
     ) -> (u64, u64) {
         let mut total = (0_u64, 0_u64);
+        let write_bytes = self.bytes_of_a_write();
         for (id, &top) in to {
             let low = from.get(id).copied().unwrap_or(0);
             if top <= low {
@@ -1303,22 +1511,27 @@ impl DatabaseSync {
                 .sizes
                 .range(range.clone())
                 .map(|(&(_, n), _)| n)
-                .chain(self.held.range(range).map(|(&(_, n), _)| n))
+                .chain(self.held.range(range.clone()).map(|(&(_, n), _)| n))
+                .chain(self.snapshots.own.range(range).map(|(&(_, n), _)| n))
                 .collect();
             for number in numbers {
-                // A batch whose size this run did not see counts its writes, and no bytes.
                 let (transactions, bytes) = self
                     .snapshots
                     .sizes
                     .get(&(*id, number))
                     .copied()
                     .or_else(|| {
-                        let link = self.held.get(&(*id, number))?;
-                        let writes = link
-                            .last_write
-                            .saturating_sub(link.first_write)
-                            .saturating_add(1);
-                        Some((writes, 0))
+                        let before = match self.held.get(&(*id, number)) {
+                            Some(link) => link.first_write.saturating_sub(1),
+                            None if number == 1 => 0,
+                            None => self.last_write_of(*id, number - 1)?,
+                        };
+                        let last = self.last_write_of(*id, number)?;
+                        let writes = last.saturating_sub(before);
+                        let bytes = writes
+                            .saturating_mul(write_bytes)
+                            .max(self.options.padding_minimum);
+                        Some((writes, bytes))
                     })
                     .unwrap_or_default();
                 total.0 = total.0.saturating_add(transactions);
@@ -1460,6 +1673,12 @@ impl DatabaseSync {
 mod stability;
 #[cfg(test)]
 mod tests;
+
+/// How long a device waits to make a snapshot after `before` others.
+fn turn_after(before: usize) -> u64 {
+    TURN.saturating_mul(u64::try_from(before).unwrap_or(u64::MAX))
+        .min(LONGEST_TURN)
+}
 
 /// Whether `frontier` is at or above `other` for every id `other` names.
 fn reaches(frontier: &Frontier, other: &Frontier) -> bool {

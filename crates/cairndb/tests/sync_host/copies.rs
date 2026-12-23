@@ -275,7 +275,7 @@ fn a_copy_that_writes_after_the_other_claims_writes_under_a_new_id() {
 
 /// Two copies share one record; B writes first, then A claims a batch of the writes they
 /// share: A is refused, keeps and moves nothing of them, and takes new keys; B sends them. A
-/// logs in under the old keys only to add its new ones, and reports nothing under them.
+/// may log in under the old keys, to learn whether it can send, but reports nothing under them.
 #[test]
 fn a_copy_whose_claim_is_refused_moves_nothing_and_reports_nothing_under_the_old_keys() {
     let mut world = World::new(options());
@@ -301,6 +301,7 @@ fn a_copy_whose_claim_is_refused_moves_nothing_and_reports_nothing_under_the_old
     let from = world.signed.len();
     let now = world.now;
     host!(world, a, |h, db| h.start(db, now)).unwrap();
+    world.settle();
     assert_ne!(
         world.devices[a].db().device_id(),
         original,
@@ -323,14 +324,10 @@ fn a_copy_whose_claim_is_refused_moves_nothing_and_reports_nothing_under_the_old
     world.report();
     world.settle();
     for signed in world.signed[from..].iter().filter(|s| s.at == a) {
-        if signed.fingerprint == old_keys {
-            assert!(!signed.report, "A reported under the old keys: {signed:?}");
-            assert_eq!(
-                signed.previous_keys.as_deref(),
-                Some(old_keys.as_slice()),
-                "A logged in under the old keys with no new ones waiting"
-            );
-        }
+        assert!(
+            signed.fingerprint != old_keys || !signed.report,
+            "A reported under the old keys: {signed:?}"
+        );
     }
     assert_ne!(fingerprint(&world, a), old_keys, "A has new keys");
     assert!(batches_under(&world, a, original).len() <= batches_under(&world, b, original).len());

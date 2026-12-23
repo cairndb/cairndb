@@ -81,6 +81,10 @@ pub enum Event<'a> {
         schema_mismatch: u64,
         /// The device ids whose transactions the core refuses with `writeIdReused`.
         refused: Vec<DeviceId>,
+        /// For each device id with transactions quarantined for a cut-off, a snapshot or as
+        /// dependent on one, the lowest write number among them: the machine sets aside what
+        /// depends on them (`spec/sync.md` section 6.6).
+        set_aside: BTreeMap<DeviceId, u64>,
     },
     /// The caller made the content of the snapshot [`Action::MakeSnapshot`] asked for, encrypted
     /// it and uploaded it as a blob (`spec/sync.md` section 8.4): the machine signs the header
@@ -308,8 +312,8 @@ pub enum Action {
         /// The sequence.
         sequence: u64,
     },
-    /// Keep this report of another device, in place of the one kept before from the same
-    /// device (the fingerprint in its header); give them back in
+    /// Keep this report, of another device or this device's own once the relay has it, in place
+    /// of the one kept before from the same device (the fingerprint in its header); give them back in
     /// [`Stored::reports`](super::Stored::reports).
     StoreReport {
         /// The database.
@@ -357,6 +361,14 @@ pub enum Action {
     /// so that after a restart the frontier still counts as held by no one, and no removal,
     /// reset or cut-off names it.
     StartedBroken {
+        /// The database.
+        sync_id: SyncId,
+    },
+    /// A joining device starts to download the snapshot it chose while the relay may still have
+    /// every batch (8.4, "Using one"): set
+    /// [`SyncState::snapshot_tried`](super::SyncState::snapshot_tried), so that after a restart,
+    /// which loses what came of the download, it fetches the batches, each of which is kept.
+    SnapshotTried {
         /// The database.
         sync_id: SyncId,
     },

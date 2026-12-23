@@ -215,16 +215,18 @@ fn by_device(writes: &[LogWrite]) -> BTreeMap<i64, Vec<(i64, usize)>> {
     out
 }
 
+/// The writes of record `?2` of collection `?1`, each with its transaction.
+pub(crate) const WRITES_OF_RECORD: &str =
+    "SELECT w.dev, w.number, w.wall, w.count, w.kind, w.onDelete, t.schema, t.txn, t.saw
+     FROM cairn_writes w JOIN cairn_transactions t ON t.txn = w.txn
+     WHERE w.collection = ?1 AND w.key = ?2";
+
 impl RecordLog {
     /// Loads every write of one record.
     pub fn load(conn: &Connection, collection: CollectionId, key: &str) -> Result<Self> {
         let devs = device_numbers(conn)?;
         let ids: HashMap<i64, DeviceId> = devs.iter().map(|(id, dev)| (*dev, *id)).collect();
-        let mut statement = conn.prepare_cached(
-            "SELECT w.dev, w.number, w.wall, w.count, w.kind, w.onDelete, t.schema, t.txn, t.saw
-             FROM cairn_writes w JOIN cairn_transactions t ON t.txn = w.txn
-             WHERE w.collection = ?1 AND w.key = ?2",
-        )?;
+        let mut statement = conn.prepare_cached(WRITES_OF_RECORD)?;
         let mut rows = statement.query(params![collection, key])?;
         let mut writes = Vec::new();
         let mut vectors = HashMap::new();

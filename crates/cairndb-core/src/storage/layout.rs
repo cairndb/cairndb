@@ -83,7 +83,6 @@ CREATE TABLE cairn_writes (
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX cairn_writes_record ON cairn_writes (collection, key);
-CREATE INDEX cairn_writes_txn ON cairn_writes (txn, number);
 CREATE INDEX cairn_writes_deletes ON cairn_writes (collection, key) WHERE kind = 3;
 
 CREATE TABLE cairn_changes (
@@ -169,10 +168,30 @@ CREATE TABLE cairn_migration_failures (
 INSERT INTO cairn_rules (rule, name) VALUES (1, 'keepBoth'), (2, 'lastWins');
 ";
 
-/// The index that finds a transaction's writes (`spec/storage.md` section 5). Early format 2
-/// files were made without it, so it is created, if missing, whenever a database is opened.
-pub const CREATE_WRITES_TXN_INDEX: &str =
-    "CREATE INDEX IF NOT EXISTS cairn_writes_txn ON cairn_writes (txn, number);";
+/// Format 2 files made before the first release have an index of the writes by transaction. A
+/// transaction's writes are found by their numbers instead ([`of_transaction`]), so it goes when
+/// a database is opened (`spec/storage.md` section 4.6).
+pub const DROP_WRITES_TXN_INDEX: &str = "DROP INDEX IF EXISTS cairn_writes_txn;";
+
+/// `$before`, the writes of the transaction with local number `?1`, `$after`: a statement over
+/// `cairn_writes` that finds them by its primary key, since a transaction's writes are the
+/// numbers `first` to `last` of its device id (`spec/storage.md` section 5).
+macro_rules! of_transaction {
+    ($before:literal) => {
+        crate::storage::of_transaction!($before, "")
+    };
+    ($before:literal, $after:literal) => {
+        concat!(
+            $before,
+            " FROM cairn_writes
+             WHERE dev = (SELECT dev FROM cairn_transactions WHERE txn = ?1)
+               AND number BETWEEN (SELECT first FROM cairn_transactions WHERE txn = ?1)
+                   AND (SELECT last FROM cairn_transactions WHERE txn = ?1)",
+            $after
+        )
+    };
+}
+pub(crate) use of_transaction;
 
 /// The index that finds a record's deletes as the app stores them (`spec/storage.md` section 5),
 /// so a local edit can tell in one lookup that its record has none (section 9.1). Early format 2

@@ -349,6 +349,8 @@ fn a_relay_with_a_snapshot() -> (World, usize, usize, usize) {
         .map(|(id, (n, _))| (*id, *n))
         .collect();
     *world.pruned.borrow_mut() = Some(frontier);
+    // B joined from a snapshot of A's.
+    world.snapshots_asked = 0;
     (world, a, b, c)
 }
 
@@ -406,6 +408,56 @@ fn a_snapshot_that_breaks_off_is_downloaded_less_and_less_often() {
     assert_eq!(world.snapshots_asked, 6);
     assert!(started_from_a_snapshot(&mut world, c));
     assert_same_records(&world, &[a, b, c]);
+}
+
+/// While the relay still has every batch, C starts from the snapshot all the same: it is
+/// smaller than they are (7.3). A relay that gives other bytes for it does not hold C up.
+#[test]
+fn a_new_device_takes_the_snapshot_before_the_batches() {
+    for hostile in [Hostile::No, Hostile::WrongBytes, Hostile::GoneAfterOne] {
+        let honest = matches!(hostile, Hostile::No);
+        let (mut world, a, b, c) = a_relay_with_a_snapshot();
+        *world.pruned.borrow_mut() = None;
+        world.hostile = hostile;
+        world.pair(b, c, CodeKind::Scanned, false);
+        world.settle();
+        assert_eq!(world.snapshots_asked, 1);
+        assert_eq!(started_from_a_snapshot(&mut world, c), honest);
+        world.write(c, 2);
+        world.write(a, 1);
+        world.settle();
+        assert_same_records(&world, &[a, b, c]);
+        assert_no_fork(&world, &[a, b, c]);
+    }
+}
+
+/// C's app closes before the snapshot came, which nothing keeps: the next run takes the
+/// batches, each of which is kept, while the relay has them. Once it deleted them, only the
+/// snapshot is left, and C asks for it in each run.
+#[test]
+fn a_join_cut_off_by_a_restart_goes_on_with_the_batches() {
+    for pruned in [false, true] {
+        let (mut world, a, b, c) = a_relay_with_a_snapshot();
+        if !pruned {
+            *world.pruned.borrow_mut() = None;
+        }
+        world.endless_snapshots_of = Some(c);
+        world.pair(b, c, CodeKind::Scanned, false);
+        world.pass(3);
+        assert_eq!(world.snapshots_asked, 1);
+        world.restart(c);
+        world.pass(3);
+        if pruned {
+            assert_eq!(world.snapshots_asked, 2);
+            world.endless_snapshots_of = None;
+            world.restart(c);
+        } else {
+            assert_eq!(world.snapshots_asked, 1);
+        }
+        world.settle();
+        assert_eq!(started_from_a_snapshot(&mut world, c), pruned);
+        assert_same_records(&world, &[a, b, c]);
+    }
 }
 
 /// C pairs and starts from the snapshot (8.4), loading its content into its empty database,

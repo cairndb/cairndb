@@ -18,6 +18,7 @@ use crate::snapshot::SnapshotId;
 /// [`SyncState::default`] is a database that was created by this device and not yet
 /// [`Created`](super::Action::Created).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // each flag is one independent fact to keep
 pub struct SyncState {
     /// Whether [`Action::Created`](super::Action::Created) came, for a database this device
     /// created; `true` for one it joined.
@@ -67,6 +68,10 @@ pub struct SyncState {
     /// The frontier of the last [`Action::CompactTo`](super::Action::CompactTo) given; empty
     /// if none.
     pub compacted: BTreeMap<DeviceId, FrontierBatch>,
+    /// Whether this device, while joining, began to download a snapshot it chose, from
+    /// [`Action::SnapshotTried`](super::Action::SnapshotTried). The caller clears it with
+    /// [`SyncState::target`].
+    pub snapshot_tried: bool,
 }
 
 /// The keys of the parts in the encoding, in the order of [`SyncState`]'s fields.
@@ -86,6 +91,7 @@ mod key {
     pub(super) const STARTED_FROM: u64 = 13;
     pub(super) const COMPACTED: u64 = 14;
     pub(super) const STARTED_BROKEN: u64 = 15;
+    pub(super) const SNAPSHOT_TRIED: u64 = 16;
 }
 
 impl SyncState {
@@ -164,6 +170,10 @@ impl SyncState {
             key::STARTED_BROKEN,
             self.started_broken.then_some(Item::Bool(true)),
         );
+        put(
+            key::SNAPSHOT_TRIED,
+            self.snapshot_tried.then_some(Item::Bool(true)),
+        );
         Item::Map(
             parts
                 .into_iter()
@@ -237,6 +247,7 @@ impl SyncState {
                     }
                 }
                 key::STARTED_BROKEN => state.started_broken = only_true(item)?,
+                key::SNAPSHOT_TRIED => state.snapshot_tried = only_true(item)?,
                 _ => return Err(Error::Malformed),
             }
         }

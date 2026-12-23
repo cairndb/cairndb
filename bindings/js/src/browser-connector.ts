@@ -45,7 +45,7 @@ export const browserConnector: Connector = {
       "In a Worker",
       location.href,
     );
-    return connectWorker(
+    const connection = await connectWorker(
       workerPort(options.workerUrl, `cairndb:${String(options.name)}`),
       {
         kind: "init",
@@ -57,6 +57,7 @@ export const browserConnector: Connector = {
       },
       answerer(encryption),
     );
+    return options.sync ? flushedWhenHidden(connection) : connection;
   },
 
   async changeFiles({ location, change, from, to }: ChangeFilesOptions): Promise<void> {
@@ -85,6 +86,29 @@ export const browserConnector: Connector = {
     );
   },
 };
+
+/**
+ * `connection`, whose sync sends the writes it still gathers as soon as the page is hidden: a
+ * browser may stop a page in the background, or end it, without another word.
+ */
+export function flushedWhenHidden(connection: Connection): Connection {
+  if (typeof document === "undefined") return connection;
+  const changed = () => {
+    if (document.visibilityState !== "hidden") return;
+    // A database that does not sync yet refuses; there is nothing to send then.
+    connection.request({ op: "sync", call: "flush", args: [] }).catch(() => {});
+  };
+  document.addEventListener("visibilitychange", changed);
+  return {
+    request: (request) => connection.request(request),
+    listen: (listener) => connection.listen(listener),
+    giveUp: () => connection.giveUp?.(),
+    close() {
+      document.removeEventListener("visibilitychange", changed);
+      return connection.close();
+    },
+  };
+}
 
 /**
  * A new Worker of the package (or of the app's `workerUrl`). The package's own is made with

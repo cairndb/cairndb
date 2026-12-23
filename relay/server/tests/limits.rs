@@ -16,7 +16,7 @@ use cairndb_sync::Error;
 use cairndb_sync::device_list::{
     Body as EntryBody, DeviceList, Entry, EpochStart, Hash, Kind, LastBatch, device_id,
 };
-use cairndb_sync::protocol::{Body, ErrorCode, MAX_GRANT_HASHES, Outcome, Value};
+use cairndb_sync::protocol::{Body, ErrorCode, MAX_GRANT_HASHES, Message, Outcome, Value};
 use cairndb_sync::snapshot::{HeaderBody, SnapshotHeader};
 use common::*;
 use sha2::{Digest, Sha256};
@@ -215,6 +215,46 @@ fn snapshot_headers_are_kept_a_few_at_a_time() {
     assert_eq!(oldest.body().snapshot_id, snapshot_id(2));
     assert!(held(&world, shared));
     assert!(held(&world, CONTENT));
+}
+
+/// Devices weigh the next snapshot against the size of the current one, so a header whose size
+/// is not its content's is refused (8.4, "Upload").
+#[test]
+fn a_header_gives_the_size_of_its_content() {
+    let mut world = World::new();
+    world.ready_for_snapshots();
+    let header = SnapshotHeader::decode(&world.header(0, None, 0)).unwrap();
+    for size in [0, CONTENT.len() as u64 - 1, u64::MAX] {
+        let body = HeaderBody {
+            size,
+            ..header.body().clone()
+        };
+        let false_size = SnapshotHeader::sign(body, &world.a, &SEEDED).unwrap();
+        let reply = world.put_snapshot(false_size.encode());
+        assert_eq!(reply, error(ErrorCode::Malformed), "{size}");
+    }
+    assert_eq!(world.put_snapshot(header.encode()), Body::Ok);
+}
+
+/// A grant sent alone is told to the other devices, whose keys it may hold: `heads` is pushed
+/// (5.2). One stored before is not told again.
+#[test]
+fn a_new_grant_pushes_heads() {
+    let mut world = World::new();
+    let grant = grant_to_a(&world, &world.b, 1, 0);
+    let mut pushed = || {
+        world.now += 2_000;
+        let append = Body::AppendEntries {
+            sync_id: SYNC_ID,
+            entries: Vec::new(),
+            grants: vec![grant.clone()],
+        };
+        let bytes = Message::new(1_000, append).encode();
+        let out = world.relay.receive(B, &bytes, world.now, &SEEDED);
+        matches!(reply(&out, A, 0), Some(Body::Heads { .. }))
+    };
+    assert!(pushed());
+    assert!(!pushed());
 }
 
 /// A grant of epoch `epoch`'s key to A, made by `maker`, told apart by `n` in its last bytes

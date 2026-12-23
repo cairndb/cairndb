@@ -353,6 +353,7 @@ fn devices(port: u16) -> [Device; 2] {
             quarantined: 0,
             schema_mismatch: 0,
             refused: Vec::new(),
+            set_aside: BTreeMap::new(),
         };
         device.handle(port, core);
         device.handle(port, Event::Start);

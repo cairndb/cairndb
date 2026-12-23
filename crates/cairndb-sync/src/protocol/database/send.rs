@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 use cairndb_crypto::RandomSource;
 
-use super::{DatabaseSync, Requested};
+use super::{DatabaseSync, Requested, Session};
 use crate::SendError;
 use crate::batch::{Header, OwnChain, Received, Waiting, open, span};
 use crate::device_list::{DeviceId, Entry, Hash};
@@ -85,41 +85,37 @@ impl OwnBatch {
 
 impl DatabaseSync {
     /// The device made `transactions` (their canonical encodings, the core's own entries, in
-    /// order) at `now`: they go into the batching window, and what is ready is sealed.
-    ///
-    /// # Errors
-    ///
-    /// The random source's error when it has none to give; the transactions not sealed yet
-    /// stay in memory and are sealed at the next call.
-    pub(crate) fn own_transactions<R: RandomSource + ?Sized>(
-        &mut self,
-        transactions: Vec<Vec<u8>>,
-        now: u64,
-        random: &R,
-        out: &mut Vec<Action>,
-    ) -> Result<(), R::Error> {
+    /// order) at `now`: they wait for the batching window, and until they can be sent.
+    pub(crate) fn own_transactions(&mut self, transactions: Vec<Vec<u8>>, now: u64) {
         for transaction in transactions {
-            let ready = self.gatherer.add(transaction, now);
-            self.unsealed.extend(ready);
+            self.gatherer.add(transaction, now);
         }
-        self.seal(random, out)
     }
 
-    /// The batching window may have ended at `now`; or the app ended it (`flushSync`).
-    pub(crate) fn poll_window<R: RandomSource + ?Sized>(
-        &mut self,
-        now: u64,
-        flush: bool,
-        random: &R,
-        out: &mut Vec<Action>,
-    ) -> Result<(), R::Error> {
-        let ready = if flush {
-            self.gatherer.flush(now)
-        } else {
-            self.gatherer.poll(now)
-        };
-        self.unsealed.extend(ready);
-        self.seal(random, out)
+    /// The app ended the batching window (`flushSync`): what waits goes as soon as it can.
+    pub(crate) fn flush_window(&mut self) {
+        self.gatherer.flush();
+    }
+
+    /// Whether own transactions may be sealed now. Only when the batch can be sent: logged in,
+    /// the list's news fetched, under a current epoch, with every batch sealed before
+    /// acknowledged. Until then they wait together, since each batch costs its signature for
+    /// good (7.5, "Batching").
+    ///
+    /// A removed device seals nothing more; one that needs new keys seals nothing under its id,
+    /// and one changing its keys seals under the new id once the relay holds the entry that adds
+    /// it (7.9).
+    pub(super) fn may_seal(&self) -> bool {
+        self.session == Session::Open
+            && self.list_fetched
+            && !self.lifecycle.is_identity_session()
+            && !self.list.state().removed().contains(&self.fingerprint)
+            && self.lifecycle.is_settled()
+            && !self.lifecycle.is_new_keys_needed()
+            && !self.lifecycle.is_epoch_refused()
+            && !self.own_epoch_unstored()
+            && self.own_batches_acknowledged()
+            && self.keys.current(&self.list).is_some()
     }
 
     /// Whether the current epoch was started by an entry of this device that the relay has not
@@ -134,29 +130,31 @@ impl DatabaseSync {
             .any(|bytes| Entry::decode(bytes).is_ok_and(|entry| entry.hash() == epoch.entry))
     }
 
-    /// Seals the groups of own transactions that wait, under the current epoch's key. Nothing
+    /// Seals the own transactions whose window has ended at `now`, if they can be sent
+    /// ([`DatabaseSync::may_seal`]), under the current epoch's key. Nothing
     /// is sealed while the list has no current epoch (it needs a rotation, 6.5) or this device
     /// lacks its key: the groups wait. A group that cannot be signed (not under one of this
     /// device's ids, or not continuing its chain) is not dropped (12.1): it and the later
     /// groups of its device id stay, in order, with the error in the status.
     pub(crate) fn seal<R: RandomSource + ?Sized>(
         &mut self,
+        now: u64,
         random: &R,
         out: &mut Vec<Action>,
     ) -> Result<(), R::Error> {
-        // A removed device seals nothing more; one that needs new keys seals nothing under its
-        // id, and one changing its keys seals under the new id once the relay holds the entry
-        // that adds it (7.9).
-        if self.list.state().removed().contains(&self.fingerprint)
-            || !self.lifecycle.is_settled()
-            || self.lifecycle.is_new_keys_needed()
-            || self.lifecycle.is_epoch_refused()
-            || self.own_epoch_unstored()
-        {
+        if !self.may_seal() {
             return Ok(());
         }
+        // Its own removal waits for what this device wrote (7.7).
+        if self.lifecycle.is_leaving() {
+            self.gatherer.flush();
+        }
+        let most = usize::try_from(self.transfers.put.bytes()).unwrap_or(usize::MAX);
+        let ready = self.gatherer.take(now, most);
+        self.unsealed.extend(ready);
         let mut kept: VecDeque<Vec<Vec<u8>>> = VecDeque::new();
         let mut stuck: BTreeSet<Option<DeviceId>> = BTreeSet::new();
+        let mut sealed = false;
         let result = loop {
             let Some(transactions) = self.unsealed.pop_front() else {
                 break Ok(());
@@ -208,6 +206,7 @@ impl DatabaseSync {
                     break Err(error);
                 }
             };
+            sealed = true;
             self.chains.insert(device_id, next);
             self.snapshots
                 .own
@@ -234,6 +233,9 @@ impl DatabaseSync {
         while let Some(group) = kept.pop_back() {
             self.unsealed.push_front(group);
         }
+        if sealed && self.gatherer.waiting() == 0 && self.unsealed.is_empty() {
+            self.claim_held(now);
+        }
         result
     }
 
@@ -245,15 +247,24 @@ impl DatabaseSync {
             .and_then(|b| b.hash)
     }
 
-    /// Whether every own transaction past the batching window is sealed, and the relay has
-    /// acknowledged every batch under this device's current ids: batches under the ids of keys
-    /// replaced after a conflict do not hold reports or a leave back (7.9).
+    /// Whether every own transaction is sealed, and the relay has acknowledged every batch under
+    /// this device's current ids. A report says so of what came before it (8.1): a transaction
+    /// sealed after it must have seen all it names.
     pub(super) fn own_batches_settled(&self) -> bool {
-        self.unsealed.iter().all(Vec::is_empty)
-            && self
-                .unacked
-                .iter()
-                .all(|batch| !self.own_ids.contains(&batch.device_id))
+        !self.has_unsealed() && self.own_batches_acknowledged()
+    }
+
+    /// Whether own transactions wait to be sealed.
+    pub(super) fn has_unsealed(&self) -> bool {
+        self.gatherer.waiting() > 0 || !self.unsealed.iter().all(Vec::is_empty)
+    }
+
+    /// Whether the relay has acknowledged every batch under this device's current ids: those
+    /// under the ids of keys replaced after a conflict hold nothing back (7.9).
+    fn own_batches_acknowledged(&self) -> bool {
+        self.unacked
+            .iter()
+            .all(|batch| !self.own_ids.contains(&batch.device_id))
     }
 
     /// Own transactions not yet acknowledged: waiting in the window, waiting to be sealed, or
@@ -532,6 +543,8 @@ impl DatabaseSync {
         self.unacked
             .retain(|b| !(b.device_id == device_id && b.number >= number));
         self.blocked.remove(&device_id);
+        // It may name batches dropped here, which no other device will ever hold.
+        self.reports.claim = None;
         // The relay's batches at those numbers are the ones; this device's hashes are not.
         self.snapshots
             .own

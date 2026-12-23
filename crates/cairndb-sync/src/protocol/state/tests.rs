@@ -89,6 +89,7 @@ fn state_of(case: &Value) -> SyncState {
         started_from: part("startedFrom")
             .map(|from| (fixed(&from["snapshotId"]), vector(&from["versionVector"]))),
         started_broken: part("startedBroken").is_some_and(|v| v.as_bool().unwrap()),
+        snapshot_tried: part("snapshotTried").is_some_and(|v| v.as_bool().unwrap()),
         compacted: part("compacted").map_or_else(BTreeMap::new, |map| {
             map.as_object()
                 .unwrap()

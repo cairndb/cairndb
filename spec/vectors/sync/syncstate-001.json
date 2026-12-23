@@ -53,9 +53,10 @@
           "versionVector": { "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a": 40 }
         },
         "compacted": { "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a": [2, 40] },
-        "startedBroken": true
+        "startedBroken": true,
+        "snapshotTried": true
       },
-      "cbor": "af01f5024561646d697403a2500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a03500b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00045820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa051b000001a3186577c006815820abababababababababababababababababababababababababababababababab07814401020304088142050609f50a020b81825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc070c84815820dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd815820eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeef40f0d82505e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a18280ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a820218280ff5"
+      "cbor": "b001f5024561646d697403a2500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a03500b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00045820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa051b000001a3186577c006815820abababababababababababababababababababababababababababababababab07814401020304088142050609f50a020b81825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc070c84815820dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd815820eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeef40f0d82505e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a18280ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a820218280ff510f5"
     }
   ]
 }

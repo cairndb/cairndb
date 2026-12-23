@@ -26,7 +26,9 @@ Give them to `sync()`. An option outside its values makes the sync calls fail wi
 |---|---|---|---|
 | `when` | `"live"`, `"interval"` or `"manual"` | `"live"` | As soon as the relay has changes, on a timer, or only when you call `syncNow` |
 | `interval` | number (ms) | 30,000 | Time between exchanges with `when: "interval"` |
-| `batchWindow` | number (ms) | 2,000 | How long writes gather before they are sent together; 0 sends each at once |
+| `batchWindow` | number (ms) | 2,000 | How long writes gather after a send, to go together. The first write after a pause goes at once. 0 makes none wait |
+| `steadyBatchWindow` | number (ms) | 10,000 | The same after five sends in a row, so that long editing uses less data. Set it to 2,000 for changes to arrive sooner while someone keeps typing |
+| `reportInterval` | number (ms) | 3,600,000 | How often a device tells the others which changes it holds, from 10,000. When others wait for it, it tells them after a minute. With a longer time, `devices` shows older report times, and old changes and files leave the relay later |
 | `reconnect` | `{ first, max }` (ms) | 1,000 and 60,000 | How long to wait before connecting again, doubling each time |
 
 ### Files
@@ -48,7 +50,7 @@ Give them to `sync()`. An option outside its values makes the sync calls fail wi
 | `maxSnapshotBytes` | number | 1 GiB | The largest copy of the database a new device downloads when it joins. From 1 MiB; more than 1 GiB counts as 1 GiB. Opening it takes about twice its size in memory. A larger one is not taken, and not asked for again while the database is open: the notice `snapshotNotTaken` gives the reason `tooLarge`. To take it, open the database again with a higher value |
 | `wasmUrl` | URL or string | next to the package | The address of the encryption build's wasm file, if you serve it elsewhere |
 
-`sync` also takes `catchUpMemory`, `deadAfter`, `joinRetry`, `keepAlive`, `maxBatchBytes`, `paddingMinimum`, `replyTimeout`, `reportInterval`, `retryLater`, `snapshotBytes`, `snapshotTransactions` and `waitingBatchAge`. The [specification, section 16](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#16-options) gives their meaning and ranges.
+`sync` also takes `catchUpMemory`, `deadAfter`, `joinRetry`, `keepAlive`, `maxBatchBytes`, `paddingMinimum`, `replyTimeout`, `retryLater`, `snapshotBytes`, `snapshotTransactions` and `waitingBatchAge`. The [specification, section 16](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#16-options) gives their meaning and ranges.
 
 ## Status
 
@@ -56,7 +58,7 @@ Give them to `sync()`. An option outside its values makes the sync calls fail wi
 
 | Field | What it holds |
 |---|---|
-| `state` | `off`, `joining`, `connecting`, `syncing`, `upToDate`, `waiting` (before trying again) or `stopped` |
+| `state` | `off`, `joining`, `connecting`, `syncing`, `upToDate`, `waiting` (before trying again, or for a key from another device before it can send) or `stopped` |
 | `pendingUp` | Transactions of this device the relay has not stored yet |
 | `pendingEntries` | Changes to the device list that this device sends and the relay has not stored yet |
 | `pendingDown` | Batches (groups of transactions) on the relay this device has not taken in yet |

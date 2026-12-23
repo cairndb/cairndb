@@ -33,6 +33,7 @@ use crate::merge::clock::WallCache;
 use crate::merge::quarantine;
 use crate::merge::record_log::device_numbers;
 use crate::platform::DeviceId;
+use crate::storage::of_transaction;
 
 /// The version of the snapshot content's form this core writes and the newest it reads.
 pub const SNAPSHOT_FORMAT: u64 = 1;
@@ -279,7 +280,7 @@ impl Database {
             }
             let has_writes: bool = self
                 .conn
-                .prepare_cached("SELECT EXISTS (SELECT 1 FROM cairn_writes WHERE txn = ?1)")?
+                .prepare_cached(of_transaction!("SELECT EXISTS (SELECT 1", ")"))?
                 .query_row([row.txn], |r| r.get(0))?;
             if has_writes {
                 return write_item(out, &encode_transaction(&self.conn, row.txn)?);

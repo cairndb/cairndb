@@ -17,6 +17,13 @@ use crate::schema::{CollectionDef, Schema};
 use crate::storage;
 use crate::storage::derived;
 
+/// The records with writes made under a schema version newer than `?1`. Read from the
+/// transactions (`CROSS JOIN` keeps that order): few are newer, and the log has many writes.
+pub(crate) const WRITES_NEWER_THAN: &str = "SELECT DISTINCT w.collection, w.key
+     FROM cairn_transactions t
+     CROSS JOIN cairn_writes w ON w.dev = t.dev AND w.number BETWEEN t.first AND t.last
+     WHERE t.schema > ?1";
+
 impl Database {
     /// Moves the database to the newest of `schemas`, the app's full list of schema versions,
     /// which must hold every version the database already has, unchanged.
@@ -196,10 +203,7 @@ impl Database {
             let view = self.view(name)?;
             derived::refresh_collection(self, &view)?;
         }
-        let mut statement = self.conn.prepare(
-            "SELECT DISTINCT w.collection, w.key FROM cairn_writes w
-             JOIN cairn_transactions t ON t.txn = w.txn WHERE t.schema > ?1",
-        )?;
+        let mut statement = self.conn.prepare(WRITES_NEWER_THAN)?;
         for record in statement.query_map([old_version], |r| Ok((r.get(0)?, r.get(1)?)))? {
             records.insert(record?);
         }

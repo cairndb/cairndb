@@ -127,7 +127,18 @@ impl Database {
             return Ok(ApplyReport::default());
         }
         self.in_received_transaction(Partly::Kept, |db, touched| {
-            db.apply_in_transaction(entries, touched)
+            let mut report = db.apply_in_transaction(entries, touched)?;
+            // A quarantined transaction may have waited for one of these, and one held back
+            // here for it in turn.
+            while db.take_back_waiting(touched)? && report.held_back > 0 {
+                let again = db.apply_in_transaction(entries, touched)?;
+                report = ApplyReport {
+                    applied: report.applied + again.applied,
+                    already_held: report.already_held,
+                    ..again
+                };
+            }
+            Ok(report)
         })
     }
 
@@ -1050,7 +1061,7 @@ mod tests {
         let first = a.entries_page(&BTreeMap::new(), None, 2 * size).unwrap();
         for txn in 2..=6 {
             a.conn
-                .execute("DELETE FROM cairn_writes WHERE txn = ?1", [txn])
+                .execute(crate::storage::of_transaction!("DELETE"), [txn])
                 .unwrap();
             a.conn
                 .execute("DELETE FROM cairn_transactions WHERE txn = ?1", [txn])
@@ -1210,21 +1221,48 @@ mod tests {
         }
     }
 
+    /// Every statement that finds writes by their transaction reads its writes alone, by the
+    /// primary key.
     #[test]
-    fn the_writes_of_a_transaction_are_found_by_index() {
+    fn the_writes_of_a_transaction_are_found_by_their_numbers() {
+        use crate::storage::of_transaction;
         let (db, _) = open(b'A');
-        let plan: Vec<String> = db
-            .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {WRITES_OF_TRANSACTION}"))
-            .unwrap()
-            .query_map([1], |r| r.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            plan,
-            ["SEARCH cairn_writes USING INDEX cairn_writes_txn (txn=?)"],
-            "{plan:?}"
-        );
+        let of_one = "SEARCH cairn_writes USING PRIMARY KEY (dev=? AND number>? AND number<?)";
+        let transaction = "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)";
+        let of_each = "SEARCH w USING PRIMARY KEY (dev=? AND number>? AND number<?)";
+        for (statement, expected) in [
+            (WRITES_OF_TRANSACTION, of_one),
+            (of_transaction!("DELETE"), of_one),
+            (of_transaction!("SELECT EXISTS (SELECT 1", ")"), of_one),
+            (of_transaction!("SELECT DISTINCT collection, key"), of_one),
+            (of_transaction!("SELECT collection, key"), of_one),
+            (
+                crate::merge::exchange::compact::WITH_WRITES,
+                "SEARCH w EXISTS USING PRIMARY KEY (dev=? AND number>? AND number<?)",
+            ),
+            (crate::merge::quarantine::HAS_ALL_WRITES, of_each),
+            // From a record's or a collection's writes to their transactions.
+            (crate::merge::record_log::WRITES_OF_RECORD, transaction),
+            (crate::migrate::moving::RECORDS_BELOW, transaction),
+            (crate::database::WRITES_NEWER_THAN, of_each),
+        ] {
+            let mut statement = db
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+                .unwrap();
+            let parameters = vec![1; statement.parameter_count()];
+            let plan: Vec<String> = statement
+                .query_map(rusqlite::params_from_iter(parameters), |r| r.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(plan.iter().any(|step| step == expected), "{plan:?}");
+            assert!(
+                !plan
+                    .iter()
+                    .any(|step| step.starts_with("SCAN w") || step.starts_with("SCAN cairn_writes")),
+                "{plan:?}"
+            );
+        }
     }
 }

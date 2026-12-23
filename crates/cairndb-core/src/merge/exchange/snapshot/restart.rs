@@ -17,7 +17,7 @@ use crate::encoding::cbor::{self, Item};
 use crate::error::{Error, ErrorKind, Result};
 use crate::platform::DeviceId;
 use crate::schema::chain::CollectionId;
-use crate::storage::derived;
+use crate::storage::{derived, of_transaction};
 
 impl Database {
     /// For a transaction of the content (`device`'s, from write `first`, with `digest`) at
@@ -336,9 +336,7 @@ impl Database {
         for &(txn, ..) in moving {
             let writes = self
                 .conn
-                .prepare_cached(
-                    "SELECT dev, number FROM cairn_writes WHERE txn = ?1 ORDER BY number",
-                )?
+                .prepare_cached(of_transaction!("SELECT dev, number", " ORDER BY number"))?
                 .query_map([txn], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (dev, number) in writes {
@@ -417,9 +415,9 @@ impl Database {
                 "UPDATE cairn_transactions SET digest = ?1 WHERE txn = ?2",
                 params![digest.to_vec(), txn],
             )?;
-            let mut touched = self.conn.prepare_cached(
-                "SELECT DISTINCT collection, key FROM cairn_writes WHERE txn = ?1",
-            )?;
+            let mut touched = self
+                .conn
+                .prepare_cached(of_transaction!("SELECT DISTINCT collection, key"))?;
             for record in touched.query_map([txn], |r| Ok((r.get(0)?, r.get(1)?)))? {
                 records.insert(record?);
             }

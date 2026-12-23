@@ -16,7 +16,7 @@ use crate::log::LogLevel;
 use crate::merge::exchange::encode_transaction;
 use crate::platform::DeviceId;
 use crate::schema::chain::CollectionId;
-use crate::storage::derived;
+use crate::storage::{derived, of_transaction};
 
 /// What taking an id leaves for the database to switch to once the SQLite transaction commits.
 pub(super) struct Taken {
@@ -448,9 +448,9 @@ impl Database {
                     txn
                 ],
             )?;
-            let mut touched = self.conn.prepare_cached(
-                "SELECT DISTINCT collection, key FROM cairn_writes WHERE txn = ?1",
-            )?;
+            let mut touched = self
+                .conn
+                .prepare_cached(of_transaction!("SELECT DISTINCT collection, key"))?;
             for record in touched.query_map([txn], |r| Ok((r.get(0)?, r.get(1)?)))? {
                 records.insert(record?);
             }

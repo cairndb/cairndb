@@ -94,8 +94,12 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         // Only a whole blob uploaded as snapshot content: a header that named an attachment
         // would have the deletion pass delete it once the header is gone.
         let blob = self.store.blob(&sync_id, &body.address).map_err(internal)?;
-        if !blob.is_some_and(|b| b.snapshot && b.is_complete()) {
+        let Some(blob) = blob.filter(|b| b.snapshot && b.is_complete()) else {
             return Err(ErrorCode::BlobNotFound.into());
+        };
+        // Devices weigh the next snapshot against this size: a false one would put it off.
+        if body.size != blob.size {
+            return Err(ErrorCode::Malformed.into());
         }
         // A header counts against the quota as the rest does (10.3).
         if let Some(quota) = self.settings.quota_bytes {

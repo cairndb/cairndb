@@ -12,7 +12,7 @@ const OTHER: [u8; 16] = [7; 16];
 
 impl Fixture {
     /// Connects again after a close and logs in; returns the id of the `getHeads` that follows.
-    fn reconnect(&mut self) -> u32 {
+    pub(super) fn reconnect(&mut self) -> u32 {
         self.now = self.connection.wakes_at().unwrap();
         assert_eq!(self.handle(Event::Timer), [Action::Connect]);
         self.handle(Event::Connected);
@@ -172,25 +172,20 @@ fn pings_answered_do_not_make_a_fetch_wait_without_end() {
 /// and a small one is not.
 #[test]
 fn an_upload_that_cannot_be_smaller_is_waited_for_longer() {
-    for (records, waits) in [(6, [10_000, 10_000, 20_000, 40_000]), (1, [10_000; 4])] {
+    for (padding, waits) in [
+        (256 << 10, [10_000, 20_000, 40_000, 80_000]),
+        (32 << 10, [10_000; 4]),
+    ] {
         let mut f = Fixture::with(SyncOptions {
             keep_alive: 5_000,
             dead_after: 10_000,
             reply_timeout: 10_000,
-            padding_minimum: 32 << 10,
-            batch_window: 0,
+            padding_minimum: padding,
             ..SyncOptions::default()
         });
         f.logged_in();
-        let transactions = (1..=records).map(|n| test_transaction(DEVICE_ID, n, 1));
-        let transactions = transactions.collect();
-        let own = Event::Transactions {
-            sync_id: SYNC_ID,
-            transactions,
-        };
-        let put = sent(&f.handle(own));
-        assert!(matches!(put[0].body, Body::PutBatches { .. }));
-        // Two connections lost, and the parts are the least.
+        f.put_one();
+        // One batch goes whole, so only its wait can grow.
         f.handle(Event::Closed);
         for wait in waits {
             let heads = f.reconnect();
@@ -237,6 +232,7 @@ fn with_no_room_for_a_request_nothing_wakes_until_a_reply() {
     let heads = f.ask();
     f.receive(heads, refusal(300_000));
     let mut waiting = Vec::new();
+    let mut written = false;
     loop {
         let at = f.connection.wakes_at().unwrap();
         assert!(at > f.now, "a wake at {at}, now {}", f.now);
@@ -246,7 +242,16 @@ fn with_no_room_for_a_request_nothing_wakes_until_a_reply() {
             break;
         }
         waiting.extend(sent(&actions));
+        if waiting.len() == 32 && !written {
+            written = true;
+            let own = Event::Transactions {
+                sync_id: SYNC_ID,
+                transactions: vec![test_transaction(DEVICE_ID, 1, 1)],
+            };
+            assert_eq!(f.handle(own), [], "sealed once it can be sent");
+        }
     }
+    assert!(written);
     assert_eq!(waiting.len(), 32);
     let last = waiting.pop().unwrap();
     assert!(waiting.iter().all(|ping| ping.body == Body::Ping));

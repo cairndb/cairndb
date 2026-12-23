@@ -107,7 +107,9 @@ pub enum State {
     Syncing,
     /// Nothing is due.
     UpToDate,
-    /// Waiting before connecting again (backoff, or no network).
+    /// Waiting before connecting again (backoff, or no network), or for the key of the current
+    /// epoch, which another device gives (6.5): until it comes, this device's writes are not
+    /// sent.
     Waiting,
     /// Stopped until the app changes something; [`Status::error`] says why.
     Stopped,

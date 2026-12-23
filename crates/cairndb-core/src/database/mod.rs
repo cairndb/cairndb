@@ -56,6 +56,8 @@ use local_id::LocalDevice;
 
 pub use layer::{FileLayer, LayerSettings};
 pub(crate) use meta::{meta_i64, set_meta, write_number_to_i64};
+#[cfg(test)]
+pub(crate) use moves::WRITES_NEWER_THAN;
 pub use open::OpenOptions;
 pub use settings::{Checkpoint, Durability};
 pub use swap::FileChange;

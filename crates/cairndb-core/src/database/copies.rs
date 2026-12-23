@@ -11,7 +11,7 @@ use super::{Database, SqlTransaction};
 use crate::error::{ErrorKind, Result, err};
 use crate::log::LogLevel;
 use crate::platform::DeviceId;
-use crate::storage::derived;
+use crate::storage::{derived, of_transaction};
 
 impl Database {
     /// Moves the transaction `txn`, with `writes` writes made under the device id whose `dev`
@@ -116,7 +116,7 @@ impl Database {
     pub(crate) fn recompute_transaction(&self, txn: i64) -> Result<()> {
         let records = self
             .conn
-            .prepare("SELECT DISTINCT collection, key FROM cairn_writes WHERE txn = ?1")?
+            .prepare(of_transaction!("SELECT DISTINCT collection, key"))?
             .query_map([txn], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         derived::recompute(self, records)

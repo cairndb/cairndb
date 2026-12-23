@@ -156,8 +156,19 @@ export class SyncDriver {
     this.#wire.keyWrap = undefined;
   }
 
-  /** Stops everything: the database is closing. */
+  /**
+   * Stops everything: the database is closing. The writes still gathered go first, if they can
+   * be sent now; the socket sends what it was given before it closes. Others wait in the
+   * database for the next open.
+   */
   close(): void {
+    if (this.#sync.running) {
+      try {
+        this.#host.run(() => this.#sync.flush(this.#host.database(), Date.now()));
+      } catch {
+        // They stay in the database, and closing goes on.
+      }
+    }
     this.#stopped = true;
     this.#aborts.abort();
     if (this.#timer !== undefined) clearTimeout(this.#timer);

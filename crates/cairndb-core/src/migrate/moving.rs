@@ -32,6 +32,12 @@ fn collections_with_steps(db: &Database, version: u32) -> Vec<CollectionId> {
         .collect()
 }
 
+/// The records of collection `?1` with writes made under a schema version below `?2`, and how
+/// many each has.
+pub(crate) const RECORDS_BELOW: &str =
+    "SELECT w.key, count(*) FROM cairn_writes w JOIN cairn_transactions t ON t.txn = w.txn
+     WHERE w.collection = ?1 AND t.schema < ?2 GROUP BY w.key ORDER BY w.key";
+
 /// The records of `collection` with writes made under a version older than `version`, and how
 /// many such writes each has.
 fn records_to_translate(
@@ -39,10 +45,7 @@ fn records_to_translate(
     collection: CollectionId,
     version: u32,
 ) -> Result<Vec<(String, u64)>> {
-    let mut statement = db.conn.prepare(
-        "SELECT w.key, count(*) FROM cairn_writes w JOIN cairn_transactions t ON t.txn = w.txn
-         WHERE w.collection = ?1 AND t.schema < ?2 GROUP BY w.key ORDER BY w.key",
-    )?;
+    let mut statement = db.conn.prepare(RECORDS_BELOW)?;
     let rows = statement
         .query_map(params![collection, version], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))

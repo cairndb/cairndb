@@ -1,5 +1,5 @@
 //! Reports on the relay (`spec/sync.md` sections 8.1 and 10.3): `putReport` keeps the latest
-//! of each device, `fetchReports` gives them. The relay reads only a report's header; devices
+//! of each device, `fetchReports` gives the others'. The relay reads only a report's header; devices
 //! check the rest.
 
 use cairndb_sync::device_list::SyncId;
@@ -60,18 +60,23 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .map_err(internal)
     }
 
-    /// `fetchReports`: the latest report of each device.
+    /// `fetchReports`: the latest report of each device but the one that asks, which knows its
+    /// own.
     pub(crate) fn fetch_reports(
         &mut self,
         connection: ConnectionId,
         sync_id: SyncId,
     ) -> Result<Body, Refusal> {
         self.database(&sync_id)?;
-        self.session(connection, &sync_id, false, false)?;
+        let asker = self.session(connection, &sync_id, false, false)?.signer;
         let reports = self.store.reports(&sync_id).map_err(internal)?;
         Ok(Body::Reports {
             sync_id,
-            reports: reports.into_values().map(|(_, report)| report).collect(),
+            reports: reports
+                .into_iter()
+                .filter(|(device, _)| *device != asker)
+                .map(|(_, (_, report))| report)
+                .collect(),
         })
     }
 }

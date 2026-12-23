@@ -24,7 +24,7 @@ use crate::merge::record_log::{LogWrite, RecordLog, device_numbers};
 use crate::platform::DeviceId;
 use crate::schema::chain::{CollectionId, FieldId};
 use crate::sort::sort;
-use crate::storage::{kind, op};
+use crate::storage::{kind, of_transaction, op};
 
 /// What [`Database::compact_to`] removed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,6 +60,13 @@ struct Candidate {
     last: i64,
     records: Vec<RecordKey>,
 }
+
+/// The transactions made under a schema version up to `?1` that still have writes.
+pub(crate) const WITH_WRITES: &str = "SELECT t.txn, t.dev, t.first, t.last
+     FROM cairn_transactions t
+     WHERE t.schema <= ?1 AND EXISTS (SELECT 1 FROM cairn_writes w
+       WHERE w.dev = t.dev AND w.number BETWEEN t.first AND t.last)
+     ORDER BY t.txn";
 
 impl Database {
     /// Removes from the log the writes at or below `frontier` that later writes, also at or
@@ -186,9 +193,7 @@ impl Database {
                 "DELETE FROM cairn_changes WHERE dev = ?1 AND number BETWEEN ?2 AND ?3",
                 params![c.dev, c.first, c.last],
             )?;
-            let writes = self
-                .conn
-                .execute("DELETE FROM cairn_writes WHERE txn = ?1", [txn])?;
+            let writes = self.conn.execute(of_transaction!("DELETE"), [txn])?;
             report.transactions += 1;
             report.writes += u64::try_from(writes).unwrap_or(0);
         }
@@ -292,16 +297,12 @@ impl Database {
         let newer = may_be_quarantined(self)?;
         // Streamed, a row at a time; transactions compacted before have no writes and are
         // left out.
-        let mut statement = self.conn.prepare(
-            "SELECT t.txn, t.dev, t.first, t.last FROM cairn_transactions t
-             WHERE t.schema <= ?1 AND EXISTS (SELECT 1 FROM cairn_writes w WHERE w.txn = t.txn)
-             ORDER BY t.txn",
-        )?;
+        let mut statement = self.conn.prepare(WITH_WRITES)?;
         let mut rows = statement.query([self.version])?;
-        let mut writes = self.conn.prepare_cached(
-            "SELECT number, kind, wall, collection, key FROM cairn_writes WHERE txn = ?1
-             ORDER BY number",
-        )?;
+        let mut writes = self.conn.prepare_cached(of_transaction!(
+            "SELECT number, kind, wall, collection, key",
+            " ORDER BY number"
+        ))?;
         let mut other_ops = self.conn.prepare_cached(
             "SELECT 1 FROM cairn_changes WHERE dev = ?1 AND number BETWEEN ?2 AND ?3 AND op != ?4",
         )?;

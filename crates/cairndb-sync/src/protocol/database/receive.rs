@@ -13,7 +13,7 @@ use cairndb_crypto::{GrantHeader, open_grant};
 use sha2::{Digest, Sha256};
 
 use super::DatabaseSync;
-use crate::batch::{Header, Received, Waiting, open, span, take_in};
+use crate::batch::{Header, Received, Waiting, open, span, span_and_saw, take_in};
 use crate::device_list::{DeviceId, Entry, Hash, Kind};
 use crate::error::Error;
 use crate::protocol::codes::ErrorCode;
@@ -117,6 +117,7 @@ impl DatabaseSync {
             }
         }
         self.entries_due = more;
+        self.list_fetched |= !more;
         if changed {
             self.after_list_change();
             self.retry_waiting(out);
@@ -237,6 +238,8 @@ impl DatabaseSync {
         now: u64,
         out: &mut Vec<Action>,
     ) {
+        // Taking them in may ask for more.
+        self.batches_due = more;
         let mut dropped: BTreeSet<DeviceId> = BTreeSet::new();
         for object in batches {
             let Ok(header) = Header::read(&object) else {
@@ -278,12 +281,7 @@ impl DatabaseSync {
                 }
             }
         }
-        self.batches_due = more;
-        self.hand_to_core(out);
-        // A batch taken in under a cut-off can raise the last write it accepts, and one a
-        // snapshot's frontier names can make the snapshot count.
-        self.give_cutoffs(false, out);
-        self.give_late(false, out);
+        self.hand_taken_in(out);
         self.drop_held_back(self.options.catch_up_memory);
     }
 
@@ -292,7 +290,11 @@ impl DatabaseSync {
     fn take(&mut self, object: Vec<u8>, header: &Header, out: &mut Vec<Action>) -> Taking {
         let (device_id, number) = (header.device_id, header.number);
         match take_in(&object, &self.keys, &self.list, &self.held) {
-            Ok(Received::Ready(taken)) => {
+            Ok(Received::Ready(mut taken)) => {
+                if self.accepted_below.remove(&(device_id, number)) == Some(taken.link.hash) {
+                    taken.quarantined = false;
+                    taken.link.quarantined = false;
+                }
                 if !self.follows_start(device_id, number, &taken.link) {
                     return Taking::Refused;
                 }
@@ -407,6 +409,7 @@ impl DatabaseSync {
                     named = link.previous;
                     self.refetched
                         .insert((device_id, below), (link.hash, false));
+                    self.accepted_below.insert((device_id, below), link.hash);
                     self.held.remove(&(device_id, below));
                     self.done.remove(&(device_id, below));
                     lowest = Some(below);
@@ -448,10 +451,33 @@ impl DatabaseSync {
             }
         }
         if any {
-            self.hand_to_core(out);
-            self.give_cutoffs(false, out);
-            self.give_late(false, out);
+            self.hand_taken_in(out);
         }
+    }
+
+    /// Gives the core what the batches just taken in change, then their transactions. A batch
+    /// under a cut-off can raise the last write it accepts, and one a snapshot's frontier names
+    /// can make the snapshot count. The core hears of that first: a transaction it would set
+    /// aside meanwhile holds back every one that saw it, and those are not handed again before
+    /// another batch comes.
+    ///
+    /// What the core set aside before and depends on them is taken back only when it hears of a
+    /// cut-off or the frontiers, so it then hears of them again.
+    pub(super) fn hand_taken_in(&mut self, out: &mut Vec<Action>) {
+        let given = out.len();
+        self.give_cutoffs(false, out);
+        self.give_late(false, out);
+        let changes = if self.set_aside.is_empty() {
+            Vec::new()
+        } else {
+            out[given..]
+                .iter()
+                .filter(|action| matches!(action, Action::Cutoff { .. } | Action::Late { .. }))
+                .cloned()
+                .collect()
+        };
+        self.hand_to_core(out);
+        out.extend(changes);
     }
 
     /// The batches waiting under `device_id` and `number`.
@@ -572,6 +598,67 @@ impl DatabaseSync {
         });
     }
 
+    /// Quarantines the transactions the core held back that depend on writes left out by a
+    /// cut-off or a snapshot (6.6, [`DatabaseSync::writes_left_out`]), as a device does that
+    /// held those writes: the writes may never come here, since the relay refuses them. So the
+    /// batches count as processed, and are taken back in when the rules change.
+    fn quarantine_dependent(&mut self, out: &mut Vec<Action>) {
+        if !self.has_held_back() {
+            return;
+        }
+        let mut from = self.writes_left_out();
+        if from.is_empty() {
+            return;
+        }
+        let mut transactions = Vec::new();
+        loop {
+            let before = transactions.len();
+            for pending in self.pending.values_mut() {
+                for transaction in &mut pending.transactions {
+                    let held = self.core_vector.get(&transaction.device_id);
+                    if transaction.refused || held.is_some_and(|&held| held >= transaction.last) {
+                        continue;
+                    }
+                    let Some((span, saw)) = span_and_saw(&transaction.bytes) else {
+                        continue;
+                    };
+                    let depends = from.get(&span.device_id).is_some_and(|&at| span.last >= at)
+                        || saw
+                            .iter()
+                            .any(|(id, &n)| from.get(id).is_some_and(|&at| n >= at));
+                    if depends {
+                        transaction.refused = true;
+                        transactions.push(transaction.bytes.clone());
+                        let lowest = from.entry(span.device_id).or_insert(span.first);
+                        *lowest = (*lowest).min(span.first);
+                    }
+                }
+            }
+            if transactions.len() == before {
+                break;
+            }
+        }
+        if transactions.is_empty() {
+            return;
+        }
+        self.notice(Notice::Quarantined {
+            transactions: transactions.len(),
+            reason: QuarantineReason::Removed,
+        });
+        out.push(Action::Quarantine {
+            sync_id: self.sync_id,
+            transactions,
+            reason: QuarantineReason::Removed,
+        });
+    }
+
+    /// Whether the core held back or excluded a transaction of a pending batch.
+    fn has_held_back(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| pending.transactions.iter().any(|t| !self.is_done(t)))
+    }
+
     /// Quarantines, with reason `late`, the transactions waiting for the core that a snapshot
     /// that counts makes late (8.4): they count as done for their batches.
     fn quarantine_late(&mut self, out: &mut Vec<Action>) {
@@ -633,6 +720,10 @@ impl DatabaseSync {
             }
         }
         self.handed.clear();
+        // With another change of the rules to hand first, what the core said is not the latest.
+        if !self.apply_again {
+            self.quarantine_dependent(out);
+        }
         self.finish_batches();
         self.stalled = self
             .pending

@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 #[cfg(target_family = "wasm")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
-use super::super::DatabaseSync;
 use super::super::tests::{next, two};
+use super::super::{DatabaseSync, Requested};
 use crate::batch::{Link, test_transaction};
 use crate::device_list::{DeviceId, Fingerprint, Hash};
 use crate::protocol::codes::ErrorCode;
@@ -94,11 +94,15 @@ fn late(frontiers: Vec<BTreeMap<DeviceId, u64>>) -> Action {
     }
 }
 
-/// The snapshot actions of an exchange's end: what it says is stable is left out.
+/// The snapshot actions of an exchange's end, once this device's turn to make one has come: what
+/// it says is stable is left out.
 fn prepare(world: &World, sync: &mut DatabaseSync) -> Vec<Action> {
     let mut out = Vec::new();
     sync.snapshot_exchange_ended();
-    sync.snapshot_prepare(&world.random, &mut out).unwrap();
+    sync.snapshot_prepare(0, &world.random, &mut out).unwrap();
+    let turn_at = sync.snapshots.turn_at;
+    sync.snapshot_prepare(turn_at, &world.random, &mut out)
+        .unwrap();
     out.retain(|action| !matches!(action, Action::Stable { .. }));
     out
 }
@@ -286,6 +290,173 @@ fn snapshot_required_loads_the_snapshot_and_checks_what_follows() {
     assert_eq!(b.session, super::super::Session::Stopped);
 }
 
+/// `b` as a device that joins and learns that the relay has batches of A and a snapshot.
+fn joins_with_a_snapshot(b: &mut DatabaseSync) {
+    b.target = Some(BTreeMap::new());
+    b.processed.clear();
+    b.fetched.clear();
+    named(b);
+}
+
+/// The relay's heads: ten batches of A, and the snapshot.
+fn named(b: &mut DatabaseSync) {
+    let heads = crate::protocol::message::DatabaseHeads {
+        sync_id: SYNC_ID,
+        batch_heads: BTreeMap::from([(A_ID, 10)]),
+        entry_heads: b.list.state().heads().iter().copied().collect(),
+        reports: 0,
+        snapshot: Some(SNAPSHOT),
+    };
+    b.on_heads(heads, true);
+}
+
+/// A joining device takes the current snapshot, then the batches after it (7.3).
+#[test]
+fn a_joining_device_takes_the_current_snapshot_first() {
+    let (world, _a, mut b) = two();
+    joins_with_a_snapshot(&mut b);
+    assert!(matches!(next(&mut b), Body::FetchSnapshot { .. }));
+    assert!(!b.batches_allowed(0));
+    let mut out = Vec::new();
+    b.on_snapshot(
+        Some(header(&world, &b, 'C', SNAPSHOT).encode()),
+        0,
+        &mut out,
+    );
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::LoadSnapshot { restart: false, .. }))
+    );
+    named(&mut b);
+    b.snapshot_loaded(SNAPSHOT, &BTreeMap::from([(A_ID, 4)]), &mut Vec::new());
+    let Body::FetchBatches { since, .. } = next(&mut b) else {
+        panic!("the batches after it");
+    };
+    assert_eq!(since.get(&A_ID), Some(&1));
+}
+
+/// A snapshot the relay requires is asked for again after a refusal.
+#[test]
+fn a_required_snapshot_is_asked_for_again_after_a_refusal() {
+    let (_world, _a, mut b) = two();
+    b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
+    next(&mut b);
+    b.refused(&Requested::Snapshot, ErrorCode::Internal, 1_000);
+    b.hold = 0;
+    assert!(matches!(next(&mut b), Body::FetchSnapshot { .. }));
+}
+
+/// Once a joining device asked for batches, or its core holds a write, it chooses no snapshot:
+/// the core takes one only while it is empty.
+#[test]
+fn a_joining_device_that_asked_for_batches_chooses_no_snapshot() {
+    let (_world, _a, mut b) = two();
+    joins_with_a_snapshot(&mut b);
+    b.snapshots = super::Snapshots::default();
+    b.batches_due = true;
+    assert!(matches!(next(&mut b), Body::FetchBatches { .. }));
+    named(&mut b);
+    assert!(b.snapshots.required.is_none());
+
+    let (_world, _a, mut b) = two();
+    b.core_vector = BTreeMap::from([(A_ID, 1)]);
+    joins_with_a_snapshot(&mut b);
+    assert!(b.snapshots.required.is_none());
+}
+
+/// Checks that `b` fetches the batches next, with `notices` notices and no error.
+fn falls_back(b: &mut DatabaseSync, notices: usize) {
+    assert!(matches!(next(b), Body::FetchBatches { .. }));
+    assert_eq!(b.notices.len(), notices, "{:?}", b.notices);
+    assert!(b.error.is_none());
+}
+
+/// A joining device, after `change`, given the header of the snapshot it chose, and whether it
+/// loads its content.
+fn joining_with_a_header(change: fn(&mut DatabaseSync)) -> (DatabaseSync, bool) {
+    let (world, _a, mut b) = two();
+    change(&mut b);
+    joins_with_a_snapshot(&mut b);
+    assert!(matches!(next(&mut b), Body::FetchSnapshot { .. }));
+    let mut out = Vec::new();
+    b.on_snapshot(
+        Some(header(&world, &b, 'C', SNAPSHOT).encode()),
+        0,
+        &mut out,
+    );
+    let loads = out.iter().any(|a| matches!(a, Action::LoadSnapshot { .. }));
+    (b, loads)
+}
+
+/// Whatever keeps a joining device from a snapshot it chose, it fetches the batches at once,
+/// and does not choose again; the app is told only of a content that was wrong.
+#[test]
+fn a_joining_device_falls_back_to_the_batches() {
+    for (reason, notices) in [
+        (NotLoaded::Unreached, 0),
+        (NotLoaded::BrokenOff, 0),
+        (NotLoaded::WrongBytes, 1),
+        (NotLoaded::Refused, 1),
+    ] {
+        let (mut b, loads) = joining_with_a_header(|_| {});
+        assert!(loads);
+        b.snapshot_not_loaded(SNAPSHOT, reason, 0);
+        falls_back(&mut b, notices);
+    }
+}
+
+// One case in each of the next tests: more states of a database at once are too much for the
+// small stack of an unoptimized test in WebAssembly.
+
+/// As above, for a content larger than what batches may take in memory.
+#[test]
+fn a_joining_device_falls_back_from_a_large_snapshot() {
+    let (mut b, loads) = joining_with_a_header(|b| b.options.catch_up_memory = 9);
+    assert!(!loads);
+    b.options.catch_up_memory = 64 << 20;
+    falls_back(&mut b, 0);
+}
+
+/// As above, when the relay answers with an error for now.
+#[test]
+fn a_joining_device_falls_back_when_the_relay_gives_an_error() {
+    let (mut b, _) = joining_with_a_header(|_| {});
+    b.snapshots.loading = None;
+    b.refused(&Requested::Snapshot, ErrorCode::Internal, 1_000);
+    b.hold = 0;
+    falls_back(&mut b, 0);
+}
+
+/// As above, for a header that does not read.
+#[test]
+fn a_joining_device_falls_back_from_a_header_that_does_not_read() {
+    let (_world, _a, mut b) = two();
+    joins_with_a_snapshot(&mut b);
+    next(&mut b);
+    b.on_snapshot(Some(vec![1]), 0, &mut Vec::new());
+    falls_back(&mut b, 0);
+}
+
+/// As above, with no snapshot at the relay.
+#[test]
+fn a_joining_device_with_no_snapshot_to_take_fetches_the_batches() {
+    let (_world, _a, mut b) = two();
+    joins_with_a_snapshot(&mut b);
+    next(&mut b);
+    b.on_snapshot(None, 0, &mut Vec::new());
+    assert!(matches!(next(&mut b), Body::FetchBatches { .. }));
+    assert_eq!((b.notices.len(), b.error.is_none()), (0, true));
+}
+
+/// With `compaction` on a joining device never chooses a snapshot.
+#[test]
+fn a_joining_device_that_compacts_fetches_the_batches() {
+    let (_world, _a, mut b) = two();
+    b.options.compaction = true;
+    joins_with_a_snapshot(&mut b);
+    assert!(b.batches_allowed(0));
+}
+
 /// A device that is not joining and holds more of another id than the frontier takes the
 /// snapshot all the same (it is behind on some other id), and keeps what it holds beyond.
 #[test]
@@ -401,6 +572,113 @@ fn a_snapshot_stored_is_current_and_the_next_waits_for_more() {
     assert_eq!(prepare(&world, &mut b), [], "nothing more is stable");
 }
 
+/// A random source that always fails.
+struct NoRandom;
+
+impl cairndb_crypto::RandomSource for NoRandom {
+    type Error = ();
+
+    fn fill_random(&self, _: &mut [u8]) -> Result<(), ()> {
+        Err(())
+    }
+}
+
+/// Each device waits 30 seconds longer than the one before it to make a snapshot nobody needs
+/// yet, and makes none when another did meanwhile (8.4, "When").
+#[test]
+fn the_devices_make_a_snapshot_in_turn() {
+    let (world, a, mut b) = two();
+    stable_a_batch(&world, &a, &mut b);
+    b.options.snapshot_transactions = 1;
+    let state = b.list.state();
+    let mut devices = state.current_device_ids().keys();
+    let place = devices.position(|device| *device == b.fingerprint).unwrap();
+    let turn = b.turn();
+    assert_eq!(turn, 30_000 * u64::try_from(place).unwrap());
+    assert!(turn > 0, "the test needs a device that is not the first");
+    let made = |b: &mut DatabaseSync, now: u64| {
+        let mut out = Vec::new();
+        b.snapshot_prepare(now, &world.random, &mut out).unwrap();
+        out.iter().any(|a| matches!(a, Action::MakeSnapshot { .. }))
+    };
+    b.snapshots.check_due = true;
+    assert!(!made(&mut b, 1_000));
+    assert_eq!(b.snapshot_wakes_at(), Some(1_000 + turn));
+    b.snapshots.check_due = true;
+    assert!(!made(&mut b, 20_000), "the wait does not start again");
+    assert_eq!(b.snapshot_wakes_at(), Some(1_000 + turn));
+    // Another device's snapshot came meanwhile.
+    b.options.snapshot_transactions = 1_000;
+    assert!(!made(&mut b, 1_000 + turn));
+    assert_eq!(b.snapshot_wakes_at(), None);
+    b.options.snapshot_transactions = 1;
+    b.snapshots.check_due = true;
+    assert!(!made(&mut b, 100_000));
+    // A random source that fails once its turn has come: the wait does not start again.
+    b.snapshot_prepare(100_000 + turn, &NoRandom, &mut Vec::new())
+        .unwrap_err();
+    assert!(made(&mut b, 100_000 + turn));
+    assert_eq!(b.snapshot_wakes_at(), None);
+}
+
+/// No turn is longer than five minutes, however many devices come before.
+#[test]
+fn a_turn_is_never_long() {
+    assert_eq!(super::turn_after(0), 0);
+    assert_eq!(super::turn_after(9), 270_000);
+    assert_eq!(super::turn_after(11), 300_000);
+    assert_eq!(super::turn_after(usize::MAX), 300_000);
+}
+
+/// A header can claim any size with a relay that lets it pass: as many writes as the current
+/// snapshot covers count as as large, so it does not put off the next one for good (8.4,
+/// "When").
+#[test]
+fn a_false_size_does_not_put_off_the_next_snapshot() {
+    let (world, _a, mut b) = two();
+    hold_a_batch(&mut b);
+    b.options.snapshot_transactions = 2;
+    let mut body = header(&world, &b, 'C', SNAPSHOT).body().clone();
+    body.size = u64::MAX;
+    let current = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
+    b.on_snapshot(Some(current.encode()), 0, &mut Vec::new());
+    let mut next = |last_write: u64| {
+        let link = Link {
+            hash: [8; 32],
+            previous: HASH,
+            first_write: 5,
+            last_write,
+            quarantined: false,
+        };
+        b.held.insert((A_ID, 2), link);
+        let from = BTreeMap::from([(A_ID, 1)]);
+        b.is_worth_a_snapshot(&from, &BTreeMap::from([(A_ID, 2)]))
+    };
+    assert!(!next(7), "3 writes, of 4 covered");
+    assert!(next(8));
+}
+
+/// Batches smaller than the current snapshot are not worth a new one, however many
+/// transactions they hold (8.4, "When").
+#[test]
+fn the_next_snapshot_waits_for_batches_as_large_as_the_current_one() {
+    let (world, _a, mut b) = two();
+    hold_a_batch(&mut b);
+    let mut body = header(&world, &b, 'C', SNAPSHOT).body().clone();
+    body.size = 50_000;
+    let current = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
+    b.on_snapshot(Some(current.encode()), 0, &mut Vec::new());
+    let next = |b: &DatabaseSync| {
+        let from = BTreeMap::from([(A_ID, 1)]);
+        b.is_worth_a_snapshot(&from, &BTreeMap::from([(A_ID, 3)]))
+    };
+    b.snapshot_sizes(A_ID, 1, 10_001, 50_000);
+    b.snapshot_sizes(A_ID, 2, 10_001, 49_000);
+    assert!(!next(&b));
+    b.snapshot_sizes(A_ID, 3, 1, 1_000);
+    assert!(next(&b));
+}
+
 /// `blobNotFound`: dropped, and "When" counts from its frontier.
 #[test]
 fn a_snapshot_whose_blob_is_missing_is_dropped() {
@@ -439,13 +717,13 @@ fn compaction_waits_for_a_counting_snapshot_and_no_schema_mismatch() {
         0,
         &mut out,
     );
-    b.core_state(1, 1, 1, Vec::new());
+    b.core_state(1, 1, 1, Vec::new(), BTreeMap::new());
     assert_eq!(
         prepare(&world, &mut b),
         [],
         "a schemaMismatch transaction waits"
     );
-    b.core_state(1, 0, 0, Vec::new());
+    b.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
     let compact = Action::CompactTo {
         sync_id: SYNC_ID,
         frontier: BTreeMap::from([(
@@ -894,7 +1172,7 @@ fn compaction_waits_for_the_core_state() {
     );
     b.reports.core_known = false;
     assert_eq!(prepare(&world, &mut b), []);
-    b.core_state(1, 0, 0, Vec::new());
+    b.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
     assert!(matches!(
         prepare(&world, &mut b).first(),
         Some(Action::CompactTo { .. })

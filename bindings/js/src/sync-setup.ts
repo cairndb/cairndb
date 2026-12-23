@@ -37,17 +37,31 @@ export interface SyncTuning {
   when?: "live" | "interval" | "manual";
   /** Milliseconds between exchanges in `interval` mode. Default 30,000; at least 1,000. */
   interval?: number;
-  /** Milliseconds writes gather before they are sealed and sent. Default 2,000; 0 or more. */
+  /**
+   * Milliseconds writes gather after a send, to go together. The first write after a pause goes
+   * at once. Default 2,000; 0 makes none wait.
+   */
   batchWindow?: number;
+  /**
+   * The same after 5 sends in a row, so that long editing uses less data. Default 10,000; one
+   * below `batchWindow` counts as that.
+   */
+  steadyBatchWindow?: number;
   /** Bytes of writes per batch, from 64 KiB to 4 MiB. Default 1 MiB. */
   maxBatchBytes?: number;
   /** Bytes of fetched batches held while waiting for others. Default 64 MiB; at least 8 MiB. */
   catchUpMemory?: number;
-  /** Milliseconds between reports. Default 60,000; at least 10,000. */
+  /**
+   * Milliseconds between reports of which changes this device holds. Default 3,600,000; at least
+   * 10,000. A report that other devices wait for goes after 60,000.
+   */
   reportInterval?: number;
   /** Milliseconds a fetched batch waits before it is fetched again. Default 600,000. */
   waitingBatchAge?: number;
-  /** Stable transactions before a device makes a snapshot. Default 10,000. */
+  /**
+   * Stable transactions before a device makes a snapshot, once they take as much room as the
+   * last one. Default 10,000.
+   */
   snapshotTransactions?: number;
   /** Sealed bytes before a device makes a snapshot. Default 64 MiB. */
   snapshotBytes?: number;
@@ -135,6 +149,7 @@ const TUNING = [
   "when",
   "interval",
   "batchWindow",
+  "steadyBatchWindow",
   "maxBatchBytes",
   "catchUpMemory",
   "reportInterval",

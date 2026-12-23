@@ -22,6 +22,7 @@ use crate::encoding::cbor::{self, DecodeError, Encoder, Item, Walker};
 use crate::error::{ErrorKind, Result, err};
 use crate::platform::DeviceId;
 use crate::schema::chain::CollectionId;
+use crate::storage::of_transaction;
 
 /// One received write.
 pub(super) struct ReceivedWrite {
@@ -68,10 +69,11 @@ pub(super) struct Received {
     pub(super) writes: Vec<ReceivedWrite>,
 }
 
-/// A transaction's writes, in order. The index `cairn_writes_txn` serves it: no scan, no sort.
-pub(super) const WRITES_OF_TRANSACTION: &str =
-    "SELECT number, wall, count, kind, collection, key, onDelete
-     FROM cairn_writes WHERE txn = ?1 ORDER BY number";
+/// A transaction's writes, in order: no scan, no sort.
+pub(super) const WRITES_OF_TRANSACTION: &str = of_transaction!(
+    "SELECT number, wall, count, kind, collection, key, onDelete",
+    " ORDER BY number"
+);
 
 /// The most bytes a CBOR integer, or the head of a text, byte string or array, takes.
 const MAX_HEAD: usize = 9;

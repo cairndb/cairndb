@@ -43,6 +43,8 @@ pub(crate) struct World {
     pub(crate) first_parts: usize,
     /// A device that hears no more once it shows the photo of `k1` while it still joins.
     pub(crate) stop_joining: Option<usize>,
+    /// A device whose snapshot downloads never end.
+    pub(crate) endless_snapshots_of: Option<usize>,
     /// The devices' storage may fail: a host's call that says so is no fault.
     pub(crate) storage_fails: bool,
     /// The parts of content asked for, by device and address, in order.
@@ -55,6 +57,8 @@ pub(crate) struct World {
     pub(crate) hold_parts_of: Option<usize>,
     pub(crate) held_part: Option<BlobRequest>,
     pub(crate) held_deletes: Vec<BlobRequest>,
+    /// The bytes every device sent and was sent.
+    pub(crate) traffic: Traffic,
 }
 
 /// How the relay's answers to attachment requests go wrong.
@@ -103,8 +107,6 @@ pub(crate) struct Signed {
     /// A login's signer, or a report's fingerprint.
     pub(crate) fingerprint: Fingerprint,
     pub(crate) report: bool,
-    /// The device's old keys while new ones waited, when it sent it.
-    pub(crate) previous_keys: Option<Vec<u8>>,
 }
 
 impl World {
@@ -140,6 +142,7 @@ impl World {
             bad_deletes: None,
             first_parts: 0,
             stop_joining: None,
+            endless_snapshots_of: None,
             storage_fails: false,
             parts_asked: Vec::new(),
             snapshots_asked: 0,
@@ -147,6 +150,7 @@ impl World {
             held_deletes: Vec::new(),
             hold_parts_of: None,
             held_part: None,
+            traffic: Traffic::default(),
         }
     }
 
@@ -163,17 +167,10 @@ impl World {
             },
             _ => return,
         };
-        let previous_keys = self.devices[at].db.as_ref().and_then(|db| {
-            db.read_sync()
-                .unwrap()
-                .meta(SyncMeta::PreviousKeys)
-                .map(<[u8]>::to_vec)
-        });
         self.signed.push(Signed {
             at,
             fingerprint,
             report,
-            previous_keys,
         });
     }
 
@@ -430,11 +427,13 @@ impl World {
                 if let Some(bytes) = up {
                     moved = true;
                     self.note_signed(at, &bytes);
+                    self.traffic.message(at, Way::Up, &bytes);
                     let out = self.relay.receive(at as u64, &bytes, now, &OsRandom);
                     self.deliver(out);
                 }
                 if let Some(bytes) = self.devices[at].down.pop_front() {
                     moved = true;
+                    self.traffic.message(at, Way::Down, &bytes);
                     if bytes.is_empty() {
                         self.devices[at].wire.borrow_mut().open = false;
                         host!(self, at, |h, db| h.closed(db, now)).unwrap();
@@ -458,6 +457,12 @@ impl World {
                         self.held_part = Some(request);
                         continue;
                     }
+                    if self.endless_snapshots_of == Some(at)
+                        && matches!(request.blob, Blob::Get { .. })
+                    {
+                        self.snapshots_asked += 1;
+                        continue;
+                    }
                     if matches!(request.blob, Blob::GetPart { .. }) {
                         self.parts_asked.push((at, request.address));
                         if self.bad_parts.get(&request.address) == Some(&None) {
@@ -465,7 +470,9 @@ impl World {
                         }
                     }
                     let id = request.id;
+                    self.traffic.request(at, &request.blob);
                     let answer = self.blob(request);
+                    self.traffic.answer(at, &answer);
                     // A device whose storage fails says so, and goes on.
                     let answered = host!(self, at, |h, db| h.blob_answer(db, id, answer, now));
                     if !self.storage_fails {
@@ -811,9 +818,7 @@ impl World {
     /// Report intervals pass, so every device reports and reads the others' reports.
     pub(crate) fn report(&mut self) {
         for _ in 0..2 {
-            for _ in 0..61 {
-                self.second();
-            }
+            self.pass(61);
             self.settle();
         }
     }

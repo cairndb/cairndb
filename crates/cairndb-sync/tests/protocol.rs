@@ -309,6 +309,7 @@ impl World<'_> {
                 quarantined: u64::try_from(self.devices[at].quarantined).unwrap(),
                 schema_mismatch: 0,
                 refused: Vec::new(),
+                set_aside: BTreeMap::new(),
             };
             let actions = self.devices[at]
                 .machine
@@ -790,6 +791,7 @@ impl World<'_> {
             quarantined: 0,
             schema_mismatch: 0,
             refused: Vec::new(),
+            set_aside: BTreeMap::new(),
         };
         self.handle(new, held);
     }
@@ -943,6 +945,7 @@ struct Setup {
 fn setup(seed: u64, random: &Random) -> Setup {
     let mut options = SyncOptions::default();
     options.batch_window = random.below(3) * 1_000;
+    options.report_interval = 60_000;
     let identity_seeds = Seeds::generate(random).unwrap();
     let identity = keys(&identity_seeds);
     let seeds = [(); 3].map(|()| Seeds::generate(random).unwrap());

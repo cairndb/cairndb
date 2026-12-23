@@ -71,9 +71,14 @@ pub struct SyncOptions {
     /// `interval`: milliseconds between exchanges in [`When::Interval`] mode, and between
     /// `getHeads` requests when the relay cannot push. Default 30,000; at least 1,000.
     pub interval: u64,
-    /// `batchWindow`: milliseconds that transactions wait after one is sent, to go together.
-    /// 0 sends each transaction as its own batch. Default 2,000.
+    /// `batchWindow`: milliseconds that transactions wait after a batch, to go together. 0
+    /// makes none wait. Default 2,000.
     pub batch_window: u64,
+    /// `steadyBatchWindow`: the same after the first 5 batches of a run, so that steady editing
+    /// costs fewer signatures; one below `batch_window` counts as that, and with a
+    /// `batch_window` of 0 it does nothing. The first transaction this long after the last batch
+    /// goes at once. Default 10,000.
+    pub steady_batch_window: u64,
     /// `maxBatchBytes`: the most bytes of canonical encodings in one batch, from 64 KiB to
     /// 4 MiB. Default 1 MiB.
     pub max_batch_bytes: usize,
@@ -81,8 +86,10 @@ pub struct SyncOptions {
     /// waiting batches of a database together; at least 8 MiB. Default 64 MiB. Each database
     /// on the connection may hold this much.
     pub catch_up_memory: usize,
-    /// `reportInterval`: the fewest milliseconds between two reports; at least 10,000.
-    /// Default 60,000.
+    /// `reportInterval`: the fewest milliseconds between two reports that only say which batches
+    /// this device holds; at least 10,000. One that another device waits for goes after a minute
+    /// at the latest (8.1). Default 3,600,000 (an hour): each report costs every device of the
+    /// database about 4 KB.
     pub report_interval: u64,
     /// `paddingMinimum` (`spec/encryption.md` section 11): the smallest padded length of a
     /// sealed batch or report, a power of two from 4,096 to 1,048,576. Default 4,096.
@@ -240,9 +247,10 @@ impl Default for SyncOptions {
             when: When::Live,
             interval: 30_000,
             batch_window: 2_000,
+            steady_batch_window: 10_000,
             max_batch_bytes: 1 << 20,
             catch_up_memory: 64 << 20,
-            report_interval: 60_000,
+            report_interval: 3_600_000,
             padding_minimum: DEFAULT_PADDING_MINIMUM,
             waiting_batch_age: 600_000,
             compaction: false,
@@ -356,6 +364,7 @@ impl SyncOptions {
     pub fn gather(&self) -> GatherOptions {
         GatherOptions {
             batch_window: self.batch_window,
+            steady_batch_window: self.steady_batch_window,
             max_batch_bytes: self.max_batch_bytes,
         }
     }

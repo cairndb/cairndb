@@ -351,7 +351,7 @@ impl Net {
                 kept.paired_adds.clone_from(paired_adds);
             }
             Action::ReportSequence { sequence, .. } => kept.report_sequence = *sequence,
-            Action::StoreReport { report, .. } => kept.reports = vec![report.clone()],
+            Action::StoreReport { report, .. } => kept.reports.push(report.clone()),
             _ => {}
         }
     }
@@ -401,6 +401,7 @@ impl Net {
             quarantined: 0,
             schema_mismatch: 0,
             refused: Vec::new(),
+            set_aside: BTreeMap::new(),
         };
         self.handle(E, held);
     }

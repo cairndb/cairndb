@@ -418,7 +418,11 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 continue;
             }
             match self.append_grant(&sync_id, grant, &mut used, &mut held) {
-                Ok(result) => results.push(result),
+                Ok((result, new)) => {
+                    // Its recipient learns by the push that a key it lacks may be there.
+                    changed |= new;
+                    results.push(result);
+                }
                 Err(error) => return Answer::reply(Err(error)),
             }
         }
@@ -485,21 +489,21 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         Ok((true, removed))
     }
 
-    /// One grant of `appendEntries`: its result, or `internal`. A grant already stored is
-    /// stored again, outside the quota and the limit per recipient (section 14). `used` is the
-    /// database's bytes, and `held` the grants of each recipient, and of each recipient and
-    /// epoch, read so far; both are kept up to date.
+    /// One grant of `appendEntries`: its result and whether it is new, or `internal`. A grant
+    /// already stored is stored again, outside the quota and the limit per recipient (section
+    /// 14). `used` is the database's bytes, and `held` the grants of each recipient, and of each
+    /// recipient and epoch, read so far; both are kept up to date.
     fn append_grant(
         &mut self,
         sync_id: &SyncId,
         grant: &[u8],
         used: &mut u64,
         held: &mut Held,
-    ) -> Result<Outcome, Refusal> {
+    ) -> Result<(Outcome, bool), Refusal> {
         let db = self.databases.get(sync_id).expect("read by the caller");
         let header = match db.check_grant(grant) {
             Ok(header) => header,
-            Err(refusal) => return Ok(outcome(refusal)),
+            Err(refusal) => return Ok((outcome(refusal), false)),
         };
         let (recipient, epoch) = (header.recipient, header.epoch);
         if self
@@ -508,7 +512,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .map_err(internal)?
             .is_some()
         {
-            return Ok(stored(true));
+            return Ok((stored(true), false));
         }
         let total = match held.total.get(&recipient) {
             Some(&count) => count,
@@ -527,7 +531,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         held.total.insert(recipient, total);
         held.in_epoch.insert((recipient, epoch), in_epoch);
         if total >= MAX_GRANT_HASHES as u64 || in_epoch >= MAX_GRANTS_PER_EPOCH {
-            return Ok(outcome(ErrorCode::QuotaExceeded.into()));
+            return Ok((outcome(ErrorCode::QuotaExceeded.into()), false));
         }
         let size = grant.len() as u64;
         if self
@@ -535,7 +539,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .quota_bytes
             .is_some_and(|quota| used.saturating_add(size) > quota)
         {
-            return Ok(outcome(ErrorCode::QuotaExceeded.into()));
+            return Ok((outcome(ErrorCode::QuotaExceeded.into()), false));
         }
         let new = self
             .store
@@ -546,7 +550,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             held.total.insert(recipient, total + 1);
             held.in_epoch.insert((recipient, epoch), in_epoch + 1);
         }
-        Ok(stored(!new))
+        Ok((stored(!new), new))
     }
 
     /// After an entry removed devices: no current snapshot if its signer is among them (8.4).

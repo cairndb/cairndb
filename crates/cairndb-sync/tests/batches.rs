@@ -104,7 +104,6 @@ struct Sender<'a> {
 impl Sender<'_> {
     /// Gathers the copy's new transactions, made at `now`, and seals what is ready.
     fn gather(&self, copy: &mut Copy, now: u64) {
-        let mut ready = copy.gatherer.poll(now);
         let vector: BTreeMap<DeviceId, u64> = copy
             .db
             .version_vector()
@@ -122,7 +121,7 @@ impl Sender<'_> {
             })
             .collect();
         for entry in copy.db.entries_since(&vector).unwrap() {
-            ready.extend(copy.gatherer.add(entry.into_bytes(), now));
+            copy.gatherer.add(entry.into_bytes(), now);
         }
         copy.gathered_to = copy
             .db
@@ -131,6 +130,7 @@ impl Sender<'_> {
             .get(&copy.id)
             .copied()
             .unwrap_or(0);
+        let ready = copy.gatherer.take(now, usize::MAX);
         self.seal(copy, ready);
     }
 
@@ -276,7 +276,8 @@ fn run(seed: u64) {
     }
     for copy in &mut copies {
         sender.gather(copy, now);
-        let rest = copy.gatherer.flush(now);
+        copy.gatherer.flush();
+        let rest = copy.gatherer.take(now, usize::MAX);
         sender.seal(copy, rest);
     }
     let [first, second] = &mut copies[..] else {

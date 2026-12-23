@@ -380,7 +380,8 @@
                     "sealingHeld": { "type": "object", "required": ["entries", "devices", "rotation", "error"] },
                     "startedFrom": { "type": "object", "required": ["snapshotId", "versionVector"] },
                     "compacted": { "type": "object", "minProperties": 1 },
-                    "startedBroken": { "const": true }
+                    "startedBroken": { "const": true },
+                    "snapshotTried": { "const": true }
                   },
                   "additionalProperties": false
                 },

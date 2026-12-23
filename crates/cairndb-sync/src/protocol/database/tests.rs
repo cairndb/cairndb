@@ -10,15 +10,15 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use cairndb_crypto::{PrivateKeys, Seeds, make_grant};
 
-use super::{DatabaseSync, Session, Stored, SyncState};
+use super::{DatabaseSync, EpochKeys, Session, Stored, SyncState};
 use crate::batch::Link;
 use crate::batch::{OwnChain, test_transaction};
 use crate::device_list::{DeviceId, Entry, Kind, LastBatch};
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, NewKeysReason};
-use crate::protocol::message::{Body, Outcome, Value};
+use crate::protocol::message::{Body, DatabaseHeads, Outcome, Value};
 use crate::protocol::options::SyncOptions;
-use crate::protocol::status::Notice;
+use crate::protocol::status::{Notice, State};
 use crate::testing::{A_ID, SYNC_ID, World};
 
 /// A's and B's syncs of a list where A created the database and added B and C, each holding
@@ -72,7 +72,8 @@ pub(super) fn syncs(mut world: World, entries: &[&Entry]) -> (World, DatabaseSyn
         };
         let mut sync = DatabaseSync::resume(stored).unwrap();
         sync.session = Session::Open;
-        sync.core_state(1, 0, 0, Vec::new());
+        sync.list_fetched = true;
+        sync.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
         sync
     };
     let b_id = world.id('B');
@@ -97,6 +98,12 @@ fn refused() -> Outcome {
     }
 }
 
+/// `sync` writes `transaction` at time 0, and seals what it may.
+fn write(sync: &mut DatabaseSync, world: &World, transaction: Vec<u8>, out: &mut Vec<Action>) {
+    sync.own_transactions(vec![transaction], 0);
+    sync.seal(0, &world.random, out).unwrap();
+}
+
 /// `sync`'s next request, its reply taken as come.
 pub(super) fn next(sync: &mut DatabaseSync) -> Body {
     let (body, _) = sync.next_request(0).expect("a request");
@@ -114,6 +121,7 @@ fn reset_now(
 ) {
     sync.reset(identity, keep, random, &mut Vec::new()).unwrap();
     sync.session = Session::Open;
+    sync.list_fetched = true;
     let Body::FetchEntries { .. } = next(sync) else {
         panic!("logged in as the identity, the database fetches first");
     };
@@ -167,7 +175,7 @@ pub(super) fn report(world: &World, sync: &mut DatabaseSync, now: u64) -> Vec<u8
 fn refused_ids_force_new_keys_at_most_once_a_day_across_restarts() {
     const DAY: u64 = 24 * 60 * 60 * 1000;
     let (world, mut a, mut b) = two();
-    b.core_state(1, 0, 0, vec![A_ID]);
+    b.core_state(1, 0, 0, vec![A_ID], BTreeMap::new());
     let earlier = world.fingerprint('C');
     // Keys changed at time 10_000 (the report sequence then), as kept by the caller.
     a.resume_lifecycle(false, None, vec![(earlier, 10_000)], None);
@@ -195,7 +203,7 @@ fn refused_ids_force_new_keys_at_most_once_a_day_across_restarts() {
 fn a_change_of_keys_ahead_of_the_clock_holds_off_a_day() {
     const DAY: u64 = 24 * 60 * 60 * 1000;
     let (world, mut a, mut b) = two();
-    b.core_state(1, 0, 0, vec![A_ID]);
+    b.core_state(1, 0, 0, vec![A_ID], BTreeMap::new());
     a.resume_lifecycle(false, None, vec![(world.fingerprint('C'), 10 * DAY)], None);
     let refusing = report(&world, &mut b, 1_000);
     a.on_reports(&[refusing], 1_000, &mut Vec::new());
@@ -250,6 +258,375 @@ fn refused_reports_do_not_count_as_exchanges_for_a_head_not_held() {
     assert_eq!(a.wanted_heads().count(), 1, "still asked for");
 }
 
+/// Reports that only say which batches the device holds are an hour apart; one that another
+/// device waits for goes a minute after the last (8.1, "When").
+#[test]
+fn a_report_goes_within_a_minute_only_when_a_device_waits_for_it() {
+    const MINUTE: u64 = 60 * 1000;
+    const HOUR: u64 = 60 * MINUTE;
+    // When B's next report goes, after one at time 0 and `change`.
+    let next = |change: fn(&World, &mut DatabaseSync, &mut DatabaseSync)| {
+        let (world, mut a, mut b) = two();
+        report(&world, &mut b, 0);
+        assert_eq!(b.report_wakes_at(), None, "nothing to report");
+        change(&world, &mut a, &mut b);
+        // What the exchange asks for is not what this test looks at.
+        b.entries_due = false;
+        b.grants_due = false;
+        b.batches_due = false;
+        let at = b.report_wakes_at().expect("a report waits");
+        for (now, made) in [(at - 1, false), (at, true)] {
+            b.make_reports_and_grants(now, &world.random, &mut Vec::new())
+                .unwrap();
+            assert_eq!(b.take_report().is_some(), made);
+        }
+        at
+    };
+    assert_eq!(next(|_, _, b| b.reports.wanted = true), HOUR);
+    assert_eq!(
+        next(|_, _, b| b.core_state(2, 0, 0, Vec::new(), BTreeMap::new())),
+        MINUTE
+    );
+    assert_eq!(
+        next(|_, _, b| b.core_state(1, 1, 0, Vec::new(), BTreeMap::new())),
+        MINUTE
+    );
+    assert_eq!(
+        next(|_, _, b| b.core_state(1, 0, 0, vec![A_ID], BTreeMap::new())),
+        MINUTE
+    );
+    // As many transactions as a snapshot is made for.
+    let many = |_: &World, _: &mut DatabaseSync, b: &mut DatabaseSync| {
+        b.reports.wanted = true;
+        b.snapshot_sizes(A_ID, 1, 10_001, 1);
+    };
+    assert_eq!(next(many), MINUTE);
+    // A removes C: B's list has other heads, and B lacks the new epoch's key.
+    let removal = |world: &World, a: &mut DatabaseSync, b: &mut DatabaseSync| {
+        a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+            .unwrap();
+        b.on_entries(&[a.outbox_entries[0].clone()], false, 0, &mut Vec::new());
+    };
+    assert_eq!(next(removal), MINUTE);
+    // An interval below a minute counts for every report.
+    let short = |_: &World, _: &mut DatabaseSync, b: &mut DatabaseSync| {
+        b.options.report_interval = 10_000;
+        b.core_state(2, 0, 0, Vec::new(), BTreeMap::new());
+    };
+    assert_eq!(next(short), 10_000);
+}
+
+/// A device that said it lacks a key, or that took in more of a removed device's batches, says
+/// within a minute what it holds now (8.1, "When").
+#[test]
+fn a_report_goes_within_a_minute_while_a_key_or_a_cut_off_waits_for_it() {
+    const MINUTE: u64 = 60 * 1000;
+    let (world, mut a, mut b) = two();
+    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+        .unwrap();
+    b.on_entries(&[a.outbox_entries[0].clone()], false, 0, &mut Vec::new());
+    report(&world, &mut b, 0);
+    b.reports.wanted = true;
+    assert_eq!(b.next_report_at(), Some(MINUTE), "it lacks epoch 2's key");
+    let grants: Vec<_> = a.outbox_grants.iter().cloned().collect();
+    b.on_grants(&grants, false, &mut Vec::new());
+    assert_eq!(b.missing_keys(), []);
+    report(&world, &mut b, 0);
+    b.reports.wanted = true;
+    assert_eq!(b.next_report_at(), Some(60 * MINUTE));
+    let removed = *b.list.state().cutoffs().keys().next().expect("a cut-off");
+    b.processed.insert(removed, 1);
+    assert_eq!(b.next_report_at(), Some(MINUTE), "a cut-off waits");
+}
+
+/// After a restart a device reports at once what it took in after its last report, and nothing
+/// when it took in nothing (8.1, "When").
+#[test]
+fn after_a_restart_only_what_was_not_reported_is_reported() {
+    let hold = |b: &mut DatabaseSync, number: u64| {
+        let link = Link {
+            hash: [7; 32],
+            previous: [0; 32],
+            first_write: number,
+            last_write: number,
+            quarantined: false,
+        };
+        b.held.insert((A_ID, number), link);
+        b.processed.insert(A_ID, number);
+    };
+    let (world, _, mut b) = two();
+    hold(&mut b, 1);
+    report(&world, &mut b, 1_000);
+    let mut out = Vec::new();
+    b.report_stored(&mut out);
+    let [Action::StoreReport { report: kept, .. }] = &out[..] else {
+        panic!("{out:?}");
+    };
+    let mut restarted = |holds: u64, reports: &[Vec<u8>]| {
+        b.reports = super::report::Reports::default();
+        b.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
+        hold(&mut b, holds);
+        b.restore_reports(reports);
+        b.next_report_at()
+    };
+    let kept = std::slice::from_ref(kept);
+    assert_eq!(restarted(1, kept), None);
+    assert_eq!(restarted(2, kept), Some(0));
+    assert_eq!(restarted(1, &[]), Some(0));
+}
+
+/// A report no reply came to, or one to try later, is made again a minute after it, and one
+/// refused for good after the interval; the device compares with the last one the relay has
+/// (8.1).
+#[test]
+fn a_report_lost_or_refused_is_made_again() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    let (world, _, mut b) = two();
+    let hold = |b: &mut DatabaseSync, number: u64| {
+        let link = Link {
+            hash: [7; 32],
+            previous: [0; 32],
+            first_write: number,
+            last_write: number,
+            quarantined: false,
+        };
+        b.held.insert((A_ID, number), link);
+        b.processed.insert(A_ID, number);
+        b.reports.wanted = true;
+    };
+    hold(&mut b, 1);
+    report(&world, &mut b, 1_000);
+    b.report_stored(&mut Vec::new());
+    assert_eq!(b.next_report_at(), None);
+    let claimed = |b: &DatabaseSync| b.reports.own.as_ref().unwrap().held[&A_ID].0;
+
+    hold(&mut b, 2);
+    let mut now = 2 * HOUR;
+    report(&world, &mut b, now);
+    assert_eq!(claimed(&b), 2);
+    b.connection_closed();
+    assert_eq!(claimed(&b), 1, "the last one the relay has");
+    assert_eq!(b.next_report_at(), Some(now + 60_000));
+    b.connection_closed();
+    assert_eq!(b.next_report_at(), Some(now + 60_000));
+
+    b.logged_in();
+    b.heads_due = false;
+    b.grants_due = false;
+    now += 60_000;
+    report(&world, &mut b, now);
+    let until = now + 5_000;
+    b.refused(&super::Requested::Report, ErrorCode::RateLimited, until);
+    assert_eq!(b.next_report_at(), Some(now + 60_000));
+    assert!(b.next_request(until - 1).is_none(), "it waits as told");
+
+    now += 60_000;
+    report(&world, &mut b, now);
+    b.report_refused(ErrorCode::Conflict);
+    assert_eq!(b.next_report_at(), Some(now + HOUR));
+    assert_eq!(claimed(&b), 1);
+
+    now += HOUR;
+    report(&world, &mut b, now);
+    b.report_stored(&mut Vec::new());
+    assert_eq!((claimed(&b), b.next_report_at()), (2, None));
+}
+
+/// Nothing is sealed in a session before the entries the relay's first heads name are fetched:
+/// they may remove a device, or start an epoch (7.5).
+#[test]
+fn nothing_is_sealed_before_the_list_is_fetched() {
+    let (world, _, mut b) = two();
+    let b_id = b.own_ids[0];
+    b.connection_closed();
+    b.logged_in();
+    b.own_transactions(vec![test_transaction(b_id, 1, 1)], 0);
+    let seal = |b: &mut DatabaseSync| {
+        b.seal(0, &world.random, &mut Vec::new()).unwrap();
+        b.unacked.len()
+    };
+    let heads = |entry_heads: Vec<crate::device_list::Hash>| DatabaseHeads {
+        sync_id: SYNC_ID,
+        batch_heads: BTreeMap::new(),
+        entry_heads,
+        reports: 0,
+        snapshot: None,
+    };
+    assert_eq!(seal(&mut b), 0);
+    b.on_heads(heads(vec![[9; 32]]), true);
+    assert_eq!(seal(&mut b), 0);
+    b.on_entries(&[], true, 0, &mut Vec::new());
+    assert_eq!(seal(&mut b), 0, "more to come");
+    b.on_entries(&[], false, 0, &mut Vec::new());
+    assert_eq!(seal(&mut b), 1);
+}
+
+/// A device that lacks the current epoch's key can seal nothing: its report, which names the
+/// missing key, goes while its writes wait, and says no more of batches than its last one did,
+/// since the writes that wait may not have seen the rest (6.5, "Grants", and 8.1).
+#[test]
+fn a_device_without_the_current_key_reports_while_its_writes_wait() {
+    let (world, mut a, mut b) = two();
+    report(&world, &mut b, 0);
+    let b_id = b.own_ids[0];
+    b.own_transactions(vec![test_transaction(b_id, 1, 1)], 0);
+    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+        .unwrap();
+    b.on_entries(&[a.outbox_entries[0].clone()], false, 0, &mut Vec::new());
+    // A batch the waiting write has not seen.
+    let link = Link {
+        hash: [7; 32],
+        previous: [0; 32],
+        first_write: 1,
+        last_write: 1,
+        quarantined: false,
+    };
+    b.held.insert((A_ID, 1), link);
+    b.processed.insert(A_ID, 1);
+    b.entries_due = false;
+    b.grants_due = false;
+    b.batches_due = false;
+    b.heads_due = false;
+    b.seal(60_000, &world.random, &mut Vec::new()).unwrap();
+    assert_eq!(b.pending_up(), 1);
+    assert_eq!(b.status(State::Syncing).state, State::Waiting);
+    b.make_reports_and_grants(60_000, &world.random, &mut Vec::new())
+        .unwrap();
+    assert!(b.take_report().is_some(), "it does not wait for the write");
+    let own = b.reports.own.as_ref().unwrap();
+    assert_eq!(own.missing.len(), 1);
+    assert!(own.held.is_empty(), "{:?}", own.held);
+    assert!(own.heads.iter().eq(b.list.state().heads()));
+}
+
+/// An exchange of `sync` in which the relay has nothing for it, up to the entries it appends.
+fn exchange(world: &World, sync: &mut DatabaseSync, now: u64) {
+    sync.waits_tick(now);
+    sync.prepare(now, &world.random, &mut Vec::new()).unwrap();
+    while let Some((_, requested)) = sync.next_request(now) {
+        sync.reply_came();
+        match requested {
+            super::Requested::Report => sync.report_stored(&mut Vec::new()),
+            super::Requested::Append { .. } => return,
+            _ => {
+                sync.entries_due = false;
+                sync.grants_due = false;
+            }
+        }
+        sync.prepare(now, &world.random, &mut Vec::new()).unwrap();
+    }
+}
+
+/// A and B both lack the key of an epoch whose maker gave it to nobody, and start one of their
+/// own at the same time: both then seal under the same of the two (6.5).
+#[test]
+fn two_devices_left_without_the_current_key_end_with_the_same() {
+    let (world, mut a, mut b) = two();
+    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+        .unwrap();
+    b.on_entries(&[a.outbox_entries[0].clone()], false, 0, &mut Vec::new());
+    a.outbox_entries.clear();
+    a.outbox_grants.clear();
+    a.keys = EpochKeys::new(SYNC_ID);
+    for sync in [&mut a, &mut b] {
+        sync.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
+        for minute in 0..=2 {
+            assert!(sync.lacks_the_current_key());
+            exchange(&world, sync, minute * 60_000);
+        }
+        sync.prepare(120_000, &world.random, &mut Vec::new())
+            .unwrap();
+        assert_eq!(sync.outbox_entries.len(), 1, "a rotate");
+    }
+    let sent = |sync: &DatabaseSync| (sync.outbox_entries.clone(), sync.outbox_grants.clone());
+    let (from_a, from_b) = (sent(&a), sent(&b));
+    for (sync, (mut entries, grants)) in [(&mut a, from_b), (&mut b, from_a)] {
+        let own = sync.fingerprint;
+        let grants: Vec<_> = grants
+            .into_iter()
+            .filter(|grant| cairndb_crypto::GrantHeader::read(grant).unwrap().recipient == own)
+            .collect();
+        sync.on_entries(entries.make_contiguous(), false, 120_000, &mut Vec::new());
+        sync.on_grants(&grants, false, &mut Vec::new());
+    }
+    assert_eq!(a.list.state().epoch(), b.list.state().epoch());
+    let key = |sync: &DatabaseSync| {
+        let (epoch, key) = sync.keys.current(&sync.list).expect("the current key");
+        (epoch, sync.keys.batch_key(key, epoch).as_bytes().to_vec())
+    };
+    assert_eq!(key(&a).0, 3);
+    assert_eq!(key(&a), key(&b));
+}
+
+/// A device that no other gives the current epoch's key asks once a minute, and after three
+/// exchanges adds a `rotate`, which needs no old key; a removed device never does, and one
+/// left without a key again waits an hour before the next (6.5).
+#[test]
+fn a_device_left_without_the_current_key_starts_an_epoch() {
+    const MINUTE: u64 = 60 * 1000;
+    let (world, mut a, mut b) = two();
+    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+        .unwrap();
+    b.on_entries(&[a.outbox_entries[0].clone()], false, 0, &mut Vec::new());
+    b.own_transactions(vec![test_transaction(b.own_ids[0], 1, 1)], 0);
+    b.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
+    exchange(&world, &mut b, 0);
+    for minute in 1..=2 {
+        assert_eq!(b.keyless_wakes_at(), Some(minute * MINUTE));
+        assert!(b.outbox_entries.is_empty(), "minute {minute}");
+        exchange(&world, &mut b, minute * MINUTE - 1);
+        exchange(&world, &mut b, minute * MINUTE);
+    }
+    b.prepare(2 * MINUTE, &world.random, &mut Vec::new())
+        .unwrap();
+    let rotate = Entry::decode(&b.outbox_entries[0]).unwrap();
+    assert!(matches!(rotate.body().kind, Kind::Rotate(_)));
+    assert_eq!(rotate.body().epoch(), Some(3));
+    assert!(!b.lacks_the_current_key());
+    assert_eq!(b.outbox_grants.len(), 2, "to A and to itself");
+    // Without the key again within the hour, it waits.
+    b.keys = EpochKeys::new(SYNC_ID);
+    b.reports.keyless_exchanges = 3;
+    assert!(!b.is_left_without_a_key(61 * MINUTE));
+    assert!(b.is_left_without_a_key(62 * MINUTE));
+}
+
+/// A device that always has a newer transaction to send still reports: what it held when it had
+/// sealed every transaction, once the relay has those batches (8.1).
+#[test]
+fn a_device_that_writes_without_pause_reports() {
+    let (world, mut a, _) = two();
+    a.options.batch_window = 0;
+    a.gatherer = crate::batch::Gatherer::new(a.options.gather()).unwrap();
+    a.reports.wanted = true;
+    a.gatherer.add(test_transaction(A_ID, 1, 1), 0);
+    a.seal(0, &world.random, &mut Vec::new()).unwrap();
+    let made = |a: &mut DatabaseSync| {
+        a.in_flight = false;
+        a.make_reports_and_grants(0, &world.random, &mut Vec::new())
+            .unwrap();
+        a.take_report().is_some()
+    };
+    assert!(!made(&mut a), "the relay does not have batch 1");
+    // The next transaction is there before the relay's answer, and is sealed with it.
+    a.gatherer.add(test_transaction(A_ID, 2, 1), 0);
+    a.on_put_results(&[(A_ID, 1)], &[stored()], 0, &mut Vec::new());
+    a.seal(0, &world.random, &mut Vec::new()).unwrap();
+    assert_eq!(a.unacked.len(), 1);
+    assert!(made(&mut a));
+    assert_eq!(a.reports.own.as_ref().unwrap().held[&A_ID].0, 1);
+}
+
+/// A relay that sends a device its own report back changes nothing (5.2).
+#[test]
+fn a_device_ignores_its_own_report() {
+    let (world, mut a, _) = two();
+    let own = report(&world, &mut a, 1_000);
+    let mut out = Vec::new();
+    a.on_reports(&[own], 2_000, &mut out);
+    assert_eq!((out, a.notices), (Vec::new(), Vec::new()));
+}
+
 #[test]
 fn an_older_report_than_one_read_is_a_fork_suspected() {
     let (world, mut a, mut b) = two();
@@ -289,7 +666,7 @@ fn an_older_report_than_one_read_is_a_fork_suspected() {
 #[test]
 fn a_report_that_refuses_this_devices_id_asks_for_new_keys() {
     let (world, mut a, mut b) = two();
-    b.core_state(1, 0, 0, vec![A_ID]);
+    b.core_state(1, 0, 0, vec![A_ID], BTreeMap::new());
     let refusing = report(&world, &mut b, 1_000);
     a.on_reports(&[refusing], 0, &mut Vec::new());
     assert_eq!(
@@ -338,13 +715,7 @@ fn bytes_another_holder_signed_under_an_own_number_lead_to_new_keys() {
     // did not sign it.
     let b_id = b.own_ids[0];
     let mut out = Vec::new();
-    b.own_transactions(
-        vec![test_transaction(b_id, 1, 1)],
-        0,
-        &world.random,
-        &mut out,
-    )
-    .unwrap();
+    write(&mut b, &world, test_transaction(b_id, 1, 1), &mut out);
     let (theirs, _) = OwnChain::new(b_id)
         .sign_next(
             SYNC_ID,
@@ -356,7 +727,12 @@ fn bytes_another_holder_signed_under_an_own_number_lead_to_new_keys() {
     let key = b.keys.batch_key(&World::epoch_key(1), 1);
     let theirs = theirs.seal(1, &key, 4_096, &world.random).unwrap();
     let mut out = Vec::new();
+    b.claim_held(0);
     b.on_conflict_batches(b_id, 1, std::slice::from_ref(&theirs), 0, &mut out);
+    assert!(
+        b.reports.claim.is_none(),
+        "no report names the batch given up"
+    );
     assert!(out.contains(&Action::StoreProof {
         sync_id: SYNC_ID,
         device_id: b_id,
@@ -464,16 +840,9 @@ fn a_dropped_own_batch_takes_the_chain_back_to_its_last_write() {
     let (world, a, mut b) = two();
     let id = b.own_ids[0];
     let mut out = Vec::new();
-    for (first, count) in [(1, 2), (3, 1)] {
-        b.own_transactions(
-            vec![test_transaction(id, first, count)],
-            0,
-            &world.random,
-            &mut out,
-        )
-        .unwrap();
-        b.poll_window(0, true, &world.random, &mut out).unwrap();
-    }
+    b.unsealed
+        .extend([(1, 2), (3, 1)].map(|(first, count)| vec![test_transaction(id, first, count)]));
+    b.seal(0, &world.random, &mut out).unwrap();
     let recorded: Vec<(OwnChain, Vec<u8>)> = out
         .iter()
         .filter_map(|action| match action {
@@ -552,7 +921,7 @@ fn a_dropped_own_batch_takes_the_chain_back_to_its_last_write() {
         snapshots: Vec::new(),
     };
     let mut restarted = DatabaseSync::resume(stored).unwrap();
-    restarted.core_state(1, 0, 0, Vec::new());
+    restarted.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
     let mut out = Vec::new();
     restarted.on_conflict_batches(id, 2, std::slice::from_ref(&theirs), 0, &mut out);
     assert_eq!(dropped(&out), (2, first), "the same after a restart");
@@ -564,14 +933,7 @@ fn a_restart_after_new_keys_for_a_conflict_resumes_and_reports() {
     let (world, _, mut b) = two();
     let old_id = b.own_ids[0];
     let mut out = Vec::new();
-    b.own_transactions(
-        vec![test_transaction(old_id, 1, 1)],
-        0,
-        &world.random,
-        &mut out,
-    )
-    .unwrap();
-    b.seal(&world.random, &mut out).unwrap();
+    write(&mut b, &world, test_transaction(old_id, 1, 1), &mut out);
     assert_eq!(b.unacked.len(), 1, "batch 1 sealed");
     // Another holder of the epoch's key wrote batch 1 under B's id: `batchConflict`.
     let other = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
@@ -646,7 +1008,8 @@ fn a_restart_after_new_keys_for_a_conflict_resumes_and_reports() {
     };
     let mut resumed = DatabaseSync::resume(stored).unwrap();
     resumed.session = Session::Open;
-    resumed.core_state(1, 0, 0, Vec::new());
+    resumed.list_fetched = true;
+    resumed.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
     assert_eq!(resumed.own_ids, [new_id]);
     assert_eq!(resumed.take_queued(), []);
     let status = resumed.status(crate::protocol::State::Syncing);
@@ -737,14 +1100,12 @@ fn the_key_of_a_refused_own_epoch_is_never_used() {
         *removal.body().key_check_and_grant().unwrap().0,
     );
     assert!(a.keys.holds_check(epoch, &check));
-    a.own_transactions(
-        vec![test_transaction(a_id, 1, 1)],
-        0,
-        &world.random,
+    write(
+        &mut a,
+        &world,
+        test_transaction(a_id, 1, 1),
         &mut Vec::new(),
-    )
-    .unwrap();
-    a.seal(&world.random, &mut Vec::new()).unwrap();
+    );
     assert!(
         a.unacked.is_empty(),
         "nothing sealed before the relay stores the removal"
@@ -1309,13 +1670,12 @@ fn a_second_signed_batch_at_a_held_number_is_an_equivocation() {
 fn conflict_bytes_under_an_epoch_no_entry_starts_are_a_relay_fault() {
     let (world, _, mut b) = two();
     let b_id = b.own_ids[0];
-    b.own_transactions(
-        vec![test_transaction(b_id, 1, 1)],
-        0,
-        &world.random,
+    write(
+        &mut b,
+        &world,
+        test_transaction(b_id, 1, 1),
         &mut Vec::new(),
-    )
-    .unwrap();
+    );
     let theirs = sealed(&world, &b, b_id, b.login_keys(), 2, 2);
     b.on_conflict_batches(b_id, 1, std::slice::from_ref(&theirs), 0, &mut Vec::new());
     assert_eq!(b.notices, [], "it waits for entries first");
@@ -1342,13 +1702,12 @@ fn conflict_bytes_wait_for_their_epochs_grant() {
         .unwrap();
     // B sealed its batch 1 under epoch 1, then learns of epoch 2.
     let b_id = b.own_ids[0];
-    b.own_transactions(
-        vec![test_transaction(b_id, 1, 1)],
-        0,
-        &world.random,
+    write(
+        &mut b,
+        &world,
+        test_transaction(b_id, 1, 1),
         &mut Vec::new(),
-    )
-    .unwrap();
+    );
     assert_eq!(b.unacked.len(), 1);
     let removal = a.outbox_entries[0].clone();
     b.on_entries(&[removal], false, 0, &mut Vec::new());
@@ -1408,13 +1767,12 @@ fn a_batch_waits_for_its_key_no_longer_than_the_age_limit() {
 fn entries_the_relay_lacks_are_sent_before_the_batches_again() {
     let (world, mut a, _) = two();
     let a_id = a.own_ids[0];
-    a.own_transactions(
-        vec![test_transaction(a_id, 1, 1)],
-        0,
-        &world.random,
+    write(
+        &mut a,
+        &world,
+        test_transaction(a_id, 1, 1),
         &mut Vec::new(),
-    )
-    .unwrap();
+    );
     let create = a
         .list
         .entries()
@@ -1533,6 +1891,7 @@ fn a_reset_on_the_relays_word_is_made_after_the_removal_is_fetched() {
         "nothing is signed before the fetch"
     );
     b.session = Session::Open;
+    b.list_fetched = true;
     let Body::FetchEntries { .. } = next(&mut b) else {
         panic!("the identity fetches first");
     };
@@ -1576,6 +1935,7 @@ fn a_reset_whose_chosen_device_was_removed_meanwhile_is_not_made() {
     )
     .unwrap();
     b.session = Session::Open;
+    b.list_fetched = true;
     next(&mut b);
     b.on_entries(std::slice::from_ref(&removal), false, 0, &mut Vec::new());
     b.prepare(0, &world.random, &mut Vec::new()).unwrap();
@@ -1671,6 +2031,7 @@ fn a_reset_never_keeps_a_thiefs_devices() {
     b.reset(identity, &[fa], &world.random, &mut Vec::new())
         .unwrap();
     b.session = Session::Open;
+    b.list_fetched = true;
     let Body::FetchEntries { .. } = next(&mut b) else {
         panic!("fetch first");
     };
@@ -1741,6 +2102,7 @@ fn a_reset_does_not_cut_off_a_device_the_person_was_never_shown() {
     b.reset(identity, &[a.fingerprint], &world.random, &mut Vec::new())
         .unwrap();
     b.session = Session::Open;
+    b.list_fetched = true;
     next(&mut b);
     b.on_entries(&[add_c.encode(), rm_b.encode()], false, 0, &mut Vec::new());
     assert!(b.list.state().is_current(&a.fingerprint));
@@ -1794,10 +2156,11 @@ fn a_refused_resets_grants_are_not_sent_again_after_a_restart() {
         snapshots: Vec::new(),
     };
     let mut b = DatabaseSync::resume(stored).unwrap();
-    b.core_state(1, 0, 0, Vec::new());
+    b.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
     assert!(b.lifecycle.is_identity_needed());
     b.give_identity(identity).unwrap();
     b.session = Session::Open;
+    b.list_fetched = true;
     let Body::FetchEntries { .. } = next(&mut b) else {
         panic!("the identity fetches first");
     };
@@ -1892,6 +2255,7 @@ fn a_reset_learned_after_the_relays_word_reinstates() {
     reset_now(&mut a, identity, &[b.fingerprint], &world.random);
     let reset = a.outbox_entries.back().unwrap().clone();
     b.session = Session::Open;
+    b.list_fetched = true;
     b.on_entries(&[removal, reset], false, 0, &mut Vec::new());
     assert!(b.list.state().is_current(&b.fingerprint));
     assert!(b.notices.contains(&Notice::Reinstated));
@@ -1922,6 +2286,7 @@ fn a_joining_device_waits_for_the_entry_that_adds_it() {
         ..joining(Some(add_b.hash()))
     });
     b.session = Session::Open;
+    b.list_fetched = true;
     b.on_entries(
         &[create.encode(), add_c.encode()],
         false,

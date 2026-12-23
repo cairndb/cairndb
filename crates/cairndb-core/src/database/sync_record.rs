@@ -7,6 +7,8 @@
 //!
 //! **Unstable**, as the other calls for sync are.
 
+use std::collections::BTreeMap;
+
 use rusqlite::params;
 
 use super::meta::{meta, set_meta, to_u64, write_number_to_i64};
@@ -416,6 +418,29 @@ impl Database {
             .map(fixed)
             .collect::<Result<Vec<DeviceId>>>()?;
         Ok((to_u64(all)?, to_u64(mismatch)?, refused))
+    }
+
+    /// For each device id with transactions quarantined for a cut-off, a late frontier or as
+    /// dependent (`spec/storage.md` section 5.7), the lowest write number among them: a
+    /// transaction that saw it depends on one set aside. One that only waits for another is
+    /// left out, as it goes in once that one comes.
+    ///
+    /// **Unstable**: for the sync host. It may change or go in any version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when SQLite fails.
+    pub fn set_aside_from(&self) -> Result<BTreeMap<DeviceId, u64>> {
+        let mut read = self.conn.prepare_cached(
+            "SELECT d.id, min(q.first) FROM cairn_quarantine q JOIN cairn_devices d ON d.dev = q.dev
+             WHERE q.reason IN ('removed', 'late', 'dependent') GROUP BY q.dev",
+        )?;
+        let mut rows = read.query([])?;
+        let mut from = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            from.insert(fixed(row.get(0)?)?, to_u64(row.get(1)?)?);
+        }
+        Ok(from)
     }
 
     /// Writes this device's next transactions under `id` from now on: as

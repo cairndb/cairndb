@@ -54,7 +54,7 @@ The `syncStatus` event gives the status each time it changes, and `db.sync.statu
 
 | Field | What it holds |
 |---|---|
-| `state` | `upToDate`, `syncing`, `connecting`, `joining`, `waiting` (before it tries again), `stopped` or `off` |
+| `state` | `upToDate`, `syncing`, `connecting`, `joining`, `waiting` (before it tries again, or for a key from another device), `stopped` or `off` |
 | `pendingUp` | How many of this device's changes the relay does not have yet, counted in transactions |
 | `error` | The last error's name, and when sync tries again |
 
@@ -62,7 +62,7 @@ The `syncStatus` event gives the status each time it changes, and `db.sync.statu
 
 ## Choose when to sync
 
-By default a device sends its writes within two seconds and gets others' changes as soon as the relay has them. Nothing waits for that: writes are stored on the device first.
+By default a device sends a write at once, or within two seconds while more follow, and gets others' changes as soon as the relay has them. During long editing it sends every ten seconds. Nothing waits for that: writes are stored on the device first.
 
 | To | Do this |
 |---|---|
@@ -88,7 +88,7 @@ See all the [options](sync/options.md).
 - **A database stays with its relay.** Moving to another relay is not supported. Given another `relay`, its logins fail until you give the first one again.
 - **A relay with [token admission](relay/access.md#admission-by-token) does not work from the package yet.**
 - **Never restore a machine from a snapshot of its disk and let it sync.** It would give new changes the numbers of old ones. Delete the database on it and pair it again: see [Copied databases](core/copied-databases.md).
-- **A new device may have to wait for a good copy.** It downloads a sealed copy of the database from the relay. When that copy arrives damaged, or its download keeps breaking off, sync tries again after a minute, then after twice as long each time: up to an hour, or up to a day for a damaged copy. The status shows the error `snapshotRequired` with the time of the next try, and for a damaged copy the notice `snapshotNotTaken`. Opening the database again tries at once; so does `syncNow()`, except for a damaged copy.
+- **A new device may have to wait for a good copy.** It downloads a sealed copy of the database from the relay. When that copy arrives damaged, or its download keeps breaking off, sync tries again after a minute, then after twice as long each time: up to an hour, or up to a day for a damaged copy. The status shows the error `snapshotRequired` with the time of the next try, and for a damaged copy the notice `snapshotNotTaken`. Opening the database again tries at once; so does `syncNow()`, except for a damaged copy. When the app closes during the download, the part that came is lost. The next time, sync fetches the changes in small batches and keeps each one, while the relay still has them. A relay deletes changes that such a copy holds after 30 days, unless its operator sets another time; after that, the download has to finish while the app stays open.
 - A database that syncs needs `durability: "full"`, the default. With `"normal"`, or with neither `encryption` nor `encryption: false`, `createDatabase` fails with [`invalidValue`](generated/errors.md#invalid-value).
 - **A single large write needs a steady connection.** On a slow connection, CairnDB sends and fetches changes in smaller parts and keeps every part that arrives. But one write goes whole, up to 5 MB, and needs at least 16 KB a second; this device's later changes wait behind it. Keep large content in [attachments](attachments.md), which are sent in parts.
 - Each database opens its own connection to the relay.

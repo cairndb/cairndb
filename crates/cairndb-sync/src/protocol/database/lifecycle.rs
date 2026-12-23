@@ -749,6 +749,7 @@ impl DatabaseSync {
         // again.
         self.gatherer = Gatherer::new(self.options.gather()).expect("checked by `Connection::new`");
         self.unsealed.clear();
+        self.reports.claim = None;
         self.fingerprint = new;
         self.lifecycle.previous = Some(Previous {
             keys: old,
@@ -1401,13 +1402,15 @@ impl DatabaseSync {
 
     /// Adds a `rotate` when the list needs one (6.5): no epoch entry of the highest epoch saw
     /// every removal point, for example after a device left by itself. Any current device does
-    /// it; if two do at once, the lowest hash wins.
+    /// it; if two do at once, the lowest hash wins. A device that no other gave the current
+    /// epoch's key for three exchanges adds one too: every device current gets the new key.
     ///
     /// # Errors
     ///
     /// The random source's error; the rotation is tried again at the next event.
     pub(super) fn rotate_if_needed<R: RandomSource + ?Sized>(
         &mut self,
+        now: u64,
         random: &R,
         out: &mut Vec<Action>,
     ) -> Result<(), R::Error> {
@@ -1420,8 +1423,9 @@ impl DatabaseSync {
             return Ok(());
         }
         self.lifecycle.rotating = None;
+        let keyless = self.is_left_without_a_key(now) && self.target.is_none();
         let state = self.list.state();
-        if !state.needs_rotation()
+        if !(state.needs_rotation() || keyless)
             || !state.is_current(&self.fingerprint)
             || !self.lifecycle.is_settled()
             || state.heads().len() > MAX_PARENTS
@@ -1433,6 +1437,9 @@ impl DatabaseSync {
         match self.start_epoch(epoch, Kind::Rotate, &recipients, None, random, out) {
             Ok(()) => {
                 self.lifecycle.rotating = self.list.state().heads().iter().next_back().copied();
+                if keyless {
+                    self.rotated_without_a_key(now);
+                }
                 Ok(())
             }
             Err(SendError::Random(error)) => Err(error),

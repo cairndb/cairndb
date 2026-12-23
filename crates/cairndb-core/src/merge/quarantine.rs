@@ -16,6 +16,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::merge::exchange::{check_change, count_log_move, encode_transaction};
 use crate::merge::record_log::{device_numbers, read_vector};
 use crate::schema::chain::{CollectionId, FieldId};
+use crate::storage::of_transaction;
 
 /// What a move to a schema version set aside. The app gets one for each move that quarantined
 /// transactions; their writes no longer show in reads or history.
@@ -64,8 +65,7 @@ pub(crate) fn bad_records(
     version: u32,
     before: u32,
 ) -> Result<BTreeSet<(CollectionId, String)>> {
-    let mut statement =
-        (db.conn).prepare("SELECT collection, key FROM cairn_writes WHERE txn = ?1")?;
+    let mut statement = (db.conn).prepare(of_transaction!("SELECT collection, key"))?;
     let mut records = BTreeSet::new();
     for txn in find_bad(db, version, before)?.into_keys() {
         for record in statement.query_map([txn], |r| Ok((r.get(0)?, r.get(1)?)))? {
@@ -219,7 +219,7 @@ pub(crate) fn may_be_quarantined(db: &Database) -> Result<BTreeSet<i64>> {
 pub(crate) fn may_need_compacted(db: &Database) -> Result<bool> {
     let mut has_writes = db
         .conn
-        .prepare("SELECT EXISTS (SELECT 1 FROM cairn_writes WHERE txn = ?1)")?;
+        .prepare(of_transaction!("SELECT EXISTS (SELECT 1", ")"))?;
     for txn in may_be_quarantined(db)? {
         if !has_writes.query_row([txn], |r| r.get::<_, bool>(0))? {
             return Ok(true);
@@ -292,6 +292,12 @@ pub(crate) struct Moved {
     pub reason: &'static str,
 }
 
+/// Whether transaction `?1` still has every write it was made with.
+pub(crate) const HAS_ALL_WRITES: &str =
+    "SELECT t.last - t.first + 1 = (SELECT COUNT(*) FROM cairn_writes w
+       WHERE w.dev = t.dev AND w.number BETWEEN t.first AND t.last)
+     FROM cairn_transactions t WHERE t.txn = ?1";
+
 /// Step 3: moves the transactions to `cairn_quarantine`, found by the move to `version` (or,
 /// for sync's reasons, while the device runs it), and lowers `held` for their devices.
 pub(crate) fn move_out(db: &Database, version: u32, moved: &[Moved]) -> Result<Outcome> {
@@ -301,12 +307,7 @@ pub(crate) fn move_out(db: &Database, version: u32, moved: &[Moved]) -> Result<O
     for row in moved {
         // A transaction compaction took the writes of cannot be rebuilt: never quarantine a
         // body that is not the transaction's (`spec/storage.md` section 5.8).
-        let whole: bool = conn.query_row(
-            "SELECT t.last - t.first + 1 = (SELECT COUNT(*) FROM cairn_writes w WHERE w.txn = t.txn)
-             FROM cairn_transactions t WHERE t.txn = ?1",
-            [row.txn],
-            |r| r.get(0),
-        )?;
+        let whole: bool = conn.query_row(HAS_ALL_WRITES, [row.txn], |r| r.get(0))?;
         if !whole {
             return Err(Error::new(
                 ErrorKind::Storage,
@@ -347,20 +348,20 @@ pub(crate) fn move_out(db: &Database, version: u32, moved: &[Moved]) -> Result<O
                 params![row.dev, row.first, row.reason, version, body],
             )?;
         }
-        let mut statement =
-            conn.prepare_cached("SELECT collection, key FROM cairn_writes WHERE txn = ?1")?;
+        let mut statement = conn.prepare_cached(of_transaction!("SELECT collection, key"))?;
         for record in statement.query_map([row.txn], |r| Ok((r.get(0)?, r.get(1)?)))? {
             touched.insert(record?);
         }
         for table in ["cairn_changes", "cairn_attachment_changes"] {
             conn.execute(
                 &format!(
-                    "DELETE FROM {table} WHERE (dev, number) IN (SELECT dev, number FROM cairn_writes WHERE txn = ?1)"
+                    "DELETE FROM {table} WHERE dev = ?1 AND number BETWEEN ?2 AND
+                       (SELECT last FROM cairn_transactions WHERE txn = ?3)"
                 ),
-                [row.txn],
+                params![row.dev, row.first, row.txn],
             )?;
         }
-        conn.execute("DELETE FROM cairn_writes WHERE txn = ?1", [row.txn])?;
+        conn.execute(of_transaction!("DELETE"), [row.txn])?;
         conn.execute("DELETE FROM cairn_transactions WHERE txn = ?1", [row.txn])?;
         let entry = lowest.entry(row.dev).or_insert(row.first);
         *entry = (*entry).min(row.first);

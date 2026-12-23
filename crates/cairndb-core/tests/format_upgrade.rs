@@ -321,7 +321,7 @@ fn an_upgraded_database_has_the_tables_of_a_new_one_and_translates_old_writes() 
 }
 
 #[test]
-fn a_format_2_file_without_the_later_indexes_gains_them_on_open() {
+fn a_format_2_file_with_the_first_indexes_gets_todays_on_open() {
     let path = std::env::temp_dir().join(format!(
         "cairndb-format-upgrade-{}-no-index.sqlite",
         std::process::id()
@@ -347,29 +347,37 @@ fn a_format_2_file_without_the_later_indexes_gains_them_on_open() {
     )
     .unwrap();
     db.close().unwrap();
-    let has_index = || -> i64 {
+    let indexes = || -> Vec<String> {
         rusqlite::Connection::open(&path)
             .unwrap()
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'index'
-                 AND name IN ('cairn_writes_txn', 'cairn_writes_deletes')",
-                [],
-                |r| r.get(0),
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index'
+                 AND tbl_name = 'cairn_writes' AND sql IS NOT NULL ORDER BY name",
             )
             .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
     };
-    assert_eq!(has_index(), 2, "a new file has both indexes");
-    // A format 2 file as the first format 2 cores made it.
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch("DROP INDEX cairn_writes_txn; DROP INDEX cairn_writes_deletes;")
-        .unwrap();
-    assert_eq!(has_index(), 0);
-    let db = open();
-    assert_eq!(db.entries_since(&BTreeMap::new()).unwrap().len(), 1);
-    db.check_derived_tables().unwrap();
-    db.close().unwrap();
-    assert_eq!(meta_format(&path), 2);
-    assert_eq!(has_index(), 2, "opening made both indexes");
+    let today = ["cairn_writes_deletes", "cairn_writes_record"];
+    assert_eq!(indexes(), today, "a new file");
+    // Files as the format 2 cores before the first release made them.
+    for before in [
+        "DROP INDEX cairn_writes_deletes;",
+        "CREATE INDEX cairn_writes_txn ON cairn_writes (txn, number);",
+    ] {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(before)
+            .unwrap();
+        assert_ne!(indexes(), today);
+        let db = open();
+        assert_eq!(db.entries_since(&BTreeMap::new()).unwrap().len(), 1);
+        db.check_derived_tables().unwrap();
+        db.close().unwrap();
+        assert_eq!(meta_format(&path), 2);
+        assert_eq!(indexes(), today, "after {before}");
+    }
     let _ = std::fs::remove_file(&path);
 }

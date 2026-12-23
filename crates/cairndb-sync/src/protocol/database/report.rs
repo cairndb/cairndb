@@ -18,6 +18,9 @@ use crate::protocol::events::{Action, NewKeysReason};
 use crate::protocol::status::Notice;
 use crate::report::{Content, Report, ReportHeader, Stability, devices_of, is_usable, stability};
 
+/// The least time between two reports when something waits for the next one
+/// ([`DatabaseSync::next_report_at`]); a shorter report interval counts instead.
+const SOON: u64 = 60 * 1000;
 /// The most reports kept waiting for a key or for their device's entry: one per device, the
 /// latest. 64 reports of at most 64 KiB each.
 const MAX_WAITING_REPORTS: usize = 64;
@@ -25,6 +28,13 @@ const MAX_WAITING_REPORTS: usize = 64;
 const MAX_WANTED_HEADS: usize = 256;
 /// The exchanges a head named by a report is asked for before `forkSuspected` (6.8).
 const WANTED_EXCHANGES: u64 = 3;
+/// The exchanges in a row without the current epoch's key, its lack reported, after which a
+/// device adds a `rotate` (6.5): each at least [`SOON`] after the one before, so that a device
+/// online has the time to read the report and give the key.
+const KEYLESS_EXCHANGES: u64 = 3;
+/// The least time between two such rotations of this device: two devices whose grants the
+/// relay refuses would otherwise start epochs in turn without end.
+const KEYLESS_ROTATION_EVERY: u64 = 60 * 60 * 1000;
 /// The most grants remembered as given to devices whose reports lacked a key; beyond, they are
 /// forgotten and may be given again.
 const MAX_GRANTED: usize = 4_096;
@@ -43,9 +53,21 @@ pub(super) struct Reports {
     pub(super) last_made: Option<u64>,
     /// Whether batches were taken in or own batches acknowledged since the last report.
     pub(super) wanted: bool,
+    /// The transactions and sealed bytes of the batches taken in or sealed since the last
+    /// report.
+    pub(super) unreported: (u64, u64),
+    /// What a report may say of batches while this device goes on writing: see [`Claim`].
+    pub(super) claim: Option<Claim>,
     /// A sealed report to send, with the current epoch it was sealed in.
     ready: Option<Vec<u8>>,
     ready_epoch: Option<crate::device_list::Epoch>,
+    /// The report sent and not answered: kept with the caller once the relay has it.
+    sent: Option<Vec<u8>>,
+    /// What the last report the relay has says: what this device goes by again when the one
+    /// after it is lost or refused.
+    stored: Option<Content>,
+    /// The last report was lost on its way, so the next goes [`SOON`] after it.
+    lost: bool,
     /// The relay's report counter when the reports last fetched were asked for.
     counter: Option<u64>,
     /// The counter when the reports in flight were asked for: `counter` once they come.
@@ -67,6 +89,14 @@ pub(super) struct Reports {
     /// Reports that wait for a key of their epoch, or for their device's entry: the latest of
     /// each device.
     waiting: BTreeMap<Fingerprint, Vec<u8>>,
+    /// The exchanges ended in a row without the current epoch's key (6.5).
+    pub(super) keyless_exchanges: u64,
+    /// When the device asks the relay again for that key; 0 when it has it.
+    keyless_after: u64,
+    /// That time has passed: the next exchange counts.
+    keyless_due: bool,
+    /// When this device last added a `rotate` because of them.
+    keyless_rotation: Option<u64>,
     /// Heads named by reports and not held: the report's device, and the exchanges ended since.
     wanted_heads: BTreeMap<Hash, (Fingerprint, u64)>,
     /// Grants owed to devices whose reports said they lack a key: recipient, epoch, key check.
@@ -90,6 +120,16 @@ pub(super) struct Reports {
     pub(super) schema: u64,
     pub(super) quarantined: u64,
     pub(super) refused: Vec<DeviceId>,
+}
+
+/// What this device held, and its list's heads, when it had sealed every transaction it had made:
+/// each made later has seen all of it. Once the relay has the own batches it names, a report may
+/// say it, though newer transactions wait (8.1): a device that writes without pause has no
+/// moment at which nothing waits.
+#[derive(Debug)]
+pub(super) struct Claim {
+    held: BTreeMap<DeviceId, (u64, Hash)>,
+    heads: Vec<Hash>,
 }
 
 impl Reports {
@@ -145,41 +185,276 @@ impl DatabaseSync {
 
     /// The report to send, if one is made.
     pub(super) fn take_report(&mut self) -> Option<Vec<u8>> {
-        self.reports.ready.take()
+        let report = self.reports.ready.take()?;
+        self.reports.sent = Some(report.clone());
+        Some(report)
     }
 
-    /// The relay refused this device's report: the next one goes after the report interval.
-    /// `conflict` says the relay holds a report with a sequence as high (8.1).
+    /// The relay has this device's report: it is kept, so that after a restart the device knows
+    /// what it still has to report.
+    pub(crate) fn report_stored(&mut self, out: &mut Vec<Action>) {
+        if let Some(report) = self.reports.sent.take() {
+            self.reports.stored = self.reports.own.clone();
+            out.push(Action::StoreReport {
+                sync_id: self.sync_id,
+                report,
+            });
+        }
+    }
+
+    /// No reply came to the report sent, or one to try again later: another is made. The relay
+    /// may have the one sent all the same; the next has a higher sequence.
+    pub(super) fn report_lost(&mut self) {
+        if self.reports.sent.is_some() {
+            self.report_again();
+            self.reports.lost = true;
+        }
+    }
+
+    /// The report sent is taken as never made: this device compares with the last one the relay
+    /// has.
+    fn report_again(&mut self) {
+        self.reports.sent = None;
+        self.reports.own = self.reports.stored.clone();
+        self.reports.wanted = true;
+    }
+
+    /// Every own transaction is sealed now: this is what the next report may say while newer
+    /// ones wait. One a report that is due waits to send stays.
+    pub(super) fn claim_held(&mut self, now: u64) {
+        let is_due = self.next_report_at().is_some_and(|at| now >= at);
+        if self.reports.claim.is_none() || !is_due {
+            self.reports.claim = Some(self.claim_now());
+        }
+    }
+
+    fn claim_now(&self) -> Claim {
+        Claim {
+            held: self.held_for_report(),
+            heads: self.list.state().heads().iter().copied().collect(),
+        }
+    }
+
+    /// What the report made now may say of batches. While own transactions wait to be sealed,
+    /// it is no more than each of them has seen: the kept claim, or, for a device that lacks the
+    /// current epoch's key and has none, what its last report said, or nothing. The heads name
+    /// no batch, so they are those held.
+    fn take_claim(&mut self) -> Claim {
+        let is_acknowledged = self.is_claim_acknowledged();
+        let kept = self.reports.claim.take();
+        if self.own_batches_settled() {
+            return self.claim_now();
+        }
+        match kept {
+            Some(claim) if is_acknowledged => claim,
+            _ => Claim {
+                held: self
+                    .reports
+                    .own
+                    .as_ref()
+                    .map(|own| own.held.clone())
+                    .unwrap_or_default(),
+                heads: self.list.state().heads().iter().copied().collect(),
+            },
+        }
+    }
+
+    /// Whether the relay has every own batch the kept claim names.
+    fn is_claim_acknowledged(&self) -> bool {
+        self.reports.claim.as_ref().is_some_and(|claim| {
+            self.unacked.iter().all(|batch| {
+                claim
+                    .held
+                    .get(&batch.device_id())
+                    .is_none_or(|(number, _)| batch.number() > *number)
+            })
+        })
+    }
+
+    /// The relay refused this device's report: another goes after the report interval, or
+    /// sooner if a device waits for it. `conflict` says the relay holds a report with a sequence
+    /// as high (8.1).
     pub(crate) fn report_refused(&mut self, code: ErrorCode) {
+        self.report_again();
         self.set_error(code.name(), Some(code), None);
     }
 
-    /// Whether a report should be made now (8.1): batches were taken in or own batches
-    /// acknowledged since the last one, the report interval has passed, the exchange is over,
-    /// and every own transaction is sealed and acknowledged, so `held` covers each one made.
-    fn report_is_due(&self, now: u64) -> bool {
-        self.reports.wanted
-            && self.reports.ready.is_none()
+    /// Whether what this device's last report says of its own state is no longer so: the newest
+    /// schema version, the transactions quarantined, the ids refused, or the list's heads.
+    /// A device that made none has only the lack of a key to tell.
+    fn reported_state_changed(&self) -> bool {
+        let Some(own) = &self.reports.own else {
+            return self.lacks_the_current_key();
+        };
+        own.schema != self.reports.schema
+            || self.lacks_a_key_not_in(own)
+            || own.quarantined != self.reports.quarantined
+            || own.refused != self.reports.refused
+            || !own.heads.iter().eq(self.list.state().heads())
+    }
+
+    /// Whether the list has a current epoch and this device lacks its key: it can seal nothing
+    /// until another device grants it (6.5).
+    pub(super) fn lacks_the_current_key(&self) -> bool {
+        self.list.state().epoch().is_some() && self.keys.current(&self.list).is_none()
+    }
+
+    /// Whether `own`, this device's last report, did not say that it lacks the current epoch's
+    /// key.
+    fn lacks_a_key_not_in(&self, own: &Content) -> bool {
+        self.lacks_the_current_key()
+            && self
+                .list
+                .state()
+                .epoch()
+                .and_then(|epoch| {
+                    let (check, _) = self
+                        .list
+                        .entry(&epoch.entry)?
+                        .body()
+                        .key_check_and_grant()?;
+                    Some((epoch.number, *check))
+                })
+                .is_some_and(|key| !own.missing.contains(&key))
+    }
+
+    /// Whether a device may still have a key for this one: it lacks the current epoch's, or its
+    /// last report said that it lacks one. Each exchange then asks for the grants (7.4 step 1).
+    pub(super) fn waits_for_a_key(&self) -> bool {
+        self.lacks_the_current_key() || self.waits_for_a_reported_key()
+    }
+
+    /// The exchange ended: one more without the current epoch's key, once this device's report
+    /// said that it lacks one, or no report can (it holds no key at all).
+    pub(super) fn count_keyless_exchange(&mut self, now: u64) {
+        let reports = &self.reports;
+        if !self.lacks_the_current_key() {
+            self.reports.keyless_exchanges = 0;
+            self.reports.keyless_after = 0;
+        } else if (reports.keyless_after == 0 || reports.keyless_due)
+            && (self.waits_for_a_reported_key() || self.keys.newest().is_none())
+        {
+            self.reports.keyless_exchanges += 1;
+            self.reports.keyless_due = false;
+            if self.reports.keyless_after == 0 {
+                self.reports.keyless_after = now.saturating_add(SOON);
+            }
+        }
+    }
+
+    /// When a device that waits for the current epoch's key asks the relay again, or starts an
+    /// epoch of its own: nothing else may happen that would make it ask.
+    pub(super) fn keyless_wakes_at(&self) -> Option<u64> {
+        let reports = &self.reports;
+        if reports.keyless_after == 0 || !self.lacks_the_current_key() {
+            return None;
+        }
+        Some(match reports.keyless_rotation {
+            Some(at) if reports.keyless_exchanges >= KEYLESS_EXCHANGES => reports
+                .keyless_after
+                .max(at.saturating_add(KEYLESS_ROTATION_EVERY)),
+            _ => reports.keyless_after,
+        })
+    }
+
+    /// The time to ask the relay again has passed: an exchange starts.
+    pub(super) fn keyless_tick(&mut self, now: u64) {
+        if self.keyless_wakes_at().is_some_and(|at| now >= at) {
+            self.reports.keyless_after = now.saturating_add(SOON);
+            self.reports.keyless_due = true;
+            self.ask_for_heads();
+        }
+    }
+
+    fn waits_for_a_reported_key(&self) -> bool {
+        self.reports
+            .own
+            .as_ref()
+            .is_some_and(|own| !own.missing.is_empty())
+    }
+
+    /// Whether no device gave the current epoch's key for three exchanges in a row: this device
+    /// then starts an epoch of its own, which needs no old key, at most once an hour (6.5).
+    pub(super) fn is_left_without_a_key(&self, now: u64) -> bool {
+        self.reports.keyless_exchanges >= KEYLESS_EXCHANGES
+            && self.lacks_the_current_key()
             && self
                 .reports
-                .last_made
-                .is_none_or(|at| now >= at.saturating_add(self.options.report_interval))
+                .keyless_rotation
+                .is_none_or(|at| now < at || now - at >= KEYLESS_ROTATION_EVERY)
+    }
+
+    /// This device added a `rotate` for want of a key at `now`.
+    pub(super) fn rotated_without_a_key(&mut self, now: u64) {
+        self.reports.keyless_exchanges = 0;
+        self.reports.keyless_rotation = Some(now);
+    }
+
+    /// Whether another device waits for this device's next report (8.1, "When"): what the last
+    /// one said of its state changed; it lacked a key, which a device grants when a report says
+    /// so; it has processed more of a removed device's batches, whose cut-off every current
+    /// device must reach before anything new is stable (8.2); or as much came or was sent since
+    /// as a snapshot is made for (8.4).
+    fn report_is_waited_for(&self) -> bool {
+        let Some(own) = &self.reports.own else {
+            return false;
+        };
+        let (transactions, bytes) = self.reports.unreported;
+        self.reported_state_changed()
+            || self.waits_for_a_reported_key()
+            || transactions > self.options.snapshot_transactions
+            || bytes > self.options.snapshot_bytes
+            || self.list.state().cutoffs().keys().any(|id| {
+                self.processed.get(id).copied().unwrap_or(0)
+                    > own.held.get(id).map_or(0, |(number, _)| *number)
+            })
+    }
+
+    /// The earliest time of the next report, if there is anything to report: batches taken in
+    /// or own batches acknowledged since the last one, or its state changed. It is the report
+    /// interval after the last one, or [`SOON`] after it when a device waits for it.
+    pub(super) fn next_report_at(&self) -> Option<u64> {
+        if !self.reports.wanted && !self.reported_state_changed() {
+            return None;
+        }
+        let Some(last) = self.reports.last_made else {
+            return Some(0);
+        };
+        let interval = self.options.report_interval;
+        let wait = if interval > SOON && (self.reports.lost || self.report_is_waited_for()) {
+            SOON
+        } else {
+            interval
+        };
+        Some(last.saturating_add(wait))
+    }
+
+    /// Whether a report should be made now (8.1): its time has come, the exchange is over, and
+    /// every own transaction is sealed and acknowledged, so `held` covers each one made; or
+    /// those made before the kept claim are. A device that lacks the current epoch's key can seal
+    /// nothing until its report says so: that report does not wait for its writes.
+    fn report_is_due(&self, now: u64) -> bool {
+        self.next_report_at().is_some_and(|at| now >= at)
+            && self.reports.ready.is_none()
             && self.is_current_device()
             && self.lifecycle.is_settled()
             && self.nothing_due()
             && self.reports.core_known
             && !self.lifecycle.is_new_keys_needed()
             && !self.lifecycle.is_epoch_refused()
-            && self.own_batches_settled()
+            && (self.own_batches_settled()
+                || self.is_claim_acknowledged()
+                || self.lacks_the_current_key())
     }
 
     /// When the database wants to be woken: to make a report, if one waits only for the interval,
     /// or to ask for reports again after a refusal. While an exchange goes on, its replies wake
     /// the database.
     pub(super) fn report_wakes_at(&self) -> Option<u64> {
-        let last = self.reports.last_made;
-        let make = last
-            .map(|at| at.saturating_add(self.options.report_interval))
+        let make = self
+            .reports
+            .last_made
+            .and_then(|_| self.next_report_at())
             .filter(|&at| self.report_is_due(at));
         let fetch = (self.reports.after > 0).then_some(self.reports.after);
         make.into_iter().chain(fetch).min()
@@ -208,13 +483,14 @@ impl DatabaseSync {
         let Some((epoch, key)) = key else {
             return Ok(());
         };
+        let claim = self.take_claim();
         let sequence = self.reports.sequence.saturating_add(1).max(now);
         let content = Content {
             fingerprint: self.fingerprint,
             sequence,
             time: now,
-            held: self.held_for_report(),
-            heads: self.list.state().heads().iter().copied().collect(),
+            held: claim.held,
+            heads: claim.heads.clone(),
             schema: self.reports.schema,
             quarantined: self.reports.quarantined,
             refused: self.reports.refused.clone(),
@@ -237,11 +513,12 @@ impl DatabaseSync {
             Err(SendError::Refused(error)) => self.set_error(error.name(), None, None),
             Err(SendError::Random(error)) => return Err(error),
         }
-        let heads: Vec<Hash> = self.list.state().heads().iter().copied().collect();
-        self.note_removals(self.fingerprint, &heads, now);
+        self.note_removals(self.fingerprint, &claim.heads, now);
         self.reports.sequence = sequence;
         self.reports.last_made = Some(now);
         self.reports.wanted = false;
+        self.reports.lost = false;
+        self.reports.unreported = (0, 0);
         Ok(())
     }
 
@@ -688,9 +965,24 @@ impl DatabaseSync {
         let mut out = Vec::new();
         self.reports.restoring = true;
         for report in reports {
-            self.read_report(report, &mut out);
+            let is_own = ReportHeader::read(report).is_ok_and(|header| {
+                header.sync_id == self.sync_id && header.fingerprint == self.fingerprint
+            });
+            if !is_own {
+                self.read_report(report, &mut out);
+            } else if let Ok(Received::Ready(own)) = Report::take_in(report, &self.keys, &self.list)
+            {
+                self.reports.own = Some(own.content().clone());
+                self.reports.stored = self.reports.own.clone();
+            }
         }
         self.reports.restoring = false;
+        // What this device took in, or sent, after its last report is still to be reported.
+        let held = self.held_for_report();
+        self.reports.wanted = match &self.reports.own {
+            Some(own) => own.held != held,
+            None => !held.is_empty(),
+        };
         // Grants are owed for the reports read from the relay, not for these again at each
         // restart: a device that still lacks a key says so in its next report.
         self.reports.owed.clear();
