@@ -515,7 +515,14 @@ fn a_joining_device_downloads_and_its_waits_end() {
     let now = now + 130_000;
     host!(world, b, |h, db| h.tick(db, now)).unwrap();
     assert!(world.stopped_joining(b));
-    let wakes = world.devices[b].host.as_ref().unwrap().wakes_at();
+    let mut wakes = world.devices[b].host.as_ref().unwrap().wakes_at();
+    if wakes == Some(now) {
+        // The connection was given up at this tick, and the random wait before the next one
+        // (from 0 to 1,000 ms) is 0: it ends with one tick more.
+        host!(world, b, |h, db| h.tick(db, now)).unwrap();
+        assert!(world.stopped_joining(b));
+        wakes = world.devices[b].host.as_ref().unwrap().wakes_at();
+    }
     assert!(wakes.is_none_or(|at| at > now), "{wakes:?} {now}");
 }
 

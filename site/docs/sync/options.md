@@ -85,7 +85,7 @@ Turn it off **on every device**, not only on those that write the secret: the op
 | `devices` | Each device of the database: its fingerprint, whether it is this device, whether it is current or removed |
 | `identityNeeded` | A reset waits for the recovery words again, after a restart: call `sendReset` |
 | `leaving` | `true` once `leave()` was called, until what this device wrote is sent |
-| `snapshot` | The id of the relay's current snapshot (a sealed copy of the database for new devices), or `null` |
+| `snapshot` | The id of the relay's current snapshot (a sealed copy of the database for new devices), as the device last learned it, or `null` |
 | `waitingFor` | Transactions held back until changes they depend on arrive (`transactions`), and the device ids they wait for (`deviceIds`) |
 | `notices` | Things that happened that your app may want to tell the person, until `clearNotices`. Each has a `kind`, such as `deviceRemoved` or `needsReset` |
 

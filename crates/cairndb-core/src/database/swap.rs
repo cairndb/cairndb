@@ -6,6 +6,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use rusqlite::Connection;
+
 use crate::error::{Error, ErrorKind, Result};
 use crate::platform::Platform;
 
@@ -54,6 +56,19 @@ impl FileChange {
     #[must_use]
     pub fn next_key_file(path: &Path) -> PathBuf {
         suffixed(path, ".next-key")
+    }
+
+    /// Refuses with `storage` the database open on `conn`, in exclusive locking mode, when the
+    /// write-ahead log beside its file is not its own (`spec/storage.md` section 4.5): called
+    /// before anything copies the log into the file. After a refusal, closing `conn` leaves both
+    /// as they are.
+    ///
+    /// # Errors
+    ///
+    /// `storage` as above or when a file cannot be read, `invalidValue` when the file is not
+    /// SQLite, `databaseLocked` when another connection holds it.
+    pub fn check_log_belongs(conn: &Connection) -> Result<()> {
+        super::missing_pages::check_log_belongs(conn)
     }
 
     /// The lock file of the database file at `path`: `<name>-lock`, which

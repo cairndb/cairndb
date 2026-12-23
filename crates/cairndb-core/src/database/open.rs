@@ -483,6 +483,7 @@ fn connect_with(
         platform.make_private_file(path)?;
         connect(location, statements, settings.page_size)?
     };
+    super::missing_pages::check_log_belongs(&conn)?;
     Ok((conn, files_lock))
 }
 

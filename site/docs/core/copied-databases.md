@@ -29,6 +29,8 @@ The examples on this page use this database:
 
 **Delete `<path>-wal` and `<path>-shm` first**, if they are there. A program that crashed leaves them behind, and they belong to the file you replace: with them, the restored database shows the wrong data or is damaged.
 
+If you forget, CairnDB often notices when it opens the database: it fails with [`storage`](../generated/errors.md#storage), says that the two files do not belong together, and changes nothing. Move `<path>-wal` and `<path>-shm` away and open it again. Do this only if you put a backup in place: otherwise the database file may have been cut short, so keep both files, as `<path>-wal` may hold your latest changes. CairnDB cannot notice every case, for example when little was written since the backup, or when the crash came soon after a [checkpoint](database-options.md#keep-the-write-ahead-log-small), so do not rely on it.
+
 You need to do nothing more. CairnDB gives the copy a new **device id** (the name a device puts on its changes), and both copies keep working. The [log](events-and-logs.md#log-what-the-database-does) has a `copied` entry at level `warn` when this happens.
 
 Changes made after the backup are not in the restored file. With [sync](../sync.md), it gets back those that had reached the relay.

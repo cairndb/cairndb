@@ -6,6 +6,7 @@
 //! - [`path`]: database paths as SQLite is given them: file paths, never URIs.
 //! - [`probe`]: telling a CairnDB database from another file before opening or deleting it.
 //! - [`meta`]: the settings in `cairn_meta`.
+//! - [`missing_pages`]: noticing a write-ahead log that is not the database file's own.
 //! - [`moves`]: moving a database to a newer schema version.
 //! - [`read`]: reading records, and the version vector.
 //! - [`copies`]: a copy of the file open beside the original takes a new device id.
@@ -25,6 +26,7 @@ mod delete;
 mod layer;
 pub(crate) mod local_id;
 mod meta;
+mod missing_pages;
 mod moves;
 mod open;
 mod path;

@@ -7,6 +7,7 @@ use std::path::Path;
 
 use cairndb_core::{Database, Error, ErrorKind, FileChange, LogLevel, Platform, Result};
 use cairndb_crypto::PageKey;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
 use super::{Encryption, key_file, vfs};
@@ -22,10 +23,12 @@ use super::{Encryption, key_file, vfs};
 /// # Errors
 ///
 /// - `databaseLocked` if the database is open, in this process or another;
-/// - `invalidValue` if there is no CairnDB database at `path`, `name` is not a database name, or
-///   the passphrase cost is outside its limits;
-/// - `storage` if SQLite or the platform fails. Until the files are swapped, the database is
-///   left as it was.
+/// - `invalidValue` if there is no CairnDB database at `path` (also when the file is empty and a
+///   write-ahead log beside it holds writes, which is left as it is), `name` is not a
+///   database name, or the passphrase cost is outside its limits;
+/// - `storage` if SQLite or the platform fails, or if the write-ahead log beside the file is not
+///   its own, as when a backup was put in its place after a crash (`spec/storage.md` section
+///   4.5). Until the files are swapped, the database is left as it was.
 pub fn encrypt_database_file(
     path: &Path,
     name: &str,
@@ -153,6 +156,9 @@ fn open_source(
     platform: &dyn Platform,
     from: Option<&Encryption>,
 ) -> Result<(Connection, Option<vfs::Registration>)> {
+    // Before SQLite sees them: it deletes the log beside an empty file at its first read, and
+    // that log may be the only copy of the data.
+    key_file::no_database(platform, path)?;
     let (uri, registration) = match from {
         Some(from) => {
             let key_path = key_file::key_path(path);
@@ -174,10 +180,17 @@ fn open_source(
         None => (file_uri(path)?, None),
     };
     let source = Connection::open_with_flags(&uri, uri_flags())?;
+    // Until the file is known to be CairnDB's and the log beside it its own: closing a
+    // connection that refuses them must not copy the log into the file.
+    source.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     source.busy_timeout(std::time::Duration::ZERO)?;
     source.execute_batch(
         "PRAGMA locking_mode = EXCLUSIVE; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 0",
     )?;
+    FileChange::check_log_belongs(&source).map_err(|e| match e.kind() {
+        ErrorKind::InvalidValue => not_a_database(),
+        _ => e,
+    })?;
     let is_cairndb: i64 = source
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'cairn_meta'",
@@ -191,6 +204,7 @@ fn open_source(
     if is_cairndb == 0 {
         return Err(not_a_database());
     }
+    source.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok((source, registration))
 }
 

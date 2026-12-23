@@ -9,6 +9,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use super::Database;
+use super::missing_pages::check_log_belongs;
 use super::open::set_exclusive;
 use super::path::{check_path, open_file};
 use super::probe::{
@@ -322,9 +323,10 @@ impl Database {
             }
         })?;
         conn.execute_batch("COMMIT")?;
-        if device.is_some() {
+        if device.is_some() && check_log_belongs(&conn).is_ok() {
             // CairnDB's: closing copies its log into the file, so that the file is whole if
-            // removing it fails after its log is gone.
+            // removing it fails after its log is gone. Not a log that is not the file's own,
+            // which would damage it.
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         }
         conn.close().map_err(|(_, e)| Error::from(e))?;
