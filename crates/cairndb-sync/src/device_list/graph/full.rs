@@ -244,6 +244,10 @@ impl Graph {
             .map(|&p| node(p).hash)
             .collect();
         let no_points = BTreeSet::new();
+        let unfounded = removed
+            .difference(&added)
+            .flat_map(|device| known_ids.get(device).into_iter().flatten().copied())
+            .collect();
         let mut cutoffs = BTreeMap::new();
         for device in &removed {
             for id in known_ids.get(device).into_iter().flatten() {
@@ -368,6 +372,7 @@ impl Graph {
             removed,
             ids,
             cutoffs,
+            unfounded,
             untrusted,
             epoch,
             added_by_removed,

@@ -781,6 +781,7 @@ impl Connection {
             }
             Event::CoreState {
                 sync_id,
+                version_vector,
                 schema,
                 quarantined,
                 schema_mismatch,
@@ -788,6 +789,7 @@ impl Connection {
                 set_aside,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.core_holds(version_vector);
                     db.core_state(schema, quarantined, schema_mismatch, refused, set_aside);
                 }
             }
@@ -1409,17 +1411,19 @@ impl Connection {
                 snapshot_id,
                 address,
                 size,
+                content,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.snapshot_made(snapshot_id, address, size, out);
+                    db.snapshot_made(snapshot_id, address, size, content, out);
                 }
             }
             Event::SnapshotNotMade {
                 sync_id,
                 snapshot_id,
+                too_large,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.snapshot_not_made(snapshot_id);
+                    db.snapshot_not_made(snapshot_id, too_large);
                 }
             }
             Event::SnapshotLoaded {

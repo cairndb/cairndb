@@ -51,7 +51,7 @@ pub use options::{
     MIN_REPORT_INTERVAL, SyncOptions, When,
 };
 pub use pairing::{CodeInput, CodeKind, PairingCode, PairingError, PairingId, PairingUpdate};
-pub use state::SyncState;
+pub use state::{RemovedWork, SyncState};
 pub use status::{
     AttachmentRef, DeviceStatus, Notice, PendingAttachments, State, Status, StatusError, WaitingFor,
 };

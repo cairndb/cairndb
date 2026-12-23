@@ -349,6 +349,7 @@ fn devices(port: u16) -> [Device; 2] {
     for device in &mut devices {
         let core = Event::CoreState {
             sync_id: SYNC_ID,
+            version_vector: device.db.version_vector().unwrap(),
             schema: 1,
             quarantined: 0,
             schema_mismatch: 0,

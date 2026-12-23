@@ -14,6 +14,7 @@ pub struct State {
     pub(crate) void: BTreeSet<Hash>,
     pub(crate) ids: BTreeMap<Fingerprint, Vec<DeviceId>>,
     pub(crate) cutoffs: BTreeMap<DeviceId, Cutoff>,
+    pub(crate) unfounded: BTreeSet<DeviceId>,
     pub(crate) superseded: BTreeSet<Hash>,
     pub(crate) untrusted: BTreeSet<Hash>,
     pub(crate) epoch: Option<Epoch>,
@@ -163,6 +164,13 @@ impl State {
     #[must_use]
     pub fn cutoffs(&self) -> &BTreeMap<DeviceId, Cutoff> {
         &self.cutoffs
+    }
+
+    /// The device ids of the removed devices that no add that stands adds and no reset keeps
+    /// (6.4 steps 4 and 5): a removed device can make any number of them on old parents.
+    #[must_use]
+    pub fn unfounded(&self) -> &BTreeSet<DeviceId> {
+        &self.unfounded
     }
 
     /// The removals and resets that a later reset saw (6.4 step 1).

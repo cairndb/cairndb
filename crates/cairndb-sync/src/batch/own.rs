@@ -5,7 +5,8 @@
 
 use cairndb_crypto::{PrivateKeys, RandomSource};
 
-use super::format::{Batch, MAX_TRANSACTION_BYTES, MIN_TRANSACTION_BYTES};
+use super::content::{Content, MIN_TRANSACTION_BYTES, Packing};
+use super::format::{Batch, MAX_TRANSACTION_BYTES};
 use super::transaction::span;
 use crate::device_list::{DeviceId, Hash, SyncId};
 use crate::error::{Error, SendError};
@@ -38,7 +39,8 @@ impl OwnChain {
 
     /// Signs the next batch of the chain with the device's `keys`, and returns it with the
     /// chain moved past it. The transactions must be this device id's next ones: made under it,
-    /// consecutive, the first just after the chain's last write, at most 4 MiB together.
+    /// consecutive, the first just after the chain's last write, at most 4 MiB together. They are
+    /// packed as `packing` says.
     ///
     /// # Errors
     ///
@@ -49,6 +51,7 @@ impl OwnChain {
         &self,
         sync_id: SyncId,
         transactions: Vec<Vec<u8>>,
+        packing: Packing,
         keys: &PrivateKeys,
         random: &R,
     ) -> Result<(Batch, Self), SendError<R::Error>> {
@@ -75,7 +78,7 @@ impl OwnChain {
             self.device_id,
             number,
             self.hash,
-            transactions,
+            Content::pack(transactions, packing),
             keys,
             random,
         )

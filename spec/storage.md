@@ -829,8 +829,8 @@ A migration never writes to the log ([migrations.md section 2](migrations.md#2-h
 
 ## 15. Left to later phases
 
-- The wire format ([sync.md](sync.md)): how transactions are framed and sent. It carries the canonical encoding of section 5.6, or the same content in another form from which that encoding is rebuilt exactly. Transactions travel in sealed, signed **batches** ([encryption.md section 9](encryption.md#9-sealed-batches), [ADR 0011](../decisions/0011-encryption.md)): one signature covers a batch's transaction digests (section 5.6), so a device can pass a batch on from its log and the signature still checks.
-- **What compaction leaves for later** (section 5.8 says which writes go): removing a deleted record's whole life with its tombstone, and folding counter additions into totals with the write number each total is folded through; keeping each signed batch's bounds, digests, previous hash and signature (`cairn_batches`, section 15.1), and the transactions' canonical encodings or enough to rebuild them, for a device that passes batches on after compacting them.
+- The wire format ([sync.md](sync.md)): how transactions are framed and sent. It carries the canonical encoding of section 5.6, or the same content in another form from which that encoding is rebuilt exactly. Transactions travel in sealed, signed **batches** ([encryption.md section 9](encryption.md#9-sealed-batches), [ADR 0011](../decisions/0011-encryption.md)): one signature covers all the transactions of a batch, in the form they travel in, compressed or not, so a device passes a batch on as the bytes it received, not built again from its log.
+- **What compaction leaves for later** (section 5.8 says which writes go): removing a deleted record's whole life with its tombstone, and folding counter additions into totals with the write number each total is folded through; keeping the sealed bytes of each batch, for a device that passes batches on after compacting them.
 - Encryption at rest: the file layout, the key file and the rules for creating and copying an encrypted database are in [encryption.md section 5](encryption.md#5-encryption-at-rest). They change no table of this document.
 - Attachments ([ADR 0008](../decisions/0008-attachments.md)): their changes in the log, the attachments each record shows and their content on the device are in section 15.2.
 - Operations and columns for `text` fields.
@@ -922,7 +922,7 @@ The report sequence is kept in the record too, under an id derived from the sync
 | Own batches not yet acknowledged, with their transaction counts | `cairn_sent` rows with `stored` 0 | each own batch recorded, until acknowledged |
 | The report sequence and the latest report of each device | `cairn_meta` `reportSequence` and the record outside the file, `cairn_reports.latest` | each report |
 | Snapshot headers, and whether each has counted on this device | `cairn_snapshots` | each change to the headers kept |
-| Everything else: whether the database is created, the admission value, the join target, what joining waits for, the outbox, the paired `addDevice` entries, a leave asked for, why new keys are needed, earlier keys, a hold on sealing, the snapshot started from and whether a batch after its frontier broke it, and the compacted frontier | `cairn_meta` `syncState` | the action that changes each part |
+| Everything else: whether the database is created, the admission value, the join target, what joining waits for, the outbox, the paired `addDevice` entries, a leave asked for, why new keys are needed, earlier keys, a hold on sealing, the snapshot started from and whether a batch after its frontier broke it, the compacted frontier, and how much of removed devices' work is set aside | `cairn_meta` `syncState` | the action that changes each part |
 
 `syncState` is the deterministic CBOR of [sync.md section 2](sync.md#2-terms-and-conventions) of a map with unsigned integer keys. A part at its default (`false`, none, an empty list or map) is left out, so a state has one encoding, and a reader refuses a part written at its default, a key it does not know, a part of another kind, or a reason or error code it does not know (`malformed`):
 
@@ -944,6 +944,7 @@ The report sequence is kept in the record too, under an id derived from the sync
 | 14 | compacted | map<bytes16, [number uint, lastWrite uint]>: the frontier the core may compact to, last given | empty |
 | 15 | startedBroken | `true`: a batch after the frontier of the snapshot started from did not chain to it (`forkSuspected`, sync.md section 8.4); cleared when another snapshot is taken in | `false` |
 | 16 | snapshotTried | `true`: while joining, the device began to download a snapshot it chose, so it fetches batches after a restart (sync.md section 8.4); cleared with `target` | `false` |
+| 17 | removedWork | map<bytes16, [cutoff uint, bytes uint]>: for a removed device's id, the number of a cut-off and how much is set aside above it (sync.md section 6.6) | empty |
 
 Vector: [`syncstate-001`](vectors/sync/syncstate-001.json).
 

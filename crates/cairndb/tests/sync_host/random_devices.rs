@@ -301,6 +301,61 @@ fn reset(world: &mut World, at: usize, random: &mut Random) -> bool {
     host!(world, at, |h, db| h.reset(db, identity, &keep, clock)).is_ok()
 }
 
+/// The devices that made their own writes again on top of a snapshot, under a new id. The others
+/// hold the originals set aside as late, and take them back in when the snapshot stops counting,
+/// because its signer was removed, left or was not kept: those writes then count twice. That is
+/// a documented limit (`spec/sync.md` section 8.4, "Using one", and `spec/threat-model.md`
+/// section 5.3), so a doubled write is let pass after it, and only then.
+#[derive(Default)]
+struct MadeAgain {
+    /// Each device's id and the snapshot it started from, as last seen.
+    seen: BTreeMap<usize, (DeviceId, Option<[u8; 16]>)>,
+    /// The snapshots on which own writes were made again under a new id.
+    under: BTreeSet<[u8; 16]>,
+    /// The signer of one of them was not current at some time since.
+    signer_went: bool,
+    /// How many writes were made again, at most: those under the new ids when first seen.
+    writes: i64,
+}
+
+impl MadeAgain {
+    fn look(&mut self, world: &mut World) {
+        for at in 0..world.devices.len() {
+            let db = world.devices[at].db();
+            let id = db.device_id();
+            let kept = db.read_sync().unwrap();
+            let state = kept.meta(SyncMeta::State);
+            let state = state.map(|s| cairndb_sync::protocol::SyncState::decode(s).unwrap());
+            let started = state.and_then(|state| state.started_from).map(|(id, _)| id);
+            if let Some((old_id, old)) = self.seen.insert(at, (id, started))
+                && let Some(snapshot) = started
+                && old != started
+                && old_id != id
+            {
+                self.under.insert(snapshot);
+                let held = db.version_vector().unwrap();
+                self.writes += i64::try_from(held.get(&id).copied().unwrap_or(0)).unwrap();
+            }
+        }
+        if self.under.is_empty() || self.signer_went {
+            return;
+        }
+        let sync_id = world.devices[0].host.as_ref().unwrap().sync_id().unwrap();
+        let kept = world.relay.store().inner.snapshots(&sync_id).unwrap();
+        let signers: Vec<_> = kept
+            .iter()
+            .map(|kept| SnapshotHeader::decode(&kept.header).unwrap())
+            .filter(|header| self.under.contains(&header.body().snapshot_id))
+            .map(|header| header.body().signer)
+            .collect();
+        self.signer_went = world.devices.iter().any(|device| {
+            let status = device.status().unwrap();
+            let mut gone = status.devices.iter().filter(|d| !d.current);
+            status.state != State::Stopped && gone.any(|d| signers.contains(&d.fingerprint))
+        });
+    }
+}
+
 #[allow(clippy::too_many_lines, reason = "one step after another")]
 fn random_devices(seed: u64) {
     const STEPS: usize = 60;
@@ -331,7 +386,9 @@ fn random_devices(seed: u64) {
     let mut removed: Vec<(usize, usize)> = Vec::new();
     // Those that left.
     let mut left = Vec::new();
+    let mut made_again = MadeAgain::default();
     for step in 0..STEPS {
+        made_again.look(&mut world);
         let pick = |random: &mut Random, from: &[usize]| {
             from[usize::try_from(random.below(from.len() as u64)).unwrap()]
         };
@@ -443,7 +500,9 @@ fn random_devices(seed: u64) {
     for at in 0..world.devices.len() {
         world.regain_network(at);
     }
+    made_again.look(&mut world);
     world.pass(1_200);
+    made_again.look(&mut world);
     // One that left learns of a reset that kept it only after a restart (7.7).
     for &at in &left {
         world.restart(at);
@@ -461,6 +520,7 @@ fn random_devices(seed: u64) {
         }
         world.now += DAY;
         world.pass(200);
+        made_again.look(&mut world);
     }
     // The list one device that syncs shows is the one all of them must follow.
     let syncs = |world: &World| {
@@ -512,6 +572,7 @@ fn random_devices(seed: u64) {
             world.pass(200);
         }
     }
+    made_again.look(&mut world);
     let current = current_by(&world, syncs(&world));
     for at in 0..world.devices.len() {
         let status = world.devices[at].status().unwrap();
@@ -530,14 +591,22 @@ fn random_devices(seed: u64) {
         assert_eq!(status.waiting_for.transactions, 0, "{shown}");
     }
     assert_same_records(&world, &current);
-    // No update counts twice; one that a removal, a reset or a snapshot sets aside not at all.
+    // Shown when a run fails.
+    println!("made again and the signer went: {}", made_again.signer_went);
+    // No update counts twice, but for the documented case that [`MadeAgain`] tells; one that a
+    // removal, a reset or a snapshot sets aside not at all.
     for record in world.devices[current[0]].records().into_iter().flatten() {
         let Value::Decimal(stock) = &record.values["stock"] else {
             panic!("{record:?}");
         };
         let made = world.updates.get(record.key.as_str()).copied().unwrap_or(0);
+        let twice = if made_again.signer_went {
+            made_again.writes
+        } else {
+            0
+        };
         assert!(
-            stock.units() <= made.into(),
+            stock.units() <= (made + twice).into(),
             "seed {seed}: {made} updates, {record:?}"
         );
     }

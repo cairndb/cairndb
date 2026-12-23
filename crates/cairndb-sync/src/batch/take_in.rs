@@ -6,9 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use cairndb_crypto::{Error as CryptoError, PublicKeys, SignatureLabel, open as open_seal};
+use cairndb_crypto::{Error as CryptoError, PublicKeys, open as open_seal};
 
-use super::format::{Batch, HEADER_LENGTH, Header, MAX_SEALED_BATCH_BYTES};
+use super::format::{Batch, HEADER_LENGTH, Header, MAX_SEALED_BATCH_BYTES, SignedBody};
 use super::transaction::span;
 use crate::device_list::{Cutoff, DeviceId, DeviceList, Hash};
 use crate::error::Error;
@@ -196,13 +196,15 @@ pub fn take_in(
 
 /// Steps 1 to 5 of 9.4: the kind byte and suite, the size, a key of the batch's epoch, the seal
 /// and the body, the device the device id is bound to, and the signature over `M` rebuilt from
-/// the header, the body and the transactions' digests. Returns the batch, or what it waits for.
+/// the header, the body and the payload's digest; then the payload is decompressed and its
+/// transactions are read. Returns the batch, or what it waits for.
 ///
 /// # Errors
 ///
 /// [`Error::Tampered`] when the kind byte is not `0x01`, the header names another sync id, no
-/// key of the epoch opens it, or its padding or body is not in form;
-/// [`Error::UnsupportedSuite`] when the header or the body names a suite other than suite 1;
+/// key of the epoch opens it, or its padding, body or content is not in form;
+/// [`Error::UnsupportedSuite`] when the header or the body names a suite other than suite 1, or
+/// the body a compression this version does not know;
 /// [`Error::TooLarge`] when it is longer than [`MAX_SEALED_BATCH_BYTES`];
 /// [`Error::BadSignature`] when the signature does not check under the keys its device id is
 /// bound to.
@@ -255,7 +257,8 @@ pub fn open(
             Err(Error::Tampered)
         };
     };
-    let batch = Batch::from_plaintext(&header, &plaintext)?;
+    let body = SignedBody::from_plaintext(&plaintext)?;
+    drop(plaintext);
 
     // Step 4.
     let Some(signer) = devices.keys_of(&header.device_id) else {
@@ -265,13 +268,7 @@ pub fn open(
     };
 
     // Step 5.
-    signer
-        .verify(
-            SignatureLabel::Batch,
-            &batch.signed_fields(),
-            batch.signature(),
-        )
-        .map_err(|_| Error::BadSignature)?;
+    let batch = body.verify(&header, signer)?;
     let hash = batch.hash();
     Ok(Received::Ready(Opened {
         header,

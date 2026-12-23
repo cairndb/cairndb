@@ -47,10 +47,27 @@ Give them to `sync()`. An option outside its values makes the sync calls fail wi
 |---|---|---|---|
 | `pairingLifetime` | number (ms) | 600,000 | How long a pairing lasts, from 60,000 to 600,000 |
 | `transferTimeout` | number (ms) | 300,000 | How long a request that moves up to 1 MiB of a file waits; for a copy of the database a new device downloads, as long for each MiB |
-| `maxSnapshotBytes` | number | 1 GiB | The largest copy of the database a new device downloads when it joins. From 1 MiB; more than 1 GiB counts as 1 GiB. Opening it takes about twice its size in memory. A larger one is not taken, and not asked for again while the database is open: the notice `snapshotNotTaken` gives the reason `tooLarge`. To take it, open the database again with a higher value |
+| `maxSnapshotBytes` | number | 1 GiB | The largest copy of the database a new device downloads when it joins. From 1 MiB; more than 1 GiB counts as 1 GiB. It counts at its full size, before compression, and opening it can take about twice that in memory. A larger one is not taken, and not asked for again while the database is open: the notice `snapshotNotTaken` gives the reason `tooLarge`. To take it, open the database again with a higher value. A device makes no copy larger than its own value either, so give every device the same value. If the database outgrows it, new devices start from the last copy that was made and the changes after it. Once the device that made that copy is removed, or leaves, new devices may be unable to join: they stay `joining`, and the others show `waiting`. Then open the database with a higher value on a device that has all the data, and on the new one |
+| `compressBeforeEncryption` | boolean | `true` | Whether this device compresses the changes and the copies of the database it sends, before it encrypts them. Files are not compressed. See [when to turn it off](#when-to-turn-compression-off) |
 | `wasmUrl` | URL or string | next to the package | The address of the encryption build's wasm file, if you serve it elsewhere |
 
 `sync` also takes `catchUpMemory`, `deadAfter`, `joinRetry`, `keepAlive`, `maxBatchBytes`, `paddingMinimum`, `replyTimeout`, `retryLater`, `snapshotBytes`, `snapshotTransactions` and `waitingBatchAge`. The [specification, section 16](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#16-options) gives their meaning and ranges.
+
+### When to turn compression off
+
+Compressed data is smaller when the text in it repeats. So the size of what a device sends says a little about its content, and the relay sees sizes.
+
+That matters only for an app that does all of this:
+
+- its records hold a **secret**, such as an access token
+- its records also hold **text that someone else chooses**, such as messages from outside
+- it sends both together, again and again
+
+Data goes together more often than you may think. Changes made within a few seconds do, and so does everything a device writes while it is offline. A snapshot, the copy that a new device starts from, holds the whole database.
+
+Someone who sends such text, and who also sees the sizes at the relay or on the network, could try texts until one makes the data smaller. That tells them a part of the secret. For such an app, give `compressBeforeEncryption: false`.
+
+Turn it off **on every device**, not only on those that write the secret: the option is about what this device sends, and any device can make a snapshot of the whole database. Every device reads both forms, so you can change it at any time.
 
 ## Status
 
@@ -58,7 +75,7 @@ Give them to `sync()`. An option outside its values makes the sync calls fail wi
 
 | Field | What it holds |
 |---|---|
-| `state` | `off`, `joining`, `connecting`, `syncing`, `upToDate`, `waiting` (before trying again, for a key from another device before it can send, or for one that opens another device's changes) or `stopped` |
+| `state` | `off`, `joining`, `connecting`, `syncing`, `upToDate`, `waiting` (before trying again, for a key from another device before it can send, for one that opens another device's changes, for a copy of the changes the relay deleted, or because another device needs a copy of the database that this one cannot make) or `stopped` |
 | `pendingUp` | Transactions of this device the relay has not stored yet |
 | `pendingEntries` | Changes to the device list that this device sends and the relay has not stored yet |
 | `pendingDown` | Batches (groups of transactions) on the relay this device has not taken in yet |

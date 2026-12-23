@@ -11,7 +11,7 @@
 )]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -31,6 +31,7 @@ use cairndb_relay::{
     BlobInfo, BlobMark, BlobUpload, DatabaseRecord, Deleted, MemoryStore, Output, Relay,
     RelayStore, Reports, SessionRecord, Settings, StoredEntry, StoredSnapshot,
 };
+use cairndb_sync::Compression;
 use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 use cairndb_sync::protocol::{Body, ErrorCode, Message};
 use cairndb_sync::report::ReportHeader;
@@ -52,16 +53,21 @@ macro_rules! host {
 
 mod attachment_options;
 mod attachments;
+mod compression;
 mod copies;
 mod crash;
+mod damaged_content;
 mod deleting;
 mod download_order;
 mod downloading;
 mod flows;
+mod memory;
 mod random_devices;
 mod random_downloads;
 mod removed_fields;
+mod removed_work;
 mod sizes;
+mod snapshot_waits;
 mod support;
 mod traffic;
 mod upload_limits;

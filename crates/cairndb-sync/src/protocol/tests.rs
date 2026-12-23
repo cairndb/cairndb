@@ -606,6 +606,7 @@ fn a_report_follows_the_first_acknowledged_batch() {
     // No report goes before the core has said what it holds.
     f.handle(Event::CoreState {
         sync_id: SYNC_ID,
+        version_vector: BTreeMap::new(),
         schema: 1,
         quarantined: 0,
         schema_mismatch: 0,

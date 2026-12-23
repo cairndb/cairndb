@@ -305,6 +305,7 @@ impl World<'_> {
             // What the core holds, as a binding says it once the database is open.
             let core = Event::CoreState {
                 sync_id: SYNC_ID,
+                version_vector: self.devices[at].db.version_vector().unwrap(),
                 schema: 1,
                 quarantined: u64::try_from(self.devices[at].quarantined).unwrap(),
                 schema_mismatch: 0,
@@ -787,6 +788,7 @@ impl World<'_> {
         );
         let held = Event::CoreState {
             sync_id: SYNC_ID,
+            version_vector: self.devices[new].db.version_vector().unwrap(),
             schema: 1,
             quarantined: 0,
             schema_mismatch: 0,

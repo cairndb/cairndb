@@ -12,14 +12,20 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cairndb_core::{Database, Entry as CoreEntry, Location, Schema, TestPlatform, Value};
 use cairndb_crypto::{Key, PrivateKeys, RandomSource, Seeds, database_key_check, make_grant};
-use cairndb_sync::batch::{GatherOptions, Gatherer, Link, OwnChain, Received, take_in};
+use cairndb_sync::batch::{GatherOptions, Gatherer, Link, OwnChain, Packing, Received, take_in};
 use cairndb_sync::device_list::{Body, DeviceId, DeviceList, Entry, KeyBytes, Kind};
 use cairndb_sync::keys::EpochKeys;
 
 const SYNC_ID: [u8; 16] = [9; 16];
+/// The default options.
+const PACKING: Packing = Packing {
+    compress: true,
+    padding_minimum: 4096,
+};
 const KEYS: [&str; 4] = ["k1", "k2", "k3", "k4"];
 
 /// `SplitMix64`, seeded: the same cases on every platform.
@@ -138,7 +144,7 @@ impl Sender<'_> {
         for transactions in ready {
             let (batch, chain) = copy
                 .chain
-                .sign_next(SYNC_ID, transactions, self.keys, self.random)
+                .sign_next(SYNC_ID, transactions, PACKING, self.keys, self.random)
                 .unwrap();
             copy.chain = chain;
             copy.sealed
@@ -331,5 +337,136 @@ fn batches_taken_in_any_order_reach_the_senders_records() {
             outcome.is_ok(),
             "case with CAIRNDB_BATCH_SEED={case_seed} and CAIRNDB_BATCH_CASES=1 failed"
         );
+    }
+}
+
+/// Three inserts of 1,000,000 random letters, a transaction each: LZ4 makes no block of them
+/// smaller, so the batches go as they are.
+fn incompressible_inserts(random: &Random) -> (DeviceId, Vec<Vec<u8>>) {
+    let mut db = open(1, b'a');
+    for key in &KEYS[..3] {
+        let letter = |_| char::from(b'0' + u8::try_from(random.below(75)).unwrap());
+        let name: String = (0..1_000_000).map(letter).collect();
+        let record = BTreeMap::from([
+            ("id".to_owned(), Value::from(*key)),
+            ("name".to_owned(), Value::from(name)),
+        ]);
+        db.write(|tx| tx.insert("items", &record)).unwrap();
+    }
+    entries_of(&db)
+}
+
+fn entries_of(db: &Database) -> (DeviceId, Vec<Vec<u8>>) {
+    let entries = db.entries_since(&BTreeMap::new()).unwrap();
+    let entries = entries.into_iter().map(CoreEntry::into_bytes).collect();
+    (db.device_id(), entries)
+}
+
+/// 10,000 inserts of about 180 bytes, 500 in a transaction, their text of words or of random
+/// letters, of which only what repeats between records gets smaller.
+fn many_inserts(random: &Random, words: bool) -> (DeviceId, Vec<Vec<u8>>) {
+    const WORDS: [&str; 16] = [
+        "meeting", "about", "the", "garden", "and", "a", "letter", "from", "customer", "for",
+        "Friday", "morning", "with", "new", "design", "question",
+    ];
+    let letters = |count: usize| -> String {
+        (0..count)
+            .map(|_| char::from(b'0' + u8::try_from(random.below(75)).unwrap()))
+            .collect()
+    };
+    let mut db = open(1, b'a');
+    for _ in 0..20 {
+        let records: Vec<_> = (0..500)
+            .map(|_| {
+                let mut name = String::new();
+                while words && name.len() < 120 {
+                    name += WORDS[usize::try_from(random.below(16)).unwrap()];
+                    name.push(' ');
+                }
+                if !words {
+                    name = letters(120);
+                }
+                BTreeMap::from([
+                    ("id".to_owned(), Value::from(letters(36))),
+                    ("name".to_owned(), Value::from(name)),
+                ])
+            })
+            .collect();
+        for result in db.bulk_insert("items", &records).unwrap() {
+            result.unwrap();
+        }
+    }
+    entries_of(&db)
+}
+
+/// Prints how long 10,000 records, and 3 MB that LZ4 cannot make smaller, take to seal and to
+/// take in, up to the transactions the core is given, with compression and without:
+///
+/// `cargo test -p cairndb-sync --release --test batches -- --ignored --show-output`
+#[test]
+#[ignore = "a measurement: prints a table"]
+fn the_time_to_seal_and_take_in() {
+    const ROUNDS: u32 = 20;
+    let random = Random(Cell::new(1));
+    let device = PrivateKeys::from_seeds(&Seeds::generate(&random).unwrap());
+    let database_key = Key::from_bytes([1; 32]);
+    let mut keys = EpochKeys::new(SYNC_ID);
+    keys.insert(1, database_key.clone());
+    let batch_key = keys.batch_key(&database_key, 1);
+    println!("| Text | Compressed | Batches | Sealed bytes | Seal (ms) | Take in (ms) |");
+    println!("|---|---|---|---|---|---|");
+    for (text, (id, entries)) in [
+        ("words", many_inserts(&random, true)),
+        ("random", many_inserts(&random, false)),
+        ("incompressible", incompressible_inserts(&random)),
+    ] {
+        let list = device_list(&random, &device, vec![id]);
+        for compress in [false, true] {
+            let packing = Packing {
+                compress,
+                ..PACKING
+            };
+            let (mut sealing, mut taking) = (Duration::ZERO, Duration::ZERO);
+            let mut sealed = Vec::new();
+            for _ in 0..ROUNDS {
+                let mut gatherer = Gatherer::new(GatherOptions::default()).unwrap();
+                for entry in &entries {
+                    gatherer.add(entry.clone(), 0);
+                }
+                gatherer.flush();
+                let ready = gatherer.take(0, usize::MAX);
+                let started = Instant::now();
+                sealed.clear();
+                let mut chain = OwnChain::new(id);
+                for transactions in ready {
+                    let (batch, next) = chain
+                        .sign_next(SYNC_ID, transactions, packing, &device, &random)
+                        .unwrap();
+                    chain = next;
+                    sealed.push(batch.seal(1, &batch_key, 4096, &random).unwrap());
+                }
+                sealing += started.elapsed();
+
+                let started = Instant::now();
+                let mut held: BTreeMap<(DeviceId, u64), Link> = BTreeMap::new();
+                let mut taken_in = 0;
+                for object in &sealed {
+                    let Ok(Received::Ready(taken)) = take_in(object, &keys, &list, &held) else {
+                        panic!("a batch was not taken in");
+                    };
+                    held.insert((id, taken.header.number), taken.link);
+                    taken_in += taken.batch.into_transactions().len();
+                }
+                taking += started.elapsed();
+                assert_eq!(taken_in, entries.len());
+            }
+            println!(
+                "| {text} | {compress} | {} | {} | {:.2} | {:.2} |",
+                sealed.len(),
+                sealed.iter().map(Vec::len).sum::<usize>(),
+                (sealing / ROUNDS).as_secs_f64() * 1_000.0,
+                (taking / ROUNDS).as_secs_f64() * 1_000.0,
+            );
+        }
     }
 }

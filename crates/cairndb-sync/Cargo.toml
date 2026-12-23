@@ -15,6 +15,7 @@ relay-store = []
 
 [dependencies]
 cairndb-crypto.workspace = true
+lz4_flex.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 zeroize.workspace = true

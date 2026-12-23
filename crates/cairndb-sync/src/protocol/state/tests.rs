@@ -7,7 +7,7 @@ use serde_json::Value;
 #[cfg(target_family = "wasm")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
-use super::SyncState;
+use super::{RemovedWork, SyncState};
 use crate::cbor::Item;
 use crate::error::Error;
 use crate::protocol::codes::ErrorCode;
@@ -90,6 +90,17 @@ fn state_of(case: &Value) -> SyncState {
             .map(|from| (fixed(&from["snapshotId"]), vector(&from["versionVector"]))),
         started_broken: part("startedBroken").is_some_and(|v| v.as_bool().unwrap()),
         snapshot_tried: part("snapshotTried").is_some_and(|v| v.as_bool().unwrap()),
+        removed_work: part("removedWork").map_or_else(BTreeMap::new, |map| {
+            let ids = map.as_object().unwrap().iter();
+            ids.map(|(id, work)| {
+                let work = RemovedWork {
+                    cutoff: work[0].as_u64().unwrap(),
+                    bytes: work[1].as_u64().unwrap(),
+                };
+                (hex(id).try_into().unwrap(), work)
+            })
+            .collect()
+        }),
         compacted: part("compacted").map_or_else(BTreeMap::new, |map| {
             map.as_object()
                 .unwrap()
@@ -185,7 +196,7 @@ fn other_encodings_are_refused() {
     for (bytes, why) in [
         (Item::Array(Vec::new()).encode(), "not a map"),
         (
-            map(vec![(16, Item::Null)]),
+            map(vec![(18, Item::Null)]),
             "a key this version does not know",
         ),
         (
@@ -207,6 +218,10 @@ fn other_encodings_are_refused() {
         (
             map(vec![(14, Item::Map(Vec::new()))]),
             "an empty frontier written",
+        ),
+        (
+            map(vec![(17, Item::Map(Vec::new()))]),
+            "no removed work written",
         ),
         (
             map(vec![(4, Item::Bytes(vec![1; 31]))]),

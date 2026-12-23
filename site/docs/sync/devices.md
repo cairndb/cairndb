@@ -77,6 +77,8 @@ Give the fingerprints of the devices to remove. Call `syncNow()` first, and remo
 | `leave()` | this device should stop syncing; it first sends what it wrote |
 | `reset(recoveryWords, keep)` | a device is lost and no other can remove it: removes every device except those in `keep` |
 
+**Bring a removed device back with `reset` within 90 days, or not at all.** After that the relay has deleted what the device wrote after its removal. If you still keep it, it can no longer send its changes, and your other devices can show different records with no sign of it. If that happened, reset again without the device, and pair it as a new one. A device keeps at most 16 MiB of what a removed device wrote after its removal (64 MiB for all removed devices together, and nothing for a device that a removed device added); the rest is on the relay only.
+
 A device that was removed gets [`deviceRemoved`](../generated/errors.md#device-removed) from calls that need a current device.
 
 ### What removing does not do

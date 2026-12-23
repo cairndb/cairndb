@@ -9,7 +9,9 @@ use cairndb_crypto::{
 
 use sha2::{Digest, Sha256};
 
+use super::content::ContentForm;
 use crate::cbor::Item;
+use crate::compression::Compression;
 use crate::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 use crate::error::Error;
 
@@ -41,8 +43,10 @@ pub struct HeaderBody {
     pub epoch: u32,
     /// The address of the blob that holds the encrypted content (its SHA-256).
     pub address: [u8; 32],
-    /// The blob's size in bytes.
+    /// The blob's size in bytes, as it is stored and downloaded.
     pub size: u64,
+    /// The content's compression in the blob's stream, and its size before compression.
+    pub content: ContentForm,
     /// The fingerprint of the device that signs it.
     pub signer: Fingerprint,
 }
@@ -204,7 +208,7 @@ fn signed_fields(suite: u16, body: &[u8]) -> Vec<u8> {
 
 impl HeaderBody {
     /// The body's deterministic CBOR: `[syncId, snapshotId, previous, heads, frontier, epoch,
-    /// address, size, signer]`.
+    /// address, size, compression, contentSize, signer]`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let bytes = |b: &[u8]| Item::Bytes(b.to_vec());
@@ -227,6 +231,8 @@ impl HeaderBody {
             Item::Unsigned(u64::from(self.epoch)),
             bytes(&self.address),
             Item::Unsigned(self.size),
+            Item::Unsigned(u64::from(self.content.compression.number())),
+            Item::Unsigned(self.content.size),
             bytes(&self.signer),
         ])
         .encode()
@@ -245,8 +251,10 @@ impl HeaderBody {
             epoch,
             address,
             size,
+            compression,
+            content_size,
             signer,
-        ] = <[Item; 9]>::try_from(items).map_err(|_| Error::Malformed)?;
+        ] = <[Item; 11]>::try_from(items).map_err(|_| Error::Malformed)?;
         let previous = match previous {
             Item::Null => None,
             item => Some(fixed(&item)?),
@@ -284,6 +292,13 @@ impl HeaderBody {
             epoch: u32::try_from(unsigned(&epoch)?).map_err(|_| Error::Malformed)?,
             address: fixed(&address)?,
             size: unsigned(&size)?,
+            // One this version does not know is read: the snapshot counts all the same.
+            content: ContentForm {
+                compression: u8::try_from(unsigned(&compression)?)
+                    .map(Compression::from_number)
+                    .map_err(|_| Error::Malformed)?,
+                size: unsigned(&content_size)?,
+            },
             signer: fixed(&signer)?,
         })
     }

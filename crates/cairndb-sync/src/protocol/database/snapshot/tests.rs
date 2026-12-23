@@ -8,16 +8,18 @@ use std::collections::BTreeMap;
 #[cfg(target_family = "wasm")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
+use super::super::receive::{Pending, WaitingBatch};
 use super::super::tests::{next, two};
-use super::super::{DatabaseSync, Requested};
-use crate::batch::{Link, OwnChain, test_transaction};
+use super::super::{DatabaseSync, Requested, Session};
+use crate::batch::{Header, Link, OwnChain, test_transaction};
+use crate::compression::Compression;
 use crate::device_list::{DeviceId, Fingerprint, Hash};
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, FrontierBatch, NewKeysReason, NotLoaded, QuarantineReason};
 use crate::protocol::message::{Body, DatabaseHeads, Value};
-use crate::protocol::status::Notice;
+use crate::protocol::status::{Notice, State};
 use crate::report::Content;
-use crate::snapshot::{HeaderBody, SnapshotHeader, SnapshotId, snapshot_key};
+use crate::snapshot::{ContentForm, HeaderBody, SnapshotHeader, SnapshotId, snapshot_key};
 use crate::testing::{A_ID, SYNC_ID, World};
 
 const SNAPSHOT: SnapshotId = [5; 16];
@@ -38,6 +40,12 @@ fn hold_a_batch(sync: &mut DatabaseSync) {
     sync.core_vector.insert(A_ID, 4);
 }
 
+/// The form of every content here.
+const FORM: ContentForm = ContentForm {
+    compression: Compression::LZ4,
+    size: 30,
+};
+
 /// A header of `id`, signed by `signer`, whose frontier is A's batch 1.
 fn header(world: &World, sync: &DatabaseSync, signer: char, id: SnapshotId) -> SnapshotHeader {
     let body = HeaderBody {
@@ -49,6 +57,7 @@ fn header(world: &World, sync: &DatabaseSync, signer: char, id: SnapshotId) -> S
         epoch: 1,
         address: [3; 32],
         size: 10,
+        content: FORM,
         signer: world.fingerprint(signer),
     };
     SnapshotHeader::sign(body, world.device(signer), &world.random).unwrap()
@@ -524,7 +533,7 @@ fn snapshot_required_with_none_makes_and_puts_one() {
     let (id, frontier) = made(&prepare(&world, &mut b)).expect("a MakeSnapshot");
     assert_eq!(frontier, BTreeMap::from([(A_ID, 4)]));
     assert_eq!(prepare(&world, &mut b), [], "one at a time");
-    b.snapshot_made(id, [3; 32], 10, &mut Vec::new());
+    b.snapshot_made(id, [3; 32], 10, FORM, &mut Vec::new());
     prepare(&world, &mut b);
     let Some((Body::PutSnapshot { header, .. }, _)) = b.put_snapshot_request() else {
         panic!("a putSnapshot");
@@ -543,7 +552,7 @@ fn snapshot_required_with_none_makes_and_puts_one() {
     assert_eq!(out, std::slice::from_ref(&dropped));
     assert!(b.heads_due);
     let (id, _) = made(&prepare(&world, &mut b)).expect("made again");
-    b.snapshot_made(id, [3; 32], 10, &mut Vec::new());
+    b.snapshot_made(id, [3; 32], 10, FORM, &mut Vec::new());
     prepare(&world, &mut b);
     b.put_snapshot_request().expect("put again");
     // `snapshotConflict`: another device made one, fetched; the duty is done.
@@ -578,7 +587,7 @@ fn a_snapshot_stored_is_current_and_the_next_waits_for_more() {
         panic!("a MakeSnapshot: {out:?}");
     };
     let id = *snapshot_id;
-    b.snapshot_made(id, [3; 32], 10, &mut Vec::new());
+    b.snapshot_made(id, [3; 32], 10, FORM, &mut Vec::new());
     prepare(&world, &mut b);
     b.put_snapshot_request().unwrap();
     let mut out = Vec::new();
@@ -708,7 +717,7 @@ fn a_snapshot_whose_blob_is_missing_is_dropped() {
     else {
         panic!("a MakeSnapshot");
     };
-    b.snapshot_made(snapshot_id, [3; 32], 10, &mut Vec::new());
+    b.snapshot_made(snapshot_id, [3; 32], 10, FORM, &mut Vec::new());
     prepare(&world, &mut b);
     b.put_snapshot_request().unwrap();
     let mut out = Vec::new();
@@ -829,6 +838,58 @@ fn a_device_that_waits_for_a_snapshot_does_not_hold_it_back() {
     assert!(blocking(&b, c), "the person still sees it");
 }
 
+/// A snapshot too large for the devices is not tried again at every exchange, though another
+/// device waits for one, as each try reads the whole database: only once as much more is stable
+/// as makes a snapshot worth it. Meanwhile the status says that this device waits.
+#[test]
+fn a_snapshot_too_large_is_tried_again_once_more_is_stable() {
+    let (world, a, mut b) = two();
+    stable_a_batch(&world, &a, &mut b);
+    b.reports.latest.remove(&world.fingerprint('C'));
+    b.snapshot_required(&Value::Null, 0);
+    let made = |b: &mut DatabaseSync| {
+        prepare(&world, b).iter().find_map(|action| match action {
+            Action::MakeSnapshot { snapshot_id, .. } => Some(*snapshot_id),
+            _ => None,
+        })
+    };
+    let id = made(&mut b).expect("another device waits for it");
+    b.snapshot_not_made(id, true);
+    assert!(b.snapshots.check_due, "looked at again, for the status");
+    for _ in 0..3 {
+        assert_eq!(made(&mut b), None);
+    }
+    b.snapshots.batches_after = 0;
+    b.session = Session::Open;
+    (b.in_flight, b.exchanging) = (false, false);
+    assert_eq!(b.status(State::UpToDate).state, State::Waiting);
+    // A's batch 2, of writes 5 to 14, becomes stable.
+    let link = Link {
+        hash: [9; 32],
+        previous: HASH,
+        first_write: 5,
+        last_write: 14,
+        quarantined: false,
+    };
+    b.held.insert((A_ID, 2), link);
+    b.processed.insert(A_ID, 2);
+    b.fetched.insert(A_ID, 2);
+    b.core_vector.insert(A_ID, 14);
+    b.relay.as_mut().unwrap().batch_heads.insert(A_ID, 2);
+    for report in b.reports.latest.values_mut().chain(&mut b.reports.own) {
+        report.held.insert(A_ID, (2, [9; 32]));
+        report.sequence += 1;
+    }
+    b.options.snapshot_transactions = 10;
+    assert_eq!(made(&mut b), None, "not enough");
+    b.options.snapshot_transactions = 9;
+    let id = made(&mut b).expect("enough more is stable");
+    // A failure of another kind is tried again at the next exchange.
+    b.snapshots.too_large.clear();
+    b.snapshot_not_made(id, false);
+    assert!(made(&mut b).is_some());
+}
+
 /// The core found one of this device's transactions late: new keys (7.9).
 #[test]
 fn an_own_late_transaction_asks_for_new_keys() {
@@ -880,11 +941,60 @@ fn a_frontier_names_no_writes_the_core_set_aside() {
     b.core_vector.insert(A_ID, 2);
     b.snapshot_required(&Value::Null, 0);
     assert_eq!(prepare(&world, &mut b), []);
-    b.core_vector.insert(A_ID, 4);
+    // The core took them back in: it says so with what it holds, though nothing is applied.
+    let vector = BTreeMap::from([(A_ID, 4)]);
+    b.core_holds(vector);
     assert!(matches!(
         prepare(&world, &mut b).first(),
         Some(Action::MakeSnapshot { .. })
     ));
+}
+
+/// The core set aside writes of an own batch that this device reported: every frontier must
+/// reach the batch and none may name it. While C waits for a snapshot, the status says so.
+#[test]
+fn a_device_that_keeps_a_snapshot_back_is_not_up_to_date() {
+    let (world, a, mut b) = two();
+    let own = b.own_ids[0];
+    b.snapshots.own.insert((own, 1), (HASH, 3));
+    b.processed.insert(own, 1);
+    stable_a_batch(&world, &a, &mut b);
+    let heads = &mut b.relay.as_mut().unwrap().batch_heads;
+    heads.insert(own, 1);
+    for report in b.reports.latest.values_mut().chain(&mut b.reports.own) {
+        report.held.insert(own, (1, HASH));
+    }
+    b.reports.latest.remove(&world.fingerprint('C'));
+    b.snapshot_required(&Value::Null, 0);
+    b.core_holds(BTreeMap::from([(A_ID, 4), (own, 2)]));
+    assert_eq!(prepare(&world, &mut b), []);
+    assert!(b.keeps_a_snapshot_back());
+    b.snapshots.batches_after = 0;
+    b.session = Session::Open;
+    (b.in_flight, b.exchanging) = (false, false);
+    let state = |b: &DatabaseSync| b.status(State::UpToDate).state;
+    assert_eq!(state(&b), State::Waiting);
+    b.core_holds(BTreeMap::from([(A_ID, 4), (own, 3)]));
+    let out = prepare(&world, &mut b);
+    assert!(
+        matches!(out.first(), Some(Action::MakeSnapshot { .. })),
+        "{out:?}"
+    );
+    assert!(!b.keeps_a_snapshot_back());
+    assert_ne!(state(&b), State::Waiting);
+}
+
+/// A device that receives nothing is told of its own writes by handing them: it can name them in
+/// a frontier.
+#[test]
+fn own_writes_handed_are_held_by_the_core() {
+    let (_world, _a, mut b) = two();
+    let own = b.own_ids[0];
+    b.own_transactions(
+        vec![test_transaction(own, 1, 2), test_transaction(own, 3, 5)],
+        0,
+    );
+    assert_eq!(b.core_vector.get(&own), Some(&7));
 }
 
 /// A `putSnapshot` lost with the connection, or refused for a while, goes again as the same
@@ -898,7 +1008,7 @@ fn a_put_lost_or_held_back_goes_again() {
     else {
         panic!("a MakeSnapshot");
     };
-    b.snapshot_made(snapshot_id, [3; 32], 10, &mut Vec::new());
+    b.snapshot_made(snapshot_id, [3; 32], 10, FORM, &mut Vec::new());
     prepare(&world, &mut b);
     let first = b.put_snapshot_request().expect("a putSnapshot").0;
     assert!(b.put_snapshot_request().is_none(), "sent once");
@@ -942,7 +1052,7 @@ fn content_made_for_a_snapshot_given_up_is_dropped() {
         panic!("a MakeSnapshot");
     };
     let mut out = Vec::new();
-    b.snapshot_made([0xee; 16], [4; 32], 10, &mut out);
+    b.snapshot_made([0xee; 16], [4; 32], 10, FORM, &mut out);
     assert_eq!(
         out,
         [Action::DropBlob {
@@ -952,7 +1062,7 @@ fn content_made_for_a_snapshot_given_up_is_dropped() {
         "not the snapshot asked for"
     );
     let mut out = Vec::new();
-    b.snapshot_made(snapshot_id, [3; 32], 10, &mut out);
+    b.snapshot_made(snapshot_id, [3; 32], 10, FORM, &mut out);
     assert_eq!(out, []);
     // Made under an epoch that is no longer the current one: dropped, and made again.
     b.snapshots.made.as_mut().expect("made").0.epoch = 7;
@@ -1303,7 +1413,7 @@ fn a_conflict_naming_its_own_snapshot_is_a_put_whose_reply_was_lost() {
             _ => None,
         })
         .expect("a MakeSnapshot");
-    b.snapshot_made(id, [3; 32], 10, &mut Vec::new());
+    b.snapshot_made(id, [3; 32], 10, FORM, &mut Vec::new());
     prepare(&world, &mut b);
     b.put_snapshot_request().expect("a putSnapshot");
     let mut out = Vec::new();
@@ -1490,8 +1600,8 @@ fn fetches(world: &World, b: &mut DatabaseSync, id: SnapshotId, now: u64) -> boo
 /// A snapshot of which bytes came, and that was not taken in, is fetched after `retryLater`,
 /// then after twice as long each time, up to 24 hours after wrong bytes and an hour otherwise.
 /// The relay is asked for batches as often as before, and the error says when the download is
-/// tried again. Another snapshot is fetched at once, and a failure before any byte lengthens
-/// nothing.
+/// tried again. Another snapshot waits as long as one that was taken in would make it, and a
+/// failure before any byte lengthens nothing.
 #[test]
 fn a_snapshot_not_taken_in_is_fetched_less_and_less_often() {
     const HOUR: u64 = 3_600_000;
@@ -1528,6 +1638,117 @@ fn a_snapshot_not_taken_in_is_fetched_less_and_less_often() {
             b.snapshot_not_loaded(other, NotLoaded::Unreached, now);
         }
     }
+}
+
+/// The content of the snapshot `id`, asked for, is taken in.
+fn takes(b: &mut DatabaseSync, id: SnapshotId) {
+    b.snapshot_loaded(
+        id,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        false,
+        &mut Vec::new(),
+    );
+}
+
+/// A relay that names another snapshot each time, whose content is never one, gets a few
+/// downloads a day too.
+#[test]
+fn downloads_of_many_snapshots_that_fail_come_less_and_less_often() {
+    let (world, _a, mut b) = two();
+    b.target = Some(BTreeMap::new());
+    let later = b.options.retry_later;
+    let mut downloads = 0;
+    let day = 24 * 60 * later;
+    for turn in 1..day / 1_000 {
+        let now = turn * 1_000;
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&(turn % 200).to_be_bytes());
+        if fetches(&world, &mut b, id, now) {
+            downloads += 1;
+            b.snapshot_not_loaded(id, NotLoaded::BrokenOff, now);
+        }
+    }
+    assert!((5..=30).contains(&downloads), "{downloads} in a day");
+}
+
+/// A snapshot this device started from is not downloaded again, and one after the other, with no
+/// batch in between, less and less often: a relay that names its snapshot, or a few in turn, for
+/// every request costs one download per wait. A batch that comes ends that.
+#[test]
+fn snapshots_that_help_nothing_are_downloaded_less_and_less_often() {
+    let (world, _a, mut b) = two();
+    b.target = Some(BTreeMap::new());
+    let later = b.options.retry_later;
+    let [one, other, third] = [[71; 16], [72; 16], [73; 16]];
+    assert!(fetches(&world, &mut b, one, 1));
+    takes(&mut b, one);
+    assert!(b.batches_due);
+    assert!(!fetches(&world, &mut b, one, 1 + 100 * later));
+    assert_eq!(b.error.unwrap().name, "snapshotRequired");
+    let day = 24 * 60 * later;
+    let mut downloads = 0;
+    for turn in 0..day / 1_000 {
+        let id = [other, third, one][usize::try_from(turn % 3).unwrap()];
+        if fetches(&world, &mut b, id, 1 + turn * 1_000) {
+            downloads += 1;
+            takes(&mut b, id);
+        }
+    }
+    assert!((5..=30).contains(&downloads), "{downloads} in a day");
+    b.batches_given(true);
+    let next = if b.snapshots.started.as_ref().unwrap().id == one {
+        other
+    } else {
+        one
+    };
+    assert!(fetches(&world, &mut b, next, day), "a batch came since");
+}
+
+/// Told that the relay deleted batches it lacks, a device makes no snapshot: the relay would
+/// refuse one below them, and it would help no other device.
+#[test]
+fn a_device_that_lacks_deleted_batches_makes_no_snapshot() {
+    let (world, a, mut b) = two();
+    stable_a_batch(&world, &a, &mut b);
+    b.snapshot_required(&Value::Null, 0);
+    let made = |b: &mut DatabaseSync| {
+        let out = prepare(&world, b);
+        out.iter()
+            .any(|action| matches!(action, Action::MakeSnapshot { .. }))
+    };
+    let held = b.relay.as_ref().unwrap().batch_heads[&A_ID];
+    b.relay.as_mut().unwrap().batch_heads.insert(A_ID, held + 1);
+    assert!(!made(&mut b));
+    assert_eq!(b.error.unwrap().name, "snapshotRequired");
+    b.relay.as_mut().unwrap().batch_heads.insert(A_ID, held);
+    b.snapshots.check_due = true;
+    assert!(made(&mut b), "one that holds them does");
+}
+
+/// `snapshotConflict` though no other snapshot came between: the relay deleted batches above
+/// the frontier. The same one is not made and uploaded again, a later one is.
+#[test]
+fn a_frontier_refused_as_too_low_is_not_offered_again() {
+    let (world, a, mut b) = two();
+    stable_a_batch(&world, &a, &mut b);
+    let make = |b: &mut DatabaseSync| {
+        b.snapshot_required(&Value::Null, 0);
+        let out = prepare(&world, b);
+        out.iter().find_map(|action| match action {
+            Action::MakeSnapshot { snapshot_id, .. } => Some(*snapshot_id),
+            _ => None,
+        })
+    };
+    let id = make(&mut b).expect("a MakeSnapshot");
+    b.snapshot_made(id, [3; 32], 10, FORM, &mut Vec::new());
+    prepare(&world, &mut b);
+    b.put_snapshot_request().expect("a putSnapshot");
+    b.snapshot_refused(ErrorCode::SnapshotConflict, &Value::Null, &mut Vec::new());
+    b.snapshots.fetch_due = false;
+    assert_eq!(make(&mut b), None);
+    b.snapshots.too_low = BTreeMap::from([(A_ID, (0, HASH))]);
+    assert!(make(&mut b).is_some(), "another frontier");
 }
 
 /// `syncNow` ends the wait but after wrong bytes, and a new key the wait for a key; the next
@@ -1657,6 +1878,68 @@ fn join_at(
             _ => None,
         })
         .expect("headers kept")
+}
+
+/// What B asks for of A's batches: the `since` of its next `fetchBatches`.
+fn since_of_a(b: &mut DatabaseSync) -> Option<u64> {
+    match b.fetch_batches() {
+        Some((Body::FetchBatches { since, .. }, _)) => since.get(&A_ID).copied(),
+        _ => panic!("fetchBatches"),
+    }
+}
+
+/// A batch that waited for a key when the device started from a snapshot that covers it is not
+/// fetched again, neither once it waited too long nor for want of memory: the relay may have
+/// deleted it, and would then give no batch of any device, only name that snapshot again.
+#[test]
+fn a_batch_the_snapshot_covers_is_not_fetched_again() {
+    for for_want_of_memory in [false, true] {
+        let (world, _a, mut b) = two();
+        let head = Header {
+            suite: 1,
+            sync_id: SYNC_ID,
+            device_id: A_ID,
+            number: 1,
+            epoch: 9,
+        };
+        b.waiting.push(WaitingBatch {
+            object: head.to_bytes().to_vec(),
+            device_id: A_ID,
+            number: 1,
+            key_of: Some(9),
+            since: 0,
+        });
+        b.fetched.insert(A_ID, 1);
+        join_at(&world, &mut b, 4);
+        assert!(b.waiting.is_empty(), "the content holds its writes");
+        if for_want_of_memory {
+            let memory = std::mem::replace(&mut b.options.catch_up_memory, 1);
+            let c = world.id('C');
+            let pending = Pending::for_test(vec![test_transaction(c, 1, 2)]);
+            b.pending.insert((c, 1), pending);
+            b.retry_waiting(&mut Vec::new());
+            b.pending.clear();
+            b.options.catch_up_memory = memory;
+        } else {
+            b.drop_old_waiting(b.options.waiting_batch_age);
+        }
+        assert_eq!(since_of_a(&mut b), Some(4), "{for_want_of_memory}");
+    }
+}
+
+/// Nor is a batch taken in whose transactions the core had not all taken when the device started
+/// from the snapshot, once it is let go of as memory runs short.
+#[test]
+fn a_covered_batch_let_go_of_is_not_fetched_again() {
+    let (world, _a, mut b) = two();
+    let pending = Pending::for_test(vec![test_transaction(A_ID, 1, 2)]);
+    b.pending.insert((A_ID, 1), pending);
+    b.fetched.insert(A_ID, 1);
+    b.applying = true;
+    join_at(&world, &mut b, 4);
+    b.options.catch_up_memory = 1;
+    assert_eq!(since_of_a(&mut b), Some(4));
+    assert!(b.pending.is_empty(), "let go of");
 }
 
 /// A device that joined from a snapshot holds the batches its frontier names (8.4, "Counts"):
@@ -1870,4 +2153,65 @@ fn a_covered_snapshot_makes_nothing_late() {
     assert_eq!(b.late_frontiers(), [[(A_ID, 4)].into()]);
     b.keep_header(later, &mut out);
     assert_eq!(b.late_frontiers(), [[(A_ID, 4), (c, 3)].into()]);
+}
+
+/// A snapshot in a compression this version does not know, or whose content is larger than its
+/// options allow once decompressed: a joining device takes the batches instead, without a
+/// word; a device that needs the snapshot says why it cannot take it, and does not ask again.
+#[test]
+fn a_content_it_cannot_decompress_is_not_downloaded() {
+    let unknown = ContentForm {
+        compression: Compression::from_number(2),
+        size: 30,
+    };
+    let large = ContentForm {
+        size: (1 << 30) + 1,
+        ..FORM
+    };
+    for (content, why) in [(unknown, "unsupportedSuite"), (large, "tooLarge")] {
+        for joining in [true, false] {
+            let (world, _a, mut b) = two();
+            if joining {
+                joins_with_a_snapshot(&mut b);
+            } else {
+                b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
+            }
+            assert!(matches!(next(&mut b), Body::FetchSnapshot { .. }));
+            let body = HeaderBody {
+                content,
+                ..header(&world, &b, 'C', SNAPSHOT).body().clone()
+            };
+            let signed = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
+            let mut out = Vec::new();
+            b.on_snapshot(Some(signed.encode()), 0, &mut out);
+            assert!(
+                !out.iter()
+                    .any(|action| matches!(action, Action::LoadSnapshot { .. })),
+                "{why}"
+            );
+            if joining {
+                falls_back(&mut b, 0);
+            } else {
+                assert!(
+                    b.notices.iter().any(|notice| matches!(
+                        notice,
+                        Notice::SnapshotNotTaken { snapshot_id: SNAPSHOT, reason } if *reason == why
+                    )),
+                    "{why}: {:?}",
+                    b.notices
+                );
+                let later = b.options.retry_later;
+                b.snapshot_tick(later);
+                b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), later);
+                assert!(!b.snapshots.fetch_due, "{why}: not asked for again");
+                assert_eq!(b.snapshots.required, None, "{why}");
+                b.session = Session::Open;
+                (b.in_flight, b.exchanging) = (false, false);
+                assert_eq!(b.status(State::UpToDate).state, State::Waiting, "{why}");
+                b.snapshot_required(&Value::Bytes(vec![6; 16]), later);
+                assert!(b.snapshots.fetch_due, "{why}: another is");
+                assert!(matches!(next(&mut b), Body::FetchSnapshot { .. }));
+            }
+        }
+    }
 }

@@ -1,11 +1,15 @@
 //! A batch's bytes (`spec/encryption.md` sections 9.1 to 9.3): the signed message and the hash
-//! that names it, the body and its padded plaintext, the clear header, and the sealed object.
+//! that names it, the body and its padded plaintext, the clear header, and the sealed object. The
+//! payload inside the body is the `content` module's.
 
 use cairndb_crypto::{
-    Key, ObjectKind, PrivateKeys, RandomSource, SIGNATURE_LENGTH, SUITE_1, SignatureLabel, seal,
+    Key, ObjectKind, PrivateKeys, PublicKeys, RandomSource, SIGNATURE_LENGTH, SUITE_1,
+    SignatureLabel, seal,
 };
 use sha2::{Digest, Sha256};
 
+use super::content::{Content, Payload};
+use crate::compression::Compression;
 use crate::device_list::{DeviceId, Hash, SyncId};
 use crate::error::Error;
 use crate::padded::{pad, unpad};
@@ -23,13 +27,9 @@ pub const MAX_SEALED_BATCH_BYTES: usize = 5 << 20;
 /// [`MAX_SEALED_BATCH_BYTES`].
 pub const MAX_TRANSACTION_BYTES: usize = 4 << 20;
 
-/// The fewest bytes a transaction's canonical encoding can take, rounded down: its six parts
-/// with an empty `saw` and one write. A shorter one is refused before the signature is checked,
-/// so that a batch cannot claim many tiny transactions, each costing a digest.
-pub(crate) const MIN_TRANSACTION_BYTES: usize = 40;
-
-/// The body's bytes before its transactions: signature suite, previous, signature and count.
-const BODY_START: usize = 2 + 32 + SIGNATURE_LENGTH + 4;
+/// The body's bytes before its payload: signature suite, previous, signature, compression and
+/// the content's length.
+pub(super) const BODY_START: usize = 2 + 32 + SIGNATURE_LENGTH + 1 + 4;
 
 /// The clear header of a sealed batch (9.3), which the relay reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,15 +96,23 @@ impl Header {
 
 /// A signed batch: one or more consecutive transactions of one device id, in their canonical
 /// encodings (`spec/storage.md` section 5.6), with the number, the previous batch's hash and the
-/// device's signature (9.1, 9.2). It is the same whatever epoch or suite seals it.
+/// device's signature (9.1, 9.2), and the payload that carries them, which the signature covers. It
+/// is the same whatever epoch or suite seals it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Batch {
     sync_id: SyncId,
     device_id: DeviceId,
     number: u64,
     previous: Hash,
-    transactions: Vec<Vec<u8>>,
+    content: Content,
     signature: Vec<u8>,
+}
+
+/// A body whose signature is not checked yet: nothing of its payload is read.
+pub(super) struct SignedBody {
+    previous: Hash,
+    signature: Vec<u8>,
+    payload: Payload,
 }
 
 impl Batch {
@@ -118,33 +126,23 @@ impl Batch {
     ///
     /// # Panics
     ///
-    /// When `number` is 0, `transactions` is empty, or their encodings come to more than
-    /// [`MAX_TRANSACTION_BYTES`] together: the sender groups its transactions within these
-    /// bounds ([`Gatherer`](super::Gatherer)).
+    /// When `number` is 0.
     pub fn sign<R: RandomSource + ?Sized>(
         sync_id: SyncId,
         device_id: DeviceId,
         number: u64,
         previous: Hash,
-        transactions: Vec<Vec<u8>>,
+        content: Content,
         keys: &PrivateKeys,
         random: &R,
     ) -> Result<Self, R::Error> {
         assert!(number >= 1, "batches are numbered from 1");
-        assert!(
-            !transactions.is_empty(),
-            "a batch holds a transaction or more"
-        );
-        assert!(
-            transactions.iter().map(Vec::len).sum::<usize>() <= MAX_TRANSACTION_BYTES,
-            "a batch holds at most 4 MiB of transactions"
-        );
         let mut batch = Self {
             sync_id,
             device_id,
             number,
             previous,
-            transactions,
+            content,
             signature: Vec::new(),
         };
         batch.signature = keys
@@ -180,13 +178,19 @@ impl Batch {
     /// Its transactions' canonical encodings, in order.
     #[must_use]
     pub fn transactions(&self) -> &[Vec<u8>] {
-        &self.transactions
+        self.content.transactions()
     }
 
     /// Its transactions' canonical encodings, taken out.
     #[must_use]
     pub fn into_transactions(self) -> Vec<Vec<u8>> {
-        self.transactions
+        self.content.into_transactions()
+    }
+
+    /// How its payload is compressed.
+    #[must_use]
+    pub fn compression(&self) -> Compression {
+        self.content.payload().compression
     }
 
     /// The device's hybrid signature over the signed message.
@@ -196,8 +200,7 @@ impl Batch {
     }
 
     /// The signed message `M` (9.1): `"cairndb/s1/batch" || 0x00 || signature suite || sync id
-    /// || device id || number || previous || k || d1 || … || dk`, where each `d` is a
-    /// transaction's digest, the SHA-256 of its canonical encoding.
+    /// || device id || number || previous || compression || content length || SHA-256(payload)`.
     #[must_use]
     pub fn signed_message(&self) -> Vec<u8> {
         [
@@ -208,7 +211,7 @@ impl Batch {
         .concat()
     }
 
-    /// The batch's hash, SHA-256 of the signed message: it names the batch's content, whoever
+    /// The batch's hash, SHA-256 of the signed message: it names the batch's payload, whoever
     /// seals or passes it on, and the next batch names it as `previous`.
     #[must_use]
     pub fn hash(&self) -> Hash {
@@ -245,25 +248,17 @@ impl Batch {
         Ok([&header[..], &sealed].concat())
     }
 
-    /// The body (9.2): `signature suite || previous || signature || k`, then each transaction's
-    /// length (`u32`) and encoding.
+    /// The body (9.2): `signature suite || previous || signature || compression || content
+    /// length || payload`.
     pub(crate) fn body(&self) -> Vec<u8> {
-        let mut body = Vec::with_capacity(
-            BODY_START
-                + self
-                    .transactions
-                    .iter()
-                    .map(|transaction| 4 + transaction.len())
-                    .sum::<usize>(),
-        );
+        let payload = self.content.payload();
+        let mut body = Vec::with_capacity(BODY_START + payload.bytes.len());
         body.extend_from_slice(&SUITE_1.to_be_bytes());
         body.extend_from_slice(&self.previous);
         body.extend_from_slice(&self.signature);
-        body.extend_from_slice(&count(self.transactions.len()).to_be_bytes());
-        for transaction in &self.transactions {
-            body.extend_from_slice(&count(transaction.len()).to_be_bytes());
-            body.extend_from_slice(transaction);
-        }
+        body.push(payload.compression.number());
+        body.extend_from_slice(&payload.content_length.to_be_bytes());
+        body.extend_from_slice(&payload.bytes);
         body
     }
 
@@ -272,70 +267,91 @@ impl Batch {
         pad(&self.body(), padding_minimum)
     }
 
-    /// The batch a plaintext holds, for the header it was sealed with: its padding and body are
-    /// checked (9.4 step 3); the signature is not.
-    pub(crate) fn from_plaintext(header: &Header, plaintext: &[u8]) -> Result<Self, Error> {
+    /// The signed fields, after the label and its zero byte.
+    fn signed_fields(&self) -> Vec<u8> {
+        signed_fields(
+            &self.sync_id,
+            &self.device_id,
+            self.number,
+            &self.previous,
+            self.content.payload(),
+        )
+    }
+}
+
+impl SignedBody {
+    /// The body a plaintext holds: its padding, its length and its signature's suite are checked
+    /// (9.4 step 3).
+    pub(super) fn from_plaintext(plaintext: &[u8]) -> Result<Self, Error> {
         let body = unpad(plaintext).ok_or(Error::Tampered)?;
-        let (fixed, mut rest) = body.split_at_checked(BODY_START).ok_or(Error::Tampered)?;
+        let (fixed, payload) = body.split_at_checked(BODY_START).ok_or(Error::Tampered)?;
         let (suite, fixed) = fixed.split_at(2);
         let (previous, fixed) = fixed.split_at(32);
-        let (signature, k) = fixed.split_at(SIGNATURE_LENGTH);
-        let k = u32::from_be_bytes(k.try_into().expect("four bytes"));
-        if k == 0 {
-            return Err(Error::Tampered);
-        }
-
-        // A claimed count reserves no more than the transactions that fit in what is left.
-        let mut transactions = Vec::with_capacity(
-            usize::try_from(k).map_or(0, |k| k.min(rest.len() / (4 + MIN_TRANSACTION_BYTES))),
-        );
-        for _ in 0..k {
-            let (length, after) = rest.split_first_chunk::<4>().ok_or(Error::Tampered)?;
-            let length =
-                usize::try_from(u32::from_be_bytes(*length)).map_err(|_| Error::Tampered)?;
-            if !(MIN_TRANSACTION_BYTES..=MAX_TRANSACTION_BYTES).contains(&length) {
-                return Err(Error::Tampered);
-            }
-            let (transaction, after) = after.split_at_checked(length).ok_or(Error::Tampered)?;
-            transactions.push(transaction.to_vec());
-            rest = after;
-        }
-        if !rest.is_empty() {
-            return Err(Error::Tampered);
-        }
+        let (signature, fixed) = fixed.split_at(SIGNATURE_LENGTH);
+        let (compression, content_length) = fixed.split_at(1);
         if suite != SUITE_1.to_be_bytes() {
             return Err(Error::UnsupportedSuite);
         }
         Ok(Self {
-            sync_id: header.sync_id,
-            device_id: header.device_id,
-            number: header.number,
             previous: previous.try_into().expect("32 bytes"),
-            transactions,
             signature: signature.to_vec(),
+            payload: Payload {
+                compression: Compression::from_number(compression[0]),
+                content_length: u32::from_be_bytes(content_length.try_into().expect("four bytes")),
+                bytes: payload.to_vec(),
+            },
         })
     }
 
-    /// The signed fields, after the label and its zero byte.
-    pub(crate) fn signed_fields(&self) -> Vec<u8> {
-        let mut fields =
-            Vec::with_capacity(2 + 16 + 16 + 8 + 32 + 4 + 32 * self.transactions.len());
-        fields.extend_from_slice(&SUITE_1.to_be_bytes());
-        fields.extend_from_slice(&self.sync_id);
-        fields.extend_from_slice(&self.device_id);
-        fields.extend_from_slice(&self.number.to_be_bytes());
-        fields.extend_from_slice(&self.previous);
-        fields.extend_from_slice(&count(self.transactions.len()).to_be_bytes());
-        for transaction in &self.transactions {
-            fields.extend_from_slice(&Sha256::digest(transaction));
-        }
-        fields
+    /// Checks the signature under the `signer`'s keys, for the header the body was sealed with,
+    /// and only then reads the payload (9.4 step 5).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BadSignature`] when the signature does not check, and then as
+    /// [`Content::unpack`].
+    pub(super) fn verify(self, header: &Header, signer: &PublicKeys) -> Result<Batch, Error> {
+        let fields = signed_fields(
+            &header.sync_id,
+            &header.device_id,
+            header.number,
+            &self.previous,
+            &self.payload,
+        );
+        signer
+            .verify(SignatureLabel::Batch, &fields, &self.signature)
+            .map_err(|_| Error::BadSignature)?;
+        Ok(Batch {
+            sync_id: header.sync_id,
+            device_id: header.device_id,
+            number: header.number,
+            previous: self.previous,
+            content: Content::unpack(self.payload)?,
+            signature: self.signature,
+        })
     }
 }
 
-/// A count or length as a `u32`. Batches hold at most 4 MiB of transactions, so it fits.
-fn count(n: usize) -> u32 {
-    u32::try_from(n).expect("a batch's counts and lengths are under 4 GiB")
+/// `signature suite || sync id || device id || number || previous || compression || content
+/// length || SHA-256(payload)`.
+fn signed_fields(
+    sync_id: &SyncId,
+    device_id: &DeviceId,
+    number: u64,
+    previous: &Hash,
+    payload: &Payload,
+) -> Vec<u8> {
+    [
+        &SUITE_1.to_be_bytes()[..],
+        sync_id,
+        device_id,
+        &number.to_be_bytes(),
+        previous,
+        &[payload.compression.number()],
+        &payload.content_length.to_be_bytes(),
+        &Sha256::digest(&payload.bytes),
+    ]
+    .concat()
 }
 
 fn bytes<const N: usize>(header: &[u8; HEADER_LENGTH], at: usize) -> [u8; N] {

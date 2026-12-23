@@ -109,7 +109,9 @@ pub enum State {
     UpToDate,
     /// Waiting before connecting again (backoff, or no network); or for the key of the current
     /// epoch, which another device gives (6.5): until it comes, this device's writes are not
-    /// sent; or for a batch that no key held opens, or a current device's that was refused.
+    /// sent; or for a batch that no key held opens, or a current device's that was refused;
+    /// or for a snapshot, when the relay deleted batches this device lacks, or when another
+    /// device waits for one that this device cannot make (8.4).
     Waiting,
     /// Stopped until the app changes something; [`Status::error`] says why.
     Stopped,

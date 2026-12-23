@@ -351,3 +351,25 @@ Section 9 gave encryption on disk an automatic default: on when the database syn
 ### 2026-12-22: CairnDB does not keep the recovery root yet
 
 Section 9 lists "Devices keep the recovery root" as an option, and decision 4.1 refers to it. It is not offered yet: CairnDB never stores the root, and an app that wants it again later keeps it itself ([encryption.md section 13](../spec/encryption.md#13-left-to-other-specs)). Keeping it would make a stolen device carry the identity, and no app needs it for the alpha; adding the option later changes nothing for apps that do not turn it on. The rest of the decision stands.
+
+### 2026-12-23: batches and snapshots are compressed before they are sealed
+
+- **Status of this amendment:** accepted 2026-12-23. It adds a step before the padding of 1.4, and changes what the signature of 1.2 covers. The rest of this decision stands. Nothing was released before it, so the formats change in place, with no new suite.
+
+**Why.** The canonical encodings repeat ids, field names and version vectors in every transaction, and people's text compresses well. In large transfers real text takes about a third to a half fewer bytes; a single small edit takes the same, since padding fills it up. Once an object is sealed, nothing can make it smaller.
+
+**What.** The content of a batch, and of a snapshot, is compressed with LZ4 when that makes the padded size smaller ([encryption.md section 4.6](../spec/encryption.md#46-compression)). A number inside what is signed says which form it is; an unknown one means that the app needs an update. Attachments are not compressed: their size is in their metadata, and most files are compressed already.
+
+**The signature covers the bytes that travel.** Before, it covered the digests of the transactions, so a device would have had to decompress a batch to check who made it. Now it covers the digest of the payload, compressed or not, and the length of the content. So nothing is decompressed before a device of the list signed for it: not for the relay, and not for someone who only holds an epoch's key. The payload is still plaintext, so a batch sealed again under a later suite keeps its signature, as 1.2 asks. The price is that a batch cannot be built again from the log: a device that passes batches on keeps the bytes it received.
+
+**LZ4, with the crate `lz4_flex`** (MIT, pinned to an exact version, without its default features). Its compressor and decoder are built in the variant without `unsafe` code. The block format has no tables to read and no length of its own to trust, so the decoder is a few hundred lines, and its output is bounded by the buffer it is given. It adds a few kilobytes to the WebAssembly file.
+
+**What sizes show.** Compression makes a size depend a little on content. [threat-model.md section 5.15](../spec/threat-model.md#515-what-compression-shows) says who could use that, and how. For a database of one person's devices it takes an app that keeps writing the same secret beside text from others, and a relay that works with whoever writes that text. So compression is on by default, and the option `compressBeforeEncryption` turns it off for such an app.
+
+**Considered and not chosen.**
+
+- Off by default. Every app would pay twice the bytes for an attack that few can meet, and the apps that can meet it have to know about it either way.
+- Compressing each transaction, or each record, by itself. It would close the attack across records, but most of the gain is in what transactions repeat among themselves.
+- Deflate. It saves more (an import of our generated test records: 0.8 to 1.0 MB, against 1.2 MB), but compressing and decompressing take three times as much code in the WebAssembly file, and its decoder builds tables from the input.
+- Keeping the signature over the transactions' digests, and checking it after decompressing. A stranger's bytes would then reach the decoder.
+- Compressing the WebSocket messages. They are encrypted, so nothing is left to compress.

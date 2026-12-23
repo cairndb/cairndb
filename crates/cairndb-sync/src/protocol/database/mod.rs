@@ -14,6 +14,7 @@
 
 mod lifecycle;
 mod receive;
+mod removed_work;
 mod report;
 mod send;
 mod snapshot;
@@ -31,7 +32,7 @@ use super::message::{
 };
 use super::options::{MAX_RETRY_WAIT, SyncOptions};
 use super::pace::Pace;
-use super::state::SyncState;
+use super::state::{RemovedWork, SyncState};
 use super::status::{
     DeviceStatus, Notice, PendingAttachments, State, Status, StatusError, WaitingFor,
 };
@@ -190,6 +191,9 @@ pub(crate) enum Requested {
 struct Transfers {
     /// How much is asked for at once.
     fetch: Pace,
+    /// How many times their size the batches of the last reply decompressed to, rounded up; 0
+    /// until one was taken in.
+    expansion: usize,
     /// How much is sent at once.
     put: Pace,
     /// Not before this time are batches asked for again (a refusal); 0 when free. Everything
@@ -246,13 +250,15 @@ pub struct DatabaseSync {
     /// The device ids with a batch refused since the relay last gave its heads: asked for again
     /// before that, the relay would give the same one.
     refused: BTreeSet<DeviceId>,
+    /// What is set aside of removed devices' work above their cut-offs.
+    removed_work: BTreeMap<DeviceId, RemovedWork>,
     /// The transactions of the last `Apply`, by place: (device id, batch number, index).
     handed: Vec<(DeviceId, u64, usize)>,
     /// Whether an `Apply` waits for the caller's `Applied`.
     applying: bool,
     /// Whether transactions came while an `Apply` waited.
     apply_again: bool,
-    /// The core's version vector, as the caller last gave it.
+    /// The core's version vector, as the caller last gave it, with the own writes handed since.
     core_vector: BTreeMap<DeviceId, u64>,
     /// For each device id, the lowest write the core set aside for a cut-off, a snapshot or as
     /// dependent, as it last said.
@@ -474,6 +480,7 @@ impl DatabaseSync {
                     started_broken,
                     snapshot_tried,
                     compacted,
+                    removed_work,
                 },
         } = stored;
         check_resumed_ids(&device_ids)?;
@@ -486,6 +493,7 @@ impl DatabaseSync {
         let mut sync = Self::new(sync_id, device, device_ids, list, keys);
         sync.take_grants(&grants, true, &mut Vec::new());
         sync.core_vector = version_vector;
+        sync.removed_work = removed_work;
         sync.restore_chains(chains);
         sync.resume_snapshots(&snapshots, started_from, started_broken, compacted);
         if snapshot_tried {
@@ -638,6 +646,7 @@ impl DatabaseSync {
             pending: BTreeMap::new(),
             stalled: BTreeSet::new(),
             refused: BTreeSet::new(),
+            removed_work: BTreeMap::new(),
             handed: Vec::new(),
             applying: false,
             apply_again: false,
@@ -1025,7 +1034,7 @@ impl DatabaseSync {
         heads
             .batch_heads
             .iter()
-            .filter(|(id, _)| !self.refused.contains(*id))
+            .filter(|(id, _)| !self.refused.contains(*id) && !self.is_rest_left_out(**id))
             .any(|(id, &n)| n > self.fetched.get(id).copied().unwrap_or(0))
     }
 
@@ -1414,10 +1423,13 @@ impl DatabaseSync {
             let others_due = relay.batch_heads.iter().any(|(id, &n)| {
                 !self.stalled.contains(id)
                     && !self.refused.contains(id)
+                    && !self.is_rest_left_out(*id)
                     && n > self.fetched.get(id).copied().unwrap_or(0)
             });
             let stalled = self.stalled.iter().filter(|_| others_due);
-            for id in self.refused.iter().chain(stalled) {
+            let left_out = relay.batch_heads.keys();
+            let left_out = left_out.filter(|id| self.is_rest_left_out(**id));
+            for id in self.refused.iter().chain(stalled).chain(left_out) {
                 if let Some(&head) = relay.batch_heads.get(id) {
                     let at = since.entry(*id).or_insert(0);
                     *at = (*at).max(head);
@@ -1439,12 +1451,14 @@ impl DatabaseSync {
         !self.missing_keys().is_empty()
     }
 
-    /// The bytes of batches to ask for: what is left of `catchUpMemory`, at most 4 MiB, or less
-    /// on a slow link.
+    /// The bytes of batches to ask for: what decompresses to what is left of `catchUpMemory`,
+    /// if it does so as the last reply did, at most 4 MiB, or less on a slow link. 0 only when
+    /// nothing is left.
     fn room(&self) -> u64 {
         let used = self.memory_used();
         let left = self.options.catch_up_memory.saturating_sub(used);
-        u64::try_from(left)
+        let sealed = left.div_ceil(self.transfers.expansion.max(1));
+        u64::try_from(sealed)
             .unwrap_or(u64::MAX)
             .min(self.transfers.fetch.bytes())
     }
@@ -1509,7 +1523,13 @@ impl DatabaseSync {
             {
                 State::Waiting
             }
-            Session::Open if self.waits_for_batches() => State::Waiting,
+            Session::Open
+                if self.waits_for_batches()
+                    || self.snapshot_waits()
+                    || self.keeps_a_snapshot_back() =>
+            {
+                State::Waiting
+            }
             Session::Open => State::UpToDate,
             Session::Closed => connection,
         };
@@ -1596,6 +1616,9 @@ impl DatabaseSync {
     fn after_list_change(&mut self) {
         // A batch refused may be good by the list as it is now.
         self.batches_due |= !std::mem::take(&mut self.refused).is_empty();
+        // So is work of a removed device that was left out, if it no longer is (6.6).
+        let relay = self.relay.as_ref();
+        self.batches_due |= relay.is_some_and(|relay| self.relay_has_more(relay));
         let state = self.list.state();
         let (needs_reset, reset_advised) = (state.needs_reset(), state.reset_advised());
         let epoch = state.epoch();
@@ -1680,6 +1703,8 @@ impl DatabaseSync {
             if !all && given == self.cutoffs_given.get(&id) {
                 continue;
             }
+            // The relay goes as low as a cut-off: a frontier it refused may do now.
+            self.snapshots.too_low.clear();
             out.push(Action::Cutoff {
                 sync_id: self.sync_id,
                 device_id: id,
@@ -1800,6 +1825,15 @@ impl DatabaseSync {
             self.conflicts.insert(*slot);
         }
         self.heads_due = self.session == Session::Open;
+    }
+
+    /// The core's log changed other than by an `Apply`: a cut-off or a snapshot set writes aside
+    /// or no longer does. A frontier names only what the core holds (8.4).
+    pub(crate) fn core_holds(&mut self, version_vector: BTreeMap<DeviceId, u64>) {
+        if self.core_vector != version_vector {
+            self.core_vector = version_vector;
+            self.snapshots.check_due = true;
+        }
     }
 
     /// What the core holds that reports tell (8.1), and its `schemaMismatch` quarantines, which

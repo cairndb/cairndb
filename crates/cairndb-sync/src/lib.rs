@@ -27,6 +27,7 @@
 
 pub mod batch;
 mod cbor;
+mod compression;
 pub mod device_list;
 mod error;
 pub mod keys;
@@ -38,4 +39,5 @@ pub mod snapshot;
 #[cfg(test)]
 mod testing;
 
+pub use compression::Compression;
 pub use error::{Error, SendError};

@@ -9,6 +9,10 @@ pub(crate) struct World {
     pub(crate) relay: Relay<Store>,
     /// What the relay acts as if it deleted.
     pub(crate) pruned: Pruned,
+    /// What it serves in place of what it stored.
+    pub(crate) changed: Rc<RefCell<Changed>>,
+    /// Snapshot contents it serves without having stored them, by address.
+    pub(crate) changed_blobs: BTreeMap<[u8; 32], Vec<u8>>,
     pub(crate) devices: Vec<Device>,
     pub(crate) options: SyncOptions,
     pub(crate) now: u64,
@@ -117,13 +121,17 @@ pub(crate) struct Signed {
 impl World {
     pub(crate) fn new(options: SyncOptions) -> Self {
         let pruned = Pruned::default();
+        let changed = Rc::<RefCell<Changed>>::default();
         Self {
             pruned: pruned.clone(),
+            changed: changed.clone(),
+            changed_blobs: BTreeMap::new(),
             relay: Relay::new(
                 Settings::new(ORIGIN),
                 Store {
                     inner: MemoryStore::new(),
                     pruned: pruned.clone(),
+                    changed,
                 },
             ),
             devices: Vec::new(),
@@ -476,7 +484,9 @@ impl World {
                     } else if self.devices[at].wire.borrow().open {
                         self.arm(at);
                         let clock = self.clock(at);
-                        let received = host!(self, at, |h, db| h.received(db, &bytes, clock));
+                        let (received, peak) =
+                            memory::peak(|| host!(self, at, |h, db| h.received(db, &bytes, clock)));
+                        self.devices[at].peak = self.devices[at].peak.max(peak);
                         if self.crashed(at) {
                             continue;
                         }
@@ -557,6 +567,9 @@ impl World {
             }
             Blob::Get { size } => {
                 self.snapshots_asked += 1;
+                if let Some(bytes) = self.changed_blobs.get(&address) {
+                    return BlobAnswer::Bytes(bytes.clone());
+                }
                 let mut bytes = Vec::new();
                 while (bytes.len() as u64) < size {
                     let range = (bytes.len() as u64, None);

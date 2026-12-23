@@ -23,6 +23,11 @@ cairndb-relay = { path = "relay/server", version = "=0.1.0-alpha.1" }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["cache"] }
 # SHA-256 for schema hashes and transaction digests.
 sha2 = { version = "=0.11.3", default-features = false }
+# Compressing batches and snapshots before they are sealed (crates/cairndb-sync,
+# spec/encryption.md section 4.6): the LZ4 block format, with the compressor and the decoder that
+# use no unsafe code. Without `safe-decode` or `safe-encode` the crate uses its unsafe ones, so both
+# must stay; `frame` and `std` are not needed.
+lz4_flex = { version = "=0.14.2", default-features = false, features = ["alloc", "safe-encode", "safe-decode"] }
 # Parsing schemas, exports and the test vectors. `arbitrary_precision` keeps each number's text, so
 # that whole numbers beyond 64 bits are read exactly or refused, never rounded.
 serde_json = { version = "=1.0.157", features = ["arbitrary_precision"] }

@@ -2,6 +2,7 @@
 //! objects that carry a device's transactions to the others, signed by the device and sealed
 //! under the epoch's key.
 //!
+//! - `content`: the transactions as they travel, compressed or not (4.6, 9.1).
 //! - `format`: the signed message and hash, the body and padding, the header, sealing (9.1 to
 //!   9.3).
 //! - `take_in`: taking a sealed batch in, every check of 9.4 in its order.
@@ -15,6 +16,7 @@
 //! in those of a batch that passed its checks. Batches of one device id are numbered from 1
 //! with no holes, each naming the hash of the one before, so they form a chain.
 
+mod content;
 mod format;
 mod gather;
 mod own;
@@ -25,6 +27,7 @@ mod transaction;
 #[cfg(test)]
 mod vectors;
 
+pub use content::{Content, MAX_CONTENT_BYTES, Packing};
 pub use format::{Batch, HEADER_LENGTH, Header, MAX_SEALED_BATCH_BYTES, MAX_TRANSACTION_BYTES};
 pub use gather::{GatherOptions, Gatherer, MIN_BATCH_BYTES};
 pub use own::OwnChain;

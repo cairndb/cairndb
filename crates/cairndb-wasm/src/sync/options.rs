@@ -103,6 +103,12 @@ pub(super) fn options(value: &JsValue) -> Result<SyncOptions, Error> {
     if let Some(n) = number("paddingMinimum")? {
         options.padding_minimum = n;
     }
+    let compress = get(value, "compressBeforeEncryption");
+    if !compress.is_undefined() {
+        options.compress_before_encryption = compress
+            .as_bool()
+            .ok_or_else(|| invalid("`compressBeforeEncryption` must be a boolean"))?;
+    }
     options.attachment_store = store(&get(value, "attachmentStore"))?;
     options.attachment_download = download(&get(value, "attachmentDownload"))?;
     for (name, backoff) in [

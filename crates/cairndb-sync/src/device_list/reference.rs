@@ -381,6 +381,10 @@ impl Reference {
             .filter(|&&p| !trusted(p))
             .map(|&p| node(p).hash)
             .collect();
+        let unfounded = removed
+            .difference(&added)
+            .flat_map(|device| known_ids.get(device).into_iter().flatten().copied())
+            .collect();
         let mut cutoffs = BTreeMap::new();
         for device in &removed {
             for id in known_ids.get(device).into_iter().flatten() {
@@ -480,6 +484,7 @@ impl Reference {
             removed,
             ids,
             cutoffs,
+            unfounded,
             untrusted,
             epoch,
             added_by_removed,

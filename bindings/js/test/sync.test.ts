@@ -129,6 +129,29 @@ describe("sync options", { skip }, () => {
     }
   });
 
+  test("`compressBeforeEncryption` takes true and false only", async () => {
+    const create = async (value: unknown) => {
+      const db = await createDatabase({
+        name: "notes",
+        storage: "memory",
+        collections: notes,
+        sync: sync({
+          relay: "https://relay.example.org",
+          compressBeforeEncryption: value as boolean,
+        }),
+      });
+      try {
+        return await db.sync.create();
+      } finally {
+        await db.close();
+      }
+    };
+    await assert.rejects(create("no"), /compressBeforeEncryption/);
+    for (const value of [true, false]) {
+      assert.equal((await create(value)).recoveryWords.split(" ").length, 24);
+    }
+  });
+
   test("a database opened without `sync` refuses sync calls", async () => {
     const db = await createDatabase({ name: "notes", storage: "memory", collections: notes });
     try {

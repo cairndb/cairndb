@@ -5,6 +5,7 @@
 //!
 //! - `header`: a header's fields, its deterministic CBOR, the signed message and the content's
 //!   key.
+//! - `content`: a content in the stream, compressed in blocks or as it is.
 //! - `counts`: whether a snapshot counts on a device, what it holds of a frontier, and the late
 //!   rule.
 //! - `frontier`: choosing a snapshot frontier from stability and the settled reports.
@@ -12,6 +13,7 @@
 //! The content itself (the compacted log in its export form) and compaction are the core's
 //! (`spec/storage.md` section 15): the state machine asks its caller for them through actions.
 
+mod content;
 mod counts;
 mod frontier;
 mod header;
@@ -20,6 +22,7 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
+pub use content::{ContentForm, ContentReader, ContentWriter};
 pub use counts::{FrontierHeld, counts, frontier_held, frontier_writes, is_late};
 pub use frontier::{FrontierInputs, choose_frontier};
 pub use header::{

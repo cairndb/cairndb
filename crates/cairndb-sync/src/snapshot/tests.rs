@@ -7,11 +7,12 @@ use std::collections::BTreeMap;
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use super::{
-    Frontier, FrontierHeld, FrontierInputs, HeaderBody, SnapshotHeader, choose_frontier, counts,
-    frontier_held, frontier_writes,
+    ContentForm, Frontier, FrontierHeld, FrontierInputs, HeaderBody, SnapshotHeader,
+    choose_frontier, counts, frontier_held, frontier_writes,
 };
 use crate::batch::Link;
 use crate::cbor::Item;
+use crate::compression::Compression;
 use crate::device_list::{DeviceId, Hash, LastBatch};
 use crate::error::Error;
 use crate::testing::{A_ID, SYNC_ID, World};
@@ -26,6 +27,10 @@ fn body(world: &World, frontier: Frontier) -> HeaderBody {
         epoch: 1,
         address: [3; 32],
         size: 4_096,
+        content: ContentForm {
+            compression: Compression::PLAIN,
+            size: 4_000,
+        },
         signer: world.fingerprint('B'),
     }
 }

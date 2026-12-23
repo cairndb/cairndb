@@ -10,13 +10,23 @@ use cairndb_crypto::{Key, PrivateKeys, PublicKeys};
 
 use super::transaction::tests::transaction;
 use super::{
-    Batch, Devices, Header, Link, MAX_SEALED_BATCH_BYTES, OwnChain, Received, Taken, Waiting,
-    is_quarantined, take_in,
+    Batch, Content, Devices, Header, Link, MAX_SEALED_BATCH_BYTES, OwnChain, Packing, Received,
+    Taken, Waiting, is_quarantined, take_in,
 };
 use crate::device_list::{Cutoff, DeviceId, Hash, LastBatch};
 use crate::error::{Error, SendError};
 use crate::keys::EpochKeys;
 use crate::testing::{A_ID, SYNC_ID, World};
+
+/// The default options.
+const PACKING: Packing = Packing {
+    compress: true,
+    padding_minimum: 4096,
+};
+
+fn pack(transactions: Vec<Vec<u8>>) -> Content {
+    Content::pack(transactions, PACKING)
+}
 
 type Held = BTreeMap<(DeviceId, u64), Link>;
 
@@ -37,7 +47,7 @@ fn chain(
                 .map(|write| transaction(device_id, write, 1))
                 .collect();
             let (batch, next) = own
-                .sign_next(SYNC_ID, transactions, keys, &world.random)
+                .sign_next(SYNC_ID, transactions, PACKING, keys, &world.random)
                 .unwrap();
             assert_eq!((batch.number(), next.number), (number, number));
             own = next;
@@ -235,7 +245,7 @@ fn chains_and_write_numbers_are_checked_against_held_neighbours() {
             A_ID,
             number,
             previous,
-            transactions,
+            pack(transactions),
             a,
             &world.random,
         )
@@ -353,10 +363,10 @@ fn batches_after_a_removed_devices_cut_off_are_quarantined() {
         world.id('B'),
         1,
         [0; 32],
-        vec![
+        pack(vec![
             transaction(world.id('B'), 1, 1),
             transaction(world.id('B'), 2, 1),
-        ],
+        ]),
         world.device('B'),
         &world.random,
     )
@@ -376,7 +386,7 @@ fn batches_after_a_removed_devices_cut_off_are_quarantined() {
         world.id('B'),
         2,
         b_batches[0].hash(),
-        vec![transaction(world.id('B'), 2, 2)],
+        pack(vec![transaction(world.id('B'), 2, 2)]),
         world.device('B'),
         &world.random,
     )
@@ -472,12 +482,24 @@ fn the_own_chain_numbers_and_chains_its_batches() {
     let a = world.device('A');
     let own = OwnChain::new(A_ID);
     let (first, own_1) = own
-        .sign_next(SYNC_ID, vec![transaction(A_ID, 1, 3)], a, &world.random)
+        .sign_next(
+            SYNC_ID,
+            vec![transaction(A_ID, 1, 3)],
+            PACKING,
+            a,
+            &world.random,
+        )
         .unwrap();
     assert_eq!((first.number(), first.previous()), (1, [0; 32]));
     assert_eq!((own_1.hash, own_1.last_write), (first.hash(), 3));
     let (second, _) = own_1
-        .sign_next(SYNC_ID, vec![transaction(A_ID, 4, 1)], a, &world.random)
+        .sign_next(
+            SYNC_ID,
+            vec![transaction(A_ID, 4, 1)],
+            PACKING,
+            a,
+            &world.random,
+        )
         .unwrap();
     assert_eq!((second.number(), second.previous()), (2, first.hash()));
 
@@ -491,7 +513,7 @@ fn the_own_chain_numbers_and_chains_its_batches() {
     ] {
         assert_eq!(
             own_1
-                .sign_next(SYNC_ID, transactions, a, &world.random)
+                .sign_next(SYNC_ID, transactions, PACKING, a, &world.random)
                 .map(|_| ()),
             Err(refused),
             "{why}"
@@ -519,7 +541,7 @@ fn batch_number_0_and_empty_transactions_are_refused() {
             A_ID,
             1,
             [0; 32],
-            vec![short],
+            pack(vec![short]),
             world.device('A'),
             &world.random,
         )

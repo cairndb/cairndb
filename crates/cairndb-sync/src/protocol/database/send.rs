@@ -88,6 +88,12 @@ impl DatabaseSync {
     /// order) at `now`: they wait for the batching window, and until they can be sent.
     pub(crate) fn own_transactions(&mut self, transactions: Vec<Vec<u8>>, now: u64) {
         for transaction in transactions {
+            // Read from the core's log, so the core holds it. Nothing else may tell so: a device
+            // that receives nothing gets no `Applied`, and no frontier could name its batches.
+            if let Some(span) = span(&transaction) {
+                let held = self.core_vector.entry(span.device_id).or_insert(0);
+                *held = (*held).max(span.last);
+            }
             self.gatherer.add(transaction, now);
         }
     }
@@ -155,6 +161,7 @@ impl DatabaseSync {
         let mut kept: VecDeque<Vec<Vec<u8>>> = VecDeque::new();
         let mut stuck: BTreeSet<Option<DeviceId>> = BTreeSet::new();
         let mut sealed = false;
+        let packing = self.options.packing();
         let result = loop {
             let Some(transactions) = self.unsealed.pop_front() else {
                 break Ok(());
@@ -185,20 +192,25 @@ impl DatabaseSync {
                 .copied()
                 .unwrap_or_else(|| OwnChain::new(device_id));
             let count = transactions.len();
-            let (batch, next) =
-                match chain.sign_next(self.sync_id, transactions.clone(), &self.device, random) {
-                    Ok(signed) => signed,
-                    Err(SendError::Random(error)) => {
-                        self.unsealed.push_front(transactions);
-                        break Err(error);
-                    }
-                    Err(SendError::Refused(error)) => {
-                        self.set_error(error.name(), None, None);
-                        stuck.insert(Some(device_id));
-                        kept.push_back(transactions);
-                        continue;
-                    }
-                };
+            let (batch, next) = match chain.sign_next(
+                self.sync_id,
+                transactions.clone(),
+                packing,
+                &self.device,
+                random,
+            ) {
+                Ok(signed) => signed,
+                Err(SendError::Random(error)) => {
+                    self.unsealed.push_front(transactions);
+                    break Err(error);
+                }
+                Err(SendError::Refused(error)) => {
+                    self.set_error(error.name(), None, None);
+                    stuck.insert(Some(device_id));
+                    kept.push_back(transactions);
+                    continue;
+                }
+            };
             let object = match batch.seal(epoch, &batch_key, self.options.padding_minimum, random) {
                 Ok(object) => object,
                 Err(error) => {
@@ -327,6 +339,12 @@ impl DatabaseSync {
         let later = now.saturating_add(self.options.retry_later);
         for (&(device_id, number), outcome) in sent.iter().zip(results) {
             if outcome.code == 0 {
+                // The relay sends its new heads to the other devices only, and a snapshot's
+                // frontier names no batch beyond the heads known here (8.4).
+                if let Some(relay) = &mut self.relay {
+                    let head = relay.batch_heads.entry(device_id).or_insert(0);
+                    *head = (*head).max(number);
+                }
                 self.acknowledge(device_id, number, out);
                 continue;
             }

@@ -4,7 +4,7 @@
 
 use cairndb_crypto::{DEFAULT_PADDING_MINIMUM, padding_minimum_allowed};
 
-use crate::batch::{GatherOptions, MAX_TRANSACTION_BYTES, MIN_BATCH_BYTES};
+use crate::batch::{GatherOptions, MAX_TRANSACTION_BYTES, MIN_BATCH_BYTES, Packing};
 use crate::error::Error;
 
 /// When a device fetches from the relay (`when`). In every mode the connection stays open
@@ -94,6 +94,14 @@ pub struct SyncOptions {
     /// `paddingMinimum` (`spec/encryption.md` section 11): the smallest padded length of a
     /// sealed batch or report, a power of two from 4,096 to 1,048,576. Default 4,096.
     pub padding_minimum: u64,
+    /// `compressBeforeEncryption` (`spec/encryption.md` section 4.6): whether this device
+    /// compresses the batches and snapshots it makes, before it encrypts them. Default true: a
+    /// large transfer of real text takes about a third to a half fewer bytes, a single small
+    /// edit the same. Off, on every device, for an app whose synced records hold both secrets
+    /// and text that someone else can choose: the size of a compressed batch can then tell the
+    /// relay a little about the secret (`spec/threat-model.md` section 5.15). Received data is
+    /// read in both forms, whatever this says.
+    pub compress_before_encryption: bool,
     /// `waitingBatchAge`: milliseconds a fetched batch waits for its epoch's key or its
     /// device's entry before it is dropped and fetched again (7.6); at least 1,000. Default
     /// 600,000 (10 minutes).
@@ -110,10 +118,11 @@ pub struct SyncOptions {
     /// `snapshotBytes`: or once those batches' sealed bytes are more than this many; at least 1.
     /// Default 64 MiB.
     pub snapshot_bytes: u64,
-    /// `maxSnapshotBytes`: the largest snapshot content, as its header gives the blob's size,
-    /// that a joining device downloads and opens in memory (8.4, "Using one"); one larger is
-    /// not taken, with the notice [`SnapshotNotTaken`](super::Notice::SnapshotNotTaken)
-    /// `tooLarge`. At least 1 MiB. Default 1 GiB.
+    /// `maxSnapshotBytes`: the largest snapshot that a joining device takes, by the size of its
+    /// blob and by that of its content before compression, as its header gives both (8.4,
+    /// "Using one"); one larger is not taken, with the notice
+    /// [`SnapshotNotTaken`](super::Notice::SnapshotNotTaken) `tooLarge`. This device makes none
+    /// larger either (8.4, "When"). At least 1 MiB. Default 1 GiB.
     pub max_snapshot_bytes: u64,
     /// `keepAlive`: milliseconds without sending after which the device sends `ping` (4.2), from
     /// 5,000 to 60,000 (the relay closes a connection silent for 90 seconds). Default 25,000.
@@ -252,6 +261,7 @@ impl Default for SyncOptions {
             catch_up_memory: 64 << 20,
             report_interval: 3_600_000,
             padding_minimum: DEFAULT_PADDING_MINIMUM,
+            compress_before_encryption: true,
             waiting_batch_age: 600_000,
             compaction: false,
             snapshot_transactions: DEFAULT_SNAPSHOT_TRANSACTIONS,
@@ -279,6 +289,14 @@ impl Default for SyncOptions {
 }
 
 impl SyncOptions {
+    /// How this device packs its transactions into batches.
+    pub(crate) fn packing(&self) -> Packing {
+        Packing {
+            compress: self.compress_before_encryption,
+            padding_minimum: self.padding_minimum,
+        }
+    }
+
     /// Checks every option against its allowed values.
     ///
     /// # Errors

@@ -16,15 +16,16 @@ use cairndb_crypto::RandomSource;
 use super::{DatabaseSync, Requested};
 use crate::batch::{Gatherer, HeldBatches, Link, OwnChain};
 use crate::device_list::{DeviceId, Fingerprint, Hash};
+use crate::error::Error;
 use crate::protocol::codes::{ErrorCode, Handling};
 use crate::protocol::events::{
     Action, ContentKey, FrontierBatch, KeptHeader, NewKeysReason, NotLoaded,
 };
-use crate::protocol::message::{Body, Value};
+use crate::protocol::message::{Body, DatabaseHeads, Value};
 use crate::protocol::status::Notice;
 use crate::report::Stability;
 use crate::snapshot::{
-    Frontier, FrontierHeld, FrontierInputs, HeaderBody, SnapshotHeader, SnapshotId,
+    ContentForm, Frontier, FrontierHeld, FrontierInputs, HeaderBody, SnapshotHeader, SnapshotId,
     choose_frontier, counts, frontier_held, frontier_writes, snapshot_key,
 };
 
@@ -40,6 +41,7 @@ type Writes = BTreeMap<DeviceId, u64>;
 
 /// What a database holds of snapshots.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct Snapshots {
     /// Headers read and checked (their sync id, and their signature with the signer's keys),
     /// in the order read.
@@ -59,7 +61,7 @@ pub(super) struct Snapshots {
     /// A snapshot's content asked for with [`Action::MakeSnapshot`].
     making: Option<Making>,
     /// Content made: the header is signed at the next chance and put.
-    made: Option<(Making, [u8; 32], u64)>,
+    made: Option<(Making, [u8; 32], u64, ContentForm)>,
     /// A signed header to put, and whether its `putSnapshot` went.
     putting: Option<(SnapshotHeader, bool)>,
     /// `snapshotRequired` came for batches asked for.
@@ -89,6 +91,19 @@ pub(super) struct Snapshots {
     not_taken: BTreeSet<SnapshotId>,
     /// Snapshots whose content came, whole or in part, and was not taken in. Kept in memory only.
     failed: BTreeMap<SnapshotId, FailedLoad>,
+    /// Contents downloaded since a batch last came, taken in or not, and when one was last asked for: a relay that
+    /// names one after the other, and gives no batch, is asked for the next later each time.
+    /// Kept in memory only.
+    loads: (u32, u64),
+    /// When the one before was asked for: it counts again when no byte of the last one came.
+    load_before: u64,
+    /// The relay answered the last `fetchBatches` with `snapshotRequired`.
+    behind: bool,
+    /// Another device waits for a snapshot, and none can be made here: the core set aside writes
+    /// of an own batch that every frontier must reach, or the content is too large.
+    cannot_make: bool,
+    /// The frontier the relay refused as below what it deleted: it is not offered again.
+    pub(super) too_low: Frontier,
     /// The epoch of a snapshot this device wants and holds no key for.
     pub(super) no_key: Option<u32>,
     /// The frontier the core compacted to (8.3).
@@ -100,10 +115,14 @@ pub(super) struct Snapshots {
     pub(super) own: BTreeMap<(DeviceId, u64), (Hash, u64)>,
     /// After a snapshot was not made, "When" counts from its frontier.
     tried: BTreeMap<DeviceId, u64>,
+    /// The frontier of the last snapshot not made as it was too large; empty if none was. The
+    /// next is tried once as much more is stable as makes a snapshot worth it, a duty too: each
+    /// try reads the whole database.
+    too_large: BTreeMap<DeviceId, u64>,
     /// When this device's turn to make a snapshot comes ([`TURN`]); 0 while it waits for none.
     turn_at: u64,
     /// Whether making, the compaction gate and the duties are to be looked at again.
-    check_due: bool,
+    pub(super) check_due: bool,
     /// Not before this time are batches fetched again (`snapshotRequired` with no snapshot).
     batches_after: u64,
     /// What the core holds quarantined for `schemaMismatch` (8.3).
@@ -529,21 +548,24 @@ impl DatabaseSync {
         );
     }
 
-    /// Whether batches wait after `snapshotRequired`, so that its error stands.
+    /// Whether batches wait after `snapshotRequired`: for its header, its content, or the time
+    /// to ask again.
     pub(super) fn snapshot_waits(&self) -> bool {
-        self.snapshots.batches_after > 0
+        self.snapshots.batches_after > 0 || self.snapshots.required.is_some()
     }
 
     /// The app asks for an exchange now: batches are asked for, and the content of a snapshot
     /// is downloaded again unless the relay gave wrong bytes for it.
     pub(super) fn snapshot_sync_now(&mut self) {
         self.end_load_waits(|reason| reason != NotLoaded::WrongBytes);
+        self.snapshots.loads.1 = 0;
         self.end_batches_wait();
     }
 
     /// A key came: it may open a content that none did.
     pub(super) fn snapshot_key_came(&mut self) {
         if self.end_load_waits(|reason| reason == NotLoaded::NoKey) {
+            self.snapshots.loads.1 = 0;
             self.end_batches_wait();
         }
     }
@@ -801,24 +823,28 @@ impl DatabaseSync {
     }
 
     /// `snapshotRequired` for the batches asked for (8.4): with the current snapshot's id, it
-    /// is fetched and judged; with none, a current device must make one, and any other waits
-    /// and asks again.
+    /// is fetched and judged; with none, a current device that holds every batch the relay had
+    /// must make one, and any other waits and asks again. The one this device started from is
+    /// not fetched again: it lies below what the relay deleted, and would change nothing.
     pub(crate) fn snapshot_required(&mut self, value: &Value, now: u64) {
         self.batches_due = false;
         self.snapshots.choice = Choice::Over;
+        self.snapshots.behind = true;
         match value {
             Value::Bytes(bytes) => {
                 let Ok(id) = SnapshotId::try_from(bytes.as_slice()) else {
                     self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
                     return self.set_error("malformed", None, Some(self.snapshots.batches_after));
                 };
-                if self.snapshots.not_taken.contains(&id) {
+                let started = self.snapshots.started.as_ref();
+                if self.snapshots.not_taken.contains(&id)
+                    || started.is_some_and(|started| started.id == id && !started.broken)
+                {
                     return self.batches_wait(now, None);
                 }
-                if let Some(failed) = self.snapshots.failed.get(&id)
-                    && failed.until > now
-                {
-                    let until = failed.until;
+                let failed = self.snapshots.failed.get(&id).map_or(0, |f| f.until);
+                let until = failed.max(self.next_load_at());
+                if until > now {
                     self.batches_wait(now, Some(until));
                     // The wait may end before batches would be asked for again.
                     let after = &mut self.snapshots.batches_after;
@@ -829,6 +855,38 @@ impl DatabaseSync {
             }
             _ => self.no_snapshot_to_take(now),
         }
+    }
+
+    /// When the content of another snapshot may be asked for: at once if batches came since the
+    /// last one, else after `retryLater`, then after twice as long each time, up to an hour.
+    fn next_load_at(&self) -> u64 {
+        let (loads, last) = self.snapshots.loads;
+        if loads == 0 || last == 0 {
+            return 0;
+        }
+        let retry_later = self.options.retry_later;
+        let factor = 1u64.checked_shl(loads - 1).unwrap_or(u64::MAX);
+        let wait = retry_later.saturating_mul(factor);
+        last.saturating_add(wait.min(LONGEST_WAIT.max(retry_later)))
+    }
+
+    /// The relay gave batches: it needs no snapshot taken first, and if one was `new`, the
+    /// snapshots taken before it were of use.
+    pub(super) fn batches_given(&mut self, new: bool) {
+        self.snapshots.behind = false;
+        if new {
+            self.snapshots.loads = (0, 0);
+        }
+    }
+
+    /// Whether the relay had batches this device lacks and gives none of them: a snapshot made
+    /// here would lie below what the relay deleted.
+    fn lacks_deleted_batches(&self) -> bool {
+        self.snapshots.behind
+            && self.frontier_ceiling().iter().any(|(id, head)| {
+                let held = self.processed.get(id).max(self.fetched.get(id));
+                held.is_none_or(|held| held < head) && *head > 0
+            })
     }
 
     /// The relay deleted batches this device asks for and has no snapshot to give.
@@ -853,9 +911,14 @@ impl DatabaseSync {
         let body = header.body();
         let id = body.snapshot_id;
         let current = self.list.state().is_current(&body.signer);
+        // The stream and the content it gives: both are held against the limits, as no byte of
+        // either was seen.
+        let largest = body.size.max(body.content.size);
         // One a joining device chose is opened in memory only where batches would take as much.
         let most = u64::try_from(self.options.catch_up_memory).unwrap_or(u64::MAX);
-        if self.snapshots.choice == Choice::Chosen && (!current || body.size > most) {
+        if self.snapshots.choice == Choice::Chosen
+            && (!current || largest > most || !body.content.compression.is_known())
+        {
             self.end_choice();
             return;
         }
@@ -882,12 +945,20 @@ impl DatabaseSync {
             self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
             return;
         }
-        // Its content is opened in memory: one larger than the app allows is not taken.
-        if body.size > self.options.max_snapshot_bytes {
+        // Its content is opened in memory: one larger than the app allows is not taken. Nor is
+        // one this version cannot decompress.
+        let refused = if !body.content.compression.is_known() {
+            Some(Error::UnsupportedSuite.name())
+        } else if largest > self.options.max_snapshot_bytes {
+            Some(Error::TooLarge.name())
+        } else {
+            None
+        };
+        if let Some(reason) = refused {
             if self.end_choice() {
                 return;
             }
-            self.not_taken(id, "tooLarge");
+            self.not_taken(id, reason);
             self.snapshots.required = None;
             self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
             return;
@@ -909,6 +980,7 @@ impl DatabaseSync {
             }
             return;
         }
+        self.snapshots.load_before = std::mem::replace(&mut self.snapshots.loads.1, now);
         self.snapshots.required = Some(Required::Loading);
         let restart = self.target.is_none();
         self.snapshots.loading = Some((id, header_key, restart));
@@ -922,6 +994,7 @@ impl DatabaseSync {
             snapshot_id: id,
             address: body.address,
             size: body.size,
+            content: body.content,
             keys,
             ids: body.frontier.keys().copied().collect(),
             compacted: self.options.compaction,
@@ -952,6 +1025,7 @@ impl DatabaseSync {
         self.snapshots.required = None;
         self.snapshots.choice = Choice::Over;
         self.snapshots.failed.remove(&id);
+        self.snapshots.loads.0 = self.snapshots.loads.0.saturating_add(1);
         if restart || restarted {
             // Started again: the own transactions handed and not sealed were made again on
             // top of the content, so the caller hands them anew.
@@ -1016,6 +1090,8 @@ impl DatabaseSync {
     }
 
     /// Starts the batch vector at the frontier of the header `key`, the content the core holds.
+    /// The batches at or below it that wait for a key or an entry are let go of: the content
+    /// holds their writes.
     fn start_from(&mut self, key: Hash, written: &Writes) {
         let Some(header) = self.header(&key) else {
             return;
@@ -1039,6 +1115,10 @@ impl DatabaseSync {
                 *self.processed.entry(*device_id).or_insert(0) += 1;
             }
         }
+        self.waiting.retain(|batch| {
+            let covered = frontier.get(&batch.device_id);
+            covered.is_none_or(|(number, _)| batch.number > *number)
+        });
         self.snapshots.started = Some(Started {
             id,
             key,
@@ -1062,6 +1142,12 @@ impl DatabaseSync {
         {
             self.snapshots.loading = None;
             self.snapshots.required = None;
+            if reason == NotLoaded::Unreached {
+                self.snapshots.loads.1 = self.snapshots.load_before;
+            } else {
+                // It cost a download: the next one, of another snapshot too, waits longer.
+                self.snapshots.loads.0 = self.snapshots.loads.0.saturating_add(1);
+            }
             if reason == NotLoaded::NoKey {
                 let known = self.snapshots.known.iter().map(SnapshotHeader::body);
                 self.snapshots.no_key = known.rev().find(|b| b.snapshot_id == id).map(|b| b.epoch);
@@ -1144,10 +1230,11 @@ impl DatabaseSync {
         id: SnapshotId,
         address: [u8; 32],
         size: u64,
+        content: ContentForm,
         out: &mut Vec<Action>,
     ) {
         match self.snapshots.making.take_if(|making| making.id == id) {
-            Some(making) => self.snapshots.made = Some((making, address, size)),
+            Some(making) => self.snapshots.made = Some((making, address, size, content)),
             None => self.drop_blob(address, out),
         }
     }
@@ -1161,14 +1248,19 @@ impl DatabaseSync {
     }
 
     /// The caller could not make it: "When" counts from its frontier, and a duty is tried
-    /// again at the next exchange.
-    pub(crate) fn snapshot_not_made(&mut self, id: SnapshotId) {
+    /// again at the next exchange, or, if it was `too_large`, once enough more is stable.
+    pub(crate) fn snapshot_not_made(&mut self, id: SnapshotId, too_large: bool) {
         if let Some(making) = self.snapshots.making.take_if(|making| making.id == id) {
             self.snapshots.tried = making
                 .frontier
                 .iter()
                 .map(|(id, (n, _))| (*id, *n))
                 .collect();
+            if too_large {
+                self.snapshots.too_large = self.snapshots.tried.clone();
+                // Whether another device waits for it is looked at again: the status says so.
+                self.snapshots.check_due = true;
+            }
         }
     }
 
@@ -1182,6 +1274,7 @@ impl DatabaseSync {
         self.snapshots.null_required = false;
         self.snapshots.fork_floor = None;
         self.snapshots.tried.clear();
+        self.snapshots.too_large.clear();
         self.prune_sizes(&header.body().frontier);
         self.keep_header(header, out);
         self.give_late(false, out);
@@ -1209,6 +1302,18 @@ impl DatabaseSync {
         {
             self.snapshot_stored(out);
             return;
+        }
+        if code == ErrorCode::SnapshotConflict
+            && let Some((header, _)) = &self.snapshots.putting
+        {
+            let current = match value {
+                Value::Bytes(id) => SnapshotId::try_from(&id[..]).ok(),
+                _ => None,
+            };
+            // No other snapshot came between: the relay deleted batches above this frontier.
+            if header.body().previous == current {
+                self.snapshots.too_low.clone_from(&header.body().frontier);
+            }
         }
         let Some((header, _)) = self.snapshots.putting.take() else {
             return;
@@ -1255,10 +1360,10 @@ impl DatabaseSync {
         out: &mut Vec<Action>,
     ) -> Result<(), R::Error> {
         let epoch_now = self.keys.current(&self.list).map(|(epoch, _)| epoch);
-        if let Some((_, address, _)) = self
+        if let Some((_, address, ..)) = self
             .snapshots
             .made
-            .take_if(|(making, _, _)| Some(making.epoch) != epoch_now)
+            .take_if(|(making, ..)| Some(making.epoch) != epoch_now)
         {
             // The epoch changed since the content was made: it is made again under the new key.
             self.drop_blob(address, out);
@@ -1272,7 +1377,7 @@ impl DatabaseSync {
             self.drop_blob(header.body().address, out);
             self.snapshots.check_due = true;
         }
-        if let Some((making, address, size)) = self.snapshots.made.take() {
+        if let Some((making, address, size, content)) = self.snapshots.made.take() {
             let body = HeaderBody {
                 sync_id: self.sync_id,
                 snapshot_id: making.id,
@@ -1284,12 +1389,13 @@ impl DatabaseSync {
                 epoch: making.epoch,
                 address,
                 size,
+                content,
                 signer: self.fingerprint,
             };
             match SnapshotHeader::sign(body, &self.device, random) {
                 Ok(header) => self.snapshots.putting = Some((header, false)),
                 Err(error) => {
-                    self.snapshots.made = Some((making, address, size));
+                    self.snapshots.made = Some((making, address, size, content));
                     return Err(error);
                 }
             }
@@ -1317,6 +1423,7 @@ impl DatabaseSync {
         random: &R,
         out: &mut Vec<Action>,
     ) -> Result<(), R::Error> {
+        self.snapshots.cannot_make = false;
         // The wait goes on only if this look finds that a snapshot is still worth making.
         let turn_at = std::mem::take(&mut self.snapshots.turn_at);
         if !self.may_make_snapshot() {
@@ -1361,12 +1468,22 @@ impl DatabaseSync {
         let key = key.clone();
         let waiting = self.waiting_for_a_snapshot();
         let Some(frontier) = self.next_frontier(stability, &waiting, &floor) else {
+            self.snapshots.cannot_make =
+                !waiting.is_empty() && self.reported_what_it_lacks(&waiting);
             return Ok(());
         };
         let numbers: BTreeMap<DeviceId, u64> =
             frontier.iter().map(|(id, (n, _))| (*id, *n)).collect();
         if frontier.is_empty() || (numbers == current_numbers && !must) {
             // Nothing beyond the current snapshot.
+            return Ok(());
+        }
+        if frontier == self.snapshots.too_low {
+            return Ok(());
+        }
+        let too_large = &self.snapshots.too_large;
+        if !too_large.is_empty() && !self.is_worth_a_snapshot(too_large, &numbers) {
+            self.snapshots.cannot_make = !waiting.is_empty();
             return Ok(());
         }
         if !must {
@@ -1436,6 +1553,32 @@ impl DatabaseSync {
         choose_frontier(&inputs, |id, low, high| self.highest_known(id, low, high))
     }
 
+    /// Whether another device waits for a snapshot that an own batch, or its size, keeps this
+    /// device from.
+    pub(super) fn keeps_a_snapshot_back(&self) -> bool {
+        self.snapshots.cannot_make
+    }
+
+    /// Whether the last settled report of this device, or of its earlier keys, names an own
+    /// batch with writes the core set aside since: a frontier must reach the batch, and may not
+    /// name it (8.4, "Content"). Settled as if the devices `waiting` were not in the list.
+    fn reported_what_it_lacks(&self, waiting: &BTreeSet<Fingerprint>) -> bool {
+        let mut settled = self.latest_settled_held();
+        settled.extend(self.stability_without(waiting).1);
+        let current = self.list.state().current_device_ids();
+        let mut own = self.own_earlier_keys();
+        own.push(self.fingerprint);
+        own.iter().any(|device| {
+            let (Some(ids), Some(held)) = (current.get(device), settled.get(device)) else {
+                return false;
+            };
+            ids.iter().any(|id| {
+                let reached = held.get(id).copied().unwrap_or(0);
+                reached > 0 && self.highest_known(*id, reached, reached).is_none()
+            })
+        })
+    }
+
     /// The devices that may go on only once there is a snapshot (8.4, "When"), so that waiting
     /// for their report would wait for good: the relay has none now, but may have had one,
     /// before a removal or a reset, and have deleted the batches it covered. They are those from
@@ -1444,9 +1587,11 @@ impl DatabaseSync {
     fn waiting_for_a_snapshot(&self) -> BTreeSet<Fingerprint> {
         let state = self.list.state();
         let had_one = self.snapshots.null_required || state.highest_epoch() > 1;
-        let Some(relay) = self.relay.as_ref().filter(|relay| {
-            had_one && relay.snapshot.is_none() && self.snapshots.current.is_none()
-        }) else {
+        let Some(relay) = self
+            .relay
+            .as_ref()
+            .filter(|relay| had_one && !self.has_a_snapshot(relay))
+        else {
             return BTreeSet::new();
         };
         let waits = |device: &Fingerprint, ids: &[DeviceId]| match self
@@ -1467,6 +1612,20 @@ impl DatabaseSync {
             .filter(|(device, ids)| **device != self.fingerprint && waits(device, ids))
             .map(|(device, _)| *device)
             .collect()
+    }
+
+    /// Whether the relay has a current snapshot, as far as this device knows. One whose signer
+    /// was removed is current no more (8.4, "Upload"), though the relay sends no new heads to the
+    /// device that sent it the removal.
+    fn has_a_snapshot(&self, relay: &DatabaseHeads) -> bool {
+        let gone = self
+            .relay_current()
+            .filter(|header| !self.list.state().is_current(&header.body().signer))
+            .map(|header| header.body().snapshot_id);
+        [relay.snapshot, self.snapshots.current]
+            .into_iter()
+            .flatten()
+            .any(|id| Some(id) != gone)
     }
 
     /// How long this device leaves the others before it to make a snapshot.
@@ -1491,6 +1650,7 @@ impl DatabaseSync {
             && self.is_current_device()
             && self.lifecycle.is_settled()
             && !self.lifecycle.is_new_keys_needed()
+            && !self.lacks_deleted_batches()
     }
 
     /// The highest batch a frontier may name for each id: what the relay holds, and for a

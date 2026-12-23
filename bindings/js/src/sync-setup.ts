@@ -65,7 +65,10 @@ export interface SyncTuning {
   snapshotTransactions?: number;
   /** Sealed bytes before a device makes a snapshot. Default 64 MiB. */
   snapshotBytes?: number;
-  /** The largest snapshot a joining device opens. Default 1 GiB, also the most; at least 1 MiB. */
+  /**
+   * The largest snapshot a joining device opens, and that this device makes. Default 1 GiB, also
+   * the most; at least 1 MiB.
+   */
   maxSnapshotBytes?: number;
   /** Milliseconds without sending before a ping, from 5,000 to 60,000. Default 25,000. */
   keepAlive?: number;
@@ -121,6 +124,15 @@ export interface SyncTuning {
    * 1,048,576. Default 4,096. A larger one hides more about the sizes of writes and files.
    */
   paddingMinimum?: number;
+  /**
+   * Whether this device compresses what it sends before it encrypts it. Default `true`: less to
+   * send and to store. The size of what is sent then also depends on how much the text in it
+   * repeats itself. Give `false`, on every device, when records hold both secrets and text that
+   * other people can choose, such as messages from outside: someone who sees the sizes could
+   * learn about the secrets from them. Every device reads both, whatever it gives here. Files
+   * are never compressed.
+   */
+  compressBeforeEncryption?: boolean;
 }
 
 /** What {@link sync} takes. */
@@ -169,6 +181,7 @@ const TUNING = [
   "attachmentRetryMax",
   "attachmentStore",
   "paddingMinimum",
+  "compressBeforeEncryption",
 ] as const;
 
 /**

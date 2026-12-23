@@ -156,6 +156,34 @@ Every sealed object, and the associated data of every page and WAL frame, starts
 
 Pages and frames are sealed with the file key, which no other object uses, so their bytes form a separate list.
 
+### 4.6 Compression
+
+The content of a sealed batch (9.2) and of a snapshot ([sync.md section 8.4](sync.md#84-snapshots)) MAY be compressed before it is padded and sealed. A one-byte **compression** number, always inside what is signed, says how:
+
+| Number | Content |
+|---|---|
+| 0 | as it is |
+| 1 | LZ4 blocks |
+
+A receiver refuses any other number with `unsupportedSuite`, never `tampered`: a later version of CairnDB made it, and the app needs an update.
+
+- **The sender chooses.** It compresses only while the option `compressBeforeEncryption` (section 11) is on, and it MUST use 0 when compressing does not make the padded length smaller. A receiver takes both, whatever its own option says, and does not check that the choice was a good one.
+- **Attachments are never compressed.** Their exact size is in their metadata (section 10), and most files are compressed already.
+- **Reports, grants and the device list are never compressed.** They hold keys, hashes and signatures, which do not get smaller.
+
+**An LZ4 block** is a block of the [LZ4 block format](https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md), with no frame, no dictionary and no length of its own. It is a run of sequences. Each has a token; its literals; and, but for the last sequence, which ends after its literals, an offset (`u16`, little-endian) and a match. So that every implementation refuses the same blocks, a receiver MUST decode with exactly these rules:
+
+- The bytes decoded MUST be exactly as many as the length given for the block, and the block's bytes MUST be used up.
+- An offset is at least 1 and does not reach before the block's first decoded byte.
+- The low four bits of the last sequence's token are ignored.
+- The rules the format gives to compressors for the end of a block (the last 5 bytes are literals, the last match begins at least 12 bytes before the end) bind the sender only. A receiver MUST NOT refuse a block that breaks them. A decoder that does refuse them is not fit for this format.
+
+**A receiver reserves no memory on the word of a length it has not checked.** The length comes from signed bytes, is checked against its limit (9.2; [sync.md section 8.4](sync.md#84-snapshots)) before memory is set aside for it, and a decoder MUST stop at it. One byte of a block never decodes to more than 255, so a length above 255 times the block's MAY be refused before anything is decoded.
+
+**The compressed bytes are not fixed by the content.** Two versions of a compressor, or one on a 32-bit and a 64-bit processor, may give other bytes for the same content, and each is right. Nothing depends on it: a batch is compressed once, before it is signed, and is sent and kept as those bytes ever after (section 9).
+
+What compression lets the relay learn from sizes, and which apps should turn it off, is in [threat-model.md section 5.15](threat-model.md#515-what-compression-shows).
+
 ## 5. Encryption at rest
 
 An encrypted database is one SQLite database file, its WAL file and its key file. The **encrypting layer** is a SQLite VFS that sits over the platform's VFS: the operating system's files on native platforms, the OPFS pool on the web ([ADR 0011 decision 2.1](../decisions/0011-encryption.md#2-what-is-encrypted-at-rest)).
@@ -425,17 +453,18 @@ A **batch** is a run of one or more consecutive transactions made under one devi
 
 ### 9.1 The signed message and the batch hash
 
-For batch `b` of device id `D`, holding transactions with digests `d1 … dk` ([storage.md section 5.6](storage.md#56-canonical-encoding-and-digest)), in order:
+The **content** of a batch is, for each of its transactions in order, the length of its canonical encoding (`u32`) and the encoding ([storage.md section 5.6](storage.md#56-canonical-encoding-and-digest)). It is at most 5 MiB (5,242,880 bytes). The **payload** is the content as it travels: the content itself with compression 0, or one LZ4 block of it with compression 1 (4.6). For batch `b` of device id `D`:
 
-> `M = "cairndb/s1/batch" || 0x00 || signature suite (u16) || sync id || D || b (u64) || previous (32) || k (u32) || d1 || … || dk`
+> `M = "cairndb/s1/batch" || 0x00 || signature suite (u16) || sync id || D || b (u64) || previous (32) || compression (u8) || content length (u32) || SHA-256(payload)`
 
+- `M` is 128 bytes long, however much the batch holds. The signature covers the payload, not the content, so that a receiver checks it **before** it decompresses anything: only a device of the list can hand it bytes to decompress, never the relay or anyone else who holds the epoch's key.
 - `previous` is the hash of batch `b − 1` of the same device id; 32 zero bytes for batch 1.
-- The batch's **hash** is `SHA-256(M)`. It names the batch's content, whoever seals or passes it on, so the batches of a device id form a chain.
+- The batch's **hash** is `SHA-256(M)`. It names the batch's payload, and so its content, whoever seals or passes it on, so the batches of a device id form a chain. A device that passes a batch on MUST keep its payload as it is: the same content compressed again may be other bytes, with another hash.
 - The device signs `M` with the device keys bound to `D` in the device list (section 7).
 
 ### 9.2 The payload
 
-The **body** is `signature suite (u16) || previous (32) || signature (3,373) || k (u32)` followed, for each transaction, by its canonical encoding's length (`u32`) and the encoding. The **plaintext** is `length of the body (u32) || body`, padded with zeros (4.4) to `max(padme(4 + body length), minimum)`.
+The **body** is `signature suite (u16) || previous (32) || signature (3,373) || compression (u8) || content length (u32) || payload`: 3,412 bytes and the payload. The **plaintext** is `length of the body (u32) || body`, padded with zeros (4.4) to `max(padme(4 + body length), minimum)`. So the padding hides the length of the compressed payload, not of the content.
 
 ### 9.3 The sealed object
 
@@ -451,16 +480,20 @@ A device MUST check, before it takes in any transaction of a batch, in this orde
 
 1. The kind byte is `0x01` (else `tampered`), and the suite is known (else `unsupportedSuite`) and not older than the suite the database had when the batch's epoch began (else `tampered`). A sealed batch longer than 5 MiB ([sync.md section 14](sync.md#14-limits)) is refused with `tooLarge`, and one of another sync id than the database's, or numbered 0, with `tampered`, before it is opened.
 2. It holds a key of the batch's epoch; if not, it keeps the batch back until it has the grant, within the memory of [sync.md section 7.6](sync.md#76-taking-in). An epoch number may have two keys (8.3 step 7); the committed seal (4.2) tells which one opens the batch, so the device tries each. If none opens it and the device list starts that epoch with a key whose key check value matches no key the device holds (the other branch of a fork, or an entry that is void, [sync.md section 6.5](sync.md#65-epochs)), the batch is kept back until that grant arrives, as above; otherwise step 3 refuses it.
-3. The seal opens (else `tampered`). The plaintext's length fits and its padding is zeros, and the body is used up exactly by `k` transactions, `k` at least 1, each at least 40 bytes, the least a transaction's canonical encoding takes, and at most 4 MiB (else `tampered`); the body's signature suite is known (else `unsupportedSuite`).
+3. The seal opens (else `tampered`). The plaintext's length fits, its padding is zeros, and the body is at least 3,412 bytes long (else `tampered`); the body's signature suite is known (else `unsupportedSuite`). Nothing is decompressed yet.
 4. `D` is bound to a device in the device list that is current, or that was removed with a cut-off for `D` (step 7). If the entry that binds it is not held yet, or every entry that adds the device is void ([sync.md section 6.4](sync.md#64-the-state-of-a-set)), the batch waits, as in step 2.
-5. The signature over `M`, rebuilt from the header, the body and the transactions' digests, is valid under that device's keys (else `badSignature`). Because `M` is rebuilt from the header, the signed sync id, device id and batch number always match what the relay saw. Nothing of a batch is stored before this check passes.
+5. The signature over `M`, rebuilt from the header, the body and the payload's digest, is valid under that device's keys (else `badSignature`). Because `M` is rebuilt from the header, the signed sync id, device id and batch number always match what the relay saw. Nothing of a batch is stored or decompressed before this check passes. Then the content is read:
+   1. The compression is known (else `unsupportedSuite`).
+   2. The content length is at least 1 and at most 5 MiB (else `tampered`), checked before any memory is set aside for the content.
+   3. With compression 0 the payload is exactly as long; with compression 1 it is an LZ4 block that decodes to exactly that many bytes (4.6; else `tampered`).
+   4. The content is used up exactly by its transactions, each at least 40 bytes, the least a transaction's canonical encoding takes, and at most 4 MiB (else `tampered`).
 6. Batch 1's `previous` is 32 zero bytes (else `tampered`). If it holds batch `b − 1` of `D`, its hash equals `previous`; if it holds batch `b + 1`, that batch's `previous` equals this batch's hash. If either check fails, the batch is refused with `tampered`; if both batches carry valid signatures, the device keeps the pair as proof that `D`'s keys signed two histories, and reports it. If it holds neither neighbour, this check passes for now and runs when a neighbour arrives. A device that already holds a batch `b` of `D` with another hash refuses this one the same way, and keeps the pair as proof; the same batch again is taken in again without change.
 7. If `D`'s device was removed and the batch comes after the removal's cut-off, it is quarantined, as the device list's rules say. A batch below a cut-off at number `n` is accepted only once the accepted batch after it, which chains up to batch `n`, names it as `previous`; until then it is quarantined, and the device takes it in again when that batch arrives.
 8. Every transaction was made under `D`, and the transactions are consecutive: each begins with the write number after the last write of the one before it, and the first begins at write 1 for batch 1 (else `tampered`). If the device holds batch `b − 1`, the first begins after its last write; if it holds batch `b + 1`, that batch begins after this batch's last write. If either fails, the batch is refused with `tampered` and the pair kept as proof, as in step 6. Then each goes through [storage.md section 5.5](storage.md#55-taking-in-a-transaction-from-another-device).
 
 The local id of [storage.md section 4.7](storage.md#47-local-only-collections) is never in the device list, so a batch made under it is never taken in (step 4).
 
-Vectors: `batch-001` (batch 1, two transactions), `batch-002` (batch 2, chained to batch 1), `batch-003` (taking in batch 2, and batches to refuse). In these vectors the transactions are opaque bytes standing for canonical encodings: they test sections 9.1 to 9.3 and steps 1 to 6 of 9.4, not step 8.
+Vectors: `batch-001` (batch 1, two transactions), `batch-002` (batch 2, chained to batch 1), `batch-003` (taking in batch 2, and batches to refuse), `batch-004` (batch 2 with a compressed payload, and compressed batches to refuse). In these vectors the transactions are opaque bytes standing for canonical encodings: they test sections 9.1 to 9.3 and steps 1 to 6 of 9.4, not step 8.
 
 ## 10. Attachments
 
@@ -500,6 +533,7 @@ CairnDB is a library: it returns keys, words, codes and lists, and the app decid
 | `recoveryWords` | `24` (32-byte root) or `12` (16-byte root) | `24` | 6 |
 | `keepRecoveryRoot` (not offered yet) | `true`, `false` | `false` | 6 |
 | `paddingMinimum` | a power of two from 4,096 to 1,048,576 bytes | 4,096 | 4.4 |
+| `compressBeforeEncryption` | `on`, `off`: whether this device compresses the batches and snapshots it makes. It says nothing about what the device takes in. Off for an app whose synced records hold both secrets and text that someone else can choose ([threat-model.md section 5.15](threat-model.md#515-what-compression-shows)) | `on` | 4.6 |
 
 Helpers, which decide nothing about presentation: the recovery root as bytes when it is made; root to words and words to root (6.1); the fingerprint of the identity and of each device (4.3).
 
@@ -513,9 +547,9 @@ These errors are added to the table of [data-model.md section 10](data-model.md#
 |---|---|
 | `wrongKey` | The key the app gives, or the secret given for a key slot, does not open the key file (5.2). |
 | `keyUnavailable` | The platform's key store has no key for this database, or the person cancelled the prompt (5.2). |
-| `unsupportedSuite` | An object or the key file names a suite this version of CairnDB does not know (2.2, 5.2, 9.4). |
+| `unsupportedSuite` | An object or the key file names a suite, or an object a compression, this version of CairnDB does not know (2.2, 4.6, 5.2, 9.4). |
 | `badSignature` | A received batch or grant has a signature that is not valid, or one by keys that were not a current device's (or the identity's) when it was made (8.3, 9.4). |
-| `tampered` | A received batch, grant or attachment fails its seal, its padding, its length, its chain, its write numbers or its hash (8.3, 9.4, section 10). |
+| `tampered` | A received batch, grant or attachment fails its seal, its padding, its length, its decompression, its chain, its write numbers or its hash (8.3, 9.4, section 10). |
 
 A key file in a newer version than this CairnDB knows is `formatTooNew` (5.2). An encrypted page that does not open on the device's own disk is reported as `storage`, naming the page (5.3), because damage and tampering cannot be told apart there. A key file whose key is right but whose copies are damaged is `storage` too (5.2). Words that are not a valid encoding are `invalidValue` (6.1).
 
@@ -543,5 +577,5 @@ The vectors are in [`vectors/encryption/`](vectors/encryption/), valid against [
 - New files: `journal_mode = MEMORY` then WAL before any write; a creation is discarded only under all the conditions of 5.7; copies with `reserve=40` or `reserve=0`, the target's journal in memory, and the swap marker (5.7, 5.8).
 - Words: 12 or 24, four-letter prefixes accepted, checksum required, no PBKDF2 (6.1).
 - Hybrid signatures: both halves; strict Ed25519; ML-DSA context = label (section 7).
-- Grants: the checks of 8.3 in order, the maker current at one of the points it names, the key check value of either epoch entry of one number (section 8). Batches: the checks of 9.4 in order, nothing stored before the signature checks.
+- Grants: the checks of 8.3 in order, the maker current at one of the points it names, the key check value of either epoch entry of one number (section 8). Batches: the checks of 9.4 in order, nothing stored or decompressed before the signature checks; the content length checked before memory is set aside for it (4.6).
 - Attachments: commitment, chunk order and last flag, zero padding, length and content hash before the stream ends successfully (section 10).

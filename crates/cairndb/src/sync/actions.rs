@@ -3,18 +3,22 @@
 //! message that depends on it is sent.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
 
 use cairndb_core::{
     Database, Entry, ErrorKind, Result, SnapshotLoad, SyncBatch, SyncChange, SyncMeta, SyncSent,
 };
-use cairndb_crypto::{OsRandom, decrypt_stream, encrypt_stream};
+use cairndb_crypto::{OsRandom, decrypt_stream, encrypt_stream, padded_length};
+use cairndb_sync::Compression;
 use cairndb_sync::batch::OwnChain;
 use cairndb_sync::device_list::{DeviceId, Entry as ListEntry, Hash, SyncId};
 use cairndb_sync::protocol::{
     Action, ContentKey, Event, Failed, NewKeysReason, NotLoaded, QuarantineReason,
 };
 use cairndb_sync::report::ReportHeader;
-use cairndb_sync::snapshot::{SnapshotHeader, SnapshotId};
+use cairndb_sync::snapshot::{
+    ContentForm, ContentReader, ContentWriter, SnapshotHeader, SnapshotId,
+};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -106,12 +110,14 @@ pub(super) enum Pending {
         snapshot_id: SnapshotId,
         address: [u8; 32],
         size: u64,
+        content: ContentForm,
     },
     /// The content of a snapshot to load, with what the machine gave to open and load it.
     Load {
         snapshot_id: SnapshotId,
         address: [u8; 32],
         size: u64,
+        content: ContentForm,
         keys: Vec<ContentKey>,
         load: SnapshotLoad,
     },
@@ -261,6 +267,7 @@ impl SyncHost {
                 snapshot_id,
                 address,
                 size,
+                content,
                 keys,
                 ids,
                 compacted,
@@ -275,6 +282,7 @@ impl SyncHost {
                     snapshot_id,
                     address,
                     size,
+                    content,
                     keys,
                     load,
                 };
@@ -402,6 +410,12 @@ impl SyncHost {
                 self.state.snapshot_tried = true;
                 keep_state(db, &self.state)?;
             }
+            Action::RemovedWork {
+                device_id, work, ..
+            } => {
+                self.state.removed_work.insert(device_id, work);
+                keep_state(db, &self.state)?;
+            }
             Action::SealingHeld { held, .. } => {
                 self.state.sealing_held = held;
                 keep_state(db, &self.state)?;
@@ -483,7 +497,9 @@ impl SyncHost {
     }
 
     /// Makes a snapshot's content (`spec/sync.md` section 8.4, "Content"): the core's log at
-    /// `frontier`, encrypted as a stream under `key`, uploaded as a blob.
+    /// `frontier`, encrypted as a stream under `key`, uploaded as a blob. One larger than this
+    /// device would take, by either size its header gives, is not uploaded: devices with the same
+    /// option could not start from it, and the relay deletes the batches it covers.
     fn make_snapshot(
         &mut self,
         db: &Database,
@@ -492,30 +508,75 @@ impl SyncHost {
         frontier: &BTreeMap<DeviceId, u64>,
         key: &ContentKey,
     ) -> Option<Event<'static>> {
-        let not_made = Event::SnapshotNotMade {
+        let not_made = |too_large| Event::SnapshotNotMade {
             sync_id,
             snapshot_id,
+            too_large,
         };
-        // The plaintext is wiped from memory once encrypted, and each buffer it outgrows too.
-        let mut content = Wiping(Zeroizing::new(Vec::new()));
-        if db.export_snapshot(frontier, &mut content).is_err() {
-            return Some(not_made);
-        }
-        let Ok(stream) = encrypt_stream(&key.0, &content.0, self.padding_minimum, &OsRandom) else {
-            return Some(not_made);
+        let largest = self.options.max_snapshot_bytes;
+        let (plaintext, content) = match self.snapshot_content(db, frontier, largest) {
+            Ok(Some(made)) => made,
+            Ok(None) => return Some(not_made(true)),
+            Err(_) => return Some(not_made(false)),
         };
-        let address: [u8; 32] = Sha256::digest(&stream).into();
+        let Ok(stream) = encrypt_stream(&key.0, &plaintext.0, self.padding_minimum, &OsRandom)
+        else {
+            return Some(not_made(false));
+        };
         let size = stream.len() as u64;
+        if size > largest {
+            return Some(not_made(true));
+        }
+        let address: [u8; 32] = Sha256::digest(&stream).into();
         let pending = Pending::Made {
             snapshot_id,
             address,
             size,
+            content,
         };
         let blob = Blob::Put {
             bytes: stream,
             snapshot: true,
         };
-        (!self.request_blob(sync_id, address, blob, pending)).then_some(not_made)
+        (!self.request_blob(sync_id, address, blob, pending)).then_some(not_made(false))
+    }
+
+    /// The core's log at `frontier` as the stream holds it, compressed when that makes the
+    /// stream smaller, and its form. It is wiped from memory when dropped, and each buffer it
+    /// outgrows too. `None` when it, or its stream, is larger than `largest`: the log is read no
+    /// further than that.
+    fn snapshot_content(
+        &self,
+        db: &Database,
+        frontier: &BTreeMap<DeviceId, u64>,
+        largest: u64,
+    ) -> Result<Option<(Wiping, ContentForm)>> {
+        if self.options.compress_before_encryption {
+            let writer = ContentWriter::new(Wiping::default());
+            let Some(writer) = export_up_to(db, frontier, writer, largest)? else {
+                return Ok(None);
+            };
+            let (stored, form) = writer
+                .finish()
+                .map_err(|_| storage("a snapshot's content is not written"))?;
+            // What the stream pads: the content after its length.
+            let padded = |length: u64| padded_length(8 + length, self.padding_minimum);
+            if padded(stored.0.len() as u64) < padded(form.size) {
+                return Ok(Some((stored, form)));
+            }
+            if padded(form.size).is_none_or(|stream| stream > largest) {
+                return Ok(None);
+            }
+        }
+        // Read again when compressing gained nothing, so that both forms are never in memory.
+        let Some(plain) = export_up_to(db, frontier, Wiping::default(), largest)? else {
+            return Ok(None);
+        };
+        let form = ContentForm {
+            compression: Compression::PLAIN,
+            size: plain.0.len() as u64,
+        };
+        Ok(Some((plain, form)))
     }
 
     /// Hands a blob request to the transport; `false` when there is no session to carry it.
@@ -561,28 +622,40 @@ impl SyncHost {
                 snapshot_id,
                 address,
                 size,
+                content,
             } => match answer {
                 BlobAnswer::Done => Event::SnapshotMade {
                     sync_id,
                     snapshot_id,
                     address,
                     size,
+                    content,
                 },
                 _ => Event::SnapshotNotMade {
                     sync_id,
                     snapshot_id,
+                    too_large: false,
                 },
             },
             Pending::Load {
                 snapshot_id,
                 address,
                 size,
+                content,
                 keys,
                 load,
             } => match answer {
-                BlobAnswer::Bytes(bytes) => {
-                    self.load_snapshot(db, sync_id, snapshot_id, bytes, address, size, &keys, load)?
-                }
+                BlobAnswer::Bytes(bytes) => self.load_snapshot(
+                    db,
+                    sync_id,
+                    snapshot_id,
+                    bytes,
+                    address,
+                    size,
+                    content,
+                    &keys,
+                    load,
+                )?,
                 BlobAnswer::BrokenOff => not_loaded(sync_id, snapshot_id, NotLoaded::BrokenOff),
                 _ => not_loaded(sync_id, snapshot_id, NotLoaded::Unreached),
             },
@@ -605,6 +678,7 @@ impl SyncHost {
         bytes: Vec<u8>,
         address: [u8; 32],
         size: u64,
+        form: ContentForm,
         keys: &[ContentKey],
         mut load: SnapshotLoad,
     ) -> Result<Event<'static>> {
@@ -613,7 +687,7 @@ impl SyncHost {
             return Ok(not_loaded(NotLoaded::WrongBytes));
         }
         // No key opening it may pass: on a forked list the other key may come later.
-        let Some(content) = keys
+        let Some(stream) = keys
             .iter()
             .find_map(|key| decrypt_stream(&key.0, &bytes).ok().map(Zeroizing::new))
         else {
@@ -621,11 +695,14 @@ impl SyncHost {
         };
         // A snapshot may be 1 GiB: its two forms are in memory together no longer than needed.
         drop(bytes);
+        let Ok(mut content) = ContentReader::new(form, &stream) else {
+            return Ok(not_loaded(NotLoaded::Refused));
+        };
         load.restart |= !db.version_vector()?.is_empty() || db.quarantine_counts()?.0 > 0;
         let mut state = self.state.clone();
         state.started_broken = false;
         let mut frontier = BTreeMap::new();
-        let loaded = db.load_snapshot_keeping(&mut content.as_slice(), &load, |given| {
+        let loaded = db.load_snapshot_keeping(&mut content, &load, |given| {
             frontier.clone_from(&given);
             state.started_from = Some((snapshot_id, given));
             state.encode()
@@ -646,6 +723,8 @@ impl SyncHost {
                     restarted: load.restart,
                 })
             }
+            // The core cannot tell a stream that does not decompress from storage that fails.
+            Err(_) if content.is_damaged() => Ok(not_loaded(NotLoaded::Refused)),
             // The device's own storage failing may pass; any other refusal is the content's.
             Err(e) if matches!(e.kind(), ErrorKind::Storage | ErrorKind::StorageFull) => {
                 Ok(not_loaded(NotLoaded::Storage))
@@ -696,6 +775,7 @@ impl SyncHost {
         let (quarantined, schema_mismatch, refused) = db.quarantine_counts()?;
         Ok(Event::CoreState {
             sync_id,
+            version_vector: db.version_vector()?,
             schema: u64::from(db.schema_version()),
             quarantined,
             schema_mismatch,
@@ -714,11 +794,55 @@ fn not_loaded(sync_id: SyncId, snapshot_id: SnapshotId, reason: NotLoaded) -> Ev
     }
 }
 
+/// Writes the core's log at `frontier` to `out` and gives it back, or `None` as soon as the log
+/// is longer than `largest` bytes.
+fn export_up_to<W: Write>(
+    db: &Database,
+    frontier: &BTreeMap<DeviceId, u64>,
+    out: W,
+    largest: u64,
+) -> Result<Option<W>> {
+    let mut out = UpTo {
+        out,
+        left: largest,
+        is_over: false,
+    };
+    match db.export_snapshot(frontier, &mut out) {
+        Err(_) if out.is_over => Ok(None),
+        Err(error) => Err(error),
+        Ok(_) => Ok(Some(out.out)),
+    }
+}
+
+/// Writes to `out`, and fails at the first write that would pass `left` bytes.
+struct UpTo<W> {
+    out: W,
+    left: u64,
+    is_over: bool,
+}
+
+impl<W: Write> Write for UpTo<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.left {
+            self.is_over = true;
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        let written = self.out.write(bytes)?;
+        self.left -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
 /// A buffer for plaintext that leaves no copy behind as it grows: each buffer it outgrows is
 /// wiped as it is let go, and the last when the buffer is dropped.
+#[derive(Default)]
 struct Wiping(Zeroizing<Vec<u8>>);
 
-impl std::io::Write for Wiping {
+impl Write for Wiping {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let needed = self.0.len().saturating_add(bytes.len());
         if needed > self.0.capacity() {

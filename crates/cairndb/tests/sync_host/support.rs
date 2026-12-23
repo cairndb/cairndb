@@ -4,6 +4,8 @@
 use super::crash;
 use super::*;
 
+use cairndb_sync::batch::Header;
+
 pub(crate) const ORIGIN: &str = "https://relay.example.org";
 pub(crate) const KEYS: [&str; 5] = ["k1", "k2", "k3", "k4", "k5"];
 
@@ -148,6 +150,16 @@ impl Transport for Pipe {
 pub(crate) struct Store {
     pub(crate) inner: MemoryStore,
     pub(crate) pruned: Pruned,
+    pub(crate) changed: Rc<RefCell<Changed>>,
+}
+
+/// What the relay serves in place of what it stored.
+#[derive(Default)]
+pub(crate) struct Changed {
+    /// The header of the current snapshot.
+    pub(crate) snapshot: Option<Vec<u8>>,
+    /// Batches, by device id and number.
+    pub(crate) batches: BTreeMap<(DeviceId, u64), Vec<u8>>,
 }
 
 /// The highest batch number deleted per device id, once the test deletes some.
@@ -183,6 +195,30 @@ impl RelayStore for Store {
         }
     }
 
+    fn snapshot(&self, sync_id: &SyncId) -> Result<Option<Vec<u8>>, Infallible> {
+        match &self.changed.borrow().snapshot {
+            Some(header) => Ok(Some(header.clone())),
+            None => self.inner.snapshot(sync_id),
+        }
+    }
+
+    fn batches_from(
+        &self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        from: u64,
+        most: (usize, usize),
+    ) -> Result<Vec<Vec<u8>>, Infallible> {
+        let mut batches = self.inner.batches_from(sync_id, device_id, from, most)?;
+        for batch in &mut batches {
+            let number = Header::read(batch).unwrap().number;
+            if let Some(changed) = self.changed.borrow().batches.get(&(*device_id, number)) {
+                batch.clone_from(changed);
+            }
+        }
+        Ok(batches)
+    }
+
     pass! {
         fn database(&self, sync_id: &SyncId) -> Option<DatabaseRecord>;
         fn databases_of(&self, identity: &Fingerprint) -> Vec<SyncId>;
@@ -193,12 +229,10 @@ impl RelayStore for Store {
         fn grant_count_in_epoch(&self, sync_id: &SyncId, recipient: &Fingerprint, epoch: u32) -> u64;
         fn grant(&self, sync_id: &SyncId, hash: &Hash) -> Option<Vec<u8>>;
         fn batch(&self, sync_id: &SyncId, device_id: &DeviceId, number: u64) -> Option<Vec<u8>>;
-        fn batches_from(&self, sync_id: &SyncId, device_id: &DeviceId, from: u64, most: (usize, usize)) -> Vec<Vec<u8>>;
         fn batch_heads(&self, sync_id: &SyncId) -> BTreeMap<DeviceId, u64>;
         fn used(&self, sync_id: &SyncId) -> u64;
         fn reports(&self, sync_id: &SyncId) -> Reports;
         fn report_count(&self, sync_id: &SyncId) -> u64;
-        fn snapshot(&self, sync_id: &SyncId) -> Option<Vec<u8>>;
         fn snapshots(&self, sync_id: &SyncId) -> Vec<StoredSnapshot>;
         fn blob(&self, sync_id: &SyncId, address: &Hash) -> Option<BlobInfo>;
         fn read_blob(&self, sync_id: &SyncId, address: &Hash, start: u64, length: usize) -> Vec<u8>;
@@ -336,6 +370,8 @@ pub(crate) struct Device {
     pub(crate) record: PathBuf,
     /// Its app's list of schema versions, from the next time it opens its file.
     pub(crate) schemas: Vec<Schema>,
+    /// The most memory its host took for one message from the relay.
+    pub(crate) peak: usize,
 }
 
 impl Device {
@@ -345,6 +381,7 @@ impl Device {
         let schemas = vec![schema()];
         let db = open(&dir, &record, zeros, &schemas);
         Self {
+            peak: 0,
             schemas,
             zeros,
             record,

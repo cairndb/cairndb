@@ -12,14 +12,15 @@ use sha2::{Digest, Sha256};
 
 use cairndb_crypto::{Key, PrivateKeys, Seeds, make_grant};
 
-use super::{DatabaseSync, EpochKeys, Session, Stored, SyncState};
+use super::{DatabaseSync, EpochKeys, Session, Stored, SyncState, WaitingBatch};
 use crate::batch::Link;
 use crate::batch::{OwnChain, test_transaction};
 use crate::device_list::{DeviceId, Entry, Hash, Kind, LastBatch};
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, NewKeysReason};
 use crate::protocol::message::{Body, DatabaseHeads, Outcome, Value};
-use crate::protocol::options::SyncOptions;
+use crate::protocol::options::{MIN_CATCH_UP_MEMORY, SyncOptions};
+use crate::protocol::state::RemovedWork;
 use crate::protocol::status::{Notice, State};
 use crate::testing::{A_ID, SYNC_ID, World};
 
@@ -152,6 +153,7 @@ fn sealed(
         .sign_next(
             SYNC_ID,
             vec![test_transaction(id, 1, count)],
+            SyncOptions::default().packing(),
             keys,
             &world.random,
         )
@@ -731,6 +733,7 @@ fn bytes_another_holder_signed_under_an_own_number_lead_to_new_keys() {
         .sign_next(
             SYNC_ID,
             vec![test_transaction(b_id, 1, 2)],
+            SyncOptions::default().packing(),
             a.login_keys(),
             &world.random,
         )
@@ -869,6 +872,7 @@ fn a_dropped_own_batch_takes_the_chain_back_to_its_last_write() {
         .sign_next(
             SYNC_ID,
             vec![test_transaction(id, 3, 1)],
+            SyncOptions::default().packing(),
             &a.device,
             &world.random,
         )
@@ -1737,6 +1741,7 @@ fn conflict_bytes_wait_for_their_epochs_grant() {
         .sign_next(
             SYNC_ID,
             vec![test_transaction(b_id, 1, 2)],
+            SyncOptions::default().packing(),
             a.login_keys(),
             &world.random,
         )
@@ -2533,6 +2538,33 @@ fn a_second_batch_after_a_restart_is_an_equivocation() {
     );
 }
 
+/// `a` lacks 20 void keys: two reports, a minute apart, name them all; more follow, only one
+/// each report interval.
+fn each_is_asked_for_in_turn(a: &mut DatabaseSync, world: &World) {
+    let first = a.missing_keys();
+    a.reports.core_known = true;
+    let mut named = BTreeSet::new();
+    let mut made = Vec::new();
+    let interval = a.options.report_interval;
+    for now in (0..5 * interval).step_by(1_000) {
+        let before = a.reports.sequence;
+        a.make_reports_and_grants(now, &world.random, &mut Vec::new())
+            .unwrap();
+        if a.reports.sequence != before {
+            made.push(now);
+            named.extend(a.reports.own.as_ref().unwrap().missing.clone());
+            a.take_report();
+            a.report_stored(&mut Vec::new());
+            if made.len() == 1 {
+                assert_eq!(named.iter().copied().collect::<Vec<_>>(), first);
+            }
+        }
+    }
+    assert_eq!(named.len(), 20, "{made:?}");
+    assert!(made[1] - made[0] <= 60_000, "{made:?}");
+    assert!((4..=6).contains(&made.len()), "{made:?}");
+}
+
 /// C, which A removed, signs 20 epochs on the entries from before, all void (6.5): their keys
 /// are asked for, reported and kept only once a batch waits to be opened with one, at most 16 a
 /// report, and never seal anything. B, which did not know of the removal, sealed under one.
@@ -2587,6 +2619,8 @@ fn many_void_epochs_of_a_removed_device_cost_the_others_nothing() {
     a.on_batches(vec![batch], false, 0, &mut Vec::new());
     assert_eq!(a.status(State::Syncing).state, State::Waiting);
     assert_eq!(a.missing_keys().len(), 16);
+    assert_eq!(a.all_missing_keys().len(), 20);
+    each_is_asked_for_in_turn(&mut a, &world);
     let have = (0..5)
         .find_map(|_| match next(&mut a) {
             Body::FetchGrants { have, .. } => Some(have),
@@ -2615,4 +2649,476 @@ fn many_void_epochs_of_a_removed_device_cost_the_others_nothing() {
         1,
         "a void key seals nothing"
     );
+}
+
+/// A few kilobytes of batches can decompress to far more. A device opens no more of a reply, or
+/// of the batches that waited, once what it holds passed `catchUpMemory`, and fetches the rest
+/// again as the core takes in what it holds (7.6).
+#[test]
+fn batches_that_decompress_to_much_are_opened_a_few_at_a_time() {
+    const COUNT: u64 = 12;
+    const SIZE: usize = 2 << 20;
+    let (world, a, mut b) = two();
+    b.options.catch_up_memory = MIN_CATCH_UP_MEMORY;
+    let key = a.keys.batch_key(&World::epoch_key(1), 1);
+    let mut chain = OwnChain::new(A_ID);
+    let batches: Vec<Vec<u8>> = (1..=COUNT)
+        .map(|number| {
+            let mut transaction = test_transaction(A_ID, number, 1);
+            transaction.resize(SIZE, 0);
+            let packing = SyncOptions::default().packing();
+            let (batch, next) = chain
+                .sign_next(
+                    SYNC_ID,
+                    vec![transaction],
+                    packing,
+                    &a.device,
+                    &world.random,
+                )
+                .unwrap();
+            chain = next;
+            batch.seal(1, &key, 4_096, &world.random).unwrap()
+        })
+        .collect();
+    let sealed: usize = batches.iter().map(Vec::len).sum();
+    assert!(sealed < 200_000, "{sealed} bytes for {COUNT} times 2 MiB");
+    let handed = |out: &[Action]| -> usize {
+        out.iter()
+            .filter_map(|action| match action {
+                Action::Apply { transactions, .. } => {
+                    Some(transactions.iter().map(Vec::len).sum::<usize>())
+                }
+                _ => None,
+            })
+            .sum()
+    };
+
+    let mut exchanges = 0;
+    while b.processed.get(&A_ID) != Some(&COUNT) {
+        exchanges += 1;
+        assert!(exchanges < 10, "each reply gets on");
+        let fetched = usize::try_from(b.fetched.get(&A_ID).copied().unwrap_or(0)).unwrap();
+        let mut out = Vec::new();
+        b.on_batches(batches[fetched..].to_vec(), false, 0, &mut out);
+        assert!(
+            handed(&out) <= MIN_CATCH_UP_MEMORY + SIZE,
+            "{}",
+            handed(&out)
+        );
+        assert!(b.memory_used() <= MIN_CATCH_UP_MEMORY);
+        let fetched = b.fetched[&A_ID];
+        assert!(fetched == COUNT || b.batches_due, "the rest is asked for");
+        b.applied(BTreeMap::from([(A_ID, fetched)]), &[], &mut Vec::new());
+    }
+
+    // The same batches, waiting for a key that then comes.
+    let (_, _, mut c) = two();
+    c.options.catch_up_memory = MIN_CATCH_UP_MEMORY;
+    for (object, number) in batches.iter().zip(1..) {
+        c.waiting.push(WaitingBatch {
+            object: object.clone(),
+            device_id: A_ID,
+            number,
+            key_of: Some(1),
+            since: 0,
+        });
+    }
+    c.fetched.insert(A_ID, COUNT);
+    let mut out = Vec::new();
+    c.retry_waiting(&mut out);
+    assert!(handed(&out) <= MIN_CATCH_UP_MEMORY + SIZE);
+    assert!(handed(&out) >= SIZE);
+    assert!(c.waiting.is_empty() && c.batches_due);
+    assert!(c.fetched[&A_ID] < COUNT, "the rest is fetched again");
+}
+
+/// A device far behind, whose batches decompress to far more than `catchUpMemory`, catches up,
+/// and asks for no more at once than it can take in once it saw how much they decompress to:
+/// few batches come twice (7.6).
+#[test]
+fn a_device_far_behind_catches_up_without_fetching_much_again() {
+    const COUNT: usize = 60;
+    const SIZE: usize = 1 << 20;
+    let (world, a, mut b) = two();
+    b.options.catch_up_memory = MIN_CATCH_UP_MEMORY;
+    let key = a.keys.batch_key(&World::epoch_key(1), 1);
+    let mut chain = OwnChain::new(A_ID);
+    let batches: Vec<Vec<u8>> = (1..=COUNT as u64)
+        .map(|number| {
+            let mut transaction = test_transaction(A_ID, number, 1);
+            transaction.resize(SIZE, 0);
+            let packing = SyncOptions::default().packing();
+            let (batch, next) = chain
+                .sign_next(
+                    SYNC_ID,
+                    vec![transaction],
+                    packing,
+                    &a.device,
+                    &world.random,
+                )
+                .unwrap();
+            chain = next;
+            batch.seal(1, &key, 4_096, &world.random).unwrap()
+        })
+        .collect();
+
+    let mut sent = [0; COUNT];
+    let mut replies = 0;
+    while b.processed.get(&A_ID) != Some(&(COUNT as u64)) {
+        replies += 1;
+        assert!(replies < COUNT, "each reply gets on");
+        let Some((
+            Body::FetchBatches {
+                since, max_bytes, ..
+            },
+            _,
+        )) = b.fetch_batches()
+        else {
+            panic!("the rest is asked for");
+        };
+        // As the relay answers: at least one batch, and until the next would pass `maxBytes`.
+        let from = usize::try_from(since.get(&A_ID).copied().unwrap_or(0)).unwrap();
+        let mut size = 0;
+        let mut to = from;
+        while to < COUNT && (to == from || size + batches[to].len() as u64 <= max_bytes) {
+            size += batches[to].len() as u64;
+            sent[to] += 1;
+            to += 1;
+        }
+        b.on_batches(batches[from..to].to_vec(), to < COUNT, 0, &mut Vec::new());
+        let fetched = b.fetched[&A_ID];
+        b.applied(BTreeMap::from([(A_ID, fetched)]), &[], &mut Vec::new());
+    }
+    let most = sent.iter().max().unwrap();
+    let all: usize = sent.iter().sum();
+    println!("{all} batches sent for {COUNT}, at most {most} times each, in {replies} replies");
+    // The first reply shows how much they decompress to: what it held too much comes again.
+    assert!(*most <= 2, "a batch was sent {most} times");
+}
+
+/// `count` batches of the removed device C, the first of them numbered 1, each of one
+/// transaction of `size` bytes that compress to little.
+fn work_of_c(world: &World, a: &DatabaseSync, count: u64, size: usize) -> Vec<Vec<u8>> {
+    work_of(world, a, 'C', count, size)
+}
+
+/// As [`work_of_c`], of the device `name`.
+fn work_of(world: &World, a: &DatabaseSync, name: char, count: u64, size: usize) -> Vec<Vec<u8>> {
+    let id = world.id(name);
+    let key = a.keys.batch_key(&World::epoch_key(1), 1);
+    let mut chain = OwnChain::new(id);
+    (1..=count)
+        .map(|number| {
+            let mut transaction = test_transaction(id, number, 1);
+            transaction.resize(size, 0);
+            let packing = SyncOptions::default().packing();
+            let device = world.device(name);
+            let (batch, next) = chain
+                .sign_next(SYNC_ID, vec![transaction], packing, device, &world.random)
+                .unwrap();
+            chain = next;
+            batch.seal(1, &key, 4_096, &world.random).unwrap()
+        })
+        .collect()
+}
+
+/// The bytes of transactions that `out` gives to the core's quarantine.
+fn quarantined(out: &[Action]) -> usize {
+    out.iter()
+        .filter_map(|action| match action {
+            Action::Quarantine { transactions, .. } => {
+                Some(transactions.iter().map(Vec::len).sum::<usize>())
+            }
+            _ => None,
+        })
+        .sum()
+}
+
+/// What a removed device sent above its cut-off, or what waits below it for the batch after,
+/// goes to the core's quarantine at once: it counts for `catchUpMemory` too, in a reply and
+/// among the batches that waited (7.6).
+#[test]
+fn quarantined_batches_are_opened_a_few_at_a_time() {
+    const COUNT: u64 = 12;
+    const SIZE: usize = 2 << 20;
+    const MOST: usize = MIN_CATCH_UP_MEMORY + SIZE;
+    let (world, mut a, _) = two();
+    a.options.catch_up_memory = MIN_CATCH_UP_MEMORY;
+    let c_id = world.id('C');
+    let batches = work_of_c(&world, &a, COUNT, SIZE);
+    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+        .unwrap();
+    a.take_queued();
+
+    let mut out = Vec::new();
+    a.on_batches(batches.clone(), false, 0, &mut out);
+    assert!((SIZE..=MOST).contains(&quarantined(&out)));
+    assert!(a.batches_due, "the rest is asked for");
+
+    // The same batches, waiting for a key that then comes.
+    a.held.clear();
+    a.removed_work.clear();
+    a.batches_due = false;
+    for (object, number) in batches.iter().zip(1..) {
+        a.waiting.push(WaitingBatch {
+            object: object.clone(),
+            device_id: c_id,
+            number,
+            key_of: Some(1),
+            since: 0,
+        });
+    }
+    a.fetched.insert(c_id, COUNT);
+    let mut out = Vec::new();
+    a.retry_waiting(&mut out);
+    assert!((SIZE..=MOST).contains(&quarantined(&out)));
+    assert!(a.waiting.is_empty() && a.batches_due);
+}
+
+/// Of what a removed device sent above its cut-off, a device sets aside a fixed amount, also
+/// over restarts; the batches beyond are not asked for. Once a reset brings the device back,
+/// they are, and the app does not read `upToDate` before they came (6.6).
+#[test]
+fn work_of_a_removed_device_beyond_the_amount_is_left_out_until_it_is_back() {
+    const COUNT: u64 = 12;
+    const SIZE: usize = 2 << 20;
+    let (mut world, mut a, _) = two();
+    let c_id = world.id('C');
+    let batches = work_of_c(&world, &a, COUNT, SIZE);
+    a.session = Session::Open;
+    a.list_fetched = true;
+    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+        .unwrap();
+    a.take_queued();
+    let heads = |a: &DatabaseSync| DatabaseHeads {
+        sync_id: SYNC_ID,
+        entry_heads: a.list.state().heads().iter().copied().collect(),
+        batch_heads: BTreeMap::from([(c_id, COUNT)]),
+        reports: 0,
+        snapshot: None,
+    };
+    let mut out = Vec::new();
+    a.on_heads(heads(&a), true);
+    a.on_batches(batches.clone(), false, 0, &mut out);
+    let kept = quarantined(&out);
+    let most = usize::try_from(super::removed_work::MAX_REMOVED_WORK).unwrap();
+    assert!((most..most + SIZE).contains(&kept), "{kept}");
+    let held = u64::try_from(kept / SIZE).unwrap();
+    assert_eq!(a.fetched[&c_id], held);
+    assert_eq!(a.status(State::UpToDate).pending_down, 0);
+
+    // The rest is not asked for again, nor taken when the relay sends it unasked.
+    a.batches_due = false;
+    a.on_heads(heads(&a), true);
+    assert!(!a.batches_due);
+    let Some((Body::FetchBatches { since, .. }, _)) = a.fetch_batches() else {
+        panic!("a request");
+    };
+    assert_eq!(since[&c_id], COUNT);
+    let rest = &batches[usize::try_from(held).unwrap()..];
+    let mut out = Vec::new();
+    a.on_batches(rest.to_vec(), false, 0, &mut out);
+    assert_eq!(quarantined(&out), 0);
+    assert_eq!(a.fetched[&c_id], held);
+
+    // C is back: the rest is asked for, and taken in with what was set aside.
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let identity = std::mem::replace(&mut world.identity, spare);
+    let keep = [a.fingerprint, world.fingerprint('C')];
+    reset_now(&mut a, identity, &keep, &world.random);
+    assert!(!a.is_above_cutoff(c_id, COUNT));
+    assert!(a.batches_due);
+    assert_eq!(a.status(State::UpToDate).pending_down, COUNT - held);
+    let Some((Body::FetchBatches { since, .. }, _)) = a.fetch_batches() else {
+        panic!("a request");
+    };
+    assert_eq!(since[&c_id], held);
+    a.on_batches(rest.to_vec(), false, 0, &mut Vec::new());
+    assert_eq!(a.fetched[&c_id], COUNT);
+}
+
+/// The heads of a relay that holds A's list and `count` batches of each of `ids`.
+fn heads_of(a: &DatabaseSync, ids: &[DeviceId], count: u64) -> DatabaseHeads {
+    DatabaseHeads {
+        sync_id: SYNC_ID,
+        entry_heads: a.list.state().heads().iter().copied().collect(),
+        batch_heads: ids.iter().map(|&id| (id, count)).collect(),
+        reports: 0,
+        snapshot: None,
+    }
+}
+
+/// The batch number after which `a` asks for the batches of `id`.
+fn asked_after(a: &mut DatabaseSync, id: DeviceId) -> u64 {
+    let Some((Body::FetchBatches { since, .. }, _)) = a.fetch_batches() else {
+        panic!("a request");
+    };
+    since.get(&id).copied().unwrap_or(0)
+}
+
+const NOTHING_HELD: LastBatch = LastBatch {
+    number: 0,
+    hash: None,
+};
+
+/// A removed device can add any number of devices on old parents, and remove them again.
+/// Nothing is set aside of a device that no add that stands adds; its batches are fetched once
+/// an entry makes the add stand (6.6).
+#[test]
+fn work_of_a_device_that_a_removed_device_adds_is_left_out_until_the_add_stands() {
+    let world = World::with_devices(4);
+    let create = world.create();
+    let add_b = world.add('A', 'B', 2, &create);
+    let add_c = world.add('A', 'C', 3, &add_b);
+    let remove_c = world.remove('A', 'C', NOTHING_HELD, 2, 4, &add_c);
+    let add_d = world.add('C', 'D', 4, &add_c);
+    let remove_d = world.remove('C', 'D', NOTHING_HELD, 2, 5, &add_d);
+    let vouch = world.remove('B', 'C', NOTHING_HELD, 2, 5, &add_d);
+    let (world, mut a, _) = syncs(world, &[&create, &add_b, &add_c, &remove_c]);
+    a.session = Session::Open;
+    a.list_fetched = true;
+    let d_id = world.id('D');
+    let batches = work_of(&world, &a, 'D', 2, 1_000);
+
+    for entry in [&add_d, &remove_d] {
+        a.on_entries(&[entry.encode()], false, 0, &mut Vec::new());
+        assert!(a.list.state().removed().contains(&world.fingerprint('D')));
+        a.batches_due = false;
+        a.on_heads(heads_of(&a, &[d_id], 2), true);
+        assert!(!a.batches_due);
+        assert_eq!(asked_after(&mut a, d_id), 2);
+        let mut out = Vec::new();
+        a.on_batches(batches.clone(), false, 0, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(a.status(State::UpToDate).pending_down, 0);
+    }
+
+    // B saw C add D when it removed C: D's add stands, and only C's removal of D sets D's work
+    // aside.
+    a.on_entries(&[vouch.encode()], false, 0, &mut Vec::new());
+    assert!(a.batches_due);
+    assert_eq!(asked_after(&mut a, d_id), 0);
+    let mut out = Vec::new();
+    a.on_batches(batches, false, 0, &mut out);
+    assert_eq!(quarantined(&out), 2_000);
+}
+
+/// Two devices that removed each other have a cut-off at no batch, as one that a removed device
+/// adds has: but their adds stand, and their work is set aside, for a reset to bring back.
+#[test]
+fn work_of_devices_that_removed_each_other_is_set_aside() {
+    let world = World::new();
+    let create = world.create();
+    let add_b = world.add('A', 'B', 2, &create);
+    let add_c = world.add('A', 'C', 3, &add_b);
+    let last = LastBatch {
+        number: 1,
+        hash: Some([7; 32]),
+    };
+    let remove_b = world.remove('C', 'B', last, 2, 4, &add_c);
+    let remove_c = world.remove('B', 'C', last, 2, 4, &add_c);
+    let (world, mut a, _) = syncs(world, &[&create, &add_b, &add_c, &remove_b, &remove_c]);
+    assert_eq!(a.list.state().cutoffs()[&world.id('C')].number, 0);
+    let batches = work_of_c(&world, &a, 2, 1_000);
+    let mut out = Vec::new();
+    a.on_batches(batches, false, 0, &mut out);
+    assert_eq!(quarantined(&out), 2_000);
+}
+
+/// Beside the amount for each device id there is one for all: once it is reached, the batches
+/// of every removed device are left out, until a reset brings some back (6.6).
+#[test]
+fn work_of_all_removed_devices_together_has_a_limit() {
+    const NAMES: [char; 5] = ['C', 'D', 'E', 'F', 'G'];
+    let world = World::with_devices(7);
+    let mut entries = vec![world.create()];
+    for (name, number) in ('B'..='G').zip(2..) {
+        entries.push(world.add('A', name, number, entries.last().unwrap()));
+    }
+    let (mut world, mut a, _) = syncs(world, &entries.iter().collect::<Vec<_>>());
+    a.session = Session::Open;
+    a.list_fetched = true;
+    let removed = NAMES.map(|name| world.fingerprint(name));
+    a.remove_devices(&removed, &world.random, &mut Vec::new())
+        .unwrap();
+    a.take_queued();
+    let ids = NAMES.map(|name| world.id(name));
+    let g_id = ids[4];
+    let batches = work_of(&world, &a, 'G', 2, 1_000);
+    let each = super::removed_work::MAX_REMOVED_WORK;
+    assert_eq!(super::removed_work::MAX_REMOVED_WORK_OF_ALL, 4 * each);
+    let full = |cutoff| RemovedWork {
+        cutoff,
+        bytes: each,
+    };
+
+    // Work above a cut-off that is no more does not count.
+    a.removed_work = ids[1..4].iter().map(|&id| (id, full(0))).collect();
+    a.removed_work.insert(world.id('B'), full(0));
+    let mut out = Vec::new();
+    a.on_batches(batches[..1].to_vec(), false, 0, &mut out);
+    assert_eq!(quarantined(&out), 1_000);
+
+    // Work above a cut-off that fell since does.
+    a.removed_work.insert(ids[0], full(1));
+    let mut out = Vec::new();
+    a.on_batches(batches[1..].to_vec(), false, 0, &mut out);
+    assert!(out.is_empty(), "{out:?}");
+    a.batches_due = false;
+    a.on_heads(heads_of(&a, &[g_id], 2), true);
+    assert!(!a.batches_due);
+    assert_eq!(asked_after(&mut a, g_id), 2);
+
+    // C is back: what it had set aside is room for the others.
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let identity = std::mem::replace(&mut world.identity, spare);
+    let keep = [a.fingerprint, removed[0]];
+    reset_now(&mut a, identity, &keep, &world.random);
+    assert!(a.batches_due);
+    assert_eq!(asked_after(&mut a, g_id), 1);
+    let mut out = Vec::new();
+    a.on_batches(batches[1..].to_vec(), false, 0, &mut out);
+    assert_eq!(quarantined(&out), 1_000);
+}
+
+/// A removed device's batch above its cut-off in a compression this version does not know is
+/// no fault to tell the app of, as one that does not open is not (6.6).
+#[test]
+fn a_removed_devices_batch_in_an_unknown_compression_is_refused_in_silence() {
+    let (world, mut a, mut b) = two();
+    let batch = work_of_c(&world, &a, 1, 100).remove(0);
+    let key = a.keys.batch_key(&World::epoch_key(1), 1);
+    let (header, sealed) = batch.split_at(crate::batch::HEADER_LENGTH);
+    let mut plaintext = cairndb_crypto::open(&key, header, sealed).unwrap();
+    // Length, suite, previous, signature; then the compression, content length and payload.
+    let at = 4 + 2 + 32 + cairndb_crypto::SIGNATURE_LENGTH;
+    let length = u32::from_be_bytes(plaintext[..4].try_into().unwrap());
+    let end = 4 + usize::try_from(length).unwrap();
+    plaintext[at] = 9;
+    let payload: [u8; 32] = Sha256::digest(&plaintext[at + 5..end]).into();
+    let fields = [
+        &plaintext[4..6],
+        &SYNC_ID,
+        &world.id('C'),
+        &1_u64.to_be_bytes(),
+        &plaintext[6..38],
+        &plaintext[at..at + 5],
+        &payload,
+    ]
+    .concat();
+    let label = cairndb_crypto::SignatureLabel::Batch;
+    let signature = world.device('C').sign(label, &fields, &world.random);
+    plaintext[38..at].copy_from_slice(&signature.unwrap());
+    let sealed = cairndb_crypto::seal(&key, header, &plaintext, &world.random).unwrap();
+    let batch = [header, &sealed].concat();
+    a.remove_devices(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+        .unwrap();
+    let told = |sync: &mut DatabaseSync| {
+        sync.on_batches(vec![batch.clone()], false, 0, &mut Vec::new());
+        assert!(sync.held.is_empty());
+        let refused = |n: &&Notice| matches!(n, Notice::BatchRefused { error, .. } if *error == "unsupportedSuite");
+        sync.notices.iter().filter(refused).count()
+    };
+    assert_eq!(told(&mut b), 1, "of a current device, the app is told");
+    assert_eq!(told(&mut a), 0);
 }

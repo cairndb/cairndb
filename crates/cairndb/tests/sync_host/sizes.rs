@@ -14,8 +14,9 @@ use cairndb_crypto::RandomSource;
 /// A sealed batch around its transactions (`spec/encryption.md` sections 9.2 and 9.3): the
 /// header and the seal.
 const HEADER_AND_SEAL: u64 = 47 + 72;
-/// The length, signature suite, previous hash, signature and count of its body.
-const SIGNATURE: u64 = 4 + 2 + 32 + 3_373 + 4;
+/// The length, signature suite, previous hash, signature, compression and content length of its
+/// body.
+const SIGNATURE: u64 = 4 + 2 + 32 + 3_373 + 1 + 4;
 
 /// A platform whose clock the world moves, with the system's random bytes.
 struct Clocked(TestPlatform, Arc<AtomicI64>);
@@ -279,7 +280,7 @@ impl Scene {
         println!("{} in all.", self.size_on_disk(A));
     }
 
-    /// Splits every batch device A holds into its parts.
+    /// Prints what the batches device A holds are made of, before compression and padding.
     fn print_batches(&mut self) {
         let db = self.world.devices[A].db();
         let batches = db.read_sync().unwrap().batches;
@@ -288,23 +289,18 @@ impl Scene {
             let bytes = entry.as_bytes();
             spans.insert(first_write(bytes), bytes.len() as u64);
         }
-        let (mut transactions, mut padding) = (0, 0);
+        let mut transactions = 0;
         for batch in &batches {
-            let of_batch: Vec<u64> = spans
+            transactions += spans
                 .range((batch.device, batch.first)..=(batch.device, batch.last))
                 .map(|(_, bytes)| 4 + bytes)
-                .collect();
-            let bytes: u64 = of_batch.iter().sum();
-            let body = SIGNATURE + bytes;
-            transactions += bytes;
-            padding += padded(body) - body;
+                .sum::<u64>();
         }
         let count = batches.len() as u64;
         println!(
-            "\nThe whole log: {} transactions in {count} batches of {} bytes: transactions \
-             {transactions}, signatures and hashes {}, header and seal {}, padding {padding}.",
+            "\nThe whole log: {} transactions of {transactions} bytes before compression, in \
+             {count} batches: signatures and hashes {}, header and seal {}.",
             spans.len(),
-            count * (HEADER_AND_SEAL + SIGNATURE) + transactions + padding,
             count * SIGNATURE,
             count * HEADER_AND_SEAL,
         );
@@ -326,13 +322,6 @@ fn print_tables(path: &Path) {
         let (name, bytes) = row.unwrap();
         println!("- `{name}`: {bytes}");
     }
-}
-
-/// The padded length of `length` bytes with the default minimum (4.4).
-fn padded(length: u64) -> u64 {
-    let e = length.ilog2();
-    let mask = (1_u64 << (e - e.ilog2() - 1)) - 1;
-    ((length + mask) & !mask).max(4_096)
 }
 
 /// The device id and first write number a transaction's canonical encoding starts with

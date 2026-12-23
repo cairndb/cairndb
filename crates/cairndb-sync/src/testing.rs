@@ -24,6 +24,91 @@ pub(crate) fn hex(value: &Value) -> Vec<u8> {
         .collect()
 }
 
+/// The transaction of the vectors with compressed content, 64 bytes, and the same after its
+/// length, 68 bytes.
+pub(crate) fn repeated_transaction() -> (Vec<u8>, Vec<u8>) {
+    let transaction: Vec<u8> = (0..64).map(|i| i * 3 + 1).collect();
+    (
+        transaction.clone(),
+        [&[0, 0, 0, 64], &transaction[..]].concat(),
+    )
+}
+
+/// The LZ4 block of `once`, 68 bytes, twice, written by hand: 68 literals, a match of 60 bytes
+/// from `offset` back, which is 68 unless a vector wants a wrong one, and the last 8 bytes as
+/// literals.
+pub(crate) fn lz4_repeated(once: &[u8], offset: u16) -> Vec<u8> {
+    [
+        &[0xff, 68 - 15][..],
+        once,
+        &offset.to_le_bytes(),
+        &[60 - 4 - 15, 8 << 4],
+        &once[60..],
+    ]
+    .concat()
+}
+
+/// The LZ4 block of `length` zeros (274 or more), written by hand: one literal, a match of
+/// offset 1, and a last sequence that is empty.
+pub(crate) fn lz4_run(length: usize) -> Vec<u8> {
+    let run = length - 1 - 19;
+    let mut block = vec![0x1f, 0, 1, 0];
+    block.resize(4 + run / 255, 255);
+    block.extend_from_slice(&[u8::try_from(run % 255).unwrap(), 0]);
+    block
+}
+
+/// Bytes as a vector writes them.
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut text, b| {
+        write!(text, "{b:02x}").expect("writing to a string");
+        text
+    })
+}
+
+/// Compares a built vector with its `file`. With `CAIRNDB_WRITE_VECTORS` set (natively), it
+/// writes the file at `path` under `spec/vectors/` instead: first the fields every vector has
+/// (`id`, `description`, `spec`, `kind`), then those of `first`, then the rest; nested objects
+/// keep serde's order.
+pub(crate) fn check_vector(built: &Value, file: &str, path: &str, first: &[&str]) {
+    #[cfg(not(target_family = "wasm"))]
+    if std::env::var_os("CAIRNDB_WRITE_VECTORS").is_some() {
+        let full = format!("{}/../../spec/vectors/{path}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::write(full, ordered(built, first)).unwrap();
+        return;
+    }
+    let _ = first;
+    let read: Value = serde_json::from_str(file).unwrap();
+    assert!(
+        read == *built,
+        "{path} is not what the code builds: run with CAIRNDB_WRITE_VECTORS to write it again"
+    );
+}
+
+/// A vector's text, its fields in the order [`check_vector`] says.
+#[cfg(not(target_family = "wasm"))]
+fn ordered(vector: &Value, first: &[&str]) -> String {
+    let object = vector.as_object().unwrap();
+    let first = [&["id", "description", "spec", "kind"], first].concat();
+    let rest = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !first.contains(key));
+    let fields: Vec<String> = first
+        .iter()
+        .copied()
+        .chain(rest)
+        .map(|key| {
+            let value = serde_json::to_string_pretty(&object[key])
+                .unwrap()
+                .replace('\n', "\n  ");
+            format!("  {}: {value}", Value::from(key))
+        })
+        .collect();
+    format!("{{\n{}\n}}\n", fields.join(",\n"))
+}
+
 /// A vector's bytes of a fixed length.
 pub(crate) fn hex_array<const N: usize>(value: &Value) -> [u8; N] {
     hex(value).try_into().expect("the length the field names")

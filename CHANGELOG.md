@@ -30,7 +30,8 @@ The first alpha: a database that lives on the device, for JavaScript and TypeScr
 
 **Known limits**
 
-- **Writes can count twice.** A device that was away so long that the relay had deleted changes it lacked starts again from a snapshot (a packed copy of the database) and makes its unsent writes again. If the device that signed that snapshot is removed later, those writes count twice, which shows in counters ([Sync](site/docs/sync.md#limits)).
+- **Writes can count twice.** A device that was away so long that the relay had deleted changes it lacked starts again from a snapshot (a packed copy of the database) and makes its unsent writes again. If the device that signed that snapshot is removed later, those writes count twice, which shows in counters ([Sync](site/docs/sync.md#limits)). The same happens to a device that was removed and that a reset kept, when it makes its writes again and the snapshot's signer then leaves or is removed.
+- **After several resets, two devices can end with different records.** One of the random tests showed this once, after five resets, and not in 60 repeats; its cause is not known. Deleting the database on one of them and pairing it again gives it a whole copy.
 - **The relay's token admission does not work from the package yet.** The relay program then runs with `open` admission, which lets anyone who reaches it create databases, or `closed`, which lets no one create new ones. To check your own sign-in instead, embed the relay in a Rust program ([Sync](site/docs/relay/access.md#add-your-own-sign-in)).
 - **In Node, the device's sync keys are kept unsealed** in the device folder, unless you give `deviceKeysKey`.
 - Removing a device does not take back what it already read, and there is no forward secrecy: whoever gets a key of the database can read what was sealed under it before.
@@ -69,6 +70,7 @@ The first alpha: a database that lives on the device, for JavaScript and TypeScr
 - Sync between the devices of one person through a relay. Changes are encrypted and signed on the device; the relay cannot read them, but sees metadata such as the number of devices, sizes and times.
 - Pairing a new device with a scanned or a typed code, removing a device, and resetting the device list with the recovery words from a device that still has the database.
 - Sync status as data for your app.
+- Changes, and the copies of the database that new devices download, are compressed before they are encrypted. The option `compressBeforeEncryption` turns it off ([when to do that](site/docs/sync/options.md#when-to-turn-compression-off)).
 
 **Attachments** (`cairndb/attachments`)
 

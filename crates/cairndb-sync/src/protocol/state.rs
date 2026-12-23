@@ -71,6 +71,19 @@ pub struct SyncState {
     /// [`Action::SnapshotTried`](super::Action::SnapshotTried). The caller clears it with
     /// [`SyncState::target`].
     pub snapshot_tried: bool,
+    /// What is set aside of each removed device id's work above its cut-off, from
+    /// [`Action::RemovedWork`](super::Action::RemovedWork).
+    pub removed_work: BTreeMap<DeviceId, RemovedWork>,
+}
+
+/// How much of a removed device id's work is set aside above its cut-off
+/// (`spec/sync.md` section 6.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemovedWork {
+    /// The number of the cut-off it is above.
+    pub cutoff: u64,
+    /// Its transactions' bytes, and 100 more for each.
+    pub bytes: u64,
 }
 
 /// The keys of the parts in the encoding, in the order of [`SyncState`]'s fields.
@@ -91,6 +104,7 @@ mod key {
     pub(super) const COMPACTED: u64 = 14;
     pub(super) const STARTED_BROKEN: u64 = 15;
     pub(super) const SNAPSHOT_TRIED: u64 = 16;
+    pub(super) const REMOVED_WORK: u64 = 17;
 }
 
 impl SyncState {
@@ -173,6 +187,14 @@ impl SyncState {
             key::SNAPSHOT_TRIED,
             self.snapshot_tried.then_some(Item::Bool(true)),
         );
+        let removed_work = self.removed_work.iter().map(|(id, work)| {
+            let work = vec![Item::Unsigned(work.cutoff), Item::Unsigned(work.bytes)];
+            (bytes(id), Item::Array(work))
+        });
+        put(
+            key::REMOVED_WORK,
+            (!self.removed_work.is_empty()).then(|| Item::Map(removed_work.collect())),
+        );
         Item::Map(
             parts
                 .into_iter()
@@ -247,6 +269,22 @@ impl SyncState {
                 }
                 key::STARTED_BROKEN => state.started_broken = only_true(item)?,
                 key::SNAPSHOT_TRIED => state.snapshot_tried = only_true(item)?,
+                key::REMOVED_WORK => {
+                    let Item::Map(pairs) = item else {
+                        return Err(Error::Malformed);
+                    };
+                    if pairs.is_empty() {
+                        return Err(Error::Malformed);
+                    }
+                    for (id, work) in pairs {
+                        let [cutoff, bytes] = array_of(work)?;
+                        let work = RemovedWork {
+                            cutoff: unsigned(cutoff)?,
+                            bytes: unsigned(bytes)?,
+                        };
+                        state.removed_work.insert(fixed(id)?, work);
+                    }
+                }
                 _ => return Err(Error::Malformed),
             }
         }

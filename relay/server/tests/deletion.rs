@@ -10,9 +10,10 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use cairndb_crypto::{Key, PrivateKeys, make_grant};
 use cairndb_relay::{BlobUpload, Deleted, MemoryStore, Relay, RelayStore, Settings};
+use cairndb_sync::Compression;
 use cairndb_sync::device_list::{Body as EntryBody, Entry, EpochStart, Kind, LastBatch, device_id};
 use cairndb_sync::protocol::{Body, ErrorCode, Value};
-use cairndb_sync::snapshot::{HeaderBody, SnapshotHeader};
+use cairndb_sync::snapshot::{ContentForm, HeaderBody, SnapshotHeader};
 use common::*;
 use sha2::{Digest, Sha256};
 
@@ -109,6 +110,10 @@ impl World {
             epoch: 1,
             address: Sha256::digest(content).into(),
             size: content.len() as u64,
+            content: ContentForm {
+                compression: Compression::PLAIN,
+                size: content.len() as u64,
+            },
             signer: a,
         };
         SnapshotHeader::sign(body, &self.a, &SEEDED)
@@ -448,6 +453,82 @@ fn covered_batches_go_in_parts_each_noted_as_deleted() {
     world.wait_until(world.now + MINUTE);
     assert_eq!(world.relay.store().deleted(&SYNC_ID).unwrap()[&a_id], 4);
     assert_eq!(world.fetch(BTreeMap::from([(a_id, 4)])), Ok(vec![5]));
+}
+
+/// B's snapshot goes with B, so the relay has none, and has deleted what it covered. One that
+/// covers less is refused, or the devices that lack the rest could go on from no snapshot; a
+/// removed device's batches count up to its cut-off only, as nothing after it is taken in.
+#[test]
+fn a_snapshot_below_what_was_deleted_is_refused() {
+    let mut world = World::new();
+    let a_id = device_id(&SYNC_ID, &world.a.public_keys().fingerprint());
+    let b_id = device_id(&SYNC_ID, &world.b.public_keys().fingerprint());
+    for (from, id, count) in [(A, a_id, 3), (B, b_id, 5)] {
+        let batches = (1..=count).map(|n| batch(id, n, 1, 0)).collect();
+        let body = Body::PutBatches {
+            sync_id: SYNC_ID,
+            batches,
+        };
+        let reply = world.request(from, body);
+        assert!(matches!(reply, Body::Results { .. }), "{reply:?}");
+    }
+    let put = |world: &mut World, signer: u64, content: &[u8], a_through: u64, b_through: u64| {
+        world.upload(signer, content, true);
+        let keys = if signer == A { &world.a } else { &world.b }.clone();
+        let mut body = HeaderBody {
+            sync_id: SYNC_ID,
+            snapshot_id: [content[0]; 16],
+            previous: None,
+            heads: vec![Entry::decode(&world.add_b).unwrap().hash()],
+            frontier: BTreeMap::from([(a_id, (a_through, [0; 32]))]),
+            epoch: 1,
+            address: Sha256::digest(content).into(),
+            size: content.len() as u64,
+            content: ContentForm {
+                compression: Compression::PLAIN,
+                size: content.len() as u64,
+            },
+            signer: keys.public_keys().fingerprint(),
+        };
+        if b_through > 0 {
+            body.frontier.insert(b_id, (b_through, [0; 32]));
+        }
+        let header = SnapshotHeader::sign(body, &keys, &SEEDED).unwrap().encode();
+        let body = Body::PutSnapshot {
+            sync_id: SYNC_ID,
+            header,
+        };
+        world.request(signer, body)
+    };
+    assert_eq!(put(&mut world, B, b"\x01 by B", 2, 5), Body::Ok);
+    world.wait_until(world.now + Settings::new(ORIGIN).snapshot_grace + HOUR);
+    let deleted = world.relay.store().deleted(&SYNC_ID).unwrap();
+    assert_eq!(deleted, BTreeMap::from([(a_id, 2), (b_id, 5)]));
+
+    // A removes B, of whose batches it holds 3.
+    let keys = world.a.clone();
+    world.append(removal(&world, &keys, 3), &keys);
+    let none = |code: ErrorCode| Body::Error {
+        code: code.code(),
+        value: Value::Null,
+    };
+    let required = Err(none(ErrorCode::SnapshotRequired));
+    assert_eq!(
+        world.fetch(BTreeMap::from([(a_id, 1), (b_id, 3)])),
+        required
+    );
+    assert_eq!(
+        world.fetch(BTreeMap::from([(a_id, 2), (b_id, 2)])),
+        required
+    );
+    let held = BTreeMap::from([(a_id, 2), (b_id, 3)]);
+    assert_eq!(world.fetch(held), Ok(vec![3]), "nothing above the cut-off");
+
+    let conflict = none(ErrorCode::SnapshotConflict);
+    assert_eq!(put(&mut world, A, b"\x02 below A's", 1, 3), conflict);
+    assert_eq!(put(&mut world, A, b"\x03 below B's", 2, 2), conflict);
+    assert_eq!(put(&mut world, A, b"\x04 without B", 3, 0), conflict);
+    assert_eq!(put(&mut world, A, b"\x05 of all", 2, 3), Body::Ok);
 }
 
 impl World {

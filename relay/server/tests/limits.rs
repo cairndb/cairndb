@@ -12,12 +12,12 @@ use cairndb_crypto::{GRANT_LENGTH, GrantHeader, Key, PrivateKeys, make_grant};
 use std::net::{IpAddr, Ipv4Addr};
 
 use cairndb_relay::{BlobUpload, MemoryStore, Relay, RelayStore, Settings};
-use cairndb_sync::Error;
 use cairndb_sync::device_list::{
     Body as EntryBody, DeviceList, Entry, EpochStart, Hash, Kind, LastBatch, device_id,
 };
 use cairndb_sync::protocol::{Body, ErrorCode, MAX_GRANT_HASHES, Message, Outcome, Value};
-use cairndb_sync::snapshot::{HeaderBody, SnapshotHeader};
+use cairndb_sync::snapshot::{ContentForm, HeaderBody, SnapshotHeader};
+use cairndb_sync::{Compression, Error};
 use common::*;
 use sha2::{Digest, Sha256};
 
@@ -91,6 +91,10 @@ impl World {
             epoch: 1,
             address: Sha256::digest(content).into(),
             size: content.len() as u64,
+            content: ContentForm {
+                compression: Compression::PLAIN,
+                size: content.len() as u64,
+            },
             signer: self.a.public_keys().fingerprint(),
         };
         SnapshotHeader::sign(body, &self.a, &SEEDED)

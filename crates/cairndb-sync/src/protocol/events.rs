@@ -10,7 +10,8 @@ use crate::batch::{Link, OwnChain};
 use crate::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::pairing::{PairingError, PairingId, PairingUpdate};
-use crate::snapshot::SnapshotId;
+use crate::protocol::state::RemovedWork;
+use crate::snapshot::{ContentForm, SnapshotId};
 
 /// Something that happened, for [`Connection::handle`](super::Connection::handle).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +73,9 @@ pub enum Event<'a> {
     CoreState {
         /// The database.
         sync_id: SyncId,
+        /// The core's version vector: every write it holds, this device's own included, and none
+        /// it set aside.
+        version_vector: BTreeMap<DeviceId, u64>,
         /// The newest schema version the database holds.
         schema: u64,
         /// How many transactions it has quarantined, for any reason.
@@ -98,15 +102,22 @@ pub enum Event<'a> {
         address: [u8; 32],
         /// The blob's size in bytes.
         size: u64,
+        /// Whether the content is compressed in the blob's stream, and its size.
+        content: ContentForm,
     },
     /// The caller could not make or upload the content [`Action::MakeSnapshot`] asked for. The
     /// machine tries again later: at the next exchange when it must make one, otherwise once
-    /// as much more is stable as made it try.
+    /// as much more is stable as made it try. It waits for that too when the content was too
+    /// large.
     SnapshotNotMade {
         /// The database.
         sync_id: SyncId,
         /// The snapshot's id, as the action gave it.
         snapshot_id: SnapshotId,
+        /// Whether the content, before compression, or its blob is larger than
+        /// [`SyncOptions::max_snapshot_bytes`](super::SyncOptions::max_snapshot_bytes): nothing
+        /// was uploaded.
+        too_large: bool,
     },
     /// The caller downloaded, opened and took in the content of the snapshot
     /// [`Action::LoadSnapshot`] named, as the database's starting log (8.4, "Using one"). It
@@ -378,6 +389,17 @@ pub enum Action {
         /// The database.
         sync_id: SyncId,
     },
+    /// Work of a removed device is about to be set aside (6.6): keep how much there is of
+    /// `device_id` in [`SyncState::removed_work`](super::SyncState::removed_work), before the
+    /// [`Action::Quarantine`] that follows, so that a restart does not start the count again.
+    RemovedWork {
+        /// The database.
+        sync_id: SyncId,
+        /// The removed device's id.
+        device_id: DeviceId,
+        /// How much is set aside, with what follows.
+        work: RemovedWork,
+    },
     /// The relay stored the entry that adds this device's new keys (7.9): the old keys, kept
     /// for logging in until now, are no longer needed and may be forgotten.
     ForgetPreviousKeys {
@@ -440,7 +462,9 @@ pub enum Action {
     /// compacted log at `frontier`, in the form of `spec/storage.md` section 5.9,
     /// encrypted as an attachment's stream (`spec/encryption.md` section 10) under `key`, and
     /// uploaded as a blob (`PUT /v1/blobs/{syncId}/{address}?snapshot=1`). Then give
-    /// [`Event::SnapshotMade`] with the blob's address and size, or [`Event::SnapshotNotMade`].
+    /// [`Event::SnapshotMade`] with the blob's address and size, or [`Event::SnapshotNotMade`],
+    /// as when the content or its blob is larger than `maxSnapshotBytes`: devices with the same
+    /// option would refuse it.
     /// One is asked for at a time.
     MakeSnapshot {
         /// The database.
@@ -469,6 +493,9 @@ pub enum Action {
         address: [u8; 32],
         /// The blob's size in bytes.
         size: u64,
+        /// The content's form in the blob's stream, which this version knows: read it with
+        /// [`ContentReader`](crate::snapshot::ContentReader).
+        content: ContentForm,
         /// The keys the content may be under: one per key this device holds of the header's
         /// epoch, more than one only when a forked device list started that epoch twice
         /// (`spec/sync.md` section 6.5). Never empty.

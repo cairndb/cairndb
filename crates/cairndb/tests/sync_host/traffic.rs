@@ -1,6 +1,6 @@
-//! The bytes that go between the devices and the relay, by message, for the measurement in
-//! `sizes.rs`. They are the bytes of the messages and of the blobs' content: TLS, WebSocket
-//! frames and HTTP headers are not in them.
+//! The bytes that go between the devices and the relay, by message, for `compression.rs` and the
+//! tables of `sizes.rs`. They are the bytes of the messages and of the blobs' content: TLS,
+//! WebSocket frames and HTTP headers are not in them.
 
 use super::*;
 

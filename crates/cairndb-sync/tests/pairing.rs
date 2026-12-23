@@ -398,6 +398,7 @@ impl Net {
         self.handle(E, Event::Start);
         let held = Event::CoreState {
             sync_id: SYNC_ID,
+            version_vector: BTreeMap::new(),
             schema: 1,
             quarantined: 0,
             schema_mismatch: 0,

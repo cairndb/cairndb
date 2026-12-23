@@ -668,7 +668,7 @@ impl DatabaseSync {
         out: &mut Vec<Action>,
     ) -> Result<(), R::Error> {
         let mut opened = Vec::new();
-        for (epoch, check) in self.missing_keys() {
+        for (epoch, check) in self.all_missing_keys() {
             let key = self.list.entries().find_map(|entry| {
                 let body = entry.body();
                 let (named, grant) = body.key_check_and_grant()?;

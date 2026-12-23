@@ -13,6 +13,7 @@ use cairndb_crypto::{GrantHeader, open_grant};
 use sha2::{Digest, Sha256};
 
 use super::DatabaseSync;
+use super::removed_work::cost;
 use crate::batch::{Header, Link, Received, Waiting, open, span, span_and_saw, take_in};
 use crate::device_list::{Cutoff, DeviceId, Entry, Hash, Kind};
 use crate::error::Error;
@@ -31,13 +32,13 @@ const MAX_WAITING_PER_SLOT: usize = 2;
 /// A batch kept until a key or an entry arrives (7.6 step 3).
 #[derive(Debug)]
 pub(super) struct WaitingBatch {
-    object: Vec<u8>,
+    pub(super) object: Vec<u8>,
     pub(super) device_id: DeviceId,
-    number: u64,
+    pub(super) number: u64,
     /// The epoch whose key it waits for; `None` while it waits for an entry.
     pub(super) key_of: Option<u32>,
     /// When it was fetched.
-    since: u64,
+    pub(super) since: u64,
 }
 
 /// A batch taken in whose transactions the core has not all taken yet.
@@ -78,7 +79,10 @@ impl Pending {
 /// What became of a batch given to [`DatabaseSync::take`].
 enum Taking {
     /// Stored, or held already: the fetched vector may move past it.
-    Kept,
+    Kept {
+        /// The bytes of its transactions that go to the core's quarantine now.
+        set_aside: usize,
+    },
     /// It failed its checks: the fetched vector stays below it, so it is fetched again later.
     Refused,
     /// It waits for a key or an entry.
@@ -254,6 +258,12 @@ impl DatabaseSync {
     /// `catchUpMemory`, and all held batches at most all of it; beyond that, it and the later
     /// batches of its device id in this reply are dropped and fetched again. A batch that fails
     /// its checks stops its device id the same way, and is fetched again at the next exchange.
+    ///
+    /// A few megabytes of batches can decompress to far more. So once what is held passed
+    /// `catchUpMemory`, the rest of the reply is not opened, and is fetched again once the core
+    /// took in what is held. The first batch always is, so that each reply gets on. The next
+    /// request asks for as much as fits, if it decompresses as this reply did
+    /// ([`DatabaseSync::room`]).
     pub(crate) fn on_batches(
         &mut self,
         batches: Vec<Vec<u8>>,
@@ -264,12 +274,24 @@ impl DatabaseSync {
         // Taking them in may ask for more.
         self.batches_due = more;
         let mut dropped: BTreeSet<DeviceId> = BTreeSet::new();
+        let mut new = false;
+        let mut opened = false;
+        let mut sealed = 0;
+        let mut set_aside = 0;
+        let before = self.pending_bytes();
         for object in batches {
+            if opened && self.memory_used() + set_aside > self.options.catch_up_memory {
+                self.batches_due = true;
+                break;
+            }
             let Ok(header) = Header::read(&object) else {
                 continue;
             };
             let (device_id, number) = (header.device_id, header.number);
             if header.sync_id != self.sync_id || dropped.contains(&device_id) {
+                continue;
+            }
+            if self.is_left_out(device_id, number) {
                 continue;
             }
             if self.held.contains_key(&(device_id, number)) {
@@ -284,8 +306,15 @@ impl DatabaseSync {
                 self.advance_fetched(device_id, number);
                 continue;
             }
+            opened = true;
+            let size = object.len();
             match self.take(object, &header, out) {
-                Taking::Kept => self.advance_fetched(device_id, number),
+                Taking::Kept { set_aside: bytes } => {
+                    set_aside += bytes;
+                    sealed += size;
+                    new = true;
+                    self.advance_fetched(device_id, number);
+                }
                 Taking::Refused => {
                     self.refused.insert(device_id);
                     dropped.insert(device_id);
@@ -305,6 +334,11 @@ impl DatabaseSync {
                 }
             }
         }
+        if sealed > 0 {
+            let content = self.pending_bytes().saturating_sub(before) + set_aside;
+            self.transfers.expansion = content.div_ceil(sealed);
+        }
+        self.batches_given(new);
         self.hand_taken_in(out);
         self.drop_held_back(self.options.catch_up_memory);
     }
@@ -345,7 +379,10 @@ impl DatabaseSync {
                     link: taken.link,
                 };
                 let transactions = taken.batch.into_transactions();
+                let mut set_aside = 0;
                 if taken.quarantined {
+                    set_aside = cost(&transactions);
+                    self.count_removed_work(device_id, number, &transactions, out);
                     self.notice(Notice::Quarantined {
                         transactions: transactions.len(),
                         reason: QuarantineReason::Removed,
@@ -376,10 +413,14 @@ impl DatabaseSync {
                         .insert((device_id, number), Pending { transactions });
                     self.accept_below(device_id, number, taken.link.previous, out);
                 }
-                Taking::Kept
+                Taking::Kept { set_aside }
             }
             Ok(Received::Waiting(why)) => self.keep_waiting(object, device_id, number, &why),
-            Err(Error::Tampered) if self.is_above_cutoff(device_id, number) => Taking::Refused,
+            Err(Error::Tampered | Error::UnsupportedSuite)
+                if self.is_above_cutoff(device_id, number) =>
+            {
+                Taking::Refused
+            }
             Err(error) => {
                 self.notice(if error == Error::BrokenChain {
                     // Both are signed by the device id's keys: kept as proof (6.6).
@@ -450,14 +491,6 @@ impl DatabaseSync {
             self.grants_aside.remove(&aside);
             self.grants_seen.remove(&aside.1);
         }
-    }
-
-    /// Whether the batch is above a removed device's cut-off, where nothing counts. One that no
-    /// key opens there is, as a rule, sealed under the key of an epoch the device began itself,
-    /// which its removal made void: no fault to tell the app of.
-    fn is_above_cutoff(&self, device_id: DeviceId, number: u64) -> bool {
-        let cutoffs = self.list.state().cutoffs();
-        cutoffs.get(&device_id).is_some_and(|c| number > c.number)
     }
 
     /// Batch `number` of `device_id` was accepted and names `previous`: the held batches it
@@ -537,10 +570,13 @@ impl DatabaseSync {
         }
     }
 
-    /// Tries the waiting batches again, after an entry or a key arrived.
+    /// Tries the waiting batches again, after an entry or a key arrived. Those left once what is
+    /// held passed `catchUpMemory` are not opened, but fetched again, as in
+    /// [`DatabaseSync::on_batches`].
     pub(super) fn retry_waiting(&mut self, out: &mut Vec<Action>) {
         let waiting = std::mem::take(&mut self.waiting);
         let mut any = false;
+        let mut set_aside = 0;
         for batch in waiting {
             let Ok(header) = Header::read(&batch.object) else {
                 continue;
@@ -550,9 +586,21 @@ impl DatabaseSync {
                 self.second_batch(&batch.object, batch.device_id, batch.number, out);
                 continue;
             }
+            if self.is_left_out(batch.device_id, batch.number) {
+                self.lower_fetched(batch.device_id, batch.number);
+                continue;
+            }
+            if self.memory_used() + set_aside > self.options.catch_up_memory {
+                self.lower_fetched(batch.device_id, batch.number);
+                self.batches_due = true;
+                continue;
+            }
             let since = batch.since;
             match self.take(batch.object, &header, out) {
-                Taking::Kept => any = true,
+                Taking::Kept { set_aside: bytes } => {
+                    set_aside += bytes;
+                    any = true;
+                }
                 // Fetched again: the fetched vector moves below it.
                 Taking::Refused => self.lower_fetched(batch.device_id, batch.number),
                 Taking::Waits(mut batch) => {
@@ -931,13 +979,13 @@ impl DatabaseSync {
     /// The bytes held in memory for batches that wait: kept back for a key or an entry, or
     /// with transactions the core has not taken yet (7.6 step 3).
     pub(super) fn memory_used(&self) -> usize {
-        let pending: usize = self
-            .pending
-            .values()
-            .flat_map(|p| &p.transactions)
-            .map(|t| t.bytes.len())
-            .sum();
-        self.waiting_bytes() + pending
+        self.waiting_bytes() + self.pending_bytes()
+    }
+
+    /// The bytes of the transactions the core has not taken yet.
+    fn pending_bytes(&self) -> usize {
+        let transactions = self.pending.values().flat_map(|p| &p.transactions);
+        transactions.map(|t| t.bytes.len()).sum()
     }
 
     fn waiting_bytes(&self) -> usize {
@@ -979,10 +1027,13 @@ impl DatabaseSync {
         }
     }
 
-    /// Batch `number` of `device_id` is to be fetched again: the fetched vector goes below it.
+    /// Batch `number` of `device_id` is to be fetched again: the fetched vector goes below it,
+    /// unless it is processed. The relay may have deleted a processed batch, and refuses a
+    /// `fetchBatches` that asks for one, whatever else it asks for (8.4).
     fn lower_fetched(&mut self, device_id: DeviceId, number: u64) {
+        let processed = self.processed.get(&device_id).copied().unwrap_or(0);
         let fetched = self.fetched.entry(device_id).or_insert(0);
-        *fetched = (*fetched).min(number.saturating_sub(1));
+        *fetched = (*fetched).min(number.saturating_sub(1)).max(processed);
     }
 }
 

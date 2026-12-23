@@ -21,6 +21,7 @@
         "stability",
         "report",
         "snapshot",
+        "snapshotContent",
         "lateTransactions",
         "invalidSnapshots",
         "pairingScan",
@@ -234,7 +235,7 @@
               "required": ["name", "body", "bodyCbor", "signedMessage", "header", "snapshotKey"],
               "properties": {
                 "name": { "type": "string" },
-                "body": { "type": "array", "minItems": 9, "maxItems": 9 },
+                "body": { "type": "array", "minItems": 11, "maxItems": 11 },
                 "bodyCbor": { "$ref": "#/$defs/hex" },
                 "signedMessage": { "$ref": "#/$defs/hex" },
                 "header": { "$ref": "#/$defs/hex" },
@@ -261,6 +262,39 @@
                 "why": { "type": "string" },
                 "header": { "$ref": "#/$defs/hex" },
                 "error": { "enum": ["malformed", "unsupportedSuite"] }
+              },
+              "additionalProperties": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "snapshotContent" } } },
+      "then": {
+        "required": ["cases"],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["name", "compression", "contentSize", "stream", "expect"],
+              "properties": {
+                "name": { "type": "string" },
+                "compression": { "type": "integer", "minimum": 0, "maximum": 255 },
+                "contentSize": { "type": "integer", "minimum": 0 },
+                "stream": { "$ref": "#/$defs/hex" },
+                "expect": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "maxProperties": 1,
+                  "properties": {
+                    "contentDigest": { "$ref": "#/$defs/hash" },
+                    "error": { "enum": ["tampered", "unsupportedSuite"] }
+                  },
+                  "additionalProperties": false
+                }
               },
               "additionalProperties": false
             }
@@ -381,7 +415,8 @@
                     "startedFrom": { "type": "object", "required": ["snapshotId", "versionVector"] },
                     "compacted": { "type": "object", "minProperties": 1 },
                     "startedBroken": { "const": true },
-                    "snapshotTried": { "const": true }
+                    "snapshotTried": { "const": true },
+                    "removedWork": { "type": "object", "minProperties": 1 }
                   },
                   "additionalProperties": false
                 },

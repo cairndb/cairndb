@@ -50,7 +50,7 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 ### Unsupported suite
 
-`unsupportedSuite` (`UnsupportedSuiteError`). The encrypted database's key file names an encryption suite this version of CairnDB does not know.
+`unsupportedSuite` (`UnsupportedSuiteError`). The encrypted database's key file names an encryption suite this version of CairnDB does not know. In sync, a newer version of CairnDB on another device encrypted, signed or compressed a change or a snapshot in a way this version does not know, which counts as another suite.
 
 **Fix:** Update the app to a version of CairnDB that knows this encryption suite.
 

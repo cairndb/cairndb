@@ -1,9 +1,9 @@
 //! Snapshots on the relay (`spec/sync.md` section 8.4): `putSnapshot` with the relay's checks,
 //! and `fetchSnapshot`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use cairndb_sync::device_list::{Hash, SyncId};
+use cairndb_sync::device_list::{DeviceId, Hash, SyncId};
 use cairndb_sync::protocol::{Body, ErrorCode, Value};
 use cairndb_sync::snapshot::{HeaderBody, MAX_SNAPSHOT_HEADER_BYTES, SnapshotHeader};
 
@@ -15,9 +15,9 @@ use crate::store::{RelayStore, StoredSnapshot};
 impl<S: RelayStore, A: Access> Relay<S, A> {
     /// `putSnapshot` (8.4): the header's form, its signer current and its signature, its
     /// `heads` held but for a few, `previous` the current snapshot, no frontier number below
-    /// the current snapshot's or above what the relay holds or deleted, its blob stored, and
-    /// the quota; then it is current, and the oldest replaced header goes if the relay keeps
-    /// as many as it may.
+    /// the current snapshot's, below what the relay deleted or above what it had, its blob
+    /// stored, and the quota; then it is current, and the oldest replaced header goes if the
+    /// relay keeps as many as it may.
     pub(crate) fn put_snapshot(
         &mut self,
         connection: ConnectionId,
@@ -90,7 +90,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             ));
         }
         let kept = self.store.snapshots(&sync_id).map_err(internal)?;
-        self.check_frontier(&sync_id, body, &kept)?;
+        let needed = self.deleted_below_cutoffs(&sync_id)?;
+        self.check_frontier(&sync_id, body, &kept, &needed)?;
         // Only a whole blob uploaded as snapshot content: a header that named an attachment
         // would have the deletion pass delete it once the header is gone.
         let blob = self.store.blob(&sync_id, &body.address).map_err(internal)?;
@@ -117,12 +118,15 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     }
 
     /// The checks of a new header's `previous` and frontier against the current snapshot
-    /// among the `kept` headers and the batches the relay holds or deleted (8.4).
+    /// among the `kept` headers and the batches the relay holds or deleted (8.4). Those
+    /// deleted that are `needed` must all be covered: a device that lacks one could go on from
+    /// no other snapshot, and would ask for this one again and again.
     fn check_frontier(
         &self,
         sync_id: &SyncId,
         body: &HeaderBody,
         kept: &[StoredSnapshot],
+        needed: &BTreeMap<DeviceId, u64>,
     ) -> Result<(), Refusal> {
         let current = kept
             .iter()
@@ -136,14 +140,14 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if body.previous != current_id {
             return Err(conflict());
         }
-        if let Some(current) = &current {
-            let below =
-                current.body().frontier.iter().any(|(id, (number, _))| {
-                    body.frontier.get(id).map_or(0, |(n, _)| *n) < *number
-                });
-            if below {
-                return Err(conflict());
-            }
+        let named = |id: &DeviceId| body.frontier.get(id).map_or(0, |(n, _)| *n);
+        let covered = current.iter().flat_map(|header| &header.body().frontier);
+        if covered
+            .into_iter()
+            .any(|(id, (number, _))| named(id) < *number)
+            || needed.iter().any(|(id, gone)| named(id) < *gone)
+        {
+            return Err(conflict());
         }
         let mut highest = self.store.batch_heads(sync_id).map_err(internal)?;
         for (id, gone) in self.store.deleted(sync_id).map_err(internal)? {

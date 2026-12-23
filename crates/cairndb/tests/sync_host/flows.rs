@@ -318,6 +318,13 @@ fn keys_of_pairings_the_process_did_not_finish_are_forgotten() {
 /// A and B, which made a snapshot once a batch was stable, a relay that deleted the batches it
 /// covers, and C, not paired yet.
 fn a_relay_with_a_snapshot() -> (World, usize, usize, usize) {
+    a_relay_with_a_snapshot_of(|world, at| world.write(at, 2))
+}
+
+/// As [`a_relay_with_a_snapshot`], with what `write` has B write.
+pub(crate) fn a_relay_with_a_snapshot_of(
+    write: impl Fn(&mut World, usize),
+) -> (World, usize, usize, usize) {
     let mut opts = options();
     opts.snapshot_transactions = 1;
     let mut world = World::new(opts);
@@ -326,7 +333,7 @@ fn a_relay_with_a_snapshot() -> (World, usize, usize, usize) {
     world.create(a);
     world.settle();
     world.pair(a, b, CodeKind::Scanned, false);
-    world.write(b, 2);
+    write(&mut world, b);
     world.settle();
     world.report();
     world.report();
@@ -357,7 +364,7 @@ fn a_relay_with_a_snapshot() -> (World, usize, usize, usize) {
 }
 
 /// Whether device `at` started from a snapshot.
-fn started_from_a_snapshot(world: &mut World, at: usize) -> bool {
+pub(crate) fn started_from_a_snapshot(world: &mut World, at: usize) -> bool {
     let kept = world.devices[at].db().read_sync().unwrap();
     let state = kept.meta(SyncMeta::State).unwrap();
     let state = cairndb_sync::protocol::SyncState::decode(state).unwrap();

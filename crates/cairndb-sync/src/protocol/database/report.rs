@@ -97,6 +97,9 @@ pub(super) struct Reports {
     keyless_after: u64,
     /// That time has passed: the next exchange counts.
     keyless_due: bool,
+    /// How many keys of void epoch entries the reports so far asked for: the next asks for those
+    /// after them, so a removed device cannot hide the one needed behind others it signed.
+    void_asked: usize,
     /// Exchanges that ended with a batch waiting for a key no current device holds.
     lost_key_exchanges: u64,
     /// When this device last added a `rotate` because of them.
@@ -304,10 +307,17 @@ impl DatabaseSync {
         self.list.state().epoch().is_some() && self.keys.current(&self.list).is_none()
     }
 
-    /// Whether `own`, this device's last report, did not say of a key it lacks that it does.
+    /// Whether `own`, this device's last report, did not say of a key it lacks that it does. Of
+    /// more void ones than a report names, one it named is enough.
     fn lacks_a_key_not_in(&self, own: &Content) -> bool {
-        let missing = self.missing_keys();
-        missing.iter().any(|key| !own.missing.contains(key))
+        let is_new = |key: &(u32, [u8; 32])| !own.missing.contains(key);
+        let void = self.missing_void_keys();
+        self.missing_keys_that_count().iter().any(is_new)
+            || if void.len() > MAX_MISSING_VOID {
+                void.iter().all(is_new)
+            } else {
+                void.iter().any(is_new)
+            }
     }
 
     /// Whether a device may still have a key for this one: it lacks the current epoch's, or its
@@ -345,13 +355,19 @@ impl DatabaseSync {
     /// current device's report names as missing: only a removed device held it, and the recovery
     /// words open it (7.8).
     pub(super) fn count_lost_key_exchange(&mut self) {
-        let missing = self.missing_keys();
+        let void = self.missing_void_keys();
+        let missing = self.all_missing_keys();
+        // Of more than a report names, each was asked for in turn before one counts as lost.
+        let in_turn = void.len() > MAX_MISSING_VOID;
         let earlier = self.own_earlier_keys();
         let current = self.list.state().current_device_ids().keys();
         let others: Vec<_> = current.filter(|d| !earlier.contains(d)).collect();
         let nobody_holds = |key: &(u32, [u8; 32])| {
             let mut reports = others.iter().filter_map(|d| self.reports.latest.get(*d));
-            reports.all(|report| report.missing.contains(key))
+            reports.all(|report| {
+                let named = |key| report.missing.contains(key);
+                named(key) || in_turn && void.contains(key) && void.iter().any(named)
+            })
         };
         let is_lost = |epoch: u32| {
             let mut keys = missing.iter().filter(|(of, _)| *of == epoch).peekable();
@@ -359,6 +375,8 @@ impl DatabaseSync {
         };
         if missing.is_empty() {
             self.reports.lost_key_exchanges = 0;
+        } else if in_turn && self.reports.void_asked < void.len() {
+            // Some were not asked for yet.
         } else if self.epochs_waited_for().into_iter().any(is_lost) {
             self.reports.lost_key_exchanges += 1;
             if self.reports.lost_key_exchanges >= KEYLESS_EXCHANGES {
@@ -437,16 +455,22 @@ impl DatabaseSync {
 
     /// The earliest time of the next report, if there is anything to report: batches taken in
     /// or own batches acknowledged since the last one, or its state changed. It is the report
-    /// interval after the last one, or [`SOON`] after it when a device waits for it.
+    /// interval after the last one, or [`SOON`] after it when a device waits for it. While more
+    /// void keys are missing than a report names, there is always one to make: [`SOON`] until
+    /// each was named once, since a device that holds one may have been offline then.
     pub(super) fn next_report_at(&self) -> Option<u64> {
-        if !self.reports.wanted && !self.reported_state_changed() {
+        let void = self.missing_void_keys().len();
+        let changed = self.reports.wanted || self.reported_state_changed();
+        if !changed && void <= MAX_MISSING_VOID {
             return None;
         }
+        let soon = changed || self.reports.void_asked < void;
         let Some(last) = self.reports.last_made else {
             return Some(0);
         };
         let interval = self.options.report_interval;
-        let wait = if interval > SOON && (self.reports.lost || self.report_is_waited_for()) {
+        let wait = if interval > SOON && (self.reports.lost || soon && self.report_is_waited_for())
+        {
             SOON
         } else {
             interval
@@ -520,6 +544,10 @@ impl DatabaseSync {
             quarantined: self.reports.quarantined,
             refused: self.reports.refused.clone(),
             missing: self.missing_keys(),
+        };
+        self.reports.void_asked = match self.missing_void_keys().len() {
+            0 => 0,
+            _ => self.reports.void_asked.saturating_add(MAX_MISSING_VOID),
         };
         self.reports.own = Some(content.clone());
         let report = Report::sign(self.sync_id, epoch, content, &self.device, random)?;
@@ -693,22 +721,38 @@ impl DatabaseSync {
 
     /// `missing` (8.1): the epoch entries whose key this device lacks, by epoch and key check.
     /// Of the void ones only those of an epoch that something here waits to be opened with, and
-    /// at most [`MAX_MISSING_VOID`]: a removed device can sign any number of them.
+    /// at most [`MAX_MISSING_VOID`], others with each report: a removed device can sign any
+    /// number of them.
     pub(super) fn missing_keys(&self) -> Vec<(u32, [u8; 32])> {
         let mut missing = self.missing_keys_that_count();
-        let void: Vec<(u32, [u8; 32])> = self
-            .epochs_waited_for()
+        let void = self.missing_void_keys();
+        let from = self.reports.void_asked.checked_rem(void.len()).unwrap_or(0);
+        let in_turn = void.iter().cycle().skip(from);
+        missing.extend(in_turn.take(MAX_MISSING_VOID.min(void.len())));
+        missing.sort_unstable();
+        missing
+    }
+
+    /// Every void epoch entry whose key this device lacks, of an epoch that something here
+    /// waits to be opened with.
+    fn missing_void_keys(&self) -> Vec<(u32, [u8; 32])> {
+        let count = |epoch: u32| self.list.epoch_key_checks(epoch);
+        self.epochs_waited_for()
             .into_iter()
             .flat_map(|epoch| {
                 let checks = self.list.opening_key_checks(epoch).into_iter();
                 checks.map(move |check| (epoch, check))
             })
             .filter(|(epoch, check)| !self.keys.holds_check(*epoch, check))
-            .filter(|key| !missing.contains(key))
-            .take(MAX_MISSING_VOID)
-            .collect();
-        missing.extend(void);
-        missing.sort_unstable();
+            .filter(|(epoch, check)| !count(*epoch).contains(check))
+            .collect()
+    }
+
+    /// Every key this device lacks: those of [`missing_keys`](Self::missing_keys), and all the
+    /// void ones at once.
+    pub(super) fn all_missing_keys(&self) -> Vec<(u32, [u8; 32])> {
+        let mut missing = self.missing_keys_that_count();
+        missing.extend(self.missing_void_keys());
         missing
     }
 
