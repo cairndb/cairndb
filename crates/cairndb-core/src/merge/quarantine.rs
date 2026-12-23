@@ -75,9 +75,10 @@ pub(crate) fn bad_records(
     Ok(records)
 }
 
-/// Step 1: the transactions made under `version` with another hash, those with a change to a
-/// field the move from `before` makes known that does not fit it, and those with a write to a
-/// local-only collection the move makes known.
+/// Step 1: the transactions made under `version` with another hash; those with a change to a
+/// field the move from `before` makes known that does not fit it, or a write to a local-only
+/// collection it makes known; and those that write to a collection or field the version they
+/// state does not have ([`find_foreign`]).
 fn find_bad(db: &Database, version: u32, before: u32) -> Result<BTreeMap<i64, &'static str>> {
     let conn = &db.conn;
     let mut bad: BTreeMap<i64, &'static str> = BTreeMap::new();
@@ -89,6 +90,7 @@ fn find_bad(db: &Database, version: u32, before: u32) -> Result<BTreeMap<i64, &'
         bad.insert(txn?, "schemaMismatch");
     }
     drop(statement);
+    find_foreign(db, version, before, &mut bad)?;
     let ids = db.chain.version_ids(version);
     let old = (before > 0).then(|| db.chain.version_ids(before));
     let schema = db.chain.schema(version);
@@ -97,12 +99,18 @@ fn find_bad(db: &Database, version: u32, before: u32) -> Result<BTreeMap<i64, &'
         // received write to it, taken in before this device knew the collection, is refused
         // now (`spec/storage.md` section 5.7).
         let newly_known = old.is_none_or(|o| !o.collections.values().any(|&c| c == collection));
-        if newly_known && schema.collections[name].local {
+        if newly_known {
+            // So is one that states a version before the one that adds the collection. No
+            // device takes it in: only a log from before that was checked holds one.
             let mut statement = conn.prepare_cached(
                 "SELECT w.txn FROM cairn_writes w JOIN cairn_devices d ON d.dev = w.dev
-                 WHERE w.collection = ?1 AND d.local = 0",
+                 JOIN cairn_transactions t ON t.txn = w.txn
+                 WHERE w.collection = ?1 AND d.local = 0 AND (?2 OR t.schema < ?3)",
             )?;
-            for txn in statement.query_map(params![collection], |r| r.get::<_, i64>(0))? {
+            let local = schema.collections[name].local;
+            for txn in
+                statement.query_map(params![collection, local, version], |r| r.get::<_, i64>(0))?
+            {
                 bad.entry(txn?).or_insert("invalidValue");
             }
         }
@@ -116,26 +124,29 @@ fn find_bad(db: &Database, version: u32, before: u32) -> Result<BTreeMap<i64, &'
             }
             let def = &schema.collections[name].fields[path];
             let mut statement = conn.prepare_cached(
-                "SELECT w.txn, w.kind, c.op, r.name, c.value FROM cairn_changes c
+                "SELECT w.txn, w.kind, c.op, r.name, c.value, t.schema < ?3 FROM cairn_changes c
                  JOIN cairn_writes w ON w.dev = c.dev AND w.number = c.number
+                 JOIN cairn_transactions t ON t.txn = w.txn
                  LEFT JOIN cairn_rules r ON r.rule = c.rule
                  WHERE w.collection = ?1 AND c.field = ?2",
             )?;
             let rows = statement
-                .query_map(params![collection, field], |r| {
+                .query_map(params![collection, field, version], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, i64>(1)?,
                         r.get::<_, i64>(2)?,
                         r.get::<_, Option<String>>(3)?,
                         r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, bool>(5)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (txn, write_kind, change_op, rule, value) in rows {
-                let fits = cbor::decode(&value).is_ok_and(|item| {
-                    check_change(def, write_kind, change_op, rule.as_deref(), &item).is_ok()
-                });
+            for (txn, write_kind, change_op, rule, value, too_old) in rows {
+                let fits = !too_old
+                    && cbor::decode(&value).is_ok_and(|item| {
+                        check_change(def, write_kind, change_op, rule.as_deref(), &item).is_ok()
+                    });
                 if !fits {
                     bad.entry(txn).or_insert("invalidValue");
                 }
@@ -145,49 +156,60 @@ fn find_bad(db: &Database, version: u32, before: u32) -> Result<BTreeMap<i64, &'
     Ok(bad)
 }
 
+/// Adds to `bad` the transactions that write to a collection or a field the schema version they
+/// state does not have, as far as the move from `before` to `version` can tell: of those made
+/// under `version`, any it lacks; of those made under a later one, any that a version before it
+/// had and it lacks, since an id is never used again.
+fn find_foreign(
+    db: &Database,
+    version: u32,
+    before: u32,
+    bad: &mut BTreeMap<i64, &'static str>,
+) -> Result<()> {
+    let ids = db.chain.version_ids(version);
+    let foreign = |stated: i64, collection: CollectionId, field: Option<FieldId>| {
+        let under_it = stated == i64::from(version);
+        let Some(fields) = ids.fields.get(&collection) else {
+            return under_it || db.chain.knows_collection(before, collection);
+        };
+        field.is_some_and(|field| {
+            !fields.values().any(|&id| id == field)
+                && (under_it || db.chain.knows_field(before, collection, field))
+        })
+    };
+    // Each kind of write once: the ids a transaction names repeat.
+    let mut looked: HashMap<(i64, CollectionId, Option<FieldId>), bool> = HashMap::new();
+    let mut statement = db.conn.prepare(
+        "SELECT t.txn, t.schema, w.collection, c.field FROM cairn_transactions t
+         JOIN cairn_writes w ON w.dev = t.dev AND w.number BETWEEN t.first AND t.last
+         LEFT JOIN cairn_changes c ON c.dev = w.dev AND c.number = w.number
+         WHERE t.schema >= ?1",
+    )?;
+    let mut rows = statement.query([version])?;
+    while let Some(row) = rows.next()? {
+        let (stated, collection, field) = (row.get(1)?, row.get(2)?, row.get(3)?);
+        let is_foreign = *(looked.entry((stated, collection, field)))
+            .or_insert_with(|| foreign(stated, collection, field));
+        if is_foreign {
+            bad.entry(row.get(0)?).or_insert("invalidValue");
+        }
+    }
+    Ok(())
+}
+
 /// The transactions, by local number, that a move to a version after the running one can
-/// quarantine: those made under one, those that change a field or write to a collection no
-/// version the device holds knows, which are checked only once a version knows them, and those
-/// that depend on one of them, directly or through others.
+/// quarantine: those made under one, and those that depend on one of them, directly or through
+/// others. The others were checked whole when they came (`spec/storage.md` section 5.5).
 pub(crate) fn may_be_quarantined(db: &Database) -> Result<BTreeSet<i64>> {
     let conn = &db.conn;
-    let mut bad: BTreeMap<i64, &'static str> = conn
+    let newer: BTreeMap<i64, &'static str> = conn
         .prepare("SELECT txn FROM cairn_transactions WHERE schema > ?1")?
         .query_map([db.version], |r| Ok((r.get(0)?, "newer")))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut known: BTreeMap<CollectionId, BTreeSet<FieldId>> = BTreeMap::new();
-    for version in 1..=db.version {
-        for (&collection, fields) in &db.chain.version_ids(version).fields {
-            known.entry(collection).or_default().extend(fields.values());
-        }
-    }
-    let mut statement = conn.prepare("SELECT DISTINCT collection FROM cairn_writes")?;
-    let collections = statement
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<CollectionId>>>()?;
-    for collection in collections {
-        let fields = known.get(&collection).map(|fields| {
-            let ids: Vec<String> = fields.iter().map(FieldId::to_string).collect();
-            ids.join(", ")
-        });
-        // The ids are whole numbers from the device's own schemas.
-        let sql = match fields {
-            Some(fields) => format!(
-                "SELECT DISTINCT w.txn FROM cairn_writes w
-                 JOIN cairn_changes c ON c.dev = w.dev AND c.number = w.number
-                 WHERE w.collection = ?1 AND c.field NOT IN ({fields})"
-            ),
-            None => "SELECT DISTINCT txn FROM cairn_writes WHERE collection = ?1".to_owned(),
-        };
-        let mut statement = conn.prepare(&sql)?;
-        for txn in statement.query_map([collection], |r| r.get(0))? {
-            bad.entry(txn?).or_insert("unknown");
-        }
-    }
-    if bad.is_empty() {
+    if newer.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let all = with_dependents(conn, &bad)?;
+    let all = with_dependents(conn, &newer)?;
     Ok(all.into_iter().map(|moved| moved.txn).collect())
 }
 

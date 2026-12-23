@@ -1,6 +1,6 @@
 {
   "id": "received-002",
-  "description": "Received transactions refused with invalidValue (check 3) or schemaMismatch (check 2), and edge cases taken in: null in a required field, values of fields this device does not know.",
+  "description": "Received transactions refused with invalidValue (check 3) or schemaMismatch (check 2), and edge cases taken in: null in a required field, and, under a newer version, values of fields this device does not know.",
   "spec": [
     "storage.md#55-taking-in-a-transaction-from-another-device",
     "storage.md#47-local-only-collections"
@@ -647,7 +647,24 @@
       "receive": [
         "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310183840501686b656570426f7468f684182802f624841829016a637573746f6d3a616e79a2616101616202"
       ],
-      "note": "null in a required field, and changes to fields this device does not know: taken in",
+      "note": "fields that the version it states does not have",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0025820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310183840501686b656570426f7468f684182802f624841829016a637573746f6d3a616e79a2616101616202"
+      ],
+      "note": "under a version this device does not hold: null in a required field, and changes to fields this device does not know: taken in",
       "expect": {
         "applied": 1,
         "alreadyHeld": 0,
@@ -657,7 +674,7 @@
     },
     {
       "receive": [
-        "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310183840501686b656570426f7468f684182802f624841829016a637573746f6d3a616e79a2616101616202"
+        "86504200c01c1b2784e124e133edfd92787c01a0025820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0381871903e80001026272310183840501686b656570426f7468f684182802f624841829016a637573746f6d3a616e79a2616101616202"
       ],
       "note": "the same transaction again: ignored",
       "expect": {

@@ -226,7 +226,7 @@ fn item(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend(bytes);
 }
 
-/// A content with these items, under version 1's hash, whose devices all end at write 1.
+/// A content with these items, under versions 1 and 2, whose devices all end at write 1.
 fn content(devices: &[u8], compacted: &[u8], items: &[Vec<u8>]) -> Vec<u8> {
     let mut e = Encoder::new();
     e.array(5);
@@ -238,10 +238,12 @@ fn content(devices: &[u8], compacted: &[u8], items: &[Vec<u8>]) -> Vec<u8> {
             e.unsigned(1);
         }
     }
-    e.array(1);
     e.array(2);
-    e.unsigned(1);
-    e.bytes(&open(1).chain.hash(1));
+    for version in 1..=2 {
+        e.array(2);
+        e.integer(i64::from(version));
+        e.bytes(&open(2).chain.hash(version));
+    }
     e.unsigned(items.len() as u64);
     let mut out = Vec::new();
     item(&mut out, &e.into_bytes());
@@ -282,9 +284,8 @@ fn a_snapshot_with_a_wrong_change_to_a_removed_field_is_refused() {
 #[test]
 fn a_compacted_transaction_that_saw_an_unchecked_one_is_refused() {
     let honest = entry(1, 1, "notes", &[TEXT]).as_bytes().to_vec();
-    // Under version 1, a change to a field only version 2 has.
     let chain = open(3).chain;
-    let mut unchecked = entry(
+    let unchecked = entry(
         2,
         2,
         "notes",
@@ -294,13 +295,6 @@ fn a_compacted_transaction_that_saw_an_unchecked_one_is_refused() {
     )
     .as_bytes()
     .to_vec();
-    let at = (unchecked.windows(32))
-        .position(|part| part == chain.hash(2))
-        .unwrap();
-    unchecked[at..at + 32].copy_from_slice(&chain.hash(1));
-    // The version comes just before the hash and its two-byte head.
-    assert_eq!(unchecked[at - 3], 2);
-    unchecked[at - 3] = 1;
     let compacted = |saw: &[u8]| {
         let mut e = Encoder::new();
         e.array(7);

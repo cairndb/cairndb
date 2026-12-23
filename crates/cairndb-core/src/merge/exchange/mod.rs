@@ -29,6 +29,8 @@ mod queue;
 mod removed_fields_tests;
 mod set_aside;
 mod snapshot;
+#[cfg(test)]
+mod stated_version_tests;
 mod to_compute;
 
 pub(crate) use checks::check_change;

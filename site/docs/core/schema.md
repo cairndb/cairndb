@@ -117,6 +117,7 @@ Options of a collection's schema:
 - Strings may not hold the character U+0000. A `number` must be finite, and a whole number too large for a 64-bit float to hold exactly is refused, never rounded.
 - There are no unique indexes: two devices apart could each write the same value. A value that must be unique belongs in the key.
 - Collaborative text (`text` fields) is planned (see the [roadmap](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md)). The alpha refuses a `text` field with [`notSupported`](../generated/errors.md#not-supported): use `string` for now.
+- Keep a set small: thousands of items, not millions. Every change to a set writes the whole set again, and a record that grows to 1 GB (for some characters, from 167 MB of text) cannot be stored, which stops sync for the database. Keep many items as records of their own collection.
 - Files are not a field type. Keep them as [attachments](../attachments.md).
 - Arrays, sets, objects and `bytes` cannot be indexed: an index that names one fails with `invalidSchema`.
 - A schema that breaks a rule fails with [`invalidSchema`](../generated/errors.md#invalid-schema), and nothing in it is applied. A value that does not fit its field fails with [`invalidValue`](../generated/errors.md#invalid-value).

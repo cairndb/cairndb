@@ -12,9 +12,13 @@ use crate::schema::{FieldDef, FieldType, ItemType};
 use crate::storage::{kind, op};
 
 impl Database {
-    /// Check 3 of `spec/storage.md` section 5.5, on the fields of every schema version this
-    /// device holds: one a later version removed too, as its migration steps read its values.
+    /// Check 3 of `spec/storage.md` section 5.5, against the schema version the transaction
+    /// states: it writes only to that version's collections and fields. For a version this
+    /// device does not hold yet, against the running one, as far as that can tell; the rest is
+    /// checked when the device moves to it ([`crate::merge::quarantine`]).
     pub(super) fn check_values(&self, received: &Received, walls: &mut WallCache) -> Result<()> {
+        let held = received.schema <= self.version;
+        let at = received.schema.min(self.version);
         // The largest wall each write follows: of the writes the transaction saw and the
         // sender's earlier writes (read only when a write is beyond the ceiling, which an
         // honest device's writes never are), and of the transaction's earlier writes
@@ -48,28 +52,46 @@ impl Database {
             check_kind(write)?;
             check_key(&write.key)?;
             check_attachments(write)?;
-            let Some((name, def)) = self.chain.collection_def(self.version, write.collection)
-            else {
+            let Some(view) = self.view_at(at, write.collection) else {
+                // An id is never used again: a version after one that lacks a collection an
+                // earlier one had lacks it too.
+                if held || self.chain.knows_collection(at, write.collection) {
+                    return Err(invalid(format!(
+                        "a write to collection id {}, which schema version {} does not have",
+                        write.collection, received.schema
+                    )));
+                }
                 continue;
             };
-            if def.local {
+            if view.def.local {
                 // Writes to a local-only collection never leave their device
                 // (`spec/storage.md` section 4.7).
                 return Err(invalid(format!(
-                    "a write to the local-only collection `{name}`"
+                    "a write to the local-only collection `{}`",
+                    view.name
                 )));
             }
             for change in &write.changes {
-                if let Some(def) =
-                    (self.chain).field_def(self.version, write.collection, change.field)
-                {
-                    check_change(
+                let def = (view.ids.iter())
+                    .find_map(|(path, &id)| (id == change.field).then(|| &view.def.fields[path]));
+                match def {
+                    Some(def) => check_change(
                         def,
                         write.kind,
                         change.op,
                         change.rule.as_deref(),
                         &change.item,
-                    )?;
+                    )?,
+                    None if held
+                        || (self.chain).knows_field(at, write.collection, change.field) =>
+                    {
+                        return Err(invalid(format!(
+                            "a change to field id {} of collection `{}`, which schema version {} \
+                             does not have",
+                            change.field, view.name, received.schema
+                        )));
+                    }
+                    None => {}
                 }
             }
         }

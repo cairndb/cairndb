@@ -1841,7 +1841,24 @@
       "receive": [
         "86504200c01c1b2784e124e133edfd92787c01a0015820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0382871903e80001026272310183840501686b656570426f7468617884186201f6a21901000061610084186301f6818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818100871903e80101096272310181840101686b656570426f7468f93e00"
       ],
-      "note": "nested 64 levels and a map in byte order, in a field this device does not know, and a write to a collection it does not know: taken in; nothing before it was stored",
+      "note": "a field and a collection that the version it states does not have",
+      "expect": {
+        "applied": 0,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": [
+          {
+            "index": 0,
+            "error": "invalidValue"
+          }
+        ]
+      }
+    },
+    {
+      "receive": [
+        "86504200c01c1b2784e124e133edfd92787c01a0025820d19700c0b5b6c783c146b2b2e7c33683447849824026130601f047b80aee3b0382871903e80001026272310183840501686b656570426f7468617884186201f6a21901000061610084186301f6818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818100871903e80101096272310181840101686b656570426f7468f93e00"
+      ],
+      "note": "under a version this device does not hold: nested 64 levels and a map in byte order, in a field this device does not know, and a write to a collection it does not know: taken in; nothing before it was stored",
       "expect": {
         "applied": 1,
         "alreadyHeld": 0,

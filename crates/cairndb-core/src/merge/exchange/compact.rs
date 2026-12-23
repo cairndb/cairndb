@@ -715,16 +715,13 @@ mod tests {
             .unwrap()
         };
         let first = version(1, "");
-        // As the sender has it, the field holds strings; this device's next version has numbers.
-        let strings = version(1, r#", "wider": {"type": "string"}"#);
         let numbers = version(2, r#", "wider": {"type": "integer"}"#);
         let open = |schemas: &[Schema]| {
             let platform = Box::new(TestPlatform::new(1_000, 9));
             Database::open(Location::Memory, "test", schemas, platform).unwrap()
         };
-        let sender = open(std::slice::from_ref(&strings));
+        let sender = open(&[first.clone(), numbers.clone()]);
         let mut db = open(std::slice::from_ref(&first));
-        let hash = |db: &Database| db.chain.hash(1);
         let made = |device, number, kind, saw, field: &str, text: &str| Made {
             device,
             number,
@@ -735,21 +732,20 @@ mod tests {
             set: vec![(field.to_owned(), FieldValue::Str(text.to_owned()))],
         };
         let entries: Vec<Entry> = [
-            made(1, 1, kind::INSERT, vec![], "text", "a"),
-            made(2, 1, kind::UPDATE, vec![(1, 1)], "wider", "x"),
-            made(3, 1, kind::UPDATE, vec![(1, 1), (2, 1)], "text", "c"),
-            made(3, 2, kind::UPDATE, vec![(1, 1), (2, 1)], "text", "d"),
+            (made(1, 1, kind::INSERT, vec![], "text", "a"), 1),
+            // A string for a field of numbers.
+            (made(2, 1, kind::UPDATE, vec![(1, 1)], "wider", "x"), 2),
+            (
+                made(3, 1, kind::UPDATE, vec![(1, 1), (2, 1)], "text", "c"),
+                1,
+            ),
+            (
+                made(3, 2, kind::UPDATE, vec![(1, 1), (2, 1)], "text", "d"),
+                1,
+            ),
         ]
         .iter()
-        .map(|made| {
-            // Under the hash of this device's version 1.
-            let bytes = made.entry(&sender, "notes", 1).as_bytes().to_vec();
-            let (old, new) = (hash(&sender), hash(&db));
-            let at = bytes.windows(32).position(|part| part == old).unwrap();
-            let mut entry = bytes;
-            entry[at..at + 32].copy_from_slice(&new);
-            Entry::from_bytes(entry)
-        })
+        .map(|(made, schema)| made.entry(&sender, "notes", *schema))
         .collect();
         assert_eq!(db.apply(&entries).unwrap().applied, 4);
         db.compact_to(&db.version_vector().unwrap()).unwrap();

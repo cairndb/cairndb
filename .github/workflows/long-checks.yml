@@ -24,6 +24,10 @@ jobs:
         run: cargo test --locked --release -p cairndb --all-features --test sync_host random_downloads
         env:
           CAIRNDB_DOWNLOAD_CASES: "100"
+      - name: Hostile transactions against devices at three schema versions
+        run: cargo test --locked --release -p cairndb-core --all-features --lib devices_at_any_version
+        env:
+          CAIRNDB_STATED_CASES: "10000"
       - name: Every state of the scheduler with three streams
         run: cargo test --locked --release -p cairndb --all-features --lib a_transfer_that_is_good -- --nocapture
         env:

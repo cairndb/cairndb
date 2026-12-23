@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 
-use super::{CollectionDef, FieldDef, FieldType, Schema};
+use super::{FieldDef, FieldType, Schema};
 use crate::error::{ErrorKind, Result, err};
 
 /// A collection id.
@@ -152,46 +152,16 @@ impl Chain {
         self.hashes[version as usize - 1]
     }
 
-    /// The definition of field `field` of collection `collection` in the newest version up to
-    /// `up_to` that has it; `None` if none does. Each version that has the field gives it the
-    /// same type, items and scale, and is or is not a counter or a set in all of them
-    /// (`spec/data-model.md` section 9.1), so what a change to it may hold does not depend on
-    /// which one is read.
-    pub(crate) fn field_def(
-        &self,
-        up_to: u32,
-        collection: CollectionId,
-        field: FieldId,
-    ) -> Option<&FieldDef> {
-        let version = self.last_with(up_to, collection)?;
-        let info = self.collections[&collection].fields.get(&field)?;
-        let version = info.removed.map_or(version, |v| version.min(v - 1));
-        if info.added > version {
-            return None;
-        }
-        let (path, _) =
-            (self.version_ids(version).fields[&collection].iter()).find(|&(_, &id)| id == field)?;
-        let name = &self.collections[&collection].name;
-        Some(&self.schema(version).collections[name].fields[path])
+    /// Whether some version up to `up_to` has collection `collection`.
+    pub(crate) fn knows_collection(&self, up_to: u32, collection: CollectionId) -> bool {
+        (self.collections.get(&collection)).is_some_and(|info| info.added <= up_to)
     }
 
-    /// The definition of collection `collection`, with its name, in the newest version up to
-    /// `up_to` that has it; `None` if none does.
-    pub(crate) fn collection_def(
-        &self,
-        up_to: u32,
-        collection: CollectionId,
-    ) -> Option<(&str, &CollectionDef)> {
-        let version = self.last_with(up_to, collection)?;
-        let name = &self.collections[&collection].name;
-        Some((name, &self.schema(version).collections[name]))
-    }
-
-    /// The newest version up to `up_to` that has collection `collection`.
-    fn last_with(&self, up_to: u32, collection: CollectionId) -> Option<u32> {
-        let info = self.collections.get(&collection)?;
-        let version = info.removed.map_or(up_to, |v| up_to.min(v - 1));
-        (info.added <= version).then_some(version)
+    /// Whether some version up to `up_to` has field `field` of collection `collection`.
+    pub(crate) fn knows_field(&self, up_to: u32, collection: CollectionId, field: FieldId) -> bool {
+        (self.collections.get(&collection))
+            .and_then(|info| info.fields.get(&field))
+            .is_some_and(|info| info.added <= up_to)
     }
 
     fn give_ids(

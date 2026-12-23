@@ -211,6 +211,8 @@ An `array` field holds a list of values of its declared `items` type. The `items
 - **As one value** (the rule `keepBoth`, `lastWins` or custom): a change replaces the whole list. Use this for lists whose order matters and which one person edits at a time.
 - **As a set** (the rule `set`): the list is unordered and holds each value at most once. Devices add and remove single values. The `items` type MUST then be `string` or `integer`. A set is read in a fixed order: strings by their UTF-8 bytes, integers from smallest to largest.
 
+**How large a record can grow.** Several writes together can build a set, and a record, larger than one write can be. SQLite stores at most 1,000,000,000 bytes in one value, and in one row. This version sets no lower limit: a record that would pass SQLite's cannot be stored, so taking in the transaction that would make it so fails, for every transaction taken in with it. A set is stored as JSON text ([storage.md section 6.2](storage.md#62-in-record-columns)), in which some characters take six bytes for one, so about 167 MB of such text is enough. Apps SHOULD keep a set far smaller, and keep many values as records of their own.
+
 ### 6.5 Counters
 
 A `counter` field holds a whole number that devices change by adding or subtracting an amount. It never conflicts: all additions count.
