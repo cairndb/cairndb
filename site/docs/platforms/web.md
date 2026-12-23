@@ -78,8 +78,8 @@ With `thread: "main"`, the database runs in the page itself, for tests and for p
 
 | Your app imports | Compressed with brotli | With gzip |
 |---|---|---|
-| `cairndb` | about 660 KB | about 830 KB |
-| also [sync](../sync.md), [encryption at rest](../encryption-at-rest.md) or [attachments](../attachments.md) | about 1.06 MB | about 1.4 MB |
+| `cairndb` | about 680 KB | about 850 KB |
+| also [sync](../sync.md), [encryption at rest](../encryption-at-rest.md) or [attachments](../attachments.md) | about 1.1 MB | about 1.45 MB |
 
 Nearly all of it is one WebAssembly file, which holds the database engine. A browser downloads one build, never both, and needs it once per version of your app.
 

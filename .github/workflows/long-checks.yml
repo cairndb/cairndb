@@ -37,7 +37,7 @@ jobs:
         run: cargo test --locked --release -p cairndb-core --all-features --lib devices_at_any_version
         env:
           CAIRNDB_STATED_CASES: "10000"
-      - name: Every state of the scheduler with three streams
+      - name: Every state of the scheduler with up to three streams
         run: cargo test --locked --release -p cairndb --all-features --lib a_transfer_that_is_good -- --nocapture
         env:
           CAIRNDB_SCHEDULE_STREAMS: "3"

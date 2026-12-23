@@ -16,7 +16,9 @@ export default defineConfig({
   testDir: "browser-test",
   timeout: 300_000,
   fullyParallel: false,
-  workers: 1,
+  // Test files run side by side: each test has a browser profile, a database and a relay of its
+  // own. One at a time in CI, whose machines have few processors.
+  workers: process.env.CI ? 1 : 3,
   reporter: [["list"]],
   use: { baseURL: `http://localhost:${port}`, headless: true },
   webServer: {

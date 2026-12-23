@@ -292,21 +292,68 @@ fn run_case(seed: u64, reached: &mut Reached) {
     }
 }
 
-#[test]
-fn devices_that_hold_the_same_writes_show_the_same_data() {
+/// The random cases, in parts that a test runner runs side by side.
+mod devices_that_hold_the_same_writes_show_the_same_data {
+    use super::run_part;
+
+    #[test]
+    fn part_one() {
+        run_part(0);
+    }
+
+    #[test]
+    fn part_two() {
+        run_part(1);
+    }
+
+    #[test]
+    fn part_three() {
+        run_part(2);
+    }
+
+    #[test]
+    fn part_four() {
+        run_part(3);
+    }
+
+    #[test]
+    fn part_five() {
+        run_part(4);
+    }
+
+    #[test]
+    fn part_six() {
+        run_part(5);
+    }
+
+    #[test]
+    fn part_seven() {
+        run_part(6);
+    }
+
+    #[test]
+    fn part_eight() {
+        run_part(7);
+    }
+}
+
+const PARTS: u64 = 8;
+
+/// Runs one part of the cases; a single case asked for runs in the first part.
+fn run_part(part: u64) {
     if let Some(case) = random::optional_setting("MERGE", "CASE") {
-        run_case(case, &mut Reached::default());
+        if part == 0 {
+            run_case(case, &mut Reached::default());
+        }
         return;
     }
     let cases: u64 = random::setting("MERGE", "CASES", 10_000);
     let seed: u64 = random::setting("MERGE", "SEED", 0x00ca_1d0b);
-    let mut seeds = Random(seed);
     let mut reached = Reached::default();
-    for _ in 0..cases {
-        let case_seed = seeds.next();
+    for case_seed in random::part_of_cases(seed, cases, part, PARTS) {
         run_case(case_seed, &mut reached);
     }
-    println!("convergence: {cases} random cases passed (seed {seed})");
+    println!("convergence: {cases} random cases, part {part} of {PARTS}, passed (seed {seed})");
     println!(
         "records at the end: {} with field conflicts, {} with delete conflicts, {} deleted or never made; {} entries held back on the way",
         reached.field_conflicts, reached.delete_conflicts, reached.deleted, reached.held_back

@@ -25,3 +25,9 @@ SQLITE_WASM_RS_FLAGS = """
 -USQLITE_ENABLE_UNKNOWN_SQL_FUNCTION
 -USQLITE_ENABLE_COLUMN_METADATA
 """
+
+# WebAssembly's stack: 2 MiB, not the usual 1 MiB. The post-quantum signatures need up to half a
+# mebibyte in the package's build and more than one in a test build. A stack that runs out stops
+# the program with "memory access out of bounds".
+[target.wasm32-unknown-unknown]
+rustflags = ["-Clink-arg=-zstack-size=2097152"]

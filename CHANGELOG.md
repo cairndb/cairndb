@@ -35,6 +35,8 @@ The first alpha: a database that lives on the device, for JavaScript and TypeScr
 - **In Node, the device's sync keys are kept unsealed** in the device folder, unless you give `deviceKeysKey`.
 - Removing a device does not take back what it already read, and there is no forward secrecy: whoever gets a key of the database can read what was sealed under it before.
 - A file attached to a record can become unavailable when a removed device's changes come back into use after the relay deleted the file ([Security](site/docs/security/claims.md#what-a-removed-device-keeps)).
+- In an encrypted database, an attached file that the disk damaged is not repaired from the relay yet: reading it fails with `storage` ([Attachments](site/docs/attachments/sync.md)).
+- **One of the person's own devices, if someone else controls it, can stop the others from taking in changes**, by writing one record or set too large to store. Nothing already stored is lost ([threat model](spec/threat-model.md#59-content-from-current-devices)).
 - A database that syncs stays with the relay it started with.
 - In Node, one process at a time opens a database file. In the app's own thread, opening a database blocks that thread, so `migrationProgress` events arrive once opening ends.
 - Reads inside a transaction are not supported.

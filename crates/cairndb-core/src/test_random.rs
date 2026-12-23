@@ -4,6 +4,9 @@
 //! `CAIRNDB_<TEST>_<SETTING>`: `CASES` (how many cases), `SEED` (the seed the cases start
 //! from) and `CASE` (run only the case with this seed), where the test supports them.
 //!
+//! A test with many cases is split into parts ([`part_of_cases`]), each a test of its own, so
+//! that a test runner uses every processor for it.
+//!
 //! It lives in the crate, compiled only for tests, so that the property tests inside the
 //! crate and those in `tests/` (which include this file by its path) share one source.
 
@@ -53,4 +56,15 @@ pub fn optional_setting(test: &str, name: &str) -> Option<u64> {
     std::env::var(format!("CAIRNDB_{test}_{name}"))
         .ok()
         .and_then(|v| v.parse().ok())
+}
+
+/// The seeds of the cases that part `part` of `parts` runs, of the `cases` that start from
+/// `seed`. The parts together run every case once.
+pub fn part_of_cases(seed: u64, cases: u64, part: u64, parts: u64) -> impl Iterator<Item = u64> {
+    assert!(part < parts, "part {part} of {parts}");
+    let mut seeds = Random(seed);
+    (0..cases)
+        .map(move |case| (case, seeds.next()))
+        .filter(move |(case, _)| case % parts == part)
+        .map(|(_, seed)| seed)
 }

@@ -366,20 +366,48 @@ fn run_case(seed: u64, reached: &mut Reached) {
     }
 }
 
-#[test]
-fn devices_that_hold_the_same_writes_translate_them_the_same() {
+/// The random cases, in parts that a test runner runs side by side.
+mod devices_that_hold_the_same_writes_translate_them_the_same {
+    use super::run_part;
+
+    #[test]
+    fn part_one() {
+        run_part(0);
+    }
+
+    #[test]
+    fn part_two() {
+        run_part(1);
+    }
+
+    #[test]
+    fn part_three() {
+        run_part(2);
+    }
+
+    #[test]
+    fn part_four() {
+        run_part(3);
+    }
+}
+
+const PARTS: u64 = 4;
+
+/// Runs one part of the cases; a single case asked for runs in the first part.
+fn run_part(part: u64) {
     if let Some(case) = random::optional_setting("MIGRATE", "CASE") {
-        run_case(case, &mut Reached::default());
+        if part == 0 {
+            run_case(case, &mut Reached::default());
+        }
         return;
     }
     let cases: u64 = random::setting("MIGRATE", "CASES", 1000);
     let seed: u64 = random::setting("MIGRATE", "SEED", 0x00ca_1d0b);
-    let mut seeds = Random(seed);
     let mut reached = Reached::default();
-    for _ in 0..cases {
-        run_case(seeds.next(), &mut reached);
+    for case_seed in random::part_of_cases(seed, cases, part, PARTS) {
+        run_case(case_seed, &mut reached);
     }
-    println!("migrations: {cases} random cases passed (seed {seed})");
+    println!("migrations: {cases} random cases, part {part} of {PARTS}, passed (seed {seed})");
     println!(
         "records at the end: {} with a title, {} with conflicts, {} deleted or never made; {} devices told of failures",
         reached.titled, reached.conflicts, reached.deleted, reached.failed

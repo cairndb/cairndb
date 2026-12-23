@@ -16,6 +16,9 @@ function texts(dir: string): string[] {
     .map((f) => readFileSync(new URL(f, `${url.href}/`), "utf8"));
 }
 
+// The two take the longest of all browser tests, so they run side by side.
+test.describe.configure({ mode: "parallel" });
+
 for (const kind of ["query", "merge"] as const) {
   test(`${kind} vectors`, async ({ page }, info) => {
     // About a hundred databases, each opened in OPFS: Firefox needs over 5 minutes on a busy PC.

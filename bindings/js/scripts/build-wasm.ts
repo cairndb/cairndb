@@ -46,7 +46,8 @@ const { clang, ar } = findClang();
 /**
  * The compiler flags that shorten the source paths in the file's panic messages: from the folders
  * of this computer, which hold its user's name, to `<crate>-<version>/src/…` and `library/…`.
- * Added to the flags the environment gives; cargo then ignores `rustflags` of a cargo config.
+ * Added to the flags the environment gives; cargo then ignores `rustflags` of a cargo config, so
+ * the stack's size, explained in `.cargo/config.toml`, is given here again.
  */
 function rustFlags(): string {
   const run = (command: string, args: string[]) =>
@@ -65,6 +66,7 @@ function rustFlags(): string {
     process.env.CARGO_ENCODED_RUSTFLAGS?.split("\x1f") ?? process.env.RUSTFLAGS?.split(/\s+/) ?? [];
   return [
     ...given.filter((flag) => flag !== ""),
+    "-Clink-arg=-zstack-size=2097152",
     ...[...folders].map((folder) => `--remap-path-prefix=${folder}=`),
     `--remap-path-prefix=${library}=library`,
   ].join("\x1f");

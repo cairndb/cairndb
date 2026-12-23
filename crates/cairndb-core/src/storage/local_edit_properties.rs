@@ -409,21 +409,49 @@ fn run_case(seed: u64, reached: &mut Reached) {
     }
 }
 
-#[test]
-fn local_edits_by_the_shortcut_equal_the_full_computation() {
+/// The random cases, in parts that a test runner runs side by side.
+mod local_edits_by_the_shortcut_equal_the_full_computation {
+    use super::run_part;
+
+    #[test]
+    fn part_one() {
+        run_part(0);
+    }
+
+    #[test]
+    fn part_two() {
+        run_part(1);
+    }
+
+    #[test]
+    fn part_three() {
+        run_part(2);
+    }
+
+    #[test]
+    fn part_four() {
+        run_part(3);
+    }
+}
+
+const PARTS: u64 = 4;
+
+/// Runs one part of the cases; a single case asked for runs in the first part.
+fn run_part(part: u64) {
     if let Some(case) = random::optional_setting("LOCAL_EDIT", "CASE") {
-        run_case(case, &mut Reached::default());
+        if part == 0 {
+            run_case(case, &mut Reached::default());
+        }
         return;
     }
     let cases: u64 = random::setting("LOCAL_EDIT", "CASES", 1000);
     let seed: u64 = random::setting("LOCAL_EDIT", "SEED", 0x1c4e_3e17);
-    let mut seeds = Random(seed);
     let mut reached = Reached::default();
-    for _ in 0..cases {
-        run_case(seeds.next(), &mut reached);
+    for case_seed in random::part_of_cases(seed, cases, part, PARTS) {
+        run_case(case_seed, &mut reached);
     }
     println!(
-        "local edits: {cases} random cases passed (seed {seed}); {} edits took the shortcut, {} of them in a record in conflict; {} received writes took it, and {} more in sends with forged `saw` vectors; {} steps with a conflict; {} schema moves",
+        "local edits: {cases} random cases, part {part} of {PARTS}, passed (seed {seed}); {} edits took the shortcut, {} of them in a record in conflict; {} received writes took it, and {} more in sends with forged `saw` vectors; {} steps with a conflict; {} schema moves",
         reached.shortcuts,
         reached.in_conflict,
         reached.received,

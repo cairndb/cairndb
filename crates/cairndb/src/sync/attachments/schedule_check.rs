@@ -25,8 +25,10 @@
 //! turn here, the look for what the option wants (`fetching`), and how many are tried in one
 //! host call. `tests/sync_host` tests those. By default everything may happen with two streams, and
 //! with one stream, the uploads and the deletions; two streams with the uploads are checked with
-//! fewer events. `CAIRNDB_SCHEDULE_STREAMS=3` runs everything with three streams, the uploads and
-//! the deletions, for a long time in a release build: the workflow `long-checks.yml` does.
+//! fewer events. `CAIRNDB_SCHEDULE_STREAMS=3` checks everything with two streams, the uploads and
+//! the deletions, then three streams, either alone or with the uploads and fewer events: a minute
+//! in a release build, as the workflow `long-checks.yml` runs it. Everything at once with three
+//! streams has too many states for the memory of a common computer.
 //!
 //! How long a stream waits that the relay does not have grows, and the schedule is told the time;
 //! here each such wait may be the shortest or a longer one, which covers any way it can grow.
@@ -294,6 +296,14 @@ const ANSWERS: &[Answer] = &[
     Answer::MissingAgain,
     Answer::Discarded,
     Answer::StorageFails,
+];
+
+const FEWER_ANSWERS: &[Answer] = &[
+    Answer::Part,
+    Answer::Drips,
+    Answer::Refused,
+    Answer::Holds,
+    Answer::Silent,
 ];
 
 impl<R: Rule> World<R> {
@@ -568,18 +578,24 @@ fn a_transfer_that_is_good_is_sent_however_the_others_fail() {
         .ok()
         .and_then(|n| n.parse().ok());
     let checks = match larger {
-        Some(streams) => [Who::Stream(0), Who::Upload, Who::Deletion]
-            .map(|victim| Check::of_all(streams, true, victim))
-            .to_vec(),
+        Some(streams) => {
+            let mut checks = [Who::Stream(0), Who::Upload, Who::Deletion]
+                .map(|victim| Check::of_all(streams - 1, true, victim))
+                .to_vec();
+            checks.push(Check {
+                uploads: false,
+                ..Check::of_all(streams, false, Who::Stream(0))
+            });
+            checks.push(Check {
+                answers: FEWER_ANSWERS,
+                restarts: false,
+                ..Check::of_all(streams, false, Who::Stream(0))
+            });
+            checks
+        }
         None => vec![
             Check {
-                answers: &[
-                    Answer::Part,
-                    Answer::Drips,
-                    Answer::Refused,
-                    Answer::Holds,
-                    Answer::Silent,
-                ],
+                answers: FEWER_ANSWERS,
                 restarts: false,
                 ..Check::of_all(2, false, Who::Stream(0))
             },

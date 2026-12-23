@@ -91,20 +91,14 @@ pedantic = { level = "warn", priority = -1 }
 lto = "thin"
 codegen-units = 1
 
-# SQLite's C code and the core, built with optimisations for tests too: the merge property test
-# runs 10 000 cases in CI.
-[profile.dev.package.libsqlite3-sys]
+# Every dependency (SQLite's C code and the cryptography among them) and the core, built with
+# optimisations for tests too: the property tests run thousands of cases. Dependencies are built
+# once, so an edit costs no more.
+[profile.dev.package."*"]
 opt-level = 3
 
 [profile.test.package.cairndb-core]
 opt-level = 2
-
-# Argon2id with 64 MiB, as the key file vector uses, takes seconds without optimisations.
-[profile.dev.package.argon2]
-opt-level = 3
-
-[profile.dev.package.blake2]
-opt-level = 3
 
 # The wasm file of the npm package: optimised for size, which costs no measurable speed there.
 [profile.wasm]
