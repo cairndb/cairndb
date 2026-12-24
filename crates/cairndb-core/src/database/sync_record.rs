@@ -247,7 +247,7 @@ impl SyncRecord {
     }
 }
 
-const ALL_META: [SyncMeta; 10] = [
+pub(super) const ALL_META: [SyncMeta; 10] = [
     SyncMeta::SyncId,
     SyncMeta::Identity,
     SyncMeta::Target,
@@ -492,7 +492,7 @@ impl Database {
     }
 
     /// What this device's reports tell the others of what the core holds (`spec/sync.md`
-    /// section 8.1): how many transactions it has quarantined, and the device ids whose transactions it refuses with `writeIdReused`.
+    /// section 8.1): how many transactions it has quarantined that may come back, and the device ids whose transactions it refuses with `writeIdReused`.
     ///
     /// **Unstable**: for the sync host. It may change or go in any version, without notice.
     ///
@@ -500,9 +500,11 @@ impl Database {
     ///
     /// `storage` when SQLite fails.
     pub fn quarantine_counts(&self) -> Result<(u64, Vec<DeviceId>)> {
-        let all: i64 = self
-            .conn
-            .query_row("SELECT count(*) FROM cairn_quarantine", [], |r| r.get(0))?;
+        let all: i64 = self.conn.query_row(
+            "SELECT count(*) FROM cairn_quarantine WHERE reason != 'startedOver'",
+            [],
+            |r| r.get(0),
+        )?;
         let refused = self
             .column_list("SELECT id FROM cairn_devices WHERE refused = 1 ORDER BY id")?
             .into_iter()
@@ -766,7 +768,7 @@ impl Database {
 }
 
 /// `bytes` as an array of `N`, or `storage` when another length is kept.
-fn fixed<const N: usize>(bytes: Vec<u8>) -> Result<[u8; N]> {
+pub(super) fn fixed<const N: usize>(bytes: Vec<u8>) -> Result<[u8; N]> {
     bytes.try_into().map_err(|_| {
         Error::new(
             ErrorKind::Storage,

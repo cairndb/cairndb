@@ -11,7 +11,7 @@ use cairndb_core::{
 use cairndb_crypto::{OsRandom, decrypt_stream, encrypt_stream, padded_length};
 use cairndb_sync::Compression;
 use cairndb_sync::batch::OwnChain;
-use cairndb_sync::device_list::{DeviceId, Entry as ListEntry, Hash, SyncId};
+use cairndb_sync::device_list::{DeviceId, Entry as ListEntry, Hash, Kind as ListKind, SyncId};
 use cairndb_sync::protocol::{
     Action, AskedChange, ContentKey, Event, Failed, NewKeysReason, NotLoaded, Notice, SyncState,
 };
@@ -77,8 +77,24 @@ impl Kept {
         let outbox = self.outbox.take();
         let change = self.change.take();
         let notices = self.notices.take();
-        let any = outbox.is_some() || change.is_some() || notices.is_some();
+        let mut any = outbox.is_some() || change.is_some() || notices.is_some();
+        if !self.forgotten.is_empty() {
+            // One the relay refused is made again as another entry.
+            let before = state.own_removals.len();
+            let forgotten = &self.forgotten;
+            state.own_removals.retain(|hash| !forgotten.contains(hash));
+            any |= state.own_removals.len() != before;
+        }
         if let Some((entries, grants, paired_adds)) = outbox {
+            // The outbox holds only what this device signed.
+            for entry in entries.iter().filter_map(|e| ListEntry::decode(e).ok()) {
+                let hash = entry.hash();
+                if matches!(entry.body().kind, ListKind::RemoveDevice { .. })
+                    && !state.own_removals.contains(&hash)
+                {
+                    state.own_removals.push(hash);
+                }
+            }
             state.outbox_entries = entries;
             state.outbox_grants = grants;
             state.paired_adds = paired_adds;

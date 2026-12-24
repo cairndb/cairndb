@@ -98,6 +98,18 @@ db.on("recovery", (event) => {
 await db.sync.recover(await askForWords());
 // #endregion recover
 
+// #region start-over
+// on the one device whose records the person chose to keep
+const preview = await db.sync.previewStartOver();
+for (const device of preview.setAside) {
+  console.log(device.fingerprint, device.removedBy, device.records, device.staysOut);
+}
+if (await askPerson("Make a new database with these records?")) {
+  const made = await db.sync.startOver(preview.token);
+  showOnce(made.recoveryWords); // new words: the old ones do not open the new database
+}
+// #endregion start-over
+
 // #region remove
 await db.sync.removeDevices(["0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"]);
 // #endregion remove

@@ -7,10 +7,11 @@ use cairndb_core::{Database, Durability, Error, ErrorKind, Result, SyncChange, S
 use cairndb_crypto::{Key, OsRandom, PrivateKeys};
 use cairndb_sync::SendError;
 use cairndb_sync::batch::OwnChain;
-use cairndb_sync::device_list::{DeviceId, Fingerprint, SyncId, device_id};
+use cairndb_sync::device_list::{DeviceId, Fingerprint, MAX_FIRST_DEVICE_IDS, SyncId, device_id};
 use cairndb_sync::protocol::{
     Action, AttachmentStore, Connection, DatabaseSync, Event, Failed, NewDatabase, PairingError,
-    PairingId, PairingUpdate, RecoveryUpdate, SessionToken, State, Status, SyncOptions, SyncState,
+    PairingId, PairingUpdate, RecoveryUpdate, SessionToken, State, Status, StatusError,
+    SyncOptions, SyncState,
 };
 use zeroize::Zeroizing;
 
@@ -80,6 +81,7 @@ pub enum HostUpdate {
 /// fails with `storage` until the app drops the host and makes it again with
 /// [`SyncHost::resume`] (or, before the database syncs, [`SyncHost::for_pairing`]). A random
 /// source that gives no bytes fails only the call.
+#[allow(clippy::struct_excessive_bools)] // each flag is one independent step of the exchange
 pub struct SyncHost {
     pub(super) machine: Connection,
     /// The host's time at the last call, and how far it is ahead of the app's clock, which was
@@ -107,7 +109,7 @@ pub struct SyncHost {
     /// The keys made for each pairing of this device as the new one.
     pub(super) pairing_keys: BTreeMap<PairingId, Fingerprint>,
     /// The keys made for a recovery that has not found its database.
-    recovery_keys: Option<Fingerprint>,
+    pub(super) recovery_keys: Option<Fingerprint>,
     pub(super) updates: Vec<HostUpdate>,
     /// The smallest padded length of a snapshot's content (`paddingMinimum`).
     pub(super) padding_minimum: u64,
@@ -119,6 +121,9 @@ pub struct SyncHost {
     pub(super) claim_refused: bool,
     /// How many times the machine was made again, so that no action of an old one is carried.
     pub(super) generation: u64,
+    /// New keys are needed while other ids of the `create` still hold unsent writes, which would
+    /// be lost to the others: nothing more is sent (`spec/sync.md` section 7.9).
+    pub(super) first_upload_stopped: bool,
     /// Earlier keys whose seeds were forgotten, in this process.
     pub(super) forgotten: std::collections::BTreeSet<Fingerprint>,
     /// A step failed part way: the file may be behind the machine, so the host takes no more
@@ -155,29 +160,14 @@ impl SyncHost {
         }
         let mut host = Self::new(new)?;
         keys::forget_pending(db, host.store.as_ref())?;
-        let mut sync_id = [0; 16];
-        let mut epoch_key = Zeroizing::new([0; 32]);
-        random(&mut sync_id)?;
-        random(epoch_key.as_mut())?;
         let device = keys::make_pending(db, host.store.as_ref())?;
         let fingerprint = device.public_keys().fingerprint();
         let device_ids = db.own_device_ids()?;
-        let made = DatabaseSync::create(
-            NewDatabase {
-                sync_id,
-                identity,
-                device,
-                device_ids,
-                epoch_key: Key::copy_from(&epoch_key),
-                admission: admission.clone(),
-            },
-            &OsRandom,
-        );
-        let sync = match made {
-            Ok(sync) => sync,
+        let (sync_id, sync) = match first_steps(identity, device, device_ids, admission.clone()) {
+            Ok(made) => made,
             Err(e) => {
                 keys::forget_pending(db, host.store.as_ref())?;
-                return Err(send_error(&e));
+                return Err(e);
             }
         };
         host.state = SyncState {
@@ -360,9 +350,7 @@ impl SyncHost {
 
     fn new(new: NewSync<'_>) -> Result<Self> {
         if !over_tls(new.origin) {
-            return Err(invalid(
-                "the relay is reached over TLS (https:); http: only for a relay on this machine",
-            ));
+            return Err(no_tls());
         }
         let machine = Connection::new(new.origin, new.options)
             .map_err(|_| invalid("the relay's origin or the sync options are not valid"))?;
@@ -389,6 +377,7 @@ impl SyncHost {
             started: false,
             claim_refused: false,
             generation: 0,
+            first_upload_stopped: false,
             forgotten: std::collections::BTreeSet::new(),
             broken: false,
             #[cfg(feature = "attachments")]
@@ -433,8 +422,15 @@ impl SyncHost {
     /// left (`pendingAttachments`, as of its last call) and the notices of transfers.
     #[must_use]
     pub fn status(&self) -> Option<Status> {
-        #[cfg_attr(not(feature = "attachments"), allow(unused_mut))]
         let mut status = self.machine.status(&self.sync_id?)?;
+        if self.first_upload_stopped {
+            status.state = State::Stopped;
+            status.error = Some(StatusError {
+                name: "firstUploadStopped",
+                code: None,
+                retry_at: None,
+            });
+        }
         #[cfg(feature = "attachments")]
         self.transfers.add_to(&mut status);
         if self.ahead > 0 {
@@ -559,7 +555,11 @@ impl SyncHost {
         let current = self
             .status()
             .is_some_and(|s| s.devices.iter().any(|d| d.this_device && d.current));
-        if self.state.new_keys_needed.is_some() && self.previous.is_none() && current {
+        let new_keys = self.state.new_keys_needed.is_some() && self.previous.is_none() && current;
+        // The relay holds other batches under this device's ids, or nothing it can use there, and
+        // no later keys could send the rest as it is: the person starts over again.
+        self.first_upload_stopped = new_keys && !self.unsent_first_ids(db)?.is_empty();
+        if new_keys && !self.first_upload_stopped {
             self.replace_keys(db, now)?;
         }
         self.hand_own(db, now)
@@ -661,6 +661,43 @@ impl SyncHost {
     }
 }
 
+/// A new database's machine (`spec/sync.md` section 7.2), with a new sync id and epoch 1's key
+/// from the operating system's random source: `identity` signs the `create`, which names the
+/// first `device` and the `device_ids` its log uses.
+pub(super) fn first_steps(
+    identity: &PrivateKeys,
+    device: PrivateKeys,
+    device_ids: Vec<DeviceId>,
+    admission: Option<Vec<u8>>,
+) -> Result<(SyncId, DatabaseSync)> {
+    check_first_ids(&device_ids)?;
+    let mut sync_id = [0; 16];
+    let mut epoch_key = Zeroizing::new([0; 32]);
+    random(&mut sync_id)?;
+    random(epoch_key.as_mut())?;
+    let new = NewDatabase {
+        sync_id,
+        identity,
+        device,
+        device_ids,
+        epoch_key: Key::copy_from(&epoch_key),
+        admission,
+    };
+    let sync = DatabaseSync::create(new, &OsRandom).map_err(|e| send_error(&e))?;
+    Ok((sync_id, sync))
+}
+
+/// Fails when a `create` cannot name all of `device_ids`.
+pub(super) fn check_first_ids(device_ids: &[DeviceId]) -> Result<()> {
+    if device_ids.len() > MAX_FIRST_DEVICE_IDS {
+        return Err(invalid(
+            "too many device ids wrote what the database holds: export it, and import that into a \
+             new database",
+        ));
+    }
+    Ok(())
+}
+
 /// A synced database must be durable at every commit (`spec/storage.md` section 4.5).
 fn check_can_sync(db: &Database) -> Result<()> {
     if db.durability() != Durability::Full {
@@ -715,6 +752,10 @@ pub(super) fn no_random() -> Error {
     )
 }
 
+pub(super) fn no_tls() -> Error {
+    invalid("the relay is reached over TLS (https:); http: only for a relay on this machine")
+}
+
 pub(super) fn invalid(message: &str) -> Error {
     Error::new(ErrorKind::InvalidValue, message)
 }
@@ -735,7 +776,7 @@ pub(super) fn send_error<E>(error: &SendError<E>) -> Error {
 
 /// Whether `origin` is reached over TLS (`spec/sync.md` section 4.1), or is plain `http:` on
 /// this machine (a loopback host), for a relay run while developing or testing.
-fn over_tls(origin: &str) -> bool {
+pub(super) fn over_tls(origin: &str) -> bool {
     if origin.starts_with("https://") {
         return true;
     }

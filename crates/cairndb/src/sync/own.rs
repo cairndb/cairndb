@@ -73,7 +73,45 @@ impl SyncHost {
         if self.owns_core_id(db) && !db.has_unsent_under_earlier_id()? {
             return Ok(());
         }
+        // The keys that the `create` names must stay until the relay has it, and until what other
+        // ids wrote before is sent: no later keys own those ids.
+        if !self.state.created || !self.unsent_first_ids(db)?.is_empty() {
+            return Ok(());
+        }
         self.handle(db, Event::IdNotOwned { sync_id }, now)
+    }
+
+    /// The other ids that the `create` names beside the core's, with writes in no batch yet: those
+    /// of a database that started over, or was copied before it synced. Each is sent under itself,
+    /// as moving them together would make each write count as having seen those before it, and
+    /// close open conflicts (`spec/sync.md` section 7.9). Each with its last write.
+    ///
+    /// Not an id left for another copy, which holds the same writes and sends them, nor one with
+    /// a cut-off.
+    pub(super) fn unsent_first_ids(&self, db: &Database) -> Result<Vec<(DeviceId, u64)>> {
+        let (Some(sync_id), Some(keys)) = (self.sync_id, self.keys) else {
+            return Ok(Vec::new());
+        };
+        let Some(sync) = self.machine.database(&sync_id) else {
+            return Ok(Vec::new());
+        };
+        let core = db.device_id();
+        let derived = device_id(&sync_id, &keys);
+        let mut first = sync.bound_ids();
+        first.retain(|id| *id != core && *id != derived);
+        if first.is_empty() {
+            return Ok(Vec::new());
+        }
+        let excluded = db.excluded_ids()?;
+        let sealed: BTreeMap<DeviceId, u64> = db.sealed_own_ids()?.into_iter().collect();
+        let held = db.version_vector()?;
+        Ok(first
+            .into_iter()
+            .filter(|id| !excluded.contains(id))
+            .filter_map(|id| Some((id, *held.get(&id)?, *sealed.get(&id)?)))
+            .filter(|(_, held, sealed)| held > sealed)
+            .map(|(id, held, _)| (id, held))
+            .collect())
     }
 
     /// New device keys (`spec/sync.md` section 7.9), after the machine asked for them. In one
@@ -172,28 +210,42 @@ impl SyncHost {
     /// Hands the machine the transactions of the core's current id it has not handed yet, a
     /// part at a time: only while the current keys own that id and no new keys are awaited,
     /// so that nothing is sealed under an id another copy also uses (`spec/sync.md` section
-    /// 7.9).
+    /// 7.9). Those of the other ids that the `create` names go with them.
     pub(super) fn hand_own(&mut self, db: &mut Database, now: u64) -> Result<()> {
         let Some(sync_id) = self.sync_id else {
             return Ok(());
         };
-        if self.joining() || !self.owns_core_id(db) || self.state.new_keys_needed.is_some() {
+        if self.joining() || self.state.new_keys_needed.is_some() {
             return Ok(());
         }
-        let core = db.device_id();
-        let generation = self.generation;
         let held = db.version_vector()?;
+        let mut last = self.unsent_first_ids(db)?;
+        if self.owns_core_id(db) {
+            let core = db.device_id();
+            last.extend(held.get(&core).map(|held| (core, *held)));
+        }
+        let handed = |id: &DeviceId| self.handed.get(id).copied().unwrap_or(0);
+        last.retain(|(id, held)| *held > handed(id));
+        if last.is_empty() {
+            return Ok(());
+        }
+        let generation = self.generation;
         let mut vector: BTreeMap<DeviceId, u64> = held.keys().map(|id| (*id, u64::MAX)).collect();
-        vector.insert(core, self.handed.get(&core).copied().unwrap_or(0));
+        vector.extend(last.iter().map(|(id, _)| (*id, handed(id))));
         let mut after = None;
         loop {
             let page = db.entries_page(&vector, after, 1 << 20)?;
             if !page.entries.is_empty() {
-                let transactions = page
+                let mut transactions: Vec<Vec<u8>> = page
                     .entries
                     .into_iter()
                     .map(crate::Entry::into_bytes)
                     .collect();
+                if last.len() > 1 {
+                    // A batch holds one id's: together, they make few batches. A transaction's
+                    // encoding starts with the id: an array's head, a byte string's, 16 bytes.
+                    transactions.sort_by(|a, b| a.get(2..18).cmp(&b.get(2..18)));
+                }
                 self.handle(
                     db,
                     Event::Transactions {
@@ -212,9 +264,7 @@ impl SyncHost {
                 None => break,
             }
         }
-        if let Some(&last) = held.get(&core) {
-            self.handed.insert(core, last);
-        }
+        self.handed.extend(last);
         Ok(())
     }
 }

@@ -16,6 +16,10 @@ use crate::error::Error;
 /// kind, is about 7.1 KiB in suite 1.
 pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
 
+/// The most device ids a `create` of this crate names (`spec/sync.md` section 14): an entry
+/// that removes the device gives the cut-off of each, and must stay below [`MAX_ENTRY_BYTES`].
+pub const MAX_FIRST_DEVICE_IDS: usize = 512;
+
 /// A SHA-256 hash: an entry's name in parents and heads, or a batch's hash in a cut-off.
 pub type Hash = [u8; 32];
 /// The fingerprint of a device's or the identity's keys (`spec/encryption.md` section 4.3).

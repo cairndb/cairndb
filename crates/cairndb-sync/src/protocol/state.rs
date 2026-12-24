@@ -86,6 +86,11 @@ pub struct SyncState {
     /// When this device last gave batch numbers up, from
     /// [`Action::GaveUpAt`](super::Action::GaveUpAt).
     pub gave_up_at: Vec<u64>,
+    /// The hashes of the `removeDevice` entries this device signed itself, under its keys now or
+    /// earlier ones, from [`Action::Outbox`](super::Action::Outbox). A copy of its files can sign
+    /// others with the same keys. The machine does not read it: it is for starting over
+    /// (`spec/sync.md` section 7.11).
+    pub own_removals: Vec<Hash>,
 }
 
 /// How often the relay said that it holds another batch under an own number, and showed bytes
@@ -131,6 +136,7 @@ mod key {
     pub(super) const NOTICES: u64 = 19;
     pub(super) const RELAY_FAULTS: u64 = 20;
     pub(super) const GAVE_UP_AT: u64 = 21;
+    pub(super) const OWN_REMOVALS: u64 = 22;
 }
 
 impl SyncState {
@@ -223,6 +229,10 @@ impl SyncState {
             key::GAVE_UP_AT,
             (!self.gave_up_at.is_empty()).then(|| Item::Array(times.collect())),
         );
+        put(
+            key::OWN_REMOVALS,
+            list(&self.own_removals, |hash| bytes(hash)),
+        );
         Item::Map(
             parts
                 .into_iter()
@@ -298,6 +308,7 @@ impl SyncState {
                     }
                 }
                 key::GAVE_UP_AT => state.gave_up_at = some_of(item, unsigned)?,
+                key::OWN_REMOVALS => state.own_removals = some_of(item, fixed)?,
                 _ => return Err(Error::Malformed),
             }
         }

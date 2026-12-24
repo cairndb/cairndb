@@ -45,8 +45,8 @@ use super::status::{
 };
 use crate::batch::{Gatherer, Header, Link, OwnChain};
 use crate::device_list::{
-    Body as EntryBody, DeviceId, DeviceList, Entry, Fingerprint, Hash, KeyBytes, Kind, SyncId,
-    device_id,
+    Body as EntryBody, DeviceId, DeviceList, Entry, Fingerprint, Hash, KeyBytes, Kind, LastBatch,
+    MAX_FIRST_DEVICE_IDS, SyncId, device_id,
 };
 use crate::error::Error;
 use crate::keys::EpochKeys;
@@ -391,7 +391,8 @@ impl DatabaseSync {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidValue`] when the device ids are none or not in increasing order; the
+    /// [`Error::InvalidValue`] when the device ids are none or not in increasing order;
+    /// [`Error::TooLarge`] when they are more than [`MAX_FIRST_DEVICE_IDS`]; the
     /// random source's error when it has no random bytes to give.
     pub fn create<R: RandomSource + ?Sized>(
         new: NewDatabase<'_>,
@@ -535,6 +536,7 @@ impl DatabaseSync {
                     notices,
                     relay_faults,
                     gave_up_at,
+                    own_removals: _,
                 },
         } = stored;
         check_resumed_ids(&device_ids)?;
@@ -1743,7 +1745,7 @@ impl DatabaseSync {
                 heads.map(|(id, &n)| (id, cutoffs.get(id).map_or(n, |c| n.min(c.number))));
             counting
                 .map(|(id, n)| n.saturating_sub(self.fetched.get(id).copied().unwrap_or(0)))
-                .sum()
+                .fold(0, u64::saturating_add)
         });
         let own_error = if self.starts_above_a_cutoff() {
             Some(CUTOFF_BELOW_SNAPSHOT)
@@ -1770,6 +1772,61 @@ impl DatabaseSync {
             snapshot: self.current_snapshot(),
             pending_attachments: PendingAttachments::default(),
         }
+    }
+
+    /// The device ids the device list binds to this device's keys: those its `create` names, or
+    /// the one derived from the keys.
+    #[must_use]
+    pub fn bound_ids(&self) -> Vec<DeviceId> {
+        self.known_ids(&self.fingerprint)
+    }
+
+    /// How many batches the relay has that this device has not taken in, those it set aside unread
+    /// too; none while there is no session, as the relay may have more.
+    #[must_use]
+    pub fn unread_batches(&self) -> Option<u64> {
+        let relay = self
+            .relay
+            .as_ref()
+            .filter(|_| self.session == Session::Open)?;
+        let unread = relay.batch_heads.iter().map(|(id, &head)| {
+            let processed = self.processed.get(id).copied().unwrap_or(0);
+            let above = (*id, processed + 1)..=(*id, head.max(processed + 1));
+            let done = self.done.range(above).count() as u64;
+            head.saturating_sub(processed).saturating_sub(done)
+        });
+        // A relay can name any number.
+        Some(unread.fold(0, u64::saturating_add))
+    }
+
+    /// The last write of the batch that an entry signed by this device names of `device_id`. This
+    /// device held it, with every batch before it. If it no longer has the batch, the last write
+    /// of the last one below it that it has. 0 when the entry names none.
+    #[must_use]
+    pub fn last_write_named(&self, device_id: DeviceId, named: &LastBatch) -> u64 {
+        let Some(hash) = named.hash else {
+            return 0;
+        };
+        let cutoff = crate::device_list::Cutoff {
+            number: named.number,
+            hashes: [hash].into(),
+        };
+        let started = self.started_batch(device_id);
+        if let Some(link) = self.received_link(device_id, named.number) {
+            return if link.hash == hash {
+                link.last_write
+            } else {
+                0
+            };
+        }
+        self.own_batch_named(device_id, &cutoff).unwrap_or_else(|| {
+            let held = self.held.range((device_id, 0)..(device_id, named.number));
+            let started = started.filter(|(number, _)| *number < named.number);
+            held.map(|(_, link)| link.last_write)
+                .chain(started.map(|(_, link)| link.last_write))
+                .max()
+                .unwrap_or(0)
+        })
     }
 
     /// The epochs of the batches that wait here for a key. Not of those above a removed device's
@@ -2091,6 +2148,9 @@ fn check_resumed_ids(ids: &[DeviceId]) -> Result<(), Error> {
 }
 
 fn check_device_ids(ids: &[DeviceId]) -> Result<(), Error> {
+    if ids.len() > MAX_FIRST_DEVICE_IDS {
+        return Err(Error::TooLarge);
+    }
     if ids.is_empty() || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(Error::InvalidValue);
     }

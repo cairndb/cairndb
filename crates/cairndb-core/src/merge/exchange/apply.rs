@@ -37,6 +37,16 @@ pub(crate) enum Partly {
     Undone,
 }
 
+/// Where the transactions to take in come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    /// Another device.
+    Received,
+    /// This device's quarantine. It took them in, or kept them, before their device reused write
+    /// ids if it did, so that does not refuse them.
+    Quarantine,
+}
+
 /// What became of one entry.
 enum Outcome {
     Applied(TouchedRecords),
@@ -127,11 +137,11 @@ impl Database {
             return Ok(ApplyReport::default());
         }
         self.in_received_transaction(Partly::Kept, |db, touched| {
-            let mut report = db.apply_in_transaction(entries, touched)?;
+            let mut report = db.apply_in_transaction(entries, Source::Received, touched)?;
             // A quarantined transaction may have waited for one of these, and one held back
             // here for it in turn.
             while db.take_back_waiting(touched)? && report.held_back > 0 {
-                let again = db.apply_in_transaction(entries, touched)?;
+                let again = db.apply_in_transaction(entries, Source::Received, touched)?;
                 report = ApplyReport {
                     applied: report.applied + again.applied,
                     already_held: report.already_held,
@@ -227,6 +237,7 @@ impl Database {
     pub(super) fn apply_in_transaction(
         &mut self,
         entries: &[Entry],
+        source: Source,
         touched: &mut Vec<TouchedRecords>,
     ) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
@@ -259,7 +270,8 @@ impl Database {
                 || received.device == self.local.id
                 || received.device == self.device
                 || received.saw.iter().any(|(id, _)| *id == self.local.id)
-                || self.sender_refused(&mut queue.refused, received.device)?;
+                || source == Source::Received
+                    && self.sender_refused(&mut queue.refused, received.device)?;
             queue.needs[index] = std::iter::once((received.device, received.first - 1))
                 .chain(received.saw.iter().copied())
                 .collect();
@@ -290,7 +302,7 @@ impl Database {
             // It decoded in the first pass, so this cannot fail.
             let received = decode(&entries[index].bytes)?;
             let outcome = self
-                .apply_one(&received, &rules, &mut walls)
+                .apply_one(&received, source, &rules, &mut walls)
                 .inspect_err(|_| {
                     // The entry's savepoint was rolled back, and with it what it reported.
                     self.drop_reports_since(reports);
@@ -361,7 +373,7 @@ impl Database {
         held_ok: bool,
     ) -> Result<()> {
         let not_now = |why: &str| Err(Error::new(ErrorKind::InvalidValue, why.to_owned()));
-        match self.apply_one(received, rules, walls)? {
+        match self.apply_one(received, Source::Received, rules, walls)? {
             Outcome::Applied(_) => {
                 walls.taken_in(
                     received.device,
@@ -384,6 +396,7 @@ impl Database {
     fn apply_one(
         &mut self,
         received: &Received,
+        source: Source,
         rules: &Rules,
         walls: &mut WallCache,
     ) -> Result<Outcome> {
@@ -438,7 +451,7 @@ impl Database {
                 "a transaction uses write ids this device holds for a different transaction",
             )));
         }
-        if refused {
+        if refused && source == Source::Received {
             return Ok(Outcome::Refused(Error::new(
                 ErrorKind::WriteIdReused,
                 "an earlier transaction of this device reused write ids; its writes are refused",

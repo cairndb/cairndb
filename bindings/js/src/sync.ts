@@ -5,6 +5,7 @@
  */
 
 import type { Request, SyncCall } from "./protocol.ts";
+import type { StartOverChoice, StartOverOptions, StartOverReport } from "./start-over.ts";
 
 /** Where sync of the database is (`spec/sync.md` section 15). */
 export type SyncState =
@@ -355,6 +356,40 @@ export class DatabaseSync {
     options: { anyway?: boolean } = {},
   ): Promise<void> {
     await this.#call("reset", recoveryWords, [...keep], options.anyway === true);
+  }
+
+  /**
+   * What `startOver` would do now, for the person to read and agree to. Changes nothing.
+   *
+   * @throws {InvalidValueError} if the database does not sync, or still loads and `anyway` is not
+   * given, or if `leaveOut` names this device or one the database does not know (`invalidValue`).
+   */
+  async previewStartOver(options: StartOverChoice = {}): Promise<StartOverReport> {
+    return (await this.#call("previewStartOver", { ...options })) as StartOverReport;
+  }
+
+  /**
+   * Makes this device the first of a **new** database, with all its records, for when the recovery
+   * words are lost or someone else has them, or the relay is gone or cannot be trusted. Returns
+   * new recovery words: show them to the person once, to write down.
+   *
+   * `token` is of the `previewStartOver` the person agreed to; give the same `leaveOut` and
+   * `anyway`. No other device follows: pair each one again, with an empty database, once
+   * `pendingUp` is 0. The relay is the one the database was opened with. The event
+   * `startOverProgress` tells how far a large database is.
+   *
+   * @throws {InvalidValueError} if what the preview showed no longer holds (`invalidValue`): show
+   * a new one. Also if that preview has a `maybeOwn` above 0 and `leaveOut` is not given: ask the
+   * person, and show a preview with their choice. Nothing is changed then.
+   */
+  async startOver(
+    token: string,
+    options: StartOverOptions = {},
+  ): Promise<{ recoveryWords: string; report: StartOverReport }> {
+    return (await this.#call("startOver", { ...options, token })) as {
+      recoveryWords: string;
+      report: StartOverReport;
+    };
   }
 
   /** The recovery words again, when `change` waits for `words` (`syncIdentityNeeded`). */

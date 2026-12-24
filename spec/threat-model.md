@@ -159,6 +159,14 @@ When encryption is turned on for an existing database, or its file key changed, 
 
 Losing every device loses nothing that the relay holds while the person has the recovery words: a new device recovers with them (section 4, claim 8). What a lost device had not sent is gone, and so is everything if the relay's own data is gone.
 
+While one honest device is left, losing the words loses nothing: the person starts over on it, with a new database, new keys and new words ([sync.md section 7.11](sync.md#711-starting-over)). This is also the way out when a thief has the words, or the relay is not trusted. The old devices, keys and words can then neither read nor write the new database. What it does not do:
+
+- It takes nothing back that a thief read, or wrote before they were removed. What the thief wrote afterwards is set aside, and the person sees how much, and how many records it deletes, before choosing.
+- Attachments keep their keys and addresses. A relay that holds both databases can link them by the addresses, and a thief with the old log can read an old attachment that a relay gives them.
+- The old database stays at its relay until the operator deletes it.
+- It cannot tell who used this device's keys. Someone with a copy of the device's files signs as the device does. So it keeps a list of the removals it made itself, and a removal with its keys that is not on the list is shown to the person and leaves nothing out by itself. Work under its earlier keys that it does not know it wrote is a copy's, or its own from before a backup was put back: the person has to say whether it stays out. A thief who can also change the device's own files can change that list.
+- It cannot tell an honest device from a stolen one. Whoever holds a device can start over with what it holds, as they could with an export.
+
 Losing every device and the recovery words loses the data that synced. No one can recover it: not the relay operator, not the developer, not CairnDB's maintainers. A database that does not sync is lost if its file key, or its key file, is lost and the app has no other way to unlock it. A backup of the database file must include its key file.
 
 ### 5.12 Side channels and traffic analysis

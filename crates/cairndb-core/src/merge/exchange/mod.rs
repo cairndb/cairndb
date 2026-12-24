@@ -14,6 +14,8 @@
 //! - [`apply`]: applying entries, each in a savepoint of one SQLite transaction.
 //! - [`queue`]: the order entries are tried in, each once it holds what it needs.
 //! - [`set_aside`]: quarantine and take-back for sync's cut-offs.
+//! - `set_aside_work`: what each device's set-aside transactions hold, for a person to judge
+//!   (feature `sync`).
 //! - [`snapshot`]: a snapshot's content, made from the log and taken in by an empty database,
 //!   or by one that starts again from it.
 //! - [`to_compute`]: the records taken-in transactions leave to compute once, at the end.
@@ -26,6 +28,8 @@ mod queue;
 #[cfg(test)]
 mod removed_fields_tests;
 mod set_aside;
+#[cfg(feature = "sync")]
+mod set_aside_work;
 mod snapshot;
 #[cfg(test)]
 mod stated_version_tests;
@@ -45,6 +49,8 @@ pub(crate) use entry::{
 pub use set_aside::SetAsideReport;
 #[cfg(feature = "sync")]
 pub(crate) use set_aside::{MovedWrites, cap, raise};
+#[cfg(feature = "sync")]
+pub use set_aside_work::SetAsideWork;
 #[cfg(feature = "raw-entries")]
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotLoad, SnapshotReport};
 pub(crate) use to_compute::ToCompute;

@@ -58,6 +58,14 @@ export interface WasmSync {
   cancelChange(db: unknown, now: number): void;
   reset(db: unknown, words: string, keep: string[], anyway: boolean, now: number): void;
   sendReset(db: unknown, words: string, now: number): void;
+  previewStartOver(db: unknown, options: object): unknown;
+  /** Returns `{ recoveryWords, report }`. */
+  startOver(
+    db: unknown,
+    options: object,
+    progress: (done: number, total: number) => void,
+    now: number,
+  ): unknown;
   free(): void;
 }
 
@@ -211,21 +219,23 @@ export class SyncDriver {
             words: args[1],
           }),
         );
-        // Started at once: an app that turns sync on wants it running. The identity is
-        // stored, so the words go back to the app whatever happens: a start that fails is
-        // a `syncStartFailed` event, and the app can call `start` again.
-        try {
-          this.#step(() => this.#sync.start(db(), Date.now()));
-        } catch (error) {
-          const { code, message } = error as { code?: unknown; message?: unknown };
-          this.#host.broadcast({
-            type: "syncStartFailed",
-            error: { code: String(code ?? "storage"), message: String(message ?? error) },
-          });
-        } finally {
-          this.#after();
-        }
+        this.#startNew();
         return { recoveryWords: words };
+      }
+      case "startOver": {
+        const options = { ...(args[0] as object), origin: this.#wire.relay };
+        const made = this.#step(() =>
+          this.#sync.startOver(
+            db(),
+            options,
+            (done, total) => this.#host.broadcast({ type: "startOverProgress", done, total }),
+            now,
+          ),
+        );
+        // The new database is made, but its host failed on the way: it is made again.
+        if (this.#sync.broken) this.#remake();
+        this.#startNew();
+        return made;
       }
       case "forPairing":
         this.#step(() => this.#sync.forPairing(db(), this.#config()));
@@ -306,9 +316,30 @@ export class SyncDriver {
               );
             case "sendReset":
               return this.#sync.sendReset(database, args[0] as string, now);
+            case "previewStartOver":
+              return this.#sync.previewStartOver(database, args[0] as object);
           }
           throw syncError("invalidValue", `no sync call ${String(call)}`);
         });
+    }
+  }
+
+  /**
+   * Starts the sync of a database just made, at once: an app that turns sync on wants it running.
+   * The identity is stored, so the words go back to the app whatever happens: a start that fails
+   * is a `syncStartFailed` event, and the app can call `start` again.
+   */
+  #startNew(): void {
+    try {
+      this.#step(() => this.#sync.start(this.#host.database(), Date.now()));
+    } catch (error) {
+      const { code, message } = error as { code?: unknown; message?: unknown };
+      this.#host.broadcast({
+        type: "syncStartFailed",
+        error: { code: String(code ?? "storage"), message: String(message ?? error) },
+      });
+    } finally {
+      this.#after();
     }
   }
 

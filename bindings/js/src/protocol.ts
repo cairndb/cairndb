@@ -89,11 +89,12 @@ export type Request =
   | { op: "setTestTime"; time: number }
   | { op: "explain"; collection: string; query: string; read: ReadKind }
   | { op: "retryMigrations" }
-  /** Sends the export's text as `exportChunk` events of stream `stream`; answers the count. */
+  /** Sends the export's text as `exportChunk` events of stream `stream`; answers its report. */
   | {
       op: "export";
       collections?: string[] | undefined;
       conflicts?: boolean | undefined;
+      setAside?: boolean | undefined;
       stream: number;
     }
   /** Reads an export's UTF-8 text, given in order; answers the import's report. */
@@ -182,7 +183,9 @@ export type SyncCall =
   | "leave"
   | "cancelChange"
   | "reset"
-  | "sendReset";
+  | "sendReset"
+  | "previewStartOver"
+  | "startOver";
 
 /**
  * Sync as it crosses to the engine (`cairndb/sync`'s `sync` function): plain data. When the
@@ -289,6 +292,7 @@ export type EngineEvent =
       message: string;
     }
   | { type: "quarantine"; version: number; transactions: number; own: boolean }
+  | { type: "startOverProgress"; done: number; total: number }
   | { type: "migrationProgress"; version: number; translated: number; total: number }
   | {
       type: "migrationFailed";

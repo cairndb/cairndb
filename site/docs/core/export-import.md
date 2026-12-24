@@ -9,7 +9,7 @@ An **export** writes a database's records as text that other programs can read. 
 
 :::warning An export is not a backup
 
-It holds each record's current values, not its history, its conflicts or its [attachments](../attachments.md). A database imported from it is a new start. Backup is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md); in Node, you can [copy the closed file](copied-databases.md).
+It holds each record's current values, not its history, its conflicts, the [changes set aside](#export-work-that-was-set-aside) or its [attachments](../attachments.md). A database imported from it is a new start. Backup is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md); in Node, you can [copy the closed file](copied-databases.md).
 
 :::
 
@@ -71,12 +71,24 @@ With `conflicts: true`, the line of each record in [conflict](conflicts.md) also
 
 `fields` holds each field in conflict by its path, with its `base` and its `versions`, oldest first; `delete` is `true` when the record has a delete conflict. A value that is absent is written as `null`. An import ignores conflicts: the imported records have none.
 
+## Export work that was set aside
+
+When a [device is removed](../sync/devices.md#remove-a-device), the other devices can set aside changes it made, and changes that depend on them. The records then do not show those changes, and neither does an export. The export says so: `report` of its stream resolves to the number of `records` written and the number of transactions it left out, `setAside`. The header line has `setAside` too, when there are any.
+
+```ts file=samples/run/export-import.ts region=set-aside
+```
+
+With `setAside: true`, the export has the records as they would be with those changes in. Use it when a thief removed the person's own devices, and what those devices wrote was set aside. It also has what a removed device wrote after its removal, so check the text before you import it. The database does not change, but it needs storage for the changes while the export runs.
+
+`report` can count transactions with `setAside: true` too: changes made under another schema, changes that wait for others that have not arrived, and changes that stayed out when the database [started over](../sync/devices.md#start-over).
+
 ## Options
 
 | Name | Type | Default | What it does |
 |---|---|---|---|
 | `collections` (of `export`) | list of names | every collection | The collections to export |
 | `conflicts` (of `export`) | boolean | `false` | Adds each record's open conflicts to its line, as above |
+| `setAside` (of `export`) | boolean | `false` | Writes the records with the changes that were set aside, as above |
 | `onExisting` (of `import`) | `"fail"`, `"skip"` or `"replace"` | `"fail"` | What happens to a record the database already holds, as above |
 | `maxLineBytes` (of `import`) | number of bytes, 1 to 64 MiB | 4 MiB | The longest line the import reads. It bounds the memory an import needs, up to about 20 times this size (80 MiB at the default), since the input may come from anyone. Raise it only for input you trust |
 

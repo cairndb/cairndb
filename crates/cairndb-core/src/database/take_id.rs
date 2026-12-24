@@ -40,7 +40,7 @@ pub(super) struct Taken {
 
 /// The `cairn_meta` row naming the ids a take is moving the records of, each with the value
 /// it moves from, while the take is not yet in the file (`spec/storage.md` section 15.1).
-const TAKING: &str = "syncTaking";
+pub(super) const TAKING: &str = "syncTaking";
 
 /// How far a take moves the record of an id it moves from, at least: past any value the writes
 /// and claims of a copy could reach from where the file holds it (2^40 of them). Each take adds
@@ -534,7 +534,7 @@ struct Moving {
 }
 
 /// A transaction's `saw`, as the log stores it.
-fn encode_saw(saw: &BTreeMap<DeviceId, u64>) -> Vec<u8> {
+pub(super) fn encode_saw(saw: &BTreeMap<DeviceId, u64>) -> Vec<u8> {
     let mut e = Encoder::new();
     e.map(saw.len());
     for (id, &n) in saw {
@@ -545,7 +545,7 @@ fn encode_saw(saw: &BTreeMap<DeviceId, u64>) -> Vec<u8> {
 }
 
 /// A stored `saw`: a CBOR map of device ids to write numbers.
-fn saw_of(bytes: &[u8]) -> Result<BTreeMap<DeviceId, u64>> {
+pub(super) fn saw_of(bytes: &[u8]) -> Result<BTreeMap<DeviceId, u64>> {
     let bad = || Error::new(ErrorKind::Storage, "a transaction's `saw` is not a map");
     let Ok(Item::Map(pairs)) = cbor::decode(bytes) else {
         return Err(bad());

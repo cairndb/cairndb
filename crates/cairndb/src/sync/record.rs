@@ -37,12 +37,7 @@ pub(super) fn resume(db: &Database, store: &dyn KeyStore) -> Result<Option<Resum
         Some(fingerprint) => Some(keys::load(store, &fixed(fingerprint)?)?),
         None => None,
     };
-    let state = match record.meta(SyncMeta::State) {
-        Some(bytes) => {
-            SyncState::decode(bytes).map_err(|_| storage("the sync state does not read"))?
-        }
-        None => SyncState::default(),
-    };
+    let state = state(&record)?;
     let report_sequence = match record.meta(SyncMeta::ReportSequence) {
         Some(bytes) => u64::from_be_bytes(fixed(bytes)?),
         None => 0,
@@ -203,6 +198,19 @@ pub(super) fn start(db: &mut Database, start: &Start<'_>) -> Result<()> {
     db.write_sync(&changes)
 }
 
+/// The state kept; the default without one.
+pub(super) fn state(record: &SyncRecord) -> Result<SyncState> {
+    record
+        .meta(SyncMeta::State)
+        .map_or_else(|| Ok(SyncState::default()), SyncState::decode)
+        .map_err(|_| storage("the sync state does not read"))
+}
+
+/// The fingerprint of this device's keys.
+pub(super) fn own_keys(record: &SyncRecord) -> Result<Fingerprint> {
+    fixed(required(record, SyncMeta::Keys)?)
+}
+
 /// Writes `state` in place of the one kept.
 pub(super) fn keep_state(db: &mut Database, state: &SyncState) -> Result<()> {
     let state = state.encode();
@@ -212,16 +220,23 @@ pub(super) fn keep_state(db: &mut Database, state: &SyncState) -> Result<()> {
 /// The keys the device list `record` holds shows current, as this file knows it; none when
 /// the database does not sync.
 pub(super) fn current_keys(record: &SyncRecord) -> Result<BTreeSet<Fingerprint>> {
+    Ok(device_list(record)?.map_or_else(BTreeSet::new, |(_, list)| list.state().current().clone()))
+}
+
+/// The database's sync id and device list, as this file knows it; none when the database does
+/// not sync.
+pub(super) fn device_list(record: &SyncRecord) -> Result<Option<(SyncId, DeviceList)>> {
     let Some(sync_id) = record.meta(SyncMeta::SyncId) else {
-        return Ok(BTreeSet::new());
+        return Ok(None);
     };
+    let sync_id = fixed(sync_id)?;
     let identity: Fingerprint = fixed(required(record, SyncMeta::Identity)?)?;
-    let mut list = DeviceList::new(fixed(sync_id)?, identity);
+    let mut list = DeviceList::new(sync_id, identity);
     for entry in &record.entries {
-        // One that does not go in shows nothing current.
+        // One that does not go in says nothing.
         let _ = list.receive(entry);
     }
-    Ok(list.state().current().clone())
+    Ok(Some((sync_id, list)))
 }
 
 fn required(record: &SyncRecord, name: SyncMeta) -> Result<&[u8]> {

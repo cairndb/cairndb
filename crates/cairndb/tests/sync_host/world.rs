@@ -126,6 +126,17 @@ pub(crate) struct Signed {
     pub(crate) report: bool,
 }
 
+/// What a copy of a database file has of the record outside the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordOfCopy {
+    /// None: another machine.
+    None,
+    /// The same one: the same machine and user.
+    Shared,
+    /// Its own copy: a machine copied or rolled back with all it keeps.
+    Copied,
+}
+
 /// Whether a message appends an entry that removes a device.
 fn removes_a_device(body: Body) -> bool {
     let Body::AppendEntries { entries, .. } = body else {
@@ -231,18 +242,24 @@ impl World {
     /// that shares its key store (one machine, one keychain) but not its record of write
     /// numbers. Both open their file and resume their host, not started. Returns the copy.
     pub(crate) fn copy(&mut self, from: usize, name: char) -> usize {
-        self.copy_with(from, name, false)
+        self.copy_with(from, name, RecordOfCopy::None)
     }
 
     /// As [`World::copy`], and the copy shares the record outside the file too: two copies on
     /// one machine, under one user.
     pub(crate) fn copy_sharing_record(&mut self, from: usize, name: char) -> usize {
-        self.copy_with(from, name, true)
+        self.copy_with(from, name, RecordOfCopy::Shared)
     }
 
-    pub(crate) fn copy_with(&mut self, from: usize, name: char, share_record: bool) -> usize {
+    /// As [`World::copy`], and the copy has a copy of the record outside the file: the whole
+    /// machine was copied, or rolled back.
+    pub(crate) fn copy_machine(&mut self, from: usize, name: char) -> usize {
+        self.copy_with(from, name, RecordOfCopy::Copied)
+    }
+
+    fn copy_with(&mut self, from: usize, name: char, record: RecordOfCopy) -> usize {
         let to = self.add(name);
-        if share_record {
+        if record == RecordOfCopy::Shared {
             self.devices[to].record = self.devices[from].record.clone();
         }
         self.relay.close(from as u64, self.now);
@@ -254,6 +271,14 @@ impl World {
             device.db.take().unwrap().close().unwrap();
         }
         copy_files(&self.devices[from].dir.0, &self.devices[to].dir.0);
+        if record == RecordOfCopy::Copied {
+            let (from, to) = (&self.devices[from].record, &self.devices[to].record);
+            std::fs::create_dir_all(to).unwrap();
+            for file in std::fs::read_dir(from).unwrap() {
+                let file = file.unwrap();
+                std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+            }
+        }
         self.devices[to].keys = self.devices[from].keys.clone();
         let options = self.options;
         for at in [from, to] {

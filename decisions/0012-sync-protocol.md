@@ -297,3 +297,29 @@ The rules of 5.4 for sets with untrusted removals stay. A relay that does not ch
 
 - Removing the lost devices as part of the recovery. A device that was only mislaid would then lose what it had not sent. The app offers it at once instead.
 - A new entry kind that raises cut-offs. It would change the format, and a reset does the same.
+
+### 2026-12-24: a person can start over with the records of one device
+
+- **Status of this amendment:** accepted 2026-12-24. It adds a flow ([sync.md section 7.11](../spec/sync.md#711-starting-over)) and a limit on the device ids a `create` names. The messages and the rest stand.
+
+**Why.** A reset needs the recovery words, words that only the person has, and a relay that works. Without one of these, the only way was an export into a new database. That loses the history and the open conflicts.
+
+**What changes.**
+
+1. **One device makes its records the start of a new database**, with a new identity, sync id, keys and words, in one transaction of its file.
+2. **Every device id in the log gets a new one, in the same order**, and the first device's `create` names them all. Each batch goes out under its own id, so conflicts stay open and no other implementation needs anything new.
+3. **The person sees what comes back and what stays out before it happens**, and can choose for each removed device.
+4. **A `create` names at most 512 device ids**, since a removal of that device names a cut-off for each in one entry of 64 KiB.
+
+**What this costs.**
+
+- No other device follows. Each is paired again with an empty database.
+- If someone puts other bytes where the first upload goes on, no later keys own the ids, so the device stops, and the person starts over once more.
+- Attachments keep their addresses, so one relay can link the two databases.
+
+**Considered and not chosen.**
+
+- Moving everything under one device id. It is simpler, but each write would count as having seen those before it, which closes open conflicts without the person.
+- A first snapshot with the old content. The ids would stay as they are, but a new database would then depend on a snapshot from its first moment, and the log's ids would link it to the old one.
+- Keeping the old ids. A backup or another device's file could still write under them.
+- Keeping the old words. They are lost or stolen in most cases, and one identity would then have two databases with the same records.

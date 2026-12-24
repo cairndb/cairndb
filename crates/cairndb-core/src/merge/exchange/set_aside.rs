@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::Entry;
-use super::apply::{Partly, TouchedRecords};
+use super::apply::{Partly, Source, TouchedRecords};
 #[cfg(feature = "sync")]
 use super::entry::{Received, encode_as};
 use super::entry::{count_log_move, decode};
@@ -94,9 +94,10 @@ enum Place {
 /// decoded a part at a time, so memory stays bounded however much is quarantined.
 const TAKE_BACK_BYTES: usize = 16 << 20;
 
-/// The reasons for which a schema move quarantined a transaction itself. Sync's changes never
-/// take those back (`spec/storage.md` section 5.7).
-const SCHEMA_REASONS: [&str; 2] = ["schemaMismatch", "invalidValue"];
+/// The reasons that sync's changes never take a transaction back from (`spec/storage.md` section
+/// 5.7): a schema move quarantined the transaction itself, or it stayed out when the person
+/// started over.
+const LASTING_REASONS: [&str; 3] = ["schemaMismatch", "invalidValue", "startedOver"];
 
 impl Database {
     /// Carries out a cut-off of another device's id (`spec/sync.md` section 6.6): quarantines,
@@ -151,7 +152,8 @@ impl Database {
     /// different quarantined transaction of its device uses (the same first write, or ranges
     /// that overlap), is counted in [`SetAsideReport::refused`], and its device marked as one
     /// that reused write ids; so is one under this device's own id or its local id, but for
-    /// the mark. Returns how many were kept, in [`SetAsideReport::quarantined`].
+    /// the mark, and one not kept yet of a device already marked. Returns how many were kept, in
+    /// [`SetAsideReport::quarantined`].
     ///
     /// **Unstable**, as [`Database::cutoff`] is.
     ///
@@ -184,10 +186,10 @@ impl Database {
                     "INSERT OR IGNORE INTO cairn_devices (id, held) VALUES (?1, 0)",
                     [received.device.as_slice()],
                 )?;
-                let (dev, held): (i64, i64) = db.conn.query_row(
-                    "SELECT dev, held FROM cairn_devices WHERE id = ?1",
+                let (dev, held, marked): (i64, i64, bool) = db.conn.query_row(
+                    "SELECT dev, held, refused FROM cairn_devices WHERE id = ?1",
                     [received.device.as_slice()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
                 if received.first <= held {
                     // As `apply`: the same transaction the log holds is left out; any other
@@ -233,6 +235,12 @@ impl Database {
                         |r| r.get(0),
                     )
                     .optional()?;
+                if marked && kept.is_none() {
+                    // As `apply`: nothing more of a device that reused write ids. What is kept
+                    // of it came before, and may come back.
+                    report.refused += 1;
+                    continue;
+                }
                 let reused = match &kept {
                     Some(body) => body.as_slice() != entry.as_bytes(),
                     None => overlaps_quarantined(&db.conn, dev, received.first, received.last)?,
@@ -289,6 +297,45 @@ impl Database {
         let touched = std::mem::take(&mut self.live.pending);
         self.notify_live(&touched);
         report
+    }
+
+    /// Takes back every transaction sync's rules set aside, but those above the cut-offs of the
+    /// ids `leave_out` and what depends on them, inside the caller's SQLite transaction, and
+    /// computes the records. Keeps only the cut-offs of `leave_out`, each raised to the last write
+    /// given with the id if that is higher, so nothing in the log goes out of it.
+    pub(crate) fn take_all_back(
+        &mut self,
+        leave_out: &[(DeviceId, u64)],
+        touched: &mut Vec<TouchedRecords>,
+    ) -> Result<()> {
+        let mut rules = Rules::read(&self.conn)?;
+        let least: BTreeMap<DeviceId, u64> = leave_out.iter().copied().collect();
+        rules.cutoffs.retain(|id, _| least.contains_key(id));
+        for (id, last) in &mut rules.cutoffs {
+            *last = (*last).max(least[id]);
+        }
+        rules.write(&self.conn)?;
+        self.settle(&rules, touched, &mut None)?;
+        self.compute_received()
+    }
+
+    /// Runs `work` in one SQLite transaction and then undoes it: nothing is ever committed.
+    pub(crate) fn undone<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self, &mut Vec<TouchedRecords>) -> Result<T>,
+    ) -> Result<T> {
+        let mut done = None;
+        let undone: Result<()> = self.in_received_transaction(Partly::Undone, |db, touched| {
+            done = Some(work(db, touched)?);
+            // An error is what undoes the transaction.
+            err(ErrorKind::Storage, "work done to be undone")
+        });
+        match (done, undone) {
+            (Some(done), _) => Ok(done),
+            (None, undone) => Err(undone
+                .err()
+                .unwrap_or_else(|| Error::new(ErrorKind::Storage, "the work was not done"))),
+        }
     }
 
     fn log_set_aside(&self, report: &SetAsideReport) {
@@ -508,7 +555,7 @@ impl Database {
             if sources
                 .get(dev)
                 .is_none_or(|&(_, after)| txn.first <= number(after))
-                || SCHEMA_REASONS.contains(&reason.as_str())
+                || LASTING_REASONS.contains(&reason.as_str())
             {
                 continue;
             }
@@ -533,7 +580,7 @@ impl Database {
         let is_sealed = |txn: &Txn, reason: &str| {
             let last = own.get(&txn.device);
             last.is_some_and(|&last| txn.first > number(last))
-                && !SCHEMA_REASONS.contains(&reason)
+                && !LASTING_REASONS.contains(&reason)
                 && !sources
                     .values()
                     .any(|&(id, after)| id == txn.device && txn.first > number(after))
@@ -682,7 +729,7 @@ impl Database {
                     rest = tail;
                 }
                 let (ids, entries): (Vec<(i64, i64)>, Vec<Entry>) = part.into_iter().unzip();
-                let applied = self.apply_in_transaction(&entries, touched)?;
+                let applied = self.apply_in_transaction(&entries, Source::Quarantine, touched)?;
                 drop(entries);
                 let errors: BTreeMap<usize, &Error> =
                     applied.refused.iter().map(|(i, e)| (*i, e)).collect();
@@ -797,7 +844,7 @@ impl Database {
         // move's own reasons stay whatever the rules say, so their bodies are not read.
         let mut statement = self.conn.prepare(
             "SELECT q.dev, d.id, q.first, q.reason,
-               CASE WHEN q.reason IN ('schemaMismatch', 'invalidValue') THEN NULL ELSE q.body END
+               CASE WHEN q.reason IN ('schemaMismatch', 'invalidValue', 'startedOver') THEN NULL ELSE q.body END
              FROM cairn_quarantine q
              JOIN cairn_devices d ON d.dev = q.dev WHERE d.local = 0 ORDER BY q.dev, q.first",
         )?;
@@ -891,7 +938,7 @@ fn excluded(txns: &[Txn], rules: &Rules) -> Vec<Option<&'static str>> {
         .iter()
         .map(|txn| {
             if let Place::Quarantined { reason, .. } = &txn.place
-                && let Some(&kept) = SCHEMA_REASONS.iter().find(|r| *r == reason)
+                && let Some(&kept) = LASTING_REASONS.iter().find(|r| *r == reason)
             {
                 return Some(kept);
             }

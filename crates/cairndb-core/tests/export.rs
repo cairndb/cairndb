@@ -433,3 +433,94 @@ fn a_large_import_that_fails_late_stores_nothing() {
         .unwrap();
     assert_eq!(copy.device_id(), device);
 }
+
+/// A database that holds one write of its own, and three of others that a cut-off set aside:
+/// two of a removed device and one that depends on them.
+fn with_set_aside() -> (Database, Vec<cairndb_core::DeviceId>) {
+    let note = |id: &str| record(&json!({ "id": id, "text": id }));
+    let mut removed = open(11);
+    removed.insert("notes", &note("removed1")).unwrap();
+    removed.insert("notes", &note("removed2")).unwrap();
+    let mut dependent = open(12);
+    dependent
+        .apply(&removed.entries_since(&BTreeMap::new()).unwrap())
+        .unwrap();
+    dependent.insert("notes", &note("dependent")).unwrap();
+    let mut db = open(13);
+    db.insert("notes", &note("kept")).unwrap();
+    db.apply(&dependent.entries_since(&BTreeMap::new()).unwrap())
+        .unwrap();
+    assert_eq!(
+        db.cutoff(removed.device_id(), Some(0)).unwrap().quarantined,
+        3
+    );
+    (db, vec![removed.device_id(), dependent.device_id()])
+}
+
+fn keys(text: &str) -> Vec<String> {
+    text.lines()
+        .skip(1)
+        .map(|l| serde_json::from_str::<JsonValue>(l).unwrap())
+        .map(|l| l["key"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn an_export_says_how_much_set_aside_work_it_leaves_out() {
+    let (db, _) = with_set_aside();
+    let mut out = Vec::new();
+    let report = db.export(None, &mut out).unwrap();
+    assert_eq!((report.records, report.set_aside), (1, 3));
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(keys(&text), ["kept"]);
+    // The text says so too, and an import reads it as any other.
+    let header: JsonValue = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(header["setAside"], json!(3));
+    assert_eq!(import(&mut open(14), &text).unwrap(), 1);
+    // A database with nothing set aside writes the header without it.
+    assert!(!export(&filled(), None).contains("setAside"));
+}
+
+#[test]
+fn an_export_has_the_set_aside_work_when_asked_and_leaves_the_database_as_it_was() {
+    let (mut db, others) = with_set_aside();
+    let before = export(&db, None);
+    let vector = db.version_vector().unwrap();
+    let mut out = Vec::new();
+    let options = ExportOptions::default().with_set_aside(true);
+    let report = db.export_with(&options, &mut out).unwrap();
+    assert_eq!((report.records, report.set_aside), (4, 0));
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(keys(&text), ["dependent", "kept", "removed1", "removed2"]);
+    assert!(!text.contains("setAside"));
+
+    assert_eq!(export(&db, None), before);
+    assert_eq!(db.version_vector().unwrap(), vector);
+    db.check_derived_tables().unwrap();
+    // The writes are still set aside, and the database still takes its own.
+    db.insert("notes", &record(&json!({ "id": "later" })))
+        .unwrap();
+    assert_eq!(db.cutoff(others[0], None).unwrap().taken_back, 3);
+    db.check_derived_tables().unwrap();
+}
+
+#[test]
+fn an_export_with_set_aside_work_that_fails_leaves_the_database_as_it_was() {
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("full"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (mut db, _) = with_set_aside();
+    let before = export(&db, None);
+    let options = ExportOptions::default().with_set_aside(true);
+    let error = db.export_with(&options, &mut Full).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Storage);
+    assert!(error.to_string().contains("full"), "{error}");
+    assert_eq!(export(&db, None), before);
+    db.check_derived_tables().unwrap();
+}

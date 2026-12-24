@@ -32,6 +32,21 @@ pub struct ExportOptions {
     /// Adds each record's open conflicts to its line: every field in conflict with its base and
     /// its versions' values, and whether the record has a delete conflict. Off by default.
     pub conflicts: bool,
+    /// Writes the records as they would be with the set-aside transactions taken back in: those
+    /// a removal's cut-off excludes, and those that depend on them. Off by default, and then the
+    /// export has what the database shows. The database itself is not changed.
+    pub set_aside: bool,
+}
+
+/// What an export wrote and what it left out ([`Database::export`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExportReport {
+    /// How many records it wrote.
+    pub records: u64,
+    /// How many transactions the database holds set aside and the export does not have, whatever
+    /// their collections. The header says it too, as `setAside`, unless it is 0.
+    pub set_aside: u64,
 }
 
 impl ExportOptions {
@@ -46,6 +61,13 @@ impl ExportOptions {
     #[must_use]
     pub fn with_conflicts(mut self, on: bool) -> Self {
         self.conflicts = on;
+        self
+    }
+
+    /// Sets whether the transactions the database set aside are taken in for the export.
+    #[must_use]
+    pub fn with_set_aside(mut self, on: bool) -> Self {
+        self.set_aside = on;
         self
     }
 }
@@ -116,22 +138,27 @@ fn place(values: &mut BTreeMap<String, Json>, path: &str, value: Json) {
 
 impl Database {
     /// Writes the records of `collections`, or of every collection if `None`, to `out` as JSON
-    /// lines (`spec/data-model.md` section 12). Returns how many records it wrote.
+    /// lines (`spec/data-model.md` section 12). Returns how many records it wrote, and how many
+    /// set-aside transactions it left out.
     ///
     /// The export holds each record's current values: a field in conflict gives the value it
-    /// shows. It does not hold history, conflicts or the change log; [`Database::export_with`]
-    /// adds conflicts.
+    /// shows. It does not hold history, conflicts, the change log or what the database set
+    /// aside; [`Database::export_with`] adds conflicts and set-aside work.
     ///
     /// # Errors
     ///
     /// `invalidValue` if a collection does not exist; `storage` if SQLite fails or `out`
     /// cannot be written.
-    pub fn export(&self, collections: Option<&[&str]>, out: &mut dyn Write) -> Result<u64> {
+    pub fn export(
+        &self,
+        collections: Option<&[&str]>,
+        out: &mut dyn Write,
+    ) -> Result<ExportReport> {
         let options = ExportOptions {
             collections: collections.map(|list| list.iter().map(|&n| n.to_owned()).collect()),
             ..ExportOptions::default()
         };
-        self.export_with(&options, out)
+        self.write_export(&options, out)
     }
 
     /// Writes an export as [`Database::export`] does, as `options` say: with
@@ -139,10 +166,33 @@ impl Database {
     /// is the same, so any version that reads exports reads it, and an import ignores the
     /// conflicts.
     ///
+    /// With [`ExportOptions::set_aside`], the records are written as they would be with the
+    /// set-aside transactions taken back in. For that, the call takes them in and undoes it, in
+    /// one SQLite transaction: it needs storage for them while it runs, and changes nothing. A
+    /// transaction that cannot go in stays out and is counted in [`ExportReport::set_aside`]:
+    /// one a schema change set aside, or one that waits for a transaction this device lacks.
+    ///
     /// # Errors
     ///
-    /// As [`Database::export`].
-    pub fn export_with(&self, options: &ExportOptions, out: &mut dyn Write) -> Result<u64> {
+    /// As [`Database::export`]; with set-aside work, also `storageFull` if there is no room for
+    /// it.
+    pub fn export_with(
+        &mut self,
+        options: &ExportOptions,
+        out: &mut dyn Write,
+    ) -> Result<ExportReport> {
+        if options.set_aside && self.set_aside_count()? > 0 {
+            self.undone(|db, touched| {
+                db.take_all_back(&[], touched)?;
+                db.write_export(options, out)
+            })
+        } else {
+            self.write_export(options, out)
+        }
+    }
+
+    /// Writes the records as the tables have them now.
+    fn write_export(&self, options: &ExportOptions, out: &mut dyn Write) -> Result<ExportReport> {
         let collections: Option<Vec<&str>> = options
             .collections
             .as_ref()
@@ -159,7 +209,8 @@ impl Database {
             .iter()
             .map(|name| self.view(name))
             .collect::<Result<Vec<_>>>()?;
-        let header = Json::Object(BTreeMap::from([
+        let set_aside = self.set_aside_count()?;
+        let mut header = BTreeMap::from([
             (
                 "cairndbExport".to_owned(),
                 Json::Int(i128::from(EXPORT_FORMAT)),
@@ -173,7 +224,11 @@ impl Database {
                 "collections".to_owned(),
                 Json::Array(names.iter().map(|&n| Json::Str(n.to_owned())).collect()),
             ),
-        ]));
+        ]);
+        if set_aside > 0 {
+            header.insert("setAside".to_owned(), Json::Int(i128::from(set_aside)));
+        }
+        let header = Json::Object(header);
         writeln!(out, "{}", header.to_canonical()).map_err(|e| write_error(&e))?;
         let mut count = 0;
         for view in &views {
@@ -183,7 +238,18 @@ impl Database {
         self.log(LogLevel::Info, "exported", |_| {
             format!("exported {count} records")
         });
-        Ok(count)
+        Ok(ExportReport {
+            records: count,
+            set_aside,
+        })
+    }
+
+    /// How many transactions the database holds set aside.
+    fn set_aside_count(&self) -> Result<u64> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM cairn_quarantine", [], |r| r.get(0))?;
+        Ok(u64::try_from(count).unwrap_or(0))
     }
 
     fn export_collection(

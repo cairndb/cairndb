@@ -75,7 +75,7 @@ While the device is current, such an attacker can also make another device wait:
 
 They can also give a device that joins, or starts again from a snapshot, a false history in other devices' names, push every device's clock forward so that time no longer orders writes, seal a wrong key for the recovery words, so that the words do not open what is written under that key, keep another device from getting a key on the relay, so that it cannot read what is written under that key until you pair it again, and cancel other devices' uploads. The details are in the [threat model, section 5.3](https://github.com/cairndb/cairndb/blob/main/spec/threat-model.md#53-an-unlocked-device).
 
-If your app keeps the recovery words on the device, a thief who takes it holds the person's identity and can reset the device list whenever they like; nothing takes that back. The way out is to sync a new database under new words.
+If your app keeps the recovery words on the device, a thief who takes it holds the person's identity and can reset the device list whenever they like; nothing takes that back. The way out is to [start over](../sync/devices.md#start-over) under new words.
 
 ### Other programs and the operating system
 
@@ -119,6 +119,8 @@ Someone who can write to the device's files can put back an older copy of a page
 When encryption is turned on for an existing database, or its key changed, the old file is deleted, but its bytes may stay on the disk, where someone with the disk can read them.
 
 ### Recovery
+
+If the words are lost or stolen but one honest device is left, [start over](../sync/devices.md#start-over) on it. The old words, keys and devices can neither read nor write the new database. It does not undo what a thief read, or wrote before their removal. Attachments keep their keys and addresses, so a relay that holds both databases can link them, and a thief who has the old records can open an old attachment that a relay gives them.
 
 Losing every device and the recovery words loses the data that synced. No one can recover it: not the relay operator, not you, not CairnDB's maintainers. With the words, a new device gets back what the relay holds: not changes that a lost device never sent, and nothing if the relay's own data is gone. A database that does not sync is lost if its key, or its key file, is lost and your app has no other way to unlock it. A backup of the database file must include its key file.
 

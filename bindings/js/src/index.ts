@@ -92,6 +92,8 @@ export type {
 } from "./transaction.ts";
 export type {
   ExportOptions,
+  ExportReport,
+  ExportStream,
   ImportInput,
   ImportOptions,
   ImportReport,

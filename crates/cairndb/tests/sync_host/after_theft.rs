@@ -217,7 +217,7 @@ fn header_identity(world: &World) -> Fingerprint {
 
 /// The software of the device `by` removes `gone` as if it had never written anything, until the
 /// relay takes that, after ten minutes.
-fn remove_naming_nothing(world: &mut World, by: usize, gone: usize) {
+pub(crate) fn remove_naming_nothing(world: &mut World, by: usize, gone: usize) {
     let mut tries = 0;
     while !try_naming_nothing(world, by, fingerprint(world, gone)) {
         tries += 1;

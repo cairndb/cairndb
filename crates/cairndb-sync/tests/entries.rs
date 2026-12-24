@@ -290,3 +290,79 @@ fn entry_002() {
         assert!(list.missing_parents().is_empty(), "{}", case["name"]);
     }
 }
+
+/// A random source that counts.
+struct Counter(std::cell::Cell<u64>);
+
+impl cairndb_crypto::RandomSource for Counter {
+    type Error = std::convert::Infallible;
+
+    fn fill_random(&self, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        for chunk in bytes.chunks_mut(8) {
+            self.0.set(self.0.get() + 1);
+            chunk.copy_from_slice(&self.0.get().to_le_bytes()[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+/// The first device of a database that started over has many device ids, and a removal or a reset
+/// names a cut-off for each: at the most a `create` takes, the largest such entry still fits.
+#[test]
+fn a_first_device_with_the_most_ids_can_be_removed() {
+    use cairndb_crypto::{GRANT_LENGTH, PrivateKeys, Seeds};
+    use cairndb_sync::device_list::{MAX_ENTRY_BYTES, MAX_FIRST_DEVICE_IDS};
+
+    let random = Counter(1.into());
+    let keys = PrivateKeys::from_seeds(&Seeds::generate(&random).unwrap());
+    let length = |ids: usize, reset: bool| {
+        let cutoffs = (0..ids).map(|n| {
+            let mut id = [7; 16];
+            id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            let batch = LastBatch {
+                number: 1 << 40,
+                hash: Some([9; 32]),
+            };
+            (id, batch)
+        });
+        let cutoffs = cutoffs.collect();
+        let epoch = EpochStart {
+            epoch: u32::MAX,
+            key_check: [1; 32],
+            identity_grant: vec![2; GRANT_LENGTH],
+        };
+        let kind = if reset {
+            Kind::Reset {
+                keep: vec![[3; 32]],
+                cutoffs,
+                epoch,
+            }
+        } else {
+            Kind::RemoveDevice {
+                device: [3; 32],
+                cutoffs,
+                epoch: Some(epoch),
+            }
+        };
+        let mut parents: Vec<[u8; 32]> = (0..=255).map(|n| [n; 32]).collect();
+        parents.sort_unstable();
+        let body = Body {
+            sync_id: [4; 16],
+            number: 1 << 40,
+            parents,
+            signer: keys.public_keys().fingerprint(),
+            kind,
+        };
+        let bytes = Entry::sign(body, &keys, &random).unwrap().encode();
+        assert_eq!(
+            Entry::decode(&bytes).is_ok(),
+            bytes.len() <= MAX_ENTRY_BYTES
+        );
+        bytes.len()
+    };
+    for reset in [false, true] {
+        // With room for the ids of other devices that a reset drops too.
+        assert!(length(MAX_FIRST_DEVICE_IDS + 200, reset) <= MAX_ENTRY_BYTES);
+        assert!(length(1000, reset) > MAX_ENTRY_BYTES);
+    }
+}

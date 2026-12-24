@@ -2,7 +2,7 @@
 
 use cairndb::sync::{
     ChangeKind, ChangeWait, HostUpdate, Notice, PairingError, PairingUpdate, PendingChange,
-    RecoveryUpdate, State, Status,
+    RecoveryUpdate, RemovedBy, StartOverReport, State, Status,
 };
 use cairndb_sync::protocol::{AttachmentRef, ErrorCode, QuarantineReason};
 use serde_json::{Value as JsonValue, json};
@@ -25,6 +25,40 @@ fn state_name(state: State) -> &'static str {
         State::Waiting => "waiting",
         State::Stopped => "stopped",
         _ => "unknown",
+    }
+}
+
+/// What starting over does, as the package gives it.
+pub(super) fn start_over_json(report: &StartOverReport) -> JsonValue {
+    json!({
+        "token": hex(&report.token),
+        "missingAttachments": report.missing_attachments,
+        "unreadBatches": report.unread_batches,
+        "setAside": report.set_aside.iter().map(|device| json!({
+            "fingerprint": device.fingerprint.map(|f| hex(&f)),
+            "thisDevice": device.this_device,
+            "earlierKeysOfThisDevice": device.earlier_keys_of_this_device,
+            "removedBy": device.removed_by.iter().map(removed_by_json).collect::<Vec<_>>(),
+            "leftOut": device.left_out,
+            "transactions": device.transactions,
+            "records": device.records,
+            "deleted": device.deleted,
+            "firstWrite": device.first_write,
+            "lastWrite": device.last_write,
+            "staysOut": device.stays_out,
+            "dependent": device.dependent,
+            "maybeOwn": device.maybe_own,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn removed_by_json(by: &RemovedBy) -> JsonValue {
+    match by {
+        RemovedBy::ThisDevice => json!({ "kind": "thisDevice" }),
+        RemovedBy::KeysOfThisDevice => json!({ "kind": "keysOfThisDevice" }),
+        RemovedBy::Device(device) => json!({ "kind": "device", "fingerprint": hex(device) }),
+        RemovedBy::RecoveryWords => json!({ "kind": "recoveryWords" }),
+        _ => json!({ "kind": "unknown" }),
     }
 }
 

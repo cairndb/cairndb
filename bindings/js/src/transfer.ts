@@ -14,6 +14,26 @@ export type ImportInput =
   | ReadableStream<Uint8Array | string>
   | AsyncIterable<Uint8Array | string>;
 
+/**
+ * The stream of an export: its text, and once the text has ended, `report`. Reading the stream
+ * does not need the report, and a failed export fails both.
+ */
+export type ExportStream = ReadableStream<Uint8Array> & {
+  /** What the export wrote and what it left out. */
+  readonly report: Promise<ExportReport>;
+};
+
+/** What an export wrote and what it left out. */
+export interface ExportReport {
+  /** How many records it wrote. */
+  records: number;
+  /**
+   * How many transactions the database holds set aside and the export does not have, whatever
+   * their collections. The export's header says it too, as `setAside`, unless it is 0.
+   */
+  setAside: number;
+}
+
 /** Options of {@link Database.export}. */
 export interface ExportOptions {
   /** The collections to export; every collection when left out. */
@@ -24,6 +44,13 @@ export interface ExportOptions {
    * stays the same, and an import ignores them.
    */
   conflicts?: boolean;
+  /**
+   * Writes the records as they would be with the set-aside transactions taken back in: those of
+   * a removed device that came after its removal, and those that depend on them. Default
+   * `false`: the export has what the database shows. The database is not changed, but needs
+   * storage for them while the export runs.
+   */
+  setAside?: boolean;
 }
 
 /** What an import does with a record whose key the database holds already. */
@@ -66,29 +93,36 @@ export class ExportStreams {
 
   /**
    * Starts an export: `run` asks the engine for stream number `stream` and settles when the
-   * export has ended. Returns the stream the app reads.
+   * export has ended, with its report. Returns the stream the app reads.
    */
-  start(run: (stream: number) => Promise<unknown>): ReadableStream<Uint8Array> {
+  start(run: (stream: number) => Promise<unknown>): ExportStream {
     const stream = this.#nextStream++;
     let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
     const readable = new ReadableStream<Uint8Array>({
       start: (c) => {
         controller = c;
       },
+      // An app that stops reading gets no more chunks, but still the report.
+      cancel: () => {
+        this.#exports.delete(stream);
+      },
     });
     const c = controller as ReadableStreamDefaultController<Uint8Array>;
     this.#exports.set(stream, c);
-    run(stream).then(
-      () => {
-        this.#exports.delete(stream);
-        c.close();
+    const report = run(stream).then(
+      (answer) => {
+        if (this.#exports.delete(stream)) c.close();
+        return answer as ExportReport;
       },
       (error: unknown) => {
         this.#exports.delete(stream);
         c.error(error);
+        throw error;
       },
     );
-    return readable;
+    // An app that reads only the stream learns of a failure there.
+    report.catch(() => {});
+    return Object.assign(readable, { report });
   }
 
   /** Adds a chunk the engine sent to its stream. */

@@ -68,5 +68,13 @@ console.log(replaced); // { records: 0, replaced: 1, skipped: 0 }
 assert.deepEqual(skipped, { records: 0, replaced: 0, skipped: 1 }); // hide
 assert.deepEqual(replaced, { records: 0, replaced: 1, skipped: 0 }); // hide
 assert.equal((await copy.collections.products.get("tea"))?.name, "Green tea"); // hide
+
+// #region set-aside
+const stream = db.export({ setAside: true });
+const whole = await new Response(stream).text();
+console.log(await stream.report); // { records: 1, setAside: 0 }
+// #endregion set-aside
+assert.equal(whole, text); // hide
+assert.deepEqual(await stream.report, { records: 1, setAside: 0 }); // hide
 await db.close(); // hide
 await copy.close(); // hide

@@ -29,7 +29,7 @@ mod vectors;
 
 pub use entry::{
     Body, DeviceId, Entry, EpochStart, Fingerprint, Hash, KeyBytes, Kind, LastBatch,
-    MAX_ENTRY_BYTES, SyncId, device_id,
+    MAX_ENTRY_BYTES, MAX_FIRST_DEVICE_IDS, SyncId, device_id,
 };
 pub use list::{
     DeviceList, MAX_ASIDE_BYTES, MAX_ASIDE_ENTRIES, MAX_ASIDE_EXCHANGES, MAX_REFUSED_ENTRIES,

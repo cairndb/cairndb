@@ -154,11 +154,7 @@ pub fn read_earlier_keys(db: &Database, key_store: &dyn KeyStore) -> Result<()> 
 
 /// The fingerprints of the earlier keys that the kept sync state names.
 fn earlier_keys(record: &SyncRecord) -> Result<Vec<Fingerprint>> {
-    let Some(bytes) = record.meta(SyncMeta::State) else {
-        return Ok(Vec::new());
-    };
-    let state = cairndb_sync::protocol::SyncState::decode(bytes)
-        .map_err(|_| Error::new(ErrorKind::Storage, "the sync state does not read"))?;
+    let state = super::record::state(record)?;
     Ok(state.earlier_keys.iter().map(|(f, _)| *f).collect())
 }
 
@@ -176,26 +172,46 @@ fn earlier_keys(record: &SyncRecord) -> Result<Vec<Fingerprint>> {
 ///
 /// `storage` when the database or the key store fails.
 pub fn forget_device_keys(db: &Database, key_store: &dyn KeyStore) -> Result<()> {
-    let record = db.read_sync()?;
-    let current = super::record::current_keys(&record)?;
+    for fingerprint in &named(&db.read_sync()?)? {
+        forget(key_store, fingerprint)?;
+    }
+    Ok(())
+}
+
+/// The device keys `record` names that no other copy on this machine is known to use: its keys,
+/// keys being made, and its old and earlier keys that the device list does not show current.
+fn named(record: &SyncRecord) -> Result<Vec<Fingerprint>> {
+    let current = super::record::current_keys(record)?;
+    let earlier = replaced(record)?;
+    let mut named = in_use(record);
+    named.extend(earlier.iter().filter(|f| !current.contains(*f)));
+    Ok(named)
+}
+
+/// Every device key `record` names, those that another copy on this machine may use too.
+pub(super) fn all_named(record: &SyncRecord) -> Result<Vec<Fingerprint>> {
+    let mut named = in_use(record);
+    named.extend(replaced(record)?);
+    Ok(named)
+}
+
+/// The keys `record` names as its own now, and those being made.
+fn in_use(record: &SyncRecord) -> Vec<Fingerprint> {
     let mut named: Vec<Fingerprint> = Vec::new();
     for name in [SyncMeta::Keys, SyncMeta::PendingKeys] {
         if let Some(bytes) = record.meta(name) {
             named.extend(bytes.as_chunks::<32>().0.iter().copied());
         }
     }
+    named
+}
+
+/// The keys this device had before those it has now.
+pub(super) fn replaced(record: &SyncRecord) -> Result<Vec<Fingerprint>> {
     let mut earlier: Vec<Fingerprint> = Vec::new();
     if let Some(bytes) = record.meta(SyncMeta::PreviousKeys) {
         earlier.extend(bytes.as_chunks::<32>().0.iter().copied());
     }
-    earlier.extend(earlier_keys(&record)?);
-    named.extend(
-        earlier
-            .into_iter()
-            .filter(|fingerprint| !current.contains(fingerprint)),
-    );
-    for fingerprint in &named {
-        forget(key_store, fingerprint)?;
-    }
-    Ok(())
+    earlier.extend(earlier_keys(record)?);
+    Ok(earlier)
 }

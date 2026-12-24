@@ -9,6 +9,13 @@ import { address } from "./open.ts";
 import { SYNC, type Sync } from "./sync-data.ts";
 
 export type {
+  RemovedBy,
+  SetAsideDevice,
+  StartOverChoice,
+  StartOverOptions,
+  StartOverReport,
+} from "./start-over.ts";
+export type {
   CreateSyncOptions,
   DatabaseSync,
   FoundDatabase,

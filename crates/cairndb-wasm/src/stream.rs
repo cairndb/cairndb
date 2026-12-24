@@ -4,7 +4,9 @@
 
 use std::io::{BufReader, Write};
 
-use cairndb::{Error, ErrorKind, ExportOptions, ImportOptions, ImportReport, OnExisting};
+use cairndb::{
+    Error, ErrorKind, ExportOptions, ExportReport, ImportOptions, ImportReport, OnExisting,
+};
 use js_sys::{Array, Function, Object, Uint8Array};
 use wasm_bindgen::prelude::*;
 
@@ -80,12 +82,20 @@ impl WasmDatabase {
     /// Writes the records of `collections` (a list of names), or of every collection when it is
     /// `undefined`, as JSON lines (`spec/data-model.md` section 12), with each record's open
     /// conflicts when `conflicts` is true. The text goes to `sink` in chunks of UTF-8 bytes
-    /// (`Uint8Array`) as it is written. Returns how many records it wrote.
+    /// (`Uint8Array`) as it is written. With `setAside`, the records are written as they would be
+    /// with the set-aside transactions taken back in. Returns `{ records, setAside }`: how many
+    /// records it wrote, and how many set-aside transactions it left out.
     ///
     /// # Errors
     ///
     /// `invalidValue` for an unknown collection, `storage` if SQLite fails or `sink` throws.
-    pub fn export(&self, collections: &JsValue, conflicts: bool, sink: &Function) -> JsResult<f64> {
+    pub fn export(
+        &mut self,
+        collections: &JsValue,
+        conflicts: bool,
+        #[wasm_bindgen(js_name = setAside)] set_aside: bool,
+        sink: &Function,
+    ) -> JsResult<Object> {
         let names: Option<Vec<String>> = if collections.is_undefined() || collections.is_null() {
             None
         } else if Array::is_array(collections) {
@@ -105,10 +115,12 @@ impl WasmDatabase {
             function: sink,
             buffer: Vec::with_capacity(CHUNK),
         };
-        let count = self
-            .db()
+        let report = self
+            .db_mut()
             .and_then(|db| {
-                let mut options = ExportOptions::default().with_conflicts(conflicts);
+                let mut options = ExportOptions::default()
+                    .with_conflicts(conflicts)
+                    .with_set_aside(set_aside);
                 if let Some(names) = names {
                     options = options.with_collections(names);
                 }
@@ -121,7 +133,7 @@ impl WasmDatabase {
                 format!("cannot write the export: {e}"),
             ))
         })?;
-        Ok(float(count))
+        Ok(export_report_to_js(&report))
     }
 
     /// Reads an export (`spec/data-model.md` section 12) from `chunks`, a list of `Uint8Array`
@@ -238,6 +250,13 @@ fn import_options(on_existing: &str, max_line_bytes: &JsValue) -> Result<ImportO
         options = options.with_max_line_bytes(bytes);
     }
     Ok(options)
+}
+
+fn export_report_to_js(report: &ExportReport) -> Object {
+    let out = Object::new();
+    set(&out, "records", &float(report.records).into());
+    set(&out, "setAside", &float(report.set_aside).into());
+    out
 }
 
 fn report_to_js(report: &ImportReport) -> Object {

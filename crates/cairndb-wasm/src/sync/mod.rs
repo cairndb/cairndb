@@ -18,7 +18,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cairndb::encryption::{Key, KeyStore};
-use cairndb::sync::{BlobAnswer, CodeInput, CodeKind, NewSync, PairingCode, SyncHost};
+use cairndb::sync::{
+    BlobAnswer, CodeInput, CodeKind, NewSync, PairingCode, StartOver, StartOverOptions, SyncHost,
+};
 use cairndb::{Database, Error, ErrorKind};
 use cairndb_crypto::{OsRandom, PrivateKeys, RecoveryRoot, WordCount};
 use js_sys::{Array, Object, Uint8Array};
@@ -36,7 +38,7 @@ mod transport;
 
 use key_store::key_store;
 use options::options;
-use status::{status_json, to_js, update_json};
+use status::{start_over_json, status_json, to_js, update_json};
 use transport::{JsTransport, blob_answer, fingerprint, hex_bytes};
 
 /// One database's sync, as the class `Sync`. Made empty; `create`, `forPairing`, `recover` or
@@ -161,13 +163,7 @@ impl WasmSync {
     /// `config`: `{ origin, options?, transport, keyWrap?, admission?, words? }`, `words` 12 or
     /// 24 (default 24).
     pub fn create(&mut self, db: &mut WasmDatabase, config: &JsValue) -> JsResult<String> {
-        let count = match get(config, "words").as_f64() {
-            None => WordCount::TwentyFour,
-            Some(n) if (n - 24.0).abs() < f64::EPSILON => WordCount::TwentyFour,
-            Some(n) if (n - 12.0).abs() < f64::EPSILON => WordCount::Twelve,
-            Some(_) => return Err(js(&invalid("`words` must be 12 or 24"))),
-        };
-        let root = RecoveryRoot::generate(count, &OsRandom).map_err(|_| js(&no_random()))?;
+        let root = new_root(config)?;
         let identity = PrivateKeys::from_seeds(&root.identity_seeds());
         let admission =
             optional_bytes(&get(config, "admission"), "admission").map_err(|e| js(&e))?;
@@ -529,6 +525,62 @@ impl WasmSync {
         self.call(db, |host, db| host.send_reset(db, identity, millis(now)))
     }
 
+    /// What `startOver` would do (`SyncHost::start_over_preview`), as JSON. `options`:
+    /// `{ leaveOut?, anyway? }`, `leaveOut` a list of fingerprints of 64 hex digits.
+    #[wasm_bindgen(js_name = previewStartOver)]
+    pub fn preview_start_over(
+        &mut self,
+        db: &mut WasmDatabase,
+        options: &JsValue,
+    ) -> JsResult<JsValue> {
+        let options = start_over_options(options).map_err(|e| js(&e))?;
+        let report = self.call(db, |host, db| host.start_over_preview(db, &options))?;
+        to_js(&start_over_json(&report))
+    }
+
+    /// Makes this device the first of a new database with the relay `options.origin`, and returns
+    /// `{ recoveryWords, report }`, the new recovery words for the app to show the person once.
+    /// `options`: as `previewStartOver`'s, and `{ token, origin, admission?, words? }`.
+    /// `progress(done, total)` hears of the transactions that have their new ids.
+    #[wasm_bindgen(js_name = startOver)]
+    pub fn start_over(
+        &mut self,
+        db: &mut WasmDatabase,
+        options: &JsValue,
+        progress: &js_sys::Function,
+        now: f64,
+    ) -> JsResult<JsValue> {
+        let choice = start_over_options(options).map_err(|e| js(&e))?;
+        let token = hex_bytes(&string_field(options, "token")?, "the token of a preview")
+            .map_err(|e| js(&e))?;
+        let origin = string_field(options, "origin")?;
+        let root = new_root(options)?;
+        let identity = PrivateKeys::from_seeds(&root.identity_seeds());
+        let new = StartOver {
+            token,
+            options: &choice,
+            origin: &origin,
+            identity: &identity,
+            admission: optional_bytes(&get(options, "admission"), "admission")
+                .map_err(|e| js(&e))?,
+        };
+        let mut told = |done, total| {
+            // The app's handler does not stop the work.
+            let _ = progress.call2(
+                &JsValue::NULL,
+                &JsValue::from_f64(id_number(done)),
+                &JsValue::from_f64(id_number(total)),
+            );
+        };
+        let report = self.call(db, |host, db| {
+            host.start_over(db, &new, &mut told, millis(now))
+        })?;
+        let result = Object::new();
+        set(&result, "recoveryWords", &root.to_words().as_str().into());
+        set(&result, "report", &to_js(&start_over_json(&report))?);
+        Ok(result.into())
+    }
+
     /// Forgets every device key `db` names in its key store, for an app about to delete a
     /// database that synced (`forget_device_keys`).
     #[wasm_bindgen(js_name = forgetDeviceKeys)]
@@ -549,24 +601,56 @@ impl WasmSync {
         let host = self.host.as_mut().ok_or_else(|| js(&not_syncing()))?;
         let database = db.db_mut().map_err(|e| js(&e))?;
         let result = call(host, database).map_err(|e| js(&e));
-        // Blob requests the driver never got: failed, so the host tries again later.
+        // Blob requests the driver never got: failed, so the host tries again later. An error in
+        // that must not hide what the call gave, such as new recovery words. If it broke the
+        // host, the next call says so.
         loop {
             let ids = std::mem::take(&mut *self.failed.borrow_mut());
             if ids.is_empty() {
                 break;
             }
             for id in ids {
-                host.blob_answer(
-                    database,
-                    id,
-                    BlobAnswer::Failed,
-                    millis(js_sys::Date::now()),
-                )
-                .map_err(|e| js(&e))?;
+                let now = millis(js_sys::Date::now());
+                if let Err(error) = host.blob_answer(database, id, BlobAnswer::Failed, now) {
+                    database.log_sync_warning(
+                        "attachmentNotAnswered",
+                        &format!(
+                            "a file transfer that did not start stays open: {}",
+                            error.message()
+                        ),
+                    );
+                }
             }
         }
         result
     }
+}
+
+/// A new recovery root of `config.words` words, 12 or 24 (default 24).
+fn new_root(config: &JsValue) -> JsResult<RecoveryRoot> {
+    let count = match get(config, "words").as_f64() {
+        None => WordCount::TwentyFour,
+        Some(n) if (n - 24.0).abs() < f64::EPSILON => WordCount::TwentyFour,
+        Some(n) if (n - 12.0).abs() < f64::EPSILON => WordCount::Twelve,
+        Some(_) => return Err(js(&invalid("`words` must be 12 or 24"))),
+    };
+    RecoveryRoot::generate(count, &OsRandom).map_err(|_| js(&no_random()))
+}
+
+fn start_over_options(options: &JsValue) -> Result<StartOverOptions, Error> {
+    let choice =
+        StartOverOptions::default().with_anyway(get(options, "anyway").as_bool() == Some(true));
+    let devices = get(options, "leaveOut");
+    if devices.is_undefined() {
+        return Ok(choice);
+    }
+    let bad = || invalid("`leaveOut` must be a list of fingerprints");
+    let devices = devices.dyn_ref::<Array>().ok_or_else(bad)?;
+    let devices = devices
+        .iter()
+        .map(|device| fingerprint(&device.as_string().ok_or_else(bad)?))
+        .collect::<Result<_, _>>()?;
+    Ok(choice.with_leave_out(devices))
 }
 
 fn not_syncing() -> Error {

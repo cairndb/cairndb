@@ -21,6 +21,7 @@
 //! - `actions`: carrying out the machine's actions.
 //! - `record`: what sync keeps in the database file, and reading it back to resume.
 //! - `keys`: the device's keys in the key store.
+//! - `start_over`: this device's records kept as the start of a new database.
 //! - `transport`: [`Transport`], what the app gives the host to move bytes.
 //! - `attachments`: attachment content uploaded to, downloaded from and deleted from the relay,
 //!   with the `attachments` feature.
@@ -33,6 +34,7 @@ mod host;
 mod keys;
 mod own;
 mod record;
+mod start_over;
 mod transport;
 
 /// What sync keeps in the database file, for reading it ([`crate::Database::read_sync`]).
@@ -50,4 +52,5 @@ pub use keys::forget_device_keys;
 /// For a key store that seals its keys again; not part of the API.
 #[doc(hidden)]
 pub use keys::read_earlier_keys;
+pub use start_over::{RemovedBy, SetAsideDevice, StartOver, StartOverOptions, StartOverReport};
 pub use transport::{Blob, BlobAnswer, BlobRequest, Transport};

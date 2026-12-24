@@ -237,7 +237,7 @@ fn a_million_records() {
     let export = dir.join("export.jsonl");
     let (exported, _) = timed("export", || {
         let mut out = BufWriter::new(std::fs::File::create(&export).expect("a file"));
-        db.export(None, &mut out).expect("exports")
+        db.export(None, &mut out).expect("exports").records
     });
     assert_eq!(exported, records);
     println!(

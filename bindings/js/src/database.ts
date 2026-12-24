@@ -51,6 +51,7 @@ import {
 } from "./transaction.ts";
 import {
   type ExportOptions,
+  type ExportStream,
   ExportStreams,
   type ImportInput,
   type ImportOptions,
@@ -80,6 +81,8 @@ export interface DatabaseEvents {
    * database opens; in Node, where opening blocks the thread, they arrive once it has opened.
    */
   migrationProgress: { version: number; translated: number; total: number };
+  /** `db.sync.startOver` has given `done` of `total` transactions their new ids. */
+  startOverProgress: { done: number; total: number };
   /**
    * A migration step failed on a write: its outputs keep older values for that record until a
    * retry succeeds ({@link Database.retryMigrations}, or opening with another `functionsBuild`).
@@ -408,13 +411,17 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
    * const text = await new Response(db.export()).text();
    * ```
    *
+   * What the database set aside (the `quarantine` event) is not in the export: `report` of the
+   * stream says how much, and `setAside: true` writes the records with it.
+   *
    * The stream fails with {@link InvalidValueError} for an unknown collection.
    */
-  export(options: ExportOptions = {}): ReadableStream<Uint8Array> {
+  export(options: ExportOptions = {}): ExportStream {
     const collections = options.collections ? [...options.collections] : undefined;
     const conflicts = options.conflicts === true;
+    const setAside = options.setAside === true;
     return this.#exports.start((stream) =>
-      this.#request({ op: "export", collections, conflicts, stream }),
+      this.#request({ op: "export", collections, conflicts, setAside, stream }),
     );
   }
 

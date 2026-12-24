@@ -44,7 +44,13 @@ describe("export and import", { skip }, () => {
       await exportText(db.export({ collections: [] })),
       `${lines[0]?.replace('"products"', "")}\n`,
     );
-    await assert.rejects(exportText(db.export({ collections: ["nope"] })), InvalidValueError);
+    const failed = db.export({ collections: ["nope"] });
+    await assert.rejects(exportText(failed), InvalidValueError);
+    await assert.rejects(failed.report, InvalidValueError);
+    // One the app stops reading still gives its report.
+    const stopped = db.export();
+    await stopped.cancel();
+    assert.deepEqual(await stopped.report, { records: 2, setAside: 0 });
     await db.close();
     await copy.close();
   });

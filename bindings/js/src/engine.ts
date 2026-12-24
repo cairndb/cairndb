@@ -17,7 +17,7 @@ import type {
   VersionData,
 } from "./protocol.ts";
 import { type OpenSocket, SyncDriver, type WasmSync } from "./sync-driver.ts";
-import type { ImportReport, OnExisting } from "./transfer.ts";
+import type { ExportReport, ImportReport, OnExisting } from "./transfer.ts";
 
 /** The wasm database (`crates/cairndb-wasm`, `WasmDatabase`, class `Db`). */
 export interface WasmDb extends Partial<WasmAttachments> {
@@ -45,8 +45,9 @@ export interface WasmDb extends Partial<WasmAttachments> {
   export(
     collections: string[] | undefined,
     conflicts: boolean,
+    setAside: boolean,
     sink: (chunk: Uint8Array) => void,
-  ): number;
+  ): ExportReport;
   import(chunks: Uint8Array[], onExisting: OnExisting, maxLineBytes?: number): ImportReport;
   importBegin(onExisting: OnExisting, maxLineBytes?: number): number;
   importChunk(importNumber: number, chunk: Uint8Array): void;
@@ -434,8 +435,11 @@ export class Engine {
         db.retryMigrations();
         return undefined;
       case "export":
-        return db.export(request.collections, request.conflicts ?? false, (chunk) =>
-          this.#emit(session, { type: "exportChunk", stream: request.stream, chunk }),
+        return db.export(
+          request.collections,
+          request.conflicts ?? false,
+          request.setAside ?? false,
+          (chunk) => this.#emit(session, { type: "exportChunk", stream: request.stream, chunk }),
         );
       case "import":
         return db.import(request.chunks, request.onExisting, request.maxLineBytes);

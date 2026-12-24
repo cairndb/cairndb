@@ -18,6 +18,7 @@
 //!   sealed last, claimed before a batch is sent, and the report sequence (feature `sync`).
 //! - `sync_record`: what sync keeps in the file across a restart, and this device's own ids
 //!   (feature `sync`).
+//! - `start_over`: the records kept as the start of a new database that syncs (feature `sync`).
 //! - `take_id`: a device id sync gives, with the transactions never sent moved under it
 //!   (feature `sync`).
 
@@ -35,6 +36,8 @@ mod read;
 #[cfg(feature = "sync")]
 mod sealed;
 mod settings;
+#[cfg(feature = "sync")]
+mod start_over;
 mod swap;
 #[cfg(feature = "sync")]
 mod sync_record;
@@ -62,6 +65,8 @@ pub(crate) use meta::{meta_i64, set_meta, write_number_to_i64};
 pub(crate) use moves::WRITES_NEWER_THAN;
 pub use open::OpenOptions;
 pub use settings::{Checkpoint, Durability};
+#[cfg(feature = "sync")]
+pub use start_over::StartOverWork;
 pub use swap::FileChange;
 #[cfg(feature = "sync")]
 pub use sync_record::{SyncBatch, SyncChange, SyncMeta, SyncRecord, SyncSent};

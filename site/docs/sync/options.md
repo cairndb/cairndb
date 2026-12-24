@@ -105,6 +105,7 @@ The [specification, section 15](https://github.com/cairndb/cairndb/blob/main/spe
 | `recover(words, { syncId }?)` | [Gets a database back](devices.md#recover-with-the-words) on a new, empty device, when every other is lost |
 | `pairingCode(kind)`, `pairWithCode(code)`, `confirmPairing(pairing)`, `cancelPairing(pairing)` | [Add a device](devices.md#add-a-device) |
 | `removeDevices(fingerprints, { anyway }?)`, `leave({ anyway }?)`, `reset(words, keep, { anyway }?)`, `sendReset(words)`, `cancelChange()` | [Remove a device](devices.md#remove-a-device) |
+| `previewStartOver({ leaveOut, anyway }?)`, `startOver(token, { leaveOut, anyway, words, admission }?)` | [Start over](devices.md#start-over) as a new database, when the words or the relay cannot be used |
 | `setAppToken(token)` | Gives a new [sign-in token](../relay/access.md#add-your-own-sign-in) |
 
 ## Learn more

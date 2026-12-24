@@ -151,13 +151,25 @@ Removing a device protects **what is written after the other devices learn of it
 
 [Claims and limits](../security/claims.md#what-a-removed-device-keeps) has the full list.
 
+## Which call helps
+
+| What happened | What to do |
+|---|---|
+| A device is lost, sold or replaced, and you have another | [`removeDevices`](#remove-a-device) |
+| Every device is lost, and you have the words | [`recover`](#recover-with-the-words) on a new device |
+| A thief has a device, or removed some of yours, and you have the words | [`reset`](#after-a-theft) on a device that is still in the list |
+| A thief removed all your devices, and you have the words | [`recover`](#recover-with-the-words) on a new device, then [`reset`](#after-a-theft) |
+| The words are lost, or someone else has them | [Start over](#start-over) |
+| The relay is gone for good, or you do not trust it | [Start over](#start-over) with another relay |
+| Every device is lost, and so are the words | Nothing brings the data back |
+
 ## Recovery words
 
 `create` gives 24 words (`create({ words: 12 })` gives 12) that only the person keeps.
 
 - **They bring the database back** on a new device when every other device is lost, or when a thief removed them all.
 - **They reset the device list**, for example when a thief keeps adding devices.
-- **Keep them safe.** Whoever has them can get the whole database, and can reset the device list. Without them, and without a device that syncs, no one can bring the data back.
+- **Keep them safe.** Whoever has them can get the whole database, and can reset the device list. Without them, and without a device, no one can bring the data back. If you lose them while you still have a device, [start over](#start-over).
 - **Do not store them on the device.** A thief who takes the device then has them too.
 
 If syncing cannot start, `create` still returns the words, and a `syncStartFailed` event gives the error. Call `start()` to try again.
@@ -217,6 +229,84 @@ If you kept the thief's device in a reset by mistake, and devices added since do
 Before the reset is made, the device checks everything the relay holds from the removed devices, so a long history takes a while. If some of it cannot be checked, the reset waits with [`unproven`](#while-a-removal-waits), and the person decides. Meanwhile the device asks the relay again from time to time, and goes on by itself if the rest can be checked after all.
 
 If the device cannot load the database, a reset waits with `loading`. `{ anyway: true }` ends that wait, but **the records are then lost for good** unless another device holds them and `keep` names it.
+
+## Start over
+
+Starting over makes the records of **one device** the first of a new database, with new keys and new recovery words. Use it when the words are lost or stolen, or the relay is gone or not trusted. The old words, keys and devices cannot read or write the new database.
+
+```ts file=samples/types/sync.ts region=start-over
+```
+
+The new database goes to the relay in the `relay` option. To use another relay, open the database with that one first.
+
+**No other device follows.** So before you start over:
+
+1. Choose one device, the one with the most complete records. Never start over on two: their databases cannot be joined.
+2. Stop the others, and [export](../core/export-import.md) from each, with `setAside: true`. Keep the files, and save the [attachments](../attachments.md) that only that device holds.
+3. Start over on the chosen device, and show the person the new words.
+4. Wait until `status().pendingUp` is 0 before you close the app or pair a device.
+5. [Pair](#add-a-device) each other device again, with an empty database. Import from its file what is missing.
+
+Never start over without asking the person, also not when the notice `needsReset` arrives.
+
+### What the preview shows
+
+`previewStartOver()` changes nothing. Show the person what it returns, since only they can tell an honest device from a stolen one:
+
+| Field | What it holds |
+|---|---|
+| `setAside` | For each device with changes that were set aside: its `fingerprint`, whether it is this device (`thisDevice`) or its earlier keys (`earlierKeysOfThisDevice`), who removed it (`removedBy`, below), the number of `transactions`, of `records` they change and of those they delete (`deleted`), and the time of the first and last (`firstWrite`, `lastWrite`), by that device's clock. `staysOut` says how many transactions the new database leaves out. `dependent` of these stay out only because they build on others that do. `maybeOwn` of them may be this device's own work, see [below](#work-with-earlier-keys) |
+| `missingAttachments` | How many files the records name that this device has not downloaded. The new database never gets them |
+| `unreadBatches` | How many groups of changes the old relay has that this device has not read, or `null` while it is offline |
+| `token` | What to give to `startOver`. If the outcome has changed since, or the database already started over, the call fails with [`invalidValue`](../generated/errors.md#invalid-value) and changes nothing: show a new preview |
+
+`removedBy` lists everyone who removed the device, each with a `kind`:
+
+| `kind` | Who removed it | Its changes, by default |
+|---|---|---|
+| `thisDevice` | This device | stay out |
+| `keysOfThisDevice` | Someone with this device's keys, but this device does not know that it was itself. A thief with a copy of its files can do that. So could this device, before its file was put back from a backup | come back |
+| `device` | The device with the `fingerprint` given there. If that is its own, it left | come back |
+| `recoveryWords` | Someone with the recovery words | come back |
+
+With several kinds, `thisDevice` decides. Ask the person about every device that this device did not remove: a thief can remove honest devices, and also devices of their own.
+
+#### Work with this device's earlier keys {#work-with-earlier-keys}
+
+A device makes new keys when its file was [copied or put back from a backup](../core/copied-databases.md). If its earlier keys were removed later, changes made with them can be set aside. Who made those is not always clear: a copy of the file, which a thief may have, or this device before the backup was put back. `maybeOwn` says how many of these changes would stay out.
+
+If `maybeOwn` is above 0, `startOver` without `leaveOut` fails with [`invalidValue`](../generated/errors.md#invalid-value). Ask the person, and call both functions again with `leaveOut`:
+
+- They put back a backup, and know of no other copy: do not name the earlier keys, so the changes come back.
+- Someone else has a copy: name the `fingerprint` of the earlier keys, so the changes stay out.
+
+`leaveOut` replaces the default, so also name the other devices that must stay out: those with `leftOut` in the first preview.
+
+A file that was put back from a backup does not know the keys this device made after that backup. It shows them as another device, and `maybeOwn` does not count their changes. So after putting back a backup, show the person every device with `staysOut` above 0 and ask whether it could be this one.
+
+### Options {#start-over-options}
+
+Give `leaveOut` and `anyway` to both calls, with the same values.
+
+| Name | Type | Default | What it does |
+|---|---|---|---|
+| `leaveOut` | list of fingerprints | the devices that this device removed itself | Leaves out what these devices wrote after they were removed. `[]` leaves out nothing. A device that is not removed is refused with `invalidValue`, since nothing would be left out. Changes that build on something left out stay out too, also those this device made |
+| `anyway` | boolean | `false` | Starts over although this device has not loaded the whole database, or a recovery waits for the words. The new database then has only what is here |
+| `words` | `12` or `24` | `24` | Of `startOver`: how many recovery words to make |
+| `admission` | bytes | none | Of `startOver`: what your relay asks for to accept a new database, as in `create` |
+
+### Limits of starting over
+
+- **`leaveOut` does not undo what a thief did before the removal**, or what a device did that nobody removed. Those changes are in the records.
+- **The relay hears of the new database last.** If it refuses, the status shows `admissionRefused`, and the old sync is already gone. Start over again, with another `admission` or relay.
+- **If the app ends before the person has the new words**, they are lost. Start over again.
+- **If the status is `stopped` with the error `firstUploadStopped`**, someone put other data where this device's first upload goes. Nothing is lost here: start over again.
+- **Do not copy the file before `pendingUp` is 0.** What a copy on another device had not sent, only the original sends.
+- **A copy of the file made before**, on this device too, opens, but its sync calls fail with [`keyUnavailable`](../generated/errors.md#key-unavailable). Export from it instead.
+- **The old database stays at the old relay** until its operator deletes it. If both databases are at one relay, it can tell that they belong together, by the attachments' addresses. Someone with the old records can open an old attachment that a relay gives them.
+- **Changes of more than 512 devices** are too many, and the preview fails with `invalidValue`. Export the records, and import them into a new database.
+- History and conflicts that your app shows have new device ids. Read them again.
+- A large database takes a while. The event `startOverProgress` says how many transactions are done.
 
 ## Learn more
 

@@ -394,13 +394,16 @@ Every error carries four things, and bindings MUST pass all four on:
 
 An **export** writes the records of a database, or of the collections the app chooses, as text that other programs can read. An **import** reads an export into a database. They move data between databases and apps. An export is not a backup: it holds each record's current values, not its history or change log, its conflicts only when the app asks for them (`conflicts`), and no attachments (section 4.1) or their content.
 
+A database may hold transactions **set aside** ([storage.md section 5.7](storage.md#57-quarantine)), which its records do not show. By default an export has what the database shows, and MUST say how many transactions it leaves out: to the caller, with the number of records written, and in the header. The app can ask for the set-aside work (`setAside`, off by default). The records are then written as they would be if no cut-off applied: with every transaction quarantined for a cut-off, as dependent or as waiting taken back in, as storage.md section 5.7 takes them back. The database itself MUST stay as it was. A transaction that still cannot go in, for `schemaMismatch` or `invalidValue`, because it waits for one the device lacks, or because it stayed out when the database started over (`startedOver`), is left out and counted. The count is of transactions, over all collections, also when only some are exported.
+
 An export is UTF-8 text in JSON Lines form: one JSON object per line, written as canonical JSON ([storage.md section 6.3](storage.md#63-canonical-json)), each line ended by a line feed.
 
 1. The first line is the **header**, with:
    - `cairndbExport`: the export format, `1`;
    - `database`: the database name;
    - `schemaVersion`: the schema version the device ran;
-   - `collections`: the names of the exported collections, sorted by code point.
+   - `collections`: the names of the exported collections, sorted by code point;
+   - `setAside`: how many set-aside transactions the export leaves out, a whole number. Left out when it is 0. An import ignores it.
 2. Then comes one line per **record**: the header's collections in order, and each collection's records sorted by key, byte by byte. A record line has:
    - `collection`: the collection's name;
    - `key`: the record's key;

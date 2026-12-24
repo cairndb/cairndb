@@ -150,6 +150,7 @@ fn state_of(case: &Value) -> SyncState {
                 other => panic!("notice {other}"),
             }
         }),
+        own_removals: list(part("ownRemovals"), fixed),
         relay_faults: part("relayFaults").map_or_else(BTreeMap::new, |map| {
             let ids = map.as_object().unwrap().iter();
             ids.map(|(id, faults)| {
