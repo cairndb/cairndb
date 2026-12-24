@@ -1,6 +1,6 @@
 //! Devices that write, go offline, restart, crash, are removed, leave, are added and are kept or
 //! left out by resets, in a random order, with clocks that jump, a relay that deletes what a
-//! snapshot covers, and in some runs a thief at one of them: they end with the same records and
+//! snapshot covers, in some runs a thief at one of them, and in others backups put back: they end with the same records and
 //! nothing waiting (`spec/sync.md` sections 6.3, 6.5, 7.5, 7.7, 7.8 and 8.4). At every step,
 //! what each of them holds loads into an empty database as a snapshot (`spec/storage.md` section 5.9).
 
@@ -160,7 +160,13 @@ fn devices_that_come_and_go_end_with_the_same_records() {
     for seed in first..first + number("CAIRNDB_DEVICE_CASES", 5) {
         // Shown when a run fails.
         println!("seed {seed}");
-        random_devices(seed);
+        let mut met = Met::default();
+        random_devices(seed, &mut met);
+        println!(
+            "met: {} starts, {} with unsent writes; {} new keys with unsent writes; {} \
+             transactions beside a snapshot",
+            met.starts, met.starts_with_unsent, met.keys_with_unsent, met.beside_a_snapshot
+        );
     }
 }
 
@@ -346,24 +352,30 @@ impl RelayList {
     }
 }
 
-/// The devices that made their own writes again on top of a snapshot, under a new id. The others
-/// hold the originals set aside as late, and take them back in when the snapshot stops counting,
-/// because its signer was removed, left or was not kept: those writes then count twice. That is
-/// a documented limit (`spec/sync.md` section 8.4, "Using one", and `spec/threat-model.md`
-/// section 5.3), so a doubled write is let pass after it, and only then.
+/// A frontier as last write numbers.
+type Writes = BTreeMap<DeviceId, u64>;
+
+/// What the runs met of what no other test makes at random: writes made without having seen
+/// what a snapshot covers, devices that start again, and new keys with writes not sent yet
+/// (`spec/sync.md` sections 7.9 and 8.4). Each such write still counts once.
 #[derive(Default)]
-struct MadeAgain {
-    /// Each device's id and the snapshot it started from, as last seen.
-    seen: BTreeMap<usize, (DeviceId, Option<[u8; 16]>)>,
-    /// The snapshots on which own writes were made again under a new id.
-    under: BTreeSet<[u8; 16]>,
-    /// The signer of one of them was not current at some time since.
-    signer_went: bool,
-    /// How many writes were made again, at most: those under the new ids when first seen.
-    writes: i64,
+struct Met {
+    /// Each device's id, the snapshot it started from and how many writes it had not sent, as
+    /// last seen.
+    seen: BTreeMap<usize, (DeviceId, Option<[u8; 16]>, u64)>,
+    /// The frontiers of the snapshots the relay had.
+    frontiers: BTreeMap<[u8; 16], Writes>,
+    /// Devices that started again from a snapshot.
+    starts: usize,
+    /// Those that then had writes of their own not sent yet.
+    starts_with_unsent: usize,
+    /// Devices that took new keys with writes not sent yet.
+    keys_with_unsent: usize,
+    /// Transactions above the frontier of a snapshot that did not see all it covers.
+    beside_a_snapshot: usize,
 }
 
-impl MadeAgain {
+impl Met {
     fn look(&mut self, world: &mut World) {
         for at in 0..world.devices.len() {
             let db = world.devices[at].db();
@@ -372,33 +384,90 @@ impl MadeAgain {
             let state = kept.meta(SyncMeta::State);
             let state = state.map(|s| cairndb_sync::protocol::SyncState::decode(s).unwrap());
             let started = state.and_then(|state| state.started_from).map(|(id, _)| id);
-            if let Some((old_id, old)) = self.seen.insert(at, (id, started))
-                && let Some(snapshot) = started
-                && old != started
-                && old_id != id
-            {
-                self.under.insert(snapshot);
-                let held = db.version_vector().unwrap();
-                self.writes += i64::try_from(held.get(&id).copied().unwrap_or(0)).unwrap();
+            let (held, aside) = (db.version_vector().unwrap(), db.set_aside_from().unwrap());
+            let own = db.sealed_own_ids().unwrap();
+            let unsent = own
+                .iter()
+                .map(|(id, sealed)| {
+                    let held = held.get(id).copied().unwrap_or(0);
+                    held.saturating_sub(*sealed) + u64::from(aside.get(id) > Some(sealed))
+                })
+                .sum();
+            if let Some((old_id, old, had)) = self.seen.insert(at, (id, started, unsent)) {
+                let starts = started.is_some() && old != started;
+                self.starts += usize::from(starts);
+                self.starts_with_unsent += usize::from(starts && had > 0);
+                self.keys_with_unsent += usize::from(old_id != id && had > 0);
             }
         }
-        if self.under.is_empty() || self.signer_went {
-            return;
-        }
         let sync_id = world.devices[0].host.as_ref().unwrap().sync_id().unwrap();
-        let kept = world.relay.store().inner.snapshots(&sync_id).unwrap();
-        let signers: Vec<_> = kept
-            .iter()
-            .map(|kept| SnapshotHeader::decode(&kept.header).unwrap())
-            .filter(|header| self.under.contains(&header.body().snapshot_id))
-            .map(|header| header.body().signer)
-            .collect();
-        self.signer_went = world.devices.iter().any(|device| {
-            let status = device.status().unwrap();
-            let mut gone = status.devices.iter().filter(|d| !d.current);
-            status.state != State::Stopped && gone.any(|d| signers.contains(&d.fingerprint))
-        });
+        for kept in world.relay.store().inner.snapshots(&sync_id).unwrap() {
+            let header = SnapshotHeader::decode(&kept.header).unwrap();
+            let body = header.body();
+            if self.frontiers.contains_key(&body.snapshot_id) {
+                continue;
+            }
+            let writes = world.devices.iter_mut().find_map(|device| {
+                let batches = device.db().read_sync().unwrap().batches;
+                let last = |(id, (number, _)): (&DeviceId, &(u64, _))| {
+                    let mut known = batches.iter();
+                    let batch = known.find(|b| b.device == *id && b.number == *number)?;
+                    Some((*id, batch.last))
+                };
+                body.frontier.iter().map(last).collect::<Option<Writes>>()
+            });
+            if let Some(writes) = writes {
+                self.frontiers.insert(body.snapshot_id, writes);
+            }
+        }
     }
+
+    /// Counts what device `at` ended with.
+    fn end(&mut self, world: &mut World, at: usize) {
+        let entries = world.devices[at]
+            .db()
+            .entries_since(&Writes::new())
+            .unwrap();
+        for entry in entries {
+            let (device, first, saw) = device_first_and_saw(entry.as_bytes());
+            let is_beside = |frontier: &Writes| {
+                let lacks = |(id, last): (&DeviceId, &u64)| {
+                    *id != device && saw.get(id).copied().unwrap_or(0) < *last
+                };
+                first > frontier.get(&device).copied().unwrap_or(0) && frontier.iter().any(lacks)
+            };
+            self.beside_a_snapshot += usize::from(self.frontiers.values().any(is_beside));
+        }
+    }
+}
+
+/// The start of a transaction (`spec/storage.md` section 5.6): its device id, its first write
+/// number and what it saw.
+fn device_first_and_saw(mut bytes: &[u8]) -> (DeviceId, u64, Writes) {
+    fn head(bytes: &mut &[u8]) -> u64 {
+        let (first, rest) = bytes.split_first().unwrap();
+        let length = match first & 0x1f {
+            short @ 0..=23 => {
+                *bytes = rest;
+                return u64::from(short);
+            }
+            long => 1 << (long - 24),
+        };
+        let (number, rest) = rest.split_at(length);
+        *bytes = rest;
+        number.iter().fold(0, |n, byte| n << 8 | u64::from(*byte))
+    }
+    fn id(bytes: &mut &[u8]) -> DeviceId {
+        assert_eq!(head(bytes), 16);
+        let (id, rest) = bytes.split_at(16);
+        *bytes = rest;
+        id.try_into().unwrap()
+    }
+    assert_eq!(head(&mut bytes), 6);
+    let (device, first) = (id(&mut bytes), head(&mut bytes));
+    let count = head(&mut bytes);
+    let saw = (0..count).map(|_| (id(&mut bytes), head(&mut bytes)));
+    (device, first, saw.collect())
 }
 
 pub(crate) fn pick(random: &mut Random, from: &[usize]) -> usize {
@@ -464,13 +533,64 @@ pub(crate) fn give_words(world: &mut World) {
 }
 
 /// Three days, a few minutes of each online.
-fn days(world: &mut World, made_again: &mut MadeAgain) {
+fn days(world: &mut World, met: &mut Met) {
     for _ in 0..3 {
         give_words(world);
         world.now += DAY;
         world.pass(200);
-        made_again.look(world);
+        met.look(world);
     }
+}
+
+/// Device `at` is put back to a backup of some days before, and its app writes before it is
+/// online again. If nothing was written on it meanwhile, it goes on under its id: it starts
+/// again from a snapshot when the relay deleted what it lacks, and what it then wrote did not
+/// see that. Else another holder of its id moved on, and what it then wrote needs new keys.
+/// Only while everything it wrote is sent: what was not sent is lost with the file.
+fn go_back_to_a_backup(
+    world: &mut World,
+    relay: &RelayList,
+    at: usize,
+    random: &mut Random,
+    met: &mut Met,
+) {
+    let all_sent = |world: &World| {
+        let status = world.devices[at].status().unwrap();
+        relay.is_current(world, at)
+            && status.state == State::UpToDate
+            && status.pending_up == 0
+            && status.change.is_none()
+    };
+    if world.devices[at].offline || !all_sent(world) {
+        return;
+    }
+    let start = |world: &mut World| {
+        let clock = world.clock(at);
+        host!(world, at, |h, db| h.start(db, clock)).unwrap();
+    };
+    let backup = world.backup(at);
+    start(world);
+    world.write(at, random.below(2) as usize);
+    for _ in 0..=random.below(3) {
+        let others: Vec<usize> = (0..world.devices.len())
+            .filter(|&other| other != at && relay.is_current(world, other))
+            .collect();
+        if !others.is_empty() {
+            world.write(pick(random, &others), 1);
+        }
+        world.now += DAY;
+        world.pass(200);
+    }
+    delete_covered(world);
+    if !all_sent(world) {
+        return;
+    }
+    println!("{at} goes back to a backup");
+    world.restore(at, &backup);
+    world.write(at, 1 + random.below(3) as usize);
+    met.look(world);
+    start(world);
+    world.pass(1 + random.below(120));
 }
 
 /// The person brings back with the words what a thief cut off (7.8), keeping every device they
@@ -518,8 +638,14 @@ fn reset_and_pair(world: &mut World, by: usize, joined: &mut Vec<usize>, random:
     delete_covered(world);
 }
 
+fn tells_of_batches_left_out(world: &World, at: usize) -> bool {
+    let status = world.devices[at].status().unwrap();
+    let mut notices = status.notices.iter();
+    notices.any(|notice| matches!(notice, Notice::BatchesLeftOut { .. }))
+}
+
 #[allow(clippy::too_many_lines, reason = "one step after another")]
-fn random_devices(seed: u64) {
+fn random_devices(seed: u64, met: &mut Met) {
     const STEPS: usize = 60;
     crash::watch_commits();
     let mut random = Random(seed);
@@ -545,10 +671,12 @@ fn random_devices(seed: u64) {
     let mut thieves = Thieves::default();
     // In every fourth run a device is stolen.
     let stolen_at = (seed % 4 == 3).then(|| usize::try_from(random.below(50)).unwrap());
-    let mut made_again = MadeAgain::default();
+    // In another fourth, devices go back to backups, drawn apart so that the other runs stay
+    // the ones they were.
+    let mut backups = (seed % 4 == 1).then_some(Random(!seed));
     let mut checked = BTreeMap::new();
     for step in 0..STEPS {
-        made_again.look(&mut world);
+        met.look(&mut world);
         check_snapshots(&mut world, &mut checked);
         thieves.act(&mut world, &relay, &mut joined, &mut random);
         relay.names_nothing = thieves.named_nothing;
@@ -575,6 +703,16 @@ fn random_devices(seed: u64) {
             );
             let taken = remove(&mut world, by, gone, random.below(2) == 0);
             println!("{by} removes the thief's {gone}: {taken}");
+        }
+        if let Some(random) = &mut backups
+            && world.crash.is_none()
+            && random.below(8) == 0
+        {
+            let at = pick(random, &current);
+            go_back_to_a_backup(&mut world, &relay, at, random, met);
+            met.look(&mut world);
+            relay.look(&world);
+            current = relay.current(&world, &joined);
         }
         let at = pick(&mut random, &current);
         let action = random.below(30);
@@ -683,10 +821,10 @@ fn random_devices(seed: u64) {
     if thieves.named_nothing {
         undo(&mut world, &relay, &joined);
     }
-    made_again.look(&mut world);
+    met.look(&mut world);
     world.pass(1_200);
-    made_again.look(&mut world);
-    days(&mut world, &mut made_again);
+    met.look(&mut world);
+    days(&mut world, met);
     relay.look(&world);
     // The last device leaves only when the person says so: here it stays.
     let mut left = relay.current(&world, &joined);
@@ -698,9 +836,13 @@ fn random_devices(seed: u64) {
         host!(world, last, |h, db| h.cancel_change(db, clock)).unwrap();
     }
     // A reset may keep the keys a device replaced meanwhile. No device has them any more, so
-    // they hold back every snapshot (`blocksCompaction`) until the person removes them.
+    // they hold back every snapshot (`holdsBackSnapshots`) until the person removes them.
     left.retain(|&at| relay.is_current(&world, at));
-    let sure = *left.first().expect("a device is left");
+    // A device that waits for such a snapshot to join cannot remove them: another one does.
+    let sure = *left
+        .iter()
+        .find(|&&at| world.devices[at].status().unwrap().state != State::Joining)
+        .expect("a device that has joined is left");
     let own: Vec<_> = (0..world.devices.len())
         .filter_map(|at| own_fingerprint(&world, at))
         .collect();
@@ -709,13 +851,15 @@ fn random_devices(seed: u64) {
         .filter(|(print, current)| *current && !own.contains(print))
         .map(|(print, _)| print)
         .collect();
+    // The old keys go once every device holds what they sealed, so that loses nothing.
+    let mut loses = relay.removes;
     if !gone.is_empty() {
         println!("old keys");
         let clock = world.clock(sure);
         host!(world, sure, |h, db| h
             .remove_devices(db, &gone, false, clock))
-        .unwrap();
-        days(&mut world, &mut made_again);
+        .unwrap_or_else(|e| panic!("{e}: {:?}", world.devices[sure].status()));
+        days(&mut world, met);
     }
     // Only a device that is gone held the key of a batch: the recovery words open it.
     let status = world.devices[sure].status().unwrap();
@@ -725,6 +869,7 @@ fn random_devices(seed: u64) {
             "seed {seed}: {status:?}"
         );
         println!("a reset is advised");
+        loses = true;
         let keep: Vec<_> = list_of(&world, sure)
             .into_iter()
             .filter(|(_, current)| *current)
@@ -735,7 +880,7 @@ fn random_devices(seed: u64) {
         host!(world, sure, |h, db| h
             .reset(db, identity, &keep, false, clock))
         .unwrap();
-        days(&mut world, &mut made_again);
+        days(&mut world, met);
     }
     // A report may be on its way in the last second.
     let is_syncing = |device: &Device| {
@@ -748,7 +893,7 @@ fn random_devices(seed: u64) {
             world.pass(1);
         }
     }
-    made_again.look(&mut world);
+    met.look(&mut world);
     relay.look(&world);
     let current: Vec<usize> = (0..world.devices.len())
         .filter(|&at| relay.is_current(&world, at))
@@ -768,28 +913,33 @@ fn random_devices(seed: u64) {
     }
     assert_same_records(&world, &current);
     check_snapshots(&mut world, &mut checked);
-    // Shown when a run fails.
-    println!("made again and the signer went: {}", made_again.signer_went);
-    // No update counts twice, but for the documented case that [`MadeAgain`] tells; one that a
-    // removal, a reset or a snapshot sets aside not at all. When devices only left, each update
-    // counts.
+    met.end(&mut world, current[0]);
+    // No update counts twice; one that a removal or a reset sets aside not at all. When devices
+    // only left, each update counts, whoever started again or took new keys.
     for record in world.devices[current[0]].records().into_iter().flatten() {
         let Value::Decimal(stock) = &record.values["stock"] else {
             panic!("{record:?}");
         };
         let made = world.updates.get(record.key.as_str()).copied().unwrap_or(0);
-        let twice = if made_again.signer_went {
-            made_again.writes
-        } else {
-            0
-        };
         assert!(
-            stock.units() <= (made + twice).into(),
+            stock.units() <= made.into(),
             "seed {seed}: {made} updates, {record:?}"
         );
         assert!(
-            relay.removes || !made_again.under.is_empty() || stock.units() == made.into(),
+            loses || stock.units() == made.into(),
             "seed {seed}: {made} updates, {record:?}"
+        );
+        // What does not count is of a device that knows that it was removed, or lies in batches
+        // that some device tells were left out, or was built on those.
+        let of_removed: i64 = (0..world.devices.len())
+            .filter(|at| !current.contains(at))
+            .filter_map(|at| world.updates_by.get(&(at, record.key.as_str())))
+            .sum();
+        assert!(
+            !thieves.devices.is_empty()
+                || (0..world.devices.len()).any(|at| tells_of_batches_left_out(&world, at))
+                || stock.units() >= (made - of_removed).into(),
+            "seed {seed}: {made} updates, {of_removed} of removed devices, {record:?}"
         );
     }
 }

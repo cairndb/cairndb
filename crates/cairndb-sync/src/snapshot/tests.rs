@@ -195,21 +195,14 @@ fn a_snapshot_counts_while_its_signer_is_current_and_its_batches_are_held() {
 }
 
 #[test]
-fn a_frontier_reaches_each_latest_settled_report_and_stays_stable() {
+fn a_frontier_reaches_its_floor_and_stays_stable() {
     let (a, b): (DeviceId, DeviceId) = ([0xa1; 16], [0xb1; 16]);
     let stable = BTreeMap::from([(a, 10), (b, 6)]);
-    let own_ids = BTreeMap::from([([1; 32], vec![a]), ([2; 32], vec![b])]);
-    let settled = BTreeMap::from([
-        ([1; 32], BTreeMap::from([(a, 8), (b, 6)])),
-        ([2; 32], BTreeMap::from([(a, 10), (b, 5)])),
-    ]);
-    let none = BTreeMap::new();
+    let floor = BTreeMap::from([(a, 8), (b, 5)]);
     let ceiling = BTreeMap::from([(a, 50), (b, 50)]);
     let inputs = FrontierInputs {
         stable: &stable,
-        own_ids: &own_ids,
-        latest_settled: &settled,
-        floor: &none,
+        floor: &floor,
         ceiling: &ceiling,
     };
     let every_hash = |id: DeviceId, _low: u64, high: u64| Some((high, [id[0]; 32]));
@@ -221,7 +214,7 @@ fn a_frontier_reaches_each_latest_settled_report_and_stays_stable() {
         ])),
         "the highest stable batches"
     );
-    // Only lower hashes known: the highest known at or above what settled reports reach.
+    // Only lower hashes known: the highest known at or above the floor.
     let up_to_8 = |id: DeviceId, low: u64, high: u64| {
         let top = high.min(8);
         (top >= low).then_some((top, [id[0]; 32]))
@@ -236,23 +229,6 @@ fn a_frontier_reaches_each_latest_settled_report_and_stays_stable() {
     };
     assert_eq!(choose_frontier(&inputs, up_to_7), None, "a1 must reach 8");
 
-    // B's latest settled report holds more of b1 than is stable: no frontier yet.
-    let ahead = BTreeMap::from([
-        ([1; 32], BTreeMap::from([(a, 8)])),
-        ([2; 32], BTreeMap::from([(b, 7)])),
-    ]);
-    let inputs_ahead = FrontierInputs {
-        latest_settled: &ahead,
-        ..inputs
-    };
-    assert_eq!(choose_frontier(&inputs_ahead, every_hash), None);
-    // A current device with no settled report: none.
-    let one = BTreeMap::from([([1; 32], BTreeMap::from([(a, 8)]))]);
-    let inputs_one = FrontierInputs {
-        latest_settled: &one,
-        ..inputs
-    };
-    assert_eq!(choose_frontier(&inputs_one, every_hash), None);
     // The relay holds less, or the current snapshot is higher: the ceiling and floor hold.
     let low_ceiling = BTreeMap::from([(a, 9), (b, 6)]);
     let inputs_low = FrontierInputs {

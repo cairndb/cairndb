@@ -274,9 +274,7 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// `invalidValue`, with a message starting `snapshotRequired`, if `vector` is below what
-    /// [`Database::compact_to`] removed ([`Database::compacted`]). `storage` if SQLite fails or
-    /// the log does not match its stored digests.
+    /// `storage` if SQLite fails or the log does not match its stored digests.
     #[cfg(feature = "raw-entries")]
     pub fn entries_page(
         &self,
@@ -284,20 +282,6 @@ impl Database {
         after: Option<EntryCursor>,
         max_bytes: usize,
     ) -> Result<EntryPage> {
-        // Compaction removed writes this vector lacks: they can no longer be given
-        // (`spec/storage.md` section 5.8), and giving the rest would leave a gap.
-        for (id, removed) in self.compacted()? {
-            if vector.get(&id).copied().unwrap_or(0) < removed {
-                return err(
-                    ErrorKind::InvalidValue,
-                    format!(
-                        "snapshotRequired: writes up to {removed} of a device were compacted, \
-                         and the vector gives {}",
-                        vector.get(&id).copied().unwrap_or(0)
-                    ),
-                );
-            }
-        }
         let mut given = BTreeMap::new();
         let mut start = 0;
         let moves = log_moves(&self.conn)?;
@@ -415,6 +399,59 @@ pub(crate) fn with_saw(bytes: &[u8], saw: &BTreeMap<DeviceId, u64>) -> Vec<u8> {
     let mut out = e.into_bytes();
     out.extend_from_slice(rest);
     out
+}
+
+/// The canonical encoding of the writes of `received` as a transaction of `device` from write
+/// number `first` that saw `saw`, with the clock readings the writes have now.
+#[cfg(feature = "sync")]
+pub(super) fn encode_as(
+    received: &Received,
+    device: &DeviceId,
+    first: u64,
+    saw: &BTreeMap<DeviceId, u64>,
+) -> Vec<u8> {
+    let mut e = Encoder::new();
+    e.array(6);
+    e.bytes(device);
+    e.unsigned(first);
+    e.map(saw.len());
+    for (id, &number) in saw {
+        e.bytes(id);
+        e.unsigned(number);
+    }
+    e.unsigned(received.schema.into());
+    e.bytes(&received.hash);
+    e.array(received.writes.len());
+    for write in &received.writes {
+        e.array(if write.attachments.is_empty() { 7 } else { 8 });
+        e.integer(write.wall);
+        e.integer(write.count);
+        e.integer(write.kind);
+        e.integer(write.collection);
+        e.text(&write.key);
+        e.integer(write.on_delete);
+        e.array(write.changes.len());
+        for change in &write.changes {
+            e.array(4);
+            e.integer(change.field);
+            e.integer(change.op);
+            match &change.rule {
+                Some(name) => e.text(name),
+                None => e.null(),
+            }
+            e.raw(&change.value);
+        }
+        if !write.attachments.is_empty() {
+            e.array(write.attachments.len());
+            for change in &write.attachments {
+                e.array(3);
+                e.text(&change.id);
+                e.text(&change.rule);
+                e.raw(&change.value);
+            }
+        }
+    }
+    e.into_bytes()
 }
 
 /// Decodes an entry and checks its encoding (check 1 of `spec/storage.md` section 5.5).

@@ -522,8 +522,8 @@ impl RelayStore for SqliteStore {
         number: u64,
         limit: usize,
     ) -> rusqlite::Result<usize> {
-        // The relay deletes only batches a snapshot names, and no batch is numbered above
-        // `i64::MAX`.
+        // The relay deletes only batches a snapshot names. It names none above what the relay had
+        // or a reset names, and an entry that names a number above `i64::MAX` does not decode.
         debug_assert!(
             i64::try_from(number).is_ok(),
             "batch {number} is out of range"

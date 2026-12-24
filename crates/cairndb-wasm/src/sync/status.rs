@@ -64,7 +64,7 @@ pub(super) fn status_json(status: &Status) -> JsonValue {
             "reportTime": d.report_time,
             "reportSchema": d.report_schema,
             "earlierKeysOfThisDevice": d.earlier_keys_of_this_device,
-            "blocksCompaction": d.blocks_compaction,
+            "holdsBackSnapshots": d.holds_back_snapshots,
         })).collect::<Vec<_>>(),
     })
 }
@@ -140,7 +140,6 @@ fn notice_json(notice: &Notice) -> JsonValue {
             "transactions": transactions,
             "reason": match reason {
                 QuarantineReason::Removed => "removed",
-                QuarantineReason::Late => "late",
                 _ => "unknown",
             },
         }),

@@ -71,7 +71,11 @@
           "arrived": 4,
           "waited": {
             "edededededededededededededededed": 30000
-          }
+          },
+          "leavesOut": {
+            "ecececececececececececececececececececececececececececececececec": 2
+          },
+          "undoes": []
         },
         "newKeysNeeded": "batchConflict",
         "earlierKeys": [
@@ -96,12 +100,6 @@
             "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a": 40
           }
         },
-        "compacted": {
-          "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a": [
-            2,
-            40
-          ]
-        },
         "startedBroken": true,
         "snapshotTried": true,
         "removedWork": {
@@ -110,9 +108,23 @@
             16777316
           ]
         },
-        "recovering": true
+        "recovering": true,
+        "notices": [
+          {
+            "kind": "batchesLeftOut",
+            "device": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b",
+            "batches": 3
+          }
+        ],
+        "relayFaults": {
+          "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d": [
+            8,
+            3
+          ]
+        },
+        "gaveUpAt": [1700000000000, 1700000040000]
       },
-      "cbor": "b201f5024561646d697403a2500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a03500b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00045820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa051b000001a3186577c006815820abababababababababababababababababababababababababababababababab078144010203040881420506098801f4a25820ebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebf45820ececececececececececececececececececececececececececececececececf58080a150edededededededededededededededed0704a150edededededededededededededededed1975300a020b81825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc070c84815820dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd815820eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeef40f0d82505e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a18280ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a820218280ff510f511a1500c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c82071a0100006412f5"
+      "cbor": "b401f5024561646d697403a2500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a03500b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00045820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa051b000001a3186577c006815820abababababababababababababababababababababababababababababababab078144010203040881420506098a01f4a25820ebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebf45820ececececececececececececececececececececececececececececececececf58080a150edededededededededededededededed0704a150edededededededededededededededed197530a15820ecececececececececececececececececececececececececececececececec02800a020b81825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc070c84815820dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd815820eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeef40f0d82505e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a18280ff510f511a1500c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c82071a0100006412f51381830158201b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b0314a1500d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d82080315821b0000018bcfe568001b0000018bcfe60440"
     },
     {
       "name": "a leave without another device's report",
@@ -126,10 +138,12 @@
           "known": [],
           "target": {},
           "arrived": 0,
-          "waited": {}
+          "waited": {},
+          "leavesOut": {},
+          "undoes": []
         }
       },
-      "cbor": "a201f5098802f5a08080a000a0"
+      "cbor": "a201f5098a02f5a08080a000a0a080"
     },
     {
       "name": "a reset not made yet",
@@ -153,10 +167,60 @@
           ],
           "target": {},
           "arrived": 0,
-          "waited": {}
+          "waited": {},
+          "leavesOut": {},
+          "undoes": []
         }
       },
-      "cbor": "a201f5098803f4a158201b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1bf48158201a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a8258201a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a58201b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1ba000a0"
+      "cbor": "a201f5098a03f4a158201b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1bf48158201a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a8258201a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a58201b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1ba000a0a080"
+    },
+    {
+      "name": "a reset signed, not stored yet",
+      "state": {
+        "created": true,
+        "change": {
+          "kind": "reset",
+          "anyway": true,
+          "removes": [],
+          "keep": [],
+          "known": [
+            "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+            "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b"
+          ],
+          "target": {},
+          "arrived": 0,
+          "waited": {},
+          "leavesOut": {
+            "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a": 2
+          },
+          "undoes": [
+            {
+              "device": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+              "by": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b"
+            }
+          ]
+        }
+      },
+      "cbor": "a201f5098a03f5a0808258201a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a58201b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1ba000a0a158201a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a02818258201a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a58201b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b"
+    },
+    {
+      "name": "a reset stored, its notices not cleared",
+      "state": {
+        "created": true,
+        "notices": [
+          {
+            "kind": "removalUndone",
+            "device": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+            "by": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b"
+          },
+          {
+            "kind": "batchesLeftOut",
+            "device": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+            "batches": 2
+          }
+        ]
+      },
+      "cbor": "a201f51382830258201a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a58201b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b830158201a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a02"
     }
   ]
 }

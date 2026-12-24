@@ -1,7 +1,7 @@
 //! What a batch reads of each transaction it carries: the device id it was made under and its
 //! write numbers, from the start of its canonical encoding (`spec/storage.md` section 5.6),
-//! `[device, first, saw, schema, hash, writes]`, and what it saw, for the late rule of
-//! snapshots (`spec/sync.md` section 8.4). The rest is the core's to read and check when the
+//! `[device, first, saw, schema, hash, writes]`, and what it saw, for what depends on writes
+//! a cut-off leaves out (`spec/sync.md` section 6.6). The rest is the core's to read and check when the
 //! transaction is taken in; this reads only as far as the head of `writes`.
 
 use std::collections::BTreeMap;

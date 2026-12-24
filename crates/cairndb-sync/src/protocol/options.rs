@@ -106,10 +106,6 @@ pub struct SyncOptions {
     /// device's entry before it is dropped and fetched again (7.6); at least 1,000. Default
     /// 600,000 (10 minutes).
     pub waiting_batch_age: u64,
-    /// `compaction`: whether the machine tells the caller how far the core may compact its log
-    /// ([`Action::CompactTo`](super::Action::CompactTo), `spec/sync.md` section 8.3). Default
-    /// off until the core can compact; the spec's default, on, comes with that.
-    pub compaction: bool,
     /// `snapshotTransactions`: a device makes a snapshot once the transactions of the batches
     /// that became stable since the current snapshot's frontier are more than this many (8.4,
     /// "When"); at least 1. Default 10,000. A batch whose size this run did not see counts as
@@ -277,7 +273,6 @@ impl Default for SyncOptions {
             padding_minimum: DEFAULT_PADDING_MINIMUM,
             compress_before_encryption: true,
             waiting_batch_age: 600_000,
-            compaction: false,
             snapshot_transactions: DEFAULT_SNAPSHOT_TRANSACTIONS,
             snapshot_bytes: DEFAULT_SNAPSHOT_BYTES,
             max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
@@ -428,11 +423,10 @@ mod tests {
             change(&mut options);
             options
         };
-        let valid: [Change<'_>; 25] = [
+        let valid: [Change<'_>; 24] = [
             &|o| o.batch_window = 0,
             &|o| o.max_batch_bytes = 4 << 20,
             &|o| o.snapshot_transactions = 1,
-            &|o| o.compaction = true,
             &|o| o.keep_alive = 5_000,
             &|o| {
                 o.keep_alive = 60_000;

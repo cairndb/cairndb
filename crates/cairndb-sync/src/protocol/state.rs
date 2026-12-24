@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use super::change::AskedChange;
 use super::codes::ErrorCode;
-use super::events::{FrontierBatch, NewKeysReason, SealingHeld};
+use super::events::{NewKeysReason, SealingHeld};
+use super::status::Notice;
 use crate::cbor::Item;
 use crate::device_list::{DeviceId, Fingerprint, Hash};
 use crate::error::Error;
@@ -62,9 +63,6 @@ pub struct SyncState {
     /// from [`Action::StartedBroken`](super::Action::StartedBroken). Cleared when another
     /// snapshot is loaded.
     pub started_broken: bool,
-    /// The frontier of the last [`Action::CompactTo`](super::Action::CompactTo) given; empty
-    /// if none.
-    pub compacted: BTreeMap<DeviceId, FrontierBatch>,
     /// Whether this device, while joining, began to download a snapshot it chose, from
     /// [`Action::SnapshotTried`](super::Action::SnapshotTried). The caller clears it with
     /// [`SyncState::target`].
@@ -78,6 +76,26 @@ pub struct SyncState {
     /// [`RecoveryUpdate::Joining`](super::RecoveryUpdate::Joining), with an empty
     /// [`SyncState::target`].
     pub recovering: bool,
+    /// The notices that say what a change of devices did, until the app clears them, from
+    /// [`Action::KeepNotices`](super::Action::KeepNotices): [`Notice::RemovalUndone`] and
+    /// [`Notice::BatchesLeftOut`]. Any other kind is left out.
+    pub notices: Vec<Notice>,
+    /// For an own device id, the batch number the relay answered with bytes nobody can have made, or
+    /// that another device signed, from [`Action::RelayFaults`](super::Action::RelayFaults).
+    pub relay_faults: BTreeMap<DeviceId, RelayFaults>,
+    /// When this device last gave batch numbers up, from
+    /// [`Action::GaveUpAt`](super::Action::GaveUpAt).
+    pub gave_up_at: Vec<u64>,
+}
+
+/// How often the relay said that it holds another batch under an own number, and showed bytes
+/// that are none (`spec/sync.md` section 7.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelayFaults {
+    /// The batch number.
+    pub number: u64,
+    /// How often, up to 3: then this device gave the number up.
+    pub times: u64,
 }
 
 /// How much of a removed device id's work is set aside above its cut-off
@@ -105,11 +123,14 @@ mod key {
     pub(super) const EARLIER_KEYS: u64 = 11;
     pub(super) const SEALING_HELD: u64 = 12;
     pub(super) const STARTED_FROM: u64 = 13;
-    pub(super) const COMPACTED: u64 = 14;
+    pub(super) const NOT_USED: u64 = 14;
     pub(super) const STARTED_BROKEN: u64 = 15;
     pub(super) const SNAPSHOT_TRIED: u64 = 16;
     pub(super) const REMOVED_WORK: u64 = 17;
     pub(super) const RECOVERING: u64 = 18;
+    pub(super) const NOTICES: u64 = 19;
+    pub(super) const RELAY_FAULTS: u64 = 20;
+    pub(super) const GAVE_UP_AT: u64 = 21;
 }
 
 impl SyncState {
@@ -168,23 +189,6 @@ impl SyncState {
                 .map(|(id, held)| Item::Array(vec![bytes(id), vector(held)])),
         );
         put(
-            key::COMPACTED,
-            (!self.compacted.is_empty()).then(|| {
-                Item::Map(
-                    self.compacted
-                        .iter()
-                        .map(|(id, batch)| {
-                            let pair = vec![
-                                Item::Unsigned(batch.number),
-                                Item::Unsigned(batch.last_write),
-                            ];
-                            (bytes(id), Item::Array(pair))
-                        })
-                        .collect(),
-                )
-            }),
-        );
-        put(
             key::STARTED_BROKEN,
             self.started_broken.then_some(Item::Bool(true)),
         );
@@ -201,6 +205,24 @@ impl SyncState {
             (!self.removed_work.is_empty()).then(|| Item::Map(removed_work.collect())),
         );
         put(key::RECOVERING, self.recovering.then_some(Item::Bool(true)));
+        let notices: Vec<Item> = self.notices.iter().filter_map(notice_item).collect();
+        put(
+            key::NOTICES,
+            (!notices.is_empty()).then_some(Item::Array(notices)),
+        );
+        let faults = self.relay_faults.iter().map(|(id, faults)| {
+            let faults = vec![Item::Unsigned(faults.number), Item::Unsigned(faults.times)];
+            (bytes(id), Item::Array(faults))
+        });
+        put(
+            key::RELAY_FAULTS,
+            (!self.relay_faults.is_empty()).then(|| Item::Map(faults.collect())),
+        );
+        let times = self.gave_up_at.iter().map(|at| Item::Unsigned(*at));
+        put(
+            key::GAVE_UP_AT,
+            (!self.gave_up_at.is_empty()).then(|| Item::Array(times.collect())),
+        );
         Item::Map(
             parts
                 .into_iter()
@@ -257,46 +279,74 @@ impl SyncState {
                     let [id, held] = array_of(item)?;
                     state.started_from = Some((fixed(id)?, read_vector(held)?));
                 }
-                key::COMPACTED => {
-                    let Item::Map(pairs) = item else {
-                        return Err(Error::Malformed);
-                    };
-                    if pairs.is_empty() {
-                        return Err(Error::Malformed);
-                    }
-                    for (id, batch) in pairs {
-                        let [number, last_write] = array_of(batch)?;
-                        let batch = FrontierBatch {
-                            number: unsigned(number)?,
-                            last_write: unsigned(last_write)?,
-                        };
-                        state.compacted.insert(fixed(id)?, batch);
-                    }
-                }
                 key::STARTED_BROKEN => state.started_broken = only_true(item)?,
                 key::SNAPSHOT_TRIED => state.snapshot_tried = only_true(item)?,
+                // Written before the first release only, and used by nothing now.
+                key::NOT_USED => {}
                 key::REMOVED_WORK => {
-                    let Item::Map(pairs) = item else {
-                        return Err(Error::Malformed);
-                    };
-                    if pairs.is_empty() {
-                        return Err(Error::Malformed);
-                    }
-                    for (id, work) in pairs {
-                        let [cutoff, bytes] = array_of(work)?;
-                        let work = RemovedWork {
-                            cutoff: unsigned(cutoff)?,
-                            bytes: unsigned(bytes)?,
-                        };
-                        state.removed_work.insert(fixed(id)?, work);
+                    for (id, cutoff, bytes) in pairs_by_id(item)? {
+                        let work = RemovedWork { cutoff, bytes };
+                        state.removed_work.insert(id, work);
                     }
                 }
                 key::RECOVERING => state.recovering = only_true(item)?,
+                key::NOTICES => state.notices = some_of(item, read_notice)?,
+                key::RELAY_FAULTS => {
+                    for (id, number, times) in pairs_by_id(item)? {
+                        let faults = RelayFaults { number, times };
+                        state.relay_faults.insert(id, faults);
+                    }
+                }
+                key::GAVE_UP_AT => state.gave_up_at = some_of(item, unsigned)?,
                 _ => return Err(Error::Malformed),
             }
         }
         Ok(state)
     }
+}
+
+/// A map that is not empty of two numbers for each device id.
+fn pairs_by_id(item: Item) -> Result<Vec<(DeviceId, u64, u64)>, Error> {
+    let Item::Map(pairs) = item else {
+        return Err(Error::Malformed);
+    };
+    if pairs.is_empty() {
+        return Err(Error::Malformed);
+    }
+    let read = |(id, numbers)| {
+        let [first, second] = array_of(numbers)?;
+        Ok((fixed(id)?, unsigned(first)?, unsigned(second)?))
+    };
+    pairs.into_iter().map(read).collect()
+}
+
+/// `[1, device, batches]` for batches left out, `[2, device, by]` for a removal undone; none for a
+/// notice that is not kept.
+fn notice_item(notice: &Notice) -> Option<Item> {
+    let parts = match notice {
+        Notice::BatchesLeftOut { device, batches } => {
+            vec![Item::Unsigned(1), bytes(device), Item::Unsigned(*batches)]
+        }
+        Notice::RemovalUndone { device, by } => vec![Item::Unsigned(2), bytes(device), bytes(by)],
+        _ => return None,
+    };
+    Some(Item::Array(parts))
+}
+
+fn read_notice(item: Item) -> Result<Notice, Error> {
+    let [kind, device, what] = array_of(item)?;
+    let device = fixed(device)?;
+    Ok(match unsigned(kind)? {
+        1 => Notice::BatchesLeftOut {
+            device,
+            batches: unsigned(what)?,
+        },
+        2 => Notice::RemovalUndone {
+            device,
+            by: fixed(what)?,
+        },
+        _ => return Err(Error::Malformed),
+    })
 }
 
 /// The number of a reason for new keys in the encoding.
@@ -306,7 +356,7 @@ fn reason_code(reason: NewKeysReason) -> u64 {
         NewKeysReason::BatchConflict => 2,
         NewKeysReason::Equivocation => 3,
         NewKeysReason::KeysRefused => 4,
-        NewKeysReason::Late => 5,
+        // 5 is not written any more.
         NewKeysReason::IdNotOwned => 6,
     }
 }
@@ -317,8 +367,8 @@ fn reason_of(code: u64) -> Result<NewKeysReason, Error> {
         2 => NewKeysReason::BatchConflict,
         3 => NewKeysReason::Equivocation,
         4 => NewKeysReason::KeysRefused,
-        5 => NewKeysReason::Late,
-        6 => NewKeysReason::IdNotOwned,
+        // 5 was written before the first release only: new keys are needed all the same.
+        5 | 6 => NewKeysReason::IdNotOwned,
         _ => return Err(Error::Malformed),
     })
 }

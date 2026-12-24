@@ -180,7 +180,7 @@ fn a_device_left_alone_makes_the_snapshot_a_new_one_joins_from() {
         world.pair(stays, c, CodeKind::Scanned, false);
         world.pass(600);
         assert_up_to_date(&world, &[stays, c]);
-        assert!(started_from_a_snapshot(&mut world, c));
+        assert!(started_from_a_snapshot(&world, c));
         for at in [stays, c] {
             world.restart(at);
         }
@@ -278,7 +278,7 @@ fn a_device_that_cannot_make_a_snapshot_so_large_waits_until_the_option_is_raise
         world.restart(c);
         world.pass(600);
         assert_up_to_date(&world, &[stays, c]);
-        assert!(started_from_a_snapshot(&mut world, c));
+        assert!(started_from_a_snapshot(&world, c));
     }
 }
 
@@ -303,4 +303,117 @@ fn a_snapshot_too_large_is_not_read_to_its_end() {
     let peak = world.devices[a].peak.max(world.devices[b].peak);
     assert!(peak < 4 << 20, "{peak} bytes");
     assert_up_to_date(&world, &[a, b]);
+}
+
+/// C is paired and cut off before anything of its own reaches the others, and writes. The others
+/// make a snapshot without it, which C's write saw nothing of. The write is sent as it is, under
+/// the same keys, and every device shows it, a new one and after C's removal of the snapshot's
+/// signer too (8.4).
+#[test]
+fn a_write_that_saw_nothing_of_a_snapshot_is_sent_as_it_is() {
+    let (mut world, [a, b, c]) = with_a_snapshot();
+    world.endless_snapshots_of = Some(c);
+    world.pair(a, c, CodeKind::Scanned, false);
+    world.lose_network(c);
+    world.restart(c);
+    world.endless_snapshots_of = None;
+    let signer = current_header(&world, a).unwrap().body().signer;
+    let stays = if fingerprint(&world, a) == signer {
+        b
+    } else {
+        a
+    };
+    let (now, fc) = (world.now, fingerprint(&world, c));
+    let identity = PrivateKeys::from_seeds(&world.identity);
+    host!(world, stays, |h, db| h.reset(
+        db,
+        identity,
+        &[fc],
+        false,
+        now
+    ))
+    .unwrap();
+    delete_covered_and(&world, stays, 0);
+    world.run_until(|world| current_header(world, stays).is_none());
+    world.write(stays, 1);
+    world.pass(400);
+    let signer = current_header(&world, stays).expect("made without C");
+    let signer = signer.body().signer;
+    assert_eq!(signer, fingerprint(&world, stays));
+    // The relay still has every batch: C fetches them, and does not start from the snapshot.
+    *world.pruned.borrow_mut() = None;
+    let record = BTreeMap::from([("id".to_owned(), Value::from("own"))]);
+    let db = world.devices[c].db();
+    db.write(|tx| tx.insert("items", &record)).unwrap();
+    world.regain_network(c);
+    world.pass(200);
+    let shows = |world: &World, at: usize| {
+        let db = world.devices[at].db.as_ref().unwrap();
+        db.get("items", "own").unwrap().is_some()
+    };
+    assert_eq!(fingerprint(&world, c), fc);
+    assert!(!started_from_a_snapshot(&world, c));
+    assert!(shows(&world, c), "C shows its own write");
+    assert!(shows(&world, stays), "and so does the other device");
+    let now = world.now;
+    host!(world, c, |h, db| h.remove_devices(
+        db,
+        &[signer],
+        false,
+        now
+    ))
+    .unwrap();
+    world.pass(200);
+    world.write(c, 1);
+    world.pass(5);
+    world.pass(400);
+    let d = world.add('D');
+    world.pair(c, d, CodeKind::Scanned, false);
+    world.pass(400);
+    assert_up_to_date(&world, &[c, d]);
+    assert!(shows(&world, d));
+}
+
+/// C's write that was never sent saw one of B's that a cut-off leaves out: it stays set aside
+/// when C takes new keys. The earlier keys are removed meanwhile, which changes nothing for it.
+/// It comes back once the cut-off is gone, under an id no key seals for: C takes new keys once
+/// more, and the write goes to the others (7.9).
+#[test]
+fn an_unsent_write_that_comes_back_under_an_earlier_id_is_sent() {
+    let (mut world, [a, b, c]) = with_a_snapshot();
+    world.pair(a, c, CodeKind::Scanned, false);
+    world.write(c, 1);
+    world.settle();
+    let b_id = world.devices[b].db().device_id();
+    let accepted = world.devices[c].db().version_vector().unwrap()[&b_id];
+    world.write(b, 1);
+    world.settle();
+    world.lose_network(c);
+    let record = BTreeMap::from([("id".to_owned(), Value::from("own"))]);
+    let db = world.devices[c].db();
+    db.write(|tx| tx.insert("items", &record)).unwrap();
+    assert!(db.cutoff(b_id, Some(accepted)).unwrap().own);
+    let first = fingerprint(&world, c);
+    let clock = world.clock(c);
+    host!(world, c, |h, db| h.local_writes(db, clock)).unwrap();
+    world.regain_network(c);
+    world.pass(30);
+    let second = fingerprint(&world, c);
+    assert_ne!(second, first, "new keys for the write set aside");
+    let now = world.now;
+    host!(world, c, |h, db| h.remove_devices(db, &[first], false, now)).unwrap();
+    world.pass(30);
+    let second = fingerprint(&world, c);
+    let db = world.devices[c].db();
+    assert!(db.get("items", "own").unwrap().is_none());
+    assert_eq!(db.cutoff(b_id, None).unwrap().taken_back, 2);
+    world.write(c, 1);
+    world.pass(200);
+    let third = fingerprint(&world, c);
+    assert_ne!(third, second, "new keys to send it under");
+    for at in [a, b, c] {
+        let db = world.devices[at].db();
+        assert!(db.get("items", "own").unwrap().is_some(), "{at}");
+    }
+    assert_up_to_date(&world, &[a, b, c]);
 }

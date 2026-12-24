@@ -184,6 +184,7 @@ struct Record {
     previous: Option<[[u8; 32]; 3]>,
     /// The change of devices asked for (`SyncState::change`).
     change: Option<AskedChange>,
+    notices: Vec<Notice>,
     sealing_held: Option<SealingHeld>,
 }
 
@@ -204,6 +205,7 @@ impl Record {
                 chain,
                 object,
                 transactions,
+                sent,
                 ..
             } => {
                 self.chains.insert(chain.device_id, *chain);
@@ -212,6 +214,7 @@ impl Record {
                     object: object.clone(),
                     transactions: *transactions,
                     before: None,
+                    sent: *sent,
                 };
                 self.unacknowledged
                     .insert((chain.device_id, chain.number), batch);
@@ -220,6 +223,11 @@ impl Record {
                 device_id, number, ..
             } => {
                 self.unacknowledged.remove(&(*device_id, *number));
+            }
+            Action::OwnBatchesSent { batches, sent, .. } => {
+                for slot in batches {
+                    self.unacknowledged.get_mut(slot).unwrap().sent = *sent;
+                }
             }
             Action::Created { .. } => self.created = true,
             Action::Outbox {
@@ -252,6 +260,7 @@ impl Record {
             Action::NewKeysNeeded { reason, .. } => self.new_keys_needed = Some(*reason),
             Action::SealingHeld { held, .. } => self.sealing_held.clone_from(held),
             Action::Change { change, .. } => self.change.clone_from(change),
+            Action::KeepNotices { notices, .. } => self.notices.clone_from(notices),
             Action::ForgetPreviousKeys {
                 fingerprint,
                 sequence,
@@ -310,9 +319,9 @@ impl World<'_> {
                 version_vector: self.devices[at].db.version_vector().unwrap(),
                 schema: 1,
                 quarantined: u64::try_from(self.devices[at].quarantined).unwrap(),
-                schema_mismatch: 0,
                 refused: Vec::new(),
                 set_aside: BTreeMap::new(),
+                copied: Vec::new(),
             };
             let actions = self.devices[at]
                 .machine
@@ -793,9 +802,9 @@ impl World<'_> {
             version_vector: self.devices[new].db.version_vector().unwrap(),
             schema: 1,
             quarantined: 0,
-            schema_mismatch: 0,
             refused: Vec::new(),
             set_aside: BTreeMap::new(),
+            copied: Vec::new(),
         };
         self.handle(new, held);
     }
@@ -870,6 +879,7 @@ fn stored(device: &Device) -> Stored {
             outbox_entries: record.outbox.0.clone(),
             outbox_grants: record.outbox.1.clone(),
             change: record.change.clone(),
+            notices: record.notices.clone(),
             new_keys_needed: record.new_keys_needed,
             earlier_keys: record.earlier_keys.clone(),
             sealing_held: record.sealing_held.clone(),

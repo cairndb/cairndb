@@ -83,7 +83,7 @@ fn devices_with_and_without_compression_read_each_other() {
 
         world.pair(a, c, CodeKind::Scanned, false);
         world.settle();
-        assert!(flows::started_from_a_snapshot(&mut world, c));
+        assert!(flows::started_from_a_snapshot(&world, c));
         assert_same_records(&world, &[a, b, c]);
     }
 }

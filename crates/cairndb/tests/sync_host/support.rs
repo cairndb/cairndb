@@ -246,6 +246,10 @@ impl RelayStore for Store {
         most: (usize, usize),
     ) -> Result<Vec<Vec<u8>>, Infallible> {
         let mut batches = self.inner.batches_from(sync_id, device_id, from, most)?;
+        let lost = self.changed.borrow().lost_from;
+        if let Some((_, lost)) = lost.filter(|(id, _)| id == device_id) {
+            batches.retain(|batch| Header::read(batch).unwrap().number < lost);
+        }
         for batch in &mut batches {
             let number = Header::read(batch).unwrap().number;
             if let Some(changed) = self.changed.borrow().batches.get(&(*device_id, number)) {

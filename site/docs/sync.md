@@ -81,11 +81,12 @@ See all the [options](sync/options.md).
 - **Run a relay with HTTPS**, and decide [who may create databases on it](relay/access.md).
 - **For a web app, list its address on the relay** (`CAIRNDB_RELAY_ALLOWED_ORIGINS`), or the relay refuses its pages: see [Let web apps in](relay.md#let-web-apps-in).
 - **If records hold secrets beside text that other people choose**, such as messages from outside, turn compression off: see [When to turn compression off](sync/options.md#when-to-turn-compression-off).
-- **If you use counters, know the first limit below.**
+- **Show conflicts in your app.** A phone that was offline for months can bring some when it comes back: see the first limit below.
 
 ## Limits
 
-- **Writes can count twice.** A device that was away so long that the relay had deleted changes it lacked starts again from a **snapshot** (a sealed copy of the database that a device put on the relay) and makes its unsent writes again. If the device that signed that snapshot is removed later, those writes count twice: a counter addition, an insert. Apps that use counters should expect this until it is fixed, which is planned after the alpha.
+- **A device that was offline for a long time can bring conflicts.** What a person changed on it stays as old as it is. Where another device changed the same field meanwhile, the record shows a [conflict](core/conflicts.md) that keeps both changes. With `lastWins`, only the change made later by the clock stays. A record that was deleted elsewhere comes back, by default with a conflict, if the person had edited it on that device. In a collection with `onDelete: "deleteWins"`, an old delete also hides the newer changes to that record. Counters add up, and each change counts once. Of two changes to one field that were both made on that device, the newer one replaces the older without a conflict.
+- **A database only grows.** Its log keeps every value that a later change replaced, on every device. Deleting a record does not make the file smaller.
 - **A database stays with its relay.** Moving to another relay is not supported. Given another `relay`, its logins fail until you give the first one again.
 - **A relay with [token admission](relay/access.md#admission-by-token) does not work from the package yet.**
 - **Never restore a machine from a snapshot of its disk and let it sync.** It would give new changes the numbers of old ones. Delete the database on it and pair it again: see [Copied databases](core/copied-databases.md).

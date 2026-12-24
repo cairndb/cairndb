@@ -1,12 +1,15 @@
 //! Quarantine and take-back for sync (`spec/storage.md` section 5.7): the transactions a
-//! removed device's cut-off excludes (reason `removed`), or a snapshot's frontier makes late
-//! (reason `late`), are set aside with those that depend on them, and taken back in, as
-//! received transactions, once nothing excludes them.
+//! removed device's cut-off excludes (reason `removed`) are set aside with those that depend
+//! on them, and taken back in, as received transactions, once nothing excludes them.
 //!
-//! The core keeps the cut-offs and frontiers sync last gave (`cutoffs` and `lateFrontiers` in
-//! `cairn_meta`, section 4.1). After each change it works out again, from the log and the
-//! quarantine together, which transactions they exclude. So the result does not depend on the
-//! order the changes came in, and a change given again changes nothing.
+//! The core keeps the cut-offs sync last gave (`cutoffs` in `cairn_meta`, section 4.1). After
+//! each change it works out again, from the log and the quarantine together, which transactions
+//! they exclude. So the result does not depend on the order the changes came in, and a change
+//! given again changes nothing.
+//!
+//! A transaction of this device's own that no batch ever held is on no other device, so no rule
+//! is needed for it: when the device takes the id of new keys, those set aside go with it
+//! (`take_unsent_back`, `move_set_aside`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,15 +17,19 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::Entry;
 use super::apply::{Partly, TouchedRecords};
+#[cfg(feature = "sync")]
+use super::entry::{Received, encode_as};
 use super::entry::{count_log_move, decode};
 use crate::database::{Database, Durability, set_meta};
 use crate::encoding::cbor::{self, Encoder, Item};
 use crate::error::{Error, ErrorKind, Result, err};
+#[cfg(feature = "sync")]
+use crate::merge::clock::WallCache;
 use crate::merge::quarantine::{self, Moved};
 use crate::platform::DeviceId;
 use crate::storage::derived;
 
-/// What a cut-off, or a change of the late frontiers, did.
+/// What a cut-off did.
 ///
 /// **Unstable**, as [`Database::apply`] is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,33 +50,27 @@ pub struct SetAsideReport {
     /// id derived from them ([`Database::take_device_id`](crate::Database::take_device_id),
     /// `spec/sync.md` section 7.9).
     pub own: bool,
-    /// Transactions the rules exclude that stay in the log because they are at or below what
-    /// compaction removed (`spec/storage.md` section 5.8): moving them out would need writes
-    /// that are gone. The device now differs from those that did not compact; the host must
-    /// keep the rule, not send these on, and advise a reset (`spec/sync.md` section 8.3).
-    pub pinned: usize,
     /// Transactions [`Database::quarantine_received`] was given that do not decode: left out.
     pub unreadable: usize,
 }
 
-/// The cut-offs and frontiers sync gave last.
+/// A transaction a take moved: from the id `from`, where its first write was `first`, to the id
+/// `to`, where its last write is `last`.
+#[cfg(feature = "sync")]
+pub(crate) struct MovedWrites {
+    pub(crate) from: DeviceId,
+    pub(crate) first: u64,
+    pub(crate) to: DeviceId,
+    pub(crate) last: u64,
+    /// Its `saw` after the move.
+    pub(crate) saw: BTreeMap<DeviceId, u64>,
+}
+
+/// The cut-offs sync gave last.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Rules {
     /// For each device id with a cut-off, the last write number it accepts.
     pub(super) cutoffs: BTreeMap<DeviceId, u64>,
-    /// The frontiers that make transactions late, each the last write number of every device
-    /// id it names; in order, none twice.
-    pub(super) frontiers: Vec<BTreeMap<DeviceId, u64>>,
-    /// What compaction removed (`compacted`, `spec/storage.md` section 5.8): a standing late
-    /// frontier, so a transaction above it that did not see it is never taken in. Not stored
-    /// with the rules.
-    compacted: BTreeMap<DeviceId, u64>,
-    /// For each device id, the lowest `first` of its transactions pinned in the log by the
-    /// last change of the rules (`pinned`, `spec/storage.md` section 5.8): a transaction not
-    /// yet in the log that is a later one of that device, or saw that write, is excluded as
-    /// `dependent`, as it would be on a device that moved the pinned ones out. Stored apart from
-    /// the rules, and worked out again at every change of them.
-    pinned: BTreeMap<DeviceId, u64>,
 }
 
 /// One transaction, in the log or quarantined.
@@ -87,29 +88,6 @@ enum Place {
     Log { txn: i64, dev: i64 },
     /// Quarantined, for this reason. Its body is read again only to take it back.
     Quarantined { dev: i64, reason: String },
-}
-
-/// What a change of the rules sets in full.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Replaces {
-    /// Nothing: it changes one cut-off, or only reads the rules.
-    Nothing,
-    /// The late frontiers.
-    Frontiers,
-}
-
-/// The stored late frontiers, or `None` if they do not read.
-fn read_frontiers(bytes: &[u8]) -> Option<Vec<BTreeMap<DeviceId, u64>>> {
-    let Ok(Item::Array(items)) = cbor::decode(bytes) else {
-        return None;
-    };
-    items
-        .iter()
-        .map(|item| match item {
-            Item::Map(pairs) => map_of(pairs),
-            _ => None,
-        })
-        .collect()
 }
 
 /// The most bytes of quarantined bodies taken back in one part: the bodies are read and
@@ -134,11 +112,8 @@ impl Database {
     ///
     /// `invalidValue` if the database was opened with [`Durability::Normal`], as for
     /// [`Database::apply`]. `storage` or `storageFull` if SQLite or the platform fails.
-    ///
-    /// A transaction at or below [`Database::compacted`] that the change excludes is not an
-    /// error: it stays in the log and [`SetAsideReport::pinned`] counts it.
     pub fn cutoff(&mut self, device: DeviceId, last_write: Option<u64>) -> Result<SetAsideReport> {
-        self.change_rules(Replaces::Nothing, |rules| match last_write {
+        self.change_rules(|rules| match last_write {
             Some(last) => {
                 rules.cutoffs.insert(device, last);
             }
@@ -149,7 +124,7 @@ impl Database {
     }
 
     /// The device ids with a cut-off, as [`Database::cutoff`] gave them, and those with
-    /// transactions quarantined for one, for a late frontier or as dependent.
+    /// transactions quarantined for one or as dependent.
     ///
     /// **Unstable**, as [`Database::cutoff`] is.
     ///
@@ -158,7 +133,7 @@ impl Database {
     /// `storage` when SQLite fails.
     #[cfg(feature = "sync")]
     pub fn excluded_ids(&self) -> Result<BTreeSet<DeviceId>> {
-        let rules = Rules::read(&self.conn, Replaces::Nothing, &std::cell::Cell::new(false))?;
+        let rules = Rules::read(&self.conn)?;
         let set_aside = self.set_aside_from()?;
         Ok(rules
             .cutoffs
@@ -167,35 +142,10 @@ impl Database {
             .collect())
     }
 
-    /// Carries out a change of the snapshots that count (`spec/sync.md` section 8.4, "Late
-    /// transactions"): `frontiers` are their frontiers, each the last write number of every
-    /// device id it names. Quarantines, with reason `late`, every transaction late under one of
-    /// them, and those that depend on it; and takes back in, as received transactions, those
-    /// quarantined as late or as dependent that nothing excludes any more. A transaction is late
-    /// under a frontier when its first write is above the frontier's number for its own device
-    /// id (0 if not named), and its `saw` is below the frontier's number for another id the
-    /// frontier names. Giving the same frontiers again changes nothing.
-    ///
-    /// Transactions sync set aside before handing them to the core are taken back too, once
-    /// kept with [`Database::quarantine_received`].
-    ///
-    /// **Unstable**, as [`Database::cutoff`] is.
-    ///
-    /// # Errors
-    ///
-    /// As [`Database::cutoff`].
-    pub fn late(&mut self, frontiers: &[BTreeMap<DeviceId, u64>]) -> Result<SetAsideReport> {
-        let set: BTreeSet<&BTreeMap<DeviceId, u64>> = frontiers.iter().collect();
-        self.change_rules(Replaces::Frontiers, |rules| {
-            rules.frontiers = set.into_iter().cloned().collect();
-        })
-    }
-
     /// Keeps transactions sync set aside before handing them to the core (`spec/storage.md`
-    /// section 5.7): received ones a cut-off (`late` false, reason `removed`) or a snapshot
-    /// (`late` true, reason `late`) excludes. They go to `cairn_quarantine` as they are, and
-    /// [`Database::cutoff`] or [`Database::late`] takes them back in once nothing excludes
-    /// them. One the log holds already is left out, and so is one that does not decode,
+    /// section 5.7): received ones a cut-off excludes (reason `removed`). They go to
+    /// `cairn_quarantine` as they are, and [`Database::cutoff`] takes them back in once nothing
+    /// excludes them. One the log holds already is left out, and so is one that does not decode,
     /// counted in [`SetAsideReport::unreadable`]. One that uses write ids the log holds for
     /// other transactions (checked by digest, as [`Database::apply`] checks them), or that a
     /// different quarantined transaction of its device uses (the same first write, or ranges
@@ -209,7 +159,7 @@ impl Database {
     ///
     /// As [`Database::cutoff`].
     #[cfg(feature = "sync")]
-    pub fn quarantine_received(&mut self, entries: &[Entry], late: bool) -> Result<SetAsideReport> {
+    pub fn quarantine_received(&mut self, entries: &[Entry]) -> Result<SetAsideReport> {
         if self.durability == Durability::Normal {
             return err(
                 ErrorKind::InvalidValue,
@@ -217,7 +167,6 @@ impl Database {
                  transactions: open it with durability full",
             );
         }
-        let reason = if late { "late" } else { "removed" };
         self.in_received_transaction(Partly::Undone, |db, _| {
             let mut report = SetAsideReport::default();
             for entry in entries {
@@ -244,7 +193,7 @@ impl Database {
                     // As `apply`: the same transaction the log holds is left out; any other
                     // reuses write ids the log holds (`spec/storage.md` section 5.5). Kept, it
                     // would stop the move out of the log of the one it overlaps when a cut-off
-                    // or a late frontier excludes it.
+                    // excludes it.
                     let same = db
                         .conn
                         .query_row(
@@ -301,8 +250,8 @@ impl Database {
                     _ => {
                         db.conn.execute(
                             "INSERT INTO cairn_quarantine (dev, first, reason, version, body)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                            params![dev, received.first, reason, db.version, entry.as_bytes()],
+                             VALUES (?1, ?2, 'removed', ?3, ?4)",
+                            params![dev, received.first, db.version, entry.as_bytes()],
                         )?;
                         report.quarantined += 1;
                     }
@@ -314,14 +263,7 @@ impl Database {
 
     /// Changes the kept rules, quarantines what they now exclude and takes back what they no
     /// longer exclude, all in one SQLite transaction.
-    ///
-    /// `replaces`: the change sets the late frontiers in full, so a stored value that does not
-    /// read is replaced, with a warning, rather than failing.
-    fn change_rules(
-        &mut self,
-        replaces: Replaces,
-        change: impl FnOnce(&mut Rules),
-    ) -> Result<SetAsideReport> {
+    fn change_rules(&mut self, change: impl FnOnce(&mut Rules)) -> Result<SetAsideReport> {
         if self.durability == Durability::Normal {
             return err(
                 ErrorKind::InvalidValue,
@@ -330,9 +272,8 @@ impl Database {
             );
         }
         let mut new_device = None;
-        let replaced_bad = std::cell::Cell::new(false);
         let report = self.in_received_transaction(Partly::Undone, |db, touched| {
-            let mut rules = Rules::read(&db.conn, replaces, &replaced_bad)?;
+            let mut rules = Rules::read(&db.conn)?;
             change(&mut rules);
             rules.write(&db.conn)?;
             db.settle(&rules, touched, &mut new_device)
@@ -345,12 +286,6 @@ impl Database {
         if let Ok(report) = &report {
             self.log_set_aside(report);
         }
-        if replaced_bad.get() {
-            self.log(crate::log::LogLevel::Warn, "repaired", |_| {
-                "`lateFrontiers` in cairn_meta did not read; the frontiers given replaced it"
-                    .to_owned()
-            });
-        }
         let touched = std::mem::take(&mut self.live.pending);
         self.notify_live(&touched);
         report
@@ -361,7 +296,7 @@ impl Database {
         if report.quarantined > 0 {
             self.log(LogLevel::Warn, "quarantined", |_| {
                 format!(
-                    "set aside {} transactions that a cut-off or a snapshot excludes",
+                    "set aside {} transactions that a cut-off excludes",
                     report.quarantined
                 )
             });
@@ -381,71 +316,264 @@ impl Database {
         }
     }
 
-    /// Keeps in `moved` only what may leave the log: the transactions at or below `compacted`
-    /// stay, with the moved ones they saw, and `pinned` is stored for them. They are the lowest
-    /// of their device's excluded ones, so the device still holds a contiguous run.
-    fn pin(
-        &self,
-        txns: &[Txn],
-        moved: &mut Vec<Moved>,
-        compacted: &BTreeMap<DeviceId, u64>,
+    /// When this device takes the id of new keys, takes back into the log the transactions of
+    /// `sources` it never sent (by `dev`: the id and its last write that stays) that sync's
+    /// rules set aside, as they are, inside the take's SQLite transaction. The take then moves
+    /// them with the others (`spec/storage.md` section 15.1, "Taking a device id"). Left under
+    /// an id no key seals for, they would show on no device or, taken back later, on this one
+    /// only, and hold back every device that got a write that saw them.
+    ///
+    /// One that depends on a transaction that stays set aside stays with it, and so does one a
+    /// schema move set aside.
+    #[cfg(feature = "sync")]
+    pub(crate) fn take_unsent_back(
+        &mut self,
+        sources: &BTreeMap<i64, (DeviceId, u64)>,
+        touched: &mut Vec<TouchedRecords>,
     ) -> Result<()> {
-        let by_txn: BTreeMap<i64, &Txn> = txns
-            .iter()
-            .filter_map(|t| match t.place {
-                Place::Log { txn, .. } => Some((txn, t)),
-                Place::Quarantined { .. } => None,
-            })
-            .collect();
-        let pinned_at = |t: &Txn| {
-            compacted
-                .get(&t.device)
-                .is_some_and(|&limit| t.first <= number(limit))
-        };
-        let mut kept: BTreeSet<i64> = moved
-            .iter()
-            .filter(|m| by_txn.get(&m.txn).is_some_and(|t| pinned_at(t)))
-            .map(|m| m.txn)
-            .collect();
-        // What a pinned transaction depends on stays too, so the log still holds everything
-        // each write in it saw. For each device id, the highest write number a kept transaction
-        // saw: a transaction from at most it is needed. So each pass costs one look per moved
-        // transaction, however many are kept.
-        let mut seen: BTreeMap<DeviceId, i64> = BTreeMap::new();
-        for t in kept.iter().filter_map(|k| by_txn.get(k)) {
-            raise_seen(&mut seen, t);
-        }
-        loop {
-            let needed: Vec<(i64, &Txn)> = moved
-                .iter()
-                .filter(|m| !kept.contains(&m.txn))
-                .filter_map(|m| Some((m.txn, *by_txn.get(&m.txn)?)))
-                .filter(|(_, t)| seen.get(&t.device).is_some_and(|&n| t.first <= n))
-                .collect();
-            if needed.is_empty() {
-                break;
-            }
-            for (txn, t) in needed {
-                raise_seen(&mut seen, t);
-                kept.insert(txn);
-            }
-        }
-        moved.retain(|m| !kept.contains(&m.txn));
-        let mut lowest_pinned: BTreeMap<DeviceId, u64> = BTreeMap::new();
-        for t in kept.iter().filter_map(|k| by_txn.get(k)) {
-            let first = u64::try_from(t.first).unwrap_or(0);
-            let entry = lowest_pinned.entry(t.device).or_insert(first);
-            *entry = (*entry).min(first);
-        }
-        if lowest_pinned.is_empty() {
-            self.conn
-                .execute("DELETE FROM cairn_meta WHERE name = 'pinned'", [])?;
-        } else {
-            let mut e = Encoder::new();
-            write_map(&mut e, &lowest_pinned);
-            set_meta(&self.conn, "pinned", e.into_bytes())?;
+        for (dev, received) in self.unsent_set_aside(sources)? {
+            self.conn.execute(
+                "DELETE FROM cairn_quarantine WHERE dev = ?1 AND first = ?2",
+                params![dev, received.first],
+            )?;
+            touched.push(self.take_in(&received)?);
         }
         Ok(())
+    }
+
+    /// The last write of the device row `dev` that the quarantine holds; 0 without one.
+    #[cfg(feature = "sync")]
+    pub(crate) fn last_set_aside(&self, dev: i64) -> Result<u64> {
+        let body: Option<Vec<u8>> = self
+            .conn
+            .prepare_cached(
+                "SELECT body FROM cairn_quarantine WHERE dev = ?1 ORDER BY first DESC LIMIT 1",
+            )?
+            .query_row([dev], |r| r.get(0))
+            .optional()?;
+        let last = body.map(|body| decode(&body)).transpose()?;
+        Ok(last.map_or(0, |last| u64::try_from(last.last).unwrap_or(0)))
+    }
+
+    /// Whether the quarantine holds transactions of the device row `dev` above its write `after`
+    /// that go with a take ([`Database::move_set_aside`]). One a schema move set aside keeps
+    /// those of its id where they are.
+    #[cfg(feature = "sync")]
+    pub(crate) fn has_unsent_set_aside(&self, dev: i64, after: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT count(*) > 0 AND
+                   count(*) FILTER (WHERE reason IN ('schemaMismatch', 'invalidValue')) = 0
+                 FROM cairn_quarantine WHERE dev = ?1 AND first > ?2",
+            )?
+            .query_row([dev, after], |r| r.get(0))?)
+    }
+
+    /// Moves the transactions this device never sent that stay set aside when it takes a
+    /// new id: those of each id of `sources` (by `dev`: the id and its last write that stays),
+    /// each id's to an id of their own, numbered from 1, inside the take's SQLite transaction.
+    /// Under the old id their write numbers would come after ones that `moved`, and a
+    /// removal of the earlier keys would exclude them for good. Under an id that no keys own and
+    /// no rule names they come back once nothing they saw is excluded, and go with the next
+    /// keys. Their clock readings stay, and their `saw` follows the moves: `stays` has, for
+    /// each id, the last write it may name.
+    #[cfg(feature = "sync")]
+    pub(crate) fn move_set_aside(
+        &self,
+        sources: &BTreeMap<i64, (DeviceId, u64)>,
+        stays: &BTreeMap<DeviceId, u64>,
+        mut moved: Vec<MovedWrites>,
+    ) -> Result<()> {
+        let mut rows = Vec::new();
+        for (&dev, &(_, after)) in sources {
+            if !self.has_unsent_set_aside(dev, number(after))? {
+                continue;
+            }
+            let mut own: DeviceId = [0; 16];
+            self.platform.fill_random(&mut own)?;
+            self.conn.execute(
+                "INSERT INTO cairn_devices (id, held, own) VALUES (?1, 0, 1)",
+                [own.as_slice()],
+            )?;
+            let own_dev = self.conn.last_insert_rowid();
+            let bodies = self
+                .conn
+                .prepare_cached(
+                    "SELECT body FROM cairn_quarantine WHERE dev = ?1 AND first > ?2
+                     ORDER BY first",
+                )?
+                .query_map(params![dev, number(after)], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<Vec<u8>>>>()?;
+            let mut next = 0;
+            for body in bodies {
+                let received = decode(&body)?;
+                let to = next + 1;
+                next += u64::try_from(received.last - received.first).unwrap_or(0) + 1;
+                rows.push((dev, own_dev, own, to, received));
+            }
+            self.platform.store_write_number(&own, next)?;
+        }
+        // Each after those it saw, whose `saw` it takes over.
+        rows.sort_by_key(|(.., received)| made_at(received));
+        for (dev, own_dev, own, to, received) in rows {
+            let first = u64::try_from(received.first).unwrap_or(0);
+            let mut before: BTreeMap<DeviceId, u64> = received
+                .saw
+                .iter()
+                .map(|&(id, n)| (id, u64::try_from(n).unwrap_or(0)))
+                .collect();
+            before.insert(received.device, first - 1);
+            let mut saw = before.clone();
+            for m in &moved {
+                if m.to == own || before.get(&m.from).is_some_and(|&n| m.first <= n) {
+                    raise(&mut saw, &m.saw);
+                    raise(&mut saw, &BTreeMap::from([(m.to, m.last)]));
+                }
+            }
+            cap(&mut saw, stays);
+            saw.remove(&own);
+            let body = encode_as(&received, &own, to, &saw);
+            self.conn.execute(
+                "UPDATE cairn_quarantine SET dev = ?1, first = ?2, body = ?3
+                 WHERE dev = ?4 AND first = ?5",
+                params![own_dev, number(to), body, dev, received.first],
+            )?;
+            moved.push(MovedWrites {
+                from: received.device,
+                first,
+                to: own,
+                last: to + u64::try_from(received.last - received.first).unwrap_or(0),
+                saw,
+            });
+        }
+        Ok(())
+    }
+
+    /// The own ids under which this device sealed writes that sync's rules set aside, or that
+    /// have a cut-off (those of its earlier keys), each with the last write before those. Not
+    /// those above the write number that `sources` gives (by `dev`): they were never sealed.
+    #[cfg(feature = "sync")]
+    pub(crate) fn own_not_set_aside(
+        &self,
+        sources: &BTreeMap<i64, (DeviceId, u64)>,
+    ) -> Result<BTreeMap<DeviceId, u64>> {
+        let cutoffs = Rules::read(&self.conn)?.cutoffs;
+        let mut last = BTreeMap::new();
+        let mut statement = self.conn.prepare_cached(
+            "SELECT d.dev, d.id, (SELECT min(q.first) FROM cairn_quarantine q WHERE q.dev = d.dev
+                                  AND q.reason NOT IN ('schemaMismatch', 'invalidValue'))
+             FROM cairn_devices d WHERE d.own = 1",
+        )?;
+        let rows = statement.query_map([], |r| {
+            let first: Option<i64> = r.get(2)?;
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, first))
+        })?;
+        for row in rows {
+            let (dev, id, first) = row?;
+            let id = device_id(&id)?;
+            let sealed = sources.get(&dev).map_or(u64::MAX, |&(_, after)| after);
+            let before = first.map(|first| u64::try_from(first - 1).unwrap_or(0));
+            let before = before.filter(|before| *before < sealed);
+            if let Some(least) = before.into_iter().chain(cutoffs.get(&id).copied()).min() {
+                last.insert(id, least);
+            }
+        }
+        Ok(last)
+    }
+
+    /// The transactions [`Database::take_unsent_back`] takes back, each with its device row, in
+    /// the order they were made.
+    #[cfg(feature = "sync")]
+    fn unsent_set_aside(
+        &self,
+        sources: &BTreeMap<i64, (DeviceId, u64)>,
+    ) -> Result<Vec<(i64, Received)>> {
+        let any: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM cairn_quarantine q JOIN cairn_devices d ON d.dev = q.dev
+                            WHERE d.own = 1 AND d.local = 0)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !any {
+            return Ok(Vec::new());
+        }
+        let txns = self.all_transactions()?;
+        let mut chosen = Vec::new();
+        let mut walls = WallCache::default();
+        for (index, txn) in txns.iter().enumerate() {
+            let Place::Quarantined { dev, reason } = &txn.place else {
+                continue;
+            };
+            if sources
+                .get(dev)
+                .is_none_or(|&(_, after)| txn.first <= number(after))
+                || SCHEMA_REASONS.contains(&reason.as_str())
+            {
+                continue;
+            }
+            let body: Vec<u8> = self.conn.query_row(
+                "SELECT body FROM cairn_quarantine WHERE dev = ?1 AND first = ?2",
+                params![dev, txn.first],
+                |r| r.get(0),
+            )?;
+            let received = decode(&body)?;
+            if received.schema <= self.version
+                && received.hash == self.chain.hash(received.schema)
+                && self.check_values(&received, &mut walls).is_ok()
+            {
+                chosen.push((index, *dev, received));
+            }
+        }
+        // What stays set aside, by the first write of each id, as in [`excluded`]; but a cut-off
+        // of an id says nothing of its writes that no other device can hold. Nor do writes that
+        // this device sealed and that stay set aside hold back what it made after them: that no
+        // longer names them once it moved. What they depend on themselves it names too.
+        let own = self.own_not_set_aside(sources)?;
+        let is_sealed = |txn: &Txn, reason: &str| {
+            let last = own.get(&txn.device);
+            last.is_some_and(|&last| txn.first > number(last))
+                && !SCHEMA_REASONS.contains(&reason)
+                && !sources
+                    .values()
+                    .any(|&(id, after)| id == txn.device && txn.first > number(after))
+        };
+        let mut lowest: BTreeMap<DeviceId, i64> = Rules::read(&self.conn)?
+            .cutoffs
+            .iter()
+            .filter(|(id, _)| {
+                !own.contains_key(*id) && !sources.values().any(|(source, _)| source == *id)
+            })
+            .map(|(id, &last)| (*id, number(last).saturating_add(1)))
+            .collect();
+        let is_chosen: BTreeSet<usize> = chosen.iter().map(|(index, ..)| *index).collect();
+        for (index, txn) in txns.iter().enumerate() {
+            if let Place::Quarantined { reason, .. } = &txn.place
+                && !is_chosen.contains(&index)
+                && !is_sealed(txn, reason)
+            {
+                lower(&mut lowest, txn);
+            }
+        }
+        loop {
+            let before = chosen.len();
+            chosen.retain(|(index, ..)| {
+                let txn = &txns[*index];
+                let stays = depends(txn, &lowest);
+                if stays {
+                    lower(&mut lowest, txn);
+                }
+                !stays
+            });
+            if chosen.len() == before {
+                break;
+            }
+        }
+        chosen.sort_by_key(|(.., received)| made_at(received));
+        Ok(chosen
+            .into_iter()
+            .map(|(_, dev, received)| (dev, received))
+            .collect())
     }
 
     /// Brings the log and the quarantine to what `rules` give.
@@ -455,11 +583,6 @@ impl Database {
         touched: &mut Vec<TouchedRecords>,
         new_device: &mut Option<(DeviceId, i64)>,
     ) -> Result<SetAsideReport> {
-        // What is pinned is worked out again here: the pinned transactions are themselves
-        // excluded below, and so are those that depend on them.
-        let mut rules = rules.clone();
-        rules.pinned.clear();
-        let rules = &rules;
         let txns = self.all_transactions()?;
         let reasons = excluded(&txns, rules);
         let mut moved = Vec::new();
@@ -487,14 +610,7 @@ impl Database {
                 _ => {}
             }
         }
-        // Compaction removed writes that transactions up to its limit replaced or needed: those
-        // stay in the log, pinned (`spec/storage.md` section 5.8).
-        let before = moved.len();
-        self.pin(&txns, &mut moved, &rules.compacted)?;
-        let mut report = SetAsideReport {
-            pinned: before - moved.len(),
-            ..SetAsideReport::default()
-        };
+        let mut report = SetAsideReport::default();
         if !moved.is_empty() {
             let outcome = quarantine::move_out(self, self.version, &moved)?;
             // The rows of the moved writes' translations go with them (section 5.7, step 4).
@@ -655,7 +771,7 @@ impl Database {
 
     /// Every transaction of the log and of the quarantine, the log's in the order of their
     /// local numbers. Those of the local id are left out: they are never sent, and no cut-off
-    /// or frontier names it.
+    /// names it.
     fn all_transactions(&self) -> Result<Vec<Txn>> {
         let mut out = Vec::new();
         let mut statement = self.conn.prepare(
@@ -768,8 +884,8 @@ fn causal_order(back: &[(i64, &Txn)]) -> Vec<(i64, i64)> {
 }
 
 /// For each transaction, the reason it is to be quarantined, or `None` if it is to be in the
-/// log: a schema move's own reason stays; then `removed` above a cut-off, `late` under a
-/// frontier, and `dependent` for a transaction that saw one of them (section 5.7, step 2).
+/// log: a schema move's own reason stays; then `removed` above a cut-off, and `dependent` for a
+/// transaction that saw one of them (section 5.7, step 2).
 fn excluded(txns: &[Txn], rules: &Rules) -> Vec<Option<&'static str>> {
     let mut reasons: Vec<Option<&'static str>> = txns
         .iter()
@@ -779,10 +895,7 @@ fn excluded(txns: &[Txn], rules: &Rules) -> Vec<Option<&'static str>> {
             {
                 return Some(kept);
             }
-            // What compaction removed stands as a frontier only for transactions not yet in
-            // the log: those in it were taken in, and compaction kept what they need.
-            let standing = !matches!(txn.place, Place::Log { .. });
-            rules.excludes(txn.device, txn.first, txn.last, &txn.saw, standing)
+            rules.excludes(txn.device, txn.last)
         })
         .collect();
     // For each device id, the lowest first write number set aside: a transaction depends on a
@@ -806,12 +919,7 @@ fn excluded(txns: &[Txn], rules: &Rules) -> Vec<Option<&'static str>> {
             if reason.is_some() {
                 continue;
             }
-            let depends = lowest.get(&txn.device).is_some_and(|&f| txn.first > f)
-                || txn
-                    .saw
-                    .iter()
-                    .any(|(device, &n)| lowest.get(device).is_some_and(|&f| n >= f));
-            if depends {
+            if depends(txn, &lowest) {
                 *reason = Some("dependent");
                 lower(&mut lowest, txn);
                 grew = true;
@@ -823,15 +931,13 @@ fn excluded(txns: &[Txn], rules: &Rules) -> Vec<Option<&'static str>> {
     }
 }
 
-/// Raises `seen` to the writes transaction `t` saw: the earlier writes of its own device, and
-/// those its `saw` names. A transaction `b` with `b.first` at most `seen[b.device]` is one that
-/// `t`, or another transaction `seen` was raised for, depends on.
-fn raise_seen(seen: &mut BTreeMap<DeviceId, i64>, t: &Txn) {
-    let own = std::iter::once((&t.device, t.first - 1));
-    for (device, n) in own.chain(t.saw.iter().map(|(d, &n)| (d, n))) {
-        let entry = seen.entry(*device).or_insert(n);
-        *entry = (*entry).max(n);
-    }
+/// Whether `txn` depends on a write set aside: `lowest` has the first of each device id.
+fn depends(txn: &Txn, lowest: &BTreeMap<DeviceId, i64>) -> bool {
+    lowest.get(&txn.device).is_some_and(|&f| txn.first > f)
+        || txn
+            .saw
+            .iter()
+            .any(|(device, &n)| lowest.get(device).is_some_and(|&f| n >= f))
 }
 
 fn lower(lowest: &mut BTreeMap<DeviceId, i64>, txn: &Txn) {
@@ -839,19 +945,36 @@ fn lower(lowest: &mut BTreeMap<DeviceId, i64>, txn: &Txn) {
     *entry = (*entry).min(txn.first);
 }
 
-/// Whether a transaction of `device` from write `first`, with `saw`, is late under `frontier`
-/// (`spec/sync.md` section 8.4).
-fn is_late(
-    device: DeviceId,
-    first: i64,
-    saw: &BTreeMap<DeviceId, i64>,
-    frontier: &BTreeMap<DeviceId, u64>,
-) -> bool {
-    let own = frontier.get(&device).copied().map_or(0, number);
-    first > own
-        && frontier
-            .iter()
-            .any(|(id, &last)| *id != device && saw.get(id).copied().unwrap_or(0) < number(last))
+/// Where a transaction of this device stands among its own: the clock reading of its first
+/// write, then its device id and first write number. A device's clock only goes forward, so
+/// each comes after those it saw, whatever ids they were made under.
+#[cfg(feature = "sync")]
+fn made_at(received: &Received) -> (i64, i64, DeviceId, i64) {
+    let (wall, count) = received
+        .writes
+        .first()
+        .map_or((0, 0), |w| (w.wall, w.count));
+    (wall, count, received.device, received.first)
+}
+
+/// Raises each number of `saw` to `by`'s.
+#[cfg(feature = "sync")]
+pub(crate) fn raise(saw: &mut BTreeMap<DeviceId, u64>, by: &BTreeMap<DeviceId, u64>) {
+    for (id, &n) in by {
+        let at = saw.entry(*id).or_insert(0);
+        *at = (*at).max(n);
+    }
+}
+
+/// Lowers each number of `saw` to `most`'s, for the ids `most` names; an id at 0 is left out.
+#[cfg(feature = "sync")]
+pub(crate) fn cap(saw: &mut BTreeMap<DeviceId, u64>, most: &BTreeMap<DeviceId, u64>) {
+    for (id, &n) in most {
+        if let Some(at) = saw.get_mut(id) {
+            *at = (*at).min(n);
+        }
+    }
+    saw.retain(|_, n| *n > 0);
 }
 
 /// Whether a quarantined transaction of `dev` uses one of the write numbers `first` to `last`
@@ -934,53 +1057,17 @@ pub(super) fn write_map(e: &mut Encoder, map: &BTreeMap<DeviceId, u64>) {
 }
 
 impl Rules {
-    /// Why the rules exclude a transaction of `device` from write `first` to `last`, with
-    /// `saw`, by itself: `removed` above a cut-off, `late` under a frontier, or, if `standing`,
-    /// under what compaction removed.
-    pub(super) fn excludes(
-        &self,
-        device: DeviceId,
-        first: i64,
-        last: i64,
-        saw: &BTreeMap<DeviceId, i64>,
-        standing: bool,
-    ) -> Option<&'static str> {
-        if self
-            .cutoffs
+    /// Why the rules exclude a transaction of `device` up to write `last` by itself: `removed`
+    /// above a cut-off.
+    pub(super) fn excludes(&self, device: DeviceId, last: i64) -> Option<&'static str> {
+        self.cutoffs
             .get(&device)
             .is_some_and(|&cut| last > number(cut))
-        {
-            return Some("removed");
-        }
-        if self
-            .frontiers
-            .iter()
-            .chain(standing.then_some(&self.compacted))
-            .any(|frontier| is_late(device, first, saw, frontier))
-        {
-            return Some("late");
-        }
-        let reaches = |id: &DeviceId, f: u64| {
-            let f = number(f);
-            if *id == device {
-                first > f
-            } else {
-                saw.get(id).is_some_and(|&n| n >= f)
-            }
-        };
-        if standing && self.pinned.iter().any(|(id, &f)| reaches(id, f)) {
-            return Some("dependent");
-        }
-        None
+            .then_some("removed")
     }
 
-    /// The rules kept. A stored value that does not read fails, unless the change replaces it
-    /// in full (`replaces`): then it reads as empty and `replaced_bad` is set.
-    pub(super) fn read(
-        conn: &Connection,
-        replaces: Replaces,
-        replaced_bad: &std::cell::Cell<bool>,
-    ) -> Result<Self> {
+    /// The rules kept.
+    pub(super) fn read(conn: &Connection) -> Result<Self> {
         let blob = |name: &str| -> Result<Option<Vec<u8>>> {
             Ok(conn
                 .query_row(
@@ -991,27 +1078,8 @@ impl Rules {
                 .optional()?)
         };
         let mut rules = Self::default();
-        if let Some(bytes) = blob("compacted")? {
-            rules.compacted = read_map(&bytes, "`compacted` in cairn_meta")?;
-        }
-        if let Some(bytes) = blob("pinned")? {
-            rules.pinned = read_map(&bytes, "`pinned` in cairn_meta")?;
-        }
         if let Some(bytes) = blob("cutoffs")? {
             rules.cutoffs = read_map(&bytes, "`cutoffs` in cairn_meta")?;
-        }
-        if let Some(bytes) = blob("lateFrontiers")? {
-            let bad = || {
-                Error::new(
-                    ErrorKind::Storage,
-                    "`lateFrontiers` in cairn_meta is not a list of maps of device ids",
-                )
-            };
-            match read_frontiers(&bytes) {
-                Some(frontiers) => rules.frontiers = frontiers,
-                None if replaces == Replaces::Frontiers => replaced_bad.set(true),
-                None => return Err(bad()),
-            }
         }
         Ok(rules)
     }
@@ -1024,16 +1092,6 @@ impl Rules {
             let mut e = Encoder::new();
             write_map(&mut e, &self.cutoffs);
             set_meta(conn, "cutoffs", e.into_bytes())?;
-        }
-        if self.frontiers.is_empty() {
-            conn.execute("DELETE FROM cairn_meta WHERE name = 'lateFrontiers'", [])?;
-        } else {
-            let mut e = Encoder::new();
-            e.array(self.frontiers.len());
-            for frontier in &self.frontiers {
-                write_map(&mut e, frontier);
-            }
-            set_meta(conn, "lateFrontiers", e.into_bytes())?;
         }
         Ok(())
     }
@@ -1217,15 +1275,12 @@ mod tests {
         a.apply(&entries[..1]).unwrap();
         a.cutoff(b.device_id(), Some(1)).unwrap();
         // Sync sets b2 aside before the core sees it; b1, held already, is left out.
-        let report = a.quarantine_received(&entries, false).unwrap();
+        let report = a.quarantine_received(&entries).unwrap();
         assert_eq!((report.quarantined, report.refused), (1, 0));
         assert_eq!(reasons(&a), ["removed"]);
         assert_eq!(a.quarantine_counts().unwrap().0, 1);
         // Given again, nothing changes.
-        assert_eq!(
-            a.quarantine_received(&entries, false).unwrap().quarantined,
-            0
-        );
+        assert_eq!(a.quarantine_received(&entries).unwrap().quarantined, 0);
         assert!(!has(&a, "b2"));
         // The cut-off goes: the core takes it back in.
         let report = a.cutoff(b.device_id(), None).unwrap();
@@ -1250,8 +1305,7 @@ mod tests {
         };
         let mut a = open(b'A');
         a.cutoff(b.device_id(), Some(0)).unwrap();
-        a.quarantine_received(&[b1.clone(), b2.clone()], false)
-            .unwrap();
+        a.quarantine_received(&[b1.clone(), b2.clone()]).unwrap();
         // B's writes are accepted after all, before C's came.
         let report = a.cutoff(b.device_id(), Some(9)).unwrap();
         assert_eq!(report.taken_back, 1);
@@ -1268,8 +1322,7 @@ mod tests {
         // One that saw a write above a cut-off this device never held is set aside, not waiting.
         let mut d = open(b'D');
         d.cutoff(c.device_id(), Some(0)).unwrap();
-        d.quarantine_received(&[b1.clone(), b2.clone()], false)
-            .unwrap();
+        d.quarantine_received(&[b1.clone(), b2.clone()]).unwrap();
         assert_eq!(d.cutoff(b.device_id(), Some(9)).unwrap().taken_back, 1);
         assert_eq!(reasons(&d), ["dependent"]);
     }
@@ -1289,17 +1342,15 @@ mod tests {
         copy.insert("notes", &note("c2")).unwrap();
         let mut a = open(b'A');
         a.cutoff(b.device_id(), Some(0)).unwrap();
-        let report = a.quarantine_received(&own_entries(&b), false).unwrap();
+        let report = a.quarantine_received(&own_entries(&b)).unwrap();
         assert_eq!((report.quarantined, report.refused), (1, 0));
         // c2's write id 2 is inside b's range 1 to 2: reused, though no first write is the same.
-        let report = a
-            .quarantine_received(&own_entries(&copy)[1..], false)
-            .unwrap();
+        let report = a.quarantine_received(&own_entries(&copy)[1..]).unwrap();
         assert_eq!((report.quarantined, report.refused), (0, 1));
-        assert_eq!(a.quarantine_counts().unwrap().2, [b.device_id()]);
+        assert_eq!(a.quarantine_counts().unwrap().1, [b.device_id()]);
         // One that does not decode is counted, not kept.
         let report = a
-            .quarantine_received(&[Entry::from_bytes(vec![1, 2, 3])], false)
+            .quarantine_received(&[Entry::from_bytes(vec![1, 2, 3])])
             .unwrap();
         assert_eq!((report.quarantined, report.unreadable), (0, 1));
     }
@@ -1321,9 +1372,9 @@ mod tests {
         let mut a = open(b'A');
         a.apply(&own_entries(&b)).unwrap();
         a.cutoff(b.device_id(), Some(1)).unwrap();
-        let report = a.quarantine_received(&own_entries(&copy), false).unwrap();
+        let report = a.quarantine_received(&own_entries(&copy)).unwrap();
         assert_eq!((report.quarantined, report.refused), (0, 1));
-        assert_eq!(a.quarantine_counts().unwrap().2, [b.device_id()]);
+        assert_eq!(a.quarantine_counts().unwrap().1, [b.device_id()]);
         // The cut-off moves b1 out.
         let report = a.cutoff(b.device_id(), Some(0)).unwrap();
         assert_eq!(report.quarantined, 1);
@@ -1331,9 +1382,7 @@ mod tests {
         // One under A's own id, which only a copy of A can have made, is refused too.
         let mut own_copy = open(b'A');
         own_copy.insert("notes", &note("a1")).unwrap();
-        let report = a
-            .quarantine_received(&own_entries(&own_copy), false)
-            .unwrap();
+        let report = a.quarantine_received(&own_entries(&own_copy)).unwrap();
         assert_eq!((report.quarantined, report.refused), (0, 1));
         a.check_derived_tables().unwrap();
     }
@@ -1351,15 +1400,15 @@ mod tests {
         let mut a = open(b'A');
         a.apply(&own_entries(&b)).unwrap();
         a.cutoff(b.device_id(), Some(1)).unwrap();
-        let report = a.quarantine_received(&own_entries(&b), false).unwrap();
+        let report = a.quarantine_received(&own_entries(&b)).unwrap();
         assert_eq!((report.quarantined, report.refused), (0, 0));
         assert_eq!(
-            a.quarantine_counts().unwrap().2,
+            a.quarantine_counts().unwrap().1,
             Vec::<crate::DeviceId>::new()
         );
-        let report = a.quarantine_received(&own_entries(&copy), false).unwrap();
+        let report = a.quarantine_received(&own_entries(&copy)).unwrap();
         assert_eq!((report.quarantined, report.refused), (0, 1));
-        assert_eq!(a.quarantine_counts().unwrap().2, [b.device_id()]);
+        assert_eq!(a.quarantine_counts().unwrap().1, [b.device_id()]);
         assert!(has(&a, "b1") && !has(&a, "c1"));
         a.check_derived_tables().unwrap();
     }
@@ -1374,7 +1423,7 @@ mod tests {
         let mut a = open(b'A');
         // Stands for a transaction made under A's local id: B's id is taken as A's local one.
         a.local.id = b.device_id();
-        let report = a.quarantine_received(&own_entries(&b), false).unwrap();
+        let report = a.quarantine_received(&own_entries(&b)).unwrap();
         assert_eq!((report.quarantined, report.refused), (0, 1));
         let rows: i64 = a
             .conn
@@ -1386,7 +1435,7 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 0);
         assert_eq!(
-            a.quarantine_counts().unwrap().2,
+            a.quarantine_counts().unwrap().1,
             Vec::<crate::DeviceId>::new()
         );
     }
@@ -1430,7 +1479,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kept, other);
-        assert_eq!(a.quarantine_counts().unwrap().2, [b.device_id()]);
+        assert_eq!(a.quarantine_counts().unwrap().1, [b.device_id()]);
         a.check_derived_tables().unwrap();
     }
 
@@ -1444,7 +1493,6 @@ mod tests {
         assert_ne!(a.device_id(), old_id);
         // Writes made now are under the new id: no later change sets them aside.
         a.insert("notes", &note("a2")).unwrap();
-        assert_eq!(a.late(&[]).unwrap().quarantined, 0);
         let report = a.cutoff(old_id, Some(1)).unwrap();
         assert_eq!((report.quarantined, report.own), (0, false));
         assert!(has(&a, "a1") && has(&a, "a2"));
@@ -1468,16 +1516,6 @@ mod tests {
         assert!(!has(&a, "other"));
         // The quarantined transaction is kept as it was.
         assert_eq!(reasons(&a), ["removed"]);
-    }
-
-    #[test]
-    fn late_frontiers_that_do_not_read_are_replaced_by_the_next_late() {
-        let mut a = open(b'A');
-        crate::database::set_meta(&a.conn, "lateFrontiers", vec![0xff_u8]).unwrap();
-        let error = a.cutoff([7; 16], Some(0)).unwrap_err();
-        assert_eq!(error.kind(), crate::ErrorKind::Storage);
-        a.late(&[]).unwrap();
-        a.cutoff([7; 16], Some(0)).unwrap();
     }
 
     #[test]
@@ -1505,38 +1543,61 @@ mod tests {
         a.check_derived_tables().unwrap();
     }
 
+    /// The earlier keys are removed with a cut-off of nothing, while a write under their id was
+    /// never sent: it goes with the next id. One that saw a removed device's write above its
+    /// cut-off stays set aside with it, as on every device, and comes back when that cut-off
+    /// goes, whatever became of the id it was made under: the next take sends it.
+    #[cfg(feature = "sync")]
     #[test]
-    fn late_transactions_go_and_come_back_and_own_ones_move_to_a_new_id() {
+    fn a_cutoff_of_earlier_keys_keeps_the_writes_never_sent() {
+        use crate::{SyncChange, SyncMeta};
         let mut b = open(b'B');
         b.insert("notes", &note("b1")).unwrap();
-        let mut c = open(b'C');
-        c.insert("notes", &note("c1")).unwrap();
         let mut a = open(b'A');
+        a.write_sync(&[SyncChange::Meta(SyncMeta::SyncId, Some(&[3; 16]))])
+            .unwrap();
         a.insert("notes", &note("a1")).unwrap();
-        let old_id = a.device_id();
         a.apply(&own_entries(&b)).unwrap();
-        a.apply(&own_entries(&c)).unwrap();
-
-        // Neither A's nor C's write saw B's, which a frontier names.
-        let frontier = BTreeMap::from([(b.device_id(), 1)]);
-        let report = a.late(std::slice::from_ref(&frontier)).unwrap();
-        assert_eq!((report.quarantined, report.own), (2, true));
-        assert_ne!(a.device_id(), old_id);
-        assert!(has(&a, "b1") && !has(&a, "a1") && !has(&a, "c1"));
-        assert_eq!(reasons(&a), ["late", "late"]);
-        // A frontier that names A's old id at its write leaves A's write in place.
-        let with_a = BTreeMap::from([(b.device_id(), 1), (old_id, 1)]);
-        let report = a.late(&[with_a]).unwrap();
-        assert_eq!((report.quarantined, report.taken_back), (0, 1));
-        assert!(has(&a, "a1") && !has(&a, "c1"));
-
-        let report = a.late(&[]).unwrap();
-        assert_eq!((report.quarantined, report.taken_back), (0, 1));
-        assert!(has(&a, "a1") && has(&a, "c1"));
-        a.check_derived_tables().unwrap();
-        // A writes on under its new id.
         a.insert("notes", &note("a2")).unwrap();
+        let mut ids = vec![a.device_id()];
+        a.cutoff(ids[0], Some(0)).unwrap();
+        a.cutoff(b.device_id(), Some(0)).unwrap();
+        assert_eq!(reasons(&a), ["removed", "removed", "removed"]);
+        ids.push(a.device_id());
+        let from: Vec<_> = ids.iter().map(|id| (*id, 0)).collect();
+        let id = [0x0b; 16];
+        a.write_sync(&[SyncChange::TakeDeviceId {
+            id,
+            from: &from,
+            offset: 7,
+        }])
+        .unwrap();
+        assert!(has(&a, "a1") && !has(&a, "a2") && !has(&a, "b1"));
+        assert_eq!(a.version_vector().unwrap(), BTreeMap::from([(id, 1)]));
         a.check_derived_tables().unwrap();
+        // Once more, with nothing sent in between: what it saw moves again.
+        let take = |a: &mut Database, id| {
+            let from = a.sealed_own_ids().unwrap();
+            let from = from.as_slice();
+            let offset = 7;
+            a.write_sync(&[SyncChange::TakeDeviceId { id, from, offset }])
+                .unwrap();
+        };
+        take(&mut a, [0x0c; 16]);
+        assert!(has(&a, "a1") && !has(&a, "a2"));
+
+        assert_eq!(a.cutoff(b.device_id(), None).unwrap().taken_back, 2);
+        assert_eq!(reasons(&a), Vec::<String>::new());
+        assert!(has(&a, "a1") && has(&a, "a2") && has(&a, "b1"));
+        let id = [0x0d; 16];
+        take(&mut a, id);
+        let vector = BTreeMap::from([(b.device_id(), 1), (id, 2)]);
+        assert_eq!(a.version_vector().unwrap(), vector);
+        a.check_derived_tables().unwrap();
+        // They follow each other as they were made, and B takes both in.
+        let entries = a.entries_since(&b.version_vector().unwrap()).unwrap();
+        assert_eq!(b.apply(&entries).unwrap().applied, 2);
+        assert!(has(&b, "a1") && has(&b, "a2"));
     }
 
     #[test]
@@ -1554,15 +1615,14 @@ mod tests {
         a.apply(&own_entries(&b)).unwrap();
         a.apply(&own_entries(&c)).unwrap();
         a.cutoff(b.device_id(), Some(0)).unwrap();
-        a.late(&[BTreeMap::from([(b.device_id(), 1)])]).unwrap();
+        a.cutoff(c.device_id(), Some(0)).unwrap();
         assert!(!has(&a, "b1") && !has(&a, "c1"));
         a.close().unwrap();
 
         let mut a = open_at(Location::File(Path::new(&path)), &platform);
         assert!(!has(&a, "b1") && !has(&a, "c1"));
-        // The cut-off still excludes B's write, and C's saw nothing of it: lifting the frontier
-        // brings C's back only.
-        let report = a.late(&[]).unwrap();
+        // B's cut-off still excludes its write: lifting C's brings C's back only.
+        let report = a.cutoff(c.device_id(), None).unwrap();
         assert_eq!((report.quarantined, report.taken_back), (0, 1));
         assert!(!has(&a, "b1") && has(&a, "c1"));
         let report = a.cutoff(b.device_id(), None).unwrap();

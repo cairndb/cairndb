@@ -609,9 +609,9 @@ fn a_report_follows_the_first_acknowledged_batch() {
         version_vector: BTreeMap::new(),
         schema: 1,
         quarantined: 0,
-        schema_mismatch: 0,
         refused: Vec::new(),
         set_aside: BTreeMap::new(),
+        copied: Vec::new(),
     });
     let put = sent(&f.handle(Event::Transactions {
         sync_id: SYNC_ID,

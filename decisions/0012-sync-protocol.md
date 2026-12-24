@@ -251,6 +251,28 @@ The rules of 5.4 for sets with untrusted removals stay. A relay that does not ch
 - Never taking a cut-off below the current snapshot. A thief can cover a batch that no device can read with a snapshot of another device of the thief's, and could not be removed then. So the relay takes such a cut-off after 10 minutes of trying.
 - A replacement snapshot from a device that leaves. It would need the grants and reports of the devices that stay, and waiting for one report does the same.
 
+### 2026-12-24: writes stay as they were made, and no compaction
+
+- **Status of this amendment:** accepted 2026-12-24. It replaces, in section 7, the parts on removing log entries, on compaction and on late transactions, with the option `compaction`. The rest of this decision stands.
+
+**Why.** A snapshot made every transaction late that had not seen its frontier. A device behind it made its own unsent writes again on top, with new clock readings. So an old edit won over a newer one that its author had never seen, with no conflict. Sent writes came back beside those made from them when the snapshot's signer was removed, and counted twice.
+
+**What changes.**
+
+1. **No snapshot makes a transaction late.** Each transaction is judged by its own `saw` and clock readings, whoever holds which snapshot.
+2. **A device that starts again from a snapshot takes in what it lacks and leaves its own transactions as they are.** It keeps its device id and its keys.
+3. **When unsent transactions must change their device id** (new keys, a cut-off), the id, the write numbers and the names of moved writes in `saw` change, and `saw` gains what the moved transactions before it saw. The clock readings stay. The move is one SQLite transaction ([storage.md section 15.1](../spec/storage.md#151-tables-for-sync-and-encryption-phase-2), "Taking a device id").
+4. **Nothing is removed from a log** ([ADR 0009](0009-format-1-keeps-the-whole-log.md), amendment of the same day). Device list kind 31 is reserved for a later change of the log's rules.
+5. **A snapshot frontier needs only stable batches.** It no longer has to reach what each device's settled report names as its own: that served the rule on late transactions.
+
+**What this costs.**
+
+- The log grows with every write, and so does a snapshot.
+- A phone that comes back after months can show conflicts, where before its old edits won.
+- Unsent writes that move under one new id see those numbered before them. So a person's newer unsent edit replaces their own older one without a conflict, and their unsent removal of a set value also removes what an older moved write of theirs added. Such an edit can also replace another device's older edit that only the older moved write had seen.
+
+**Considered and not chosen.** Cutting the old id off at the frontier when a device makes its writes again: it ends the double counting, but the old edits still win.
+
 ### 2026-12-24: the recovery words bring a database back, and a reset undoes a theft
 
 - **Status of this amendment:** accepted 2026-12-24. It builds the second way to join of [ADR 0011](0011-encryption.md) section 5, and replaces what a reset names in section 5.5 and in point 4 of the amendment of 2026-12-23. The rest stands.
@@ -259,10 +281,10 @@ The rules of 5.4 for sets with untrusted removals stay. A relay that does not ch
 
 1. **A new device recovers with the words alone** ([sync.md section 7.3](../spec/sync.md#73-joining)). It logs in as the identity, finds the database, adds itself with an entry the identity signs, and opens each epoch's key from the identity's grant. Then it loads the database as any new device does. The lost devices stay in the list until the person removes them, so one that turns up again just goes on.
 2. **A reset takes no cut-off from a device that it drops** ([sync.md section 7.8](../spec/sync.md#78-a-reset-with-the-recovery-words) step 4). It names what the device that makes it holds and the relay has. So it can raise a cut-off, and what a thief cut off comes back.
-3. **A snapshot above a cut-off does not count** ([sync.md section 8.4](../spec/sync.md#84-snapshots)), on devices as at the relay. Else every write made after such a cut-off would be late on every other device.
+3. **A snapshot above a cut-off does not count** ([sync.md section 8.4](../spec/sync.md#84-snapshots)), on devices as at the relay. Its frontier names batches that the others then set aside, so it is not what they hold.
 4. **The relay keeps the last snapshot when its signer is removed**, until another is put, and gives it to a device that recovers. Else a thief who removes the signer takes away the only copy of the batches that the relay deleted.
-
 5. **A reset proves everything before it is signed.** A device sets only a fixed amount of cut-off work aside. The reset waits until the device has checked the rest too, without keeping it. If it cannot, the person decides. What the device holds and the relay deleted is named too, and a snapshot brings it to the others.
+6. **A reset that keeps no other device lowers a cut-off whose batch nobody has**, once the person says so. Else a number that a thief's device made up, and an earlier reset named again, would keep the removed device's work from every device added later, for good. The device cannot tell such a number from a real one whose batches the relay holds back, so it does not lower it by itself.
 
 **What this costs.**
 

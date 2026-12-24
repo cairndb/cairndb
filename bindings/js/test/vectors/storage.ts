@@ -3,7 +3,7 @@
  * through the JavaScript API: local transactions whose log entries must be the vector's bytes,
  * received entries taken in or refused as the vector says, and exports that must be the vector's
  * lines. The checks that read the database file itself (`forms`, `ids` and `column` steps), and
- * the snapshot steps (`compact`, `snapshot` and `load`), which the JavaScript API does not offer,
+ * the steps of sync (`snapshot`, `load`, `take` and `restart`), which the JavaScript API does not offer,
  * are counted as skipped: the Rust core's runner makes them. The same code runs in Node
  * (`test/storage-vectors.test.ts`) and in browsers (`browser-test/storage-vectors.spec.ts`), so
  * it imports nothing: the caller passes the API.
@@ -202,8 +202,8 @@ async function receiveStep(api: StorageApi, db: object, step: Obj, at: string) {
 
 async function exportStep(db: object, step: Obj, at: string) {
   const collections = (step.export as Obj).collections as string[] | undefined;
-  // biome-ignore lint/suspicious/noExplicitAny: the database's collections are dynamic here
   const conflicts = (step.export as Obj).conflicts === true;
+  // biome-ignore lint/suspicious/noExplicitAny: the database's collections are dynamic here
   const stream = (db as any).export({ ...(collections ? { collections } : {}), conflicts });
   const text = await new Response(stream).text();
   const want = (step.expect as string[]).map((line) => `${line}\n`).join("");
@@ -271,7 +271,8 @@ async function runVector(api: StorageApi, vector: Obj): Promise<number> {
       else if ("receive" in step) await receiveStep(api, db, step, at);
       else if ("export" in step) await exportStep(db, step, at);
       else if ("import" in step) await importStep(db, step, at);
-      else if (["column", "compact", "snapshot", "load"].some((k) => k in step)) fileChecks += 1;
+      else if (["column", "snapshot", "load", "take", "restart"].some((k) => k in step))
+        fileChecks += 1;
       else fail(`${at}: unknown step`);
       await api.checkDerivedTables(db);
     }

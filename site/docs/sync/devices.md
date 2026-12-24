@@ -90,9 +90,9 @@ The status field `change` holds the removal, leave or reset that is not made yet
 |---|---|---|
 | `connection` | A connection to the relay | Go online |
 | `batches` | The last changes the removed devices sent | Nothing to do: it goes on without them after two minutes online with no progress. To go on at once, call again with `{ anyway: true }`. Changes that did not arrive are set aside |
-| `unproven` | A reset would leave out changes that a removal cut off, since this device cannot fetch or check them. `change.missing` says from which device, and how many batches (groups of changes) | Stay online, in case they come. This wait does not end by itself. `{ anyway: true }` goes on without them, and **they are lost for good** |
+| `unproven` | A reset would leave out changes that a removal cut off, since this device cannot fetch or check them. `change.missing` says from which device, and how many batches (groups of changes). After a theft the number can be far too high: a thief's device can name changes that never existed | Stay online, in case they come. This wait does not end by itself. `{ anyway: true }` goes on without them, and **they are lost for good** |
 | `loading` | This device has not loaded the database, and the devices it removes may be the only ones that can give it the records | Open the app on another device. This wait does not end by itself. `{ anyway: true }` ends it, but **if no other device holds the records, all of them are lost for good** |
-| `ownWrites` | A device that leaves still sends what it wrote | Stay online. With `leave({ anyway: true })` it leaves once the number of unsent changes has not gone down for two minutes online. An app that writes as fast as it sends gets there too, so stop writing first. The other devices never get what was not sent |
+| `ownWrites` | This device still sends what it wrote: before it leaves, or before a removal or reset of its own earlier entry in the list | Stay online. A removal or reset goes on once nothing was sent for two minutes online. With `leave({ anyway: true })` it leaves once the number of unsent changes has not gone down for two minutes online. An app that writes as fast as it sends gets there too, so stop writing first. The other devices never get what was not sent |
 | `otherDevice` | Another device has not said yet that it holds everything a leaving device holds | Open the app on another device. Or call `leave({ anyway: true })` |
 | `words` | A reset waits for the recovery words again, after a restart. A `syncIdentityNeeded` event says so too | Call `sendReset(recoveryWords)` |
 | `relay` | The relay's answer | Stay online |
@@ -101,7 +101,29 @@ If you call `removeDevices` again while a removal waits, the devices add up. `an
 
 A reset takes the place of a removal that waits. If the reset is not made, or you cancel it, that removal waits again; call `cancelChange()` once more to give it up too.
 
+CairnDB asks for one kind of removal itself: of this device's own earlier entry in the list, when someone put other bytes where this device's next changes belong on the relay. The device then takes new keys and sends its changes under them. If you cancel that removal, it comes back. A removal you ask for goes first.
+
 What this device writes while a removal or a reset waits is stored as always, and sent once the change is made. The removed device cannot read it.
+
+### Changes that were left out
+
+The notice `batchesLeftOut` says that a removal or a reset left out changes which a device wrote. The other devices do not show them. It has two fields: `device`, the device that wrote them, and `batches`, how many groups of changes. One group can hold many changes.
+
+There are two reasons for it:
+
+- **They did not arrive in time.** The device that made the removal or the reset did not have them, and went on without them.
+- **They were written before this device's files were copied or restored**, and the old entry in the list was removed before they were sent. This device cannot tell whether another copy sends them too. If it sent them again, a counter could count them twice.
+
+There can be several such notices for one device: add up their `batches`. In rare cases the app is told of the same groups again after a restart.
+
+Show the person which device it was, and roughly when. If that device still opens, [export](../core/export-import.md) its records, compare them with the others, and write what is missing again. Then call `clearNotices()`. The notice stays until then, also after a restart.
+
+More can be missing than the notice counts:
+
+- **Later edits of a record that only a left-out group created.** The edit itself is sent, but the other devices have no record to show it on, so they show nothing.
+- **Only groups written under the entry that was removed are counted.** What this device wrote later, under its new entry, is not in `batches`, also when it does not show for the reason above.
+
+So compare whole records, not only the number.
 
 ### Leave
 
@@ -188,7 +210,9 @@ What recovery does **not** bring back:
 
 Do this soon: 90 days after a removal, the relay deletes the changes that the removal set aside. A thief keeps what the device had read. What the thief wrote or deleted before the reset stays in the records.
 
-The reset keeps nothing of what the devices it drops had decided. If one of them had removed another device for a good reason, what that device had sent counts again too. The device stays removed. The notice `removalUndone` names each such removal: `device` was removed, `by` had removed it.
+The reset keeps nothing of what the devices it drops had decided. If one of them had removed another device for a good reason, what that device had sent counts again too. The device stays removed. The notice `removalUndone` names each such removal: `device` was removed, `by` had removed it. It stays in the status until you call `clearNotices()`, also after a restart.
+
+If you kept the thief's device in a reset by mistake, and devices added since do not show all records, call `reset(recoveryWords, [])` and pair the others again. If it waits with `unproven`, and no other device or backup has more of the removed device's changes, call it again with `{ anyway: true }`. Only a reset that keeps no other device can undo every cut-off that the thief named.
 
 Before the reset is made, the device checks everything the relay holds from the removed devices, so a long history takes a while. If some of it cannot be checked, the reset waits with [`unproven`](#while-a-removal-waits), and the person decides. Meanwhile the device asks the relay again from time to time, and goes on by itself if the rest can be checked after all.
 

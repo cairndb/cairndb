@@ -262,17 +262,6 @@ impl Database {
     }
 }
 
-/// The tables that hold a write's rows by its device and write number: what moves when a
-/// write moves to another device id.
-pub(crate) const WRITE_TABLES: [&str; 6] = [
-    "cairn_writes",
-    "cairn_changes",
-    "cairn_attachment_changes",
-    "cairn_migrated",
-    "cairn_migrated_changes",
-    "cairn_migration_failures",
-];
-
 /// Gives the file's free pages back to the file system, in a file made with incremental vacuum
 /// (`spec/storage.md` section 3); the file shrinks at the next checkpoint. A file made without
 /// it keeps them for later writes.

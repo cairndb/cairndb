@@ -1,5 +1,4 @@
-//! Which snapshots count (`spec/sync.md` section 8.4, "Counts"), and which transactions a
-//! snapshot that counts makes late ("Late transactions").
+//! Which snapshots count (`spec/sync.md` section 8.4, "Counts").
 
 use std::collections::BTreeMap;
 
@@ -43,7 +42,7 @@ pub fn frontier_held(frontier: &Frontier, held: &dyn HeldBatches) -> FrontierHel
 /// current in that state, and the device holds every batch its frontier names, with the hash
 /// named (taken in, or named by the snapshot it started from). A snapshot whose signer is
 /// removed stops counting, and so does one whose frontier lies above a cut-off, while it does:
-/// no device can write anything that saw the batches between, so all of it would be late.
+/// the batches between are set aside on every device, so its content holds what does not count.
 #[must_use]
 pub fn counts(
     signer: &Fingerprint,
@@ -62,8 +61,8 @@ pub fn counts(
         && frontier_held(frontier, held) == FrontierHeld::All
 }
 
-/// The last write number of each batch `frontier` names, from the batches held: what the late
-/// rule compares a transaction's `saw` with. `None` if a batch is not held, or held under
+/// The last write number of each batch `frontier` names, from the batches held: what
+/// the content of a snapshot at `frontier` covers. `None` if a batch is not held, or held under
 /// another hash.
 #[must_use]
 pub fn frontier_writes(
@@ -77,22 +76,4 @@ pub fn frontier_writes(
             Some((*id, link.last_write))
         })
         .collect()
-}
-
-/// Whether a transaction is late under a snapshot that counts whose frontier, as last write
-/// numbers, is `frontier` (8.4, "Late transactions"): it lies above the frontier for its own
-/// device id (its first write is above the frontier's last write of that id, 0 if the frontier
-/// does not name it), and it did not see some batch the frontier names for another id (its
-/// `saw` of that id is below the batch's last write).
-#[must_use]
-pub fn is_late(
-    device_id: &DeviceId,
-    first: u64,
-    saw: &BTreeMap<DeviceId, u64>,
-    frontier: &BTreeMap<DeviceId, u64>,
-) -> bool {
-    first > frontier.get(device_id).copied().unwrap_or(0)
-        && frontier
-            .iter()
-            .any(|(id, &last)| id != device_id && saw.get(id).copied().unwrap_or(0) < last)
 }

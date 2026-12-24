@@ -3,7 +3,7 @@
   "description": "Report, snapshot and mailbox messages.",
   "spec": [
     "sync.md#5-messages",
-    "sync.md#8-reports-stability-compaction-and-snapshots",
+    "sync.md#8-reports-stability-and-snapshots",
     "sync.md#9-pairing"
   ],
   "kind": "messages",

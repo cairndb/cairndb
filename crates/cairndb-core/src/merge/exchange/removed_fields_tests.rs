@@ -1,13 +1,11 @@
 //! Received changes to fields and collections a later schema version removed: checked as at the
 //! versions that have them, so every device refuses the same (`spec/storage.md` section 5.5).
 
-use sha2::{Digest, Sha256};
-
 use super::Entry;
 use super::snapshot::{SnapshotLoad, SnapshotReport};
 use crate::encoding::cbor::Encoder;
 use crate::storage::{kind, op};
-use crate::{Database, DeviceId, ErrorKind, Location, Schema, TestPlatform, Value};
+use crate::{Database, ErrorKind, Location, Schema, TestPlatform, Value};
 use std::collections::BTreeMap;
 
 /// Version 1 has `text`, `likes` and `tags`, and the collection `drafts`, kept on the device.
@@ -227,17 +225,16 @@ fn item(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// A content with these items, under versions 1 and 2, whose devices all end at write 1.
-fn content(devices: &[u8], compacted: &[u8], items: &[Vec<u8>]) -> Vec<u8> {
+fn content(devices: &[u8], items: &[Vec<u8>]) -> Vec<u8> {
     let mut e = Encoder::new();
     e.array(5);
     e.unsigned(1);
-    for ids in [devices, compacted] {
-        e.map(ids.len());
-        for id in ids {
-            e.bytes(&[*id; 16]);
-            e.unsigned(1);
-        }
+    e.map(devices.len());
+    for id in devices {
+        e.bytes(&[*id; 16]);
+        e.unsigned(1);
     }
+    e.map(0);
     e.array(2);
     for version in 1..=2 {
         e.array(2);
@@ -254,11 +251,7 @@ fn content(devices: &[u8], compacted: &[u8], items: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn load(db: &mut Database, content: &[u8]) -> crate::Result<SnapshotReport> {
-    let options = SnapshotLoad {
-        compacted: true,
-        ..Default::default()
-    };
-    db.load_snapshot(&mut &content[..], &options)
+    db.load_snapshot(&mut &content[..], &SnapshotLoad::default())
 }
 
 /// A snapshot with such a change is refused as its own fault, not as a failure of the
@@ -270,61 +263,10 @@ fn a_snapshot_with_a_wrong_change_to_a_removed_field_is_refused() {
         let mut db = open(versions);
         for change in WRONG {
             let wrong = entry(2, 1, "notes", &[change]).as_bytes().to_vec();
-            let error = load(&mut db, &content(&[1, 2], &[], &[honest.clone(), wrong]));
+            let error = load(&mut db, &content(&[1, 2], &[honest.clone(), wrong]));
             assert_eq!(error.unwrap_err().kind(), ErrorKind::InvalidValue);
             assert_eq!(db.version_vector().unwrap(), BTreeMap::new());
         }
-        load(&mut db, &content(&[1], &[], std::slice::from_ref(&honest))).unwrap();
+        load(&mut db, &content(&[1], std::slice::from_ref(&honest))).unwrap();
     }
-}
-
-/// A content that says a transaction was compacted, though it saw one with a change this
-/// device cannot check yet: a move could not set it aside, its writes being gone. The content
-/// is refused. A device that knows the field finds that change bad itself.
-#[test]
-fn a_compacted_transaction_that_saw_an_unchecked_one_is_refused() {
-    let honest = entry(1, 1, "notes", &[TEXT]).as_bytes().to_vec();
-    let chain = open(3).chain;
-    let unchecked = entry(
-        2,
-        2,
-        "notes",
-        &[("extra", op::SET, Some("keepBoth"), |e| {
-            e.integer(7);
-        })],
-    )
-    .as_bytes()
-    .to_vec();
-    let compacted = |saw: &[u8]| {
-        let mut e = Encoder::new();
-        e.array(7);
-        e.bytes(&[3; 16]);
-        e.integer(1);
-        e.integer(1);
-        e.map(saw.len());
-        for id in saw {
-            e.bytes(&[*id; 16]);
-            e.integer(1);
-        }
-        e.integer(1);
-        e.bytes(&chain.hash(1));
-        e.bytes(&Sha256::digest(b"gone"));
-        e.into_bytes()
-    };
-    let with = |saw: &[u8]| {
-        let items = [honest.clone(), unchecked.clone(), compacted(saw)];
-        content(&[1, 2, 3], &[1, 2, 3], &items)
-    };
-    let mut db = open(1);
-    let error = load(&mut db, &with(&[1, 2])).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::SchemaMismatch, "{error}");
-    assert_eq!(db.version_vector().unwrap(), BTreeMap::new());
-    let error = load(&mut open(3), &with(&[1, 2])).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
-    // One that did not see it is taken, and the move sets only the wrong one aside.
-    load(&mut db, &with(&[1])).unwrap();
-    db.migrate(&schemas()).unwrap();
-    let held: Vec<DeviceId> = db.version_vector().unwrap().into_keys().collect();
-    assert_eq!(held, [[1; 16], [3; 16]]);
-    assert_eq!(title(&db), Value::from("good"));
 }

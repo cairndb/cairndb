@@ -49,8 +49,8 @@ export interface SyncDevice {
   reportSchema: number | null;
   /** These are this device's earlier keys, replaced after a copy or restore. */
   earlierKeysOfThisDevice: boolean;
-  /** It has no settled report, so nothing more becomes stable until it reports or is removed. */
-  blocksCompaction: boolean;
+  /** It has no settled report, so no new snapshot is made until it reports or is removed. */
+  holdsBackSnapshots: boolean;
 }
 
 /** A removal, leave or reset that is asked for and not made yet (`spec/sync.md` section 7.7). */
@@ -74,9 +74,10 @@ export interface PendingChange {
    * - `loading`: this device has not loaded the database yet, and the devices that go may be the
    *   only ones that can give it. It does not end by itself: bring another device online. Asking
    *   again with `anyway` can lose all records for good.
-   * - `ownWrites`: this device's own changes, on their way to the relay. With `anyway`, a leave
-   *   goes on once the number that waits has not gone down for two minutes online, also when
-   *   the app writes new ones as fast as they are sent.
+   * - `ownWrites`: this device's own changes, on their way to the relay. A removal or a reset
+   *   goes on once none was sent for two minutes online. With `anyway`, a leave goes on once the
+   *   number that waits has not gone down for two minutes online, also when the app writes new
+   *   ones as fast as they are sent.
    * - `otherDevice`: another device's report that it holds everything this one holds. `leave`
    *   with `anyway` does not wait for it.
    * - `relay`: the relay's newest device list, or its answer.

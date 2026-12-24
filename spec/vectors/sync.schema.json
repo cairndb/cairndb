@@ -22,7 +22,6 @@
         "report",
         "snapshot",
         "snapshotContent",
-        "lateTransactions",
         "invalidSnapshots",
         "pairingScan",
         "pairingTyped",
@@ -302,31 +301,6 @@
       }
     },
     {
-      "if": { "properties": { "kind": { "const": "lateTransactions" } } },
-      "then": {
-        "required": ["frontier", "cases"],
-        "properties": {
-          "frontier": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } },
-          "cases": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-              "type": "object",
-              "required": ["name", "device", "first", "saw", "late"],
-              "properties": {
-                "name": { "type": "string" },
-                "device": { "$ref": "#/$defs/hex" },
-                "first": { "type": "integer", "minimum": 1 },
-                "saw": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } },
-                "late": { "type": "boolean" }
-              },
-              "additionalProperties": false
-            }
-          }
-        }
-      }
-    },
-    {
       "if": { "properties": { "kind": { "const": "admissionToken" } } },
       "then": {
         "required": ["key", "syncId", "now", "cases"],
@@ -410,7 +384,7 @@
                     "outboxGrants": { "type": "array", "items": { "$ref": "#/$defs/hex" }, "minItems": 1 },
                     "change": {
                       "type": "object",
-                      "required": ["kind", "anyway", "removes", "keep", "known", "target", "arrived", "waited"],
+                      "required": ["kind", "anyway", "removes", "keep", "known", "target", "arrived", "waited", "leavesOut", "undoes"],
                       "additionalProperties": false,
                       "properties": {
                         "kind": { "enum": ["remove", "leave", "reset"] },
@@ -431,17 +405,50 @@
                         "known": { "type": "array", "items": { "$ref": "#/$defs/hash" } },
                         "target": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
                         "arrived": { "type": "integer", "minimum": 0 },
-                        "waited": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } }
+                        "waited": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+                        "leavesOut": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+                        "undoes": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": ["device", "by"],
+                            "additionalProperties": false,
+                            "properties": {
+                              "device": { "$ref": "#/$defs/hash" },
+                              "by": { "$ref": "#/$defs/hash" }
+                            }
+                          }
+                        }
                       }
                     },
-                    "newKeysNeeded": { "enum": ["refused", "batchConflict", "equivocation", "keysRefused", "late"] },
+                    "newKeysNeeded": { "enum": ["refused", "batchConflict", "equivocation", "keysRefused", "idNotOwned"] },
                     "earlierKeys": { "type": "array", "minItems": 1 },
                     "sealingHeld": { "type": "object", "required": ["entries", "devices", "rotation", "error"] },
                     "startedFrom": { "type": "object", "required": ["snapshotId", "versionVector"] },
-                    "compacted": { "type": "object", "minProperties": 1 },
                     "startedBroken": { "const": true },
                     "snapshotTried": { "const": true },
-                    "removedWork": { "type": "object", "minProperties": 1 }
+                    "removedWork": { "type": "object", "minProperties": 1 },
+                    "notices": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "object",
+                        "required": ["kind", "device"],
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": { "enum": ["batchesLeftOut", "removalUndone"] },
+                          "device": { "$ref": "#/$defs/hash" },
+                          "batches": { "type": "integer", "minimum": 0 },
+                          "by": { "$ref": "#/$defs/hash" }
+                        }
+                      }
+                    },
+                    "relayFaults": { "type": "object", "minProperties": 1 },
+                    "gaveUpAt": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": { "type": "integer", "minimum": 0 }
+                    }
                   },
                   "additionalProperties": false
                 },

@@ -35,6 +35,12 @@ pub struct AskedChange {
     /// 10 seconds: while connected, since [`AskedChange::arrived`] last grew, across connections
     /// and restarts.
     pub waited: BTreeMap<DeviceId, u64>,
+    /// Once the change is signed, how many batches of each device that the relay held it leaves
+    /// out: the app is told when the relay stored it, also after a restart.
+    pub leaves_out: BTreeMap<Fingerprint, u64>,
+    /// Once a reset is signed, the removals it undoes, for the same: each as the device removed
+    /// and the one that removed it, in increasing order.
+    pub undoes: Vec<(Fingerprint, Fingerprint)>,
 }
 
 /// The step in which [`AskedChange::waited`] is kept, in milliseconds.
@@ -85,7 +91,8 @@ pub enum ChangeWait {
     /// at once.
     Batches,
     /// Nothing more came for 2 minutes connected, but a reset would leave out batches above a
-    /// removed device's cut-off that this device cannot prove ([`PendingChange::missing`]). It
+    /// removed device's cut-off that this device cannot prove, or lower a cut-off since nobody
+    /// shows the batch it names ([`PendingChange::missing`]). It
     /// does not end by itself, unless they come after all. Asking again with `anyway` goes on
     /// without them.
     Unproven,
@@ -93,7 +100,9 @@ pub enum ChangeWait {
     /// give it the records. It does not end by itself: another device has to be online. Asking
     /// again with `anyway` goes on, and may lose the records for good.
     Loading,
-    /// This device's own writes, on their way to the relay. Asking again to leave with `anyway`
+    /// This device's own writes, on their way to the relay. A removal or a reset that takes this
+    /// device's earlier keys out waits for those sealed under them, until none was taken for 2
+    /// minutes connected, also with `anyway`. Asking again to leave with `anyway`
     /// ends the wait once the number that waits has not gone down for 2 minutes connected; the
     /// others never see those left.
     OwnWrites,
@@ -115,11 +124,14 @@ impl AskedChange {
             target: BTreeMap::new(),
             arrived: 0,
             waited: BTreeMap::new(),
+            leaves_out: BTreeMap::new(),
+            undoes: Vec::new(),
         }
     }
 
-    /// `[kind, anyway, removes, keep, known, target, arrived, waited]` (`spec/storage.md` section 15.1): kind 1
-    /// removes, 2 leaves, 3 resets; a part the kind lacks is empty.
+    /// `[kind, anyway, removes, keep, known, target, arrived, waited, leavesOut, undoes]`
+    /// (`spec/storage.md` section 15.1): kind 1 removes, 2 leaves, 3 resets; a part the kind
+    /// lacks is empty.
     pub(super) fn item(&self) -> Item {
         let list = |devices: &[Fingerprint]| {
             Item::Array(devices.iter().map(|d| Item::Bytes(d.to_vec())).collect())
@@ -136,6 +148,10 @@ impl AskedChange {
             let numbers = numbers.map(|(id, n)| (Item::Bytes(id.to_vec()), Item::Unsigned(*n)));
             Item::Map(numbers.collect())
         };
+        let leaves_out = self.leaves_out.iter();
+        let leaves_out = leaves_out.map(|(d, n)| (Item::Bytes(d.to_vec()), Item::Unsigned(*n)));
+        let undoes = self.undoes.iter();
+        let undoes = undoes.map(|(device, by)| list(&[*device, *by]));
         Item::Array(vec![
             Item::Unsigned(kind),
             Item::Bool(self.anyway),
@@ -145,14 +161,20 @@ impl AskedChange {
             numbers(&self.target),
             Item::Unsigned(self.arrived),
             numbers(&self.waited),
+            Item::Map(leaves_out.collect()),
+            Item::Array(undoes.collect()),
         ])
     }
 
-    /// Reads [`AskedChange::item`].
+    /// Reads [`AskedChange::item`]. Builds before the first release wrote no `leavesOut` and
+    /// `undoes`: they are read as empty.
     pub(super) fn read(item: Item) -> Result<Self, Error> {
-        let Item::Array(parts) = item else {
+        let Item::Array(mut parts) = item else {
             return Err(Error::Malformed);
         };
+        if parts.len() == 8 {
+            parts.extend([Item::Map(Vec::new()), Item::Array(Vec::new())]);
+        }
         let Ok(
             [
                 Item::Unsigned(kind),
@@ -163,8 +185,10 @@ impl AskedChange {
                 target,
                 Item::Unsigned(arrived),
                 waited,
+                leaves_out,
+                undoes,
             ],
-        ) = <[Item; 8]>::try_from(parts)
+        ) = <[Item; 10]>::try_from(parts)
         else {
             return Err(Error::Malformed);
         };
@@ -177,11 +201,13 @@ impl AskedChange {
         });
         let removes: BTreeMap<_, _> = removes.collect::<Result<_, _>>()?;
         let (keep, known) = (fingerprints(keep)?, fingerprints(known)?);
+        let (leaves_out, undoes) = (numbers(leaves_out)?, pairs(undoes)?);
         let (removal, kept) = (!removes.is_empty(), !keep.is_empty());
-        let kind = match (kind, known.is_empty()) {
+        let (whole, undoes_none) = (leaves_out.is_empty(), undoes.is_empty());
+        let kind = match (kind, known.is_empty() && undoes_none) {
             (1, true) if removal && !kept && !anyway => ChangeKind::Remove,
-            (2, true) if !removal && !kept => ChangeKind::Leave,
-            (3, false) => ChangeKind::Reset,
+            (2, true) if !removal && !kept && whole => ChangeKind::Leave,
+            (3, _) if !known.is_empty() => ChangeKind::Reset,
             _ => return Err(Error::Malformed),
         };
         Ok(Self {
@@ -193,18 +219,20 @@ impl AskedChange {
             target: numbers(target)?,
             arrived,
             waited: numbers(waited)?,
+            leaves_out,
+            undoes,
         })
     }
 }
 
-/// A number for each device id.
-fn numbers(item: Item) -> Result<BTreeMap<DeviceId, u64>, Error> {
+/// A number for each device id, or each device.
+fn numbers<const N: usize>(item: Item) -> Result<BTreeMap<[u8; N], u64>, Error> {
     let Item::Map(pairs) = item else {
         return Err(Error::Malformed);
     };
     let read = |pair| match pair {
         (Item::Bytes(id), Item::Unsigned(number)) => {
-            let id = DeviceId::try_from(id).map_err(|_| Error::Malformed)?;
+            let id = <[u8; N]>::try_from(id).map_err(|_| Error::Malformed)?;
             Ok((id, number))
         }
         _ => Err(Error::Malformed),
@@ -222,6 +250,30 @@ fn fingerprints(item: Item) -> Result<Vec<Fingerprint>, Error> {
         _ => Err(Error::Malformed),
     };
     let list: Vec<Fingerprint> = items.into_iter().map(read).collect::<Result<_, _>>()?;
+    if list.windows(2).all(|pair| pair[0] < pair[1]) {
+        Ok(list)
+    } else {
+        Err(Error::Malformed)
+    }
+}
+
+/// A sorted list of pairs of fingerprints with no repeats.
+fn pairs(item: Item) -> Result<Vec<(Fingerprint, Fingerprint)>, Error> {
+    let Item::Array(items) = item else {
+        return Err(Error::Malformed);
+    };
+    let read = |item| match item {
+        Item::Array(pair) => match <[Item; 2]>::try_from(pair) {
+            Ok([Item::Bytes(device), Item::Bytes(by)]) => {
+                let device = Fingerprint::try_from(device).map_err(|_| Error::Malformed)?;
+                let by = Fingerprint::try_from(by).map_err(|_| Error::Malformed)?;
+                Ok((device, by))
+            }
+            _ => Err(Error::Malformed),
+        },
+        _ => Err(Error::Malformed),
+    };
+    let list: Vec<_> = items.into_iter().map(read).collect::<Result<_, _>>()?;
     if list.windows(2).all(|pair| pair[0] < pair[1]) {
         Ok(list)
     } else {

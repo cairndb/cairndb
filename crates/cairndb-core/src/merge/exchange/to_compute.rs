@@ -250,7 +250,7 @@ mod tests {
     fn a_long_run_taken_back_computes_its_record_once() {
         let (a, mut b, entries) = concurrent_run();
         b.cutoff(a.device_id(), Some(1)).unwrap();
-        let report = b.quarantine_received(&entries, false).unwrap();
+        let report = b.quarantine_received(&entries).unwrap();
         assert_eq!(report.quarantined, 2 * RUN);
         let computes = b.received_computes.get();
         assert_eq!(b.cutoff(a.device_id(), None).unwrap().taken_back, 2 * RUN);

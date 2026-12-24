@@ -1,4 +1,4 @@
-//! Tests of attachments in the log: the schema setting, compaction, snapshots and quarantine
+//! Tests of attachments in the log: the schema setting, snapshots and quarantine
 //! leaving attachment changes whole, and a property test of their merging.
 //!
 //! The merge property test plays random puts, removals, resolutions, edits and deletes on three
@@ -123,28 +123,6 @@ fn max_size_is_not_in_the_schema_hash_and_conflicts_inherit_last_wins() {
     }
 }
 
-/// Compaction keeps every attachment change, also of a life that ended
-/// (`spec/storage.md` section 15.2). It skips transactions with attachment changes as
-/// candidates; today a write that changes no field is never replaced either, so this test also
-/// passes without that skip.
-#[test]
-fn compaction_keeps_attachment_changes() {
-    let schemas = [schema("true")];
-    let (mut a, _) = open(b'A', &schemas);
-    a.insert("notes", &note("n1")).unwrap();
-    a.write(|tx| tx.put_attachment("notes", "n1", Some("photo"), &manifest("x", 1)))
-        .unwrap();
-    a.update("notes", "n1", &text("one")).unwrap();
-    a.delete("notes", "n1").unwrap();
-    a.insert("notes", &note("n1")).unwrap();
-    a.update("notes", "n1", &text("two")).unwrap();
-    let frontier = a.version_vector().unwrap();
-    a.compact_to(&frontier).unwrap();
-    assert_eq!(attachment_changes(&a), 1);
-    assert_eq!(a.attachments("notes", "n1").unwrap(), []);
-    a.check_derived_tables().unwrap();
-}
-
 /// A snapshot holds attachment changes in its transactions' encodings, and a device that
 /// loads it shows the same attachments.
 #[test]
@@ -158,15 +136,8 @@ fn a_snapshot_carries_attachment_changes() {
     let mut content = Vec::new();
     a.export_snapshot(&frontier, &mut content).unwrap();
     let (mut b, _) = open(b'B', &schemas);
-    b.load_snapshot(
-        &mut &content[..],
-        &crate::SnapshotLoad {
-            compacted: false,
-            ids: None,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    b.load_snapshot(&mut &content[..], &crate::SnapshotLoad::default())
+        .unwrap();
     assert_eq!(
         b.attachments("notes", "n1").unwrap(),
         a.attachments("notes", "n1").unwrap()

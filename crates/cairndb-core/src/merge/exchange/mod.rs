@@ -13,8 +13,7 @@
 //!   entries a device lacks.
 //! - [`apply`]: applying entries, each in a savepoint of one SQLite transaction.
 //! - [`queue`]: the order entries are tried in, each once it holds what it needs.
-//! - [`set_aside`]: quarantine and take-back for sync's cut-offs and late transactions.
-//! - [`compact`]: removing the writes that stable writes replaced, for sync's compaction.
+//! - [`set_aside`]: quarantine and take-back for sync's cut-offs.
 //! - [`snapshot`]: a snapshot's content, made from the log and taken in by an empty database,
 //!   or by one that starts again from it.
 //! - [`to_compute`]: the records taken-in transactions leave to compute once, at the end.
@@ -22,7 +21,6 @@
 
 mod apply;
 mod checks;
-mod compact;
 mod entry;
 mod queue;
 #[cfg(test)]
@@ -32,9 +30,12 @@ mod snapshot;
 #[cfg(test)]
 mod stated_version_tests;
 mod to_compute;
+#[cfg(all(test, feature = "sync"))]
+mod unsent_tests;
 
+#[cfg(feature = "sync")]
+pub(crate) use apply::{Partly, TouchedRecords};
 pub(crate) use checks::check_change;
-pub use compact::CompactReport;
 #[cfg(test)]
 pub(crate) use entry::with_saw;
 pub(crate) use entry::{
@@ -42,6 +43,8 @@ pub(crate) use entry::{
     write_bound,
 };
 pub use set_aside::SetAsideReport;
+#[cfg(feature = "sync")]
+pub(crate) use set_aside::{MovedWrites, cap, raise};
 #[cfg(feature = "raw-entries")]
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotLoad, SnapshotReport};
 pub(crate) use to_compute::ToCompute;
@@ -122,7 +125,7 @@ pub struct ApplyReport {
     /// Entries not taken in yet, because this device lacks a transaction before them or one
     /// they saw. They are not stored; send them again later.
     pub held_back: usize,
-    /// Entries not taken in because the cut-offs or late frontiers sync gave exclude them
+    /// Entries not taken in because the cut-offs sync gave exclude them
     /// (`spec/storage.md` section 5.7). They are not stored; there is no use sending them
     /// again until those change.
     pub excluded: usize,

@@ -14,7 +14,21 @@ use rusqlite::params;
 use super::meta::{meta, set_meta, to_u64, write_number_to_i64};
 use super::{Database, SqlTransaction};
 use crate::error::{Error, ErrorKind, Result, err};
+use crate::merge::exchange::Partly;
 use crate::platform::DeviceId;
+
+/// `cairn_sent.stored` of a batch that was never sent, or that the relay said it did not take. A
+/// file made before this was kept has 0: the relay may have it.
+const NOT_STORED: i64 = 2;
+
+/// Refuses `changes` with more than one take.
+fn check_one_take(changes: &[SyncChange<'_>]) -> Result<()> {
+    let is_take = |change: &&SyncChange<'_>| matches!(change, SyncChange::TakeDeviceId { .. });
+    if changes.iter().filter(is_take).count() > 1 {
+        return err(ErrorKind::InvalidValue, "one id taken in one call");
+    }
+    Ok(())
+}
 
 /// A row of `cairn_meta` that sync keeps (`spec/storage.md` section 15.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +110,8 @@ pub struct SyncSent {
     pub sealed: Vec<u8>,
     /// How many transactions it holds.
     pub transactions: u64,
+    /// Whether the relay may have stored it ([`SyncChange::MayBeStored`]).
+    pub may_be_stored: bool,
 }
 
 /// A change to what sync keeps. Each [`Database::write_sync`] call makes its changes in one
@@ -124,7 +140,8 @@ pub enum SyncChange<'a> {
     Grant(&'a [u8]),
     /// Keeps a batch, replacing the row of the same device id and number.
     Batch(&'a SyncBatch),
-    /// Forgets the batches of a device id from a number on.
+    /// Forgets the batches of a device id from a number on, which the relay will never take. Of an
+    /// own id, what they held is unsent again, so the next take moves it.
     ForgetBatches {
         /// The device id.
         device: DeviceId,
@@ -142,6 +159,16 @@ pub enum SyncChange<'a> {
     },
     /// Keeps an own sealed batch until the relay stores it.
     Sent(&'a SyncSent),
+    /// Whether the relay may have stored this own batch: it does once it was sent, until the
+    /// relay says that it did not take it.
+    MayBeStored {
+        /// The device id.
+        device: DeviceId,
+        /// The batch number.
+        number: u64,
+        /// Whether it may.
+        may_be_stored: bool,
+    },
     /// The relay stored this own batch: its row goes.
     Stored {
         /// The device id.
@@ -164,7 +191,7 @@ pub enum SyncChange<'a> {
         report: &'a [u8],
     },
     /// Keeps these snapshot headers, by id, in place of all those kept before.
-    Snapshots(&'a [([u8; 16], Vec<u8>, bool)]),
+    Snapshots(&'a [([u8; 16], Vec<u8>)]),
     /// This device writes under `id` from now on (`spec/storage.md` section 15.1, "Taking a
     /// device id"), and the transactions it never sent move under it: for each own id of
     /// `from`, those above the write number given, in the log's order, numbered from 1. The
@@ -177,7 +204,8 @@ pub enum SyncChange<'a> {
         /// The new id.
         id: DeviceId,
         /// The own ids whose unsent transactions move, each with the last write number that
-        /// stays under it.
+        /// stays under it. Those that sync's rules set aside move too, unless they depend on
+        /// a transaction that stays set aside; those go to ids of their own.
         from: &'a [(DeviceId, u64)],
         /// This take's own random offset, in `1..2^39`, which the caller MUST draw from a
         /// secure random source for each take and never reuse (`spec/storage.md` section 15.1):
@@ -204,8 +232,8 @@ pub struct SyncRecord {
     pub sent: Vec<SyncSent>,
     /// The latest report of each device.
     pub reports: Vec<Vec<u8>>,
-    /// The snapshot headers, each with whether it has counted.
-    pub snapshots: Vec<(Vec<u8>, bool)>,
+    /// The snapshot headers.
+    pub snapshots: Vec<Vec<u8>>,
 }
 
 impl SyncRecord {
@@ -254,7 +282,11 @@ impl Database {
             Some((id, from, offset)) => self.prepare_take(id, from, offset)?,
             None => None,
         };
-        let taken = match self.write_sync_in(changes, plan.as_ref()) {
+        let written = match &plan {
+            Some(plan) => self.write_sync_with_take(changes, plan).map(Some),
+            None => self.write_sync_in(changes).map(|()| None),
+        };
+        let taken = match written {
             Ok(taken) => taken,
             Err(error) => {
                 if let Some(plan) = &plan
@@ -272,6 +304,9 @@ impl Database {
             self.device = taken.device;
             self.device_row = taken.dev;
             self.held = taken.held;
+            // What came back from the quarantine shows again.
+            let touched = std::mem::take(&mut self.live.pending);
+            self.notify_live(&touched);
         }
         Ok(())
     }
@@ -333,8 +368,8 @@ impl Database {
             });
         }
         let mut statement = self.conn.prepare(
-            "SELECT d.id, s.number, s.sealed, s.transactions FROM cairn_sent s
-             JOIN cairn_devices d ON d.dev = s.dev WHERE s.stored = 0 ORDER BY d.id, s.number",
+            "SELECT d.id, s.number, s.sealed, s.transactions, s.stored FROM cairn_sent s
+             JOIN cairn_devices d ON d.dev = s.dev WHERE s.stored <> 1 ORDER BY d.id, s.number",
         )?;
         let rows = statement.query_map([], |r| {
             Ok((
@@ -342,24 +377,24 @@ impl Database {
                 r.get::<_, i64>(1)?,
                 r.get::<_, Vec<u8>>(2)?,
                 r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
             ))
         })?;
         for row in rows {
-            let (device, number, sealed, transactions) = row?;
+            let (device, number, sealed, transactions, stored) = row?;
             record.sent.push(SyncSent {
                 device: fixed(device)?,
                 number: to_u64(number)?,
                 sealed,
                 transactions: to_u64(transactions)?,
+                may_be_stored: stored != NOT_STORED,
             });
         }
         let mut statement = self
             .conn
-            .prepare("SELECT header, counted FROM cairn_snapshots ORDER BY id")?;
+            .prepare("SELECT header FROM cairn_snapshots ORDER BY id")?;
         record.snapshots = statement
-            .query_map([], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)? != 0))
-            })?
+            .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(record)
     }
@@ -397,30 +432,86 @@ impl Database {
             .collect()
     }
 
-    /// What this device's reports tell the others of what the core holds (`spec/sync.md`
-    /// section 8.1): how many transactions it has quarantined, how many of them for
-    /// `schemaMismatch`, and the device ids whose transactions it refuses with `writeIdReused`.
+    /// The own ids no other copy uses, each with the last write of a batch this device sealed
+    /// under it (0 without one): the writes above it are in no batch, so no other device has
+    /// them. An id is left out while the file does not hold the last batch claimed under it, as
+    /// when the relay's are fetched again (`spec/sync.md` section 8.4): what was sealed is not
+    /// known then. Batches dropped ([`SyncChange::ForgetBatches`]) do not count as claimed.
     ///
     /// **Unstable**: for the sync host. It may change or go in any version, without notice.
     ///
     /// # Errors
     ///
     /// `storage` when SQLite fails.
-    pub fn quarantine_counts(&self) -> Result<(u64, u64, Vec<DeviceId>)> {
-        let (all, mismatch): (i64, i64) = self.conn.query_row(
-            "SELECT count(*), count(*) FILTER (WHERE reason = 'schemaMismatch') FROM cairn_quarantine",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+    pub fn sealed_own_ids(&self) -> Result<Vec<(DeviceId, u64)>> {
+        let rows = self
+            .conn
+            .prepare_cached(
+                "SELECT d.id, coalesce((SELECT b.last FROM cairn_batches b WHERE b.dev = d.dev
+                                        ORDER BY b.number DESC LIMIT 1), 0)
+                 FROM cairn_devices d
+                 WHERE d.own = 1 AND d.local = 0 AND d.capped = 0 AND d.pending = 0
+                   AND CASE d.dropped WHEN 0 THEN d.claimed ELSE d.dropped - 1 END
+                       <= coalesce((SELECT max(b.number) FROM cairn_batches b
+                                    WHERE b.dev = d.dev), 0)",
+            )?
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(id, last)| Ok((fixed(id)?, super::meta::to_u64(last)?)))
+            .collect()
+    }
+
+    /// Whether an earlier own id, whose batches this device sealed, holds transactions that are
+    /// in none: in the log, or set aside. No key seals under that id any more, so they need new
+    /// keys, which move them ([`SyncChange::TakeDeviceId`]). Not those of an id left for another
+    /// copy.
+    ///
+    /// **Unstable**: for the sync host. It may change or go in any version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when SQLite fails.
+    pub fn has_unsent_under_earlier_id(&self) -> Result<bool> {
+        for (id, sealed) in self.sealed_own_ids()? {
+            if id == self.device {
+                continue;
+            }
+            let (dev, held, claimed): (i64, i64, i64) = self
+                .conn
+                .prepare_cached("SELECT dev, held, claimed FROM cairn_devices WHERE id = ?1")?
+                .query_row([id.to_vec()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let sealed = write_number_to_i64(sealed)?;
+            // Those that stay set aside with what they depend on have an id under which nothing
+            // was sealed: new keys would not free them.
+            if held > sealed || claimed > 0 && self.has_unsent_set_aside(dev, sealed)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// What this device's reports tell the others of what the core holds (`spec/sync.md`
+    /// section 8.1): how many transactions it has quarantined, and the device ids whose transactions it refuses with `writeIdReused`.
+    ///
+    /// **Unstable**: for the sync host. It may change or go in any version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when SQLite fails.
+    pub fn quarantine_counts(&self) -> Result<(u64, Vec<DeviceId>)> {
+        let all: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM cairn_quarantine", [], |r| r.get(0))?;
         let refused = self
             .column_list("SELECT id FROM cairn_devices WHERE refused = 1 ORDER BY id")?
             .into_iter()
             .map(fixed)
             .collect::<Result<Vec<DeviceId>>>()?;
-        Ok((to_u64(all)?, to_u64(mismatch)?, refused))
+        Ok((to_u64(all)?, refused))
     }
 
-    /// For each device id with transactions quarantined for a cut-off, a late frontier or as
+    /// For each device id with transactions quarantined for a cut-off or as
     /// dependent (`spec/storage.md` section 5.7), the lowest write number among them: a
     /// transaction that saw it depends on one set aside. One that only waits for another is
     /// left out, as it goes in once that one comes.
@@ -433,7 +524,7 @@ impl Database {
     pub fn set_aside_from(&self) -> Result<BTreeMap<DeviceId, u64>> {
         let mut read = self.conn.prepare_cached(
             "SELECT d.id, min(q.first) FROM cairn_quarantine q JOIN cairn_devices d ON d.dev = q.dev
-             WHERE q.reason IN ('removed', 'late', 'dependent') GROUP BY q.dev",
+             WHERE q.reason IN ('removed', 'dependent') GROUP BY q.dev",
         )?;
         let mut rows = read.query([])?;
         let mut from = BTreeMap::new();
@@ -459,30 +550,31 @@ impl Database {
         }])
     }
 
-    /// The SQLite transaction of [`Database::write_sync`], with the take `plan` prepared.
-    fn write_sync_in(
-        &self,
-        changes: &[SyncChange<'_>],
-        plan: Option<&super::take_id::TakePlan>,
-    ) -> Result<Option<super::take_id::Taken>> {
+    /// The SQLite transaction of [`Database::write_sync`] without a take.
+    fn write_sync_in(&self, changes: &[SyncChange<'_>]) -> Result<()> {
+        check_one_take(changes)?;
         let tx = SqlTransaction::begin(&self.conn)?;
-        let mut taken = None;
-        let mut take_count = 0;
         for change in changes {
-            if let SyncChange::TakeDeviceId { .. } = change {
-                take_count += 1;
-                if take_count > 1 {
-                    return err(ErrorKind::InvalidValue, "one id taken in one call");
-                }
-                if let Some(plan) = plan {
-                    taken = Some(self.take_id_in(plan)?);
-                }
-            } else {
-                self.write_sync_change(change)?;
-            }
+            self.write_sync_change(change)?;
         }
-        tx.commit()?;
-        Ok(taken)
+        tx.commit()
+    }
+
+    /// The SQLite transaction of [`Database::write_sync`] with the take `plan` prepared: all of
+    /// the take is in it, what it takes back from the quarantine too.
+    fn write_sync_with_take(
+        &mut self,
+        changes: &[SyncChange<'_>],
+        plan: &super::take_id::TakePlan,
+    ) -> Result<super::take_id::Taken> {
+        check_one_take(changes)?;
+        self.in_received_transaction(Partly::Undone, |db, touched| {
+            let taken = db.take_id_in(plan, touched)?;
+            for change in changes {
+                db.write_sync_change(change)?;
+            }
+            Ok(taken)
+        })
     }
 
     pub(super) fn write_sync_change(&self, change: &SyncChange<'_>) -> Result<()> {
@@ -532,6 +624,7 @@ impl Database {
             | SyncChange::Proof { .. }
             | SyncChange::Sent(_)
             | SyncChange::Stored { .. }
+            | SyncChange::MayBeStored { .. }
             | SyncChange::ForgetSent { .. } => self.write_batch_change(change)?,
             SyncChange::Report {
                 fingerprint,
@@ -546,10 +639,10 @@ impl Database {
             SyncChange::TakeDeviceId { .. } => {}
             SyncChange::Snapshots(headers) => {
                 conn.execute("DELETE FROM cairn_snapshots", [])?;
-                for (id, header, counted) in *headers {
+                for (id, header) in *headers {
                     conn.execute(
-                        "INSERT OR REPLACE INTO cairn_snapshots (id, header, counted) VALUES (?1, ?2, ?3)",
-                        params![id.as_slice(), header, i64::from(*counted)],
+                        "INSERT OR REPLACE INTO cairn_snapshots (id, header) VALUES (?1, ?2)",
+                        params![id.as_slice(), header],
                     )?;
                 }
             }
@@ -584,6 +677,13 @@ impl Database {
                     "DELETE FROM cairn_batches WHERE dev = ?1 AND number >= ?2",
                     params![dev, write_number_to_i64(*from)?],
                 )?;
+                // The claims stand in the record outside the file, so they stay counted.
+                conn.execute(
+                    "UPDATE cairn_devices SET dropped =
+                       CASE dropped WHEN 0 THEN ?2 ELSE min(dropped, ?2) END
+                     WHERE dev = ?1 AND own = 1",
+                    params![dev, write_number_to_i64(*from)?],
+                )?;
             }
             SyncChange::Proof {
                 device,
@@ -600,12 +700,28 @@ impl Database {
                 let dev = self.dev_of(&sent.device)?;
                 conn.execute(
                     "INSERT OR REPLACE INTO cairn_sent (dev, number, sealed, transactions, stored)
-                     VALUES (?1, ?2, ?3, ?4, 0)",
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![
                         dev,
                         write_number_to_i64(sent.number)?,
                         sent.sealed,
-                        write_number_to_i64(sent.transactions)?
+                        write_number_to_i64(sent.transactions)?,
+                        if sent.may_be_stored { 0 } else { NOT_STORED }
+                    ],
+                )?;
+            }
+            SyncChange::MayBeStored {
+                device,
+                number,
+                may_be_stored,
+            } => {
+                let dev = self.dev_of(device)?;
+                conn.execute(
+                    "UPDATE cairn_sent SET stored = ?3 WHERE dev = ?1 AND number = ?2",
+                    params![
+                        dev,
+                        write_number_to_i64(*number)?,
+                        if *may_be_stored { 0 } else { NOT_STORED }
                     ],
                 )?;
             }
@@ -703,6 +819,7 @@ mod tests {
             number: 1,
             sealed: vec![9, 9],
             transactions: 2,
+            may_be_stored: true,
         };
         db.write_sync(&[
             SyncChange::Meta(SyncMeta::SyncId, Some(&[3; 16])),
@@ -732,7 +849,7 @@ mod tests {
                 fingerprint: [4; 32],
                 report: b"new",
             },
-            SyncChange::Snapshots(&[([1; 16], b"header".to_vec(), true)]),
+            SyncChange::Snapshots(&[([1; 16], b"header".to_vec())]),
         ])
         .unwrap();
         let record = db.read_sync().unwrap();
@@ -742,7 +859,7 @@ mod tests {
         assert_eq!(record.batches, [batch]);
         assert_eq!(record.sent, [sent]);
         assert_eq!(record.reports, [b"new".to_vec()]);
-        assert_eq!(record.snapshots, [(b"header".to_vec(), true)]);
+        assert_eq!(record.snapshots, [b"header".to_vec()]);
         // The other device's id is not this device's.
         assert_eq!(db.own_device_ids().unwrap(), [own]);
 
@@ -864,6 +981,82 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::InvalidValue);
         assert_eq!(db.device_id(), new);
+    }
+
+    /// The relay refused the second batch of an id for good after the device took another: what
+    /// was in it is unsent again, so the next take moves it.
+    #[test]
+    fn what_a_dropped_batch_held_moves_from_an_earlier_id() {
+        let mut db = open();
+        let first = db.device_id();
+        for number in 1..=2 {
+            insert(&mut db, &[["a", "b"][usize::try_from(number).unwrap() - 1]]);
+            let batch = SyncBatch {
+                device: first,
+                number,
+                first: number,
+                last: number,
+                previous: [0; 32],
+                hash: [1; 32],
+                quarantined: false,
+            };
+            let batch = [SyncChange::Batch(&batch)];
+            assert!(db.claim_batch(first, number, &batch).unwrap());
+        }
+        let take = |db: &mut Database, new: u8| {
+            let from = db.sealed_own_ids().unwrap();
+            db.write_sync(&[SyncChange::TakeDeviceId {
+                id: [new; 16],
+                from: &from,
+                offset: 7,
+            }])
+            .unwrap();
+            db.version_vector().unwrap()
+        };
+        assert_eq!(take(&mut db, 0xaa).get(&first), Some(&2));
+        db.write_sync(&[SyncChange::ForgetBatches {
+            device: first,
+            from: 2,
+        }])
+        .unwrap();
+        assert!(db.sealed_own_ids().unwrap().contains(&(first, 1)));
+        let vector = take(&mut db, 0xbb);
+        assert_eq!((vector[&first], vector[&[0xbb; 16]]), (1, 1));
+        // Every batch of an id dropped: all of it is unsent.
+        db.write_sync(&[SyncChange::ForgetBatches {
+            device: first,
+            from: 1,
+        }])
+        .unwrap();
+        assert!(db.sealed_own_ids().unwrap().contains(&(first, 0)));
+        db.check_derived_tables().unwrap();
+    }
+
+    /// The file does not hold the last batch claimed under an earlier id, as when the relay's
+    /// are fetched again: what was sealed there is not known, so nothing of it moves.
+    #[test]
+    fn an_id_whose_last_claimed_batch_is_missing_is_left_out() {
+        let mut db = open();
+        let first = db.device_id();
+        insert(&mut db, &["a"]);
+        let mut batch = SyncBatch {
+            device: first,
+            number: 1,
+            first: 1,
+            last: 1,
+            previous: [0; 32],
+            hash: [1; 32],
+            quarantined: false,
+        };
+        let change = [SyncChange::Batch(&batch)];
+        assert!(db.claim_batch(first, 1, &change).unwrap());
+        assert_eq!(db.sealed_own_ids().unwrap(), [(first, 1)]);
+        insert(&mut db, &["b"]);
+        assert!(db.claim_batch(first, 2, &[]).unwrap());
+        assert_eq!(db.sealed_own_ids().unwrap(), []);
+        (batch.number, batch.first, batch.last) = (2, 2, 2);
+        db.write_sync(&[SyncChange::Batch(&batch)]).unwrap();
+        assert_eq!(db.sealed_own_ids().unwrap(), [(first, 2)]);
     }
 
     #[test]

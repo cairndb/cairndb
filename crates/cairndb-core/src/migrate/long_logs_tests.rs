@@ -272,7 +272,7 @@ fn updates_beside_open_deletes_merge_few_states_whole() {
     }
 }
 
-/// This device's transactions made again on top of a snapshot keep their low numbers, so the
+/// An earlier version left transactions made again on top of a snapshot their low numbers, so the
 /// order of the numbers can put a write before those it saw. The shapes are the same, and few
 /// states are merged whole for them.
 #[test]

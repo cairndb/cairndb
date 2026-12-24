@@ -1,0 +1,119 @@
+{
+  "id": "offline-002",
+  "description": "B is offline for three months. A record it deleted long ago and A edited since stays, with a delete conflict; one B edited long ago and A deleted since stays too.",
+  "spec": [
+    "merge-rules.md#8-deleted-on-one-device-edited-on-another"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "device": "A",
+      "time": 1100,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r2",
+        "name": "Coffee"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2000,
+      "op": "delete",
+      "collection": "items",
+      "key": "r1"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "items",
+      "key": "r2",
+      "values": {
+        "name": "Black coffee"
+      }
+    },
+    {
+      "device": "A",
+      "time": 8000000000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Green tea"
+      }
+    },
+    {
+      "device": "A",
+      "time": 8000000100,
+      "op": "delete",
+      "collection": "items",
+      "key": "r2"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Green tea"
+        },
+        "deleteConflict": {
+          "device": "B",
+          "time": 2000
+        }
+      },
+      "r2": {
+        "values": {
+          "id": "r2",
+          "name": "Black coffee"
+        },
+        "deleteConflict": {
+          "device": "A",
+          "time": 8000000100
+        }
+      }
+    }
+  }
+}

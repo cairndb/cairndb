@@ -7,12 +7,13 @@ use serde_json::Value;
 #[cfg(target_family = "wasm")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
-use super::{RemovedWork, SyncState};
+use super::{RelayFaults, RemovedWork, SyncState};
 use crate::cbor::Item;
 use crate::error::Error;
 use crate::protocol::change::{AskedChange, ChangeKind};
 use crate::protocol::codes::ErrorCode;
-use crate::protocol::events::{FrontierBatch, NewKeysReason, SealingHeld};
+use crate::protocol::events::{NewKeysReason, SealingHeld};
+use crate::protocol::status::Notice;
 
 const VECTOR: &str = include_str!("../../../../../spec/vectors/sync/syncstate-001.json");
 
@@ -69,6 +70,15 @@ fn change(value: &Value) -> AskedChange {
         target: vector(&value["target"]),
         arrived: value["arrived"].as_u64().unwrap(),
         waited: vector(&value["waited"]),
+        leaves_out: value["leavesOut"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(device, n)| (hex(device).try_into().unwrap(), n.as_u64().unwrap()))
+            .collect(),
+        undoes: list(value.get("undoes"), |v| {
+            (fixed(&v["device"]), fixed(&v["by"]))
+        }),
     }
 }
 
@@ -80,7 +90,7 @@ fn state_of(case: &Value) -> SyncState {
         "batchConflict" => NewKeysReason::BatchConflict,
         "equivocation" => NewKeysReason::Equivocation,
         "keysRefused" => NewKeysReason::KeysRefused,
-        "late" => NewKeysReason::Late,
+        "idNotOwned" => NewKeysReason::IdNotOwned,
         other => panic!("reason {other}"),
     };
     let code = |name: &str| {
@@ -124,19 +134,32 @@ fn state_of(case: &Value) -> SyncState {
             })
             .collect()
         }),
+        gave_up_at: list(part("gaveUpAt"), |at| at.as_u64().unwrap()),
         recovering: part("recovering").is_some_and(|v| v.as_bool().unwrap()),
-        compacted: part("compacted").map_or_else(BTreeMap::new, |map| {
-            map.as_object()
-                .unwrap()
-                .iter()
-                .map(|(id, batch)| {
-                    let batch = FrontierBatch {
-                        number: batch[0].as_u64().unwrap(),
-                        last_write: batch[1].as_u64().unwrap(),
-                    };
-                    (hex(id).try_into().unwrap(), batch)
-                })
-                .collect()
+        notices: list(part("notices"), |notice| {
+            let device = fixed(&notice["device"]);
+            match notice["kind"].as_str().unwrap() {
+                "batchesLeftOut" => Notice::BatchesLeftOut {
+                    device,
+                    batches: notice["batches"].as_u64().unwrap(),
+                },
+                "removalUndone" => Notice::RemovalUndone {
+                    device,
+                    by: fixed(&notice["by"]),
+                },
+                other => panic!("notice {other}"),
+            }
+        }),
+        relay_faults: part("relayFaults").map_or_else(BTreeMap::new, |map| {
+            let ids = map.as_object().unwrap().iter();
+            ids.map(|(id, faults)| {
+                let faults = RelayFaults {
+                    number: faults[0].as_u64().unwrap(),
+                    times: faults[1].as_u64().unwrap(),
+                };
+                (hex(id).try_into().unwrap(), faults)
+            })
+            .collect()
         }),
     }
 }
@@ -157,7 +180,7 @@ fn the_vector_is_written_and_read_byte_for_byte() {
 #[test]
 fn every_part_goes_round_and_back() {
     let vector: Value = serde_json::from_str(VECTOR).unwrap();
-    let full = state_of(&vector["cases"][2]["state"]);
+    let full = state_of(&vector["cases"][3]["state"]);
     // Each part alone, and with the others: none hides another.
     let parts: Vec<SyncState> = vec![
         SyncState {
@@ -195,7 +218,7 @@ fn every_part_goes_round_and_back() {
         NewKeysReason::BatchConflict,
         NewKeysReason::Equivocation,
         NewKeysReason::KeysRefused,
-        NewKeysReason::Late,
+        NewKeysReason::IdNotOwned,
     ] {
         let state = SyncState {
             new_keys_needed: Some(reason),
@@ -219,25 +242,88 @@ fn map(pairs: Vec<(u64, Item)>) -> Vec<u8> {
 /// A change asked for has a known kind, its devices in order, and only the lists its kind has.
 #[test]
 fn a_change_in_another_form_is_refused() {
-    let asked = |kind, devices: &[u8], known: &[u8]| {
-        let list =
-            |ids: &[u8]| Item::Array(ids.iter().map(|&b| Item::Bytes(vec![b; 32])).collect());
+    let bytes32 = |b: u8| Item::Bytes(vec![b; 32]);
+    let list = |ids: &[u8]| Item::Array(ids.iter().map(|&b| bytes32(b)).collect());
+    let asked = |kind, removes: &[u8], known: &[u8], left_out: &[u8], undoes: &[[u8; 2]]| {
+        let removes = removes.iter().map(|&b| (bytes32(b), Item::Bool(false)));
+        let left_out = left_out.iter().map(|&b| (bytes32(b), Item::Unsigned(1)));
         Item::Array(vec![
             Item::Unsigned(kind),
             Item::Bool(false),
-            list(devices),
+            Item::Map(removes.collect()),
+            list(&[]),
             list(known),
+            Item::Map(Vec::new()),
+            Item::Unsigned(0),
+            Item::Map(Vec::new()),
+            Item::Map(left_out.collect()),
+            Item::Array(undoes.iter().map(|pair| list(pair)).collect()),
         ])
     };
     for (change, why) in [
-        (asked(4, &[], &[]), "an unknown kind of change"),
-        (asked(1, &[], &[]), "a removal of no device"),
-        (asked(2, &[1], &[]), "a leave that names a device"),
-        (asked(1, &[2, 1], &[]), "devices out of order"),
-        (asked(3, &[1], &[]), "a reset with no known device"),
+        (asked(1, &[1], &[], &[1], &[]), "a removal"),
+        (asked(2, &[], &[], &[], &[]), "a leave"),
+        (asked(3, &[1], &[1, 2], &[1], &[[1, 2], [2, 1]]), "a reset"),
+    ] {
+        let bytes = map(vec![(9, change)]);
+        let state = SyncState::decode(&bytes).expect(why);
+        assert_eq!(state.encode(), bytes, "{why}");
+    }
+    for (change, why) in [
+        (asked(4, &[], &[], &[], &[]), "an unknown kind of change"),
+        (asked(1, &[], &[], &[], &[]), "a removal of no device"),
+        (asked(2, &[1], &[], &[], &[]), "a leave that names a device"),
+        (asked(2, &[], &[], &[1], &[]), "a leave that leaves out"),
+        (asked(3, &[], &[2, 1], &[], &[]), "devices out of order"),
+        (asked(3, &[1], &[], &[], &[]), "a reset, no known device"),
+        (asked(1, &[1], &[], &[], &[[1, 2]]), "a removal that undoes"),
+        (
+            asked(3, &[], &[1], &[], &[[2, 1], [1, 2]]),
+            "undone removals out of order",
+        ),
     ] {
         let bytes = map(vec![(9, change)]);
         assert_eq!(SyncState::decode(&bytes), Err(Error::Malformed), "{why}");
+    }
+}
+
+/// A state a build before the first release wrote: a part and a reason nothing uses any more.
+#[test]
+fn parts_no_longer_used_are_read() {
+    let old = map(vec![
+        (1, Item::Bool(true)),
+        (10, Item::Unsigned(5)),
+        (14, Item::Map(vec![(Item::Bytes(vec![1; 16]), Item::Null)])),
+    ]);
+    let state = SyncState::decode(&old).unwrap();
+    assert!(state.created);
+    assert_eq!(state.new_keys_needed, Some(NewKeysReason::IdNotOwned));
+    assert_eq!(SyncState::decode(&state.encode()), Ok(state));
+}
+
+/// A change asked for as builds before the first release wrote it, without the last two parts:
+/// they are read as empty.
+#[test]
+fn a_change_without_what_it_leaves_out_is_read() {
+    let vector: Value = serde_json::from_str(VECTOR).unwrap();
+    for case in 3..=6 {
+        let state = state_of(&vector["cases"][case]["state"]);
+        let asked = &state.change.expect("a change");
+        let Item::Array(mut parts) = asked.item() else {
+            panic!("a change is a list");
+        };
+        parts.truncate(8);
+        let old = map(vec![(9, Item::Array(parts.clone()))]);
+        let read = SyncState::decode(&old).unwrap().change.unwrap();
+        let expected = AskedChange {
+            leaves_out: BTreeMap::new(),
+            undoes: Vec::new(),
+            ..asked.clone()
+        };
+        assert_eq!(read, expected);
+        parts.push(Item::Map(Vec::new()));
+        let bytes = map(vec![(9, Item::Array(parts))]);
+        assert_eq!(SyncState::decode(&bytes), Err(Error::Malformed), "nine");
     }
 }
 
@@ -247,7 +333,7 @@ fn other_encodings_are_refused() {
     for (bytes, why) in [
         (Item::Array(Vec::new()).encode(), "not a map"),
         (
-            map(vec![(19, Item::Null)]),
+            map(vec![(22, Item::Null)]),
             "a key this version does not know",
         ),
         (
@@ -263,12 +349,23 @@ fn other_encodings_are_refused() {
             "recovering written as false",
         ),
         (
-            map(vec![(6, Item::Array(Vec::new()))]),
-            "an empty list written",
+            map(vec![(19, Item::Array(Vec::new()))]),
+            "no notice written",
         ),
         (
-            map(vec![(14, Item::Map(Vec::new()))]),
-            "an empty frontier written",
+            map(vec![(
+                19,
+                Item::Array(vec![Item::Array(vec![
+                    Item::Unsigned(3),
+                    bytes32.clone(),
+                    Item::Unsigned(1),
+                ])]),
+            )]),
+            "an unknown kind of notice",
+        ),
+        (
+            map(vec![(6, Item::Array(Vec::new()))]),
+            "an empty list written",
         ),
         (
             map(vec![(17, Item::Map(Vec::new()))]),

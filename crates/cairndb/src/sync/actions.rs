@@ -13,8 +13,7 @@ use cairndb_sync::Compression;
 use cairndb_sync::batch::OwnChain;
 use cairndb_sync::device_list::{DeviceId, Entry as ListEntry, Hash, SyncId};
 use cairndb_sync::protocol::{
-    Action, AskedChange, ContentKey, Event, Failed, KeptHeader, NewKeysReason, NotLoaded,
-    QuarantineReason, SyncState,
+    Action, AskedChange, ContentKey, Event, Failed, NewKeysReason, NotLoaded, Notice, SyncState,
 };
 use cairndb_sync::report::ReportHeader;
 use cairndb_sync::snapshot::{
@@ -40,6 +39,7 @@ pub(super) struct Kept {
     forgotten: Vec<Hash>,
     outbox: Option<Outbox>,
     change: Option<NowAsked>,
+    notices: Option<Vec<Notice>>,
 }
 
 /// The change of devices asked for from now on; none once it is made or given up.
@@ -65,6 +65,7 @@ impl Kept {
                 ..
             } => self.outbox = Some((entries, grants, paired_adds)),
             Action::Change { change, .. } => self.change = Some(NowAsked(change)),
+            Action::KeepNotices { notices, .. } => self.notices = Some(notices),
             other => return Some(other),
         }
         None
@@ -75,7 +76,8 @@ impl Kept {
     pub(super) fn put_in(&mut self, state: &mut SyncState) -> bool {
         let outbox = self.outbox.take();
         let change = self.change.take();
-        let any = outbox.is_some() || change.is_some();
+        let notices = self.notices.take();
+        let any = outbox.is_some() || change.is_some() || notices.is_some();
         if let Some((entries, grants, paired_adds)) = outbox {
             state.outbox_entries = entries;
             state.outbox_grants = grants;
@@ -83,6 +85,9 @@ impl Kept {
         }
         if let Some(NowAsked(change)) = change {
             state.change = change;
+        }
+        if let Some(notices) = notices {
+            state.notices = notices;
         }
         any
     }
@@ -228,13 +233,9 @@ impl SyncHost {
                 sync_id,
                 transactions,
             } => events.extend(self.apply(db, sync_id, transactions)?),
-            Action::Quarantine {
-                transactions,
-                reason,
-                ..
-            } => {
+            Action::Quarantine { transactions, .. } => {
                 let entries: Vec<Entry> = transactions.into_iter().map(Entry::from_bytes).collect();
-                db.quarantine_received(&entries, reason == QuarantineReason::Late)?;
+                db.quarantine_received(&entries)?;
                 events.push(self.core_state(db)?);
             }
             Action::Cutoff {
@@ -246,24 +247,6 @@ impl SyncHost {
                 // after this call's actions (`SyncHost::after`).
                 db.cutoff(device_id, last_write)?;
                 events.push(self.core_state(db)?);
-            }
-            Action::Late {
-                sync_id, frontiers, ..
-            } => {
-                let report = db.late(&frontiers)?;
-                if report.own {
-                    events.push(Event::OwnTransactionLate { sync_id });
-                }
-                events.push(self.core_state(db)?);
-            }
-            Action::CompactTo { frontier, .. } => {
-                let limit: BTreeMap<DeviceId, u64> = frontier
-                    .iter()
-                    .map(|(id, batch)| (*id, batch.last_write))
-                    .collect();
-                self.state.compacted = frontier;
-                keep_state(db, &self.state)?;
-                db.compact_to(&limit)?;
             }
             Action::Snapshots { headers, .. } => keep_headers(db, headers)?,
             Action::MakeSnapshot {
@@ -280,14 +263,11 @@ impl SyncHost {
                 content,
                 keys,
                 ids,
-                compacted,
                 restart,
             } => {
                 let mut load = SnapshotLoad::default();
-                load.compacted = compacted;
                 load.ids = Some(ids);
                 load.restart = restart;
-                load.offset = super::host::take_offset()?;
                 let pending = Pending::Load {
                     snapshot_id,
                     address,
@@ -341,8 +321,20 @@ impl SyncHost {
                 chain,
                 object,
                 transactions,
+                sent,
                 ..
-            } => self.record_own(db, chain, object, transactions)?,
+            } => self.record_own(db, chain, (object, sent), transactions)?,
+            Action::OwnBatchesSent { batches, sent, .. } => {
+                let changes: Vec<_> = batches
+                    .into_iter()
+                    .map(|(device, number)| SyncChange::MayBeStored {
+                        device,
+                        number,
+                        may_be_stored: sent,
+                    })
+                    .collect();
+                db.write_sync(&changes)?;
+            }
             Action::Acknowledged {
                 device_id, number, ..
             } => db.write_sync(&[SyncChange::Stored {
@@ -435,6 +427,19 @@ impl SyncHost {
                 self.state.removed_work.insert(device_id, work);
                 keep_state(db, &self.state)?;
             }
+            Action::RelayFaults {
+                device_id, faults, ..
+            } => {
+                match faults {
+                    Some(faults) => self.state.relay_faults.insert(device_id, faults),
+                    None => self.state.relay_faults.remove(&device_id),
+                };
+                keep_state(db, &self.state)?;
+            }
+            Action::GaveUpAt { times, .. } => {
+                self.state.gave_up_at = times;
+                keep_state(db, &self.state)?;
+            }
             Action::SealingHeld { held, .. } => {
                 self.state.sealing_held = held;
                 keep_state(db, &self.state)?;
@@ -473,7 +478,7 @@ impl SyncHost {
         &mut self,
         db: &mut Database,
         chain: OwnChain,
-        object: Vec<u8>,
+        (object, sent): (Vec<u8>, bool),
         transactions: usize,
     ) -> Result<()> {
         let before = self
@@ -504,6 +509,7 @@ impl SyncHost {
                     number: chain.number,
                     sealed: object,
                     transactions: transactions as u64,
+                    may_be_stored: sent,
                 }),
             ],
         )?;
@@ -684,10 +690,10 @@ impl SyncHost {
 
     /// Takes a snapshot's content in as the database's starting log (8.4, "Using one"): its
     /// size and address checked, opened with the first key that opens it, and given to the core
-    /// with the ids and the compaction setting the machine gave, exactly. A database that holds
+    /// with the ids the machine gave, exactly. A database that holds
     /// anything (writes made here while it joins, batches taken in before) starts again on top
-    /// of the content, as when the machine asks for that. After such a restart, the own writes
-    /// not sealed are handed to the machine again: they were made again on top of the content.
+    /// of the content, as when the machine asks for that. Its own writes stay as they are, so
+    /// what the machine was handed of them stays handed.
     #[allow(clippy::too_many_arguments)]
     fn load_snapshot(
         &mut self,
@@ -729,17 +735,11 @@ impl SyncHost {
         match loaded {
             Ok(_) => {
                 self.state = state;
-                if load.restart {
-                    let core = db.device_id();
-                    let sealed = self.chains.get(&core).map_or(0, |chain| chain.last_write);
-                    self.handed.insert(core, sealed);
-                }
                 Ok(Event::SnapshotLoaded {
                     sync_id,
                     snapshot_id,
                     frontier,
                     version_vector: db.version_vector()?,
-                    restarted: load.restart,
                 })
             }
             // The core cannot tell a stream that does not decompress from storage that fails.
@@ -791,26 +791,26 @@ impl SyncHost {
     /// The machine's [`Event::CoreState`] from what the core holds now.
     pub(super) fn core_state(&self, db: &Database) -> Result<Event<'static>> {
         let sync_id = self.sync_id.ok_or_else(|| storage("no database syncs"))?;
-        let (quarantined, schema_mismatch, refused) = db.quarantine_counts()?;
+        let (quarantined, refused) = db.quarantine_counts()?;
         Ok(Event::CoreState {
             sync_id,
             version_vector: db.version_vector()?,
             schema: u64::from(db.schema_version()),
             quarantined,
-            schema_mismatch,
             refused,
             set_aside: db.set_aside_from()?,
+            copied: db.left_device_ids()?,
         })
     }
 }
 
 /// Keeps the snapshot headers sync gave, in place of those kept before.
-fn keep_headers(db: &mut Database, headers: Vec<KeptHeader>) -> Result<()> {
+fn keep_headers(db: &mut Database, headers: Vec<Vec<u8>>) -> Result<()> {
     let mut rows = Vec::new();
     for kept in headers {
-        let header = SnapshotHeader::decode(&kept.header)
+        let header = SnapshotHeader::decode(&kept)
             .map_err(|_| storage("a snapshot header sync kept does not read"))?;
-        rows.push((header.body().snapshot_id, kept.header, kept.counted));
+        rows.push((header.body().snapshot_id, kept));
     }
     db.write_sync(&[SyncChange::Snapshots(&rows)])
 }

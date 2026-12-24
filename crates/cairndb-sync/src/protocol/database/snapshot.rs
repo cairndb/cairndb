@@ -1,12 +1,11 @@
 //! Snapshots in the protocol (`spec/sync.md` sections 8.2 to 8.4): the relay's current snapshot
-//! fetched and checked, which snapshots count and the late transactions they make, making and
-//! putting a snapshot (when enough became stable, when the relay needs one, when a device's
-//! compacted frontier is no longer covered), joining from one after `snapshotRequired`, and
-//! what is stable, the batches held for its rules and the compaction gate (in `stability`).
+//! fetched and checked, which snapshots count, making and putting a snapshot (when enough became
+//! stable, when the relay needs one), joining or starting again from one after
+//! `snapshotRequired`, and what is stable and the batches held for its rules (in `stability`).
 //!
-//! The content of a snapshot and compaction itself are the core's: the machine asks for them
-//! with [`Action::MakeSnapshot`], [`Action::LoadSnapshot`] and [`Action::CompactTo`], and tells
-//! the core which snapshots make transactions late with [`Action::Late`].
+//! The content of a snapshot is the core's: the machine asks for it with
+//! [`Action::MakeSnapshot`] and [`Action::LoadSnapshot`]. No snapshot changes how a transaction
+//! merges: a device judges each by its own `saw` and clock reading (8.4).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,13 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use cairndb_crypto::RandomSource;
 
 use super::{DatabaseSync, Requested};
-use crate::batch::{Gatherer, HeldBatches, Link, OwnChain};
+use crate::batch::{HeldBatches, Link, OwnChain};
 use crate::device_list::{DeviceId, Entry, Fingerprint, Hash, Kind};
 use crate::error::Error;
 use crate::protocol::codes::{ErrorCode, Handling};
-use crate::protocol::events::{
-    Action, ContentKey, FrontierBatch, KeptHeader, NewKeysReason, NotLoaded,
-};
+use crate::protocol::events::{Action, ContentKey, NotLoaded};
 use crate::protocol::message::{Body, DatabaseHeads, Value};
 use crate::protocol::status::Notice;
 use crate::report::Stability;
@@ -29,14 +26,13 @@ use crate::snapshot::{
     choose_frontier, counts, frontier_held, frontier_writes, snapshot_key,
 };
 
-/// The most snapshot headers a database keeps: the current one, those that still count, and
-/// those a compacted device keeps its late transactions quarantined for. Beyond, the oldest
-/// that neither counts nor covers the compacted frontier is forgotten, then the oldest but the
-/// current one. Fixed, not an option: it bounds memory and the headers kept with the caller,
+/// The most snapshot headers a database keeps: the current one, the one this device started
+/// from and those that still count. Beyond, the oldest that does not count is forgotten, then
+/// one another covers. Fixed, not an option: it bounds memory and the headers kept with the caller,
 /// and a newer snapshot covers at least what an older one did.
 const MAX_KNOWN: usize = 16;
 
-/// A snapshot's frontier as last write numbers, for the late rule.
+/// A frontier as last write numbers.
 type Writes = BTreeMap<DeviceId, u64>;
 
 /// What a database holds of snapshots.
@@ -54,8 +50,6 @@ pub(super) struct Snapshots {
     unread: Option<Vec<u8>>,
     /// `fetchSnapshot` is due.
     fetch_due: bool,
-    /// The frontiers last given with [`Action::Late`].
-    late: Vec<Writes>,
     /// The snapshot this device started from (8.4, "Using one").
     started: Option<Started>,
     /// A snapshot's content asked for with [`Action::MakeSnapshot`].
@@ -69,8 +63,8 @@ pub(super) struct Snapshots {
     /// Whether this device, joining, takes the snapshot by its own choice.
     choice: Choice,
     /// A snapshot's content asked for with [`Action::LoadSnapshot`].
-    /// With its header's key, and whether it starts this device again.
-    loading: Option<(SnapshotId, Hash, bool)>,
+    /// With its header's key.
+    loading: Option<(SnapshotId, Hash)>,
     /// The relay has no current snapshot and has deleted batches: a current device must make
     /// one (8.4, "When").
     null_required: bool,
@@ -81,9 +75,6 @@ pub(super) struct Snapshots {
     required_waits: u64,
     /// Until when it waits for them, at the longest; 0 while its header is not here.
     required_until: u64,
-    /// The headers (by body hash) that have counted on this device, kept with the caller: only
-    /// they keep late transactions quarantined for a compacted frontier (8.3).
-    counted: BTreeSet<Hash>,
     /// Snapshots already reported for a hash that differs.
     forks_noticed: BTreeSet<Hash>,
     /// Snapshots this device does not take: their content was refused, or this device is not
@@ -100,7 +91,7 @@ pub(super) struct Snapshots {
     /// The relay answered the last `fetchBatches` with `snapshotRequired`.
     behind: bool,
     /// Another device waits for a snapshot, and none can be made here: the core set aside writes
-    /// of an own batch that every frontier must reach, or the content is too large.
+    /// of a batch the relay deleted, or the content is too large.
     cannot_make: bool,
     /// The frontier the relay refused as below what it deleted: it is not offered again.
     pub(super) too_low: Frontier,
@@ -108,8 +99,6 @@ pub(super) struct Snapshots {
     signed_again: bool,
     /// The epoch of a snapshot this device wants and holds no key for.
     pub(super) no_key: Option<u32>,
-    /// The frontier the core compacted to (8.3).
-    pub(super) compacted: BTreeMap<DeviceId, FrontierBatch>,
     /// Transactions and sealed bytes of the batches held, taken in or sealed in this run, for
     /// "When" (8.4); a batch held from before counts its writes.
     sizes: BTreeMap<(DeviceId, u64), (u64, u64)>,
@@ -123,12 +112,10 @@ pub(super) struct Snapshots {
     too_large: BTreeMap<DeviceId, u64>,
     /// When this device's turn to make a snapshot comes ([`TURN`]); 0 while it waits for none.
     turn_at: u64,
-    /// Whether making, the compaction gate and the duties are to be looked at again.
+    /// Whether making and the duties are to be looked at again.
     pub(super) check_due: bool,
     /// Not before this time are batches fetched again (`snapshotRequired` with no snapshot).
     batches_after: u64,
-    /// What the core holds quarantined for `schemaMismatch` (8.3).
-    pub(super) schema_mismatch: u64,
     /// What [`Action::Stable`] last said.
     told_stable: Option<(Writes, bool)>,
 }
@@ -205,13 +192,13 @@ enum Required {
 impl DatabaseSync {
     /// The relay's current snapshot, unless its signer was removed: the relay then has none
     /// (8.4, "Upload").
-    fn current_header(&self) -> Option<&SnapshotHeader> {
+    pub(super) fn current_header(&self) -> Option<&SnapshotHeader> {
         self.relay_current()
             .filter(|header| self.list.state().is_current(&header.body().signer))
     }
 
     /// The header the relay last served as current.
-    fn relay_current(&self) -> Option<&SnapshotHeader> {
+    pub(super) fn relay_current(&self) -> Option<&SnapshotHeader> {
         self.snapshots.current_key.and_then(|key| self.header(&key))
     }
 
@@ -232,155 +219,53 @@ impl DatabaseSync {
             .all(|head| self.list.entry(head).is_some())
     }
 
-    /// The snapshots that count on this device, with their frontiers as last write numbers.
-    fn counting(&self) -> Vec<(&SnapshotHeader, Writes)> {
+    /// The snapshots that count on this device.
+    fn counting(&self) -> impl Iterator<Item = &SnapshotHeader> {
         let holding = self.holding();
         let state = self.list.state();
-        self.snapshots
-            .known
-            .iter()
+        let known = self.snapshots.known.iter();
+        known
             .filter(|header| self.heads_held(header))
-            .filter(|header| {
-                counts(
-                    &header.body().signer,
-                    &header.body().frontier,
-                    state,
-                    &holding,
-                )
+            .filter(move |header| {
+                let body = header.body();
+                counts(&body.signer, &body.frontier, state, &holding)
             })
-            .filter_map(|header| {
-                Some((header, frontier_writes(&header.body().frontier, &holding)?))
-            })
-            .collect()
     }
 
-    /// Whether a snapshot that counts covers the compacted frontier (8.3).
-    fn compacted_covered(&self, counting: &[(&SnapshotHeader, Writes)]) -> bool {
-        self.snapshots.compacted.is_empty()
-            || counting
-                .iter()
-                .any(|(header, _)| covers(&header.body().frontier, &self.snapshots.compacted))
-    }
-
-    /// The frontiers of the late rule: those of the snapshots that count and that no other of
-    /// them covers; and, while no snapshot that counts covers the compacted frontier, those of
-    /// the snapshots that covered it, so that the late transactions stay quarantined (8.3).
-    fn late_frontiers(&self) -> Vec<Writes> {
-        let counting = self.counting();
-        let within = |low: &Writes, high: &Writes| {
-            low.iter()
-                .all(|(id, last)| high.get(id).is_some_and(|at| at >= last))
-        };
-        // One that another covers says nothing more: what is above the other saw both, and what
-        // is within the other was not late for the device that made it.
-        let covered = |writes: &Writes| {
-            let mut others = counting.iter().map(|(_, other)| other);
-            others.any(|other| other != writes && within(writes, other))
-        };
-        let mut frontiers: Vec<Writes> = counting
-            .iter()
-            .map(|(_, writes)| writes)
-            .filter(|writes| !covered(writes))
-            .cloned()
-            .collect();
-        if !self.compacted_covered(&counting) {
-            let holding = self.holding();
-            let mut any = false;
-            for header in &self.snapshots.known {
-                if self.snapshots.counted.contains(&header.hash())
-                    && covers(&header.body().frontier, &self.snapshots.compacted)
-                    && let Some(writes) = frontier_writes(&header.body().frontier, &holding)
-                {
-                    frontiers.push(writes);
-                    any = true;
-                }
-            }
-            if !any {
-                frontiers.push(
-                    self.snapshots
-                        .compacted
-                        .iter()
-                        .map(|(id, batch)| (*id, batch.last_write))
-                        .collect(),
-                );
-            }
-        }
-        frontiers.sort();
-        frontiers.dedup();
-        frontiers
-    }
-
-    /// After the list, the batches held or the snapshots known changed: gives the caller the
-    /// frontiers of the late rule if they changed, or with `all` if any snapshot is known
-    /// ([`Action::Late`]); reports a current snapshot whose frontier names, at a number held,
-    /// another hash, and takes on the duty to make one (8.4, "Counts").
-    pub(super) fn give_late(&mut self, all: bool, out: &mut Vec<Action>) {
-        if self.snapshots.known.is_empty() && self.snapshots.compacted.is_empty() {
-            return;
-        }
-        let counted: Vec<Hash> = self
-            .counting()
-            .iter()
-            .map(|(header, _)| header.hash())
-            .filter(|key| !self.snapshots.counted.contains(key))
-            .collect();
-        if !counted.is_empty() {
-            self.snapshots.counted.extend(counted);
-            self.keep_headers(out);
-        }
-        let frontiers = self.late_frontiers();
-        if all || frontiers != self.snapshots.late {
-            out.push(Action::Late {
-                sync_id: self.sync_id,
-                frontiers: frontiers.clone(),
-            });
-            self.snapshots.late = frontiers;
-            self.snapshots.check_due = true;
-        }
+    /// After the list, the batches held or the snapshots known changed: reports a current
+    /// snapshot whose frontier names, at a number held, another hash, and takes on the duty to
+    /// make one (8.4, "Counts").
+    pub(super) fn check_current_snapshot(&mut self) {
         // Only a device that holds a batch at every number of the frontier judges it (8.4).
         let holding = self.holding();
-        let current = self
-            .current_header()
-            .filter(|header| {
-                let frontier = &header.body().frontier;
-                frontier
-                    .iter()
-                    .all(|(id, (n, _))| holding.link(id, *n).is_some())
-                    && frontier_held(frontier, &holding) == FrontierHeld::Differs
-            })
-            .map(|header| {
-                let body = header.body();
-                let floor = body.frontier.iter().map(|(id, (n, _))| (*id, *n)).collect();
-                (header.hash(), body.signer, floor)
-            });
-        let sound = self.current_header().is_some_and(|header| {
-            frontier_held(&header.body().frontier, &self.holding()) == FrontierHeld::All
-        });
-        if sound {
-            // The current snapshot counts here: no fork duty is left.
-            self.snapshots.fork_floor = None;
-        }
-        if let Some((id, signer, floor)) = current
-            && self.snapshots.forks_noticed.insert(id)
-        {
-            self.notice(Notice::ForkSuspected { device: signer });
-            if self.is_current_device() {
-                self.snapshots.fork_floor = Some(floor);
-                self.snapshots.check_due = true;
+        let Some(header) = self.current_header() else {
+            return;
+        };
+        let body = header.body();
+        let frontier = &body.frontier;
+        match frontier_held(frontier, &holding) {
+            FrontierHeld::All => {
+                // The current snapshot counts here: no fork duty is left.
+                self.snapshots.fork_floor = None;
             }
+            FrontierHeld::Differs
+                if frontier
+                    .iter()
+                    .all(|(id, (n, _))| holding.link(id, *n).is_some()) =>
+            {
+                let (id, signer) = (header.hash(), body.signer);
+                let floor = frontier.iter().map(|(id, (n, _))| (*id, *n)).collect();
+                if !self.snapshots.forks_noticed.insert(id) {
+                    return;
+                }
+                self.notice(Notice::ForkSuspected { device: signer });
+                if self.is_current_device() {
+                    self.snapshots.fork_floor = Some(floor);
+                    self.snapshots.check_due = true;
+                }
+            }
+            FrontierHeld::Differs | FrontierHeld::Missing => {}
         }
-    }
-
-    /// Whether a transaction is late under the frontiers last given ([`Action::Late`]).
-    pub(super) fn is_late_now(&self, transaction: &[u8]) -> bool {
-        if self.snapshots.late.is_empty() {
-            return false;
-        }
-        crate::batch::span_and_saw(transaction).is_some_and(|(span, saw)| {
-            self.snapshots.late.iter().any(|frontier| {
-                crate::snapshot::is_late(&span.device_id, span.first, &saw, frontier)
-            })
-        })
     }
 
     /// The relay's heads name a current snapshot (or none) other than the one held: it is
@@ -396,12 +281,10 @@ impl DatabaseSync {
     }
 
     /// A device that joins and has fetched nothing yet takes the current snapshot, then the
-    /// batches after it: every batch from the start costs its signatures as well (7.3). Not with
-    /// `compaction` on, where a content would bring its signer's `compacted` with it.
+    /// batches after it: every batch from the start costs its signatures as well (7.3).
     pub(super) fn choose_snapshot(&mut self, named: Option<SnapshotId>) {
         if self.target.is_some()
             && self.snapshots.choice == Choice::Open
-            && !self.options.compaction
             && self.snapshots.required.is_none()
             && self.fetched.values().all(|&number| number == 0)
             // A restart may have come with a part of a first batch in the core.
@@ -481,7 +364,7 @@ impl DatabaseSync {
         }
     }
 
-    /// The exchange ended: making, the compaction gate and the duties are looked at again.
+    /// The exchange ended: making and the duties are looked at again.
     pub(super) fn snapshot_exchange_ended(&mut self) {
         self.snapshots.check_due = true;
         // A snapshot whose heads do not come within three exchanges is not taken: batches are
@@ -640,16 +523,14 @@ impl DatabaseSync {
         self.keep_headers(out);
     }
 
-    /// Forgets headers past [`MAX_KNOWN`]: first the oldest that neither counts nor has
-    /// counted, then one whose frontier a kept header that counts reaches for every id. The
+    /// Forgets headers past [`MAX_KNOWN`]: first the oldest that does not count, then one whose frontier a kept header that counts reaches for every id. The
     /// current header and the one this device started from stay, and so does any other that
     /// counts: the relay decides the order headers come in, so age decides nothing among them.
     fn evict_headers(&mut self) {
         while self.snapshots.known.len() > MAX_KNOWN {
             let counting: Vec<(Hash, Frontier)> = self
                 .counting()
-                .iter()
-                .map(|(header, _)| (header.hash(), header.body().frontier.clone()))
+                .map(|header| (header.hash(), header.body().frontier.clone()))
                 .collect();
             let pinned = |key: &Hash| {
                 Some(*key) == self.snapshots.current_key
@@ -665,11 +546,9 @@ impl DatabaseSync {
                 .iter()
                 .map(SnapshotHeader::hash)
                 .collect();
-            let unused = keys.iter().position(|key| {
-                !pinned(key)
-                    && !self.snapshots.counted.contains(key)
-                    && !counting.iter().any(|(k, _)| k == key)
-            });
+            let unused = keys
+                .iter()
+                .position(|key| !pinned(key) && !counting.iter().any(|(k, _)| k == key));
             let dominated = || {
                 self.snapshots
                     .known
@@ -685,24 +564,15 @@ impl DatabaseSync {
             let Some(place) = unused.or_else(dominated) else {
                 break;
             };
-            let key = keys[place];
-            self.snapshots.counted.remove(&key);
             self.snapshots.known.remove(place);
         }
     }
 
     fn keep_headers(&self, out: &mut Vec<Action>) {
+        let known = self.snapshots.known.iter();
         out.push(Action::Snapshots {
             sync_id: self.sync_id,
-            headers: self
-                .snapshots
-                .known
-                .iter()
-                .map(|header| KeptHeader {
-                    header: header.encode(),
-                    counted: self.snapshots.counted.contains(&header.hash()),
-                })
-                .collect(),
+            headers: known.map(SnapshotHeader::encode).collect(),
         });
     }
 
@@ -769,7 +639,7 @@ impl DatabaseSync {
         let id = header.body().snapshot_id;
         let frontier = header.body().frontier.clone();
         self.keep_header(header, out);
-        self.give_late(false, out);
+        self.check_current_snapshot();
         // "When" counts from the current snapshot: sizes below it are not needed. Only a
         // current signer's snapshot prunes, so a removed device's keys cannot make this device
         // forget its own batches.
@@ -1027,8 +897,7 @@ impl DatabaseSync {
         }
         self.snapshots.load_before = std::mem::replace(&mut self.snapshots.loads.1, now);
         self.snapshots.required = Some(Required::Loading);
-        let restart = self.target.is_none();
-        self.snapshots.loading = Some((id, header_key, restart));
+        self.snapshots.loading = Some((id, header_key));
         if self.snapshots.choice == Choice::Chosen {
             out.push(Action::SnapshotTried {
                 sync_id: self.sync_id,
@@ -1042,8 +911,7 @@ impl DatabaseSync {
             content: body.content,
             keys,
             ids: body.frontier.keys().copied().collect(),
-            compacted: self.options.compaction,
-            restart,
+            restart: self.target.is_none(),
         });
     }
 
@@ -1093,20 +961,16 @@ impl DatabaseSync {
 
     /// The caller took the snapshot's content in (8.4, "Using one"): the batch vector starts
     /// at its frontier, and the batches after it are fetched, each checked against the
-    /// frontier's hash. A device that started again drops what it was handed and not sealed.
+    /// frontier's hash. A device that started again keeps its own transactions as they were, so
+    /// what it was handed and has not sealed is sealed as it is.
     pub(crate) fn snapshot_loaded(
         &mut self,
         id: SnapshotId,
         frontier: &Writes,
         version_vector: &BTreeMap<DeviceId, u64>,
-        restarted: bool,
         out: &mut Vec<Action>,
     ) {
-        let Some((_, key, restart)) = self
-            .snapshots
-            .loading
-            .filter(|(loading, ..)| *loading == id)
-        else {
+        let Some((_, key)) = self.snapshots.loading.filter(|(loading, _)| *loading == id) else {
             return;
         };
         self.snapshots.loading = None;
@@ -1115,14 +979,6 @@ impl DatabaseSync {
         self.snapshots.choice = Choice::Over;
         self.snapshots.failed.remove(&id);
         self.snapshots.loads.0 = self.snapshots.loads.0.saturating_add(1);
-        if restart || restarted {
-            // Started again: the own transactions handed and not sealed were made again on
-            // top of the content, so the caller hands them anew.
-            self.gatherer =
-                Gatherer::new(self.options.gather()).expect("checked by `Connection::new`");
-            self.unsealed.clear();
-            self.reports.claim = None;
-        }
         // Other headers of this id are not the one taken in, and are forgotten with the caller
         // too, so that at a restart the id names this header alone.
         self.snapshots
@@ -1143,46 +999,13 @@ impl DatabaseSync {
         }
         self.batches_due = true;
         self.reports.wanted = true;
-        self.let_go_of_moved_batches(out);
         // The core took the content in whole: it hears of every cut-off again, which now count
         // the frontier batches held (6.6), and then again of the transactions it held back.
         self.accept_held(out);
         self.lift_cutoffs(&self.set_aside.keys().copied().collect(), out);
         self.give_cutoffs(true, out);
-        self.give_late(true, out);
+        self.check_current_snapshot();
         self.hand_to_core(out);
-    }
-
-    /// Lets go of the own batches whose transactions the core moved to a new id as it started
-    /// again from a content, or as a crash cut that off: other devices may hold them, late
-    /// while the snapshot counts, so they are fetched as another device's are (8.4).
-    pub(super) fn let_go_of_moved_batches(&mut self, out: &mut Vec<Action>) {
-        let core = |sync: &Self, id: &DeviceId| sync.core_vector.get(id).copied().unwrap_or(0);
-        let moved: Vec<DeviceId> = self
-            .chains
-            .values()
-            .filter(|chain| chain.last_write > core(self, &chain.device_id))
-            .map(|chain| chain.device_id)
-            .collect();
-        for id in moved {
-            let held = core(self, &id);
-            let own = self.snapshots.own.range((id, 0)..=(id, u64::MAX));
-            let own = own.map(|(&(_, number), &(hash, last))| (number, hash, last));
-            let started = self.snapshots.started.as_ref().and_then(|started| {
-                let &(number, hash) = started.frontier.get(&id)?;
-                Some((number, hash, *started.writes.get(&id)?))
-            });
-            let mut chain = OwnChain::new(id);
-            let kept = own.chain(started).filter(|(_, _, last)| *last <= held);
-            if let Some((number, hash, last_write)) = kept.max_by_key(|(number, ..)| *number) {
-                (chain.number, chain.hash, chain.last_write) = (number, hash, last_write);
-            }
-            self.set_chain_back(chain, out);
-            for vector in [&mut self.processed, &mut self.fetched] {
-                vector.insert(id, chain.number);
-            }
-            self.batches_due = true;
-        }
     }
 
     /// Starts the batch vector at the frontier of the header `key`, the content the core holds.
@@ -1234,7 +1057,7 @@ impl DatabaseSync {
         if self
             .snapshots
             .loading
-            .is_some_and(|(loading, ..)| loading == id)
+            .is_some_and(|(loading, _)| loading == id)
         {
             self.snapshots.loading = None;
             self.snapshots.required = None;
@@ -1374,7 +1197,7 @@ impl DatabaseSync {
         self.snapshots.too_large.clear();
         self.prune_sizes(&header.body().frontier);
         self.keep_header(header, out);
-        self.give_late(false, out);
+        self.check_current_snapshot();
         self.snapshots.check_due = true;
     }
 
@@ -1462,8 +1285,7 @@ impl DatabaseSync {
         )
     }
 
-    /// Signs the header of content made, and looks at making, the compaction gate and the
-    /// duties when due.
+    /// Signs the header of content made, and looks at making and the duties when due.
     ///
     /// # Errors
     ///
@@ -1529,7 +1351,6 @@ impl DatabaseSync {
             return Ok(());
         }
         let stability = self.stability_now();
-        self.compaction_gate(&stability, out);
         self.tell_stable(&stability, out);
         if let Err(error) = self.make_snapshot_if_due(&stability, now, random, out) {
             self.snapshots.check_due = true;
@@ -1553,9 +1374,7 @@ impl DatabaseSync {
         if !self.may_make_snapshot() {
             return Ok(());
         }
-        let counting = self.counting();
-        let cover = !self.compacted_covered(&counting);
-        let must = self.snapshots.null_required || self.snapshots.fork_floor.is_some() || cover;
+        let must = self.snapshots.null_required || self.snapshots.fork_floor.is_some();
         let current = self.current_header();
         let current_numbers: BTreeMap<DeviceId, u64> = current
             .map(|header| {
@@ -1574,15 +1393,6 @@ impl DatabaseSync {
                 *at = (*at).max(n);
             }
         };
-        if cover {
-            let compacted = self
-                .snapshots
-                .compacted
-                .iter()
-                .map(|(id, b)| (*id, b.number))
-                .collect();
-            raise(&mut floor, &compacted);
-        }
         if let Some(fork) = &self.snapshots.fork_floor {
             raise(&mut floor, fork);
         }
@@ -1592,8 +1402,6 @@ impl DatabaseSync {
         let key = key.clone();
         let waiting = self.waiting_for_a_snapshot();
         let Some(frontier) = self.next_frontier(stability, &waiting, &floor) else {
-            self.snapshots.cannot_make =
-                !waiting.is_empty() && self.reported_what_it_lacks(&waiting);
             return Ok(());
         };
         let numbers: BTreeMap<DeviceId, u64> =
@@ -1603,6 +1411,7 @@ impl DatabaseSync {
             return Ok(());
         }
         if frontier == self.snapshots.too_low {
+            self.snapshots.cannot_make = !waiting.is_empty();
             return Ok(());
         }
         let too_large = &self.snapshots.too_large;
@@ -1658,49 +1467,22 @@ impl DatabaseSync {
         waiting: &BTreeSet<Fingerprint>,
         floor: &BTreeMap<DeviceId, u64>,
     ) -> Option<Frontier> {
-        let mut latest_settled = self.latest_settled_held();
-        let mut own_ids = self.list.state().current_device_ids().clone();
         let mut stable = Cow::Borrowed(&stability.stable);
         if !waiting.is_empty() {
-            own_ids.retain(|device, _| !waiting.contains(device));
-            let (without, settled) = self.stability_without(waiting);
-            stable = Cow::Owned(without.stable);
-            latest_settled.extend(settled);
+            stable = Cow::Owned(self.stability_without(waiting).stable);
         }
         let inputs = FrontierInputs {
             stable: &stable,
-            own_ids: &own_ids,
-            latest_settled: &latest_settled,
             floor,
             ceiling: &self.frontier_ceiling(),
         };
         choose_frontier(&inputs, |id, low, high| self.highest_known(id, low, high))
     }
 
-    /// Whether another device waits for a snapshot that an own batch, or its size, keeps this
-    /// device from.
+    /// Whether another device waits for a snapshot that writes the core set aside, or its size,
+    /// keep this device from making.
     pub(super) fn keeps_a_snapshot_back(&self) -> bool {
         self.snapshots.cannot_make
-    }
-
-    /// Whether the last settled report of this device, or of its earlier keys, names an own
-    /// batch with writes the core set aside since: a frontier must reach the batch, and may not
-    /// name it (8.4, "Content"). Settled as if the devices `waiting` were not in the list.
-    fn reported_what_it_lacks(&self, waiting: &BTreeSet<Fingerprint>) -> bool {
-        let mut settled = self.latest_settled_held();
-        settled.extend(self.stability_without(waiting).1);
-        let current = self.list.state().current_device_ids();
-        let mut own = self.own_earlier_keys();
-        own.push(self.fingerprint);
-        own.iter().any(|device| {
-            let (Some(ids), Some(held)) = (current.get(device), settled.get(device)) else {
-                return false;
-            };
-            ids.iter().any(|id| {
-                let reached = held.get(id).copied().unwrap_or(0);
-                reached > 0 && self.highest_known(*id, reached, reached).is_none()
-            })
-        })
     }
 
     /// The devices that may go on only once there is a snapshot (8.4, "When"), so that waiting
@@ -1822,8 +1604,8 @@ impl DatabaseSync {
 
     /// The highest batch of `id` from `low` to `high` whose hash this device knows.
     fn highest_known(&self, id: DeviceId, low: u64, high: u64) -> Option<(u64, Hash)> {
-        // Only a batch whose writes the core holds, none set aside: a frontier over writes set
-        // aside would make every later transaction late (8.4, "Content").
+        // Only a batch whose writes the core holds, none set aside: the content could not hold
+        // them (8.4, "Content").
         let core = self.core_vector.get(&id).copied().unwrap_or(0);
         let held = self
             .held
@@ -1981,17 +1763,14 @@ impl DatabaseSync {
                 .sizes
                 .retain(|(at, number), _| at != id || number > n);
         }
-        // Own batches stay while a kept header names them or a later batch: one whose signer is
-        // current, or that has counted.
+        // Own batches stay while a kept header whose signer is current names them or an earlier
+        // batch.
         let state = self.list.state();
         let lowest = |id: &DeviceId| {
             self.snapshots
                 .known
                 .iter()
-                .filter(|header| {
-                    state.is_current(&header.body().signer)
-                        || self.snapshots.counted.contains(&header.hash())
-                })
+                .filter(|header| state.is_current(&header.body().signer))
                 .filter_map(|header| header.body().frontier.get(id).map(|(n, _)| *n))
                 .chain(frontier.get(id).map(|(n, _)| *n))
                 .min()
@@ -2001,11 +1780,6 @@ impl DatabaseSync {
         self.snapshots
             .own
             .retain(|(at, number), _| floors.get(at).is_none_or(|low| number >= low));
-    }
-
-    /// The core found one of this device's own transactions late (8.4): new keys (7.9).
-    pub(crate) fn own_transaction_late(&mut self) {
-        self.needs_new_keys(NewKeysReason::Late);
     }
 
     /// Restores the chains of own batches: the last of each device id is its chain, and every
@@ -2031,17 +1805,16 @@ impl DatabaseSync {
         }
     }
 
-    /// Restores what the device stored of snapshots (after a restart): the headers, the
-    /// snapshot it started from, the frontier it compacted to, and its own batches' hashes.
+    /// Restores what the device stored of snapshots (after a restart): the headers and
+    /// the snapshot it started from.
     pub(super) fn resume_snapshots(
         &mut self,
-        headers: &[KeptHeader],
+        headers: &[Vec<u8>],
         started_from: Option<(SnapshotId, BTreeMap<DeviceId, u64>)>,
         started_broken: bool,
-        compacted: BTreeMap<DeviceId, FrontierBatch>,
     ) {
-        for kept in headers {
-            let Ok(header) = SnapshotHeader::decode(&kept.header) else {
+        for header in headers {
+            let Ok(header) = SnapshotHeader::decode(header) else {
                 continue;
             };
             let signed = self
@@ -2052,9 +1825,6 @@ impl DatabaseSync {
                 && header.body().sync_id == self.sync_id
                 && self.header(&header.hash()).is_none()
             {
-                if kept.counted {
-                    self.snapshots.counted.insert(header.hash());
-                }
                 self.snapshots.known.push(header);
             }
         }
@@ -2075,7 +1845,6 @@ impl DatabaseSync {
                 }
             }
         }
-        self.snapshots.compacted = compacted;
     }
 
     /// The frontier numbers the snapshot this device started from names, so the batch vector
@@ -2117,12 +1886,4 @@ fn reaches(frontier: &Frontier, other: &Frontier) -> bool {
     other
         .iter()
         .all(|(id, (n, _))| frontier.get(id).is_some_and(|(at, _)| at >= n))
-}
-
-/// Whether `frontier` covers `compacted`: it names, for every id compacted, a batch at least as
-/// high.
-fn covers(frontier: &Frontier, compacted: &BTreeMap<DeviceId, FrontierBatch>) -> bool {
-    compacted
-        .iter()
-        .all(|(id, batch)| frontier.get(id).is_some_and(|(n, _)| *n >= batch.number))
 }

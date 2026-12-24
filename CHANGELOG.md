@@ -29,7 +29,8 @@ The first alpha: a database that lives on the device, for JavaScript and TypeScr
 
 **Known limits**
 
-- **Writes can count twice.** A device that was away so long that the relay had deleted changes it lacked starts again from a snapshot (a packed copy of the database) and makes its unsent writes again. If the device that signed that snapshot is removed later, those writes count twice, which shows in counters ([Sync](site/docs/sync.md#limits)).
+- **A database only grows.** Its log keeps every value that a later change replaced, on every device ([Sync](site/docs/sync.md#limits)).
+- **A device that was offline for months can bring conflicts.** Its old changes do not replace newer ones: where both changed the same field, the record shows a conflict, or the later one stands if the field uses `lastWins` ([Sync](site/docs/sync.md#limits)).
 - **After several resets, two devices can end with different records.** One of the random tests showed this once, after five resets, and not in 60 repeats; its cause is not known. Deleting the database on one of them and pairing it again gives it a whole copy.
 - **The relay's token admission does not work from the package yet.** The relay program then runs with `open` admission, which lets anyone who reaches it create databases, or `closed`, which lets no one create new ones. To check your own sign-in instead, embed the relay in a Rust program ([Sync](site/docs/relay/access.md#add-your-own-sign-in)).
 - **In Node, the device's sync keys are kept unsealed** in the device folder, unless you give `deviceKeysKey`.

@@ -250,7 +250,7 @@ A record's history holds the writes of every life of the key: those before a del
 
 A write made under an older schema version is shown as a migration translates it, if one does ([migrations.md section 6](migrations.md#6-history)).
 
-History is part of the record: it syncs with it, and every device that holds the same writes and runs the same schema version holds the same entries. (A device that compacted holds fewer writes: it shows the same entries as long as the history setting does not keep more than when it compacted, [storage.md section 5.8](storage.md#58-compaction).) History reads return those that the record's history setting keeps (section 8.2).
+History is part of the record: it syncs with it, and every device that holds the same writes and runs the same schema version holds the same entries. History reads return those that the record's history setting keeps (section 8.2).
 
 ### 8.2 How long it is kept
 
@@ -263,7 +263,7 @@ History is part of the record: it syncs with it, and every device that holds the
 
 The default is `{ days: 90 }`. *n* is a whole number from 1 up; any other setting is rejected with `invalidSchema`.
 
-The setting decides what history reads return. Entries it does not keep are **expired**: history reads leave them out. Merging may still need an expired entry, because a write made at the same time on another device can arrive later, so the setting does not remove anything from storage. [storage.md section 12](storage.md#12-history) says when entries may be removed: only by compaction, with sync, and only expired entries that no write still to arrive can need ([storage.md section 5.8](storage.md#58-compaction), [ADR 0009](../decisions/0009-format-1-keeps-the-whole-log.md)). Whatever the setting, the values an open conflict refers to (its base and its versions, [merge-rules.md section 6](merge-rules.md#6-conflicts)) stay readable through the conflict until it is resolved.
+The setting decides what history reads return. Entries it does not keep are **expired**: history reads leave them out. Merging may still need an expired entry, because a write made at the same time on another device can arrive later, so the setting does not remove anything from storage. Nothing else removes them either ([storage.md section 12](storage.md#12-history), [ADR 0009](../decisions/0009-format-1-keeps-the-whole-log.md)). Whatever the setting, the values an open conflict refers to (its base and its versions, [merge-rules.md section 6](merge-rules.md#6-conflicts)) stay readable through the conflict until it is resolved.
 
 ### 8.3 Restoring a value
 

@@ -1,0 +1,106 @@
+{
+  "id": "offline-003",
+  "description": "B is offline for three months, with onDelete deleteWins. A delete it made long ago hides A's newer edit, and an edit it made long ago does not bring back a record A deleted since.",
+  "spec": [
+    "merge-rules.md#8-deleted-on-one-device-edited-on-another"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "onDelete": "deleteWins"
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea"
+      }
+    },
+    {
+      "device": "A",
+      "time": 1100,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r2",
+        "name": "Milk"
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2000,
+      "op": "delete",
+      "collection": "items",
+      "key": "r1"
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "update",
+      "collection": "items",
+      "key": "r2",
+      "values": {
+        "name": "Oat milk"
+      }
+    },
+    {
+      "device": "A",
+      "time": 8000000000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Green tea"
+      }
+    },
+    {
+      "device": "A",
+      "time": 8000000100,
+      "op": "delete",
+      "collection": "items",
+      "key": "r2"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "exists": false
+      },
+      "r2": {
+        "exists": false
+      }
+    }
+  }
+}

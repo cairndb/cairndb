@@ -658,22 +658,14 @@ impl DatabaseSync {
         stability(&own_ids, &cutoffs, &held)
     }
 
-    /// Stability as if the devices `without` were not in the list, with `held` of each other
-    /// device's latest report settled that way, numbers only. Nothing of it is kept.
+    /// Stability as if the devices `without` were not in the list. Nothing of it is kept.
     pub(super) fn stability_without(
         &self,
         without: &BTreeSet<Fingerprint>,
-    ) -> (
-        Stability<Fingerprint, DeviceId>,
-        BTreeMap<Fingerprint, BTreeMap<DeviceId, u64>>,
-    ) {
+    ) -> Stability<Fingerprint, DeviceId> {
         let mut reports = self.reports_for_stability();
         reports.retain(|device, _| !without.contains(device));
-        let result = self.stability_of(&reports);
-        let settled = latest_settled(&reports, &result)
-            .map(|(device, content)| (device, held_numbers(content)))
-            .collect();
-        (result, settled)
+        self.stability_of(&reports)
     }
 
     /// Stability now (8.2), keeping each device's latest settled report.
@@ -696,20 +688,9 @@ impl DatabaseSync {
             .any(|(device, content)| state.is_current(device) && content.quarantined > 0)
     }
 
-    /// `held` of each current device's latest settled report, numbers only.
-    pub(super) fn latest_settled_held(&self) -> BTreeMap<Fingerprint, BTreeMap<DeviceId, u64>> {
-        let state = self.list.state();
-        self.reports
-            .settled
-            .iter()
-            .filter(|(device, _)| state.is_current(device))
-            .map(|(device, content)| (*device, held_numbers(content)))
-            .collect()
-    }
-
     /// The current devices with no settled report, which hold stability back (8.2,
-    /// `blocksCompaction`).
-    pub(super) fn blocking_compaction(&self) -> BTreeSet<Fingerprint> {
+    /// `holdsBackSnapshots`).
+    pub(super) fn holding_back_snapshots(&self) -> BTreeSet<Fingerprint> {
         let reports = self.reports_for_stability();
         let result = self.stability_of(&reports);
         self.list
@@ -932,7 +913,7 @@ impl DatabaseSync {
         self.compare_with_relay(device, held);
         self.note_removals(device, &content.heads, content.time);
         self.reports.latest.insert(device, content.clone());
-        // Stability may have moved: snapshots and compaction are looked at again.
+        // Stability may have moved: whether a snapshot is due is looked at again.
         self.snapshot_exchange_ended();
     }
 

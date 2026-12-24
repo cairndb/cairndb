@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cairndb_core::{
-    Database, Decimal, ErrorKind, Location, LogLevel, Logger, Schema, TestPlatform, Value,
+    Database, Decimal, ErrorKind, Location, LogLevel, Logger, Schema, SyncChange, TestPlatform,
+    Value,
 };
 use serde_json::{Value as JsonValue, json};
 
@@ -380,4 +381,42 @@ fn a_format_2_file_with_the_first_indexes_gets_todays_on_open() {
         assert_eq!(indexes(), today, "after {before}");
     }
     let _ = std::fs::remove_file(&path);
+}
+
+/// A format 2 file whose sync tables a build before the first release made: a snapshot's row
+/// had one more column, which nothing fills any more. It goes when the file is opened, and the
+/// rows and later ones stay readable.
+#[test]
+fn a_column_of_an_earlier_snapshot_table_goes() {
+    let path = copy_of_fixture("snapshot-column");
+    let open = |seed| {
+        Database::open(
+            Location::File(&path),
+            "fixture",
+            &schemas(),
+            Box::new(TestPlatform::new(10_000, seed)),
+        )
+        .unwrap()
+    };
+    open(9).close().unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DROP TABLE cairn_snapshots;
+         CREATE TABLE cairn_snapshots (
+           id      BLOB PRIMARY KEY,
+           header  BLOB NOT NULL,
+           counted INTEGER NOT NULL
+         ) STRICT, WITHOUT ROWID;
+         INSERT INTO cairn_snapshots VALUES (zeroblob(16), x'01', 3);
+         ALTER TABLE cairn_devices DROP COLUMN brought;
+         ALTER TABLE cairn_devices DROP COLUMN dropped;",
+    )
+    .unwrap();
+    conn.close().unwrap();
+    let mut db = open(11);
+    assert_eq!(db.read_sync().unwrap().snapshots, [vec![1]]);
+    let headers = [([1; 16], vec![2]), ([2; 16], vec![3])];
+    db.write_sync(&[SyncChange::Snapshots(&headers)]).unwrap();
+    assert_eq!(db.read_sync().unwrap().snapshots.len(), 2);
+    db.close().unwrap();
 }

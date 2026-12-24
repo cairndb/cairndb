@@ -404,7 +404,8 @@ fn a_relay_that_answers_wrong_or_never_cannot_keep_transfers_busy_or_stuck() {
     let (_, message) = world.read_photo(b, "k1").unwrap_err();
     assert!(message.contains("offline"), "{message}");
     let wakes = host!(world, b, |h, _db| Ok::<_, cairndb::Error>(h.wakes_at())).unwrap();
-    assert!(wakes.is_some_and(|at| at > now), "{wakes:?}");
+    // The deadline ended before `now`; the random wait of a connection given up may be 0.
+    assert!(wakes.is_some_and(|at| at >= now), "{wakes:?}");
     world.transfer(b);
     world.settle();
     assert_eq!(world.read_photo(b, "k1").unwrap(), photo);
@@ -542,7 +543,9 @@ fn a_wait_that_ends_while_a_transfer_is_out_moves_the_wake_up_on() {
     world.now = now;
     host!(world, b, |h, db| h.tick(db, now)).unwrap();
     let wakes = host!(world, b, |h, _db| Ok::<_, cairndb::Error>(h.wakes_at())).unwrap();
-    assert!(wakes.is_some_and(|at| at > now), "{wakes:?} {now}");
+    // The old wait ended before `now`. The connection was given up at this tick, and the random
+    // wait before the next one (from 0 to 1,000 ms) may be 0.
+    assert!(wakes.is_some_and(|at| at >= now), "{wakes:?} {now}");
 }
 
 /// An upload whose `HEAD` the relay keeps refusing waits on its own: a newer upload goes on

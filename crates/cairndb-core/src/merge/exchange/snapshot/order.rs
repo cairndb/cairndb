@@ -2,11 +2,10 @@
 //! device's earlier ones and after those its `saw` names.
 //!
 //! The order of the local transaction numbers is mostly such an order, and is then used as it
-//! is. Two things break it, both after a device made its own transactions again under a new id
-//! on top of a snapshot. The originals can come back from another device: they then get numbers
-//! above those of transactions that saw them and never left the log. And an earlier version gave
-//! the transactions made again no new numbers, though they now saw the snapshot's. This module
-//! finds an order for such a log.
+//! is. It is not in a log in which an earlier version made this device's own transactions again
+//! on top of a snapshot: some of them have lower numbers than transactions they then saw, or
+//! came back from another device with higher ones than those that saw them. This module finds
+//! an order for such a log.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};

@@ -163,7 +163,9 @@ pub enum Notice {
         reason: &'static str,
     },
     /// A removal or a reset made here left out batches of `device` that the relay held when it was
-    /// asked for, since this device did not get them or could not prove them (7.7, 7.8).
+    /// asked for, since this device did not get them or could not prove them (7.7, 7.8). Or a
+    /// cut-off excludes batches of this device's earlier keys, or writes that only another copy of
+    /// its files could send, and they do not move (7.5).
     BatchesLeftOut {
         /// The device that wrote them.
         device: Fingerprint,
@@ -307,10 +309,10 @@ pub struct DeviceStatus {
     pub report_schema: Option<u64>,
     /// Whether these are this device's earlier keys, replaced after the database was copied
     /// or restored (7.9), and no other copy reports under them since: they report no more and
-    /// hold compaction back, so the app may offer removing them. Another copy that is away
+    /// hold snapshots back, so the app may offer removing them. Another copy that is away
     /// may still use them, so CairnDB does not remove them by itself.
     pub earlier_keys_of_this_device: bool,
     /// It is current and has no settled report (8.2): nothing more becomes stable, so no
-    /// snapshot is made and nothing is compacted, until it reports or is removed.
-    pub blocks_compaction: bool,
+    /// snapshot is made, and the relay keeps every batch, until it reports or is removed.
+    pub holds_back_snapshots: bool,
 }

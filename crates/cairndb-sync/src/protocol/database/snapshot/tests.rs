@@ -1,7 +1,7 @@
 //! Tests of snapshots in one database's sync (`spec/sync.md` sections 8.2 to 8.4), with
-//! devices A, B and C of the shared test world: the late rule as snapshots start and stop
-//! counting, joining from a snapshot after `snapshotRequired`, making and putting one, the
-//! relay's refusals, the compaction gate, and the status.
+//! devices A, B and C of the shared test world: which snapshots count, joining and starting
+//! again from one after `snapshotRequired`, making and putting one, the relay's refusals, and
+//! the status.
 
 use std::collections::BTreeMap;
 
@@ -13,9 +13,9 @@ use super::super::tests::{next, syncs, two};
 use super::super::{DatabaseSync, Requested, Session};
 use crate::batch::{Header, Link, OwnChain, test_transaction};
 use crate::compression::Compression;
-use crate::device_list::{DeviceId, Fingerprint, Hash, LastBatch};
+use crate::device_list::{DeviceId, Entry, Fingerprint, Hash, Kind, LastBatch};
 use crate::protocol::codes::ErrorCode;
-use crate::protocol::events::{Action, FrontierBatch, NewKeysReason, NotLoaded, QuarantineReason};
+use crate::protocol::events::{Action, NotLoaded};
 use crate::protocol::message::{Body, DatabaseHeads, Value};
 use crate::protocol::status::{Notice, State};
 use crate::report::Content;
@@ -97,13 +97,6 @@ fn stable_a_batch(world: &World, a: &DatabaseSync, sync: &mut DatabaseSync) {
     });
 }
 
-fn late(frontiers: Vec<BTreeMap<DeviceId, u64>>) -> Action {
-    Action::Late {
-        sync_id: SYNC_ID,
-        frontiers,
-    }
-}
-
 /// The snapshot actions of an exchange's end, once this device's turn to make one has come: what
 /// it says is stable is left out.
 fn prepare(world: &World, sync: &mut DatabaseSync) -> Vec<Action> {
@@ -123,11 +116,11 @@ fn blocking(sync: &DatabaseSync, device: Fingerprint) -> bool {
         .iter()
         .find(|d| d.fingerprint == device)
         .expect("listed")
-        .blocks_compaction
+        .holds_back_snapshots
 }
 
-/// A snapshot that counts makes a transaction late, and the core is told; it stops counting
-/// when its signer is removed, and the late transactions go back in (8.4, 6.6).
+/// A snapshot counts while its signer is current (8.4, "Counts"). The core is told of neither:
+/// no snapshot changes how a transaction merges.
 #[test]
 fn a_snapshot_counts_until_its_signer_is_removed() {
     let (world, mut a, mut b) = two();
@@ -139,31 +132,18 @@ fn a_snapshot_counts_until_its_signer_is_removed() {
         &mut out,
     );
     assert!(matches!(&out[0], Action::Snapshots { headers, .. } if headers.len() == 1));
-    assert!(out.contains(&late(vec![BTreeMap::from([(A_ID, 4)])])));
-    assert!(
-        out.iter().any(
-            |action| matches!(action, Action::Snapshots { headers, .. } if headers[0].counted)
-        ),
-        "kept again as counted"
-    );
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(b.counting().count(), 1);
     assert_eq!(
         b.status(crate::protocol::State::Syncing).snapshot,
         Some(SNAPSHOT)
-    );
-    // C's transaction saw none of A's writes, and came after the frontier's (none of C's).
-    let c_id = world.id('C');
-    assert!(b.is_late_now(&test_transaction(c_id, 1, 2)));
-    assert!(
-        !b.is_late_now(&test_transaction(A_ID, 5, 2)),
-        "A's own after its frontier"
     );
     // A removes C, the signer: the snapshot counts no more.
     a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
         .unwrap();
     let removal = a.outbox_entries[0].clone();
     b.on_entries(&[removal], false, 0, &mut Vec::new());
-    assert!(b.take_queued().contains(&late(Vec::new())));
-    assert!(!b.is_late_now(&test_transaction(c_id, 1, 2)));
+    assert_eq!(b.counting().count(), 0);
 }
 
 /// A snapshot whose frontier batch is held under another hash is a fork: reported once, and a
@@ -183,11 +163,7 @@ fn a_current_snapshot_naming_another_hash_is_a_fork() {
         device: world.fingerprint('C')
     }));
     assert!(b.snapshots.fork_floor.is_some());
-    assert!(
-        !out.iter().any(
-            |action| matches!(action, Action::Late { frontiers, .. } if !frontiers.is_empty())
-        )
-    );
+    assert_eq!(b.counting().count(), 0);
 }
 
 /// A header signed by keys other than its signer's is refused.
@@ -277,17 +253,13 @@ fn snapshot_required_loads_the_snapshot_and_checks_what_follows() {
         &[(A_ID, 4)].into(),
         // B holds A's batch 2 already: what follows the frontier is still judged by it.
         &[(A_ID, 6)].into(),
-        false,
         &mut out,
     );
     assert_eq!(b.processed.get(&A_ID), Some(&1));
     assert!(b.batches_allowed(0));
     out.retain(|action| !matches!(action, Action::Snapshots { .. }));
-    assert_eq!(
-        out,
-        [late(vec![BTreeMap::from([(A_ID, 4)])])],
-        "it counts: held as content"
-    );
+    assert_eq!(out, []);
+    assert_eq!(b.counting().count(), 1, "held as content");
     let follows = Link {
         hash: [9; 32],
         previous: HASH,
@@ -349,7 +321,6 @@ fn a_joining_device_takes_the_current_snapshot_first() {
         SNAPSHOT,
         &BTreeMap::from([(A_ID, 4)]),
         &BTreeMap::from([(A_ID, 4)]),
-        false,
         &mut Vec::new(),
     );
     let Body::FetchBatches { since, .. } = next(&mut b) else {
@@ -471,15 +442,6 @@ fn a_joining_device_with_no_snapshot_to_take_fetches_the_batches() {
     assert_eq!((b.notices.len(), b.error.is_none()), (0, true));
 }
 
-/// With `compaction` on a joining device never chooses a snapshot.
-#[test]
-fn a_joining_device_that_compacts_fetches_the_batches() {
-    let (_world, _a, mut b) = two();
-    b.options.compaction = true;
-    joins_with_a_snapshot(&mut b);
-    assert!(b.batches_allowed(0));
-}
-
 /// A device that is not joining and holds more of another id than the frontier takes the
 /// snapshot all the same (it is behind on some other id), and keeps what it holds beyond.
 #[test]
@@ -502,7 +464,6 @@ fn a_snapshot_below_the_batch_vector_of_another_id_is_taken() {
         SNAPSHOT,
         &BTreeMap::from([(A_ID, 4)]),
         &BTreeMap::from([(A_ID, 4)]),
-        false,
         &mut Vec::new(),
     );
     assert_eq!(
@@ -593,10 +554,7 @@ fn a_snapshot_stored_is_current_and_the_next_waits_for_more() {
     b.put_snapshot_request().unwrap();
     let mut out = Vec::new();
     b.snapshot_stored(&mut out);
-    assert!(
-        out.contains(&late(vec![BTreeMap::from([(A_ID, 4)])])),
-        "its own counts"
-    );
+    assert_eq!(b.counting().count(), 1, "its own counts");
     assert_eq!(b.status(crate::protocol::State::Syncing).snapshot, Some(id));
     assert_eq!(prepare(&world, &mut b), [], "nothing more is stable");
 }
@@ -732,80 +690,9 @@ fn a_snapshot_whose_blob_is_missing_is_dropped() {
     panic!("made again at the same frontier: {snapshot_id:?}");
 }
 
-/// With compaction on, the core may compact up to a snapshot that counts, and only batches
-/// stable by the device's own reports; never while `schemaMismatch` transactions wait (8.3).
-#[test]
-fn compaction_waits_for_a_counting_snapshot_and_no_schema_mismatch() {
-    let (world, a, mut b) = two();
-    stable_a_batch(&world, &a, &mut b);
-    b.options.compaction = true;
-    assert_eq!(prepare(&world, &mut b), [], "no snapshot counts");
-    let mut out = Vec::new();
-    b.on_snapshot(
-        Some(header(&world, &b, 'C', SNAPSHOT).encode()),
-        0,
-        &mut out,
-    );
-    b.core_state(1, 1, 1, Vec::new(), BTreeMap::new());
-    assert_eq!(
-        prepare(&world, &mut b),
-        [],
-        "a schemaMismatch transaction waits"
-    );
-    b.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
-    let compact = Action::CompactTo {
-        sync_id: SYNC_ID,
-        frontier: BTreeMap::from([(
-            A_ID,
-            FrontierBatch {
-                number: 1,
-                last_write: 4,
-            },
-        )]),
-    };
-    assert_eq!(prepare(&world, &mut b), [compact]);
-    assert_eq!(prepare(&world, &mut b), [], "given once");
-}
-
-/// A compacted device whose covering snapshots all stop counting keeps their late transactions
-/// quarantined and makes one again (8.3).
-#[test]
-fn a_compacted_frontier_no_snapshot_covers_is_snapshotted_again() {
-    let (world, mut a, mut b) = two();
-    let a_ref = &a;
-    stable_a_batch(&world, a_ref, &mut b);
-    b.options.compaction = true;
-    let mut out = Vec::new();
-    b.on_snapshot(
-        Some(header(&world, &b, 'C', SNAPSHOT).encode()),
-        0,
-        &mut out,
-    );
-    prepare(&world, &mut b);
-    assert!(!b.snapshots.compacted.is_empty());
-    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
-        .unwrap();
-    let removal = a.outbox_entries[0].clone();
-    b.on_entries(&[removal], false, 0, &mut Vec::new());
-    // A grants B the key of epoch 2, which the removal started.
-    a.make_reports_and_grants(0, &world.random, &mut Vec::new())
-        .unwrap();
-    let grants: Vec<Vec<u8>> = a.outbox_grants.iter().cloned().collect();
-    b.on_grants(&grants, false, &mut Vec::new());
-    assert!(
-        !b.take_queued().contains(&late(Vec::new())),
-        "the late transactions stay quarantined"
-    );
-    let Some(Action::MakeSnapshot { frontier, .. }) = prepare(&world, &mut b).first().cloned()
-    else {
-        panic!("a MakeSnapshot");
-    };
-    assert_eq!(frontier, BTreeMap::from([(A_ID, 4)]));
-}
-
 /// The status names the devices that hold stability back: current, with no settled report.
 #[test]
-fn devices_with_no_settled_report_block_compaction() {
+fn devices_with_no_settled_report_hold_snapshots_back() {
     let (world, a, mut b) = two();
     let devices = [a.fingerprint, b.fingerprint, world.fingerprint('C')];
     for device in devices {
@@ -891,50 +778,8 @@ fn a_snapshot_too_large_is_tried_again_once_more_is_stable() {
     assert!(made(&mut b).is_some());
 }
 
-/// The core found one of this device's transactions late: new keys (7.9).
-#[test]
-fn an_own_late_transaction_asks_for_new_keys() {
-    let (_world, _a, mut b) = two();
-    b.own_transaction_late();
-    assert_eq!(
-        b.take_queued(),
-        [Action::NewKeysNeeded {
-            sync_id: SYNC_ID,
-            reason: NewKeysReason::Late,
-        }]
-    );
-}
-
-/// Late transactions waiting for the core are quarantined, with reason `late`.
-#[test]
-fn late_transactions_are_quarantined_before_the_core_has_them() {
-    let (world, _a, mut b) = two();
-    hold_a_batch(&mut b);
-    let mut out = Vec::new();
-    b.on_snapshot(
-        Some(header(&world, &b, 'C', SNAPSHOT).encode()),
-        0,
-        &mut out,
-    );
-    let c_id = world.id('C');
-    b.pending.insert(
-        (c_id, 1),
-        super::super::receive::Pending::for_test(vec![test_transaction(c_id, 1, 2)]),
-    );
-    let mut out = Vec::new();
-    b.hand_to_core(&mut out);
-    assert!(out.iter().any(|action| matches!(
-        action,
-        Action::Quarantine {
-            reason: QuarantineReason::Late,
-            transactions,
-            ..
-        } if transactions.len() == 1
-    )));
-}
-
-/// A frontier never names a batch whose writes the core set aside: every later transaction
-/// would be late (8.4, "Content").
+/// A frontier never names a batch whose writes the core set aside: the content could
+/// not hold them (8.4, "Content").
 #[test]
 fn a_frontier_names_no_writes_the_core_set_aside() {
     let (world, a, mut b) = two();
@@ -951,8 +796,9 @@ fn a_frontier_names_no_writes_the_core_set_aside() {
     ));
 }
 
-/// The core set aside writes of an own batch that this device reported: every frontier must
-/// reach the batch and none may name it. While C waits for a snapshot, the status says so.
+/// The core set aside writes of an own batch that this device reported. C waits for a snapshot,
+/// so one is made without that batch. If the relay deleted the batch, it refuses the snapshot:
+/// none can be made then, and the status says so.
 #[test]
 fn a_device_that_keeps_a_snapshot_back_is_not_up_to_date() {
     let (world, a, mut b) = two();
@@ -968,8 +814,23 @@ fn a_device_that_keeps_a_snapshot_back_is_not_up_to_date() {
     b.reports.latest.remove(&world.fingerprint('C'));
     b.snapshot_required(&Value::Null, 0);
     b.core_holds(BTreeMap::from([(A_ID, 4), (own, 2)]));
+    let out = prepare(&world, &mut b);
+    let Some(Action::MakeSnapshot { frontier, .. }) = out.first() else {
+        panic!("{out:?}");
+    };
+    assert_eq!(*frontier, BTreeMap::from([(A_ID, 4)]));
+    assert!(!b.keeps_a_snapshot_back());
+
+    let making = b.snapshots.making.take().unwrap();
+    b.snapshots.too_low = making.frontier;
+    b.snapshots.check_due = true;
     assert_eq!(prepare(&world, &mut b), []);
     assert!(b.keeps_a_snapshot_back());
+    // The relay's own error comes first.
+    let relay_error = b.error.take();
+    let error = b.status(State::UpToDate).error.unwrap();
+    assert_eq!(error.name, "snapshotHeldBack");
+    b.error = relay_error;
     b.snapshots.batches_after = 0;
     b.session = Session::Open;
     (b.in_flight, b.exchanging) = (false, false);
@@ -1154,86 +1015,6 @@ fn a_snapshot_whose_heads_never_come_is_given_up() {
     assert!(b.batches_allowed(u64::MAX));
 }
 
-/// Only a snapshot that has counted keeps late transactions quarantined for a compacted
-/// frontier: a covering header that never counted does not (8.3).
-#[test]
-fn a_header_that_never_counted_keeps_nothing_quarantined() {
-    let (world, _a, mut b) = two();
-    hold_a_batch(&mut b);
-    b.snapshots.compacted = BTreeMap::from([(
-        A_ID,
-        FrontierBatch {
-            number: 1,
-            last_write: 4,
-        },
-    )]);
-    // It names a batch of C this device does not hold: it never counts.
-    let mut body = header(&world, &b, 'C', SNAPSHOT).body().clone();
-    body.frontier = BTreeMap::from([(A_ID, (1, HASH)), (world.id('C'), (9, [2; 32]))]);
-    let signed = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
-    b.snapshots.known.push(signed);
-    let mut out = Vec::new();
-    b.give_late(true, &mut out);
-    assert_eq!(
-        out,
-        [late(vec![BTreeMap::from([(A_ID, 4)])])],
-        "the compacted frontier only"
-    );
-}
-
-/// A header that never counted keeps nothing quarantined after a restart either: whether a
-/// header counted is kept with the caller (8.3, threat-model 5.3).
-#[test]
-fn review_never_counted_header_counts_after_restart() {
-    let (world, _a, mut b) = two();
-    hold_a_batch(&mut b);
-    let c = world.id('C');
-    b.held.insert(
-        (c, 1),
-        Link {
-            hash: [8; 32],
-            previous: [0; 32],
-            first_write: 1,
-            last_write: 6,
-            quarantined: false,
-        },
-    );
-    let compacted = BTreeMap::from([(
-        A_ID,
-        FrontierBatch {
-            number: 1,
-            last_write: 4,
-        },
-    )]);
-    // Names A's batch 1 under a hash this device does not hold: it never counts.
-    let mut body = header(&world, &b, 'C', SNAPSHOT).body().clone();
-    body.frontier = BTreeMap::from([(A_ID, (1, [2; 32])), (c, (1, [2; 32]))]);
-    let signed = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
-    b.snapshots.compacted = compacted.clone();
-    let mut out = Vec::new();
-    b.keep_header(signed, &mut out);
-    b.give_late(true, &mut out);
-    let Some(Action::Snapshots { headers, .. }) = out
-        .iter()
-        .rev()
-        .find(|action| matches!(action, Action::Snapshots { .. }))
-        .cloned()
-    else {
-        panic!("headers kept");
-    };
-    assert!(!headers[0].counted);
-    // After a restart, the headers kept with the caller come back.
-    b.snapshots = super::Snapshots::default();
-    b.resume_snapshots(&headers, None, false, compacted);
-    let mut out = Vec::new();
-    b.give_late(true, &mut out);
-    assert_eq!(
-        out,
-        [late(vec![BTreeMap::from([(A_ID, 4)])])],
-        "after restart"
-    );
-}
-
 /// A header served first under a real snapshot's id does not hide the real one.
 #[test]
 fn review_same_id_shadows_genuine() {
@@ -1249,33 +1030,10 @@ fn review_same_id_shadows_genuine() {
         0,
         &mut out,
     );
-    assert_eq!(b.counting().len(), 1, "the genuine header counts");
+    assert_eq!(b.counting().count(), 1, "the genuine header counts");
 }
 
-/// A header that counted keeps its flag across a restart, so its late transactions stay
-/// quarantined for the compacted frontier once its signer is removed.
-#[test]
-fn a_counted_header_keeps_counting_for_the_compacted_frontier_after_a_restart() {
-    let (world, _a, mut b) = two();
-    hold_a_batch(&mut b);
-    let mut out = Vec::new();
-    b.on_snapshot(
-        Some(header(&world, &b, 'C', SNAPSHOT).encode()),
-        0,
-        &mut out,
-    );
-    let Some(Action::Snapshots { headers, .. }) = out
-        .iter()
-        .rev()
-        .find(|action| matches!(action, Action::Snapshots { .. }))
-        .cloned()
-    else {
-        panic!("headers kept");
-    };
-    assert!(headers[0].counted);
-}
-
-/// Headers past the limit are forgotten oldest first only if they never counted; a counting
+/// Headers past the limit are forgotten oldest first only if they do not count; a counting
 /// header goes only when another counting one reaches its frontier.
 #[test]
 fn eviction_keeps_counting_headers_others_do_not_reach() {
@@ -1307,27 +1065,6 @@ fn a_header_over_64_kib_is_too_large() {
         SnapshotHeader::decode(&bytes).unwrap_err().name(),
         "tooLarge"
     );
-}
-
-/// Compaction waits after a restart until the core has said what it holds quarantined.
-#[test]
-fn compaction_waits_for_the_core_state() {
-    let (world, a, mut b) = two();
-    stable_a_batch(&world, &a, &mut b);
-    b.options.compaction = true;
-    let mut out = Vec::new();
-    b.on_snapshot(
-        Some(header(&world, &b, 'C', SNAPSHOT).encode()),
-        0,
-        &mut out,
-    );
-    b.reports.core_known = false;
-    assert_eq!(prepare(&world, &mut b), []);
-    b.core_state(1, 0, 0, Vec::new(), BTreeMap::new());
-    assert!(matches!(
-        prepare(&world, &mut b).first(),
-        Some(Action::CompactTo { .. })
-    ));
 }
 
 /// A device not joining refuses a snapshot whose frontier names a batch it holds under
@@ -1366,13 +1103,7 @@ fn the_loaded_header_alone_is_kept_under_its_id() {
     let real = header(&world, &b, 'C', SNAPSHOT);
     b.on_snapshot(Some(real.encode()), 0, &mut Vec::new());
     let mut out = Vec::new();
-    b.snapshot_loaded(
-        SNAPSHOT,
-        &[(A_ID, 4)].into(),
-        &[(A_ID, 4)].into(),
-        false,
-        &mut out,
-    );
+    b.snapshot_loaded(SNAPSHOT, &[(A_ID, 4)].into(), &[(A_ID, 4)].into(), &mut out);
     let Some(Action::Snapshots { headers, .. }) = out
         .iter()
         .find(|action| matches!(action, Action::Snapshots { .. }))
@@ -1380,7 +1111,7 @@ fn the_loaded_header_alone_is_kept_under_its_id() {
         panic!("headers kept again");
     };
     assert_eq!(headers.len(), 1);
-    assert_eq!(headers[0].header, real.encode());
+    assert_eq!(headers[0], real.encode());
 }
 
 /// A header whose signer is not current does not make this device forget its own batches.
@@ -1432,8 +1163,8 @@ fn a_conflict_naming_its_own_snapshot_is_a_put_whose_reply_was_lost() {
 }
 
 /// A device that is not joining starts again from the snapshot: it asks for the content with
-/// `restart`, and once it is taken in drops what it was handed and not sealed, to be handed it
-/// again (8.4, "Using one").
+/// `restart`, and once it is taken in still seals what it was handed, as the core keeps its own
+/// transactions as they were (8.4, "Using one").
 #[test]
 fn a_device_not_joining_starts_again_from_a_snapshot() {
     let (world, _a, mut b) = two();
@@ -1455,70 +1186,15 @@ fn a_device_not_joining_starts_again_from_a_snapshot() {
         SNAPSHOT,
         &BTreeMap::from([(A_ID, 4)]),
         &BTreeMap::from([(A_ID, 4)]),
-        false,
         &mut Vec::new(),
     );
-    assert!(b.unsealed.is_empty(), "handed again");
+    assert_eq!(b.unsealed.len(), 1, "sealed as it is");
     assert_eq!(b.processed.get(&A_ID), Some(&1));
     assert!(b.batches_allowed(0));
 }
 
-/// A joining device that ends joining while its content loads still loaded it as a joiner:
-/// what it was handed stays, unless the caller says it started again, since it held
-/// transactions by then (8.4, "Using one").
-#[test]
-fn a_load_asked_for_while_joining_starts_again_only_over_transactions() {
-    for restarted in [false, true] {
-        let (world, _a, mut b) = two();
-        b.target = Some(BTreeMap::new());
-        b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
-        next(&mut b);
-        let mut out = Vec::new();
-        let header = header(&world, &b, 'C', SNAPSHOT).encode();
-        b.on_snapshot(Some(header), 0, &mut out);
-        assert!(
-            out.iter()
-                .any(|action| matches!(action, Action::LoadSnapshot { restart: false, .. }))
-        );
-        b.target = None;
-        b.unsealed.push_back(vec![vec![1, 2, 3]]);
-        let vector = BTreeMap::from([(A_ID, 4)]);
-        b.snapshot_loaded(SNAPSHOT, &vector, &vector, restarted, &mut Vec::new());
-        assert_eq!(b.unsealed.is_empty(), restarted);
-    }
-}
-
-/// The core moved the transactions of an own batch to a new id as it started again: that batch
-/// is fetched as another device's from then on, also when a crash came right after the load.
-#[test]
-fn own_batches_whose_transactions_moved_are_let_go_of() {
-    let (_world, _a, mut b) = two();
-    let own = b.own_ids[0];
-    for (number, last_write) in [(1, 2), (2, 5), (3, 6)] {
-        b.snapshots.own.insert((own, number), ([4; 32], last_write));
-        let mut chain = OwnChain::new(own);
-        (chain.number, chain.hash, chain.last_write) = (number, [4; 32], last_write);
-        b.chains.insert(own, chain);
-    }
-    b.fetched.insert(own, 3);
-    b.processed.insert(own, 3);
-    b.core_vector.insert(own, 6);
-    let mut out = Vec::new();
-    b.let_go_of_moved_batches(&mut out);
-    assert_eq!(out, [], "the core holds them all");
-    b.core_vector.insert(own, 3);
-    b.let_go_of_moved_batches(&mut out);
-    assert!(
-        matches!(&out[..], [Action::OwnBatchesDropped { from: 2, chain, .. }]
-            if (chain.number, chain.last_write) == (1, 2)),
-        "{out:?}"
-    );
-    assert_eq!((b.fetched[&own], b.processed[&own]), (1, 1));
-    assert!(b.batches_due);
-}
-
-/// A device that sealed batches beyond the snapshot's frontier starts again from it too: the
-/// core makes those writes again under a new id (8.4, "Using one").
+/// A device that sealed batches beyond the snapshot's frontier starts again from it too, and
+/// keeps them (8.4, "Using one").
 #[test]
 fn a_device_that_sealed_beyond_the_frontier_starts_again() {
     let (world, _a, mut b) = two();
@@ -1545,8 +1221,7 @@ fn a_device_that_sealed_beyond_the_frontier_starts_again() {
     );
 }
 
-/// A joining device gives the header's ids and the compaction option with the content to
-/// load. A content refused is not asked for again; a failure that may pass is.
+/// A joining device gives the header's ids with the content to load. A content refused is not asked for again; a failure that may pass is.
 #[test]
 fn a_refused_content_is_not_asked_for_again() {
     let (world, _a, mut b) = two();
@@ -1557,18 +1232,18 @@ fn a_refused_content_is_not_asked_for_again() {
         let mut out = Vec::new();
         b.on_snapshot(Some(header(&world, b, 'C', SNAPSHOT).encode()), 0, &mut out);
         out.into_iter().find_map(|action| match action {
-            Action::LoadSnapshot { ids, compacted, .. } => Some((ids, compacted)),
+            Action::LoadSnapshot { ids, .. } => Some(ids),
             _ => None,
         })
     };
-    let (ids, compacted) = load(&mut b).expect("a LoadSnapshot");
+    let ids = load(&mut b).expect("a LoadSnapshot");
     let header_ids: std::collections::BTreeSet<DeviceId> = header(&world, &b, 'C', SNAPSHOT)
         .body()
         .frontier
         .keys()
         .copied()
         .collect();
-    assert_eq!((ids, compacted), (header_ids, false));
+    assert_eq!(ids, header_ids);
     b.snapshot_not_loaded(SNAPSHOT, NotLoaded::Unreached, 0);
     assert!(
         load(&mut b).is_some(),
@@ -1643,13 +1318,7 @@ fn a_snapshot_not_taken_in_is_fetched_less_and_less_often() {
 
 /// The content of the snapshot `id`, asked for, is taken in.
 fn takes(b: &mut DatabaseSync, id: SnapshotId) {
-    b.snapshot_loaded(
-        id,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        false,
-        &mut Vec::new(),
-    );
+    b.snapshot_loaded(id, &BTreeMap::new(), &BTreeMap::new(), &mut Vec::new());
 }
 
 /// A relay that names another snapshot each time, whose content is never one, gets a few
@@ -1845,19 +1514,12 @@ fn a_content_no_key_opens_is_asked_for_again() {
 
 /// B joins from the snapshot of C whose frontier is A's batch 1 (writes 1 to 4), and holds no
 /// batch of A above it. Returns the headers B keeps with the caller.
-fn join_from_the_snapshot(
-    world: &World,
-    b: &mut DatabaseSync,
-) -> Vec<crate::protocol::events::KeptHeader> {
+fn join_from_the_snapshot(world: &World, b: &mut DatabaseSync) -> Vec<Vec<u8>> {
     join_at(world, b, 1)
 }
 
 /// B joins from a snapshot of C whose frontier is A's batch `number`, of writes 1 to 4.
-fn join_at(
-    world: &World,
-    b: &mut DatabaseSync,
-    number: u64,
-) -> Vec<crate::protocol::events::KeptHeader> {
+fn join_at(world: &World, b: &mut DatabaseSync, number: u64) -> Vec<Vec<u8>> {
     b.target = Some(BTreeMap::new());
     b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
     next(b);
@@ -1866,13 +1528,7 @@ fn join_at(
     let signed = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
     b.on_snapshot(Some(signed.encode()), 0, &mut Vec::new());
     let mut out = Vec::new();
-    b.snapshot_loaded(
-        SNAPSHOT,
-        &[(A_ID, 4)].into(),
-        &[(A_ID, 4)].into(),
-        false,
-        &mut out,
-    );
+    b.snapshot_loaded(SNAPSHOT, &[(A_ID, 4)].into(), &[(A_ID, 4)].into(), &mut out);
     out.into_iter()
         .find_map(|action| match action {
             Action::Snapshots { headers, .. } => Some(headers),
@@ -1972,7 +1628,6 @@ fn the_frontier_batch_is_named_after_a_restart() {
         &headers,
         Some((SNAPSHOT, BTreeMap::from([(A_ID, 4)]))),
         false,
-        BTreeMap::new(),
     );
     assert_eq!(removal_of_a(&world, &a, &mut b), (1, Some(HASH)));
 }
@@ -2001,7 +1656,6 @@ fn a_broken_start_stays_broken_after_a_restart() {
         &headers,
         Some((SNAPSHOT, BTreeMap::from([(A_ID, 4)]))),
         true,
-        BTreeMap::new(),
     );
     assert_eq!(removal_of_a(&world, &a, &mut b), (0, None));
 }
@@ -2175,32 +1829,6 @@ fn a_frontier_names_no_batch_of_an_own_id_that_was_set_aside() {
     assert_eq!(b.highest_known(earlier, 1, 2), Some((2, [2; 32])));
 }
 
-/// A snapshot that another covers says nothing of what is late: a device that joined later may
-/// know only the other, and must judge as the rest do (8.4, "Late transactions").
-#[test]
-fn a_covered_snapshot_makes_nothing_late() {
-    let (world, _a, mut b) = two();
-    hold_a_batch(&mut b);
-    let c = world.id('C');
-    let link = Link {
-        hash: [2; 32],
-        previous: [0; 32],
-        first_write: 1,
-        last_write: 3,
-        quarantined: false,
-    };
-    b.held.insert((c, 1), link);
-    let earlier = header(&world, &b, 'C', SNAPSHOT);
-    let mut body = header(&world, &b, 'C', [8; 16]).body().clone();
-    body.frontier.insert(c, (1, [2; 32]));
-    let later = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
-    let mut out = Vec::new();
-    b.snapshots.known = vec![earlier.clone()];
-    assert_eq!(b.late_frontiers(), [[(A_ID, 4)].into()]);
-    b.keep_header(later, &mut out);
-    assert_eq!(b.late_frontiers(), [[(A_ID, 4), (c, 3)].into()]);
-}
-
 /// A snapshot in a compression this version does not know, or whose content is larger than its
 /// options allow once decompressed: a joining device takes the batches instead, without a
 /// word; a device that needs the snapshot says why it cannot take it, and does not ask again.
@@ -2260,4 +1888,26 @@ fn a_content_it_cannot_decompress_is_not_downloaded() {
             }
         }
     }
+}
+
+/// B removes A and C at once. The relay takes no cut-off below the frontier of a snapshot whose
+/// signer stays (6.7), so the signer, C, goes first, and its snapshot with it.
+#[test]
+fn of_several_devices_the_signer_of_the_snapshot_is_removed_first() {
+    let (world, a, mut b) = two();
+    let mut out = Vec::new();
+    let header = header(&world, &b, 'C', SNAPSHOT).encode();
+    b.on_snapshot(Some(header), 0, &mut out);
+    assert!(b.current_header().is_some());
+    let devices = [a.fingerprint, world.fingerprint('C')];
+    b.sign_removals(&devices, &world.random, &mut out).unwrap();
+    let removed =
+        b.outbox_entries
+            .iter()
+            .map(|entry| match Entry::decode(entry).unwrap().body().kind {
+                Kind::RemoveDevice { device, .. } => device,
+                _ => panic!("a removal"),
+            });
+    let expected = [world.fingerprint('C'), a.fingerprint];
+    assert_eq!(removed.collect::<Vec<_>>(), expected);
 }

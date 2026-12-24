@@ -1,0 +1,170 @@
+{
+  "id": "offline-001",
+  "description": "B is offline for three months. Its old edits do not replace A's newer ones: a conflict under keepBoth, the later value under lastWins, and counter and set changes count once.",
+  "spec": [
+    "merge-rules.md#51-keepboth",
+    "merge-rules.md#52-lastwins",
+    "merge-rules.md#53-counter"
+  ],
+  "schema": {
+    "version": 1,
+    "collections": {
+      "items": {
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number",
+            "conflicts": "lastWins"
+          },
+          "stock": {
+            "type": "counter"
+          },
+          "tags": {
+            "type": "array",
+            "items": "string",
+            "conflicts": "set"
+          }
+        }
+      }
+    }
+  },
+  "devices": [
+    "A",
+    "B"
+  ],
+  "steps": [
+    {
+      "device": "A",
+      "time": 1000,
+      "op": "insert",
+      "collection": "items",
+      "values": {
+        "id": "r1",
+        "name": "Tea",
+        "price": 3,
+        "stock": 10,
+        "tags": [
+          "hot"
+        ]
+      }
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "device": "B",
+      "time": 2000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Black tea",
+        "price": 4
+      }
+    },
+    {
+      "device": "B",
+      "time": 2100,
+      "op": "add",
+      "collection": "items",
+      "key": "r1",
+      "field": "stock",
+      "amount": -2
+    },
+    {
+      "device": "B",
+      "time": 2200,
+      "op": "setAdd",
+      "collection": "items",
+      "key": "r1",
+      "field": "tags",
+      "value": "black"
+    },
+    {
+      "device": "B",
+      "time": 2300,
+      "op": "setRemove",
+      "collection": "items",
+      "key": "r1",
+      "field": "tags",
+      "value": "hot"
+    },
+    {
+      "device": "A",
+      "time": 8000000000,
+      "op": "update",
+      "collection": "items",
+      "key": "r1",
+      "values": {
+        "name": "Green tea",
+        "price": 5
+      }
+    },
+    {
+      "device": "A",
+      "time": 8000000100,
+      "op": "add",
+      "collection": "items",
+      "key": "r1",
+      "field": "stock",
+      "amount": 7
+    },
+    {
+      "device": "A",
+      "time": 8000000200,
+      "op": "setAdd",
+      "collection": "items",
+      "key": "r1",
+      "field": "tags",
+      "value": "green"
+    },
+    {
+      "sync": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "expect": {
+    "items": {
+      "r1": {
+        "values": {
+          "id": "r1",
+          "name": "Green tea",
+          "price": 5,
+          "stock": 15,
+          "tags": [
+            "black",
+            "green"
+          ]
+        },
+        "conflicts": {
+          "name": {
+            "base": "Tea",
+            "versions": [
+              {
+                "value": "Black tea",
+                "device": "B",
+                "time": 2000
+              },
+              {
+                "value": "Green tea",
+                "device": "A",
+                "time": 8000000000
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

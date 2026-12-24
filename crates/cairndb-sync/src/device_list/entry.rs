@@ -561,8 +561,9 @@ fn cutoffs(item: &Item) -> Result<BTreeMap<DeviceId, LastBatch>, Error> {
             Item::Null => None,
             hash => Some(fixed(hash)?),
         };
-        // `[0, null]` for no batch, otherwise a number and its hash.
-        if (number == 0) != hash.is_none() {
+        // `[0, null]` for no batch, otherwise a number and its hash. No batch has a number above
+        // 2^63 - 1, the highest a relay's store can hold.
+        if (number == 0) != hash.is_none() || i64::try_from(number).is_err() {
             return Err(Error::InvalidEntry);
         }
         cutoffs.insert(fixed(id)?, LastBatch { number, hash });

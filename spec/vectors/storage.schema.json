@@ -107,6 +107,15 @@
       "propertyNames": { "pattern": "^[0-9a-f]{32}$" },
       "additionalProperties": { "type": "integer", "minimum": 1 }
     },
+    "own": {
+      "type": "object",
+      "required": ["entries", "lines"],
+      "properties": {
+        "entries": { "type": "array", "items": { "$ref": "#/$defs/hex" } },
+        "lines": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    },
     "errorName": {
       "enum": ["invalidEncoding", "invalidValue", "schemaMismatch", "writeIdReused", "exists", "notFound", "required", "formatTooNew", "counterOverflow"]
     },
@@ -276,24 +285,6 @@
         },
         {
           "type": "object",
-          "required": ["compact", "expect"],
-          "properties": {
-            "compact": { "$ref": "#/$defs/frontier" },
-            "note": { "type": "string" },
-            "expect": {
-              "type": "object",
-              "required": ["transactions", "writes"],
-              "properties": {
-                "transactions": { "type": "integer", "minimum": 0 },
-                "writes": { "type": "integer", "minimum": 0 }
-              },
-              "additionalProperties": false
-            }
-          },
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
           "required": ["snapshot", "expect"],
           "properties": {
             "snapshot": { "$ref": "#/$defs/frontier" },
@@ -319,6 +310,27 @@
               "properties": { "error": { "$ref": "#/$defs/errorName" } },
               "additionalProperties": false
             }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["take", "from", "expect"],
+          "properties": {
+            "take": { "$ref": "#/$defs/deviceId" },
+            "from": { "$ref": "#/$defs/frontier" },
+            "note": { "type": "string" },
+            "expect": { "$ref": "#/$defs/own" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["restart", "expect"],
+          "properties": {
+            "restart": { "$ref": "#/$defs/bytes" },
+            "note": { "type": "string" },
+            "expect": { "$ref": "#/$defs/own" }
           },
           "additionalProperties": false
         },

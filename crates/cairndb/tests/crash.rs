@@ -12,9 +12,8 @@
 //! - every few kills, its change log, sent to a new device, is taken in whole, and each
 //!   transaction it held after an earlier kill is unchanged: no write id is used twice.
 //!
-//! A second run has the child compact its log now and then (`spec/storage.md` section 5.8), so
-//! kills land in compactions too. A third has it start again now and then from a snapshot's
-//! content made by another device (section 5.9), keeping its own writes: after each kill the
+//! A second run has the child start again now and then from a snapshot's content made by
+//! another device (`spec/storage.md` section 5.9), keeping its own writes: after each kill the
 //! database holds that device's writes whole or not at all.
 //!
 //! A kill ends the process but keeps what the operating system has not yet written to disk, so
@@ -40,10 +39,6 @@ use cairndb::{
 /// The newest schema version the test moves to.
 const NEWEST: u32 = 6;
 
-/// The bound of a take's offset: a start from a snapshot under a new device id needs one in
-/// `1..2^39` (`spec/storage.md` section 15.1).
-const TAKE_OFFSETS: u64 = 1 << 39;
-
 /// Version `version` of the schema. From version 2 on, each version adds a field to `items`
 /// that a migration step fills from `name`, so each move translates every write.
 fn schema(version: u32) -> Schema {
@@ -57,7 +52,6 @@ fn schema(version: u32) -> Schema {
     for v in 2..=version {
         items[format!("n{v}")] = json!({ "type": "string" });
     }
-    // History keeps the latest write only, so that compaction can remove the others.
     let mut collection = json!({
         "primaryKey": "id", "fields": items, "indexes": [["name"]], "history": { "changes": 1 }
     });
@@ -147,7 +141,6 @@ fn crash_child() {
     let dir = PathBuf::from(dir);
     let newest = u32::try_from(setting("CAIRNDB_CRASH_NEWEST", 1)).expect("small");
     let mut random = Random(setting("CAIRNDB_CRASH_CHILD_SEED", 1));
-    let compact = std::env::var_os("CAIRNDB_CRASH_COMPACT").is_some();
     let content = std::env::var_os("CAIRNDB_CRASH_RESTART")
         .map(|path| std::fs::read(path).expect("the snapshot's content"));
     let mut restart = SnapshotLoad::default();
@@ -165,28 +158,15 @@ fn crash_child() {
         db.insert("totals", &record(&json!({ "id": "all" })))
             .expect("inserts");
     }
-    if compact {
-        compact_first(&mut db, &mut out);
-    }
     loop {
         let key = format!("k{}", random.below(40));
         let name = format!("item {}", random.below(1000));
         if let Some(content) = content.as_ref().filter(|_| random.below(4) == 0) {
-            // A start under a new device id moves the records of the ids it leaves by a
-            // take's offset: one in `1..2^39`, drawn for each load (`spec/storage.md` section
-            // 15.1). That start comes once a stop between a transaction's record and its
-            // commit had the database take a new id when it opened.
-            restart.offset = 1 + random.below(TAKE_OFFSETS - 1);
             db.load_snapshot(&mut content.as_slice(), &restart)
                 .expect("starts again from the snapshot");
             writeln!(out, "started again")
                 .and_then(|()| out.flush())
                 .expect("prints");
-        }
-        if compact && random.below(8) == 0 {
-            // A device alone holds every write it made: its whole log is a stable frontier.
-            let vector = db.version_vector().expect("reads");
-            db.compact_to(&vector).expect("compacts");
         }
         // Writes to `items` may fail (a record that exists, or none): that is fine here.
         let _ = match random.below(10) {
@@ -307,28 +287,6 @@ struct Run {
     last: Option<String>,
 }
 
-/// A few runs of updates to one record each, then a compaction: every child has something to
-/// remove, so each kill may land while it does.
-fn compact_first(db: &mut Database, out: &mut impl Write) {
-    for n in 0..3 {
-        let key = format!("c{n}");
-        let _ = db.insert("items", &record(&json!({ "id": key, "name": "new" })));
-        for i in 0..4 {
-            db.update(
-                "items",
-                &key,
-                &record(&json!({ "name": format!("name {i}") })),
-            )
-            .expect("updates");
-        }
-    }
-    let vector = db.version_vector().expect("reads");
-    db.compact_to(&vector).expect("compacts");
-    writeln!(out, "compacted")
-        .and_then(|()| out.flush())
-        .expect("prints");
-}
-
 /// When to kill the child.
 enum Kill {
     /// This long after it printed that it starts to open the database. Counting from that
@@ -365,9 +323,6 @@ fn run_child(dir: &Path, newest: u32, seed: u64, kill: &Kill, mode: Mode) -> Run
     let mut command = Command::new(std::env::current_exe().expect("the test binary"));
     match mode {
         Mode::Plain => {}
-        Mode::Compact => {
-            command.env("CAIRNDB_CRASH_COMPACT", "1");
-        }
         Mode::Restart => {
             command.env("CAIRNDB_CRASH_RESTART", dir.join(SNAPSHOT_FILE));
         }
@@ -552,17 +507,6 @@ fn a_database_killed_at_any_moment_opens_whole() {
     kill_runs(setting("CAIRNDB_CRASH_KILLS", 20), Mode::Plain);
 }
 
-/// The same, with the child compacting its log now and then: a kill part way through a
-/// compaction leaves the database whole. The log is then not sent to a new device, since its
-/// start is gone; the schema stays at version 1, where nothing is translated.
-#[test]
-fn a_database_killed_while_compacting_opens_whole() {
-    if std::env::var_os("CAIRNDB_CRASH_CHILD").is_some() {
-        return;
-    }
-    kill_runs(setting("CAIRNDB_CRASH_KILLS", 20) / 2, Mode::Compact);
-}
-
 /// The same, with the child starting again now and then from another device's snapshot while
 /// it writes: a kill part way through leaves the database whole, holding that device's writes
 /// whole or not at all. The schema stays at version 1, the snapshot's.
@@ -578,8 +522,6 @@ fn a_database_killed_while_starting_again_from_a_snapshot_opens_whole() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Plain,
-    /// It compacts its log now and then.
-    Compact,
     /// It starts again now and then from the snapshot in [`SNAPSHOT_FILE`].
     Restart,
 }
@@ -628,14 +570,12 @@ fn check_restart(dir: &Path, (id, last): (DeviceId, u64)) -> bool {
 }
 
 fn kill_runs(kills: u64, mode: Mode) {
-    let compact = mode == Mode::Compact;
     let mut random = Random(setting("CAIRNDB_CRASH_SEED", 0x5eed));
     let dir = std::env::temp_dir().join(format!(
         "cairndb-crash-{}-{}",
         std::process::id(),
         match mode {
             Mode::Plain => "plain",
-            Mode::Compact => "compact",
             Mode::Restart => "restart",
         }
     ));
@@ -645,13 +585,6 @@ fn kill_runs(kills: u64, mode: Mode) {
     let mut held_before = BTreeMap::new();
     let mut started_again = false;
     let other = (mode == Mode::Restart).then(|| make_snapshot(&dir));
-    if compact {
-        // One child runs until it compacted, so the database has something compacted whatever
-        // the kills below land on; each later child compacts again as it starts.
-        let run = run_child(&dir, 1, 1, &Kill::AtLine("compacted"), mode);
-        assert!(run.opened, "the first child never opened");
-        check(&dir, 1, run.last.as_deref(), None);
-    }
     // Each kill waits for the child to start opening, so it lands while the child opens, moves
     // or writes. A kill before that, of a child that never printed its first line, counts for
     // nothing: run until `kills` kills landed after it.
@@ -677,7 +610,6 @@ fn kill_runs(kills: u64, mode: Mode) {
             (true, true) => writing += 1,
         }
         commits += run.commits;
-        // A start again makes the child's unsent writes again under the same write ids.
         let full = mode == Mode::Plain && run_number % 10 == 9;
         check(
             &dir,
@@ -711,22 +643,13 @@ fn kill_runs(kills: u64, mode: Mode) {
         other.is_none() || started_again,
         "the child never started again from the snapshot"
     );
-    if compact {
-        let db = open(&dir.join("db.sqlite"), &dir.join("devices"), 1).expect("opens");
-        assert!(
-            !db.compacted().expect("reads").is_empty(),
-            "the child never compacted anything"
-        );
-        db.close().expect("closes");
-    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A database stopped after it recorded a transaction's write number and before the
 /// transaction committed takes a new device id when it opens again (`spec/storage.md` section
 /// 4.5), so its earlier writes are under an id that is no longer the current one. A start
-/// again from a snapshot then cannot make them again in place: it needs a take's offset
-/// (section 15.1), and with one it holds the snapshot's writes whole.
+/// again from a snapshot leaves both ids and their writes as they are.
 #[test]
 fn a_database_that_took_a_new_id_after_a_stop_starts_again_from_a_snapshot() {
     if std::env::var_os("CAIRNDB_CRASH_CHILD").is_some() {
@@ -759,21 +682,14 @@ fn a_database_that_took_a_new_id_after_a_stop_starts_again_from_a_snapshot() {
     let mut load = SnapshotLoad::default();
     load.restart = true;
     let content = std::fs::read(dir.join(SNAPSHOT_FILE)).expect("reads");
-    // Without an offset the start is refused before it changes anything.
-    let refused = db
-        .load_snapshot(&mut content.as_slice(), &load)
-        .expect_err("a start under a new id without an offset");
-    assert_eq!(refused.kind(), cairndb::ErrorKind::InvalidValue);
-    db.close().expect("closes");
-    assert!(
-        !check_restart(&dir, other),
-        "a refused start took writes in"
-    );
-    check(&dir, 1, None, None);
-    let mut db = open(&path, &devices, 1).expect("opens");
-    load.offset = TAKE_OFFSETS - 1;
+    let own = |db: &Database| -> Vec<_> {
+        let entries = db.entries_since(&BTreeMap::new()).expect("reads");
+        entries.into_iter().take(3).collect()
+    };
+    let (now, before) = (db.device_id(), own(&db));
     db.load_snapshot(&mut content.as_slice(), &load)
         .expect("starts again from the snapshot");
+    assert_eq!((db.device_id(), own(&db)), (now, before));
     db.close().expect("closes");
     assert!(check_restart(&dir, other), "the snapshot is not held");
     check(&dir, 1, None, None);

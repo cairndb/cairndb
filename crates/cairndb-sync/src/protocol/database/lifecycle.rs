@@ -36,6 +36,9 @@ pub(super) struct Lifecycle {
     pub(super) previous: Option<Previous>,
     /// Why new keys are needed, once asked for; cleared when they are given.
     new_keys_needed: Option<NewKeysReason>,
+    /// Why new keys are needed once the change of keys under way ends. Not kept across a
+    /// restart: the caller finds the writes that wait for it (`idNotOwned`, 7.9).
+    newer_keys_needed: Option<NewKeysReason>,
     /// Where this device stands about its own removal.
     removal: Removal,
     /// The hash of the reset this device made, until the relay answers it.
@@ -185,6 +188,14 @@ impl DatabaseSync {
                 reason,
             });
         }
+    }
+
+    /// [`Self::needs_new_keys`], also when a change of keys is under way: then once it ends.
+    pub(super) fn needs_newer_keys(&mut self, reason: NewKeysReason) {
+        if self.lifecycle.previous.is_some() {
+            self.lifecycle.newer_keys_needed = Some(reason);
+        }
+        self.needs_new_keys(reason);
     }
 
     /// The core writes under an id the keys do not own (7.9): new keys, and until then nothing
@@ -470,6 +481,7 @@ impl DatabaseSync {
             checking: None,
         });
         self.lifecycle.new_keys_needed = None;
+        self.lifecycle.newer_keys_needed = None;
         Ok(())
     }
 
@@ -879,6 +891,9 @@ impl DatabaseSync {
             fingerprint,
             sequence,
         });
+        if let Some(reason) = self.lifecycle.newer_keys_needed.take() {
+            self.needs_new_keys(reason);
+        }
     }
 
     /// The relay refused the entry adding the new keys for good (at once, or learned at a
@@ -909,6 +924,7 @@ impl DatabaseSync {
         self.fingerprint = old;
         self.own_ids = self.known_ids(&old);
         self.lifecycle.new_keys_needed = None;
+        self.lifecycle.newer_keys_needed = None;
         self.needs_new_keys(NewKeysReason::KeysRefused);
         if self.session != Session::Stopped {
             self.session = Session::Closed;
@@ -1229,6 +1245,9 @@ impl DatabaseSync {
     /// of it waits (a batch the relay never takes is dropped and the chain goes back, 7.5),
     /// else the batch before the first that waits.
     pub(super) fn last_held(&self, id: DeviceId, cap: u64) -> LastBatch {
+        let cap = self
+            .given_up(&id)
+            .map_or(cap, |from| cap.min(from.saturating_sub(1)));
         let received = self.last_received(id, cap);
         let first_waiting = self
             .unacked

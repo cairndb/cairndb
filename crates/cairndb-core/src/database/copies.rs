@@ -135,7 +135,8 @@ impl Database {
     }
 
     /// What the record outside the file holds for the id whose `dev` is `dev`, as this file
-    /// knows it: its write number plus the batch numbers claimed under it.
+    /// knows it: its write number, or that of the last write set aside, plus the batch numbers
+    /// claimed under it. Setting writes aside lowers `held` and leaves the record.
     #[cfg(feature = "sync")]
     pub(crate) fn version_of(&self, dev: i64) -> Result<u64> {
         let held: i64 = self
@@ -145,12 +146,13 @@ impl Database {
         let held = u64::try_from(held).map_err(|_| {
             crate::error::Error::new(ErrorKind::Storage, "a write number is negative")
         })?;
-        Ok(held + self.claimed_of(dev)?)
+        Ok(held.max(self.last_set_aside(dev)?) + self.claimed_of(dev)?)
     }
 
     /// From now on, what new writes saw of the id `dev` is capped at the last write of a batch
-    /// the file holds for it: its other writes may be another copy's, which that copy sends,
-    /// or a restored file's, which no device sends (`spec/storage.md` section 4.5).
+    /// the file holds for it, or at the last write a snapshot brought of it: its other writes
+    /// may be another copy's, which that copy sends, or a restored file's, which no device
+    /// sends (`spec/storage.md` section 4.5).
     /// Only a database that syncs caps: without sync no other device takes its writes in.
     pub(crate) fn cap_saw_of(&self, dev: i64) -> Result<()> {
         if super::meta::meta(&self.conn, "syncId")?.is_none() {
@@ -168,8 +170,9 @@ impl Database {
         let rows = self
             .conn
             .prepare_cached(
-                "SELECT d.id, d.held, (SELECT coalesce(max(b.last), 0) FROM cairn_batches b
-                   WHERE b.dev = d.dev AND b.quarantined = 0)
+                "SELECT d.id, d.held,
+                   max(d.brought, (SELECT coalesce(max(b.last), 0) FROM cairn_batches b
+                                   WHERE b.dev = d.dev AND b.quarantined = 0))
                  FROM cairn_devices d WHERE d.capped = 1",
             )?
             .query_map([], |r| {
@@ -181,12 +184,12 @@ impl Database {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut caps = Vec::new();
-        for (id, held, sealed) in rows {
-            if sealed < held {
+        for (id, held, known) in rows {
+            if known < held {
                 let id: DeviceId = id.try_into().map_err(|_| {
                     crate::error::Error::new(ErrorKind::Storage, "a device id is not 16 bytes")
                 })?;
-                caps.push((id, u64::try_from(sealed).unwrap_or(0)));
+                caps.push((id, u64::try_from(known).unwrap_or(0)));
             }
         }
         Ok(caps)

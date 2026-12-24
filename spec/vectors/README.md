@@ -193,13 +193,14 @@ Byte strings are lower-case hexadecimal. A long one is written as `{"parts": [..
 | `{"export": {}, "expect": [lines]}` | Exports every collection (or `{"collections": [...]}`, those). The text MUST be the lines, each ended by a line feed. |
 | `{"import": {"lines": [lines], "onExisting": "replace"}, "expect": {"records": 1, "replaced": 1, "skipped": 0}}` | Imports the lines, each ended by a line feed (or `"text": "…"`, the input as it is), with `onExisting` (`fail` when left out) and `maxLineBytes` (4 MiB when left out). The counts of records inserted, replaced and skipped MUST be these; or, with `"expect": {"error": "exists", "line": 3}`, the import MUST fail with this error, its message naming the line (`line 3: …`), and store nothing. |
 | `{"column": {"collection": "c", "key": "big", "field": "n"}, "expect": {"blob": "…"}}` | The record column of that field in the database file MUST hold these bytes (`blob`) or this text (`text`). |
-| `{"compact": {"<device id>": 3}, "expect": {"transactions": 1, "writes": 1}}` | Compacts at that frontier ([storage.md section 5.8](../storage.md#58-compaction)); it MUST remove that many transactions' writes and that many writes. |
-| `{"snapshot": {"<device id>": 3}, "expect": {"content": "…"}}` | The snapshot content at that frontier ([storage.md section 5.9](../storage.md#59-snapshot-content)) MUST be these bytes. A new, empty database that loads it, taking a compacted content (as the caller does only with sync's `compaction` option on), MUST hold the frontier as its version vector and show the same records. |
-| `{"load": "…", "expect": {"error": "invalidEncoding"}}` | A new, empty database, taking a compacted content, MUST refuse to load this content with this error, and stay empty. |
+| `{"snapshot": {"<device id>": 3}, "expect": {"content": "…"}}` | The snapshot content at that frontier ([storage.md section 5.9](../storage.md#59-snapshot-content)) MUST be these bytes. A new, empty database that loads it MUST hold the frontier as its version vector and show the same records. |
+| `{"load": "…", "expect": {"error": "invalidEncoding"}}` | A new, empty database MUST refuse to load this content with this error, and stay empty. |
+| `{"take": "<new id>", "from": {"<device id>": 1}, "expect": {"entries": [entries], "lines": [lines]}}` | The device takes this id, and the transactions above the numbers in `from` move under it ([storage.md section 15.1](../storage.md#151-tables-for-sync-and-encryption-phase-2), "Taking a device id"). The entries under its id MUST then be these bytes (with `device` in place of the id it had), and an export with conflicts these lines. |
+| `{"restart": "…", "expect": {"entries": [entries], "lines": [lines]}}` | The device starts again from this content ([storage.md section 5.9](../storage.md#59-snapshot-content), "Starting again"). The entries under its id and the export MUST be these, as for `take`. |
 
 `note`, where given, says what a step tests. In `values`, `{"$bytes": "00ff"}` is a `bytes` value and `{"$repeat": "a", "times": 1048577}` a string of the text repeated; whole numbers MUST be read exactly, as for query vectors.
 
-A runner that cannot read the database file, such as a binding's, skips `forms`, `ids` and `column` steps, and one whose API has no snapshots skips `compact`, `snapshot` and `load` steps; it says how many it skipped, and the core's runner makes them. A binding's runner still checks every hash and id through the entries: a transaction under another hash is refused, and the record a received entry makes shows each field by its id. `schema-003` and `schema-004` each take in one entry made under the hash they share.
+A runner that cannot read the database file, such as a binding's, skips `forms`, `ids` and `column` steps, and one whose API has no snapshots skips `snapshot`, `load`, `take` and `restart` steps; it says how many it skipped, and the core's runner makes them. A binding's runner still checks every hash and id through the entries: a transaction under another hash is refused, and the record a received entry makes shows each field by its id. `schema-003` and `schema-004` each take in one entry made under the hash they share.
 
 Not covered here: a received `saw` that names the receiving device (its id differs between runners), and a local write of NaN or an infinity (JSON cannot write them; the core's own tests cover them).
 
@@ -217,7 +218,8 @@ Not covered here: a received `saw` that names the receiving device (its id diffe
 | `export-002` | An export with conflicts. |
 | `import-001` | What an import does with a key the database holds: `fail`, `skip` and `replace`. |
 | `import-002` | Line ends, blank lines, a skipped line's values, `maxLineBytes` and its value count, and a replaced counter difference beyond 64 bits. |
-| `snapshot-001` | A snapshot's content after compaction, with a transaction given as its row only; contents refused whole. |
+| `snapshot-001` | A snapshot's content, and contents refused whole. |
+| `take-001`, `restart-001` | Transactions never sent: moved under the id of new keys, and kept byte for byte when the device starts again from a snapshot with newer edits. |
 
 ### Checks
 

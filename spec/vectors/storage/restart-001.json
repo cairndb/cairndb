@@ -1,0 +1,88 @@
+{
+  "id": "restart-001",
+  "description": "A device with two transactions it never sent starts again from a snapshot that holds newer edits. Its transactions stay byte for byte: the old edit is in conflict with the newer one, which shows, and both counter changes count once.",
+  "spec": [
+    "storage.md#59-snapshot-content"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "notes": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "likes": {
+              "type": "counter"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "receive": [
+        "86505862b660a1fecc3d6973a0995d7c917901a00158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad6581871903e8000101616e0181840301686b656570426f7468656669727374"
+      ],
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "update",
+          "collection": "notes",
+          "key": "n",
+          "values": {
+            "text": "old"
+          }
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000001a1505862b660a1fecc3d6973a0995d7c9179010158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad6581871907d0000201616e0181840301686b656570426f7468636f6c64",
+        "digest": "c8200a8064c6ff990ed6273c9c5b5ad054f1b1e2477adac0b5e4b732792a1c6a"
+      }
+    },
+    {
+      "time": 3000,
+      "transaction": [
+        {
+          "op": "add",
+          "collection": "notes",
+          "key": "n",
+          "field": "likes",
+          "amount": 1
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000002a1505862b660a1fecc3d6973a0995d7c9179010158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad658187190bb8000201616e0181840202f601",
+        "digest": "42d5564a114b68b163957c3eeb0a9a7a7b245605e0cc95a35090778acd45e9ef"
+      }
+    },
+    {
+      "restart": "0000003c8501a1505862b660a1fecc3d6973a0995d7c917903a081820158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad65030000005586505862b660a1fecc3d6973a0995d7c917901a00158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad6581871903e8000101616e0181840301686b656570426f74686566697273740000005586505862b660a1fecc3d6973a0995d7c917902a00158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad658187191f40000201616e0181840301686b656570426f7468656e657765720000004886505862b660a1fecc3d6973a0995d7c917903a00158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad658187191f40010201616e0181840202f602",
+      "expect": {
+        "entries": [
+          "86504100000000000000000000000000000001a1505862b660a1fecc3d6973a0995d7c9179010158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad6581871907d0000201616e0181840301686b656570426f7468636f6c64",
+          "86504100000000000000000000000000000002a1505862b660a1fecc3d6973a0995d7c9179010158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad658187190bb8000201616e0181840202f601"
+        ],
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"notes\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"notes\",\"conflicts\":{\"delete\":false,\"fields\":{\"text\":{\"base\":\"first\",\"versions\":[\"old\",\"newer\"]}}},\"key\":\"n\",\"values\":{\"likes\":\"3\",\"text\":\"newer\"}}"
+        ]
+      }
+    }
+  ]
+}

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cairndb_core::{Database, Error, ErrorKind, Result, SyncChange, SyncMeta, SyncRecord};
 use cairndb_sync::batch::{Link, OwnChain};
 use cairndb_sync::device_list::{DeviceId, DeviceList, Fingerprint, SyncId, device_id};
-use cairndb_sync::protocol::{KeptHeader, Stored, SyncState, Unacknowledged};
+use cairndb_sync::protocol::{Stored, SyncState, Unacknowledged};
 
 use super::keys;
 use crate::encryption::KeyStore;
@@ -93,6 +93,7 @@ pub(super) fn resume(db: &Database, store: &dyn KeyStore) -> Result<Option<Resum
                 .iter()
                 .find(|b| b.device == sent.device && b.number == sent.number)
                 .map(|b| (b.previous, b.first.saturating_sub(1))),
+            sent: sent.may_be_stored,
         })
         .collect();
     let stored = Stored {
@@ -111,14 +112,7 @@ pub(super) fn resume(db: &Database, store: &dyn KeyStore) -> Result<Option<Resum
         reports: record.reports.clone(),
         previous_device,
         excluded: others_excluded(db, &own)?,
-        snapshots: record
-            .snapshots
-            .iter()
-            .map(|(header, counted)| KeptHeader {
-                header: header.clone(),
-                counted: *counted,
-            })
-            .collect(),
+        snapshots: record.snapshots.clone(),
     };
     Ok(Some(Resumed {
         stored,
@@ -136,7 +130,7 @@ fn others_excluded(db: &Database, own: &[DeviceId]) -> Result<BTreeSet<DeviceId>
 
 /// This device's own ids that its keys own: those the device list binds to its keys (or its
 /// old keys, while a change waits), the ids its own batches are under, and the ids its keys
-/// derive. An id the core took that no keys own (after a copy, or a cut-off or late rule that
+/// derive. An id the core took that no keys own (after a copy, or a cut-off that
 /// set this device's writes aside) is left out: the machine never seals under it, and the host
 /// makes new keys.
 fn bound_ids(

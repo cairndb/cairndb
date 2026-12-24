@@ -7,6 +7,7 @@ use super::crash::{self, Crash};
 use super::flows::{delete_covered, started_from_a_snapshot};
 use super::snapshot_waits::{assert_up_to_date, with_a_snapshot};
 use super::*;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use cairndb::sync::{RecoveryError, RecoveryUpdate};
@@ -165,7 +166,7 @@ fn the_words_bring_back_what_only_a_snapshot_holds() {
         world.start_recovery(new, identity, None);
         world.run_until(|w| has_loaded(w, new));
         assert_eq!(world.devices[new].records(), before);
-        assert!(started_from_a_snapshot(&mut world, new));
+        assert!(started_from_a_snapshot(&world, new));
         remove_lost(&mut world, new);
         world.pass(200);
         assert_up_to_date(&world, &[new]);

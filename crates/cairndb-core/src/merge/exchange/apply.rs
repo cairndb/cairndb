@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::entry::{Received, ReceivedWrite, decode};
 use super::queue::Queue;
-use super::set_aside::{Replaces, Rules};
+use super::set_aside::Rules;
 use super::{ApplyReport, Entry, ToCompute, encoding};
 use crate::database::{Database, Durability, set_meta};
 use crate::error::{Error, ErrorKind, Result, err};
@@ -26,11 +26,11 @@ use crate::sort::{sort, sort_by_key};
 use crate::storage::{derived, kind};
 
 /// The records a taken-in entry touched.
-pub(super) type TouchedRecords = BTreeSet<(CollectionId, String)>;
+pub(crate) type TouchedRecords = BTreeSet<(CollectionId, String)>;
 
 /// What [`Database::in_received_transaction`] does with the work done before an error.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Partly {
+pub(crate) enum Partly {
     /// Committed: each entry had its own savepoint.
     Kept,
     /// Rolled back.
@@ -146,7 +146,7 @@ impl Database {
     /// fails, what it did before is kept or undone as `partly` says; if computing the records
     /// it left ([`Database::to_compute`]) fails, all of it is undone whatever `partly` says.
     /// The records `work` lists as touched are given to the live queries once it commits.
-    pub(super) fn in_received_transaction<T>(
+    pub(crate) fn in_received_transaction<T>(
         &mut self,
         partly: Partly,
         work: impl FnOnce(&mut Self, &mut Vec<TouchedRecords>) -> Result<T>,
@@ -278,7 +278,7 @@ impl Database {
         queue
             .ready
             .extend(first_ready.into_iter().map(|(_, _, index)| index));
-        let rules = Rules::read(&self.conn, Replaces::Nothing, &std::cell::Cell::new(false))?;
+        let rules = Rules::read(&self.conn)?;
         let mut walls = WallCache::default();
         let mut tried = 0;
         while let Some(index) = queue.ready.pop_front() {
@@ -376,7 +376,7 @@ impl Database {
                 "a transaction before the writes it follows: the transactions are out of order or \
                  one is missing",
             ),
-            Outcome::Excluded => not_now("a transaction the cut-offs or late frontiers exclude"),
+            Outcome::Excluded => not_now("a transaction the cut-offs exclude"),
             Outcome::Refused(error) => Err(error),
         }
     }
@@ -506,20 +506,9 @@ impl Database {
                 "a transaction uses write ids of a different, quarantined transaction",
             ))));
         }
-        // A transaction sync's cut-offs or late frontiers exclude is not taken in until they
+        // A transaction sync's cut-offs exclude is not taken in until they
         // no longer do (`spec/storage.md` section 5.7); those that depend on it wait for it.
-        // Nor is one that did not see what compaction removed (section 5.8): its merge could
-        // need a removed write.
-        if rules
-            .excludes(
-                received.device,
-                received.first,
-                received.last,
-                &received.saw.iter().copied().collect(),
-                true,
-            )
-            .is_some()
-        {
+        if rules.excludes(received.device, received.last).is_some() {
             return Ok(Some(Outcome::Excluded));
         }
         Ok(None)
@@ -543,7 +532,7 @@ impl Database {
     /// transaction [`Database::in_received_transaction`] holds. The other records wait in
     /// [`Database::to_compute`], which that call computes before it commits. Returns the
     /// records it touched.
-    fn take_in(&mut self, received: &Received) -> Result<TouchedRecords> {
+    pub(super) fn take_in(&mut self, received: &Received) -> Result<TouchedRecords> {
         let savepoint = Savepoint::begin(&self.conn)?;
         let mut add_device = self
             .conn
@@ -1260,10 +1249,6 @@ mod tests {
             (of_transaction!("SELECT EXISTS (SELECT 1", ")"), of_one),
             (of_transaction!("SELECT DISTINCT collection, key"), of_one),
             (of_transaction!("SELECT collection, key"), of_one),
-            (
-                crate::merge::exchange::compact::WITH_WRITES,
-                "SEARCH w EXISTS USING PRIMARY KEY (dev=? AND number>? AND number<?)",
-            ),
             (crate::merge::quarantine::HAS_ALL_WRITES, of_each),
             // From a record's or a collection's writes to their transactions.
             (crate::merge::record_log::WRITES_OF_RECORD, transaction),

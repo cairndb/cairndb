@@ -3,8 +3,7 @@
 //!
 //! The collection's history setting only decides which writes history reads return. Writes it
 //! leaves out are **expired**; they stay in the log, are sent to other devices, and merging uses
-//! them like any other write (`spec/storage.md` section 12.2), until compaction, with sync,
-//! removes those no write still to come can need (section 5.8).
+//! them like any other write (`spec/storage.md` section 12.2).
 
 use std::collections::BTreeMap;
 

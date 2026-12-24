@@ -872,7 +872,7 @@ impl Connection {
             }
             Event::ClearNotices { sync_id } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.clear_notices();
+                    db.clear_notices(out);
                 }
             }
             Event::AppendEntries {
@@ -891,13 +891,14 @@ impl Connection {
                 version_vector,
                 schema,
                 quarantined,
-                schema_mismatch,
                 refused,
                 set_aside,
+                copied,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
                     db.core_holds(version_vector);
-                    db.core_state(schema, quarantined, schema_mismatch, refused, set_aside);
+                    db.core_state(schema, quarantined, refused, set_aside);
+                    db.ids_copied(copied);
                 }
             }
             Event::IdNotOwned { sync_id } => {
@@ -908,8 +909,7 @@ impl Connection {
             event @ (Event::SnapshotMade { .. }
             | Event::SnapshotNotMade { .. }
             | Event::SnapshotLoaded { .. }
-            | Event::SnapshotNotLoaded { .. }
-            | Event::OwnTransactionLate { .. }) => self.snapshot_event(event, now, out),
+            | Event::SnapshotNotLoaded { .. }) => self.snapshot_event(event, now, out),
         }
         self.tick(now, random, out);
         self.pump(now, random, out)
@@ -1255,6 +1255,9 @@ impl Connection {
             let db = self.databases.get_mut(&sync_id).expect("listed");
             db.prepare(now, random, out)?;
             if let Some((body, requested)) = db.next_request(now) {
+                if let Requested::Put(sent) = &requested {
+                    db.batches_go(sent, out);
+                }
                 self.send(body, Request::Database(sync_id, requested), now, out);
             }
         }
@@ -1520,9 +1523,11 @@ impl Connection {
                 Body::Batches {
                     sync_id: id,
                     batches,
-                    ..
+                    more,
                 },
-            ) if id == sync_id => db.on_conflict_batches(device_id, number, &batches, now, out),
+            ) if id == sync_id => {
+                db.on_conflict_batches(device_id, number, &batches, more, now, out);
+            }
             (
                 Requested::Reports,
                 Body::Reports {
@@ -1579,10 +1584,9 @@ impl Connection {
                 snapshot_id,
                 frontier,
                 version_vector,
-                restarted,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.snapshot_loaded(snapshot_id, &frontier, &version_vector, restarted, out);
+                    db.snapshot_loaded(snapshot_id, &frontier, &version_vector, out);
                 }
             }
             Event::SnapshotNotLoaded {
@@ -1592,11 +1596,6 @@ impl Connection {
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
                     db.snapshot_not_loaded(snapshot_id, reason, now);
-                }
-            }
-            Event::OwnTransactionLate { sync_id } => {
-                if let Some(db) = self.databases.get_mut(&sync_id) {
-                    db.own_transaction_late();
                 }
             }
             _ => {}

@@ -34,6 +34,8 @@ pub(super) struct Points {
     named: BTreeMap<DeviceId, Vec<LastBatch>>,
     /// The devices with an add that stands, or that a reset kept.
     stood: BTreeSet<Fingerprint>,
+    /// The reset keeps no device but this one.
+    alone: bool,
 }
 
 impl DatabaseSync {
@@ -47,6 +49,7 @@ impl DatabaseSync {
         let mut points = Points {
             named: BTreeMap::new(),
             stood: BTreeSet::new(),
+            alone: kept == [self.fingerprint],
         };
         for entry in self.list.entries() {
             let body = entry.body();
@@ -83,7 +86,8 @@ impl DatabaseSync {
     /// The last batch of `id`, an id of `device`, that a reset names.
     ///
     /// Of the `points` that count, the lowest number is named again (several hashes there:
-    /// disputed, so the batch held below it). If none names `id`, the reset names what this
+    /// disputed, so the batch held below it), but for a number that nobody holds (see
+    /// [`DatabaseSync::last_that_is_left`]). If none names `id`, the reset names what this
     /// device proved, above the present cut-off too. A device none of whose adds stands, and
     /// that no reset keeps, keeps `[0, null]`, since nothing it wrote ever counted.
     pub(super) fn reset_cutoff(
@@ -112,6 +116,11 @@ impl DatabaseSync {
                 _ => last,
             };
         };
+        if points.alone
+            && let Some(last) = self.last_that_is_left(id, lowest)
+        {
+            return last;
+        }
         let mut hashes: Vec<Option<Hash>> = named
             .iter()
             .filter(|batch| batch.number == lowest)
@@ -126,6 +135,38 @@ impl DatabaseSync {
             },
             _ => self.last_held(*id, lowest.saturating_sub(1)),
         }
+    }
+
+    /// The last batch of `id` for a reset that keeps no other device, where nobody has shown the
+    /// batch `named`: the last one proven. A thief's device that an earlier reset kept can have
+    /// named a number that no batch has, and put bytes that mean nothing under any number below
+    /// it, so what the relay's heads or a snapshot say is no reason to name it again. Or the relay
+    /// holds the batch back: so the reset waits, and the person says that it is lost
+    /// ([`DatabaseSync::unproven`]). A device that is kept might hold it, so then the number
+    /// stays, and so it does while this device lacks what only a snapshot brings.
+    fn last_that_is_left(&self, id: &DeviceId, named: u64) -> Option<LastBatch> {
+        self.relay.as_ref()?;
+        let last = self.last_proven(*id);
+        let lacks = || self.lacks_deleted_batches_but(&self.ids_that_go());
+        (last.number < named && !lacks()).then_some(last)
+    }
+
+    /// Whether a reset that would lower a cut-off can still prove more of what the relay shows
+    /// below it, also with `anyway`: it names the last batch proven, so it waits, for two minutes
+    /// at most after the last that came.
+    pub(super) fn waits_to_lower(&self) -> bool {
+        let Some((asked, goal)) = self.change.asked_and_goal() else {
+            return false;
+        };
+        let state = self.list.state();
+        let is_alone = !asked.keep.iter().any(|device| state.is_current(device));
+        is_alone
+            && self.unproven().iter().any(|(id, named)| {
+                let there = self.there(id).min(*named);
+                goal.contains_key(id)
+                    && self.last_proven(*id).number < there
+                    && !self.is_waited_for(id)
+            })
     }
 
     /// Whether a cut-off that a reset by this device would raise lies below the snapshot it
@@ -182,7 +223,8 @@ impl DatabaseSync {
     pub(super) fn last_proven(&self, id: DeviceId) -> LastBatch {
         let there = self.there(&id);
         let mut last = self.last_held(id, u64::MAX);
-        loop {
+        let given_up = self.given_up(&id);
+        while given_up.is_none_or(|from| last.number + 1 < from) {
             if let Some(proven) = self.change.proven.get(&id)
                 && proven.after == last
                 && proven.number <= there
@@ -239,8 +281,9 @@ impl DatabaseSync {
     }
 
     /// The device ids whose cut-off the reset asked for raises, with the last batch it has to prove
-    /// of each: what the relay held when it was asked, less what it deleted since. Only those of
-    /// which something is not proven yet.
+    /// of each: what the relay held when it was asked, less what it deleted since. And those whose
+    /// cut-off it lowers, with the number named now. Only those of which something is not proven
+    /// yet.
     pub(super) fn unproven(&self) -> BTreeMap<DeviceId, u64> {
         self.not_proven(|id, asked_for| match &self.relay {
             Some(_) => asked_for.min(self.there(id)),
@@ -269,27 +312,42 @@ impl DatabaseSync {
         kept.retain(|device| state.is_current(device));
         kept.push(self.fingerprint);
         let mut lacking = Vec::new();
+        let mut above = Vec::new();
+        let alone = kept == [self.fingerprint];
         for (device, ids) in state.known_device_ids() {
             if kept.contains(device) {
                 continue;
             }
-            for id in ids.iter().filter(|id| state.cutoffs().contains_key(*id)) {
+            for id in ids {
+                let Some(cutoff) = state.cutoffs().get(id) else {
+                    continue;
+                };
                 let wanted = wanted(id, goal.get(id).copied().unwrap_or(0));
-                if self.last_proven(*id).number < wanted {
+                let proven = self.last_proven(*id).number;
+                if proven < wanted {
                     lacking.push((device, *id, wanted));
+                }
+                if alone && proven < cutoff.number {
+                    above.push(*id);
                 }
             }
         }
-        if lacking.is_empty() {
+        if lacking.is_empty() && above.is_empty() {
             return BTreeMap::new();
         }
         let points = self.points_that_count(&kept);
+        let lowered = above.into_iter().filter_map(|id| {
+            let named = points.named.get(&id)?.iter().map(|batch| batch.number);
+            let lowest = named.min()?;
+            self.last_that_is_left(&id, lowest).map(|_| (id, lowest))
+        });
         lacking
             .into_iter()
             .filter(|(device, id, _)| {
                 points.stood.contains(*device) && !points.named.contains_key(id)
             })
             .map(|(_, id, wanted)| (id, wanted))
+            .chain(lowered)
             .collect()
     }
 
@@ -303,7 +361,8 @@ impl DatabaseSync {
         let last = unproven.map(|id| (id, self.last_proven(id).number));
         last.filter(|(id, last)| {
             let fetched = self.fetched.get(id).copied().unwrap_or(0);
-            !self.refused.contains(id)
+            *last < self.there(id)
+                && !self.refused.contains(id)
                 && *last >= fetched
                 && self.is_left_out(*id, last.saturating_add(1))
         })

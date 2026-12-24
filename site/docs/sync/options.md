@@ -80,14 +80,14 @@ Turn it off **on every device**, not only on those that write the secret: the op
 | `pendingEntries` | Changes to the device list that this device sends and the relay has not stored yet |
 | `pendingDown` | Batches (groups of transactions) on the relay this device has not taken in yet |
 | `lastExchange` | When the last exchange with the relay succeeded, in milliseconds since 1970 |
-| `error` | The last error's name, and when sync tries again. With `cutoffBelowSnapshot`, this device shows fewer records than the others and cannot get the rest: [export](../core/export-import.md) what only it holds, then pair it again as a new device. A relay that works as it should prevents this |
+| `error` | The last error's name, and when sync tries again. With `cutoffBelowSnapshot`, this device shows fewer records than the others and cannot get the rest: [export](../core/export-import.md) what only it holds, then pair it again as a new device. A relay that works as it should prevents this. With `snapshotHeldBack`, another device waits for a sealed copy of the database that this one cannot make: the copy would be larger than `maxSnapshotBytes`, or work this device sent was set aside when a device was removed. Raise the option, or [reset](devices.md#recovery-words) with the recovery words |
 | `pendingAttachments` | [Files](../attachments.md) this device put that the relay does not hold yet: how many (`streams`) and their `bytes` |
-| `devices` | Each device of the database: its fingerprint, whether it is this device, whether it is current or removed |
+| `devices` | Each device of the database: its fingerprint, whether it is this device, whether it is current or removed. With `holdsBackSnapshots`, the device has not reported yet: until it does, or is [removed](devices.md), the relay keeps every change and gets no new sealed copy |
 | `change` | The removal, leave or reset your app asked for that is not made yet, or `null`: its `kind` (`remove`, `leave` or `reset`), the `devices` it removes, the devices a reset keeps (`keep`), [what it waits for](devices.md#while-a-removal-waits) (`waitsFor`), and what it would leave out if it were made now (`missing`) |
 | `snapshot` | The id of the relay's current snapshot (a sealed copy of the database for new devices), as the device last learned it, or `null` |
 | `needsWords` | `true` after a restart in the middle of a recovery: call `recover` again with the words, to go on |
 | `waitingFor` | Transactions held back until changes they depend on arrive (`transactions`), and the device ids they wait for (`deviceIds`) |
-| `notices` | Things that happened that your app may want to tell the person, until `clearNotices`. Each has a `kind`, such as `deviceRemoved` or `needsReset` |
+| `notices` | Things that happened that your app may want to tell the person, until `clearNotices`. Each has a `kind`, such as `deviceRemoved`, `needsReset` or [`batchesLeftOut`](devices.md#changes-that-were-left-out) |
 
 The [specification, section 15](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#15-sync-status-for-the-app) lists every notice.
 

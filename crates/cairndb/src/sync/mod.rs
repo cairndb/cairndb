@@ -1,6 +1,6 @@
 //! Sync (`spec/sync.md`), the `sync` feature: [`SyncHost`] runs one database's sync. It drives
 //! the sync crate's state machine, carries out each of its actions against the database (taking
-//! in transactions, setting aside and taking back, snapshots, compaction), keeps what sync must
+//! in transactions, setting aside and taking back, snapshots), keeps what sync must
 //! keep across a restart in the database file, and keeps the device's keys in the platform's
 //! key store ([`KeyStore`](crate::encryption::KeyStore)), never in the file.
 //!

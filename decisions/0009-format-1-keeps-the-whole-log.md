@@ -46,7 +46,7 @@ The rest of both decisions stands, including the 90-day default of the history s
 
 ### 2026-12-10: when entries become removable
 
-Decision 3 left to the sync protocol when and how entries become removable. [ADR 0012](0012-sync-protocol.md) decision 7 and [spec/sync.md section 8](../spec/sync.md#8-reports-stability-compaction-and-snapshots) decide it:
+Decision 3 left to the sync protocol when and how entries become removable. [ADR 0012](0012-sync-protocol.md) decision 7 and [spec/sync.md section 8](../spec/sync.md#8-reports-stability-and-snapshots) decide it:
 
 1. devices publish signed reports of what they hold;
 2. a batch is stable once every current device holds it and everything sealed before it;
@@ -55,3 +55,9 @@ Decision 3 left to the sync protocol when and how entries become removable. [ADR
 So every device, compacting or not, refuses the same late writes. Which entries exactly, and the form of a snapshot's content, are defined in [storage.md sections 5.8 and 5.9](../spec/storage.md#58-compaction) with the code that builds them. Storage formats 1 and 2 still remove nothing. The rest of this decision stands.
 
 **Amendment (2026-12-17).** With sync, compaction may now remove writes from a format 2 log, under the rules of [storage.md section 5.8](../spec/storage.md#58-compaction): only expired updates that a later stable write replaced, whole transactions at a time, keeping each transaction's row. Whole lives with their tombstones and folded counter totals are still left for later. Format 1 still removes nothing.
+
+**Amendment (2026-12-24): nothing is removed from a log.** The two amendments above are withdrawn. With them went the option `compaction`, which was never on, and the rule that a transaction which did not see a snapshot's frontier is late.
+
+- **Why.** Compaction needs every device to refuse such late writes. A device that was away then had to make its own writes again, as new ones that had seen everything. So an edit made months ago replaced a newer one without a conflict, and once the snapshot stopped counting, writes could count twice. Losing a person's newer edit in silence is worse than a log that grows.
+- **Now.** A transaction is judged by its own `saw` and clock readings, whoever holds which snapshot ([sync.md section 8.4](../spec/sync.md#84-snapshots)).
+- **What this costs.** The log keeps the values that later writes replaced, on every device and in every snapshot. The compaction code is removed too. A later version that compacts has to solve what [storage.md section 5.8](../spec/storage.md#58-compaction) lists. Removing deleted records with their deletes, and folding counter additions into totals, wait for the same: both need a promise that nothing old still arrives.

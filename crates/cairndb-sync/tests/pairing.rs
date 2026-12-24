@@ -401,9 +401,9 @@ impl Net {
             version_vector: BTreeMap::new(),
             schema: 1,
             quarantined: 0,
-            schema_mismatch: 0,
             refused: Vec::new(),
             set_aside: BTreeMap::new(),
+            copied: Vec::new(),
         };
         self.handle(E, held);
     }

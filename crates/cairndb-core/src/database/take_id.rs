@@ -9,14 +9,27 @@ use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use super::meta::{set_meta, to_u64, write_number_to_i64};
-use super::{Database, SqlTransaction, WRITE_TABLES};
+use super::{Database, SqlTransaction};
 use crate::encoding::cbor::{self, Encoder, Item};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::log::LogLevel;
-use crate::merge::exchange::encode_transaction;
+use crate::merge::exchange::{
+    MovedWrites, TouchedRecords, cap, count_log_move, encode_transaction, raise,
+};
 use crate::platform::DeviceId;
 use crate::schema::chain::CollectionId;
 use crate::storage::{derived, of_transaction};
+
+/// The tables that hold a write's rows by its device and write number: what moves when a
+/// write moves to another device id.
+const WRITE_TABLES: [&str; 6] = [
+    "cairn_writes",
+    "cairn_changes",
+    "cairn_attachment_changes",
+    "cairn_migrated",
+    "cairn_migrated_changes",
+    "cairn_migration_failures",
+];
 
 /// What taking an id leaves for the database to switch to once the SQLite transaction commits.
 pub(super) struct Taken {
@@ -37,9 +50,6 @@ pub(super) const JUMP: u64 = 1 << 40;
 
 /// The bound of a take's random offset: it is in `1..OFFSETS`.
 pub(super) const OFFSETS: u64 = 1 << 39;
-
-/// A record a take moved: the id, the value it moved from and the one it moved to.
-pub(crate) type MovedRecord = (DeviceId, u64, u64);
 
 /// A take checked, and its records moved, before its SQLite transaction.
 pub(super) struct TakePlan {
@@ -110,8 +120,9 @@ impl Database {
                             "transactions of a batch this device sealed do not move",
                         );
                     }
-                    // Nothing above `after`: nothing moves, and the record stays.
-                    if held > after_i64 {
+                    // Nothing above `after`, in the log or set aside: nothing moves, and the
+                    // record stays.
+                    if held > after_i64 || self.has_unsent_set_aside(dev, after_i64)? {
                         sources.insert(dev, (old, after));
                     }
                 }
@@ -167,56 +178,6 @@ impl Database {
         Ok(Some(TakePlan { id, sources, moved }))
     }
 
-    /// For a start from a snapshot that moves the transactions of `sources` (each `dev` and
-    /// id) under the new id `new` (`spec/storage.md` section 5.9): marks the take of `new` and
-    /// moves the record of each id [`JUMP`] + `offset` past what the file holds of it, as
-    /// [`Database::prepare_take`] does, so that another copy that holds the same transactions
-    /// under the id never makes them again or seals them. Returns the records moved (id, from,
-    /// to) and the `dev` of each id another copy moved first: that id is left and capped, and
-    /// its transactions stay as they are.
-    pub(crate) fn move_records_for_restart(
-        &mut self,
-        new: DeviceId,
-        sources: &[(i64, DeviceId)],
-        offset: u64,
-    ) -> Result<(Vec<MovedRecord>, Vec<i64>)> {
-        if !(1..OFFSETS).contains(&offset) {
-            return err(ErrorKind::InvalidValue, "a take's offset is not in 1..2^39");
-        }
-        let mut versions = Vec::new();
-        for &(dev, old) in sources {
-            let version = self.version_of(dev)?;
-            if version > i64::MAX.unsigned_abs() - JUMP - OFFSETS {
-                return err(
-                    ErrorKind::InvalidValue,
-                    "an id's write number is too high for its transactions to move",
-                );
-            }
-            versions.push((dev, old, version, version + JUMP + offset));
-        }
-        let tx = SqlTransaction::begin(&self.conn)?;
-        let marked: Vec<_> = versions.iter().map(|&(_, old, v, t)| (old, v, t)).collect();
-        self.keep_take_mark(new, &marked)?;
-        tx.commit()?;
-        let mut moved = Vec::new();
-        let mut lost = Vec::new();
-        if let Err(error) = self.move_records(new, versions, &mut moved, &mut lost) {
-            if !matches!(self.back_out_take(&moved), Ok(true)) {
-                self.take_unsettled = true;
-            }
-            return Err(error);
-        }
-        Ok((moved, lost))
-    }
-
-    /// Clears the mark of a take, inside the caller's SQLite transaction: the take reached the
-    /// file.
-    pub(crate) fn clear_take_mark(&self) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM cairn_meta WHERE name = ?1", [TAKING])?;
-        Ok(())
-    }
-
     /// Moves each record of `versions` (`dev`, id, value, target) to its target, into `moved`;
     /// the `dev` of each another copy moved first goes into `lost`, and once all are tried the
     /// mark is written again without them, and they are capped, in a SQLite transaction of
@@ -249,19 +210,35 @@ impl Database {
         Ok(())
     }
 
-    /// Adds the plan's id as this device's id and moves under it, in order, the transactions of
-    /// each own id it moves from above its write number there, inside the caller's SQLite
-    /// transaction, and clears the mark of [`Database::prepare_take`]. Returns what the
-    /// database switches to once it commits.
-    pub(super) fn take_id_in(&self, plan: &TakePlan) -> Result<Taken> {
+    /// Adds the plan's id as this device's id and moves under it the transactions of each own id
+    /// it moves from above its write number there, those that sync's rules set aside too, inside
+    /// the caller's SQLite transaction, and clears the mark of [`Database::prepare_take`]. The
+    /// records of what was set aside go to `touched`. Returns what the database switches to once
+    /// it commits.
+    pub(super) fn take_id_in(
+        &mut self,
+        plan: &TakePlan,
+        touched: &mut Vec<TouchedRecords>,
+    ) -> Result<Taken> {
         let id = plan.id;
+        self.take_unsent_back(&plan.sources, touched)?;
         self.conn.execute(
             "INSERT INTO cairn_devices (id, held, own) VALUES (?1, 0, 1)",
             [id.to_vec()],
         )?;
         let dev = self.conn.last_insert_rowid();
         set_meta(&self.conn, "device", dev)?;
-        let held = self.move_unsent(dev, &plan.sources)?;
+        // What a moved transaction may name of an id: the writes that stay there, and of one left
+        // to another copy, no more than a write made now names. Nor any that this device sealed
+        // and that stays set aside: that stays out, but nothing made after it.
+        let mut stays: BTreeMap<DeviceId, u64> = self.saw_caps()?.into_iter().collect();
+        stays.extend(plan.sources.values().copied());
+        for (id, last) in self.own_not_set_aside(&plan.sources)? {
+            let at = stays.entry(id).or_insert(last);
+            *at = (*at).min(last);
+        }
+        let (held, moved) = self.move_unsent(id, dev, &plan.sources, &stays)?;
+        self.move_set_aside(&plan.sources, &stays, moved)?;
         self.conn
             .execute("DELETE FROM cairn_meta WHERE name = ?1", [TAKING])?;
         self.platform.store_write_number(&id, held)?;
@@ -393,48 +370,51 @@ impl Database {
     }
 
     /// Moves the transactions of `sources` (by `dev`: the id and the write number after which
-    /// they move) under `dev`, numbered from 1 in the log's order. Each moved transaction's
-    /// `saw` names its old id where it saw writes that stay, and no moved write, since those
-    /// are now earlier writes of its own id. Returns the last write number used.
-    fn move_unsent(&self, dev: i64, sources: &BTreeMap<i64, (DeviceId, u64)>) -> Result<u64> {
-        let mut moving = Vec::new();
-        {
-            let mut statement = self.conn.prepare(
-                "SELECT txn, dev, first, last, saw FROM cairn_transactions
-                 WHERE dev = ?1 AND first > ?2 ORDER BY txn",
-            )?;
-            for (&old, &(_, after)) in sources {
-                let rows = statement.query_map(params![old, write_number_to_i64(after)?], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, Vec<u8>>(4)?,
-                    ))
-                })?;
-                for row in rows {
-                    moving.push(row?);
-                }
-            }
+    /// they move) under `dev`, numbered from 1 in the order of their clock readings, which stay.
+    /// Each moved transaction's `saw` names its old id where it saw writes that stay (`stays`),
+    /// and no moved write, since those are now earlier writes of its own id; it names what those
+    /// saw too. Returns the last write number used, and the moves.
+    fn move_unsent(
+        &self,
+        id: DeviceId,
+        dev: i64,
+        sources: &BTreeMap<i64, (DeviceId, u64)>,
+        stays: &BTreeMap<DeviceId, u64>,
+    ) -> Result<(u64, Vec<MovedWrites>)> {
+        let mut moving = self.unsent_in_log(sources)?;
+        // The log's order puts each transaction after those of its id before it. One taken back
+        // has a later local number than those made after it.
+        let in_order = moving.is_sorted_by_key(|row| row.txn);
+        if !in_order {
+            self.number_last(&mut moving)?;
         }
-        moving.sort_unstable_by_key(|row| row.0);
-        let stays: BTreeMap<DeviceId, u64> = sources.values().copied().collect();
         let mut next = 0;
+        let mut moves: Vec<MovedWrites> = Vec::new();
         let mut records: BTreeSet<(CollectionId, String)> = BTreeSet::new();
-        for (txn, old, first, last, saw) in &moving {
-            let count = to_u64(last - first)? + 1;
+        for row in &moving {
+            let old = sources[&row.dev].0;
+            let first = to_u64(row.first)?;
             let new_first = next + 1;
-            next += count;
-            let old_id = sources[old].0;
-            let saw = moved_saw(&saw_of(saw)?, old_id, to_u64(*first)? - 1, &stays);
+            next += to_u64(row.last - row.first)? + 1;
+            let mut saw = saw_of(&row.saw)?;
+            saw.insert(old, first - 1);
+            cap(&mut saw, stays);
+            if let Some(before) = moves.last() {
+                raise(&mut saw, &before.saw);
+            }
             for table in WRITE_TABLES {
                 self.conn.execute(
                     &format!(
                         "UPDATE {table} SET dev = ?1, number = number - ?2 + ?3
                          WHERE dev = ?4 AND number BETWEEN ?2 AND ?5"
                     ),
-                    params![dev, first, write_number_to_i64(new_first)?, old, last],
+                    params![
+                        dev,
+                        row.first,
+                        write_number_to_i64(new_first)?,
+                        row.dev,
+                        row.last
+                    ],
                 )?;
             }
             self.conn.execute(
@@ -444,20 +424,30 @@ impl Database {
                     dev,
                     write_number_to_i64(new_first)?,
                     write_number_to_i64(next)?,
-                    saw,
-                    txn
+                    encode_saw(&saw),
+                    row.txn
                 ],
             )?;
+            moves.push(MovedWrites {
+                from: old,
+                first,
+                to: id,
+                last: next,
+                saw,
+            });
             let mut touched = self
                 .conn
                 .prepare_cached(of_transaction!("SELECT DISTINCT collection, key"))?;
-            for record in touched.query_map([txn], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            for record in touched.query_map([row.txn], |r| Ok((r.get(0)?, r.get(1)?)))? {
                 records.insert(record?);
             }
         }
         for (&old, &(_, after)) in sources {
+            // Below what it sealed that stays set aside too, which comes back as received.
             self.conn.execute(
-                "UPDATE cairn_devices SET held = min(held, ?1) WHERE dev = ?2",
+                "UPDATE cairn_devices SET held = min(held, ?1, coalesce(
+                   (SELECT min(first) - 1 FROM cairn_quarantine WHERE dev = ?2), held))
+                 WHERE dev = ?2",
                 params![write_number_to_i64(after)?, old],
             )?;
         }
@@ -465,40 +455,90 @@ impl Database {
             "UPDATE cairn_devices SET held = ?1 WHERE dev = ?2",
             params![write_number_to_i64(next)?, dev],
         )?;
-        for (txn, ..) in &moving {
-            let digest = Sha256::digest(encode_transaction(&self.conn, *txn)?);
+        for row in &moving {
+            let digest = Sha256::digest(encode_transaction(&self.conn, row.txn)?);
             self.conn.execute(
                 "UPDATE cairn_transactions SET digest = ?1 WHERE txn = ?2",
-                params![digest.to_vec(), txn],
+                params![digest.to_vec(), row.txn],
             )?;
         }
         // Conflicts, delete conflicts and counter totals name writes by device: computed again.
         derived::recompute(self, records)?;
-        Ok(next)
+        if !in_order {
+            // A reader of the log by local number has given the old ones: it starts again.
+            count_log_move(&self.conn)?;
+        }
+        Ok((next, moves))
+    }
+
+    /// The log's transactions of `sources` that move, in the order they were made: by the clock
+    /// reading of their first write, then by id and number.
+    fn unsent_in_log(&self, sources: &BTreeMap<i64, (DeviceId, u64)>) -> Result<Vec<Moving>> {
+        let mut moving = Vec::new();
+        let mut statement = self.conn.prepare(
+            "SELECT t.txn, t.first, t.last, t.saw, w.wall, w.count FROM cairn_transactions t
+             JOIN cairn_writes w ON w.dev = t.dev AND w.number = t.first
+             WHERE t.dev = ?1 AND t.first > ?2",
+        )?;
+        for (&dev, &(id, after)) in sources {
+            let rows = statement.query_map(params![dev, write_number_to_i64(after)?], |r| {
+                let row = Moving {
+                    txn: r.get(0)?,
+                    dev,
+                    first: r.get(1)?,
+                    last: r.get(2)?,
+                    saw: r.get(3)?,
+                };
+                Ok((
+                    (r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, id, row.first),
+                    row,
+                ))
+            })?;
+            for row in rows {
+                moving.push(row?);
+            }
+        }
+        moving.sort_unstable_by_key(|(made_at, _)| *made_at);
+        Ok(moving.into_iter().map(|(_, row)| row).collect())
+    }
+
+    /// Gives the transactions `moving`, in order, local numbers after every other's.
+    fn number_last(&self, moving: &mut [Moving]) -> Result<()> {
+        let mut next: i64 =
+            self.conn
+                .query_row("SELECT max(txn) FROM cairn_transactions", [], |r| r.get(0))?;
+        for row in moving {
+            next += 1;
+            self.conn
+                .prepare_cached(
+                    "UPDATE cairn_writes SET txn = ?1
+                     WHERE dev = ?2 AND number BETWEEN ?3 AND ?4",
+                )?
+                .execute(params![next, row.dev, row.first, row.last])?;
+            self.conn
+                .prepare_cached("UPDATE cairn_transactions SET txn = ?1 WHERE txn = ?2")?
+                .execute(params![next, row.txn])?;
+            row.txn = next;
+        }
+        Ok(())
     }
 }
 
-/// The `saw` of a transaction that moves, from its old one: for each id that moves from a
-/// write number on (`stays`), it names at most the writes that stay, as the transaction of
-/// the old id under it saw them all (`own_before`, its writes before its first).
-fn moved_saw(
-    saw: &BTreeMap<DeviceId, u64>,
-    old: DeviceId,
-    own_before: u64,
-    stays: &BTreeMap<DeviceId, u64>,
-) -> Vec<u8> {
-    let mut out = saw.clone();
-    out.insert(old, own_before);
-    for (id, &kept) in stays {
-        if let Some(seen) = out.get_mut(id) {
-            *seen = (*seen).min(kept);
-        }
-    }
-    out.retain(|_, n| *n > 0);
+/// A transaction of the log that a take moves.
+struct Moving {
+    txn: i64,
+    dev: i64,
+    first: i64,
+    last: i64,
+    saw: Vec<u8>,
+}
+
+/// A transaction's `saw`, as the log stores it.
+fn encode_saw(saw: &BTreeMap<DeviceId, u64>) -> Vec<u8> {
     let mut e = Encoder::new();
-    e.map(out.len());
-    for (id, n) in out {
-        e.bytes(&id);
+    e.map(saw.len());
+    for (id, &n) in saw {
+        e.bytes(id);
         e.unsigned(n);
     }
     e.into_bytes()

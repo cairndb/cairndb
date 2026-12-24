@@ -48,7 +48,6 @@ fn load(db: &mut Database, content: &[u8]) -> crate::Result<super::SnapshotRepor
     db.load_snapshot(
         &mut &content[..],
         &super::SnapshotLoad {
-            compacted: true,
             ids: None,
             ..Default::default()
         },
@@ -74,11 +73,11 @@ fn is_empty(db: &Database) -> bool {
         .conn
         .query_row("SELECT COUNT(*) FROM cairn_transactions", [], |r| r.get(0))
         .unwrap();
-    rows == 0 && db.version_vector().unwrap().is_empty() && db.compacted().unwrap().is_empty()
+    rows == 0 && db.version_vector().unwrap().is_empty()
 }
 
-/// Two devices that wrote and synced, the second compacted at their common frontier.
-fn compacted_pair() -> (Database, Database, BTreeMap<DeviceId, u64>) {
+/// Two devices that wrote and synced, and their common frontier.
+fn pair() -> (Database, Database, BTreeMap<DeviceId, u64>) {
     let mut a = open(b'A');
     let mut b = open(b'B');
     a.insert("notes", &note("n1")).unwrap();
@@ -93,22 +92,18 @@ fn compacted_pair() -> (Database, Database, BTreeMap<DeviceId, u64>) {
     a.apply(&all(&b)).unwrap();
     let frontier = b.version_vector().unwrap();
     assert_eq!(a.version_vector().unwrap(), frontier);
-    assert!(b.compact_to(&frontier).unwrap().transactions > 0);
     (a, b, frontier)
 }
 
-/// A snapshot made at a frontier by a device that compacted, taken in by a new device that
-/// then takes the rest of the log, shows what a device that took the whole log shows.
+/// A snapshot made at a frontier, taken in by a new device that then takes the rest of the log, shows what a device that took the whole log shows.
 #[test]
 fn a_snapshot_and_the_rest_of_the_log_give_the_whole_log() {
-    let (mut a, mut b, frontier) = compacted_pair();
+    let (mut a, mut b, frontier) = pair();
     let content = export(&b, &frontier);
     let mut c = open(b'C');
     let report = load(&mut c, &content).unwrap();
     assert_eq!(report.transactions, 8);
-    assert!(report.compacted > 0, "{report:?}");
     assert_eq!(c.version_vector().unwrap(), frontier);
-    assert_eq!(c.compacted().unwrap(), b.compacted().unwrap());
     c.check_derived_tables().unwrap();
     assert_eq!(shown(&c), shown(&b));
     // The snapshot made again from the device that loaded it holds the same transactions.
@@ -134,32 +129,6 @@ fn a_snapshot_and_the_rest_of_the_log_give_the_whole_log() {
     c.check_derived_tables().unwrap();
 }
 
-/// A snapshot of a device that did not compact holds every transaction whole.
-#[test]
-fn a_snapshot_without_compaction_holds_whole_transactions() {
-    let (a, _, frontier) = compacted_pair();
-    let mut c = open(b'C');
-    let report = load(&mut c, &export(&a, &frontier)).unwrap();
-    assert_eq!((report.transactions, report.compacted), (8, 0));
-    assert_eq!(all(&c), all(&a));
-    assert!(c.compacted().unwrap().is_empty());
-}
-
-/// A log that was compacted and is out of local order gives a snapshot that loads.
-#[test]
-fn a_compacted_log_out_of_order_gives_a_snapshot_others_can_load() {
-    let (_, b, frontier) = compacted_pair();
-    let compacted = load(&mut open(b'C'), &export(&b, &frontier)).unwrap();
-    assert!(compacted.compacted > 0, "{compacted:?}");
-    super::restart_tests::renumber(&b, |txn| 1_000 - txn);
-    let mut c = open(b'C');
-    assert_eq!(load(&mut c, &export(&b, &frontier)).unwrap(), compacted);
-    assert_eq!(c.version_vector().unwrap(), frontier);
-    assert_eq!(c.compacted().unwrap(), b.compacted().unwrap());
-    c.check_derived_tables().unwrap();
-    assert_eq!(shown(&c), shown(&b));
-}
-
 /// A damaged log gives an error, not a content that no device can load, in local order or not:
 /// one that lacks a transaction, and one with a transaction that ends before it starts.
 #[test]
@@ -169,7 +138,7 @@ fn a_damaged_log_gives_no_snapshot() {
             "DELETE FROM cairn_transactions WHERE first = 2",
             "UPDATE cairn_transactions SET last = first - 1 WHERE first = 2",
         ] {
-            let (a, _, frontier) = compacted_pair();
+            let (a, _, frontier) = pair();
             if reversed {
                 super::restart_tests::renumber(&a, |txn| 1_000 - txn);
             }
@@ -183,7 +152,7 @@ fn a_damaged_log_gives_no_snapshot() {
 /// The content cut at any byte, or with a byte more, is refused, and the database stays empty.
 #[test]
 fn a_content_cut_short_or_too_long_is_refused() {
-    let (_, b, frontier) = compacted_pair();
+    let (_, b, frontier) = pair();
     let content = export(&b, &frontier);
     let mut c = open(b'C');
     for len in 0..content.len() {
@@ -217,19 +186,17 @@ fn split(content: &[u8]) -> (&[u8], &[u8]) {
 /// A header with these parts, followed by `rest`.
 fn with_header(
     frontier: &BTreeMap<DeviceId, u64>,
-    compacted: &BTreeMap<DeviceId, u64>,
     hash: &[u8; 32],
     count: u64,
     rest: &[u8],
 ) -> Vec<u8> {
-    with_version(1, frontier, compacted, hash, count, rest)
+    with_version(1, frontier, hash, count, rest)
 }
 
 /// A header naming one schema version, `version` with `hash`, followed by `rest`.
 fn with_version(
     version: u64,
     frontier: &BTreeMap<DeviceId, u64>,
-    compacted: &BTreeMap<DeviceId, u64>,
     hash: &[u8; 32],
     count: u64,
     rest: &[u8],
@@ -238,7 +205,7 @@ fn with_version(
     e.array(5);
     e.unsigned(1);
     write_map(&mut e, frontier);
-    write_map(&mut e, compacted);
+    e.map(0);
     e.array(1);
     e.array(2);
     e.unsigned(version);
@@ -254,13 +221,12 @@ fn with_version(
 /// A frontier the transactions do not reach, or go beyond, is refused.
 #[test]
 fn a_wrong_frontier_is_refused() {
-    let (_, b, frontier) = compacted_pair();
+    let (_, b, frontier) = pair();
     let content = export(&b, &frontier);
     let (header, rest) = split(&content);
     let hash = b.chain.hash(1);
-    let compacted = b.compacted().unwrap();
     // The header as made reads back the same.
-    assert_eq!(with_header(&frontier, &compacted, &hash, 8, rest), content);
+    assert_eq!(with_header(&frontier, &hash, 8, rest), content);
     assert!(header.len() < 200);
     let a_id = DeviceId::from([b'A'; 16]);
     let a_id = *frontier
@@ -276,25 +242,12 @@ fn a_wrong_frontier_is_refused() {
         ("not reached", &higher, ErrorKind::InvalidValue),
         ("gone beyond", &lower, ErrorKind::InvalidValue),
     ] {
-        let lowered: BTreeMap<DeviceId, u64> = compacted
-            .iter()
-            .map(|(id, n)| (*id, (*n).min(wrong.get(id).copied().unwrap_or(0))))
-            .collect();
-        let error = load(&mut c, &with_header(wrong, &lowered, &hash, 8, rest)).unwrap_err();
+        let error = load(&mut c, &with_header(wrong, &hash, 8, rest)).unwrap_err();
         assert_eq!(error.kind(), kind, "{what}: {error}");
         assert!(is_empty(&c), "{what}");
     }
-    // Compacted beyond the frontier.
-    let mut beyond = compacted.clone();
-    *beyond.get_mut(&a_id).unwrap() += 1;
-    let error = load(&mut c, &with_header(&frontier, &beyond, &hash, 8, rest)).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidEncoding, "{error}");
-    // Compacted transactions beyond what the header says was compacted.
-    let none = BTreeMap::new();
-    let error = load(&mut c, &with_header(&frontier, &none, &hash, 8, rest)).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidEncoding, "{error}");
     // Fewer transactions than the content holds: bytes after the last one.
-    let error = load(&mut c, &with_header(&frontier, &compacted, &hash, 7, rest)).unwrap_err();
+    let error = load(&mut c, &with_header(&frontier, &hash, 7, rest)).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidEncoding, "{error}");
     assert!(is_empty(&c));
 }
@@ -302,7 +255,7 @@ fn a_wrong_frontier_is_refused() {
 /// A schema version with another hash is refused, before any transaction is read.
 #[test]
 fn a_schema_mismatch_is_refused() {
-    let (_, b, frontier) = compacted_pair();
+    let (_, b, frontier) = pair();
     let content = export(&b, &frontier);
     let mut c = open_with(b'C', schema(r#", "more": {"type": "string"}"#));
     let error = load(&mut c, &content).unwrap_err();
@@ -311,11 +264,11 @@ fn a_schema_mismatch_is_refused() {
     // A header with another hash for the transactions' version.
     let (_, rest) = split(&content);
     let mut c = open(b'C');
-    let bad = with_header(&frontier, &b.compacted().unwrap(), &[7; 32], 8, rest);
+    let bad = with_header(&frontier, &[7; 32], 8, rest);
     let error = load(&mut c, &bad).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::SchemaMismatch, "{error}");
     // A header that does not name the transactions' version, only a newer one.
-    let bad = with_version(2, &frontier, &b.compacted().unwrap(), &[7; 32], 8, rest);
+    let bad = with_version(2, &frontier, &[7; 32], 8, rest);
     let error = load(&mut c, &bad).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidEncoding, "{error}");
     assert!(is_empty(&c));
@@ -324,15 +277,14 @@ fn a_schema_mismatch_is_refused() {
 /// Sizes declared far beyond what follows are refused without setting memory aside for them.
 #[test]
 fn huge_declared_sizes_are_refused() {
-    let (_, b, frontier) = compacted_pair();
+    let (_, b, frontier) = pair();
     let content = export(&b, &frontier);
     let (_, rest) = split(&content);
-    let compacted = b.compacted().unwrap();
     let hash = b.chain.hash(1);
     let mut c = open(b'C');
     let mut huge_header = vec![0xff; 4];
     huge_header.extend(&content[4..]);
-    let mut huge_item = with_header(&frontier, &compacted, &hash, 8, &[]);
+    let mut huge_item = with_header(&frontier, &hash, 8, &[]);
     huge_item.extend([0xff; 4]);
     huge_item.extend(&rest[4..]);
     for (what, bad) in [
@@ -340,13 +292,12 @@ fn huge_declared_sizes_are_refused() {
         ("a transaction of 4 GiB", huge_item),
         (
             "2^64 - 1 transactions",
-            with_header(&frontier, &compacted, &hash, u64::MAX, rest),
+            with_header(&frontier, &hash, u64::MAX, rest),
         ),
         (
             "a frontier at 2^64 - 1",
             with_header(
                 &frontier.keys().map(|id| (*id, u64::MAX)).collect(),
-                &BTreeMap::new(),
                 &hash,
                 8,
                 rest,
@@ -368,20 +319,14 @@ fn huge_declared_sizes_are_refused() {
 /// A frontier this device cannot give is refused before anything is written.
 #[test]
 fn export_refuses_a_frontier_it_cannot_give() {
-    let (a, b, frontier) = compacted_pair();
+    let (a, b, frontier) = pair();
     let a_id = a.device_id();
-    let mut cases = vec![(
-        "beyond what it holds",
-        BTreeMap::from([(a_id, frontier[&a_id] + 1)]),
-    )];
-    // Below what compaction removed.
-    cases.push(("below what was compacted", BTreeMap::from([(a_id, 1)])));
-    for (what, wrong) in cases {
-        let mut out = Vec::new();
-        let error = b.export_snapshot(&wrong, &mut out).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidValue, "{what}: {error}");
-        assert_eq!(out, Vec::<u8>::new(), "{what}");
-    }
+    // Beyond what it holds.
+    let beyond = BTreeMap::from([(a_id, frontier[&a_id] + 1)]);
+    let mut out = Vec::new();
+    let error = b.export_snapshot(&beyond, &mut out).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
+    assert_eq!(out, Vec::<u8>::new());
     // Inside a transaction of two writes.
     let mut d = open(b'D');
     d.write(|t| {
@@ -390,7 +335,6 @@ fn export_refuses_a_frontier_it_cannot_give() {
         Ok(())
     })
     .unwrap();
-    let mut out = Vec::new();
     let inside = BTreeMap::from([(d.device_id(), 1)]);
     let error = d.export_snapshot(&inside, &mut out).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
@@ -408,58 +352,50 @@ fn export_refuses_a_frontier_it_cannot_give() {
     assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
 }
 
-/// Transactions a cut-off pinned are never sent on, so no snapshot holds them.
+/// Form 1 holds every write: a header that names writes a later version removed from its log,
+/// and a transaction given without its writes, are refused.
 #[test]
-fn export_refuses_a_frontier_over_pinned_transactions() {
-    let mut a = open(b'A');
-    a.insert("notes", &note("n1")).unwrap();
-    a.update("notes", "n1", &text("one")).unwrap();
-    a.update("notes", "n1", &text("two")).unwrap();
-    let mut b = open(b'B');
-    b.apply(&all(&a)).unwrap();
-    let frontier = a.version_vector().unwrap();
-    assert_eq!(b.compact_to(&frontier).unwrap().writes, 1);
-    export(&b, &frontier);
-    assert!(b.cutoff(a.device_id(), Some(1)).unwrap().pinned > 0);
-    let error = b.export_snapshot(&frontier, &mut Vec::new()).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
-    assert!(error.message().contains("pinned"), "{error}");
-}
-
-/// While compaction is off, a content made by a device that compacted is refused whole; one
-/// made by a device that did not is taken in.
-#[test]
-fn compaction_off_refuses_a_compacted_content() {
-    let (a, b, frontier) = compacted_pair();
+fn a_content_that_lacks_writes_is_refused() {
+    let id = DeviceId::from([b'Q'; 16]);
     let mut c = open(b'C');
-    let off = super::SnapshotLoad::default();
-    let error = c
-        .load_snapshot(&mut export(&b, &frontier).as_slice(), &off)
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
-    assert!(is_empty(&c));
-    // Rows only, under a header that names nothing compacted.
-    let content = export(&b, &frontier);
-    let (_, rest) = split(&content);
-    let hash = b.chain.hash(1);
-    let bare = with_header(&frontier, &BTreeMap::new(), &hash, 8, rest);
-    let error = c.load_snapshot(&mut bare.as_slice(), &off).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
-    assert!(is_empty(&c));
-    let report = c
-        .load_snapshot(&mut export(&a, &frontier).as_slice(), &off)
-        .unwrap();
-    assert_eq!(report.compacted, 0);
+    let hash = c.chain.hash(1);
+    let at = BTreeMap::from([(id, 1)]);
+    let mut e = Encoder::new();
+    e.array(5);
+    e.unsigned(1);
+    write_map(&mut e, &at);
+    write_map(&mut e, &at);
+    e.array(0);
+    e.unsigned(0);
+    let header = e.into_bytes();
+    let mut named = u32::try_from(header.len()).unwrap().to_be_bytes().to_vec();
+    named.extend(header);
+    let mut e = Encoder::new();
+    e.array(7);
+    e.bytes(&id);
+    e.integer(1);
+    e.integer(1);
+    e.map(0);
+    e.unsigned(1);
+    e.bytes(&hash);
+    e.bytes(&[0; 32]);
+    let row = e.into_bytes();
+    let mut item = u32::try_from(row.len()).unwrap().to_be_bytes().to_vec();
+    item.extend(row);
+    for bad in [named, with_header(&at, &hash, 1, &item)] {
+        let error = load(&mut c, &bad).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidEncoding, "{error}");
+        assert!(is_empty(&c));
+    }
 }
 
 /// The content's frontier must name exactly the device ids of the header sync judged.
 #[test]
 fn the_frontier_must_name_the_ids_sync_gives() {
-    let (a, b, frontier) = compacted_pair();
+    let (a, b, frontier) = pair();
     let content = export(&a, &frontier);
     let mut c = open(b'C');
     let only_b = super::SnapshotLoad {
-        compacted: false,
         ids: Some([b.device_id()].into()),
         ..Default::default()
     };
@@ -469,80 +405,8 @@ fn the_frontier_must_name_the_ids_sync_gives() {
     assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
     assert!(is_empty(&c));
     let both = super::SnapshotLoad {
-        compacted: false,
         ids: Some(frontier.keys().copied().collect()),
         ..Default::default()
     };
     c.load_snapshot(&mut content.as_slice(), &both).unwrap();
-}
-
-/// A device that took a compacted content in counts as compacted what the header says: the
-/// limit covers the writes that replaced the removed ones, so a later cut-off pins them on the
-/// joiner as on the device that made the snapshot.
-#[test]
-fn a_joiner_pins_what_the_snapshots_device_pins() {
-    let mut a = open(b'A');
-    a.insert("notes", &note("n1")).unwrap();
-    a.update("notes", "n1", &text("from A")).unwrap();
-    let mut b = open(b'B');
-    b.apply(&all(&a)).unwrap();
-    b.update("notes", "n1", &text("from B")).unwrap();
-    let mut maker = open(b'C');
-    maker.apply(&all(&a)).unwrap();
-    maker.apply(&all(&b)).unwrap();
-    let mut whole = open(b'D');
-    whole.apply(&all(&maker)).unwrap();
-    let frontier = maker.version_vector().unwrap();
-    assert!(maker.compact_to(&frontier).unwrap().transactions > 0);
-    let mut joiner = open(b'N');
-    load(&mut joiner, &export(&maker, &frontier)).unwrap();
-    assert_eq!(joiner.compacted().unwrap(), maker.compacted().unwrap());
-    let on_maker = maker.cutoff(b.device_id(), Some(0)).unwrap();
-    let on_joiner = joiner.cutoff(b.device_id(), Some(0)).unwrap();
-    assert_eq!(on_joiner, on_maker);
-    assert!(on_joiner.pinned > 0, "{on_joiner:?}");
-    assert_eq!(shown(&joiner), shown(&maker));
-    // A device that never compacted moves it out.
-    assert_eq!(whole.cutoff(b.device_id(), Some(0)).unwrap().pinned, 0);
-}
-
-/// A row claiming more writes than one transaction holds is refused, and so is one whose
-/// first write number cannot follow anything held, without overflowing.
-#[test]
-fn a_row_cannot_claim_unbounded_writes() {
-    let id = DeviceId::from([b'Q'; 16]);
-    let db = open(b'C');
-    let hash = db.chain.hash(1);
-    let row = |first: i64, last: i64| {
-        let mut e = Encoder::new();
-        e.array(7);
-        e.bytes(&id);
-        e.integer(first);
-        e.integer(last);
-        e.map(0);
-        e.unsigned(1);
-        e.bytes(&hash);
-        e.bytes(&[0; 32]);
-        let bytes = e.into_bytes();
-        let mut out = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
-        out.extend(bytes);
-        out
-    };
-    let max = u64::try_from(i64::MAX).unwrap();
-    let at = BTreeMap::from([(id, max)]);
-    let mut c = db;
-    for (what, first, last, kind) in [
-        ("all write numbers", 1, i64::MAX, ErrorKind::InvalidEncoding),
-        (
-            "the last write number",
-            i64::MAX,
-            i64::MAX,
-            ErrorKind::InvalidValue,
-        ),
-    ] {
-        let content = with_header(&at, &at, &hash, 1, &row(first, last));
-        let error = load(&mut c, &content).unwrap_err();
-        assert_eq!(error.kind(), kind, "{what}: {error}");
-        assert!(is_empty(&c), "{what}");
-    }
 }

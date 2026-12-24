@@ -121,7 +121,7 @@ CREATE INDEX cairn_conflicts_record ON cairn_conflicts (collection, key, field);
 ";
 
 /// What sync keeps in the file (`spec/storage.md` section 15.1): the `own`, `claimed`,
-/// `pending` and `capped` columns of `cairn_devices` (`own` set for the device id in use), and
+/// `pending`, `capped`, `brought` and `dropped` columns of `cairn_devices` (`own` set for the device id in use), and
 /// the sync tables. Format 2 files made
 /// before them gain them here; they change nothing an older core of format 2 would misread, and
 /// no core that writes format 2 has been released (section 4.6).
@@ -138,7 +138,7 @@ fn add_sync_layout(conn: &Connection) -> Result<()> {
                WHERE dev = (SELECT value FROM cairn_meta WHERE name = 'device');",
         )?;
     }
-    for column in ["claimed", "pending", "capped"] {
+    for column in ["claimed", "pending", "capped", "brought", "dropped"] {
         let has: bool = conn.query_row(
             "SELECT count(*) FROM pragma_table_info('cairn_devices') WHERE name = ?1",
             [column],
@@ -151,6 +151,15 @@ fn add_sync_layout(conn: &Connection) -> Result<()> {
         }
     }
     conn.execute_batch(CREATE_SYNC_TABLES)?;
+    // A column these tables had before the first release, which nothing fills any more.
+    let has_counted: bool = conn.query_row(
+        "SELECT count(*) FROM pragma_table_info('cairn_snapshots') WHERE name = 'counted'",
+        [],
+        |r| r.get::<_, i64>(0).map(|n| n > 0),
+    )?;
+    if has_counted {
+        conn.execute_batch("ALTER TABLE cairn_snapshots DROP COLUMN counted")?;
+    }
     Ok(())
 }
 

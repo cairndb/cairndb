@@ -58,7 +58,8 @@ impl SyncHost {
     }
 
     /// When the core writes under an id the keys do not own (a copy or a restore, or a cut-off
-    /// or late rule that set this device's writes aside), tells the machine, before anything
+    /// that set this device's writes aside), or the log holds writes it never sent
+    /// under an earlier id, tells the machine, before anything
     /// is handed: it asks for new keys, and seals and reports nothing until they come. While
     /// a change of keys is under way the machine seals nothing either, and is told once it
     /// ends.
@@ -66,11 +67,10 @@ impl SyncHost {
         let Some(sync_id) = self.sync_id else {
             return Ok(());
         };
-        if self.joining()
-            || self.owns_core_id(db)
-            || self.state.new_keys_needed.is_some()
-            || self.previous.is_some()
-        {
+        if self.joining() || self.state.new_keys_needed.is_some() || self.previous.is_some() {
+            return Ok(());
+        }
+        if self.owns_core_id(db) && !db.has_unsent_under_earlier_id()? {
             return Ok(());
         }
         self.handle(db, Event::IdNotOwned { sync_id }, now)
@@ -86,11 +86,6 @@ impl SyncHost {
         let (Some(sync_id), Some(old)) = (self.sync_id, self.keys) else {
             return Ok(());
         };
-        let owned: Vec<DeviceId> = self
-            .machine
-            .database(&sync_id)
-            .map(|sync| sync.device_ids().to_vec())
-            .unwrap_or_default();
         // The take's own offset (`spec/storage.md` section 15.1), drawn before anything
         // changes: without random bytes no keys are made and nothing is taken.
         let offset = take_offset()?;
@@ -109,7 +104,7 @@ impl SyncHost {
             }
         };
         let id = device_id(&sync_id, &new);
-        let from = self.unsent(db, &owned)?;
+        let from = self.unsent(db)?;
         let mut kept = Kept::default();
         let rest: Vec<Action> = actions
             .into_iter()
@@ -154,28 +149,22 @@ impl SyncHost {
             self.handed.insert(moved, kept_last);
         }
         self.handed.insert(id, 0);
-        self.carry(db, rest, now)
+        self.carry(db, rest, now)?;
+        // What the take moved is set aside no more.
+        self.give_core_state(db, now)
     }
 
-    /// The own ids whose transactions were never sent, each with the last write number that
-    /// stays under it: every own id the keys do not own (`owned`, or an id under which the
-    /// device sealed) entirely, and the current id above what it sealed. Writes the original
-    /// made under its id before a copy stay: the original sends them. So do the transactions
-    /// of every id the core left for another copy (`spec/storage.md` section 4.5).
-    fn unsent(&self, db: &Database, owned: &[DeviceId]) -> Result<Vec<(DeviceId, u64)>> {
+    /// The own ids that may hold transactions never sent, each with the last write number that
+    /// stays under it, the last one sealed: the current id, and every earlier one. Writes the
+    /// original made under its id before a copy stay: the original sends them. So do the
+    /// transactions of every id the core left for another copy (`spec/storage.md` section 4.5).
+    fn unsent(&self, db: &Database) -> Result<Vec<(DeviceId, u64)>> {
         let core = db.device_id();
-        let left = db.left_device_ids()?;
-        let mut from = Vec::new();
-        for id in db.own_device_ids()? {
-            if left.contains(&id) {
-                continue;
-            }
-            let sealed = self.chains.get(&id).map(|chain| chain.last_write);
-            if !owned.contains(&id) && sealed.is_none() {
-                from.push((id, 0));
-            } else if id == core {
-                from.push((id, sealed.unwrap_or(0)));
-            }
+        let mut from = db.sealed_own_ids()?;
+        from.retain(|(id, _)| *id != core);
+        if !db.left_device_ids()?.contains(&core) {
+            let sealed = self.chains.get(&core).map_or(0, |chain| chain.last_write);
+            from.push((core, sealed));
         }
         Ok(from)
     }

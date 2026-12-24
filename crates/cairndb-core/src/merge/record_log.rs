@@ -386,18 +386,6 @@ impl RecordLog {
             .collect()
     }
 
-    /// Whether each write saw every one before it in write order. Seeing the one before it is
-    /// not enough: a faulty device's write may leave out what that one had seen.
-    pub fn is_chain(&self) -> bool {
-        let mut last: BTreeMap<i64, i64> = BTreeMap::new();
-        self.writes.iter().enumerate().all(|(w, write)| {
-            let saw_all = (last.iter()).all(|(&dev, &number)| number <= self.seen_of(w, dev));
-            let number = last.entry(write.dev).or_default();
-            *number = (*number).max(write.number);
-            saw_all
-        })
-    }
-
     /// Whether write `a` saw write `b` (`spec/storage.md` section 5.4).
     pub fn saw(&self, a: usize, b: usize) -> bool {
         self.look();
@@ -490,10 +478,9 @@ impl RecordLog {
     }
 
     /// The order this device took the writes in. A transaction is taken in only once all it saw
-    /// is held, so each comes after the writes it saw. The exceptions follow a start again from
-    /// a snapshot (`spec/storage.md` section 5.9): this device's originals that come back after
-    /// writes that saw them, and own transactions that an earlier version made again without
-    /// a new place in the log. Then the writes are put in order by what they saw.
+    /// is held, so each comes after the writes it saw. The exceptions are in logs in which an
+    /// earlier version made own transactions again on top of a snapshot (`spec/storage.md`
+    /// section 5.9). Then the writes are put in order by what they saw.
     fn order(&self) -> &Order {
         self.order.get_or_init(|| {
             let mut writes: Vec<usize> = (0..self.writes.len()).collect();

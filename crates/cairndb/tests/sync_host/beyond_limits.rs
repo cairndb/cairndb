@@ -2,6 +2,7 @@
 //! proves all of it before it is signed, and every device then fetches it (7.8).
 
 use super::after_theft::{assert_goes_on, remove_and_go, reset};
+use super::crash::{self, Crash};
 use super::removed_work::write_repeated;
 use super::snapshot_waits::assert_up_to_date;
 use super::*;
@@ -94,8 +95,6 @@ fn a_reset_brings_back_more_than_a_device_sets_aside_on_every_device_it_keeps() 
     assert_goes_on(&mut world, b);
 }
 
-/// The relay serves other bytes for one of the batches: what comes after it cannot be proven. The
-/// reset is not signed, and the status says what would go; the person decides.
 /// The thief at `thief` cuts off what A sent, which the relay then deletes, 90 days later. B took
 /// all of it in before, and C, offline, did not.
 fn cut_off_and_deleted(
@@ -133,18 +132,6 @@ fn cut_off_and_deleted(
         world.now += 23 * 60 * 60 * 1000;
         world.pass(3);
     }
-    let id = super::recovery::sync_id(&world, b);
-    println!(
-        "DBG heads {:?} last {:?} next {:?}",
-        world.relay.store().inner.batch_heads(&id).unwrap().values(),
-        world.relay.store().inner.last_sweep(),
-        world.relay.store().inner.sweep_at(&id)
-    );
-    println!(
-        "DBG {:?} snaps {}",
-        world.now,
-        world.relay.store().inner.snapshots(&id).unwrap().len()
-    );
     (world, [b, c], sent, gone)
 }
 
@@ -203,6 +190,8 @@ fn a_reset_goes_on_when_what_it_waits_for_comes_after_all() {
     a_batch_is_damaged(true);
 }
 
+/// The relay serves other bytes for one of the batches: what comes after it cannot be proven. The
+/// reset is not signed, and the status says what would go; the person decides.
 fn a_batch_is_damaged(comes_back: bool) {
     let (mut world, a, thief) = person_and_thief();
     world.lose_network(thief);
@@ -270,4 +259,81 @@ fn a_batch_is_damaged(comes_back: bool) {
     };
     assert!(status.notices.contains(&told), "{status:?}");
     assert_goes_on(&mut world, new);
+}
+
+/// The app ends at each commit in turn, from the choice to go on without what cannot be proven
+/// until the relay has the reset: the app still learns once what the reset undid and left out.
+#[test]
+fn a_reset_tells_once_what_it_did_when_the_app_ends_at_any_commit() {
+    crash::watch_commits();
+    let mut ended = false;
+    for commits in 1..60 {
+        let (mut world, a, thief) = person_and_thief();
+        world.lose_network(thief);
+        for _ in 0..5 {
+            world.write(a, 1);
+            world.settle();
+        }
+        let gone = fingerprint(&world, a);
+        let sync_id = super::recovery::sync_id(&world, a);
+        remove_and_go(&mut world, thief, a);
+        world.lose(a);
+        let heads = world.relay.store().inner.batch_heads(&sync_id).unwrap();
+        let (id, last) = heads.into_iter().max_by_key(|(_, last)| *last).unwrap();
+        let bad = world.relay.store().inner.batch(&sync_id, &id, last - 1);
+        let mut bad = bad.unwrap().unwrap();
+        *bad.last_mut().unwrap() ^= 1;
+        let changed = world.changed.clone();
+        changed.borrow_mut().batches.insert((id, last - 1), bad);
+        let new = world.recover('N');
+        ask_for_reset(&mut world, new, &[], false);
+        world.pass(600);
+        let change = world.devices[new].status().unwrap().change.unwrap();
+        assert_eq!(change.waits_for, ChangeWait::Unproven);
+
+        world.crash = Some(Crash {
+            at: new,
+            commits,
+            offline: false,
+        });
+        ask_for_reset(&mut world, new, &[], true);
+        world.pass(20);
+        let change = world.devices[new].status().unwrap().change;
+        if change.is_some_and(|change| change.waits_for == ChangeWait::Words) {
+            let now = world.clock(new);
+            let identity = PrivateKeys::from_seeds(&world.identity);
+            host!(world, new, |h, db| h.send_reset(db, identity, now)).unwrap();
+        }
+        world.pass(200);
+        let over = world.crash.take().is_some();
+        let status = world.devices[new].status().unwrap();
+        assert_eq!(status.change, None, "commit {commits}: {status:?}");
+        let undone =
+            |n: &&Notice| matches!(n, Notice::RemovalUndone { device, .. } if *device == gone);
+        let left_out = Notice::BatchesLeftOut {
+            device: gone,
+            batches: 2,
+        };
+        let told = |world: &World| {
+            let notices = world.devices[new].status().unwrap().notices;
+            let undone = notices.iter().filter(undone).count();
+            (undone, notices.iter().filter(|n| **n == left_out).count())
+        };
+        assert_eq!(told(&world), (1, 1), "commit {commits}: {status:?}");
+        // Until the app clears it, and not again then.
+        world.restart(new);
+        world.pass(60);
+        assert_eq!(told(&world), (1, 1), "commit {commits}, started again");
+        let now = world.clock(new);
+        host!(world, new, |h, db| h.clear_notices(db, now)).unwrap();
+        assert_eq!(told(&world), (0, 0), "commit {commits}, cleared");
+        world.restart(new);
+        world.pass(60);
+        assert_eq!(told(&world), (0, 0), "commit {commits}, cleared, again");
+        ended = over;
+        if over {
+            break;
+        }
+    }
+    assert!(ended, "a reset takes less than 60 commits");
 }

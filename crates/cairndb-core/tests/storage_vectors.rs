@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use cairndb_core::{
     Database, DeviceId, Entry, ExportOptions, ImportOptions, Location, OnExisting, Schema,
-    SnapshotLoad, TestPlatform, Transaction, Value,
+    SnapshotLoad, SyncChange, TestPlatform, Transaction, Value,
 };
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
@@ -417,26 +417,6 @@ fn frontier(json: &JsonValue) -> BTreeMap<DeviceId, u64> {
         .collect()
 }
 
-fn compact_step(id: &str, device: &mut Device, step: &JsonValue) {
-    let report = device
-        .db()
-        .compact_to(&frontier(&step["compact"]))
-        .unwrap_or_else(|e| panic!("{id}: compact: {e}"));
-    let got = (report.transactions, report.writes);
-    let want = (
-        step["expect"]["transactions"].as_u64().unwrap(),
-        step["expect"]["writes"].as_u64().unwrap(),
-    );
-    assert_eq!(got, want, "{id}: transactions and writes compacted");
-}
-
-/// Loading that takes in a content made by a device that compacted, as the vectors' are.
-fn accepting() -> SnapshotLoad {
-    let mut options = SnapshotLoad::default();
-    options.compacted = true;
-    options
-}
-
 /// A new, empty database with the device's schemas, in memory.
 fn empty(device: &Device) -> Database {
     let platform = TestPlatform::new(0, 2).with_device_byte(b'L');
@@ -472,7 +452,7 @@ fn snapshot_step(id: &str, device: &mut Device, step: &JsonValue) {
     );
     let mut loaded = empty(device);
     loaded
-        .load_snapshot(&mut content.as_slice(), &accepting())
+        .load_snapshot(&mut content.as_slice(), &SnapshotLoad::default())
         .unwrap_or_else(|e| panic!("{id}: load: {e}"));
     assert_eq!(loaded.version_vector().unwrap(), at, "{id}: the frontier");
     assert_eq!(records(&loaded), records(device.db()), "{id}: the records");
@@ -484,7 +464,10 @@ fn load_step(id: &str, device: &Device, step: &JsonValue) {
     let note = step["note"].as_str().unwrap_or_default();
     let mut db = empty(device);
     let error = db
-        .load_snapshot(&mut bytes(&step["load"]).as_slice(), &accepting())
+        .load_snapshot(
+            &mut bytes(&step["load"]).as_slice(),
+            &SnapshotLoad::default(),
+        )
         .expect_err(&format!("{id}: {note}: the content must be refused"));
     assert_eq!(
         error.name(),
@@ -495,6 +478,63 @@ fn load_step(id: &str, device: &Device, step: &JsonValue) {
         db.version_vector().unwrap().is_empty(),
         "{id}: {note}: nothing is kept"
     );
+}
+
+/// The device takes a new id, and the transactions above the numbers in `from` move under it.
+fn take_step(id: &str, device: &mut Device, own: &[u8], step: &JsonValue) {
+    let new: DeviceId = unhex(step["take"].as_str().expect("an id"))
+        .try_into()
+        .expect("a 16-byte id");
+    let current = device.db().device_id();
+    let from: Vec<(DeviceId, u64)> = frontier(&step["from"])
+        .into_iter()
+        .map(|(id, last)| (if id == *own { current } else { id }, last))
+        .collect();
+    let take = SyncChange::TakeDeviceId {
+        id: new,
+        from: &from,
+        offset: 1,
+    };
+    device
+        .db()
+        .write_sync(&[take])
+        .unwrap_or_else(|e| panic!("{id}: take: {e}"));
+    assert_eq!(device.db().device_id(), new, "{id}: the device's id");
+    check_own(id, device, (current, own), step);
+}
+
+/// The device starts again from the content.
+fn restart_step(id: &str, device: &mut Device, own: &[u8], step: &JsonValue) {
+    let mut options = SnapshotLoad::default();
+    options.restart = true;
+    device
+        .db()
+        .load_snapshot(&mut bytes(&step["restart"]).as_slice(), &options)
+        .unwrap_or_else(|e| panic!("{id}: restart: {e}"));
+    let current = device.db().device_id();
+    check_own(id, device, (current, own), step);
+}
+
+/// The transactions under the device's current id must be the step's entries, with the id it had
+/// (`was`) written as the vector's `device`, and an export with conflicts the step's lines.
+fn check_own(id: &str, device: &mut Device, (was, own): (DeviceId, &[u8]), step: &JsonValue) {
+    let mut others = device.db().version_vector().expect("a vector");
+    others.remove(&device.db().device_id());
+    let entries = device.db().entries_since(&others).expect("entries");
+    let got: Vec<String> = entries
+        .iter()
+        .map(|entry| hex(entry.as_bytes()).replace(&hex(&was), &hex(own)))
+        .collect();
+    let mut out = Vec::new();
+    let options = ExportOptions::default().with_conflicts(true);
+    device
+        .db()
+        .export_with(&options, &mut out)
+        .expect("exports");
+    // An export names a write's device: the vector's `device` for this one.
+    let lines = String::from_utf8(out).expect("UTF-8");
+    let got = serde_json::json!({ "entries": got, "lines": lines.lines().collect::<Vec<_>>() });
+    assert_eq!(got, step["expect"], "{id}: {got}");
 }
 
 fn column_step(id: &str, device: &mut Device, step: &JsonValue) {
@@ -577,12 +617,14 @@ fn run_vector(vector: &JsonValue) {
             export_step(id, &mut device, step);
         } else if step.get("import").is_some() {
             import_step(id, &mut device, step);
-        } else if step.get("compact").is_some() {
-            compact_step(id, &mut device, step);
         } else if step.get("snapshot").is_some() {
             snapshot_step(id, &mut device, step);
         } else if step.get("load").is_some() {
             load_step(id, &device, step);
+        } else if step.get("take").is_some() {
+            take_step(id, &mut device, &own, step);
+        } else if step.get("restart").is_some() {
+            restart_step(id, &mut device, &own, step);
         } else if step.get("column").is_some() {
             column_step(id, &mut device, step);
         } else {

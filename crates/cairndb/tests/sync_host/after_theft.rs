@@ -3,6 +3,7 @@
 //! and its reset brings back what the thief cut off (`spec/sync.md` 7.3, 7.8, 8.4).
 
 use super::flows::{delete_covered, started_from, started_from_a_snapshot};
+use super::own_batch_cutoff::upload_junk;
 use super::recovery::sync_id;
 use super::snapshot_waits::{assert_up_to_date, current_header, with_a_snapshot};
 use super::*;
@@ -115,7 +116,7 @@ fn the_last_snapshot_is_enough_after_its_signer_was_removed() {
         world.now += days * DAY;
         world.pass(5);
         let new = world.recover('N');
-        assert!(started_from_a_snapshot(&mut world, new));
+        assert!(started_from_a_snapshot(&world, new));
         let notice = Notice::SnapshotOfRemovedDevice { device: signer };
         let notices = world.devices[new].status().unwrap().notices;
         assert!(notices.contains(&notice), "{notices:?}");
@@ -202,7 +203,7 @@ fn a_snapshot_whose_signer_knew_of_its_removal_is_not_taken() {
     let identity = PrivateKeys::from_seeds(&world.identity);
     world.start_recovery(new, identity, None);
     world.pass(300);
-    assert!(!started_from_a_snapshot(&mut world, new));
+    assert!(!started_from_a_snapshot(&world, new));
     let status = world.devices[new].status().unwrap();
     assert_eq!(status.state, State::Joining, "{status:?}");
     let fork = Notice::ForkSuspected { device: signer };
@@ -235,7 +236,7 @@ pub(crate) fn try_naming_nothing(world: &mut World, by: usize, gone: [u8; 32]) -
 }
 
 /// The software of the device `by` removes `gone`, naming the batches `last` gives.
-fn try_naming(
+pub(crate) fn try_naming(
     world: &mut World,
     by: usize,
     gone: [u8; 32],
@@ -408,7 +409,7 @@ fn a_device_that_joins_does_not_take_a_snapshot_that_is_not_current() {
     let new = world.add('D');
     world.pair(own, new, CodeKind::Scanned, false);
     world.pass(900);
-    let started = started_from(&mut world, new);
+    let started = started_from(&world, new);
     assert_ne!(started, Some(last.body().snapshot_id));
 
     let keep = [fingerprint(&world, new)];
@@ -452,4 +453,156 @@ fn a_reset_goes_on_without_a_database_that_cannot_be_loaded() {
     assert_eq!(status.change, None, "{status:?}");
     assert_eq!(status.state, State::UpToDate, "{status:?}");
     assert_goes_on(&mut world, new);
+}
+
+/// The cut-off of `device_id` in the last reset the relay has.
+fn last_reset(world: &World, id: &SyncId, device_id: &DeviceId) -> u64 {
+    let entries = world.relay.store().inner.entries(id).unwrap();
+    let entries = entries.iter().rev();
+    let mut resets =
+        entries.filter_map(
+            |entry| match &Entry::decode(&entry.bytes).unwrap().body().kind {
+                Kind::Reset { cutoffs, .. } => Some(cutoffs[device_id].number),
+                _ => None,
+            },
+        );
+    resets.next().unwrap()
+}
+
+/// A reset named A's last batch. Then the relay holds back its last three, and a device that
+/// recovers cannot tell whether they exist. Its reset does not lower the number by itself: it
+/// waits, and names it again if they come. Lowered with `anyway`, the app is told.
+#[test]
+fn a_reset_lowers_a_real_cut_off_only_when_the_person_says_so() {
+    for comes in [true, false] {
+        let mut world = World::new(options());
+        let (a, b) = (world.add('A'), world.add('B'));
+        world.write(a, 1);
+        world.create(a);
+        world.settle();
+        world.pair(a, b, CodeKind::Scanned, false);
+        world.settle();
+        for _ in 0..6 {
+            world.write(a, 1);
+            world.settle();
+        }
+        let (id, gone) = (sync_id(&world, a), fingerprint(&world, a));
+        let own_id = world.devices[a].db().device_id();
+        world.lose(a);
+        reset(&mut world, b, false);
+        let sent = world.devices[b].records();
+        world.lose(b);
+        let named = last_reset(&world, &id, &own_id);
+        assert_eq!(named, 7);
+        world.changed.borrow_mut().lost_from = Some((own_id, named - 2));
+
+        let new = world.recover('N');
+        let now = world.clock(new);
+        let identity = PrivateKeys::from_seeds(&world.identity);
+        host!(world, new, |h, db| h.reset(db, identity, &[], false, now)).unwrap();
+        world.pass(400);
+        let status = world.devices[new].status().unwrap();
+        let change = status.change.expect("it waits");
+        assert_eq!(change.waits_for, ChangeWait::Unproven);
+        assert_eq!(change.missing, [(gone, 3)]);
+        let told = Notice::BatchesLeftOut {
+            device: gone,
+            batches: 3,
+        };
+        if comes {
+            world.changed.borrow_mut().lost_from = None;
+            world.pass(2 * 60 * 60);
+            let status = world.devices[new].status().unwrap();
+            assert_eq!(status.change, None, "{status:?}");
+            assert!(!status.notices.contains(&told));
+            assert_eq!(last_reset(&world, &id, &own_id), named);
+            assert_eq!(world.devices[new].records(), sent);
+        } else {
+            reset(&mut world, new, true);
+            assert!(world.devices[new].status().unwrap().notices.contains(&told));
+            assert_eq!(last_reset(&world, &id, &own_id), named - 3);
+        }
+        assert_goes_on(&mut world, new);
+    }
+}
+
+/// A thief's device removes the person's, naming a batch far above its last, and the person keeps
+/// the thief's device in a reset, which names that number again; only then they remove it. Nobody
+/// can show the batch it names, so a device paired later sets the person's work aside. A reset
+/// that keeps no other device names the last batch there is, once the person says so, and that ends
+/// it. A number that no batch can have is refused at once.
+#[test]
+fn a_reset_that_keeps_no_other_device_lowers_a_number_nobody_holds() {
+    for junk in [false, true] {
+        lowers_a_number_nobody_holds(junk);
+    }
+}
+
+/// With `junk`, the thief's device put bytes that mean nothing after the person's last batch.
+fn lowers_a_number_nobody_holds(junk: bool) {
+    let mut world = World::new(options());
+    let [a, thief, b, c] = ['A', 'T', 'B', 'C'].map(|name| world.add(name));
+    world.write(a, 1);
+    world.create(a);
+    world.settle();
+    for new in [thief, b, c] {
+        world.pair(a, new, CodeKind::Scanned, false);
+        world.settle();
+    }
+    let gone = fingerprint(&world, a);
+    let own_id = world.devices[a].db().device_id();
+    let naming = |number| {
+        move |_: &DeviceId| LastBatch {
+            number,
+            hash: Some([9; 32]),
+        }
+    };
+    let above = u64::try_from(i64::MAX).unwrap() + 1;
+    assert!(!try_naming(&mut world, thief, gone, naming(above)));
+    if junk {
+        world.lose_network(a);
+        upload_junk(&mut world, thief, own_id);
+    }
+    assert!(try_naming(&mut world, thief, gone, naming(1_000_000)));
+    world.lose(a);
+    world.pass(60);
+    let keep = [thief, c].map(|at| fingerprint(&world, at));
+    let now = world.clock(b);
+    let identity = PrivateKeys::from_seeds(&world.identity);
+    host!(world, b, |h, db| h.reset(db, identity, &keep, true, now)).unwrap();
+    world.pass(200);
+    let id = sync_id(&world, b);
+    assert_eq!(last_reset(&world, &id, &own_id), 1_000_000, "C may hold it");
+    let (now, print) = (world.clock(b), fingerprint(&world, thief));
+    host!(world, b, |h, db| h.remove_devices(db, &[print], true, now)).unwrap();
+    world.pass(60);
+    world.lose(thief);
+
+    world.lose_network(c);
+    for _ in 0..4 {
+        world.write(b, 1);
+        world.write(c, 1);
+        world.pass(600);
+    }
+    world.regain_network(c);
+    world.pass(900);
+    if !junk {
+        // The junk waits below the cut-off until the last reset.
+        assert_up_to_date(&world, &[b, c]);
+    }
+    let sent = world.devices[b].records();
+    let now = world.clock(b);
+    let identity = PrivateKeys::from_seeds(&world.identity);
+    host!(world, b, |h, db| h.reset(db, identity, &[], false, now)).unwrap();
+    world.pass(200);
+    let change = world.devices[b].status().unwrap().change.unwrap();
+    assert_eq!(change.waits_for, ChangeWait::Unproven);
+    reset(&mut world, b, true);
+    let heads = world.relay.store().inner.batch_heads(&id).unwrap();
+    let last = last_reset(&world, &id, &own_id);
+    assert_eq!(last, heads[&own_id] - u64::from(junk));
+    let told = |notice: &Notice| matches!(notice, Notice::BatchesLeftOut { device, .. } if *device == gone);
+    assert!(world.devices[b].status().unwrap().notices.iter().any(told));
+    assert_eq!(world.devices[b].records(), sent);
+    assert_goes_on(&mut world, b);
 }

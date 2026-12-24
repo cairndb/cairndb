@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{SnapshotLoad, SnapshotReport};
-#[cfg(feature = "sync")]
-use crate::Platform;
 use crate::merge::exchange::Entry;
+use crate::merge::exchange::entry::decode;
 use crate::test_random::{Random, setting};
-use crate::{Database, DeviceId, ErrorKind, Location, Result, Schema, TestPlatform, Value};
+use crate::{
+    Database, DeviceId, ErrorKind, Location, Result, Schema, SyncChange, SyncMeta, TestPlatform,
+    Value,
+};
 
 fn schema() -> Schema {
     Schema::parse(
@@ -45,7 +47,6 @@ fn text(value: &str) -> BTreeMap<String, Value> {
 fn load(db: &mut Database, content: &[u8], restart: bool) -> Result<SnapshotReport> {
     let options = SnapshotLoad {
         restart,
-        offset: 7,
         ..SnapshotLoad::default()
     };
     db.load_snapshot(&mut &content[..], &options)
@@ -129,6 +130,9 @@ fn a_device_behind_starts_again_and_keeps_its_unsent_writes() {
     let own = b.device_id();
     let held = b.version_vector().unwrap()[&own];
     let drafts_before = drafts(&b);
+    let own_before = b
+        .entries_since(&BTreeMap::from([(a.device_id(), u64::MAX >> 2)]))
+        .unwrap();
     load(&mut b, &content, true).unwrap();
     b.check_derived_tables().unwrap();
     let vector = b.version_vector().unwrap();
@@ -138,45 +142,13 @@ fn a_device_behind_starts_again_and_keeps_its_unsent_writes() {
         a.version_vector().unwrap()[&a.device_id()]
     );
     assert_eq!(drafts(&b), drafts_before, "local-only writes stay");
-    // Made again on top, its update saw A's: it wins, with no conflict.
-    // Made again after A's writes, they read later on the clock.
-    let wall = |dev: i64| -> (i64, i64) {
-        b.conn
-            .query_row(
-                "SELECT wall, count FROM cairn_writes WHERE dev = ?1
-                 ORDER BY wall DESC, count DESC LIMIT 1",
-                [dev],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap()
-    };
-    let a_dev: i64 = b
-        .conn
-        .query_row(
-            "SELECT dev FROM cairn_devices WHERE id = ?1",
-            [a.device_id().to_vec()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(wall(b.device_row) > wall(a_dev));
-    // The clock is kept: after a reopen, the next write reads later still.
-    let kept: (i64, i64) = b
-        .conn
-        .query_row(
-            "SELECT (SELECT value FROM cairn_meta WHERE name = 'clockWall'),
-                    (SELECT value FROM cairn_meta WHERE name = 'clockCount')",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert!(kept >= wall(b.device_row));
-    let k0 = b.get("notes", "k0").unwrap().unwrap();
-    assert_eq!(k0.values["text"], Value::from("b, unsent"));
+    // Its own transactions are the same ones, digests included.
+    for entry in &own_before {
+        assert!(b.entries_since(&BTreeMap::new()).unwrap().contains(entry));
+    }
+    // Neither update saw the other: both are versions of a conflict.
     let conflicts = b.conflicts("notes", "k0").unwrap().unwrap();
-    assert!(
-        conflicts.fields.is_empty() && conflicts.delete.is_none(),
-        "{conflicts:?}"
-    );
+    assert_eq!(conflicts.fields.len(), 1, "{conflicts:?}");
     assert!(b.get("notes", "a").unwrap().is_some());
     // A device that started from the snapshot and then took B's writes computes the same, and
     // so does A once it takes them.
@@ -193,7 +165,7 @@ fn a_device_behind_starts_again_and_keeps_its_unsent_writes() {
     assert_eq!(shown(&a), shown(&b));
 }
 
-/// Seals everything B wrote in one batch, so that a start makes it again under a new id.
+/// Seals everything B wrote in one batch.
 fn seal_all(db: &Database) {
     db.conn
         .execute(
@@ -238,28 +210,22 @@ pub(super) fn renumber(db: &Database, order: impl Fn(i64) -> i64) {
     }
 }
 
-/// Writes made again saw the content, which came after them: a snapshot of the device's log,
-/// in place or under a new id, still gives each transaction after those it saw.
+/// A snapshot of the log of a device that started again gives each transaction after those it
+/// saw.
 #[test]
 fn a_device_that_started_again_gives_a_snapshot_others_can_load() {
-    for sealed in [false, true] {
-        let (_, mut b, content) = apart();
-        if sealed {
-            seal_all(&b);
-        }
-        load(&mut b, &content, true).unwrap();
-        check_snapshot(&b, &format!("sealed: {sealed}"));
-        // The local order is again one in which the transactions can be taken in.
-        let mut all = open(b'Z');
-        for entry in b.entries_since(&BTreeMap::new()).unwrap() {
-            let report = all.apply(&[entry]).unwrap();
-            assert_eq!(report.applied, 1, "sealed: {sealed}: {report:?}");
-        }
+    let (_, mut b, content) = apart();
+    load(&mut b, &content, true).unwrap();
+    check_snapshot(&b, "started again");
+    // The local order is one in which the transactions can be taken in.
+    let mut all = open(b'Z');
+    for entry in b.entries_since(&BTreeMap::new()).unwrap() {
+        let report = all.apply(&[entry]).unwrap();
+        assert_eq!(report.applied, 1, "{report:?}");
     }
 }
 
-/// In a database written before starts gave new local numbers, their order can be wrong: its
-/// snapshot loads too.
+/// Whatever the order of the local numbers, a snapshot loads.
 #[test]
 fn a_log_out_of_order_gives_a_snapshot_others_can_load() {
     let (_, mut b, content) = apart();
@@ -269,34 +235,6 @@ fn a_log_out_of_order_gives_a_snapshot_others_can_load() {
     check_snapshot(&b, "reversed");
     renumber(&b, |txn| 1_000 - txn);
     assert_eq!(export(&b, &b.version_vector().unwrap()), in_order);
-}
-
-/// B sealed writes that D saw, and starts again from a content that covers neither. When B's
-/// originals come back from D, their local numbers are above that of D's write, which saw them.
-#[test]
-fn originals_that_come_back_give_a_snapshot_others_can_load() {
-    let (_, mut b, content) = apart();
-    let old = b.device_id();
-    seal_all(&b);
-    let mut d = open(b'D');
-    sync(&b, &mut d);
-    d.update("notes", "b", &text("d, saw b's")).unwrap();
-    sync(&d, &mut b);
-    load(&mut b, &content, true).unwrap();
-    assert_ne!(b.device_id(), old);
-    sync(&d, &mut b);
-    let highest = |id: DeviceId| -> i64 {
-        b.conn
-            .query_row(
-                "SELECT max(t.txn) FROM cairn_transactions t JOIN cairn_devices d ON d.dev = t.dev
-                 WHERE d.id = ?1",
-                [id.to_vec()],
-                |r| r.get(0),
-            )
-            .unwrap()
-    };
-    assert!(highest(old) > highest(d.device_id()), "out of order");
-    check_snapshot(&b, "originals back");
 }
 
 #[test]
@@ -310,47 +248,34 @@ fn starting_again_twice_changes_nothing_more() {
     assert_eq!(
         crate::merge::exchange::entry::log_moves(&b.conn).unwrap(),
         moves,
-        "nothing made again"
+        "nothing moved"
     );
 }
 
-/// B starts again in place, seals what it made again (as sync does at once), and starts again
-/// from the same content: those writes saw the frontier, so nothing moves and the id stays.
+/// What B sealed may be with others, and what it left to another copy is that copy's: a start
+/// changes none of it, and the record outside the file stays.
 #[test]
-fn writes_made_again_and_sealed_are_not_made_again() {
-    let (_, mut b, content) = apart();
-    let own = b.device_id();
-    load(&mut b, &content, true).unwrap();
-    b.conn
-        .execute(
-            "INSERT INTO cairn_batches (dev, number, first, last, previous, hash)
-             VALUES (?1, 1, 1, ?2, x'00', x'00')",
-            rusqlite::params![b.device_row, i64::try_from(b.held).unwrap()],
-        )
-        .unwrap();
-    let once = state(&b);
-    load(&mut b, &content, true).unwrap();
-    assert_eq!(b.device_id(), own);
-    assert_eq!(state(&b), once);
-}
-
-/// Writes under an id left for another copy stay as they are: that copy sends them.
-#[test]
-fn writes_of_an_id_left_for_another_copy_are_not_made_again() {
-    let (_, mut b, content) = apart();
-    b.conn
-        .execute(
-            "UPDATE cairn_devices SET capped = 1 WHERE dev = ?1",
-            [b.device_row],
-        )
-        .unwrap();
-    let own = b.device_id();
-    let before = b.entries_since(&BTreeMap::new()).unwrap();
-    load(&mut b, &content, true).unwrap();
-    assert_eq!(b.device_id(), own);
-    let after = b.entries_since(&BTreeMap::new()).unwrap();
-    for entry in &before {
-        assert!(after.contains(entry), "a write of the left id changed");
+fn a_start_leaves_sealed_writes_and_ids_left_for_a_copy_as_they_are() {
+    for sealed in [false, true] {
+        let (_, mut b, content) = apart();
+        if sealed {
+            seal_all(&b);
+        } else {
+            b.conn
+                .execute(
+                    "UPDATE cairn_devices SET capped = 1 WHERE dev = ?1",
+                    [b.device_row],
+                )
+                .unwrap();
+        }
+        let own = b.device_id();
+        let record = b.platform.load_write_number(&own).unwrap();
+        let before = b.entries_since(&BTreeMap::new()).unwrap();
+        load(&mut b, &content, true).unwrap();
+        assert_eq!(b.device_id(), own);
+        assert_eq!(b.platform.load_write_number(&own).unwrap(), record);
+        let after = b.entries_since(&BTreeMap::new()).unwrap();
+        assert!(before.iter().all(|entry| after.contains(entry)));
     }
 }
 
@@ -371,9 +296,81 @@ fn a_start_that_fails_keeps_nothing() {
     let mut frontier = a.version_vector().unwrap();
     frontier.insert(b2.device_id(), 5);
     let before = state(&b2);
-    let error = b2.plan_restart(&frontier, 7).err().unwrap();
+    let error = b2.check_own_writes(&frontier).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
     assert_eq!(state(&b2), before);
+}
+
+/// A backup put back lacks what the device wrote after it, under the id it then left: the
+/// content brings that, as another device's.
+#[test]
+fn a_start_brings_what_a_backup_lacks_of_an_earlier_own_id() {
+    let mut original = open(b'B');
+    let mut b = open(b'B');
+    for db in [&mut original, &mut b] {
+        db.write_sync(&[SyncChange::Meta(SyncMeta::SyncId, Some(&[3; 16]))])
+            .unwrap();
+        db.insert("notes", &record("k0", "first")).unwrap();
+    }
+    original.insert("notes", &record("k2", "later")).unwrap();
+    let content = export(&original, &original.version_vector().unwrap());
+    // The record outside the file is where the original left it: B's next write finds that.
+    let left = b.device_id();
+    assert!(
+        b.platform
+            .compare_and_set_write_number(&left, 1, 2)
+            .unwrap()
+    );
+    b.insert("notes", &record("b", "after the restore"))
+        .unwrap();
+    let new = b.device_id();
+    assert_ne!(new, left);
+    load(&mut b, &content, true).unwrap();
+    b.check_derived_tables().unwrap();
+    assert_eq!(b.device_id(), new);
+    let vector = BTreeMap::from([(left, 2), (new, 1)]);
+    assert_eq!(b.version_vector().unwrap(), vector);
+    sync(&b, &mut original);
+    assert_eq!(shown(&b), shown(&original));
+    // It shows them, so what it writes now follows them, on every device.
+    b.update("notes", "k2", &text("edited")).unwrap();
+    b.delete("notes", "k0").unwrap();
+    sync(&b, &mut original);
+    for db in [&b, &original] {
+        db.check_derived_tables().unwrap();
+        let edited = db.get("notes", "k2").unwrap().unwrap();
+        assert_eq!(edited.values["text"], Value::from("edited"));
+        assert!(!edited.in_conflict);
+        assert_eq!(db.get("notes", "k0").unwrap(), None);
+    }
+}
+
+/// What the backup holds beyond the frontier may never be sent: no write names it, or the
+/// others would wait for it for good.
+#[test]
+fn a_start_does_not_name_what_only_the_backup_holds() {
+    let mut original = open(b'B');
+    let mut b = open(b'B');
+    for db in [&mut original, &mut b] {
+        db.write_sync(&[SyncChange::Meta(SyncMeta::SyncId, Some(&[3; 16]))])
+            .unwrap();
+        db.insert("notes", &record("k0", "first")).unwrap();
+    }
+    let content = export(&original, &original.version_vector().unwrap());
+    b.insert("notes", &record("k2", "only here")).unwrap();
+    let left = b.device_id();
+    assert!(
+        b.platform
+            .compare_and_set_write_number(&left, 2, 3)
+            .unwrap()
+    );
+    b.insert("notes", &record("a", "a")).unwrap();
+    load(&mut b, &content, true).unwrap();
+    let held = b.version_vector().unwrap();
+    b.insert("notes", &record("b", "b")).unwrap();
+    let last = b.entries_since(&held).unwrap();
+    let last = decode(last[0].as_bytes()).unwrap();
+    assert_eq!(last.saw, [(left, 1)]);
 }
 
 /// A device that holds more of another device than the frontier, from batches taken in after
@@ -389,7 +386,7 @@ fn a_device_ahead_of_the_frontier_on_another_id_starts_again() {
     b.insert("notes", &record("b", "b")).unwrap();
     let before = state(&b);
     load(&mut b, &export(&a, &early), true).unwrap();
-    assert_eq!(state(&b), before, "nothing to make again, nothing lost");
+    assert_eq!(state(&b), before, "nothing lost");
 }
 
 /// A content that holds another transaction under B's own write ids: B never sealed it.
@@ -403,51 +400,6 @@ fn a_content_with_other_writes_under_this_devices_id_is_refused() {
     let error = load(&mut b, &content, true).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::WriteIdReused, "{error}");
     assert_eq!(state(&b), before);
-}
-
-/// Writes this device sealed beyond the frontier may be held by others: they are made again
-/// on top under a new device id, and the old id ends at the frontier.
-#[test]
-fn sealed_writes_beyond_the_frontier_move_to_a_new_id() {
-    let (mut a, mut b, content) = apart();
-    let old = b.device_id();
-    b.conn
-        .execute(
-            "INSERT INTO cairn_batches (dev, number, first, last, previous, hash)
-             VALUES (?1, 1, 1, ?2, x'00', x'00')",
-            rusqlite::params![b.device_row, i64::try_from(b.held).unwrap()],
-        )
-        .unwrap();
-    let frontier = a.version_vector().unwrap();
-    let unsent = b.entries_since(&frontier).unwrap().len();
-    let drafts_before = drafts(&b);
-    load(&mut b, &content, true).unwrap();
-    b.check_derived_tables().unwrap();
-    let new = b.device_id();
-    assert_ne!(new, old);
-    let vector = b.version_vector().unwrap();
-    assert_eq!(
-        vector.get(&old),
-        frontier.get(&old),
-        "the old id ends at the frontier"
-    );
-    assert_eq!(vector.get(&new).copied(), Some(b.held));
-    assert_eq!(drafts(&b), drafts_before);
-    let remade = b.entries_since(&frontier).unwrap();
-    assert_eq!(remade.len(), unsent);
-    let mut c = open(b'C');
-    load(&mut c, &content, false).unwrap();
-    let report = c.apply(&remade).unwrap();
-    assert!(
-        report.refused.is_empty() && report.held_back == 0,
-        "{report:?}"
-    );
-    assert_eq!(shown(&c), shown(&b));
-    sync(&b, &mut a);
-    assert_eq!(shown(&a), shown(&b));
-    // Its next write goes under the new id.
-    b.insert("notes", &record("k2", "after")).unwrap();
-    assert_eq!(b.version_vector().unwrap()[&new], b.held);
 }
 
 #[test]
@@ -483,11 +435,11 @@ fn write(db: &mut Database, random: &mut Random) {
     };
 }
 
-/// Two devices write and sync at random; then B, behind, starts again from A's whole log,
-/// sometimes with its writes sealed in a batch. B keeps its local-only records, and its own
-/// writes: under their numbers, or under a new id when it sealed them. A third device that took
-/// the snapshot and B's writes, and A once it takes them, compute what B does. So does one that
-/// loads a snapshot of all B holds, whatever the order of B's local numbers.
+/// Two devices write and sync at random; then B, behind, starts again from A's whole log. B
+/// keeps its local-only records, and its own writes as they are. A third device that took the
+/// snapshot and B's writes, one that took every write one by one, and A once it takes B's,
+/// compute what B does. So does one that loads a snapshot of all B holds, whatever the order of
+/// B's local numbers.
 #[test]
 fn starting_again_keeps_what_the_device_wrote() {
     let cases = setting("RESTART", "CASES", 100);
@@ -508,43 +460,32 @@ fn starting_again_keeps_what_the_device_wrote() {
         let content = export(&a, &frontier);
         let own = b.device_id();
         let held = b.version_vector().unwrap().get(&own).copied();
-        let sealed = held.is_some_and(|n| n > 0) && random.chance(30);
-        if sealed {
-            b.conn
-                .execute(
-                    "INSERT INTO cairn_batches (dev, number, first, last, previous, hash)
-                     VALUES (?1, 1, 1, ?2, x'00', x'00')",
-                    rusqlite::params![b.device_row, i64::try_from(b.held).unwrap()],
-                )
-                .unwrap();
-        }
-        let unsent = b.entries_since(&frontier).unwrap().len();
+        let unsent = b.entries_since(&frontier).unwrap();
         let drafts_before = drafts(&b);
         load(&mut b, &content, true).unwrap_or_else(|e| panic!("case {case}: {e}"));
         b.check_derived_tables().unwrap();
         let vector = b.version_vector().unwrap();
-        if b.device_id() == own {
-            assert_eq!(vector.get(&own).copied(), held, "case {case}");
-        } else {
-            assert!(sealed, "case {case}: only sealed writes move");
-            assert!(vector.get(&own).copied() < held, "case {case}");
-        }
+        assert_eq!(b.device_id(), own, "case {case}");
+        assert_eq!(vector.get(&own).copied(), held, "case {case}");
         for (id, n) in &frontier {
             if *id != own {
                 assert_eq!(vector.get(id), Some(n), "case {case}");
             }
         }
         assert_eq!(drafts(&b), drafts_before, "case {case}");
-        let remade = b.entries_since(&frontier).unwrap();
-        assert_eq!(remade.len(), unsent, "case {case}");
+        assert_eq!(b.entries_since(&frontier).unwrap(), unsent, "case {case}");
         let mut c = open(b'C');
         load(&mut c, &content, false).unwrap();
-        let report = c.apply(&remade).unwrap();
+        let report = c.apply(&unsent).unwrap();
         assert!(
             report.refused.is_empty() && report.held_back == 0,
             "case {case}: {report:?}"
         );
         assert_eq!(shown(&c), shown(&b), "case {case}");
+        let mut plain = open(b'D');
+        sync(&a, &mut plain);
+        plain.apply(&unsent).unwrap();
+        assert_eq!(shown(&plain), shown(&b), "case {case}");
         check_snapshot(&b, &format!("case {case}"));
         renumber(&b, |txn| 1_000 - txn);
         check_snapshot(&b, &format!("case {case}, reversed"));
@@ -574,7 +515,7 @@ fn a_quarantined_transaction_must_be_the_one_the_content_gives() {
         db.conn
             .execute(
                 "INSERT INTO cairn_quarantine (dev, first, reason, version, body)
-                 VALUES (?1, 2, 'late', 1, ?2)",
+                 VALUES (?1, 2, 'removed', 1, ?2)",
                 rusqlite::params![a_dev, body],
             )
             .unwrap();
@@ -602,81 +543,25 @@ fn a_quarantined_transaction_must_be_the_one_the_content_gives() {
     assert_eq!(forged.version_vector().unwrap()[&a.device_id()], 3);
 }
 
-/// Two copies of B's file share its record, both behind with the same sealed writes beyond
-/// the frontier. The first to start again moves them under a new id and moves the old id's
-/// record; the second finds it moved, leaves the id and makes nothing again, so the writes
-/// are made again once.
+/// Two copies of B's file, behind with the same writes beyond the frontier, both start again:
+/// both hold those writes as they were, so whichever sends them, the others take them in once.
 #[cfg(feature = "sync")]
 #[test]
-fn two_copies_that_start_again_make_their_writes_again_once() {
-    let (dir, platform) = shared_platform("move");
-    let (a, content, mut b, mut b2, old) = copies(&dir, &platform, true);
-    let own_only = BTreeMap::from([(a.device_id(), u64::MAX >> 2)]);
-    let before = b2.entries_since(&own_only).unwrap();
-    // A start that fails puts the record it moved back.
-    let record = platform.load_write_number(&old).unwrap();
-    assert!(load(&mut b, &content[..content.len() - 1], true).is_err());
-    assert_eq!(platform.load_write_number(&old).unwrap(), record);
-    load(&mut b, &content, true).unwrap();
-    assert_ne!(b.device_id(), old, "the first moves to a new id");
-    assert!(
-        b.conn
-            .query_row(
-                "SELECT count(*) FROM cairn_meta WHERE name = 'syncTaking'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap()
-            == 0,
-        "the take's mark goes with the load"
-    );
-    load(&mut b2, &content, true).unwrap();
-    assert_eq!(b2.device_id(), old, "nothing moves on the second");
-    assert_eq!(b2.left_device_ids().unwrap(), [old], "it left the id");
-    assert_eq!(
-        b2.entries_since(&own_only).unwrap(),
-        before,
-        "the second makes nothing again"
-    );
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-/// Two copies of a database that syncs, with nothing sealed and no write between, both start
-/// again: a database that syncs never starts in place, so the first moves its unsent writes
-/// under a new id and the record of the old one; the second finds it moved, leaves the id and
-/// makes nothing again. Neither holds another transaction at the other's write ids, and every
-/// late write is held, made again once.
-#[cfg(feature = "sync")]
-#[test]
-fn two_copies_that_start_again_unsealed_do_not_diverge() {
-    let (dir, platform) = shared_platform("unsealed");
-    let (a, content, mut b, mut b2, old) = copies(&dir, &platform, false);
-    let own_only = BTreeMap::from([(a.device_id(), u64::MAX >> 2)]);
-    let originals = b2.entries_since(&own_only).unwrap();
-    load(&mut b, &content, true).unwrap();
-    assert_ne!(
-        b.device_id(),
-        old,
-        "a database that syncs moves to a new id"
-    );
-    load(&mut b2, &content, true).unwrap();
-    assert_eq!(b2.left_device_ids().unwrap(), [old]);
-    assert_eq!(b2.entries_since(&own_only).unwrap(), originals);
-    let device = |entry: &Entry| entry.as_bytes()[2..18].to_vec();
-    let made = b.entries_since(&own_only).unwrap();
-    let under_old: Vec<_> = made.iter().filter(|e| device(e) == old.to_vec()).collect();
-    for entry in &under_old {
-        assert!(
-            originals.contains(entry),
-            "the same write ids hold the same transaction"
-        );
+fn two_copies_that_start_again_hold_the_same_writes() {
+    for sealed in [false, true] {
+        let (dir, platform) = shared_platform(if sealed { "sealed" } else { "unsealed" });
+        let (mut a, content, mut b, mut b2, old) = copies(&dir, &platform, sealed);
+        load(&mut b, &content, true).unwrap();
+        load(&mut b2, &content, true).unwrap();
+        assert_eq!((b.device_id(), b2.device_id()), (old, old));
+        assert_eq!(state(&b), state(&b2));
+        sync(&b, &mut a);
+        let again = a.apply(&b2.entries_since(&BTreeMap::new()).unwrap());
+        assert_eq!(again.unwrap().applied, 0);
+        assert_eq!(shown(&a), shown(&b));
+        drop((b, b2));
+        std::fs::remove_dir_all(&dir).ok();
     }
-    assert_eq!(
-        made.len(),
-        originals.len(),
-        "every late write is made again once, under the new id"
-    );
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[cfg(feature = "sync")]

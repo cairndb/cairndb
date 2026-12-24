@@ -11,7 +11,7 @@
 )]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -64,7 +64,11 @@ mod deleting;
 mod download_order;
 mod downloading;
 mod flows;
+mod lost_answers;
 mod memory;
+mod own_batch_cutoff;
+mod random_copies;
+mod random_cutoffs;
 mod random_devices;
 mod random_downloads;
 mod random_recoveries;

@@ -1,0 +1,109 @@
+{
+  "id": "take-001",
+  "description": "A device that sent one of its three transactions takes the device id of new keys. The other two move: they are numbered from 1 under the new id, keep their clock readings, and name the one that stays.",
+  "spec": [
+    "storage.md#151-tables-for-sync-and-encryption-phase-2",
+    "storage.md#54-what-a-write-saw"
+  ],
+  "schemas": [
+    {
+      "version": 1,
+      "collections": {
+        "notes": {
+          "primaryKey": "id",
+          "fields": {
+            "id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "likes": {
+              "type": "counter"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "device": "41000000000000000000000000000000",
+  "steps": [
+    {
+      "receive": [
+        "86505862b660a1fecc3d6973a0995d7c917901a00158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad6581871903e8000101616e0181840301686b656570426f7468656669727374"
+      ],
+      "expect": {
+        "applied": 1,
+        "alreadyHeld": 0,
+        "heldBack": 0,
+        "refused": []
+      }
+    },
+    {
+      "time": 2000,
+      "transaction": [
+        {
+          "op": "update",
+          "collection": "notes",
+          "key": "n",
+          "values": {
+            "text": "sent"
+          }
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000001a1505862b660a1fecc3d6973a0995d7c9179010158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad6581871907d0000201616e0181840301686b656570426f74686473656e74",
+        "digest": "855b1a8801c785c739fd5a3eba055c6c1d5d7e9e9ad634cd0f123e71709374c1"
+      }
+    },
+    {
+      "time": 3000,
+      "transaction": [
+        {
+          "op": "update",
+          "collection": "notes",
+          "key": "n",
+          "values": {
+            "text": "not sent"
+          }
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000002a1505862b660a1fecc3d6973a0995d7c9179010158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad658187190bb8000201616e0181840301686b656570426f7468686e6f742073656e74",
+        "digest": "98e182781a0cff61ca1536a2385e80b024f6ccf885ca4c46a6f44c2f1cd8a950"
+      }
+    },
+    {
+      "time": 4000,
+      "transaction": [
+        {
+          "op": "add",
+          "collection": "notes",
+          "key": "n",
+          "field": "likes",
+          "amount": 1
+        }
+      ],
+      "expect": {
+        "entry": "86504100000000000000000000000000000003a1505862b660a1fecc3d6973a0995d7c9179010158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad658187190fa0000201616e0181840202f601",
+        "digest": "05035b8ce7b56e8699fd0491ded5e082ef333287f3f1e01995d1d822ff84dbd3"
+      }
+    },
+    {
+      "take": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+      "from": {
+        "41000000000000000000000000000000": 1
+      },
+      "expect": {
+        "entries": [
+          "86500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a01a2504100000000000000000000000000000001505862b660a1fecc3d6973a0995d7c9179010158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad658187190bb8000201616e0181840301686b656570426f7468686e6f742073656e74",
+          "86500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a02a2504100000000000000000000000000000001505862b660a1fecc3d6973a0995d7c9179010158203870c876db80a88b7a10a607e173d74ac6e516f73d7347afb947dbed8172ad658187190fa0000201616e0181840202f601"
+        ],
+        "lines": [
+          "{\"cairndbExport\":1,\"collections\":[\"notes\"],\"database\":\"test\",\"schemaVersion\":1}",
+          "{\"collection\":\"notes\",\"key\":\"n\",\"values\":{\"likes\":\"1\",\"text\":\"not sent\"}}"
+        ]
+      }
+    }
+  ]
+}

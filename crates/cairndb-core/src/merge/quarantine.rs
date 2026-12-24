@@ -197,37 +197,6 @@ fn find_foreign(
     Ok(())
 }
 
-/// The transactions, by local number, that a move to a version after the running one can
-/// quarantine: those made under one, and those that depend on one of them, directly or through
-/// others. The others were checked whole when they came (`spec/storage.md` section 5.5).
-pub(crate) fn may_be_quarantined(db: &Database) -> Result<BTreeSet<i64>> {
-    let conn = &db.conn;
-    let newer: BTreeMap<i64, &'static str> = conn
-        .prepare("SELECT txn FROM cairn_transactions WHERE schema > ?1")?
-        .query_map([db.version], |r| Ok((r.get(0)?, "newer")))?
-        .collect::<rusqlite::Result<_>>()?;
-    if newer.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let all = with_dependents(conn, &newer)?;
-    Ok(all.into_iter().map(|moved| moved.txn).collect())
-}
-
-/// Whether a transaction whose writes were compacted is among [`may_be_quarantined`]: one that
-/// a move could not quarantine, as its writes are gone. Compaction leaves none, so only a
-/// snapshot's content can bring one (`spec/storage.md` section 5.9).
-pub(crate) fn may_need_compacted(db: &Database) -> Result<bool> {
-    let mut has_writes = db
-        .conn
-        .prepare(of_transaction!("SELECT EXISTS (SELECT 1", ")"))?;
-    for txn in may_be_quarantined(db)? {
-        if !has_writes.query_row([txn], |r| r.get::<_, bool>(0))? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Step 2: the bad transactions with every one that depends on them: a later one of the same
 /// device, or one that saw one of its writes; by local number.
 fn with_dependents(
@@ -240,8 +209,8 @@ fn with_dependents(
     // each pass costs one look per device a transaction names, however many are bad, and only
     // these numbers are held.
     let mut lowest: HashMap<i64, i64> = HashMap::new();
-    // The log is mostly in causal order, but not always after this device made its own
-    // transactions again on top of a snapshot (section 5.9). So the first pass mostly finds
+    // The log is mostly in causal order, but not always when an earlier version made
+    // this device's transactions again on top of a snapshot (section 5.9). So the first pass mostly finds
     // every dependent, and the last one finds none beyond those.
     loop {
         let mut grew = false;
@@ -305,13 +274,13 @@ pub(crate) fn move_out(db: &Database, version: u32, moved: &[Moved]) -> Result<O
     let mut touched = BTreeSet::new();
     let mut lowest: BTreeMap<i64, i64> = BTreeMap::new();
     for row in moved {
-        // A transaction compaction took the writes of cannot be rebuilt: never quarantine a
-        // body that is not the transaction's (`spec/storage.md` section 5.8).
+        // A transaction whose writes a damaged log lacks cannot be rebuilt: never quarantine a
+        // body that is not the transaction's.
         let whole: bool = conn.query_row(HAS_ALL_WRITES, [row.txn], |r| r.get(0))?;
         if !whole {
             return Err(Error::new(
                 ErrorKind::Storage,
-                "a transaction to quarantine was compacted: its writes are gone",
+                "the log lacks writes of a transaction to quarantine",
             ));
         }
         let body = encode_transaction(conn, row.txn)?;

@@ -21,6 +21,8 @@ pub(crate) struct World {
     pub(crate) step: u64,
     /// How often [`World::write`] updated each record: each adds 1 to its `stock`.
     pub(crate) updates: BTreeMap<&'static str, i64>,
+    /// The same, by the device that made them.
+    pub(crate) updates_by: BTreeMap<(usize, &'static str), i64>,
     /// Logins and reports each device sent, in order.
     pub(crate) signed: Vec<Signed>,
     /// How the relay's blob answers go wrong, for the hostile store tests.
@@ -50,6 +52,12 @@ pub(crate) struct World {
     pub(crate) first_parts: usize,
     /// A device that hears no more once it shows the photo of `k1` while it still joins.
     pub(crate) stop_joining: Option<usize>,
+    /// A device whose batches are lost on their way to the relay.
+    pub(crate) lose_batches_of: Option<usize>,
+    /// A device that never hears what the relay answered to its batches.
+    pub(crate) lose_answers_of: Option<usize>,
+    /// A device whose entries that remove a device are lost on their way to the relay.
+    pub(crate) lose_removals_of: Option<usize>,
     /// A device whose snapshot downloads never end.
     pub(crate) endless_snapshots_of: Option<usize>,
     /// A device whose app ends at one of its next commits, while it takes in what comes.
@@ -118,6 +126,15 @@ pub(crate) struct Signed {
     pub(crate) report: bool,
 }
 
+/// Whether a message appends an entry that removes a device.
+fn removes_a_device(body: Body) -> bool {
+    let Body::AppendEntries { entries, .. } = body else {
+        return false;
+    };
+    let mut entries = entries.iter().filter_map(|entry| Entry::decode(entry).ok());
+    entries.any(|entry| matches!(entry.body().kind, Kind::RemoveDevice { .. }))
+}
+
 impl World {
     pub(crate) fn new(options: SyncOptions) -> Self {
         let pruned = Pruned::default();
@@ -140,6 +157,7 @@ impl World {
             identity: Seeds::generate(&OsRandom).unwrap(),
             step: 0,
             updates: BTreeMap::new(),
+            updates_by: BTreeMap::new(),
             signed: Vec::new(),
             hostile: Hostile::No,
             put_offsets: Vec::new(),
@@ -156,6 +174,9 @@ impl World {
             bad_deletes: None,
             first_parts: 0,
             stop_joining: None,
+            lose_batches_of: None,
+            lose_answers_of: None,
+            lose_removals_of: None,
             endless_snapshots_of: None,
             crash: None,
             storage_fails: false,
@@ -288,6 +309,7 @@ impl World {
             .unwrap();
             if exists {
                 *self.updates.entry(key).or_default() += 1;
+                *self.updates_by.entry((at, key)).or_default() += 1;
             }
             self.step += 1;
         }
@@ -295,6 +317,22 @@ impl World {
         if self.devices[at].host.is_some() {
             host!(self, at, |h, db| h.local_writes(db, clock)).unwrap();
         }
+    }
+
+    /// One write to a record that exists, with 40 KB in it.
+    pub(crate) fn write_long(&mut self, at: usize, key: &'static str) {
+        self.devices[at]
+            .db()
+            .write(|tx| {
+                let name = Value::from("x".repeat(40_000).as_str());
+                tx.update("items", key, &BTreeMap::from([("name".to_owned(), name)]))?;
+                tx.add("items", key, "stock", &Value::from(1))
+            })
+            .unwrap();
+        *self.updates.entry(key).or_default() += 1;
+        *self.updates_by.entry((at, key)).or_default() += 1;
+        let clock = self.clock(at);
+        host!(self, at, |h, db| h.local_writes(db, clock)).unwrap();
     }
 
     /// Device `at` restarts: its connection drops, its database file closes and opens again,
@@ -471,7 +509,19 @@ impl World {
                     moved = true;
                     self.note_signed(at, &bytes);
                     self.traffic.message(at, Way::Up, &bytes);
-                    let out = self.relay.receive(at as u64, &bytes, now, &OsRandom);
+                    let body = Message::decode(&bytes).ok().map(|message| message.body);
+                    let is_put = matches!(body, Some(Body::PutBatches { .. }));
+                    if self.lose_batches_of == Some(at) && is_put
+                        || self.lose_removals_of == Some(at) && body.is_some_and(removes_a_device)
+                    {
+                        continue;
+                    }
+                    let mut out = self.relay.receive(at as u64, &bytes, now, &OsRandom);
+                    if self.lose_answers_of == Some(at) && is_put {
+                        out.retain(
+                            |output| !matches!(output, Output::Send { to, .. } if *to == at as u64),
+                        );
+                    }
                     self.deliver(out);
                 }
                 if let Some(bytes) = self.devices[at].down.pop_front() {

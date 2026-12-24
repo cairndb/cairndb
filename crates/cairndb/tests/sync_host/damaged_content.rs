@@ -47,7 +47,7 @@ fn private_keys(world: &World, at: usize) -> PrivateKeys {
 }
 
 /// The database key of the first epoch, as `at` got it from the device `maker` that added it.
-fn database_key(world: &mut World, at: usize, maker: usize) -> Key {
+pub(crate) fn database_key(world: &mut World, at: usize, maker: usize) -> Key {
     let own = private_keys(world, at);
     let maker = private_keys(world, maker);
     let kept = world.devices[at].db().read_sync().unwrap();
@@ -177,7 +177,7 @@ fn a_signed_snapshot_with_a_damaged_content_is_refused() {
         world.pair(b, c, CodeKind::Scanned, false);
         world.settle();
         assert_eq!(world.snapshots_asked, 1, "{damage:?}");
-        assert!(!flows::started_from_a_snapshot(&mut world, c), "{damage:?}");
+        assert!(!flows::started_from_a_snapshot(&world, c), "{damage:?}");
         let status = world.devices[c].status().unwrap();
         let refused = |n: &&Notice| matches!(n, Notice::SnapshotNotTaken { reason, .. } if *reason == "refused");
         let told = status.notices.iter().filter(refused).count();

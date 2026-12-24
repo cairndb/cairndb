@@ -1,14 +1,12 @@
 //! What is stable, for the snapshot rules and the caller (`spec/sync.md` sections 8.2 and
-//! 8.3, and 7.10 "Deleting content"): the batches a device holds for those rules, the stable
-//! batches told to the caller as last write numbers, and the compaction gate.
-
-use std::collections::BTreeMap;
+//! 8.4, and 7.10 "Deleting content"): the batches a device holds for those rules, the stable
+//! batches told to the caller as last write numbers.
 
 use super::super::DatabaseSync;
 use super::Writes;
 use crate::batch::{HeldBatches, Link};
 use crate::device_list::{DeviceId, Fingerprint, Hash};
-use crate::protocol::events::{Action, FrontierBatch};
+use crate::protocol::events::Action;
 use crate::report::Stability;
 
 /// The batches a device holds for the snapshot rules: those taken in, its own (from the chains
@@ -150,66 +148,6 @@ impl DatabaseSync {
                 quarantined: told.1,
             });
             self.snapshots.told_stable = Some(told);
-        }
-    }
-
-    /// With compaction on, tells the caller how far the core may compact (8.3): up to the
-    /// frontier of a snapshot that counts, and only batches stable by this device's own
-    /// reports; never while transactions are quarantined for `schemaMismatch`.
-    pub(super) fn compaction_gate(
-        &mut self,
-        stability: &Stability<Fingerprint, DeviceId>,
-        out: &mut Vec<Action>,
-    ) {
-        // After a restart, not before the core has said what it holds quarantined.
-        if !self.options.compaction
-            || !self.reports.core_known
-            || self.snapshots.schema_mismatch > 0
-        {
-            return;
-        }
-        let holding = self.holding();
-        let mut best: Option<BTreeMap<DeviceId, FrontierBatch>> = None;
-        for (header, _) in self.counting() {
-            let mut target = BTreeMap::new();
-            for (id, (number, _)) in &header.body().frontier {
-                let number = (*number).min(stability.stable.get(id).copied().unwrap_or(0));
-                if number == 0 {
-                    continue;
-                }
-                if let Some(link) = holding.link(id, number) {
-                    target.insert(
-                        *id,
-                        FrontierBatch {
-                            number,
-                            last_write: link.last_write,
-                        },
-                    );
-                }
-            }
-            let reaches = |target: &BTreeMap<DeviceId, FrontierBatch>| -> u64 {
-                target.values().map(|b| b.number).sum()
-            };
-            if best
-                .as_ref()
-                .is_none_or(|best| reaches(&target) > reaches(best))
-            {
-                best = Some(target);
-            }
-        }
-        let Some(target) = best else {
-            return;
-        };
-        let compacted = &self.snapshots.compacted;
-        let beyond = compacted
-            .iter()
-            .all(|(id, batch)| target.get(id).is_some_and(|at| at.number >= batch.number));
-        if beyond && target != *compacted && !target.is_empty() {
-            self.snapshots.compacted = target.clone();
-            out.push(Action::CompactTo {
-                sync_id: self.sync_id,
-                frontier: target,
-            });
         }
     }
 }

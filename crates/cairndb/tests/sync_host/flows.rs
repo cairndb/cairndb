@@ -376,13 +376,13 @@ pub(crate) fn a_relay_with_a_snapshot_of(
 }
 
 /// Whether device `at` started from a snapshot.
-pub(crate) fn started_from_a_snapshot(world: &mut World, at: usize) -> bool {
+pub(crate) fn started_from_a_snapshot(world: &World, at: usize) -> bool {
     started_from(world, at).is_some()
 }
 
 /// The id of the snapshot device `at` started from, if it did.
-pub(crate) fn started_from(world: &mut World, at: usize) -> Option<[u8; 16]> {
-    let kept = world.devices[at].db().read_sync().unwrap();
+pub(crate) fn started_from(world: &World, at: usize) -> Option<[u8; 16]> {
+    let kept = world.devices[at].db.as_ref().unwrap().read_sync().unwrap();
     let state = kept.meta(SyncMeta::State).unwrap();
     let state = cairndb_sync::protocol::SyncState::decode(state).unwrap();
     state.started_from.map(|(id, _)| id)
@@ -405,11 +405,11 @@ fn a_snapshot_with_wrong_bytes_is_hardly_downloaded_again() {
         world.turn();
     }
     assert_eq!(world.snapshots_asked, 5);
-    assert!(!started_from_a_snapshot(&mut world, c));
+    assert!(!started_from_a_snapshot(&world, c));
     world.hostile = Hostile::No;
     world.pass(13 * later);
     assert_eq!(world.snapshots_asked, 6);
-    assert!(started_from_a_snapshot(&mut world, c));
+    assert!(started_from_a_snapshot(&world, c));
     assert_same_records(&world, &[a, b, c]);
 }
 
@@ -432,7 +432,7 @@ fn a_snapshot_that_breaks_off_is_downloaded_less_and_less_often() {
     host!(world, c, |h, db| h.sync_now(db, now)).unwrap();
     world.settle();
     assert_eq!(world.snapshots_asked, 6);
-    assert!(started_from_a_snapshot(&mut world, c));
+    assert!(started_from_a_snapshot(&world, c));
     assert_same_records(&world, &[a, b, c]);
 }
 
@@ -448,7 +448,7 @@ fn a_new_device_takes_the_snapshot_before_the_batches() {
         world.pair(b, c, CodeKind::Scanned, false);
         world.settle();
         assert_eq!(world.snapshots_asked, 1);
-        assert_eq!(started_from_a_snapshot(&mut world, c), honest);
+        assert_eq!(started_from_a_snapshot(&world, c), honest);
         world.write(c, 2);
         world.write(a, 1);
         world.settle();
@@ -481,7 +481,7 @@ fn a_join_cut_off_by_a_restart_goes_on_with_the_batches() {
             assert_eq!(world.snapshots_asked, 1);
         }
         world.settle();
-        assert_eq!(started_from_a_snapshot(&mut world, c), pruned);
+        assert_eq!(started_from_a_snapshot(&world, c), pruned);
         assert_same_records(&world, &[a, b, c]);
     }
 }
@@ -509,7 +509,10 @@ fn a_join_cut_off_at_any_commit_ends_with_the_snapshot() {
     let all = std::env::var_os("CAIRNDB_JOIN_ALL").is_some();
     let mut half_done = 0;
     let mut random = Random(1);
-    for commits in 1_u32.. {
+    let mut rounds = 1;
+    let mut commits = 0_u32;
+    loop {
+        commits += 1;
         println!("cut off at commit {commits}");
         let mut world = World::new(options());
         let (a, b, c) = (world.add('A'), world.add('B'), world.add('C'));
@@ -543,12 +546,14 @@ fn a_join_cut_off_at_any_commit_ends_with_the_snapshot() {
         world.pass(2);
         let status = world.devices[d].status();
         if world.crash.is_some() || status.is_some_and(|s| s.state != State::Joining) {
-            // D had joined by then.
-            assert!(
-                half_done > 0,
-                "the join was never cut off with batches held"
-            );
-            return;
+            // D had joined by then. The order of the device ids, which are random, says after how
+            // many commits it holds a batch that counts, so a round can miss it.
+            if half_done > 0 {
+                return;
+            }
+            assert!(rounds < 6, "the join was never cut off with batches held");
+            (rounds, commits) = (rounds + 1, 0);
+            continue;
         }
         let holds = !world.devices[d].db().version_vector().unwrap().is_empty();
         half_done += usize::from(holds);
@@ -577,7 +582,7 @@ fn a_join_cut_off_at_any_commit_ends_with_the_snapshot() {
         }
         world.pass(200);
         world.crash = None;
-        assert!(started_from_a_snapshot(&mut world, d));
+        assert!(started_from_a_snapshot(&world, d));
         for at in [a, b, d] {
             let status = world.devices[at].status().unwrap();
             assert_eq!(status.state, State::UpToDate, "{at}: {status:?}");
@@ -697,7 +702,7 @@ fn a_new_device_joins_from_a_snapshot() {
     world.pair(b, c, CodeKind::Scanned, false);
     world.restart(c);
     world.settle();
-    assert!(started_from_a_snapshot(&mut world, c));
+    assert!(started_from_a_snapshot(&world, c));
     world.write(c, 2);
     world.write(a, 1);
     world.settle();
@@ -705,10 +710,9 @@ fn a_new_device_joins_from_a_snapshot() {
 }
 
 /// B's file is put back from a backup taken before A's later batches; meanwhile a snapshot
-/// covered them and the relay deleted them. B writes, and seals and sends the write before it
-/// learns of the snapshot: A sets it aside as late. B, not joining, starts again from the
-/// snapshot (8.4, "Using one"): the write is made again on top under a new id, with new keys,
-/// and every device ends with the same records.
+/// covered them and the relay deleted them. B writes without having seen them. B, not joining,
+/// starts again from the snapshot (8.4, "Using one") and keeps that write as it was, under the
+/// same id and keys: it counts once on every device, whatever comes of the snapshot's signer.
 #[test]
 fn a_device_behind_deleted_batches_starts_again_from_a_snapshot() {
     let (mut world, a, b) = b_started_again();
@@ -716,6 +720,92 @@ fn a_device_behind_deleted_batches_starts_again_from_a_snapshot() {
     world.settle();
     assert_same_records(&world, &[a, b]);
     assert_no_fork(&world, &[a, b]);
+    assert_each_update_counts_once(&world, a);
+    // The signer of the snapshot goes.
+    let sync_id = world.devices[b].host.as_ref().unwrap().sync_id().unwrap();
+    let header = world.relay.store().inner.snapshot(&sync_id).unwrap();
+    let header = SnapshotHeader::decode(&header.unwrap()).unwrap();
+    let signer = header.body().signer;
+    let stays = if fingerprint(&world, a) == signer {
+        b
+    } else {
+        a
+    };
+    let now = world.now;
+    host!(world, stays, |h, db| h.remove_devices(
+        db,
+        &[signer],
+        false,
+        now
+    ))
+    .unwrap();
+    world.pass(400);
+    assert_each_update_counts_once(&world, stays);
+}
+
+/// As above, for a write B had sealed, whose batch was lost on its way to the relay: B still
+/// sends that batch, under the same id, once it started again (7.5 and 8.4).
+#[test]
+fn a_sealed_batch_the_relay_never_stored_is_sent_after_a_start() {
+    let (mut world, a, b, backup) = b_is_behind();
+    world.restore(b, &backup);
+    let own = world.devices[b].db().device_id();
+    world.lose_batches_of = Some(b);
+    world.write(b, 1);
+    let now = world.now;
+    host!(world, b, |h, db| h.start(db, now)).unwrap();
+    let sent = |world: &World| {
+        let db = world.devices[b].db.as_ref().unwrap();
+        db.read_sync().unwrap().sent
+    };
+    world.run_until(|world| !sent(world).is_empty());
+    let sealed = sent(&world);
+    world.run_until(|world| started_from_a_snapshot(world, b));
+    let after = sent(&world);
+    assert_eq!(sealed, after, "the batch waits as it was sealed");
+    assert_eq!(batches_under(&world, a, own), Vec::<u64>::new());
+    world.lose_batches_of = None;
+    world.pass(400);
+    assert_eq!(sent(&world), []);
+    assert_eq!(world.devices[b].db().device_id(), own);
+    assert_eq!(batches_under(&world, a, own), [sealed[0].number]);
+    assert_same_records(&world, &[a, b]);
+    assert_each_update_counts_once(&world, a);
+}
+
+/// A backup of B is put back from before writes B sent, whose batches the relay deleted since:
+/// B takes new keys, and the snapshot brings those writes back, with one it made before it was
+/// online again.
+#[test]
+fn a_backup_older_than_what_it_sent_starts_again_from_a_snapshot() {
+    let (mut world, a, b, backup) = b_is_behind();
+    let own = world.devices[b].db().device_id();
+    world.write(b, 2);
+    world.settle();
+    world.report();
+    world.report();
+    prune_covered(&world, a);
+    world.restore(b, &backup);
+    world.write(b, 1);
+    let now = world.now;
+    host!(world, b, |h, db| h.start(db, now)).unwrap();
+    world.pass(400);
+    assert_ne!(world.devices[b].db().device_id(), own);
+    assert!(started_from_a_snapshot(&world, b));
+    assert_same_records(&world, &[a, b]);
+    assert_each_update_counts_once(&world, a);
+    // B shows what it wrote before: it edits that, and deletes it, as any device does.
+    let name = |name: &str| BTreeMap::from([("name".to_owned(), Value::from(name))]);
+    let db = world.devices[b].db();
+    db.update("items", KEYS[0], &name("edited")).unwrap();
+    db.delete("items", KEYS[1]).unwrap();
+    world.pass(400);
+    assert_same_records(&world, &[a, b]);
+    let db = world.devices[a].db();
+    let edited = db.get("items", KEYS[0]).unwrap().unwrap();
+    assert_eq!(edited.values["name"], Value::from("edited"));
+    assert!(!edited.in_conflict, "{edited:?}");
+    assert_eq!(db.get("items", KEYS[1]).unwrap(), None);
 }
 
 /// B started again from a snapshot, with its own write on top. It is then the only device left,
@@ -735,7 +825,7 @@ fn a_device_that_started_again_makes_a_snapshot_a_new_one_joins_from() {
     world.pass(600);
     let status = world.devices[c].status().unwrap();
     assert_eq!(status.state, State::UpToDate, "{status:?}");
-    assert!(started_from_a_snapshot(&mut world, c));
+    assert!(started_from_a_snapshot(&world, c));
     assert_same_records(&world, &[b, c]);
 }
 
@@ -748,8 +838,19 @@ fn prune_covered(world: &World, at: usize) {
     *world.pruned.borrow_mut() = Some(covered.map(|(id, (n, _))| (*id, *n)).collect());
 }
 
-/// A and B, which was behind batches the relay deleted, wrote, and started again.
-fn b_started_again() -> (World, usize, usize) {
+/// Every update a device made is in the stock of its record, once.
+pub(crate) fn assert_each_update_counts_once(world: &World, at: usize) {
+    for record in world.devices[at].records().into_iter().flatten() {
+        let made = world.updates.get(record.key.as_str()).copied().unwrap_or(0);
+        let Value::Decimal(stock) = &record.values["stock"] else {
+            panic!("{record:?}");
+        };
+        assert_eq!(stock.units(), i128::from(made), "{record:?}");
+    }
+}
+
+/// A and B, and a backup of B from before batches the relay deleted since.
+fn b_is_behind() -> (World, usize, usize, TempDir) {
     let mut opts = options();
     opts.snapshot_transactions = 1;
     let mut world = World::new(opts);
@@ -760,7 +861,6 @@ fn b_started_again() -> (World, usize, usize) {
     world.pair(a, b, CodeKind::Scanned, false);
     world.settle();
     let backup = world.backup(b);
-    let (id, keys) = (world.devices[b].db().device_id(), fingerprint(&world, b));
     let now = world.now;
     host!(world, b, |h, db| h.start(db, now)).unwrap();
     world.write(a, 3);
@@ -768,16 +868,21 @@ fn b_started_again() -> (World, usize, usize) {
     world.report();
     world.report();
     prune_covered(&world, a);
+    (world, a, b, backup)
+}
+
+/// A and B, which was behind batches the relay deleted, wrote, and started again.
+fn b_started_again() -> (World, usize, usize) {
+    let (mut world, a, b, backup) = b_is_behind();
+    let (id, keys) = (world.devices[b].db().device_id(), fingerprint(&world, b));
     world.restore(b, &backup);
     world.write(b, 1);
     let now = world.now;
     host!(world, b, |h, db| h.start(db, now)).unwrap();
     world.settle();
-    let kept = world.devices[b].db().read_sync().unwrap();
-    let state = cairndb_sync::protocol::SyncState::decode(kept.meta(SyncMeta::State).unwrap());
-    assert!(state.unwrap().started_from.is_some(), "B started again");
-    assert_ne!(world.devices[b].db().device_id(), id, "B took a new id");
-    assert_ne!(fingerprint(&world, b), keys, "B has new keys");
+    assert!(started_from_a_snapshot(&world, b), "B started again");
+    assert_eq!(world.devices[b].db().device_id(), id);
+    assert_eq!(fingerprint(&world, b), keys);
     (world, a, b)
 }
 

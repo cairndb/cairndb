@@ -1,13 +1,12 @@
 //! The snapshot vectors of `spec/vectors/sync/`: `snapshot-001` (kind `snapshot`: headers,
 //! their body's CBOR, signed message and encoding with the placeholder signature, and the
-//! content's key), `snapshot-002` (kind `lateTransactions`: the late rule), `snapshot-003`
+//! content's key), `snapshot-003`
 //! (kind `invalidSnapshots`: headers refused for their form) and `snapshot-004` (kind
 //! `snapshotContent`: contents in the stream, read or refused).
 //!
 //! The test builds each vector from its inputs and compares it with the file. With
 //! `CAIRNDB_WRITE_VECTORS` set (natively), it writes the files instead.
 
-use std::collections::BTreeMap;
 use std::io::Read;
 
 #[cfg(target_family = "wasm")]
@@ -17,17 +16,13 @@ use cairndb_crypto::{Key, SIGNATURE_LENGTH};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{
-    ContentForm, ContentReader, Frontier, HeaderBody, SnapshotHeader, is_late, snapshot_key,
-};
+use super::{ContentForm, ContentReader, Frontier, HeaderBody, SnapshotHeader, snapshot_key};
 use crate::cbor::Item;
 use crate::compression::Compression;
-use crate::device_list::DeviceId;
 use crate::error::Error;
 use crate::testing::{check_vector, lz4_repeated, lz4_run, repeated_transaction, to_hex};
 
 const SNAPSHOT_001: &str = include_str!("../../../../spec/vectors/sync/snapshot-001.json");
-const SNAPSHOT_002: &str = include_str!("../../../../spec/vectors/sync/snapshot-002.json");
 const SNAPSHOT_003: &str = include_str!("../../../../spec/vectors/sync/snapshot-003.json");
 const SNAPSHOT_004: &str = include_str!("../../../../spec/vectors/sync/snapshot-004.json");
 
@@ -130,67 +125,6 @@ fn snapshot_001() -> Value {
         "kind": "snapshot",
         "syncId": to_hex(&sync_id),
         "databaseKey": to_hex(&database_key),
-        "cases": cases,
-    })
-}
-
-fn snapshot_002() -> Value {
-    let [a1, b1, c1]: [DeviceId; 3] = [id("device id a1"), id("device id b1"), id("device id c1")];
-    let frontier = BTreeMap::from([(a1, 120), (b1, 45)]);
-    let cases = [
-        (
-            "a transaction of a1 the frontier covers",
-            a1,
-            100,
-            vec![(b1, 10)],
-        ),
-        (
-            "a1 above the frontier, having seen b1's batch",
-            a1,
-            121,
-            vec![(b1, 45)],
-        ),
-        (
-            "a1 above the frontier, not having seen all of b1's batch",
-            a1,
-            121,
-            vec![(b1, 44)],
-        ),
-        (
-            "c1, which the frontier does not name, having seen both",
-            c1,
-            1,
-            vec![(a1, 120), (b1, 50)],
-        ),
-        ("c1 having seen nothing of b1", c1, 1, vec![(a1, 130)]),
-        (
-            "b1 just above the frontier, having seen a1's batch",
-            b1,
-            46,
-            vec![(a1, 120)],
-        ),
-        ("b1 at its frontier's last write", b1, 45, vec![]),
-    ];
-    let cases: Vec<Value> = cases
-        .into_iter()
-        .map(|(name, device, first, saw)| {
-            let saw: BTreeMap<DeviceId, u64> = saw.into_iter().collect();
-            let late = is_late(&device, first, &saw, &frontier);
-            let saw: serde_json::Map<String, Value> =
-                saw.iter().map(|(id, n)| (to_hex(id), json!(n))).collect();
-            json!({ "name": name, "device": to_hex(&device), "first": first, "saw": saw, "late": late })
-        })
-        .collect();
-    let frontier: serde_json::Map<String, Value> = frontier
-        .iter()
-        .map(|(id, n)| (to_hex(id), json!(n)))
-        .collect();
-    json!({
-        "id": "snapshot-002",
-        "description": "The late rule: a snapshot that counts, its frontier given as the last write number of each batch it names, and transactions by their device id, first write number and saw; each is late or not.",
-        "spec": ["sync.md#84-snapshots"],
-        "kind": "lateTransactions",
-        "frontier": frontier,
         "cases": cases,
     })
 }
@@ -501,11 +435,6 @@ fn contents_are_read_or_refused_as_the_vector_says() {
         };
         assert_eq!(given, case["expect"], "{}", case["name"]);
     }
-}
-
-#[test]
-fn late_transactions_are_judged_as_the_vector_says() {
-    check(&snapshot_002(), SNAPSHOT_002, "snapshot-002");
 }
 
 #[test]

@@ -280,6 +280,46 @@ fn anyway_counts_for_its_own_devices() {
     }
 }
 
+/// What a removal leaves out is told once the relay stored it, also when the app ended in between.
+/// Refused, it is counted again when it is signed again (7.7 step 5).
+#[test]
+fn what_a_removal_leaves_out_is_told_after_a_restart() {
+    for refused in [false, true] {
+        let (world, mut a, _) = two();
+        let c = world.fingerprint('C');
+        a.remove_devices(&[c], true, &mut Vec::new()).unwrap();
+        answered(&mut a, &[(world.id('C'), 3)]);
+        let mut out = Vec::new();
+        a.make_change(0, &world.random, &mut out).unwrap();
+        let entry = Entry::decode(&a.outbox_entries[0]).unwrap();
+        let kept = out.iter().rev().find_map(|action| match action {
+            Action::Change { change, .. } => change.clone(),
+            _ => None,
+        });
+        a.change = Change::default();
+        a.resume_change(kept);
+        out.clear();
+        let batches = a.change.asked.as_ref().unwrap().leaves_out[&c];
+        assert!(batches > 0);
+        if refused {
+            a.change_refused(&entry, ErrorCode::ListChanged, 0, &mut out);
+            assert!(a.change.asked.unwrap().leaves_out.is_empty());
+            assert_eq!(a.notices, []);
+            continue;
+        }
+        a.change_stored(&entry, &mut out);
+        let told = [Notice::BatchesLeftOut { device: c, batches }];
+        assert_eq!(a.notices, told);
+        let kept = |out: &[Action]| match out.last() {
+            Some(Action::KeepNotices { notices, .. }) => notices.clone(),
+            _ => panic!("{out:?}"),
+        };
+        assert_eq!(kept(&out), told);
+        a.clear_notices(&mut out);
+        assert_eq!(kept(&out), []);
+    }
+}
+
 /// A reset takes the place of a removal. Not made, or given up, it leaves that removal asked
 /// for, also after a restart: nothing is sealed under a key the device to remove holds (7.8).
 #[test]
@@ -319,5 +359,95 @@ fn a_reset_not_made_brings_the_removal_back() {
         assert!(!a.may_seal());
         a.cancel_change(&mut out).unwrap();
         assert_eq!(a.pending_change(), None);
+    }
+}
+
+/// A device that still recovers was asked to remove two others, and one of them is removed by
+/// another device first. Only the other is left to remove; with none left, the request is over,
+/// or nothing would be sealed any more.
+#[test]
+fn a_removal_asked_for_during_a_recovery_ends_when_another_device_made_it() {
+    for others in [true, false] {
+        let (mut world, mut a, mut b) = two();
+        let c = world.fingerprint('C');
+        let mut asked = vec![c];
+        if others {
+            asked.push(b.fingerprint);
+        }
+        let mut out = Vec::new();
+        a.remove_devices(&asked, false, &mut out).unwrap();
+        let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+        let identity = std::mem::replace(&mut world.identity, spare);
+        a.start_identity_session(identity);
+        b.remove_now(&[c], &world.random, &mut Vec::new()).unwrap();
+        a.on_entries(&[b.outbox_entries[0].clone()], false, 0, &mut out);
+        let left = a.pending_change().map(|change| change.devices);
+        assert_eq!(left, others.then(|| vec![b.fingerprint]));
+    }
+}
+
+/// Entries that CairnDB makes on its own, each on its way to the relay when the person asks for a
+/// change, or a leave asked for before. Whatever the relay answers, the change stays asked for,
+/// and the refusal of such an entry does not hold up a removal or a reset (7.7).
+#[test]
+fn an_automatic_entry_does_not_end_or_hold_up_what_the_person_asks_for() {
+    let automatic = ["removes given-up keys", "adds new keys", "rotates"];
+    for (what, kind, code) in automatic.into_iter().flat_map(|what| {
+        let kinds = [ChangeKind::Remove, ChangeKind::Reset, ChangeKind::Leave];
+        let codes = [
+            0,
+            ErrorCode::CutoffTooLow.code(),
+            ErrorCode::ListChanged.code(),
+        ];
+        kinds
+            .into_iter()
+            .flat_map(move |kind| codes.map(|code| (what, kind, code)))
+    }) {
+        let case = format!("{what}, {kind:?}, {code}");
+        let (mut world, mut a, b) = two();
+        let earlier = world.fingerprint('C');
+        let mut out = Vec::new();
+        match what {
+            "removes given-up keys" => a
+                .sign_removals(&[earlier], &world.random, &mut out)
+                .unwrap(),
+            "adds new keys" => {
+                let new = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+                a.replace_keys(new, &world.random, &mut out).unwrap();
+            }
+            _ => {
+                let epoch = a.list.state().highest_epoch() + 1;
+                let kind = Kind::Rotate;
+                let recipients = [b.fingerprint, earlier];
+                a.start_epoch(epoch, kind, &recipients, None, &world.random, &mut out)
+                    .unwrap();
+            }
+        }
+        match kind {
+            ChangeKind::Remove => a.remove_devices(&[b.fingerprint], false, &mut out).unwrap(),
+            ChangeKind::Leave => a.leave(false, &mut out).unwrap(),
+            ChangeKind::Reset => {
+                let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+                let identity = std::mem::replace(&mut world.identity, spare);
+                a.reset(identity, &[], false, &mut out).unwrap();
+            }
+        }
+        answered(&mut a, &[]);
+        assert!(!a.is_change_signed(), "{case}");
+        let (entries, grants) = (a.outbox_entries.len(), a.outbox_grants.len());
+        let outcome = Outcome {
+            code,
+            value: Value::Uint(0),
+        };
+        let results = vec![outcome; entries + grants];
+        a.appended(entries, grants, &results, 0, &mut out);
+        let pending = a.pending_change().map(|change| change.kind);
+        assert_eq!(pending, Some(kind), "{case}");
+        let has_words = a.change.identity.is_some();
+        assert_eq!(has_words, kind == ChangeKind::Reset, "{case}");
+        if kind != ChangeKind::Leave {
+            assert_eq!(a.change.not_before, 0, "{case}");
+            assert!(a.change.goal.is_some(), "{case}");
+        }
     }
 }

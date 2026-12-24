@@ -12,7 +12,8 @@ use crate::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::pairing::{PairingError, PairingId, PairingUpdate};
 use crate::protocol::recovery::RecoveryUpdate;
-use crate::protocol::state::RemovedWork;
+use crate::protocol::state::{RelayFaults, RemovedWork};
+use crate::protocol::status::Notice;
 use crate::snapshot::{ContentForm, SnapshotId};
 
 /// Something that happened, for [`Connection::handle`](super::Connection::handle).
@@ -82,15 +83,16 @@ pub enum Event<'a> {
         schema: u64,
         /// How many transactions it has quarantined, for any reason.
         quarantined: u64,
-        /// How many of them for `schemaMismatch`: while any is, the machine asks for no
-        /// compaction (`spec/sync.md` section 8.3).
-        schema_mismatch: u64,
         /// The device ids whose transactions the core refuses with `writeIdReused`.
         refused: Vec<DeviceId>,
-        /// For each device id with transactions quarantined for a cut-off, a snapshot or as
+        /// For each device id with transactions quarantined for a cut-off or as
         /// dependent on one, the lowest write number among them: the machine sets aside what
         /// depends on them (`spec/sync.md` section 6.6).
         set_aside: BTreeMap<DeviceId, u64>,
+        /// The earlier ids of this device that another copy of the database's files may use too
+        /// (`spec/storage.md` section 4.5): what was never sent under them is not this device's
+        /// to move under a new id.
+        copied: Vec<DeviceId>,
     },
     /// The caller made the content of the snapshot [`Action::MakeSnapshot`] asked for, encrypted
     /// it and uploaded it as a blob (`spec/sync.md` section 8.4): the machine signs the header
@@ -136,9 +138,6 @@ pub enum Event<'a> {
         /// The core's version vector after taking the content in: above the frontier where it
         /// held more.
         version_vector: BTreeMap<DeviceId, u64>,
-        /// Whether the database started again from the content: because the action said so, or
-        /// because it held transactions, which it then must.
-        restarted: bool,
     },
     /// The caller could not download, open or take in the snapshot [`Action::LoadSnapshot`]
     /// named: the machine asks the relay again later.
@@ -150,15 +149,8 @@ pub enum Event<'a> {
         /// Why.
         reason: NotLoaded,
     },
-    /// Carrying out an [`Action::Late`], the core found one of this device's own transactions
-    /// late: another copy, or a reset, left this device behind a snapshot that counts. The
-    /// machine asks for new keys (7.9).
-    OwnTransactionLate {
-        /// The database.
-        sync_id: SyncId,
-    },
     /// The core writes under a device id this device's keys do not own: the database was
-    /// copied or restored, or a cut-off or late rule set this device's own writes aside
+    /// copied or restored, or a cut-off set this device's own writes aside
     /// (`spec/sync.md` section 7.9). The machine asks for new keys, and seals and reports
     /// nothing until they are given; the caller hands it no transaction of that id.
     IdNotOwned {
@@ -185,9 +177,6 @@ pub enum NewKeysReason {
     /// the old ones again (give the old keys as `device` when resuming, and forget the refused
     /// ones); make others.
     KeysRefused,
-    /// One of this device's own transactions is late under a snapshot that counts
-    /// (`spec/sync.md` section 8.4): the others set it aside.
-    Late,
     /// The core writes under a device id the keys do not own ([`Event::IdNotOwned`]).
     IdNotOwned,
 }
@@ -291,6 +280,20 @@ pub enum Action {
         object: Vec<u8>,
         /// How many transactions it holds, for the status after a restart.
         transactions: usize,
+        /// Whether it goes to the relay in this step, as [`Action::OwnBatchesSent`] says for one
+        /// recorded before.
+        sent: bool,
+    },
+    /// Keep this with own batches recorded before, for [`Unacknowledged::sent`]: they go to the
+    /// relay now, which may hold them from then on, or its answer said that it took none of
+    /// them.
+    OwnBatchesSent {
+        /// The database.
+        sync_id: SyncId,
+        /// Each batch's device id and number.
+        batches: Vec<(DeviceId, u64)>,
+        /// Whether the relay may hold them.
+        sent: bool,
     },
     /// Keep these as the device list entries and grants still to send, in place of the ones
     /// kept before (none when both are empty).
@@ -375,6 +378,16 @@ pub enum Action {
         /// The change, or none.
         change: Option<AskedChange>,
     },
+    /// The notices of what the app's changes of devices did, those that it did not clear yet: keep
+    /// them in [`SyncState::notices`](super::SyncState::notices), replacing what was kept, in one
+    /// transaction with the [`Action::Change`] of the same step, so that the app learns it also
+    /// after a crash.
+    KeepNotices {
+        /// The database.
+        sync_id: SyncId,
+        /// The notices; empty once the app cleared them.
+        notices: Vec<Notice>,
+    },
     /// Sealing is held, or no longer held, because the relay refused for good an entry of this
     /// device that starts an epoch (7.9). Keep `held` in
     /// [`SyncState::sealing_held`](super::SyncState::sealing_held), replacing what was kept, so the
@@ -433,8 +446,28 @@ pub enum Action {
         /// Their hashes.
         hashes: Vec<Hash>,
     },
+    /// The relay answered an own batch with bytes that nobody can have made (7.5), or took it
+    /// after all (none): keep it in
+    /// [`SyncState::relay_faults`](super::SyncState::relay_faults), in place of what was kept
+    /// for the id.
+    RelayFaults {
+        /// The database.
+        sync_id: SyncId,
+        /// The device id.
+        device_id: DeviceId,
+        /// The batch number, and how often.
+        faults: Option<RelayFaults>,
+    },
+    /// This device gave a batch number up (7.5): keep when it did, the last times, in
+    /// [`SyncState::gave_up_at`](super::SyncState::gave_up_at).
+    GaveUpAt {
+        /// The database.
+        sync_id: SyncId,
+        /// The times, on this device's clock, in milliseconds.
+        times: Vec<u64>,
+    },
     /// Own batches the relay will never take (7.5): it holds another batch under `device_id`
-    /// at `from` (`batchConflict`, `equivocation`). Forget the unacknowledged batches of
+    /// at `from` (`batchConflict`, `equivocation`), or the id's cut-off is below. Forget the unacknowledged batches of
     /// `device_id` from `from` on, and keep `chain` as its chain: the last batch the relay
     /// holds. Their transactions do not reach the other devices; nothing is sealed under
     /// `device_id` again.
@@ -471,7 +504,7 @@ pub enum Action {
         last_write: Option<u64>,
     },
     /// Make the content of a snapshot (`spec/sync.md` section 8.4, "Content"): the database's
-    /// compacted log at `frontier`, in the form of `spec/storage.md` section 5.9,
+    /// log at `frontier`, in the form of `spec/storage.md` section 5.9,
     /// encrypted as an attachment's stream (`spec/encryption.md` section 10) under `key`, and
     /// uploaded as a blob (`PUT /v1/blobs/{syncId}/{address}?snapshot=1`). Then give
     /// [`Event::SnapshotMade`] with the blob's address and size, or [`Event::SnapshotNotMade`],
@@ -492,7 +525,7 @@ pub enum Action {
     /// Download the blob at `address` (`GET /v1/blobs/{syncId}/{address}`), check that it has
     /// `size` bytes and that its SHA-256 is `address`, open it with the first of `keys` that
     /// opens it, and take its content in as the database's starting log (8.4, "Using one"),
-    /// with the core's `load_snapshot` given `ids`, `compacted` and `restart`. Then give
+    /// with the core's `load_snapshot` given `ids` and `restart`. Then give
     /// [`Event::SnapshotLoaded`], or [`Event::SnapshotNotLoaded`] with the reason. Batches are
     /// not fetched meanwhile. `size` comes from a header the relay served: read the blob as a stream, and
     /// do not set aside memory for `size` before the bytes come.
@@ -515,15 +548,10 @@ pub enum Action {
         /// The device ids the signed header's frontier names: give them to the core
         /// (`SnapshotLoad::ids`), which refuses a content whose frontier names others.
         ids: BTreeSet<DeviceId>,
-        /// Whether to take in a content made by a device that compacted (`SnapshotLoad::
-        /// compacted`): the `compaction` option. While it is off, such a content is refused.
-        compacted: bool,
         /// Whether this device holds a log and starts again from the content
         /// (`SnapshotLoad::restart`; so it does whenever it holds transactions, whatever this
-        /// says), keeping its own writes above the frontier: it is not
-        /// joining.
-        /// After [`Event::SnapshotLoaded`], hand the machine those writes again: what it was
-        /// handed and had not sealed is dropped, since they were made again on top.
+        /// says), keeping its own writes above the frontier as they are: it is not joining.
+        /// What the machine was handed of them and has not sealed, it seals: do not hand it again.
         restart: bool,
     },
     /// Delete the blob at `address` (`DELETE /v1/blobs/{syncId}/{address}`): the content of a
@@ -545,40 +573,8 @@ pub enum Action {
     Snapshots {
         /// The database.
         sync_id: SyncId,
-        /// The headers, each with whether it has counted on this device.
-        headers: Vec<KeptHeader>,
-    },
-    /// The snapshots that count changed (`spec/sync.md` sections 6.6 and 8.4): `frontiers` are
-    /// their frontiers, each as the last write number of every device id it names. The core
-    /// quarantines, with reason `late`, every transaction that is late under one of them, with
-    /// those that depend on it: a transaction of device id `d` whose first write is above the
-    /// frontier's number for `d` (0 if not named), and whose `saw` is below the frontier's
-    /// number for another id the frontier names. It takes back in, as received transactions,
-    /// those it quarantined for reason `late` (and those quarantined as dependent on them) that
-    /// none of `frontiers` makes late. If one of this device's own transactions is late, it
-    /// gives [`Event::OwnTransactionLate`]. The same action may come again, after a restart
-    /// too; carrying it out twice changes nothing. The core's `Database::late` carries it out
-    /// for the transactions the core holds; its report says whether one of this device's own
-    /// transactions was quarantined. Transactions set aside with [`Action::Quarantine`] before
-    /// reaching the core are in its quarantine once the caller kept them there, and are taken
-    /// back the same way.
-    Late {
-        /// The database.
-        sync_id: SyncId,
-        /// The frontiers of the snapshots that count, and of those a compacted device keeps
-        /// its late transactions quarantined for (8.3).
-        frontiers: Vec<BTreeMap<DeviceId, u64>>,
-    },
-    /// With compaction on: the core may remove from its log the entries that writes up to
-    /// `frontier` replaced, as `spec/storage.md` section 15 defines it (8.3). Keep the frontier
-    /// in [`SyncState::compacted`](super::SyncState::compacted) when given: from then on the machine
-    /// acts as if the core had compacted, which is safe whether or when it does. A snapshot that counts
-    /// covers it, and every batch in it is stable by this device's own reports.
-    CompactTo {
-        /// The database.
-        sync_id: SyncId,
-        /// For each device id, the last batch that may be compacted: an id not named, none.
-        frontier: BTreeMap<DeviceId, FrontierBatch>,
+        /// The headers' encodings.
+        headers: Vec<Vec<u8>>,
     },
     /// The stable batches moved (`spec/sync.md` section 8.2), or whether a current device's
     /// latest settled report shows transactions quarantined changed: attachment content that
@@ -650,6 +646,9 @@ pub struct Unacknowledged {
     /// after a restart (its epoch's key not held yet), so that a drop still takes the chain
     /// back.
     pub before: Option<(Hash, u64)>,
+    /// Whether the relay may hold it: what [`Action::RecordOwnBatch`] or, after it,
+    /// [`Action::OwnBatchesSent`] said last. `true` where that is not known.
+    pub sent: bool,
 }
 
 /// The random source failed while [`Connection::handle`](super::Connection::handle) took an
@@ -670,28 +669,6 @@ pub struct Failed<E> {
 pub enum QuarantineReason {
     /// Their device was removed, and they come after its cut-off.
     Removed,
-    /// A snapshot that counts makes them late (`spec/sync.md` section 8.4).
-    Late,
-}
-
-/// A snapshot header the device keeps, and whether it has counted on this device: only one
-/// that has keeps late transactions quarantined for a compacted frontier after its signer is
-/// removed (`spec/sync.md` section 8.3).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeptHeader {
-    /// The header's encoding.
-    pub header: Vec<u8>,
-    /// It has counted on this device.
-    pub counted: bool,
-}
-
-/// A batch of a frontier, by its number and the last write number it holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FrontierBatch {
-    /// The batch's number.
-    pub number: u64,
-    /// The last write number it holds.
-    pub last_write: u64,
 }
 
 /// The key of a snapshot's content (`spec/sync.md` section 8.4, "Content"). Its `Debug` shows

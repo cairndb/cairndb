@@ -352,9 +352,9 @@ fn devices(port: u16) -> [Device; 2] {
             version_vector: device.db.version_vector().unwrap(),
             schema: 1,
             quarantined: 0,
-            schema_mismatch: 0,
             refused: Vec::new(),
             set_aside: BTreeMap::new(),
+            copied: Vec::new(),
         };
         device.handle(port, core);
         device.handle(port, Event::Start);

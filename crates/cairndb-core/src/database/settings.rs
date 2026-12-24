@@ -159,7 +159,7 @@ impl FileSettings {
 }
 
 /// Sets the page size of a new, empty database file, before anything is written to it, and
-/// incremental vacuum, so that pages compaction frees can be given back to the file system
+/// incremental vacuum, so that pages a later version frees can be given back to the file system
 /// (`spec/storage.md` section 3). On a file that holds pages SQLite keeps what it has, so this
 /// does nothing.
 pub(super) fn set_new_page_size(conn: &Connection, page_size: u32) -> Result<()> {
