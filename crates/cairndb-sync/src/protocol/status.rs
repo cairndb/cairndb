@@ -36,6 +36,8 @@ pub struct Status {
     /// The change of devices the app asked for that the relay has not taken yet, and what it
     /// waits for (7.7, 7.8). Until it is made, the devices it removes are current.
     pub change: Option<PendingChange>,
+    /// Whether a recovery (7.3) waits for the recovery words again, after a restart.
+    pub needs_words: bool,
     /// The relay's current snapshot, as its heads last named it (8.4).
     pub snapshot: Option<SnapshotId>,
     /// Attachment content this device must still upload (7.10). The sync machine knows
@@ -136,7 +138,8 @@ pub struct StatusError {
     pub retry_at: Option<u64>,
 }
 
-/// A notice for the app (section 15), until the app clears it.
+/// A notice for the app (section 15), until the app clears it. [`Notice::ResetAdvised`] stays as long
+/// as the device list says so.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Notice {
@@ -145,7 +148,8 @@ pub enum Notice {
     /// No device is current; only the recovery words can go on (7.8).
     NeedsReset,
     /// Devices removed each other, or a device signed two histories (6.4 step 9), or only
-    /// removed devices held the key of a batch that counts (7.8).
+    /// removed devices held the key of a batch that counts (7.8), or a removal cut off less than
+    /// the snapshot this device started from covers (8.4).
     ResetAdvised,
     /// Entries that came later show that this device, removed only with the one that added it,
     /// is current after all (6.4); sync goes on.
@@ -157,6 +161,30 @@ pub enum Notice {
     ResetNotMade {
         /// `listChanged`, `deviceRemoved`, or the error's name.
         reason: &'static str,
+    },
+    /// A removal or a reset made here left out batches of `device` that the relay held when it was
+    /// asked for, since this device did not get them or could not prove them (7.7, 7.8).
+    BatchesLeftOut {
+        /// The device that wrote them.
+        device: Fingerprint,
+        /// How many.
+        batches: u64,
+    },
+    /// A reset made here undid the removal of `device` by `by`, which it did not keep: what `device`
+    /// had sent, and that removal set aside, counts again (7.8). It is a thief's removal, or an
+    /// honest one of a device that is gone too.
+    RemovalUndone {
+        /// The device that was removed. It stays removed.
+        device: Fingerprint,
+        /// The device that signed the removal.
+        by: Fingerprint,
+    },
+    /// This device was recovered with the recovery words and started from a snapshot whose signer
+    /// was removed, since the relay had no other (8.4). Nothing shows whether it was made before
+    /// the removal: a stolen device's software, with the relay's help, can make one later.
+    SnapshotOfRemovedDevice {
+        /// The device that signed it.
+        device: Fingerprint,
     },
     /// The relay holds other bytes under this device's batch number (7.5).
     BatchConflict {
@@ -177,6 +205,13 @@ pub enum Notice {
     ForkSuspected {
         /// The report's device.
         device: Fingerprint,
+    },
+    /// This device was recovered with the recovery words, and the identity's grant of this epoch
+    /// did not hold its key (7.3): what was sealed under it is not shown. A stolen device may have
+    /// started the epoch; removing the devices the person does not hold settles it.
+    KeyNotRecovered {
+        /// The epoch.
+        epoch: u32,
     },
     /// The relay answered `conflict` for an own batch with bytes no holder of the epoch's key
     /// made for that number (7.5): this device keeps its keys and tries again later.

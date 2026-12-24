@@ -18,7 +18,6 @@ The first alpha: a database that lives on the device, for JavaScript and TypeScr
 **Not in this alpha** ([roadmap](ROADMAP.md))
 
 - Sharing with other people, collaborative text and presence. A `text` field is refused with `notSupported`: use `string` for now.
-- Getting a database back from the recovery words alone. If every device is lost, so is the data, even with the words: keep a second device or an export.
 - Direct sync between devices, and sync or attachments through your own server or storage in place of the relay.
 - Backup made by CairnDB. In Node, you can [copy the closed file](site/docs/core/copied-databases.md).
 - Swift, Kotlin and React Native packages. The Rust crates are not on crates.io, and the relay has no published program or image: build them from the repository.
@@ -35,7 +34,8 @@ The first alpha: a database that lives on the device, for JavaScript and TypeScr
 - **The relay's token admission does not work from the package yet.** The relay program then runs with `open` admission, which lets anyone who reaches it create databases, or `closed`, which lets no one create new ones. To check your own sign-in instead, embed the relay in a Rust program ([Sync](site/docs/relay/access.md#add-your-own-sign-in)).
 - **In Node, the device's sync keys are kept unsealed** in the device folder, unless you give `deviceKeysKey`.
 - **A device that was removed cannot come back.** Pair it again as a new device. What only it held must be exported from it first ([Devices](site/docs/sync/devices.md#remove-a-device)).
-- **A thief with an unlocked device can remove the person's other devices, if they are first.** Getting the database back then needs recovery on a new device, which is not built yet. The removed devices keep their records, which can be exported ([Devices](site/docs/sync/devices.md#two-removals-at-once)).
+- **A thief with an unlocked device can remove the person's other devices, if they are first.** The recovery words then take the database back on a new device: recover, then reset ([Devices](site/docs/sync/devices.md#after-a-theft)). What the thief read stays read.
+- **Recovery brings back what was sent, and nothing else.** What a lost device had not sent to the relay is gone, and so is a database whose words are lost along with every device ([Devices](site/docs/sync/devices.md#recover-with-the-words)).
 - Removing a device does not take back what it already read, and there is no forward secrecy: whoever gets a key of the database can read what was sealed under it before.
 - A file attached to a record can become unavailable when a removed device's changes come back into use after the relay deleted the file ([Security](site/docs/security/claims.md#what-a-removed-device-keeps)).
 - In an encrypted database, an attached file that the disk damaged is not repaired from the relay yet: reading it fails with `storage` ([Attachments](site/docs/attachments/sync.md)).
@@ -70,7 +70,8 @@ The first alpha: a database that lives on the device, for JavaScript and TypeScr
 **Sync** (`cairndb/sync`)
 
 - Sync between the devices of one person through a relay. Changes are encrypted and signed on the device; the relay cannot read them, but sees metadata such as the number of devices, sizes and times.
-- Pairing a new device with a scanned or a typed code, removing a device, and resetting the device list with the recovery words from a device that still has the database.
+- Pairing a new device with a scanned or a typed code, removing a device, and resetting the device list with the recovery words.
+- Recovery: when every device is lost, the recovery words bring the database back on a new device (`db.sync.recover`). It is then a device like any other, and can remove the lost ones.
 - Sync status as data for your app.
 - Changes, and the copies of the database that new devices download, are compressed before they are encrypted. The option `compressBeforeEncryption` turns it off ([when to do that](site/docs/sync/options.md#when-to-turn-compression-off)).
 

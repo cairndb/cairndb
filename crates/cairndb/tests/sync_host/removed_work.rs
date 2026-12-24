@@ -7,7 +7,7 @@ const MIB: usize = 1 << 20;
 const TEXTS: usize = 7;
 
 /// Device `at` writes 900 KB of one repeated word to each of four records in one transaction.
-fn write_repeated(world: &mut World, at: usize, text: usize) {
+pub(crate) fn write_repeated(world: &mut World, at: usize, text: usize) {
     let text = format!("{text:03} ").repeat(225_000);
     let db = world.devices[at].db();
     let held = KEYS[..4]

@@ -276,11 +276,9 @@ fn a_thief_that_writes_without_pause_is_removed() {
 }
 
 /// A thief whose device is still current removes B, naming a batch of B far before its last. A
-/// reset that drops the thief keeps that cut-off, since the removal stands, so what B had sent
-/// after it stays set aside on every device. Recovery is to raise such a cut-off: this test says
-/// what it must reach. Until then the person exports everything from B.
+/// reset that drops the thief names what A holds of B instead: with that cut-off, what B had sent
+/// after it would stay set aside on every device.
 #[test]
-#[ignore = "the target of recovery: a reset keeps the cut-offs of a thief's removals"]
 fn a_reset_brings_back_what_a_current_thief_cut_off() {
     let mut world = some_devices(2);
     let (a, b, thief) = (0, 1, 2);

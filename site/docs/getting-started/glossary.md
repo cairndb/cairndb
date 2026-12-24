@@ -113,7 +113,7 @@ The words these pages use, in alphabetical order. Every page uses them in these 
 
 **Record.** One entry in a collection: a key and a value for each field that has one.
 
-**Recovery words.** 24 (or 12) words that the person writes down when a database starts syncing. A device that still syncs resets the database's device list with them; getting a database back from them alone, after every device is lost, is planned. See [Sync](../sync/devices.md#recovery-words).
+**Recovery words.** 24 (or 12) words that the person writes down when a database starts syncing. They bring the database back on a new device when every device is lost, and reset the database's device list after a theft. See [Devices](../sync/devices.md#recovery-words).
 
 **Relay.** A server that carries changes between devices, encrypted so that it cannot read them. See [Sync](../sync.md) and [Run a relay](../relay.md).
 

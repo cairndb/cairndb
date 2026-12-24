@@ -8,15 +8,6 @@ use crate::device_list::DeviceId;
 use crate::protocol::events::Action;
 use crate::protocol::state::RemovedWork;
 
-/// The most a device sets aside of one device id above one cut-off, as [`cost`] counts it; the
-/// last batch may pass it. That is some 60,000 small edits: far more than honest work done
-/// before a device learns that it was removed, and little on a phone's disk.
-pub(super) const MAX_REMOVED_WORK: u64 = 16 << 20;
-
-/// The most a device sets aside of all device ids of a database, each above its cut-off as it is
-/// now; the last batch may pass it. A device removed with others it added has several ids.
-pub(super) const MAX_REMOVED_WORK_OF_ALL: u64 = 64 << 20;
-
 /// What the core keeps with each transaction set aside, about, in bytes.
 const ROW: usize = 100;
 
@@ -42,10 +33,11 @@ impl DatabaseSync {
     /// vouches for its device, or as much work as a device keeps is set aside already, of its
     /// device id or of all.
     pub(super) fn is_left_out(&self, device_id: DeviceId, number: u64) -> bool {
+        let (of_one, of_all) = self.options.removed_work;
         self.is_above_cutoff(device_id, number)
             && (self.list.state().unfounded().contains(&device_id)
-                || self.work_set_aside(device_id) >= MAX_REMOVED_WORK
-                || self.all_work_set_aside() >= MAX_REMOVED_WORK_OF_ALL)
+                || self.work_set_aside(device_id) >= of_one
+                || self.all_work_set_aside() >= of_all)
     }
 
     /// Whether every batch of `device_id` still to fetch is left out.

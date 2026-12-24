@@ -8,8 +8,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, test } from "node:test";
 import { encryption } from "../src/encryption-node.ts";
-import { createDatabase, InvalidValueError } from "../src/node.ts";
-import { type PairingEvent, type SyncStatus, sync } from "../src/sync-setup.ts";
+import { createDatabase, DatabaseNotEmptyError, InvalidValueError } from "../src/node.ts";
+import { type PairingEvent, type RecoveryEvent, type SyncStatus, sync } from "../src/sync-setup.ts";
 import { relayMissing, startRelay, until } from "./relay.ts";
 import { tempDir } from "./temp-dir.ts";
 import { wasmMissing } from "./wasm-available.ts";
@@ -163,6 +163,19 @@ describe("sync options", { skip }, () => {
   });
 });
 
+/** A device's database in a file, encrypted, with sync to the relay at `relay`. */
+function deviceOf(relay: string, name: string) {
+  const dir = tempDir();
+  return createDatabase({
+    name: "notes",
+    path: join(dir, `${name}.cairndb`),
+    deviceFolder: join(dir, "devices"),
+    collections: notes,
+    encryption: encryption({ key: new Uint8Array(32).fill(name.charCodeAt(0)) }),
+    sync: sync({ relay, batchWindow: 0 }),
+  });
+}
+
 describe("two devices through the relay program", { skip: noRelay }, () => {
   let relay: Awaited<ReturnType<typeof startRelay>> | undefined;
   let origin = "";
@@ -174,18 +187,7 @@ describe("two devices through the relay program", { skip: noRelay }, () => {
 
   after(() => relay?.stop());
 
-  /** A device's database in a file, encrypted, with sync to the relay. */
-  function device(name: string) {
-    const dir = tempDir();
-    return createDatabase({
-      name: "notes",
-      path: join(dir, `${name}.cairndb`),
-      deviceFolder: join(dir, "devices"),
-      collections: notes,
-      encryption: encryption({ key: new Uint8Array(32).fill(name.charCodeAt(0)) }),
-      sync: sync({ relay: origin, batchWindow: 0 }),
-    });
-  }
+  const device = (name: string) => deviceOf(origin, name);
 
   test("a device creates, another pairs with a scanned code, and writes go both ways", async () => {
     const a = await device("a");
@@ -262,6 +264,7 @@ describe("two devices through the relay program", { skip: noRelay }, () => {
         devices: [],
         keep: [],
         waitsFor: "connection",
+        missing: [],
       });
       await a.sync.start();
       await until(
@@ -372,5 +375,116 @@ describe("two devices through the relay program", { skip: noRelay }, () => {
       await sealed.close();
     }
     noSeedLeft();
+  });
+});
+
+// A relay of its own: one takes 10 logins a minute from an address.
+describe("a recovery with the words through the relay program", { skip: noRelay }, () => {
+  let relay: Awaited<ReturnType<typeof startRelay>> | undefined;
+
+  before(async () => {
+    relay = await startRelay();
+  });
+
+  after(() => relay?.stop());
+
+  const device = (name: string) => deviceOf(relay?.origin ?? "", name);
+
+  /** Waits until `db` is up to date and sent all it wrote. */
+  const settled = (db: Awaited<ReturnType<typeof device>>) =>
+    until("the device to be up to date", async () => {
+      const s = await db.sync.status();
+      return s?.state === "upToDate" && s.pendingUp === 0 && s;
+    });
+
+  /** Calls `recover`, and gives the first `recovery` event after it. */
+  function recover(db: Awaited<ReturnType<typeof device>>, words: string, syncId?: string) {
+    return new Promise<RecoveryEvent>((resolve, reject) => {
+      const off = db.on("recovery", (event) => {
+        off();
+        resolve(event);
+      });
+      db.sync.recover(words, syncId === undefined ? {} : { syncId }).catch(reject);
+    });
+  }
+
+  test("the recovery words bring the database back when every device is lost", async () => {
+    const lost = await device("a");
+    await lost.collections.notes.insert({ id: "1", text: "kept by the relay" });
+    const { recoveryWords } = await lost.sync.create();
+    await settled(lost);
+    const syncId = await lost.sync.syncId();
+    const fingerprint = await lost.sync.fingerprint();
+    await lost.close();
+
+    const found = await device("n");
+    try {
+      await assert.rejects(found.sync.recover("not the words"), InvalidValueError);
+      assert.deepEqual(await recover(found, recoveryWords), { kind: "joining", syncId });
+      const note = await until("the note", () => found.collections.notes.get("1"));
+      assert.equal(note.text, "kept by the relay");
+      const { devices, needsWords } = await settled(found);
+      assert.equal(needsWords, false);
+      assert.equal(devices.filter((d) => d.current).length, 2);
+      // Now a device as any other: it removes the lost one, and writes.
+      await found.sync.removeDevices([fingerprint ?? ""]);
+      await until("the lost device to be removed", async () => {
+        const status = await found.sync.status();
+        return status?.devices.find((d) => d.fingerprint === fingerprint)?.current === false;
+      });
+      await found.collections.notes.insert({ id: "2", text: "from the new device" });
+      await settled(found);
+    } finally {
+      await found.close();
+    }
+  });
+
+  test("a recovery that ends without a database changes nothing", async () => {
+    const a = await device("a");
+    const { recoveryWords: words } = await a.sync.create();
+    await a.close();
+    const db = await device("n");
+    try {
+      const strangers =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+      assert.deepEqual(await recover(db, strangers), { kind: "failed", reason: "notFound" });
+      assert.equal(await db.sync.status(), undefined);
+      const wrongId = "00".repeat(16);
+      assert.deepEqual(await recover(db, words, wrongId), { kind: "failed", reason: "notFound" });
+      await assert.rejects(db.sync.recover(words, { syncId: "zz" }), InvalidValueError);
+      // The same database can sync as a new one.
+      await db.sync.create();
+      await settled(db);
+      // A database that syncs already is not recovered into.
+      await assert.rejects(db.sync.recover(words), InvalidValueError);
+      await settled(db);
+    } finally {
+      await db.close();
+    }
+  });
+
+  test("a recovery needs an empty database", async () => {
+    const db = await device("n");
+    try {
+      await db.collections.notes.insert({ id: "1", text: "mine" });
+      const words =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+      await assert.rejects(db.sync.recover(words), DatabaseNotEmptyError);
+    } finally {
+      await db.close();
+    }
+  });
+
+  test("a recovery without a connection says so", async () => {
+    const own = await startRelay();
+    const db = await deviceOf(own.origin, "n");
+    await own.stop();
+    try {
+      const words =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+      assert.deepEqual(await recover(db, words), { kind: "failed", reason: "offline" });
+    } finally {
+      await db.close();
+    }
   });
 });

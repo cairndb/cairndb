@@ -570,7 +570,7 @@ impl RelayStore for SqliteStore {
             .prepare_cached(
                 "DELETE FROM batches WHERE sync_id = ?1 AND device_id = ?2 AND number IN
                    (SELECT number FROM batches WHERE sync_id = ?1 AND device_id = ?2
-                    AND number > ?3 ORDER BY number LIMIT ?4)",
+                    AND number > ?3 ORDER BY number DESC LIMIT ?4)",
             )?
             .execute(params![sync_id, device_id, number, limit])
     }

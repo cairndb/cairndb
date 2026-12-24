@@ -1416,6 +1416,38 @@ fn a_reset_names_what_it_holds_where_no_trusted_removal_set_a_cut_off() {
     );
 }
 
+/// C is this device's earlier keys, which a copy of its files has too (7.9): a thief can have
+/// removed B with them. The reset does not keep them, so that removal does not count.
+#[test]
+fn a_reset_does_not_count_a_removal_signed_with_this_devices_earlier_keys() {
+    let world = World::new();
+    let create = world.create();
+    let add_b = world.add('A', 'B', 2, &create);
+    let add_c = world.add('A', 'C', 3, &add_b);
+    let c_removes_b = world.remove('C', 'B', NOTHING_HELD, 2, 4, &add_c);
+    let b_id = world.id('B');
+    let (mut world, mut a, _) = syncs(world, &[&create, &add_b, &add_c, &c_removes_b]);
+    a.resume_lifecycle(None, vec![(world.fingerprint('C'), 0)], None);
+    let spare = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let identity = std::mem::replace(&mut world.identity, spare);
+    assert_eq!(a.list.state().cutoffs()[&b_id].number, 0);
+    let held = Link {
+        hash: [7; 32],
+        previous: [0; 32],
+        first_write: 1,
+        last_write: 1,
+        quarantined: false,
+    };
+    a.held.insert((b_id, 1), held);
+    a.processed.insert(b_id, 1);
+    reset_now(&mut a, identity, &[], &world.random);
+    let reset = Entry::decode(a.outbox_entries.back().unwrap()).unwrap();
+    let Kind::Reset { cutoffs, .. } = &reset.body().kind else {
+        panic!("a reset");
+    };
+    assert_eq!(cutoffs[&b_id].number, 1);
+}
+
 /// A removes B without seeing B add C, so C's add does not stand and C is removed: no
 /// removal names C, and a reset keeps C's `[0, null]`, so nothing C signed comes back, whatever
 /// A holds of it (`spec/sync.md` 6.4 step 4, 7.8 step 3).
@@ -2861,7 +2893,7 @@ fn work_of_a_removed_device_beyond_the_amount_is_left_out_until_it_counts() {
     a.on_heads(heads(&a), true);
     a.on_batches(batches.clone(), false, 0, &mut out);
     let kept = quarantined(&out);
-    let most = usize::try_from(super::removed_work::MAX_REMOVED_WORK).unwrap();
+    let most = usize::try_from(crate::protocol::options::MAX_REMOVED_WORK).unwrap();
     assert!((most..most + SIZE).contains(&kept), "{kept}");
     let held = u64::try_from(kept / SIZE).unwrap();
     assert_eq!(a.fetched[&c_id], held);
@@ -3005,8 +3037,8 @@ fn work_of_all_removed_devices_together_has_a_limit() {
     let ids = NAMES.map(|name| world.id(name));
     let g_id = ids[4];
     let batches = work_of(&world, &a, 'G', 2, 1_000);
-    let each = super::removed_work::MAX_REMOVED_WORK;
-    assert_eq!(super::removed_work::MAX_REMOVED_WORK_OF_ALL, 4 * each);
+    let each = crate::protocol::options::MAX_REMOVED_WORK;
+    assert_eq!(crate::protocol::options::MAX_REMOVED_WORK_OF_ALL, 4 * each);
     let full = |cutoff| RemovedWork {
         cutoff,
         bytes: each,

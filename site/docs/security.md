@@ -40,7 +40,7 @@ These answers assume that the code on the device is genuine and that the algorit
 - **It depends on the comparison when you add a device.** An app that skips it can let the relay, or someone who saw the code, in: see [Add a device](sync/devices.md#add-a-device).
 - **It has no forward secrecy.** A key taken today also reads what was sealed under it before.
 - **It cannot take back what was shared.** A removed device keeps what it read and the keys it had. With a relay that works with it, it can go on longer than you expect: see [What removing does not do](sync/devices.md#what-removing-does-not-do).
-- **It cannot recover lost data yet.** If every device is lost, so is the data, even with the recovery words.
+- **It cannot bring back what was never sent, or what no one has the words for.** If every device is lost, the [recovery words](sync/devices.md#recover-with-the-words) bring back what the devices had sent to the relay. Without the words, no one can.
 - **It does not judge content.** A device of the database can write anything, and a [file](attachments.md) from it is as untrusted as any file from outside.
 
 ## In the browser
@@ -48,7 +48,7 @@ These answers assume that the code on the device is genuine and that the algorit
 - **Script on your site's origin can read everything.** It can ask for data as your app does. No CairnDB setting prevents this: your defences against cross-site scripting, and the scripts you load, decide it.
 - **A key kept in the browser protects little.** Someone who copies the whole browser profile gets the key with the database. That holds for a key your site stores, and for the browser's own key that seals the device's sync keys unless you give `deviceKeysKey`. Only an unlock the browser does not keep (a passphrase, a passkey, a key from your server) protects the file.
 - **Your app's code comes from a server each time it loads.** A hostile or taken-over server can send code that reads the data.
-- **The browser can delete the data** when space runs short or after a while without a visit, unless the site has persistent storage. With sync, you get it back by pairing this browser again from another device that still syncs, except changes that had not been sent yet. If this was the only device, or without sync, it is lost.
+- **The browser can delete the data** when space runs short or after a while without a visit, unless the site has persistent storage. With sync, you get it back by pairing this browser again from another device that still syncs, except changes that had not been sent yet. If this was the only device, the [recovery words](sync/devices.md#recover-with-the-words) bring back what it had sent. Without sync, it is lost.
 
 ## In Node
 

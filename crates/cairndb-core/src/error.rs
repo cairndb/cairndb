@@ -230,7 +230,7 @@ impl ErrorKind {
                 "Join with a new, empty database: one that holds data cannot join a database that syncs."
             }
             Self::DeviceRemoved => {
-                "This device was removed from the database: reset with the recovery words to keep it, or pair it again with a new, empty database."
+                "This device was removed from the database: export what only it holds, then pair it again with a new, empty database."
             }
             Self::PairingFailed => {
                 "Start the pairing again with a new code; the message says why this one failed."

@@ -33,9 +33,9 @@ Then, on the **first** device only:
 
 From then on, the database syncs each time it opens. To add the person's other devices, [pair them](sync/devices.md#add-a-device).
 
-:::danger If every device is lost, so is the data
+:::danger The words are the only way back if every device is lost
 
-The recovery words **cannot bring a database back on a new device yet**. That is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md). Until then, keep a second device or an [export](core/export-import.md).
+With them, a new device [gets the database back](sync/devices.md#recover-with-the-words) from the relay. Without them, no one can bring it back: not you, and not CairnDB's maintainers. Ask the person to write them down and keep them somewhere safe, away from the device.
 
 :::
 

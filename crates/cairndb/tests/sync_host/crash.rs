@@ -71,7 +71,7 @@ impl World {
     /// (a pairing that a crash cuts off is started again by the person).
     pub(crate) fn arm(&self, at: usize) {
         if let Some(crash) = self.crash.filter(|crash| crash.at == at)
-            && self.devices[at].status().is_some()
+            && (self.devices[at].status().is_some() || self.devices[at].recovers)
         {
             LEFT.set(Some(crash.commits));
         }

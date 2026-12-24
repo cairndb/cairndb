@@ -261,7 +261,7 @@ pub fn log_in_on(
     else {
         panic!("a challenge")
     };
-    let body = login(keys, &origin(port), &nonce, SYNC_ID, &OsRandom).unwrap();
+    let body = login(keys, &origin(port), &nonce, &[SYNC_ID], &OsRandom).unwrap();
     let Wire::LoginResult { token, .. } = request(&mut socket, 1, body) else {
         panic!("a login")
     };
@@ -312,7 +312,7 @@ pub fn logged_in_as_a(port: u16) -> (WebSocket<MaybeTlsStream<TcpStream>>, [u8; 
         admission: None,
     };
     assert_eq!(request(&mut socket, 1, created), Wire::Ok);
-    let body = login(&a_keys, &origin(port), &nonce, SYNC_ID, &OsRandom).unwrap();
+    let body = login(&a_keys, &origin(port), &nonce, &[SYNC_ID], &OsRandom).unwrap();
     let Wire::LoginResult { token, .. } = request(&mut socket, 2, body) else {
         panic!("a login")
     };

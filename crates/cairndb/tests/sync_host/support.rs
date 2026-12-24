@@ -158,10 +158,14 @@ pub(crate) struct Store {
 pub(crate) struct Changed {
     /// The header of the current snapshot.
     pub(crate) snapshot: Option<Vec<u8>>,
+    /// The header of the last snapshot, where none is current.
+    pub(crate) last_snapshot: Option<Vec<u8>>,
     /// Batches, by device id and number.
     pub(crate) batches: BTreeMap<(DeviceId, u64), Vec<u8>>,
     /// The device whose grants the relay lost.
     pub(crate) no_grants_to: Option<Fingerprint>,
+    /// The relay was put back to a state before this batch, and those after it, came.
+    pub(crate) lost_from: Option<(DeviceId, u64)>,
 }
 
 /// The highest batch number deleted per device id, once the test deletes some.
@@ -204,6 +208,17 @@ impl RelayStore for Store {
         }
     }
 
+    fn snapshots(&self, sync_id: &SyncId) -> Result<Vec<StoredSnapshot>, Infallible> {
+        let mut kept = self.inner.snapshots(sync_id)?;
+        if let Some((last, changed)) = kept
+            .last_mut()
+            .zip(self.changed.borrow().last_snapshot.clone())
+        {
+            last.header = changed;
+        }
+        Ok(kept)
+    }
+
     fn grant_hashes(
         &self,
         sync_id: &SyncId,
@@ -213,6 +228,14 @@ impl RelayStore for Store {
             return Ok(Vec::new());
         }
         self.inner.grant_hashes(sync_id, recipient)
+    }
+
+    fn batch_heads(&self, sync_id: &SyncId) -> Result<BTreeMap<DeviceId, u64>, Infallible> {
+        let mut heads = self.inner.batch_heads(sync_id)?;
+        if let Some((id, from)) = self.changed.borrow().lost_from {
+            heads.entry(id).and_modify(|n| *n = (*n).min(from - 1));
+        }
+        Ok(heads)
     }
 
     fn batches_from(
@@ -242,11 +265,9 @@ impl RelayStore for Store {
         fn grant_count_in_epoch(&self, sync_id: &SyncId, recipient: &Fingerprint, epoch: u32) -> u64;
         fn grant(&self, sync_id: &SyncId, hash: &Hash) -> Option<Vec<u8>>;
         fn batch(&self, sync_id: &SyncId, device_id: &DeviceId, number: u64) -> Option<Vec<u8>>;
-        fn batch_heads(&self, sync_id: &SyncId) -> BTreeMap<DeviceId, u64>;
         fn used(&self, sync_id: &SyncId) -> u64;
         fn reports(&self, sync_id: &SyncId) -> Reports;
         fn report_count(&self, sync_id: &SyncId) -> u64;
-        fn snapshots(&self, sync_id: &SyncId) -> Vec<StoredSnapshot>;
         fn blob(&self, sync_id: &SyncId, address: &Hash) -> Option<BlobInfo>;
         fn read_blob(&self, sync_id: &SyncId, address: &Hash, start: u64, length: usize) -> Vec<u8>;
         fn session(&self, token_hash: &Hash) -> Option<SessionRecord>;
@@ -381,6 +402,8 @@ pub(crate) struct Device {
     /// Messages from the relay; an empty one says the relay closed the connection.
     pub(crate) down: VecDeque<Vec<u8>>,
     pub(crate) offline: bool,
+    /// It recovers with the words: a crash counts before its database syncs too.
+    pub(crate) recovers: bool,
     /// Milliseconds by which its clock is ahead of the world's.
     pub(crate) clock_ahead: i64,
     pub(crate) updates: Vec<HostUpdate>,
@@ -413,6 +436,7 @@ impl Device {
             wire: Rc::new(RefCell::new(Wire::default())),
             down: VecDeque::new(),
             offline: false,
+            recovers: false,
             clock_ahead: 0,
             updates: Vec::new(),
         }

@@ -404,6 +404,7 @@
                     "target": { "type": "object" },
                     "addedBy": { "$ref": "#/$defs/hash" },
                     "addedBefore": { "type": "integer", "minimum": 0 },
+                    "recovering": { "const": true },
                     "pairedAdds": { "type": "array", "items": { "$ref": "#/$defs/hash" }, "minItems": 1 },
                     "outboxEntries": { "type": "array", "items": { "$ref": "#/$defs/hex" }, "minItems": 1 },
                     "outboxGrants": { "type": "array", "items": { "$ref": "#/$defs/hex" }, "minItems": 1 },

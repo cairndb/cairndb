@@ -14,6 +14,7 @@
 //! - `login`: the signed login message (7.1).
 //! - `pace`: how much goes in one message, and how long to wait for it, on a slow link (4.2).
 //! - `pairing`: pairing a new device through the relay's mailbox (section 9), on both sides.
+//! - `recovery`: finding a database with the recovery words alone (7.3).
 //! - `codes`: the error codes of section 13, with what a device does about each.
 //! - `options` and `status`: the options of section 16 and the status of section 15.
 //! - `state`: [`SyncState`], the small parts of a database's sync the caller keeps across a
@@ -29,6 +30,7 @@ mod message;
 mod options;
 mod pace;
 mod pairing;
+mod recovery;
 mod state;
 mod status;
 #[cfg(test)]
@@ -53,6 +55,7 @@ pub use options::{
     MIN_REPORT_INTERVAL, SyncOptions, When,
 };
 pub use pairing::{CodeInput, CodeKind, PairingCode, PairingError, PairingId, PairingUpdate};
+pub use recovery::{FoundDatabase, RecoveryError, RecoveryUpdate};
 pub use state::{RemovedWork, SyncState};
 pub use status::{
     AttachmentRef, DeviceStatus, Notice, PendingAttachments, State, Status, StatusError, WaitingFor,

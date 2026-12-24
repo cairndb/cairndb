@@ -164,6 +164,11 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             let head = highest.entry(id).or_default();
             *head = (*head).max(gone);
         }
+        // What a reset names, though the relay deleted it, the device that made the reset has.
+        for (id, named) in self.databases[sync_id].named_by_resets() {
+            let head = highest.entry(id).or_default();
+            *head = (*head).max(named);
+        }
         // Frontiers are maps by device id, so the first at fault is the lowest id.
         if let Some((id, _)) = body
             .frontier
@@ -226,7 +231,21 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         Ok(())
     }
 
-    /// `fetchSnapshot`: the current header, if any.
+    /// The current header; with none, the last one that was, whose signer an entry removed: the
+    /// relay keeps it until another takes its place, since it may be all that is left of the
+    /// batches the relay deleted (8.4).
+    pub(crate) fn snapshot_to_start_from(
+        &self,
+        sync_id: &SyncId,
+    ) -> Result<Option<Vec<u8>>, Refusal> {
+        if let Some(current) = self.store.snapshot(sync_id).map_err(internal)? {
+            return Ok(Some(current));
+        }
+        let mut kept = self.store.snapshots(sync_id).map_err(internal)?;
+        Ok(kept.pop().map(|last| last.header))
+    }
+
+    /// `fetchSnapshot`: the current header, or the last one, if any.
     pub(crate) fn fetch_snapshot(
         &mut self,
         connection: ConnectionId,
@@ -234,7 +253,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     ) -> Result<Body, Refusal> {
         self.database(&sync_id)?;
         self.session(connection, &sync_id, false)?;
-        let header = self.store.snapshot(&sync_id).map_err(internal)?;
+        let header = self.snapshot_to_start_from(&sync_id)?;
         Ok(Body::Snapshot { sync_id, header })
     }
 }

@@ -934,12 +934,15 @@ impl World {
             return false;
         }
         let confirmed = self.clock(existing);
-        host!(self, existing, |h, db| h.confirm_pairing(
+        let taken = host!(self, existing, |h, db| h.confirm_pairing(
             db,
             on_existing,
             confirmed
-        ))
-        .unwrap();
+        ));
+        if taken.is_err() {
+            // A change of the list meanwhile keeps it from adding a device, as at the start.
+            return false;
+        }
         if kind == CodeKind::Typed {
             self.run_until(|w| last(w, new, on_new).is_some());
             let confirmed = self.clock(new);

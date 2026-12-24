@@ -155,7 +155,7 @@ impl World {
         let Body::Challenge { nonce, .. } = self.request(connection, Body::GetChallenge) else {
             panic!("a challenge");
         };
-        let body = login(keys, ORIGIN, &nonce, SYNC_ID, &SEEDED).unwrap();
+        let body = login(keys, ORIGIN, &nonce, &[SYNC_ID], &SEEDED).unwrap();
         let reply = self.request(connection, body);
         assert!(matches!(reply, Body::LoginResult { .. }), "{reply:?}");
     }
@@ -204,7 +204,7 @@ impl World {
         let Body::Challenge { nonce, .. } = self.request(connection, Body::GetChallenge) else {
             panic!("a challenge");
         };
-        let body = login(&keys, ORIGIN, &nonce, SYNC_ID, &SEEDED).unwrap();
+        let body = login(&keys, ORIGIN, &nonce, &[SYNC_ID], &SEEDED).unwrap();
         let Body::LoginResult { token, .. } = self.request(connection, body) else {
             panic!("a login");
         };

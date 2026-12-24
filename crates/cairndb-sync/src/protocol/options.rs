@@ -177,6 +177,10 @@ pub struct SyncOptions {
     /// `attachmentDownload`: default [`AttachmentDownload::OnDemand`]. It takes what current
     /// devices put, up to 4 GiB each whatever the collection's `maxSize`.
     pub attachment_download: AttachmentDownload,
+    /// What a device sets aside above one cut-off, and above all of them, in bytes (6.6). Fixed
+    /// for apps: a test sets less, to pass it with little work.
+    #[doc(hidden)]
+    pub removed_work: (u64, u64),
 }
 
 /// The smallest `transferTimeout`: 10 seconds.
@@ -238,6 +242,16 @@ const MIN_PAIRING_LIFETIME: u64 = 60_000;
 /// covers a partner whose lifetime is longer than this device's.
 pub(crate) const MAX_PAIRING_LIFETIME: u64 = 10 * 60 * 1000;
 
+/// The most a device sets aside of one device id above one cut-off, as `cost` in
+/// `database/removed_work.rs` counts it; the last batch may pass it. That is some 60,000 small
+/// edits: far more than honest work done before a device learns that it was removed, and little on
+/// a phone's disk.
+pub(super) const MAX_REMOVED_WORK: u64 = 16 << 20;
+
+/// The most a device sets aside of all device ids of a database, each above its cut-off as it is
+/// now; the last batch may pass it. A device removed with others it added has several ids.
+pub(super) const MAX_REMOVED_WORK_OF_ALL: u64 = 64 << 20;
+
 /// The default `snapshotTransactions`: 10,000.
 const DEFAULT_SNAPSHOT_TRANSACTIONS: u64 = 10_000;
 
@@ -284,6 +298,7 @@ impl Default for SyncOptions {
             attachment_retry_max: 60 * 60 * 1000,
             attachment_store: AttachmentStore::Sync,
             attachment_download: AttachmentDownload::OnDemand,
+            removed_work: (MAX_REMOVED_WORK, MAX_REMOVED_WORK_OF_ALL),
         }
     }
 }

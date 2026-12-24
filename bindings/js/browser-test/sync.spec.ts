@@ -215,3 +215,53 @@ test("two browsers pair through the relay and their writes go both ways", async 
     await relay.stop();
   }
 });
+
+test("the recovery words bring the database back in another browser", async ({
+  browser,
+  baseURL,
+  page,
+}) => {
+  test.skip(relayMissing(), NO_RELAY);
+  const site = new URL(baseURL ?? "").origin;
+  await page.goto(PAGE);
+  const opfs = await hasOpfs(page);
+  const relay = await startRelay(site);
+  const lost = await device(browser, site);
+  const found = await device(browser, site);
+  try {
+    await open(lost, relay.origin, opfs);
+    const words: string = await lost.evaluate(async () => {
+      const g = globalThis as Any;
+      await g.db.collections.notes.insert({ id: "1", text: "kept by the relay" });
+      const { recoveryWords } = await g.db.sync.create();
+      await g.until(async () => {
+        const status = await g.db.sync.status();
+        return status?.state === "upToDate" && status.pendingUp === 0;
+      });
+      return recoveryWords;
+    });
+    await lost.context().close();
+    await open(found, relay.origin, opfs);
+    const result = await found.evaluate(async (words) => {
+      const g = globalThis as Any;
+      const events: Any[] = [];
+      g.db.on("recovery", (event: Any) => events.push(event));
+      await g.db.sync.recover(words);
+      await g.until(async () => (await g.db.collections.notes.get("1")) !== undefined);
+      const text = (await g.db.collections.notes.get("1")).text;
+      const others = (await g.db.sync.status()).devices.filter((d: Any) => !d.thisDevice);
+      await g.db.sync.removeDevices(others.map((d: Any) => d.fingerprint));
+      await g.until(async () => {
+        const status = await g.db.sync.status();
+        return status.state === "upToDate" && status.change === null;
+      });
+      const current = (await g.db.sync.status()).devices.filter((d: Any) => d.current);
+      await g.db.deleteDatabase();
+      return { kinds: events.map((e) => e.kind), text, current: current.length };
+    }, words);
+    expect(result).toEqual({ kinds: ["joining"], text: "kept by the relay", current: 1 });
+  } finally {
+    await found.context().close();
+    await relay.stop();
+  }
+});

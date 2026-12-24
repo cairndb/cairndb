@@ -164,6 +164,7 @@ export interface AttachmentName {
 export type SyncCall =
   | "create"
   | "forPairing"
+  | "recover"
   | "start"
   | "stop"
   | "syncNow"
@@ -310,6 +311,8 @@ export type EngineEvent =
   | ({ type: "syncStatus" } & Record<string, unknown>)
   /** A pairing's step (`spec/sync.md` section 9). */
   | ({ type: "pairing"; pairing: number; kind: string } & Record<string, unknown>)
+  /** A recovery's step (`spec/sync.md` section 7.3). */
+  | ({ type: "recovery" } & Record<string, unknown>)
   /** Sync downloaded the content of these attachments. */
   | { type: "attachmentDownloaded"; attachments: AttachmentName[] }
   | { type: "syncIdentityNeeded" }

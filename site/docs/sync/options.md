@@ -83,8 +83,9 @@ Turn it off **on every device**, not only on those that write the secret: the op
 | `error` | The last error's name, and when sync tries again. With `cutoffBelowSnapshot`, this device shows fewer records than the others and cannot get the rest: [export](../core/export-import.md) what only it holds, then pair it again as a new device. A relay that works as it should prevents this |
 | `pendingAttachments` | [Files](../attachments.md) this device put that the relay does not hold yet: how many (`streams`) and their `bytes` |
 | `devices` | Each device of the database: its fingerprint, whether it is this device, whether it is current or removed |
-| `change` | The removal, leave or reset your app asked for that is not made yet, or `null`: its `kind` (`remove`, `leave` or `reset`), the `devices` it removes, the devices a reset keeps (`keep`), and [what it waits for](devices.md#while-a-removal-waits) (`waitsFor`) |
+| `change` | The removal, leave or reset your app asked for that is not made yet, or `null`: its `kind` (`remove`, `leave` or `reset`), the `devices` it removes, the devices a reset keeps (`keep`), [what it waits for](devices.md#while-a-removal-waits) (`waitsFor`), and what it would leave out if it were made now (`missing`) |
 | `snapshot` | The id of the relay's current snapshot (a sealed copy of the database for new devices), as the device last learned it, or `null` |
+| `needsWords` | `true` after a restart in the middle of a recovery: call `recover` again with the words, to go on |
 | `waitingFor` | Transactions held back until changes they depend on arrive (`transactions`), and the device ids they wait for (`deviceIds`) |
 | `notices` | Things that happened that your app may want to tell the person, until `clearNotices`. Each has a `kind`, such as `deviceRemoved` or `needsReset` |
 
@@ -99,8 +100,9 @@ The [specification, section 15](https://github.com/cairndb/cairndb/blob/main/spe
 | `syncNow()` | Asks for an exchange at once |
 | `flush()` | Sends the writes gathered so far, without waiting for `batchWindow` |
 | `status()` | The status above |
-| `clearNotices()` | Clears the status's `notices` |
+| `clearNotices()` | Clears the status's `notices`. `resetAdvised` stays until a reset ends its cause |
 | `fingerprint()`, `syncId()` | This device's fingerprint; the database's id on the relay |
+| `recover(words, { syncId }?)` | [Gets a database back](devices.md#recover-with-the-words) on a new, empty device, when every other is lost |
 | `pairingCode(kind)`, `pairWithCode(code)`, `confirmPairing(pairing)`, `cancelPairing(pairing)` | [Add a device](devices.md#add-a-device) |
 | `removeDevices(fingerprints, { anyway }?)`, `leave({ anyway }?)`, `reset(words, keep, { anyway }?)`, `sendReset(words)`, `cancelChange()` | [Remove a device](devices.md#remove-a-device) |
 | `setAppToken(token)` | Gives a new [sign-in token](../relay/access.md#add-your-own-sign-in) |

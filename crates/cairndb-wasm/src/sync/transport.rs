@@ -170,15 +170,16 @@ fn refusal(body: &[u8]) -> Option<ErrorCode> {
 
 /// A device's fingerprint from 64 hex digits.
 pub(super) fn fingerprint(text: &str) -> Result<[u8; 32], Error> {
-    let bad = || {
-        invalid(format!(
-            "a device's fingerprint is 64 hex digits; got {text:?}"
-        ))
-    };
-    if text.len() != 64 || !text.is_ascii() {
+    hex_bytes(text, "a device's fingerprint")
+}
+
+/// `N` bytes from the hex digits of `what`.
+pub(super) fn hex_bytes<const N: usize>(text: &str, what: &str) -> Result<[u8; N], Error> {
+    let bad = || invalid(format!("{what} is {} hex digits; got {text:?}", N * 2));
+    if text.len() != N * 2 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(bad());
     }
-    let mut out = [0; 32];
+    let mut out = [0; N];
     for (i, byte) in out.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).map_err(|_| bad())?;
     }

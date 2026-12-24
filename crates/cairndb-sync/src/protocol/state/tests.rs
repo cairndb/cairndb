@@ -124,6 +124,7 @@ fn state_of(case: &Value) -> SyncState {
             })
             .collect()
         }),
+        recovering: part("recovering").is_some_and(|v| v.as_bool().unwrap()),
         compacted: part("compacted").map_or_else(BTreeMap::new, |map| {
             map.as_object()
                 .unwrap()
@@ -246,7 +247,7 @@ fn other_encodings_are_refused() {
     for (bytes, why) in [
         (Item::Array(Vec::new()).encode(), "not a map"),
         (
-            map(vec![(18, Item::Null)]),
+            map(vec![(19, Item::Null)]),
             "a key this version does not know",
         ),
         (
@@ -256,6 +257,10 @@ fn other_encodings_are_refused() {
         (
             map(vec![(15, Item::Bool(false))]),
             "startedBroken written as false",
+        ),
+        (
+            map(vec![(18, Item::Bool(false))]),
+            "recovering written as false",
         ),
         (
             map(vec![(6, Item::Array(Vec::new()))]),

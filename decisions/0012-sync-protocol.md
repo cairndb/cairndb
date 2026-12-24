@@ -241,7 +241,7 @@ The rules of 5.4 for sets with untrusted removals stay. A relay that does not ch
 
 **What this costs.**
 
-- Of two devices that remove each other, the one the relay hears first stays. Before, both were removed, so a thief could not win. Now a thief who removes the person's devices first keeps the database, and the person cannot reset from a device that was removed. The remedy is recovery on a new device with the recovery words, which is not built yet. Before, a thief could remove the person's devices too, but a reset brought them back.
+- Of two devices that remove each other, the one the relay hears first stays. Before, both were removed, so a thief could not win. Now a thief who removes the person's devices first keeps the database, and the person cannot reset from a device that was removed. The remedy is recovery on a new device with the recovery words, then a reset from it (amendment of 2026-12-24). Before, a thief could remove the person's devices too, but a reset brought them back.
 - A removal needs a connection. Before, it was signed at once, also offline, on a list that could be old.
 - A relay can hold up a removal by refusing it. It could hold it back before; now the status shows it.
 
@@ -250,3 +250,28 @@ The rules of 5.4 for sets with untrusted removals stay. A relay that does not ch
 - Asking for the newest batch of the removed device in the cut-off. A thief who writes without pause could hold off the removal for good.
 - Never taking a cut-off below the current snapshot. A thief can cover a batch that no device can read with a snapshot of another device of the thief's, and could not be removed then. So the relay takes such a cut-off after 10 minutes of trying.
 - A replacement snapshot from a device that leaves. It would need the grants and reports of the devices that stay, and waiting for one report does the same.
+
+### 2026-12-24: the recovery words bring a database back, and a reset undoes a theft
+
+- **Status of this amendment:** accepted 2026-12-24. It builds the second way to join of [ADR 0011](0011-encryption.md) section 5, and replaces what a reset names in section 5.5 and in point 4 of the amendment of 2026-12-23. The rest stands.
+
+**What changes.**
+
+1. **A new device recovers with the words alone** ([sync.md section 7.3](../spec/sync.md#73-joining)). It logs in as the identity, finds the database, adds itself with an entry the identity signs, and opens each epoch's key from the identity's grant. Then it loads the database as any new device does. The lost devices stay in the list until the person removes them, so one that turns up again just goes on.
+2. **A reset takes no cut-off from a device that it drops** ([sync.md section 7.8](../spec/sync.md#78-a-reset-with-the-recovery-words) step 4). It names what the device that makes it holds and the relay has. So it can raise a cut-off, and what a thief cut off comes back.
+3. **A snapshot above a cut-off does not count** ([sync.md section 8.4](../spec/sync.md#84-snapshots)), on devices as at the relay. Else every write made after such a cut-off would be late on every other device.
+4. **The relay keeps the last snapshot when its signer is removed**, until another is put, and gives it to a device that recovers. Else a thief who removes the signer takes away the only copy of the batches that the relay deleted.
+
+5. **A reset proves everything before it is signed.** A device sets only a fixed amount of cut-off work aside. The reset waits until the device has checked the rest too, without keeping it. If it cannot, the person decides. What the device holds and the relay deleted is named too, and a snapshot brings it to the others.
+
+**What this costs.**
+
+- The reset cannot tell a thief's removal from an honest one of a device it drops. Its own earlier keys are such a device too. The app is told which removals it undid. So batches that the relay took before an honest removal, and that the removal cut, count again too.
+- A recovery may start from a snapshot that a thief's device made. Every device that joins trusts a current device's snapshot in the same way. A removed device whose relay helps it can even make that snapshot after its removal. The app is told when a recovery used one.
+- The relay stores one snapshot longer.
+- What a reset proves beyond the fixed amount is downloaded twice.
+
+**Considered and not chosen.**
+
+- Removing the lost devices as part of the recovery. A device that was only mislaid would then lose what it had not sent. The app offers it at once instead.
+- A new entry kind that raises cut-offs. It would change the format, and a reset does the same.

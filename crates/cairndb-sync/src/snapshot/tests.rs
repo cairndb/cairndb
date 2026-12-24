@@ -184,6 +184,14 @@ fn a_snapshot_counts_while_its_signer_is_current_and_its_batches_are_held() {
         !counts(&signer, &frontier, removed.state(), &held),
         "B removed"
     );
+
+    let b_id = world.id('B');
+    // A cut-off below the frontier: B's batch 3, of which the removal names none.
+    let signer = world.fingerprint('A');
+    let above = Frontier::from([(A_ID, (2, [7; 32])), (b_id, (3, [6; 32]))]);
+    held.insert((b_id, 3), link([6; 32], 4));
+    assert!(counts(&signer, &above, list.state(), &held));
+    assert!(!counts(&signer, &above, removed.state(), &held));
 }
 
 #[test]

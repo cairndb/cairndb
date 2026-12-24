@@ -53,6 +53,10 @@ pub struct PendingChange {
     pub keep: Vec<Fingerprint>,
     /// What it waits for now.
     pub waits_for: ChangeWait,
+    /// The devices that go, or are gone, of which the relay held more batches when the change was
+    /// asked for than this device holds or can prove, and how many. Asked again with `anyway`,
+    /// the change leaves them out for good.
+    pub missing: Vec<(Fingerprint, u64)>,
 }
 
 /// The kinds of [`PendingChange`].
@@ -80,6 +84,11 @@ pub enum ChangeWait {
     /// which none came, the change goes on without the rest. Asking again with `anyway` goes on
     /// at once.
     Batches,
+    /// Nothing more came for 2 minutes connected, but a reset would leave out batches above a
+    /// removed device's cut-off that this device cannot prove ([`PendingChange::missing`]). It
+    /// does not end by itself, unless they come after all. Asking again with `anyway` goes on
+    /// without them.
+    Unproven,
     /// This device has not loaded the database, and the devices that go may be the last that can
     /// give it the records. It does not end by itself: another device has to be online. Asking
     /// again with `anyway` goes on, and may lose the records for good.

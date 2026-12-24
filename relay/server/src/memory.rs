@@ -331,6 +331,7 @@ impl RelayStore for MemoryStore {
             .batches
             .range((*device_id, number.saturating_add(1))..=(*device_id, u64::MAX))
             .filter(|((_, n), _)| *n > number)
+            .rev()
             .map(|(key, _)| *key)
             .take(limit)
             .collect();

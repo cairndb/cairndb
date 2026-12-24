@@ -96,7 +96,7 @@ fn a_removed_devices_entries_and_logins_are_refused() {
     let Body::Challenge { nonce, .. } = world.request(B, Body::GetChallenge) else {
         panic!("a challenge");
     };
-    let body = login(&world.b.clone(), ORIGIN, &nonce, SYNC_ID, &SEEDED).unwrap();
+    let body = login(&world.b.clone(), ORIGIN, &nonce, &[SYNC_ID], &SEEDED).unwrap();
     assert_eq!(world.request(B, body), error(ErrorCode::DeviceRemoved));
 }
 
@@ -338,13 +338,13 @@ fn a_mailbox_slot_is_written_once_and_lives_ten_minutes() {
 fn logins_that_must_fail() {
     let mut world = World::new();
     // A login with no challenge left: the nonce went with A's own login.
-    let body = login(&world.a.clone(), ORIGIN, &[0; 32], SYNC_ID, &SEEDED).unwrap();
+    let body = login(&world.a.clone(), ORIGIN, &[0; 32], &[SYNC_ID], &SEEDED).unwrap();
     assert_eq!(world.request(A, body), error(ErrorCode::Unauthenticated));
     // A stranger's keys are no device of the database: refused, and the connection closed.
     let Body::Challenge { nonce, .. } = world.request(X, Body::GetChallenge) else {
         panic!("a challenge");
     };
-    let body = login(&keys(), ORIGIN, &nonce, SYNC_ID, &SEEDED).unwrap();
+    let body = login(&keys(), ORIGIN, &nonce, &[SYNC_ID], &SEEDED).unwrap();
     world.next_id += 1;
     let bytes = Message::new(world.next_id, body).encode();
     let out = world.relay.receive(X, &bytes, world.now, &SEEDED);
@@ -364,7 +364,7 @@ fn logins_that_must_fail() {
         &world.b.clone(),
         "https://other.example",
         &nonce,
-        SYNC_ID,
+        &[SYNC_ID],
         &SEEDED,
     )
     .unwrap();

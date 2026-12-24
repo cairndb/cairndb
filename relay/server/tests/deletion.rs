@@ -494,6 +494,25 @@ fn covered_batches_go_in_parts_each_noted_as_deleted() {
     assert_eq!(world.fetch(BTreeMap::from([(a_id, 4)])), Ok(vec![5]));
 }
 
+/// With no snapshot current, the relay still gives the last one, of `content`, two grace periods
+/// later.
+fn assert_last_snapshot_stays(world: &mut World, content: &[u8]) {
+    world.tick_until(world.now + 2 * Settings::new(ORIGIN).snapshot_grace);
+    world.reconnect(&[A]);
+    let store = world.relay.store();
+    assert_eq!(store.snapshot(&SYNC_ID).unwrap(), None);
+    assert_eq!(store.snapshots(&SYNC_ID).unwrap().len(), 1);
+    let last = world.request(A, Body::FetchSnapshot { sync_id: SYNC_ID });
+    assert!(matches!(
+        last,
+        Body::Snapshot {
+            header: Some(_),
+            ..
+        }
+    ));
+    assert!(world.holds(&Sha256::digest(content).into()));
+}
+
 /// B's snapshot goes with B, so the relay has none, and has deleted what it covered. One that
 /// covers less is refused, or the devices that lack the rest could go on from no snapshot; a
 /// removed device's batches count up to its cut-off only, as nothing after it is taken in.
@@ -568,7 +587,13 @@ fn a_snapshot_below_what_was_deleted_is_refused() {
         code: code.code(),
         value: Value::Null,
     };
-    let required = Err(none(ErrorCode::SnapshotRequired));
+    // No snapshot is current, but the last one is all that is left of what it covers: a device
+    // that recovers is told of it, however long after.
+    let required = Err(Body::Error {
+        code: ErrorCode::SnapshotRequired.code(),
+        value: Value::Bytes(vec![1; 16]),
+    });
+    assert_last_snapshot_stays(&mut world, b"\x01 by B");
     assert_eq!(
         world.fetch(BTreeMap::from([(a_id, 1), (b_id, 3)])),
         required
@@ -585,6 +610,10 @@ fn a_snapshot_below_what_was_deleted_is_refused() {
     assert_eq!(put(&mut world, A, b"\x03 below B's", 2, 2), conflict);
     assert_eq!(put(&mut world, A, b"\x04 without B", 3, 0), conflict);
     assert_eq!(put(&mut world, A, b"\x05 of all", 2, 3), Body::Ok);
+    // Another took its place: it goes as every other does.
+    world.tick_until(world.now + Settings::new(ORIGIN).snapshot_grace + HOUR);
+    assert_eq!(world.relay.store().snapshots(&SYNC_ID).unwrap().len(), 1);
+    assert!(!world.holds(&Sha256::digest(b"\x01 by B").into()));
 }
 
 impl World {

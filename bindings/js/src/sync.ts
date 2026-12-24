@@ -16,15 +16,16 @@ export type SyncState =
   | "waiting"
   | "stopped";
 
-/** A notice for the app, until it clears it with `clearNotices` (`spec/sync.md` section 15). */
+/** A notice for the app, until it clears it with `clearNotices` (`spec/sync.md` section 15).
+ * `resetAdvised` stays until a reset ends its cause. */
 export interface SyncNotice {
   /** `deviceRemoved`, `needsReset`, `resetAdvised`, `reinstated`, `resetNotMade`,
-   * `batchConflict`, `equivocation`, `forkSuspected`, `relayFault`, `batchRefused`,
-   * `quarantined`, `invalidEntry`, `unsupportedVersion`, `snapshotNotTaken`,
+   * `batchesLeftOut`, `removalUndone`, `snapshotOfRemovedDevice`, `batchConflict`, `equivocation`, `forkSuspected`, `keyNotRecovered`, `relayFault`,
+   * `batchRefused`, `quarantined`, `invalidEntry`, `unsupportedVersion`, `snapshotNotTaken`,
    * `attachmentNotUploaded` or `attachmentNotDownloaded`. */
   kind: string;
-  /** The notice's data, by its kind: `reason`, `deviceId`, `number`, `error`, `device`,
-   * `transactions`, `hash`, `snapshot`, `attachments`. */
+  /** The notice's data, by its kind: `reason`, `deviceId`, `number`, `error`, `device`, `by`,
+   * `transactions`, `batches`, `hash`, `snapshot`, `epoch`, `attachments`. */
   [field: string]: unknown;
 }
 
@@ -67,6 +68,9 @@ export interface PendingChange {
    * - `batches`: the last changes of the devices that go. It ends by itself: after two minutes
    *   online in which none came, the change goes on without them, or at once when asked again
    *   with `anyway`.
+   * - `unproven`: a reset would leave out changes that a removal cut off, because this device
+   *   cannot fetch or check them (`missing`). It does not end by itself, unless they come after
+   *   all. Asking again with `anyway` goes on without them.
    * - `loading`: this device has not loaded the database yet, and the devices that go may be the
    *   only ones that can give it. It does not end by itself: bring another device online. Asking
    *   again with `anyway` can lose all records for good.
@@ -77,7 +81,21 @@ export interface PendingChange {
    *   with `anyway` does not wait for it.
    * - `relay`: the relay's newest device list, or its answer.
    */
-  waitsFor: "connection" | "words" | "batches" | "loading" | "ownWrites" | "otherDevice" | "relay";
+  waitsFor:
+    | "connection"
+    | "words"
+    | "batches"
+    | "unproven"
+    | "loading"
+    | "ownWrites"
+    | "otherDevice"
+    | "relay";
+  /**
+   * What a removal or a reset would leave out if it were made now, with `anyway`: for each device,
+   * how many of the batches (groups of changes) the relay holds this device does not have yet.
+   * While `waitsFor` is `batches`, they are on their way.
+   */
+  missing: { fingerprint: string; batches: number }[];
 }
 
 /** The sync status of the database (`spec/sync.md` section 15). */
@@ -94,6 +112,8 @@ export interface SyncStatus {
   pendingAttachments: { streams: number; bytes: number };
   /** The removal, leave or reset that is asked for and not made yet. */
   change: PendingChange | null;
+  /** Whether a recovery waits for the recovery words again, after a restart (`recover`). */
+  needsWords: boolean;
   /** The relay's current snapshot, 32 hex digits, if any. */
   snapshot: string | null;
   /** Transactions held back, and the device ids they wait for. */
@@ -130,6 +150,25 @@ export type PairingEvent =
       added: string | null;
     };
 
+/** One of several databases that the same recovery words made. */
+export interface FoundDatabase {
+  /** What `recover` takes to choose it, 32 hex digits. */
+  syncId: string;
+}
+
+/** A step of a recovery with the recovery words, from the `recovery` event. */
+export type RecoveryEvent =
+  /** The database is found: it joins, and syncs from now on. The status is `joining` until the
+   * records are here. */
+  | { kind: "joining"; syncId: string }
+  /** The words made several databases: let the person choose, and call `recover` again with the
+   * `syncId` chosen. Nothing was changed. */
+  | { kind: "several"; databases: FoundDatabase[] }
+  /** The recovery ended and changed nothing; call `recover` again to try again. `notFound`: the
+   * relay has no database of these words. `offline`: the relay could not be reached. Else the name
+   * of the relay's error, for example `rateLimited`. */
+  | { kind: "failed"; reason: string };
+
 /** What `create` takes. */
 export interface CreateSyncOptions {
   /**
@@ -162,10 +201,9 @@ export class DatabaseSync {
   /**
    * Starts syncing this database, which has never synced, as the first device. Returns the
    * recovery words: show them to the person once, to write down; CairnDB does not keep them.
-   * On a device that still holds the database, they reset its device list (`reset`), for
-   * example when a thief keeps adding devices. They cannot yet
-   * bring the database back on a new device: if every device is lost, so is the data, even
-   * with the words. Sync starts at once.
+   * They bring the database back on a new device when every device is lost (`recover`), and
+   * they reset the device list when a thief keeps adding devices (`reset`). Anyone who has them
+   * can do the same. Sync starts at once.
    */
   async create(options: CreateSyncOptions = {}): Promise<{ recoveryWords: string }> {
     return (await this.#call("create", options.admission, options.words)) as {
@@ -234,6 +272,26 @@ export class DatabaseSync {
    */
   async pairWithCode(code: Uint8Array | string): Promise<{ pairing: number; fingerprint: string }> {
     return (await this.#call("pairWithCode", code)) as { pairing: number; fingerprint: string };
+  }
+
+  /**
+   * On a new device, whose database is empty: brings the database back with the recovery words,
+   * when no other device is at hand to pair with. Follow the `recovery` events, then the status.
+   *
+   * The words may have made several databases; without `syncId`, the event `several` then names
+   * them. The app gives the words again if the status shows `needsWords`: it was closed before
+   * the relay had this device. What a lost device had not sent cannot come back.
+   *
+   * The lost devices stay in the device list until they are removed: offer that at once. If one
+   * may be stolen, use `reset` with the same words: it also undoes what a thief's device removed.
+   * If they were only mislaid, `removeDevices` is enough.
+   *
+   * @throws {InvalidValueError} if the words do not read, if this database syncs already, or if a
+   * recovery goes on after a restart and these are not the words it began with (`invalidValue`).
+   * @throws {DatabaseNotEmptyError} if this database holds records (`databaseNotEmpty`).
+   */
+  async recover(recoveryWords: string, options: { syncId?: string } = {}): Promise<void> {
+    await this.#call("recover", recoveryWords, options.syncId);
   }
 
   /** The person saw the same on both screens: the pairing goes on. */

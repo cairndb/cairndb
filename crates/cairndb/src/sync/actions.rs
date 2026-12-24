@@ -13,8 +13,8 @@ use cairndb_sync::Compression;
 use cairndb_sync::batch::OwnChain;
 use cairndb_sync::device_list::{DeviceId, Entry as ListEntry, Hash, SyncId};
 use cairndb_sync::protocol::{
-    Action, AskedChange, ContentKey, Event, Failed, NewKeysReason, NotLoaded, QuarantineReason,
-    SyncState,
+    Action, AskedChange, ContentKey, Event, Failed, KeptHeader, NewKeysReason, NotLoaded,
+    QuarantineReason, SyncState,
 };
 use cairndb_sync::report::ReportHeader;
 use cairndb_sync::snapshot::{
@@ -265,15 +265,7 @@ impl SyncHost {
                 keep_state(db, &self.state)?;
                 db.compact_to(&limit)?;
             }
-            Action::Snapshots { headers, .. } => {
-                let mut rows = Vec::new();
-                for kept in headers {
-                    let header = SnapshotHeader::decode(&kept.header)
-                        .map_err(|_| storage("a snapshot header sync kept does not read"))?;
-                    rows.push((header.body().snapshot_id, kept.header, kept.counted));
-                }
-                db.write_sync(&[SyncChange::Snapshots(&rows)])?;
-            }
+            Action::Snapshots { headers, .. } => keep_headers(db, headers)?,
             Action::MakeSnapshot {
                 sync_id,
                 snapshot_id,
@@ -312,6 +304,10 @@ impl SyncHost {
                 self.request_blob(sync_id, address, Blob::Delete, Pending::Drop);
             }
             Action::IdentityNeeded { .. } => self.updates.push(HostUpdate::IdentityNeeded),
+            Action::Recovery(update) => {
+                self.recovered(db, &update, now)?;
+                self.updates.push(HostUpdate::Recovery(update));
+            }
             Action::JoinFailed { error, .. } => self.updates.push(HostUpdate::JoinFailed(error)),
             Action::Pairing { pairing, update } => {
                 self.joined(db, pairing, &update, now)?;
@@ -422,6 +418,11 @@ impl SyncHost {
             }
             Action::StartedBroken { .. } => {
                 self.state.started_broken = true;
+                keep_state(db, &self.state)?;
+            }
+            Action::JoinTarget { target, .. } => {
+                self.state.target = Some(target);
+                self.state.recovering = false;
                 keep_state(db, &self.state)?;
             }
             Action::SnapshotTried { .. } => {
@@ -801,6 +802,17 @@ impl SyncHost {
             set_aside: db.set_aside_from()?,
         })
     }
+}
+
+/// Keeps the snapshot headers sync gave, in place of those kept before.
+fn keep_headers(db: &mut Database, headers: Vec<KeptHeader>) -> Result<()> {
+    let mut rows = Vec::new();
+    for kept in headers {
+        let header = SnapshotHeader::decode(&kept.header)
+            .map_err(|_| storage("a snapshot header sync kept does not read"))?;
+        rows.push((header.body().snapshot_id, kept.header, kept.counted));
+    }
+    db.write_sync(&[SyncChange::Snapshots(&rows)])
 }
 
 /// [`Event::SnapshotNotLoaded`].

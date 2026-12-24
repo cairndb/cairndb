@@ -21,6 +21,7 @@ use super::pairing::{
     CodeInput, CodeKind, Confirmed, PairingCode, PairingError, PairingId, PairingUpdate, Pairings,
     Replied,
 };
+use super::recovery::{Looked, Lookup, RecoveryError, RecoveryUpdate};
 use super::status::{State as StatusState, Status};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
@@ -74,6 +75,8 @@ enum Request {
     Database(SyncId, Requested),
     /// A pairing's mailbox request (section 9).
     Pairing(PairingId),
+    /// A recovery's search for its database (7.3).
+    Lookup,
     Challenge,
     Ping,
 }
@@ -116,6 +119,8 @@ pub struct Connection {
     goes_last: Option<SyncId>,
     logging_in: Option<SyncId>,
     creating: BTreeSet<SyncId>,
+    /// A recovery that looks for its database.
+    lookup: Option<Lookup>,
     backoff: u64,
     retry_at: u64,
     least_retry_at: u64,
@@ -198,6 +203,7 @@ impl Connection {
             goes_last: None,
             logging_in: None,
             creating: BTreeSet::new(),
+            lookup: None,
             backoff: options.reconnect.first,
             retry_at: 0,
             least_retry_at: 0,
@@ -475,12 +481,83 @@ impl Connection {
         })
     }
 
-    /// The identity's keys again, from the recovery words, for a reset that waits after a
-    /// restart ([`Action::IdentityNeeded`], 7.8), which then goes on.
+    /// Starts a recovery with the recovery words (7.3), for a device whose core holds no data:
+    /// `identity` is the identity's keys, derived from them, and `device` the keys this device
+    /// made for the database, whose seeds the caller keeps to store once the database is found.
+    /// The connection, once started, asks the relay which databases the identity created. With
+    /// one, or with `wanted` among them, it syncs that database from then on
+    /// ([`RecoveryUpdate::Joining`]); any other end is told with [`Action::Recovery`] too, and
+    /// forgets the keys given. Returns what the caller does first, as [`Connection::handle`]
+    /// does.
+    ///
+    /// `identity` is kept in memory only: after a restart before the relay has the entry that
+    /// adds this device, [`Action::IdentityNeeded`] asks for it again: give it with
+    /// [`Connection::send_reset`].
     ///
     /// # Errors
     ///
-    /// As [`Connection::remove_devices`]; [`crate::Error::InvalidValue`] when no reset waits
+    /// [`crate::Error::InvalidValue`] while another recovery looks for its database, or when this
+    /// connection already syncs `wanted`.
+    pub fn find_database<R: RandomSource + ?Sized>(
+        &mut self,
+        identity: PrivateKeys,
+        device: PrivateKeys,
+        wanted: Option<SyncId>,
+        now: u64,
+        random: &R,
+    ) -> Result<Vec<Action>, crate::Error> {
+        if self.lookup.is_some() || wanted.is_some_and(|id| self.databases.contains_key(&id)) {
+            return Err(crate::Error::InvalidValue);
+        }
+        self.lookup = Some(Lookup::new(identity, device, wanted));
+        Ok(self.first_actions(now, random))
+    }
+
+    /// The relay answered the recovery's last request.
+    fn looked<R: RandomSource + ?Sized>(
+        &mut self,
+        body: Body,
+        now: u64,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(mut lookup) = self.lookup.take() else {
+            return;
+        };
+        match lookup.reply(body) {
+            Looked::Ask(body) => {
+                self.lookup = Some(lookup);
+                self.send(body, Request::Lookup, now, out);
+            }
+            Looked::Found(sync_id) if !self.databases.contains_key(&sync_id) => {
+                let Lookup {
+                    identity, device, ..
+                } = lookup;
+                let update = RecoveryUpdate::Joining {
+                    sync_id,
+                    identity: identity.public_keys().fingerprint(),
+                };
+                self.add(DatabaseSync::recover(sync_id, identity, device));
+                out.push(Action::Recovery(update));
+            }
+            Looked::Found(_) => out.push(Action::Recovery(RecoveryUpdate::Failed {
+                error: RecoveryError::NotFound,
+            })),
+            Looked::Over(update) => out.push(Action::Recovery(update)),
+            Looked::Unexpected => {
+                // Told as `offline` once the connection is closed.
+                self.lookup = Some(lookup);
+                self.fail(now, random, out);
+            }
+        }
+    }
+
+    /// The identity's keys again, from the recovery words, for a reset or a recovery that waits
+    /// after a restart ([`Action::IdentityNeeded`], 7.3 and 7.8), which then goes on.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::remove_devices`]; [`crate::Error::InvalidValue`] when nothing waits
     /// for them or `identity` is not the database's.
     pub fn send_reset<R: RandomSource + ?Sized>(
         &mut self,
@@ -908,6 +985,9 @@ impl Connection {
         self.login_queue.clear();
         self.logging_in = None;
         self.creating.clear();
+        if let Some(lookup) = &mut self.lookup {
+            lookup.connection_closed();
+        }
         self.pairings.connection_closed();
         for db in self.databases.values_mut() {
             db.connection_closed();
@@ -1120,6 +1200,11 @@ impl Connection {
             }
             _ => {}
         }
+        if self.lookup.as_ref().is_some_and(Lookup::is_lost) {
+            self.lookup = None;
+            let error = RecoveryError::Offline;
+            out.push(Action::Recovery(RecoveryUpdate::Failed { error }));
+        }
     }
 
     /// Sends what is due: `createDatabase` for new databases, logins, and each open
@@ -1207,12 +1292,15 @@ impl Connection {
         random: &R,
         out: &mut Vec<Action>,
     ) -> Result<(), R::Error> {
-        if self.logging_in.is_some() {
+        let looks = self.lookup.as_ref();
+        if self.logging_in.is_some() || looks.is_some_and(Lookup::is_logging_in) {
             return Ok(());
         }
-        let Some(&sync_id) = self.login_queue.front() else {
+        let lookup = looks.filter(|lookup| lookup.wants_login());
+        let next = self.login_queue.front().copied();
+        if lookup.is_none() && next.is_none() {
             return Ok(());
-        };
+        }
         // A connection has one nonce at a time, and `getChallenge` replaces it: while one is
         // asked for, the nonce held may be stale already.
         if self.challenge_asked {
@@ -1220,9 +1308,17 @@ impl Connection {
         }
         match self.nonce {
             Some((nonce, at)) if now.saturating_sub(at) < NONCE_LIFETIME => {
+                if let Some(lookup) = lookup {
+                    let body = login(&lookup.identity, &self.origin, &nonce, &[], random)?;
+                    self.nonce = None;
+                    self.lookup.iter_mut().for_each(Lookup::login_sent);
+                    self.send(body, Request::Lookup, now, out);
+                    return Ok(());
+                }
+                let sync_id = next.expect("checked above");
                 let db = &self.databases[&sync_id];
                 let keys = db.login_keys();
-                let body = login(keys, &self.origin, &nonce, sync_id, random)?;
+                let body = login(keys, &self.origin, &nonce, &[sync_id], random)?;
                 self.login_signer = Some(keys.public_keys().fingerprint());
                 self.nonce = None;
                 self.login_queue.pop_front();
@@ -1324,6 +1420,7 @@ impl Connection {
                 Replied::Join(joining, update) => self.join_paired(id, *joining, update, out),
                 Replied::Unexpected => self.fail(now, random, out),
             },
+            (Some(Request::Lookup), body) => self.looked(body, now, random, out),
             // A pong, a reply to a request no longer waiting (sent before a login again), or
             // a push this version does not expect: nothing to do.
             (Some(Request::Ping), Body::Pong) | (None, _) => {}
@@ -1571,6 +1668,9 @@ impl Connection {
             // After a restart the new keys logged in, and the relay says it does not know them:
             // the old keys log in again and ask for the entry adding them, which decides (7.9).
             db.new_keys_login_refused(out);
+            return;
+        }
+        if code == ErrorCode::NotDevice && db.needs_words_to_go_on() {
             return;
         }
         if matches!(code, ErrorCode::NotDevice | ErrorCode::UnknownDatabase) && db.is_joining() {

@@ -11,9 +11,11 @@ import { SYNC, type Sync } from "./sync-data.ts";
 export type {
   CreateSyncOptions,
   DatabaseSync,
+  FoundDatabase,
   PairingCode,
   PairingEvent,
   PendingChange,
+  RecoveryEvent,
   SyncDevice,
   SyncNotice,
   SyncState,
@@ -193,7 +195,8 @@ const TUNING = [
  * const db = await createDatabase({ name: "notes", sync: sync({ relay: "https://relay.example.org" }) });
  * ```
  *
- * Then `db.sync` turns it on: `create` on the first device, `pairWithCode` on the others.
+ * Then `db.sync` turns it on: `create` on the first device, `pairWithCode` on the others, `recover`
+ * when every device is lost.
  */
 export function sync(options: SyncOptions): Sync {
   if (typeof options !== "object" || options === null) {

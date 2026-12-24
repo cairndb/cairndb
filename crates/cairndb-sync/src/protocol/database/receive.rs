@@ -131,7 +131,8 @@ impl DatabaseSync {
             self.snapshot_after_list_change(now, out);
         }
         self.new_keys_checked(entries, more, out);
-        if !more && self.target.is_some() {
+        // One that adds itself signs that entry next.
+        if !more && self.target.is_some() && !self.lifecycle.is_identity_session() {
             self.joining_entries_fetched(now);
         }
     }
@@ -280,6 +281,7 @@ impl DatabaseSync {
         let mut sealed = 0;
         let mut set_aside = 0;
         let before = self.pending_bytes();
+        let to_prove = self.to_prove();
         for object in batches {
             if opened && self.memory_used() + set_aside > self.options.catch_up_memory {
                 self.batches_due = true;
@@ -293,6 +295,11 @@ impl DatabaseSync {
                 continue;
             }
             if self.is_left_out(device_id, number) {
+                if to_prove.contains_key(&device_id) && !self.prove(&object, &header) {
+                    // Fetched again at the next exchange.
+                    self.refused.insert(device_id);
+                    dropped.insert(device_id);
+                }
                 continue;
             }
             if self.held.contains_key(&(device_id, number)) {
@@ -925,16 +932,22 @@ impl DatabaseSync {
         let cutoffs = self.list.state().cutoffs();
         let counting = |id: &DeviceId, n: u64| cutoffs.get(id).map_or(n, |c| n.min(c.number));
         if let Some(target) = &self.target
+            && !self.is_recovering()
             && target
                 .iter()
                 .all(|(id, &n)| self.processed.get(id).copied().unwrap_or(0) >= counting(id, n))
             && self.holds_own_add()
         {
-            self.target = None;
-            self.added_by = None;
-            self.added_before = None;
-            self.not_added = None;
+            self.end_joining();
         }
+    }
+
+    /// The device has joined.
+    pub(super) fn end_joining(&mut self) {
+        self.target = None;
+        self.added_by = None;
+        self.added_before = None;
+        self.not_added = None;
     }
 
     /// Whether the join after a pairing failed: after the time to be added, the relay showed

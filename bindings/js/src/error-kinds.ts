@@ -79,7 +79,7 @@ export const hints: Record<ErrorCode, string> = {
   databaseNotEmpty:
     "Join with a new, empty database: one that holds data cannot join a database that syncs.",
   deviceRemoved:
-    "This device was removed from the database: reset with the recovery words to keep it, or pair it again with a new, empty database.",
+    "This device was removed from the database: export what only it holds, then pair it again with a new, empty database.",
   pairingFailed: "Start the pairing again with a new code; the message says why this one failed.",
   tampered:
     "The content does not match the attachment: it was damaged or changed on this device, or the device that put it made it wrong. Put the attachment again from a good copy.",

@@ -86,9 +86,9 @@ You start with the database alone. Sync, encryption and [attachments](../attachm
 | React hooks | in the alpha |
 | Encryption at rest | in the alpha |
 | Sync between the devices of **one person**, through a relay you run | in the alpha |
+| Getting a synced database back from the recovery words, when every device is lost | in the alpha |
 | Attachments | in the alpha |
 | Safari, and web views inside mobile apps | not tested yet |
-| Getting a database back from the recovery words alone, when every device is lost | planned |
 | Sharing with other people: invites, roles, presence, collaborative text | planned |
 | Sync straight between devices, or through your own server or storage | planned |
 | Backup made by CairnDB (in Node you can [copy the closed file](../core/copied-databases.md)) | planned |

@@ -374,11 +374,12 @@ impl SyncHost {
         self.finish_step(db, result, now)
     }
 
-    /// The identity's keys again, after [`HostUpdate::IdentityNeeded`].
+    /// The identity's keys again, after [`HostUpdate::IdentityNeeded`], for the reset or the
+    /// recovery that waits for them.
     ///
     /// # Errors
     ///
-    /// As [`SyncHost::reset`].
+    /// As [`SyncHost::reset`]; `invalidValue` also when nothing waits for them.
     pub fn send_reset(&mut self, db: &mut Database, identity: PrivateKeys, now: u64) -> Result<()> {
         let now = self.begin(now)?;
         let sync_id = self

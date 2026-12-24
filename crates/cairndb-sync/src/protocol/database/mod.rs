@@ -11,14 +11,18 @@
 //!   has it (7.7, 7.8);
 //! - `lifecycle`: their entries, new keys and rotations (6.5, 7.7 to
 //!   7.9).
+//! - `recovery`: a device that adds itself with the recovery words (7.3).
+//! - `reset_cutoffs`: the cut-offs a reset names, and how it proves them (7.8 step 4).
 //! - `snapshot`: snapshots, the late rule, joining from a snapshot and the compaction gate
 //!   (8.2 to 8.4).
 
 mod change;
 mod lifecycle;
 mod receive;
+mod recovery;
 mod removed_work;
 mod report;
+mod reset_cutoffs;
 mod send;
 mod snapshot;
 #[cfg(test)]
@@ -50,6 +54,7 @@ use crate::keys::EpochKeys;
 use change::Change;
 use lifecycle::Lifecycle;
 use receive::{Pending, WaitingBatch};
+use recovery::Recovery;
 use report::Reports;
 use send::OwnBatch;
 use snapshot::Snapshots;
@@ -346,6 +351,7 @@ pub struct DatabaseSync {
     options: SyncOptions,
     reports: Reports,
     lifecycle: Lifecycle,
+    recovery: Recovery,
     change: Change,
     snapshots: Snapshots,
 }
@@ -499,6 +505,7 @@ impl DatabaseSync {
                     snapshot_tried,
                     compacted,
                     removed_work,
+                    recovering,
                 },
         } = stored;
         check_resumed_ids(&device_ids)?;
@@ -541,6 +548,7 @@ impl DatabaseSync {
         }
         sync.resume_lifecycle(new_keys_needed, earlier_keys, sealing_held);
         sync.resume_change(change);
+        sync.resume_recovery(recovering);
         sync.removal_after_list_change();
         // Every cut-off again: a crash may have come between storing an entry and the core
         // carrying out the action it led to.
@@ -712,6 +720,7 @@ impl DatabaseSync {
             reports: Reports::default(),
             change: Change::default(),
             lifecycle: Lifecycle::default(),
+            recovery: Recovery::default(),
             snapshots: Snapshots::default(),
         }
     }
@@ -781,7 +790,10 @@ impl DatabaseSync {
     /// Whether the database should log in on the connection now: not while it is held back
     /// (a joining device the relay does not know yet).
     pub(crate) fn wants_login(&self, now: u64) -> bool {
-        self.session == Session::Closed && self.create.is_none() && now >= self.hold
+        self.session == Session::Closed
+            && self.create.is_none()
+            && !self.is_recovery_without_words()
+            && now >= self.hold
     }
 
     /// The hold has passed and what it held back is on its way: it no longer wakes the caller.
@@ -997,6 +1009,19 @@ impl DatabaseSync {
         self.notices.push(notice);
     }
 
+    /// The notices for the app. That a reset is advised is shown as long as the list, or what this
+    /// device started from, says so, though the app cleared it.
+    fn shown_notices(&self) -> Vec<Notice> {
+        let mut notices = self.notices.clone();
+        if (self.list.state().reset_advised() || self.is_start_cut_off())
+            && self.is_current_device()
+            && !notices.contains(&Notice::ResetAdvised)
+        {
+            notices.push(Notice::ResetAdvised);
+        }
+        notices
+    }
+
     /// The app read the notices.
     pub(crate) fn clear_notices(&mut self) {
         self.notices.clear();
@@ -1041,11 +1066,13 @@ impl DatabaseSync {
             }
             self.grants_due |= self.waits_for_a_key();
             self.on_report_counter(heads.reports);
+            self.recovery_heads(&heads);
             self.snapshot_named(heads.snapshot);
             self.choose_snapshot(heads.snapshot);
             self.change_heads(&heads);
         }
         self.relay = Some(heads);
+        self.batches_due |= act && !self.to_prove().is_empty();
     }
 
     fn relay_has_more(&self, heads: &DatabaseHeads) -> bool {
@@ -1108,6 +1135,36 @@ impl DatabaseSync {
         });
     }
 
+    /// The relay refused the entry `hash` with `code`. Whether that is settled: an own entry of the
+    /// change under way or of a recovery is made again, unless the same one can be sent again; one
+    /// built on a refused entry went with it.
+    fn own_entry_refused(
+        &mut self,
+        hash: &Hash,
+        code: ErrorCode,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        if self.passed_on.contains(hash) {
+            return false;
+        }
+        let Some(entry) = self.list.entry(hash).cloned() else {
+            return true;
+        };
+        if code.handling() == Handling::Retry {
+            return false;
+        }
+        if self.makes_change(&entry) {
+            self.change_refused(&entry, code, now, out);
+            true
+        } else if self.recovers_this_device(&entry) {
+            self.own_add_refused(&entry, code, now, out);
+            true
+        } else {
+            false
+        }
+    }
+
     /// The relay's `results` for an `appendEntries` of the first `entries` entries and
     /// `grants` grants of the outbox, entries first. Those stored leave the outbox; those
     /// refused with an error to fix or retry stay, and the database waits before sending them
@@ -1140,20 +1197,8 @@ impl DatabaseSync {
             {
                 let code = ErrorCode::from_code(outcome.code).unwrap_or(ErrorCode::Internal);
                 let handling = (outcome.code != 0).then(|| code.handling());
-                let entry = self.list.entry(&hash).cloned();
-                let is_own = !self.passed_on.contains(&hash);
-                if handling.is_some() && is_own {
-                    match entry {
-                        // It went with the entry before it that it was built on.
-                        None => continue,
-                        Some(entry)
-                            if self.makes_change(&entry) && handling != Some(Handling::Retry) =>
-                        {
-                            self.change_refused(&entry, code, now, out);
-                            continue;
-                        }
-                        Some(_) => {}
-                    }
+                if outcome.code != 0 && self.own_entry_refused(&hash, code, now, out) {
+                    continue;
                 }
                 if code == ErrorCode::ListChanged {
                     // Another entry than a removal is refused so for the number of heads.
@@ -1251,6 +1296,7 @@ impl DatabaseSync {
                     self.end_report_exchange();
                     self.count_keyless_exchange(now);
                     self.count_lost_key_exchange();
+                    self.end_recovery_without_keys();
                     self.end_conflict_waits();
                     self.snapshot_exchange_ended();
                 }
@@ -1272,7 +1318,7 @@ impl DatabaseSync {
     fn choose_request(&mut self, now: u64) -> Option<(Body, Requested)> {
         let sync_id = self.sync_id;
         // Logged in as the identity, the database fetches what the relay holds, then only sends
-        // the reset (7.1, 7.8).
+        // the reset, or the entry that adds this device (7.1, 7.3, 7.8).
         if self.lifecycle.is_identity_session() {
             if self.entries_due {
                 let body = Body::FetchEntries {
@@ -1286,7 +1332,7 @@ impl DatabaseSync {
                 };
                 return Some((body, Requested::Entries));
             }
-            if self.is_reset_pending() {
+            if self.is_identity_entry_due() {
                 // Made in `prepare` once the fetch is over.
                 return None;
             }
@@ -1404,6 +1450,7 @@ impl DatabaseSync {
             return Ok(());
         }
         self.make_change(now, random, out)?;
+        self.add_itself(now, random, out)?;
         self.rotate_if_needed(now, random, out)?;
         self.seal(now, random, out)?;
         if self.session == Session::Open {
@@ -1460,8 +1507,13 @@ impl DatabaseSync {
                     && n > self.fetched.get(id).copied().unwrap_or(0)
             });
             let stalled = self.stalled.iter().filter(|_| others_due);
+            let to_prove = self.to_prove();
+            for (id, &last) in &to_prove {
+                since.insert(*id, last);
+            }
             let left_out = relay.batch_heads.keys();
-            let left_out = left_out.filter(|id| self.is_rest_left_out(**id));
+            let left_out =
+                left_out.filter(|id| self.is_rest_left_out(**id) && !to_prove.contains_key(*id));
             for id in self.refused.iter().chain(stalled).chain(left_out) {
                 if let Some(&head) = relay.batch_heads.get(id) {
                     let at = since.entry(*id).or_insert(0);
@@ -1535,6 +1587,7 @@ impl DatabaseSync {
             report,
             self.keyless_wakes_at().filter(|_| open),
             self.change_wakes_at().filter(|_| open && room),
+            self.recovery_wakes_at().filter(|_| open && room),
             self.waiting_wakes_at(),
             snapshot,
         ]
@@ -1616,21 +1669,33 @@ impl DatabaseSync {
             waiting_for: self.waiting_for(),
             last_exchange: self.last_exchange,
             error: self.error.or(start_error),
-            notices: self.notices.clone(),
+            notices: self.shown_notices(),
             devices,
             pending_entries: self.outbox_entries.len(),
             change: self.pending_change(),
+            needs_words: self.is_recovery_without_words(),
             snapshot: self.current_snapshot(),
             pending_attachments: PendingAttachments::default(),
         }
+    }
+
+    /// The epochs of the batches that wait here for a key. Not of those above a removed device's
+    /// cut-off, which are set aside at most.
+    pub(super) fn keyless_batches(&self) -> impl Iterator<Item = u32> {
+        let cutoffs = self.list.state().cutoffs();
+        self.waiting.iter().filter_map(|batch| {
+            let cutoff = cutoffs.get(&batch.device_id);
+            batch
+                .key_of
+                .filter(|_| cutoff.is_none_or(|cutoff| batch.number <= cutoff.number))
+        })
     }
 
     /// Whether a batch waits here for a key, or a current device's was refused.
     fn waits_for_batches(&self) -> bool {
         let current = self.list.state().current_device_ids();
         let is_current = |id: &DeviceId| current.values().any(|own| own.contains(id));
-        self.waiting.iter().any(|batch| batch.key_of.is_some())
-            || self.refused.iter().any(is_current)
+        self.keyless_batches().next().is_some() || self.refused.iter().any(is_current)
     }
 
     fn waiting_for(&self) -> WaitingFor {
@@ -1658,6 +1723,7 @@ impl DatabaseSync {
         // So is work of a removed device that was left out, if it no longer is (6.6).
         let relay = self.relay.as_ref();
         self.batches_due |= relay.is_some_and(|relay| self.relay_has_more(relay));
+        self.batches_due |= !self.to_prove().is_empty();
         let state = self.list.state();
         let (needs_reset, reset_advised) = (state.needs_reset(), state.reset_advised());
         let epoch = state.epoch();
@@ -1667,7 +1733,7 @@ impl DatabaseSync {
         if needs_reset {
             self.notice(Notice::NeedsReset);
         }
-        if reset_advised {
+        if reset_advised || self.is_start_cut_off() {
             self.notice(Notice::ResetAdvised);
         }
         self.grants_due = true;

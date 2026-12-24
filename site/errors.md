@@ -66,7 +66,7 @@ In Rust, with a lock wait set on the native platform (`SystemPlatform::with_lock
 
 `deviceRemoved` (`DeviceRemovedError`). A sync step needs this device to be one of the database's devices, and it was removed.
 
-**Fix:** This device was removed from the database: reset with the recovery words to keep it, or pair it again with a new, empty database.
+**Fix:** This device was removed from the database: export what only it holds, then pair it again with a new, empty database.
 
 ### Pairing failed
 

@@ -15,7 +15,7 @@ use cairndb_crypto::RandomSource;
 
 use super::{DatabaseSync, Requested};
 use crate::batch::{Gatherer, HeldBatches, Link, OwnChain};
-use crate::device_list::{DeviceId, Fingerprint, Hash};
+use crate::device_list::{DeviceId, Entry, Fingerprint, Hash, Kind};
 use crate::error::Error;
 use crate::protocol::codes::{ErrorCode, Handling};
 use crate::protocol::events::{
@@ -386,8 +386,12 @@ impl DatabaseSync {
     /// The relay's heads name a current snapshot (or none) other than the one held: it is
     /// fetched.
     pub(super) fn snapshot_named(&mut self, named: Option<SnapshotId>) {
-        if named != self.snapshots.current {
-            self.snapshots.fetch_due = true;
+        if named.is_some() {
+            self.snapshots.fetch_due |= named != self.snapshots.current;
+        } else if !matches!(self.snapshots.required, Some(Required::Snapshot(_))) {
+            // Asked, the relay gives the last one there was, of use to a recovery only.
+            self.snapshots.current = None;
+            self.snapshots.current_key = None;
         }
     }
 
@@ -772,8 +776,29 @@ impl DatabaseSync {
         if self.current_header().is_some() {
             self.prune_sizes(&frontier);
         }
+        self.require_what_is_gone(id, &frontier);
         self.judge_when_ready(now, out);
         Some(id)
+    }
+
+    /// The current snapshot `id` has batches that a reset named and the relay no longer has: a
+    /// device that lacks them starts from it, as the relay will not ask it to.
+    fn require_what_is_gone(&mut self, id: SnapshotId, frontier: &Frontier) {
+        let gone = self.named_and_gone();
+        let is_lacking = gone.keys().any(|id| {
+            let held = self.fetched.get(id).copied().unwrap_or(0);
+            frontier.get(id).is_some_and(|(number, _)| *number > held)
+        });
+        if is_lacking
+            && self.target.is_none()
+            && self.snapshots.required.is_none()
+            && self.is_current_device()
+            && !self.snapshots.not_taken.contains(&id)
+        {
+            self.batches_due = false;
+            self.snapshots.required = Some(Required::Snapshot(id));
+            self.snapshots.required_until = 0;
+        }
     }
 
     /// Judges the snapshot `snapshotRequired` named once its header is read and every entry its
@@ -929,7 +954,20 @@ impl DatabaseSync {
             self.end_choice();
             return;
         }
-        if !current {
+        // The relay names none as current: this is the last one it had, whose signer was removed,
+        // or that reaches past a cut-off.
+        let is_last = self
+            .relay
+            .as_ref()
+            .is_some_and(|relay| relay.snapshot.is_none());
+        if is_last && !(self.target.is_some() && self.is_recovered()) {
+            // A device that is current makes another, or gives this one what it lacks.
+            self.snapshots.required = None;
+            self.no_snapshot_to_take(now);
+            return;
+        }
+        let was_removed = self.list.state().removed().contains(&body.signer);
+        if !(current || is_last && was_removed && !self.is_made_after_removal(&body.signer, body)) {
             self.notice(Notice::ForkSuspected {
                 device: body.signer,
             });
@@ -1009,6 +1047,50 @@ impl DatabaseSync {
         });
     }
 
+    /// Whether the header itself shows that `signer` made it after an entry removed it: a head it
+    /// names, or every entry that starts its epoch, comes after such an entry. One made later
+    /// that names neither cannot be told from one made before.
+    fn is_made_after_removal(&self, signer: &Fingerprint, body: &HeaderBody) -> bool {
+        let state = self.list.state();
+        let sets_aside = [state.void(), state.superseded(), state.untrusted()];
+        // Whether `from`, or an entry it comes after, is one that `is` looks for.
+        let comes_after = |from: Hash, is: &dyn Fn(&Entry) -> bool| {
+            let mut left = vec![from];
+            let mut seen = BTreeSet::new();
+            while let Some(hash) = left.pop() {
+                if let Some(entry) = self.list.entry(&hash).filter(|_| seen.insert(hash)) {
+                    if is(entry) {
+                        return true;
+                    }
+                    left.extend(&entry.body().parents);
+                }
+            }
+            false
+        };
+        let adds = |entry: &Entry| match &entry.body().kind {
+            Kind::Create { device_keys, .. } | Kind::AddDevice { device_keys } => {
+                device_keys.fingerprint() == *signer
+            }
+            _ => false,
+        };
+        // A reset from before the signer was added did not keep it, but did not remove it.
+        let removes = |entry: &Entry| {
+            let removes = match &entry.body().kind {
+                Kind::RemoveDevice { device, .. } => device == signer,
+                Kind::Reset { keep, .. } => !keep.contains(signer),
+                _ => false,
+            };
+            removes
+                && !sets_aside.iter().any(|set| set.contains(&entry.hash()))
+                && comes_after(entry.hash(), &adds)
+        };
+        let comes_after = |from: Hash| comes_after(from, &removes);
+        let starts = |entry: &&Entry| entry.body().epoch() == Some(body.epoch);
+        let mut starts = self.list.entries().filter(starts).peekable();
+        body.heads.iter().any(|head| comes_after(*head))
+            || starts.peek().is_some() && starts.all(|entry| comes_after(entry.hash()))
+    }
+
     /// The caller took the snapshot's content in (8.4, "Using one"): the batch vector starts
     /// at its frontier, and the batches after it are fetched, each checked against the
     /// frontier's hash. A device that started again drops what it was handed and not sealed.
@@ -1048,6 +1130,13 @@ impl DatabaseSync {
             .retain(|header| header.body().snapshot_id != id || header.hash() == key);
         self.keep_headers(out);
         self.start_from(key, frontier);
+        if self.is_start_cut_off() {
+            self.notice(Notice::ResetAdvised);
+        }
+        let signer = self.started_signer();
+        if let Some(device) = signer.filter(|signer| !self.list.state().is_current(signer)) {
+            self.notice(Notice::SnapshotOfRemovedDevice { device });
+        }
         for (id, &n) in version_vector {
             let held = self.core_vector.entry(*id).or_insert(0);
             *held = (*held).max(n);
@@ -1622,12 +1711,24 @@ impl DatabaseSync {
     fn waiting_for_a_snapshot(&self) -> BTreeSet<Fingerprint> {
         let state = self.list.state();
         let had_one = self.snapshots.null_required || state.highest_epoch() > 1;
+        // What a reset named and the relay no longer has comes with a snapshot only.
+        let gone = self.named_and_gone();
+        let covered = self.current_header().is_some_and(|header| {
+            let frontier = &header.body().frontier;
+            gone.iter()
+                .all(|(id, last)| frontier.get(id).is_some_and(|(n, _)| n >= last))
+        });
         let Some(relay) = self
             .relay
             .as_ref()
-            .filter(|relay| had_one && !self.has_a_snapshot(relay))
+            .filter(|relay| had_one && !self.has_a_snapshot(relay) || !gone.is_empty() && !covered)
         else {
             return BTreeSet::new();
+        };
+        let lacks = |ids: &[DeviceId], held: &BTreeMap<DeviceId, (u64, Hash)>| {
+            gone.iter().any(|(id, &last)| {
+                !ids.contains(id) && held.get(id).is_none_or(|&(held, _)| held < last)
+            })
         };
         let waits = |device: &Fingerprint, ids: &[DeviceId]| match self
             .reports
@@ -1635,6 +1736,7 @@ impl DatabaseSync {
             .filter(|report| !report.held.is_empty())
         {
             None => ids.iter().all(|id| !relay.batch_heads.contains_key(id)),
+            Some(report) if lacks(ids, &report.held) => true,
             Some(report) => self.snapshots.known.iter().any(|header| {
                 header.body().frontier.iter().any(|(id, &(n, _))| {
                     !ids.contains(id) && report.held.get(id).is_none_or(|&(held, _)| held < n)
@@ -1676,7 +1778,9 @@ impl DatabaseSync {
 
     /// Whether this device may make a snapshot now: current and settled, joined, and with no
     /// other snapshot under way. Not while a cut-off is disputed or its removal not trusted
-    /// (6.4): the reset that settles it may name a lower one than the snapshot would.
+    /// (6.4): the reset that settles it may name a lower one than the snapshot would. Nor while
+    /// this device holds more than a cut-off accepts, from the snapshot it started from: the
+    /// content would have writes that its frontier may not name.
     fn may_make_snapshot(&self) -> bool {
         self.snapshots.making.is_none()
             && self.snapshots.made.is_none()
@@ -1687,6 +1791,7 @@ impl DatabaseSync {
             && self.lifecycle.is_settled()
             && !self.lifecycle.is_new_keys_needed()
             && !self.list.state().reset_advised()
+            && !self.is_start_cut_off()
             && !self.lacks_deleted_batches()
     }
 
@@ -1699,7 +1804,8 @@ impl DatabaseSync {
     }
 
     /// The highest batch a frontier may name for each id: what the relay holds, and for a
-    /// removed device's ids no more than its cut-off, the batches above it being set aside.
+    /// removed device's ids no more than its cut-off, the batches above it being set aside. What a
+    /// reset named counts though the relay deleted it.
     fn frontier_ceiling(&self) -> BTreeMap<DeviceId, u64> {
         let mut ceiling = self
             .relay
@@ -1710,6 +1816,7 @@ impl DatabaseSync {
             let at = ceiling.entry(*id).or_insert(0);
             *at = (*at).min(cutoff.number);
         }
+        ceiling.extend(self.named_and_gone());
         ceiling
     }
 

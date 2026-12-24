@@ -8,6 +8,8 @@ declare function showQrCode(bytes: Uint8Array): void;
 declare function scanQrCode(): Promise<Uint8Array>;
 declare function askPerson(question: string): Promise<boolean>;
 declare function signInToken(): Promise<string>;
+declare function askForWords(): Promise<string>;
+declare function chooseDatabase(databases: { syncId: string }[]): void;
 declare function saveDevice(fingerprint: string): void;
 declare function keyFromYourServer(): Promise<Uint8Array>;
 
@@ -85,6 +87,16 @@ const signed = await createDatabase({
 // when your sign-in is refreshed, give the new token: the next connection carries it
 await signed.sync.setAppToken(await signInToken());
 // #endregion sign-in
+
+// #region recover
+// on a new device, whose database is empty, when every other device is lost
+db.on("recovery", (event) => {
+  if (event.kind === "joining") console.log("found; the records are on their way");
+  if (event.kind === "several") chooseDatabase(event.databases);
+  if (event.kind === "failed") console.log("nothing was changed:", event.reason);
+});
+await db.sync.recover(await askForWords());
+// #endregion recover
 
 // #region remove
 await db.sync.removeDevices(["0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"]);

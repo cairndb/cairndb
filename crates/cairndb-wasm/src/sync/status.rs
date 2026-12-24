@@ -1,8 +1,8 @@
 //! The host's status, notices and updates as the JSON the package reads.
 
 use cairndb::sync::{
-    ChangeKind, ChangeWait, HostUpdate, Notice, PairingError, PairingUpdate, PendingChange, State,
-    Status,
+    ChangeKind, ChangeWait, HostUpdate, Notice, PairingError, PairingUpdate, PendingChange,
+    RecoveryUpdate, State, Status,
 };
 use cairndb_sync::protocol::{AttachmentRef, ErrorCode, QuarantineReason};
 use serde_json::{Value as JsonValue, json};
@@ -41,6 +41,7 @@ pub(super) fn status_json(status: &Status) -> JsonValue {
             "bytes": status.pending_attachments.bytes,
         },
         "change": status.change.as_ref().map(change_json),
+        "needsWords": status.needs_words,
         "snapshot": status.snapshot.map(|id| hex(&id)),
         "waitingFor": {
             "transactions": status.waiting_for.transactions,
@@ -82,12 +83,16 @@ fn change_json(change: &PendingChange) -> JsonValue {
             ChangeWait::Connection => "connection",
             ChangeWait::Words => "words",
             ChangeWait::Batches => "batches",
+            ChangeWait::Unproven => "unproven",
             ChangeWait::Loading => "loading",
             ChangeWait::OwnWrites => "ownWrites",
             ChangeWait::OtherDevice => "otherDevice",
             ChangeWait::Relay => "relay",
             _ => "unknown",
         },
+        "missing": change.missing.iter().map(|(device, batches)| json!({
+            "fingerprint": hex(device), "batches": batches,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -98,6 +103,15 @@ fn notice_json(notice: &Notice) -> JsonValue {
         Notice::ResetAdvised => json!({ "kind": "resetAdvised" }),
         Notice::Reinstated => json!({ "kind": "reinstated" }),
         Notice::ResetNotMade { reason } => json!({ "kind": "resetNotMade", "reason": reason }),
+        Notice::BatchesLeftOut { device, batches } => {
+            json!({ "kind": "batchesLeftOut", "device": hex(device), "batches": batches })
+        }
+        Notice::RemovalUndone { device, by } => {
+            json!({ "kind": "removalUndone", "device": hex(device), "by": hex(by) })
+        }
+        Notice::SnapshotOfRemovedDevice { device } => {
+            json!({ "kind": "snapshotOfRemovedDevice", "device": hex(device) })
+        }
         Notice::BatchConflict { device_id, number } => {
             json!({ "kind": "batchConflict", "deviceId": hex(device_id), "number": number })
         }
@@ -107,6 +121,7 @@ fn notice_json(notice: &Notice) -> JsonValue {
         Notice::ForkSuspected { device } => {
             json!({ "kind": "forkSuspected", "device": hex(device) })
         }
+        Notice::KeyNotRecovered { epoch } => json!({ "kind": "keyNotRecovered", "epoch": epoch }),
         Notice::RelayFault { device_id, number } => {
             json!({ "kind": "relayFault", "deviceId": hex(device_id), "number": number })
         }
@@ -205,6 +220,26 @@ pub(super) fn update_json(update: &HostUpdate) -> JsonValue {
         HostUpdate::AttachmentDownloaded { attachments, .. } => json!({
             "type": "attachmentDownloaded", "attachments": attachments_json(attachments),
         }),
+        HostUpdate::Recovery(update) => {
+            let mut value = match update {
+                RecoveryUpdate::Joining { sync_id, .. } => {
+                    json!({ "kind": "joining", "syncId": hex(sync_id) })
+                }
+                RecoveryUpdate::Several { databases } => json!({
+                    "kind": "several",
+                    "databases": databases
+                        .iter()
+                        .map(|found| json!({ "syncId": hex(&found.sync_id) }))
+                        .collect::<Vec<_>>(),
+                }),
+                RecoveryUpdate::Failed { error } => {
+                    json!({ "kind": "failed", "reason": error.name() })
+                }
+                _ => json!({ "kind": "unknown" }),
+            };
+            value["type"] = "recovery".into();
+            value
+        }
         HostUpdate::IdentityNeeded => json!({ "type": "identityNeeded" }),
         HostUpdate::JoinFailed(error) => {
             json!({ "type": "joinFailed", "error": pairing_error_json(*error) })

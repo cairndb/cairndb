@@ -193,8 +193,12 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .iter()
             .any(|(id, gone)| since.get(id).copied().unwrap_or(0) < *gone)
         {
-            let current = self.snapshot_id(&sync_id)?;
-            let value = current.map_or(Value::Null, |id| Value::Bytes(id.to_vec()));
+            // Else the last one, for a device that recovers when no other could make one (8.4).
+            let last = self.snapshot_to_start_from(&sync_id)?;
+            let last = last.and_then(|header| SnapshotHeader::decode(&header).ok());
+            let value = last.map_or(Value::Null, |header| {
+                Value::Bytes(header.body().snapshot_id.to_vec())
+            });
             return Err(Refusal::with(ErrorCode::SnapshotRequired, value));
         }
         let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);

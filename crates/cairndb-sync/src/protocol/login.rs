@@ -33,8 +33,9 @@ pub fn login_fields(
     fields
 }
 
-/// A device's `login` to the database `sync_id` at `origin`, answering the relay's `nonce`:
-/// a fresh client nonce, and the hybrid signature of the device's `keys`.
+/// A device's `login` to the databases `sync_ids` at `origin`, answering the relay's `nonce`:
+/// a fresh client nonce, and the hybrid signature of the device's `keys`. With no sync id, the
+/// identity logs in to ask which databases it created (7.3).
 ///
 /// # Errors
 ///
@@ -43,19 +44,18 @@ pub fn login<R: RandomSource + ?Sized>(
     keys: &PrivateKeys,
     origin: &str,
     nonce: &[u8; 32],
-    sync_id: SyncId,
+    sync_ids: &[SyncId],
     random: &R,
 ) -> Result<Body, R::Error> {
     let mut client_nonce = [0; 32];
     random.fill_random(&mut client_nonce)?;
     let signer = keys.public_keys().fingerprint();
-    let sync_ids = vec![sync_id];
-    let fields = login_fields(SUITE_1, origin, nonce, &client_nonce, &signer, &sync_ids);
+    let fields = login_fields(SUITE_1, origin, nonce, &client_nonce, &signer, sync_ids);
     let signature = keys.sign(SignatureLabel::Login, &fields, random)?;
     Ok(Body::Login {
         client_nonce,
         signer,
-        sync_ids,
+        sync_ids: sync_ids.to_vec(),
         suite: u64::from(SUITE_1),
         signature: signature.to_vec(),
     })

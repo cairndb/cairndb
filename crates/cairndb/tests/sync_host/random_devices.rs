@@ -6,6 +6,7 @@
 
 use super::crash::{self, Crash};
 use super::random_downloads::Random;
+use super::random_thieves::{Thieves, remove_thieves, take_back};
 use super::*;
 use cairndb::SnapshotLoad;
 
@@ -236,7 +237,7 @@ fn reset(world: &mut World, at: usize, random: &mut Random) -> bool {
 
 /// The person at device `at` asks to remove `gone`; tells whether the device took it. Nobody
 /// says `anyway` on a device that has not loaded the database: that can lose all of it.
-fn remove(world: &mut World, at: usize, gone: usize, anyway: bool) -> bool {
+pub(crate) fn remove(world: &mut World, at: usize, gone: usize, anyway: bool) -> bool {
     let anyway = anyway && world.devices[at].status().unwrap().state != State::Joining;
     let Some(print) = own_fingerprint(world, gone) else {
         return false;
@@ -251,14 +252,17 @@ fn remove(world: &mut World, at: usize, gone: usize, anyway: bool) -> bool {
     .is_ok()
 }
 
-/// The list as the relay holds it, watched for what its checks rule out: a cut-off that changes,
-/// or one below the frontier of a snapshot that counts (6.3 and 8.4).
-struct RelayList {
+/// The list as the relay holds it, watched for what its checks rule out: a cut-off that changes
+/// other than by a reset, which only raises one (7.8), or one below the frontier of a snapshot that counts (6.3 and 8.4).
+pub(crate) struct RelayList {
     list: DeviceList,
     entries: usize,
     cutoffs: BTreeMap<DeviceId, u64>,
     /// Whether an entry since the start removed a device: one that did not leave by itself.
     removes: bool,
+    /// Whether a thief's software removed a device as if it had never written anything: the
+    /// relay then drops its current snapshot, but keeps the others it still has.
+    pub(crate) names_nothing: bool,
 }
 
 impl RelayList {
@@ -272,17 +276,20 @@ impl RelayList {
             entries: 0,
             cutoffs: BTreeMap::new(),
             removes: false,
+            names_nothing: false,
         }
     }
 
-    fn look(&mut self, world: &World) {
+    pub(crate) fn look(&mut self, world: &World) {
         let sync_id = world.devices[0].host.as_ref().unwrap().sync_id().unwrap();
         let store = &world.relay.store().inner;
         let entries = store.entries(&sync_id).unwrap();
+        let mut resets = false;
         for entry in &entries[self.entries..] {
             self.list.receive(&entry.bytes).unwrap();
             let entry = Entry::decode(&entry.bytes).unwrap();
             let body = entry.body();
+            resets |= matches!(body.kind, Kind::Reset { .. });
             self.removes |= match &body.kind {
                 Kind::RemoveDevice { device, .. } => *device != body.signer,
                 Kind::Reset { .. } => true,
@@ -298,10 +305,18 @@ impl RelayList {
             .map(|(id, cutoff)| (*id, cutoff.number))
             .collect();
         for (id, number) in &self.cutoffs {
-            assert_eq!(now.get(id), Some(number), "a cut-off changed");
+            let now = now[id];
+            assert!(
+                now == *number || resets && now > *number,
+                "a cut-off changed"
+            );
         }
         self.cutoffs = now;
+        let current = store.snapshot(&sync_id).unwrap();
         for kept in store.snapshots(&sync_id).unwrap() {
+            if self.names_nothing && Some(&kept.header) != current.as_ref() {
+                continue;
+            }
             let header = SnapshotHeader::decode(&kept.header).unwrap();
             if !state.snapshot_signer_counts(&header.body().signer) {
                 continue;
@@ -313,12 +328,12 @@ impl RelayList {
         }
     }
 
-    fn is_current(&self, world: &World, at: usize) -> bool {
+    pub(crate) fn is_current(&self, world: &World, at: usize) -> bool {
         own_fingerprint(world, at).is_some_and(|print| self.list.state().is_current(&print))
     }
 
     /// The devices of `joined` that are current at the relay, or that it does not know yet.
-    fn current(&self, world: &World, joined: &[usize]) -> Vec<usize> {
+    pub(crate) fn current(&self, world: &World, joined: &[usize]) -> Vec<usize> {
         let state = self.list.state();
         let is_in = |at: &usize| {
             own_fingerprint(world, *at).is_some_and(|print| {
@@ -386,59 +401,13 @@ impl MadeAgain {
     }
 }
 
-/// One of the devices is a thief's from some step on: it writes without pause, removes the
-/// others and adds devices of the thief's own.
-#[derive(Default)]
-struct Thieves(Vec<usize>);
-
-impl Thieves {
-    /// What the thieves do before each step.
-    fn act(
-        &mut self,
-        world: &mut World,
-        relay: &RelayList,
-        joined: &mut Vec<usize>,
-        random: &mut Random,
-    ) {
-        for at in self.0.clone() {
-            if world.devices[at].status().unwrap().state == State::Stopped {
-                continue;
-            }
-            if world.devices[at].offline {
-                world.regain_network(at);
-            }
-            world.write(at, 1);
-            let honest: Vec<usize> = relay
-                .current(world, joined)
-                .into_iter()
-                .filter(|other| !self.0.contains(other))
-                .collect();
-            match random.below(12) {
-                0 if !honest.is_empty() => {
-                    let gone = pick(random, &honest);
-                    let taken = remove(world, at, gone, true);
-                    println!("thief {at} removes {gone}: {taken}");
-                }
-                1 if self.0.len() < 3 => {
-                    if let Some(new) = add(world, at, None) {
-                        println!("thief {at} adds {new}");
-                        joined.push(new);
-                        self.0.push(new);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-fn pick(random: &mut Random, from: &[usize]) -> usize {
+pub(crate) fn pick(random: &mut Random, from: &[usize]) -> usize {
     from[usize::try_from(random.below(from.len() as u64)).unwrap()]
 }
 
 /// Device `at` adds a new one, whose app ends at a commit of the join if `crash` says so; `None`
 /// when it cannot: it has a change of devices pending, changes its keys or was removed.
-fn add(world: &mut World, at: usize, crash: Option<(u32, bool)>) -> Option<usize> {
+pub(crate) fn add(world: &mut World, at: usize, crash: Option<(u32, bool)>) -> Option<usize> {
     let new = world.add(char::from(
         b'A' + u8::try_from(world.devices.len()).unwrap(),
     ));
@@ -456,11 +425,37 @@ fn add(world: &mut World, at: usize, crash: Option<(u32, bool)>) -> Option<usize
     None
 }
 
-/// Gives the recovery words again to the devices that ask for them after a restart (7.8).
-fn give_words(world: &mut World) {
+/// A new device recovers the database with the words, and its app ends at a commit of that if
+/// `crash` says so; `None` when it could not reach the relay, or ended before it kept anything.
+pub(crate) fn recover(world: &mut World, crash: Option<u32>) -> Option<usize> {
+    let new = world.add(char::from(
+        b'A' + u8::try_from(world.devices.len()).unwrap(),
+    ));
+    world.crash = crash.map(|commits| Crash {
+        at: new,
+        commits,
+        offline: false,
+    });
+    let identity = PrivateKeys::from_seeds(&world.identity);
+    world.start_recovery(new, identity, None);
+    for _ in 0..60 {
+        world.pass(1);
+        if world.devices[new].status().is_some() {
+            return Some(new);
+        }
+    }
+    world.relay.close(new as u64, world.now);
+    world.devices.pop();
+    world.crash = None;
+    None
+}
+
+/// Gives the recovery words again to the devices that ask for them after a restart (7.3, 7.8).
+pub(crate) fn give_words(world: &mut World) {
     for at in 0..world.devices.len() {
-        let change = world.devices[at].status().unwrap().change;
-        if change.is_some_and(|change| change.waits_for == ChangeWait::Words) {
+        let status = world.devices[at].status().unwrap();
+        let waits = |change: PendingChange| change.waits_for == ChangeWait::Words;
+        if status.needs_words || status.change.is_some_and(waits) {
             let clock = world.clock(at);
             let identity = PrivateKeys::from_seeds(&world.identity);
             host!(world, at, |h, db| h.send_reset(db, identity, clock)).unwrap();
@@ -478,38 +473,49 @@ fn days(world: &mut World, made_again: &mut MadeAgain) {
     }
 }
 
-/// People take the thieves' devices out, whose software goes on writing all the while. Returns
-/// whether an honest device is left: a thief who removes every other first has won until the
-/// recovery words can take the database back.
-fn remove_thieves(
-    world: &mut World,
-    relay: &mut RelayList,
-    joined: &mut Vec<usize>,
-    thieves: &mut Thieves,
-    random: &mut Random,
-) -> bool {
-    for _ in 0..60 {
-        relay.look(world);
-        let current = relay.current(world, joined);
-        let (theirs, honest): (Vec<usize>, Vec<usize>) =
-            current.into_iter().partition(|at| thieves.0.contains(at));
-        if honest.is_empty() {
-            return false;
-        }
-        if theirs.is_empty() {
-            return true;
-        }
-        for gone in theirs {
-            // Refused while another change of that device's is pending.
-            remove(world, pick(random, &honest), gone, random.below(2) == 0);
-        }
+/// The person brings back with the words what a thief cut off (7.8), keeping every device they
+/// have. Tried again while a change of the device's is on its way, or it is still joining.
+fn undo(world: &mut World, relay: &RelayList, joined: &[usize]) {
+    for _ in 0..200 {
         give_words(world);
-        for _ in 0..10 {
-            thieves.act(world, relay, joined, random);
-            world.pass(1);
+        for at in relay.current(world, joined) {
+            let keep: Vec<_> = list_of(world, at)
+                .into_iter()
+                .filter(|(_, current)| *current)
+                .map(|(print, _)| print)
+                .collect();
+            let clock = world.clock(at);
+            let identity = PrivateKeys::from_seeds(&world.identity);
+            if host!(world, at, |h, db| h
+                .reset(db, identity, &keep, false, clock))
+            .is_ok()
+            {
+                println!("{at} brings back what was cut off");
+                return;
+            }
+        }
+        world.pass(60);
+    }
+    panic!("no device can reset");
+}
+
+/// The person resets the list, long before a theft, and pairs devices after that: one of them may
+/// sign the snapshot that is the last one when the thief has removed them all. The relay deletes
+/// what it covers.
+fn reset_and_pair(world: &mut World, by: usize, joined: &mut Vec<usize>, random: &mut Random) {
+    world.regain_network(by);
+    world.pass(60);
+    println!("{by} resets before a theft: {}", reset(world, by, random));
+    world.pass(300);
+    for _ in 0..2 {
+        if let Some(new) = add(world, by, None) {
+            println!("{by} adds {new}");
+            joined.push(new);
+            world.write(new, 2);
+            world.pass(300);
         }
     }
-    panic!("a thief stays: {:?}", relay.current(world, joined));
+    delete_covered(world);
 }
 
 #[allow(clippy::too_many_lines, reason = "one step after another")]
@@ -519,6 +525,10 @@ fn random_devices(seed: u64) {
     let mut random = Random(seed);
     let mut opts = options();
     opts.snapshot_transactions = 1;
+    if seed / 4 % 2 == 1 {
+        // A few writes above a cut-off are more than a device sets aside.
+        opts.removed_work = (400, 1_000);
+    }
     let mut world = World::new(opts);
     // As on a real clock: it can go back.
     world.now = 1_700_000_000_000;
@@ -541,18 +551,28 @@ fn random_devices(seed: u64) {
         made_again.look(&mut world);
         check_snapshots(&mut world, &mut checked);
         thieves.act(&mut world, &relay, &mut joined, &mut random);
+        relay.names_nothing = thieves.named_nothing;
         relay.look(&world);
         let mut current = relay.current(&world, &joined);
         if stolen_at == Some(step) {
-            thieves.0.push(pick(&mut random, &current));
+            if seed / 8 % 2 == 1 {
+                let by = pick(&mut random, &current);
+                reset_and_pair(&mut world, by, &mut joined, &mut random);
+                relay.look(&world);
+                current = relay.current(&world, &joined);
+            }
+            thieves.devices.push(pick(&mut random, &current));
         }
-        current.retain(|at| !thieves.0.contains(at));
+        current.retain(|at| !thieves.devices.contains(at));
         if current.is_empty() {
             break;
         }
         // Its owner, or another person, misses the stolen device.
-        if !thieves.0.is_empty() && random.below(5) == 0 {
-            let (by, gone) = (pick(&mut random, &current), pick(&mut random, &thieves.0));
+        if !thieves.devices.is_empty() && random.below(5) == 0 {
+            let (by, gone) = (
+                pick(&mut random, &current),
+                pick(&mut random, &thieves.devices),
+            );
             let taken = remove(&mut world, by, gone, random.below(2) == 0);
             println!("{by} removes the thief's {gone}: {taken}");
         }
@@ -602,6 +622,13 @@ fn random_devices(seed: u64) {
                     .then(|| (random.below(30) as u32 + 1, random.below(2) == 0));
                 joined.extend(add(&mut world, at, crash));
             }
+            // The words bring one more device in, though others are current.
+            22 if joined.len() < 12 && current.len() < 5 => {
+                let crash = (random.below(2) == 0).then(|| random.below(30) as u32 + 1);
+                let new = recover(&mut world, crash);
+                println!("recovers: {new:?}");
+                joined.extend(new);
+            }
             16 => println!("{at} resets: {}", reset(&mut world, at, &mut random)),
             17 | 18 => delete_covered(&world),
             26 if current.len() > 2 => {
@@ -645,7 +672,16 @@ fn random_devices(seed: u64) {
         &mut random,
     ) {
         println!("the thief has won");
-        return;
+        take_back(
+            &mut world,
+            &mut relay,
+            &mut joined,
+            &mut thieves,
+            &mut random,
+        );
+    }
+    if thieves.named_nothing {
+        undo(&mut world, &relay, &joined);
     }
     made_again.look(&mut world);
     world.pass(1_200);

@@ -72,6 +72,12 @@ pub struct SyncState {
     /// What is set aside of each removed device id's work above its cut-off, from
     /// [`Action::RemovedWork`](super::Action::RemovedWork).
     pub removed_work: BTreeMap<DeviceId, RemovedWork>,
+    /// Whether this device recovers the database with the recovery words
+    /// ([`Connection::find_database`](super::Connection::find_database)) and
+    /// [`Action::JoinTarget`](super::Action::JoinTarget) has not come: `true` from
+    /// [`RecoveryUpdate::Joining`](super::RecoveryUpdate::Joining), with an empty
+    /// [`SyncState::target`].
+    pub recovering: bool,
 }
 
 /// How much of a removed device id's work is set aside above its cut-off
@@ -103,6 +109,7 @@ mod key {
     pub(super) const STARTED_BROKEN: u64 = 15;
     pub(super) const SNAPSHOT_TRIED: u64 = 16;
     pub(super) const REMOVED_WORK: u64 = 17;
+    pub(super) const RECOVERING: u64 = 18;
 }
 
 impl SyncState {
@@ -193,6 +200,7 @@ impl SyncState {
             key::REMOVED_WORK,
             (!self.removed_work.is_empty()).then(|| Item::Map(removed_work.collect())),
         );
+        put(key::RECOVERING, self.recovering.then_some(Item::Bool(true)));
         Item::Map(
             parts
                 .into_iter()
@@ -283,6 +291,7 @@ impl SyncState {
                         state.removed_work.insert(fixed(id)?, work);
                     }
                 }
+                key::RECOVERING => state.recovering = only_true(item)?,
                 _ => return Err(Error::Malformed),
             }
         }

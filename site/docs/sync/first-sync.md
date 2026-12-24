@@ -55,7 +55,7 @@ Two options are new here:
 ```ts file=../examples/sync-notes/src/first-sync.ts region=create
 ```
 
-`create` puts the laptop's database on the relay, encrypted. It gives back the **recovery words**, 24 words for the person to write down. [Devices](devices.md#recovery-words) explains what they can do, and what they cannot do yet.
+`create` puts the laptop's database on the relay, encrypted. It gives back the **recovery words**, 24 words for the person to write down. [Devices](devices.md#recovery-words) explains what they do.
 
 ## 4. Pair the phone
 

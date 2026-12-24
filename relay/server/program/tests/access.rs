@@ -126,7 +126,7 @@ fn the_hook_sees_the_app_token_of_each_connection() {
         let (created, keys) = common::new_database([1; 16]);
         assert_eq!(request(&mut socket, 1, created), answer, "{token}");
         if token == "owner" {
-            let body = login(&keys, &origin(port), &nonce, [1; 16], &OsRandom).unwrap();
+            let body = login(&keys, &origin(port), &nonce, &[[1; 16]], &OsRandom).unwrap();
             let Body::LoginResult { token, .. } = request(&mut socket, 2, body) else {
                 panic!("a login")
             };

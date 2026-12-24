@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 use cairndb::encryption::{Key, KeyStore};
 use cairndb::sync::{
     Blob, BlobAnswer, BlobRequest, ChangeKind, ChangeWait, CodeInput, CodeKind, HostUpdate,
-    NewSync, Notice, PairingCode, PairingId, PairingUpdate, State, SyncHost, SyncMeta, SyncOptions,
-    Transport,
+    NewSync, Notice, PairingCode, PairingId, PairingUpdate, PendingChange, State, SyncHost,
+    SyncMeta, SyncOptions, Transport,
 };
 use cairndb::{
     Database, Durability, ErrorKind, Location, OpenOptions, Platform, Schema, SystemPlatform, Value,
@@ -52,8 +52,10 @@ macro_rules! host {
     }};
 }
 
+mod after_theft;
 mod attachment_options;
 mod attachments;
+mod beyond_limits;
 mod compression;
 mod copies;
 mod crash;
@@ -65,6 +67,9 @@ mod flows;
 mod memory;
 mod random_devices;
 mod random_downloads;
+mod random_recoveries;
+mod random_thieves;
+mod recovery;
 mod removals;
 mod removed_fields;
 mod removed_work;

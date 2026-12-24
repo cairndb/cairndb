@@ -1,6 +1,6 @@
 {
   "id": "syncstate-001",
-  "description": "The sync state a device keeps as the syncState row of cairn_meta: a database created here and not yet stored by the relay (every part at its default), a joining database whose partner held no batch, a state with every part set, a leave and a reset not made yet, each with its deterministic CBOR.",
+  "description": "The sync state a device keeps as the syncState row of cairn_meta: a database created here and not yet stored by the relay (every part at its default), a joining database whose partner held no batch, one that is recovered with the words, a state with every part set, a leave and a reset not made yet, each with its deterministic CBOR.",
   "spec": [
     "storage.md#151-tables-for-sync-and-encryption-phase-2"
   ],
@@ -20,6 +20,15 @@
         "addedBefore": 1800000600000
       },
       "cbor": "a401f503a0045820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa051b000001a3186577c0"
+    },
+    {
+      "name": "recovering with the words, before the relay says what to load",
+      "state": {
+        "created": true,
+        "target": {},
+        "recovering": true
+      },
+      "cbor": "a301f503a012f5"
     },
     {
       "name": "every part set",
@@ -100,9 +109,10 @@
             7,
             16777316
           ]
-        }
+        },
+        "recovering": true
       },
-      "cbor": "b101f5024561646d697403a2500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a03500b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00045820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa051b000001a3186577c006815820abababababababababababababababababababababababababababababababab078144010203040881420506098801f4a25820ebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebf45820ececececececececececececececececececececececececececececececececf58080a150edededededededededededededededed0704a150edededededededededededededededed1975300a020b81825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc070c84815820dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd815820eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeef40f0d82505e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a18280ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a820218280ff510f511a1500c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c82071a01000064"
+      "cbor": "b201f5024561646d697403a2500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a03500b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00045820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa051b000001a3186577c006815820abababababababababababababababababababababababababababababababab078144010203040881420506098801f4a25820ebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebebf45820ececececececececececececececececececececececececececececececececf58080a150edededededededededededededededed0704a150edededededededededededededededed1975300a020b81825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc070c84815820dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd815820eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeef40f0d82505e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a18280ea1500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a820218280ff510f511a1500c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c82071a0100006412f5"
     },
     {
       "name": "a leave without another device's report",

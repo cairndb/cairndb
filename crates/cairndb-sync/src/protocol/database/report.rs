@@ -776,8 +776,9 @@ impl DatabaseSync {
 
     /// The epochs of what no key held opens: batches kept waiting, and a snapshot wanted.
     pub(super) fn epochs_waited_for(&self) -> BTreeSet<u32> {
-        let batches = self.waiting.iter().filter_map(|batch| batch.key_of);
-        batches.chain(self.snapshots.no_key).collect()
+        self.keyless_batches()
+            .chain(self.snapshots.no_key)
+            .collect()
     }
 
     /// The epoch entries that are not void whose key this device lacks.
@@ -927,6 +928,8 @@ impl DatabaseSync {
             report: object.to_vec(),
         });
         self.check_report(content);
+        let held = content.held.iter().map(|(id, (number, _))| (*id, *number));
+        self.compare_with_relay(device, held);
         self.note_removals(device, &content.heads, content.time);
         self.reports.latest.insert(device, content.clone());
         // Stability may have moved: snapshots and compaction are looked at again.

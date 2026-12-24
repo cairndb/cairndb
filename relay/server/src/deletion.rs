@@ -115,13 +115,18 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         let deleted = self.store.deleted(sync_id).map_err(internal)?;
         let mut kept = Vec::new();
         let mut gone = Vec::new();
-        for snapshot in self.store.snapshots(sync_id).map_err(internal)? {
+        let snapshots = self.store.snapshots(sync_id).map_err(internal)?;
+        // With none current, the last one stays: see `snapshot_to_start_from`.
+        let last = snapshots.len().saturating_sub(1);
+        for (at, snapshot) in snapshots.into_iter().enumerate() {
             let due = snapshot
                 .replaced
                 .unwrap_or(snapshot.made)
                 .saturating_add(grace);
             if snapshot.replaced.is_some() {
-                if due <= now {
+                if at == last {
+                    kept.push(snapshot.header);
+                } else if due <= now {
                     gone.push(snapshot.header);
                 } else {
                     sooner(&mut next, due);

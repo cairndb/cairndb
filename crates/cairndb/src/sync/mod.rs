@@ -42,8 +42,8 @@ pub use cairndb_sync::device_list::{Fingerprint, SyncId};
 pub use cairndb_sync::protocol::AttachmentRef;
 pub use cairndb_sync::protocol::{
     AttachmentDownload, AttachmentStore, ChangeKind, ChangeWait, CodeInput, CodeKind, ErrorCode,
-    Notice, PairingCode, PairingError, PairingId, PairingUpdate, PendingAttachments, PendingChange,
-    SessionToken, State, Status, SyncOptions,
+    FoundDatabase, Notice, PairingCode, PairingError, PairingId, PairingUpdate, PendingAttachments,
+    PendingChange, RecoveryError, RecoveryUpdate, SessionToken, State, Status, SyncOptions,
 };
 pub use host::{HostUpdate, NewSync, SyncHost};
 pub use keys::forget_device_keys;

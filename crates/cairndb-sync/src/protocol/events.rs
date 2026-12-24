@@ -11,6 +11,7 @@ use crate::batch::{Link, OwnChain};
 use crate::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::pairing::{PairingError, PairingId, PairingUpdate};
+use crate::protocol::recovery::RecoveryUpdate;
 use crate::protocol::state::RemovedWork;
 use crate::snapshot::{ContentForm, SnapshotId};
 
@@ -594,14 +595,27 @@ pub enum Action {
         /// is dropped while one does.
         quarantined: bool,
     },
-    /// A reset waits but the identity's keys are gone, because the caller restarted the machine
-    /// before the relay took it (7.8): give them again with
+    /// A reset or a recovery waits but the identity's keys are gone, because the caller restarted
+    /// the machine before the relay took it (7.3, 7.8): give them again with
     /// [`Connection::send_reset`](super::Connection::send_reset), from the recovery words. Until
-    /// then nothing is sealed, and once the reset is signed the database does not log in.
+    /// then nothing is sealed; a recovering database does not log in, nor one whose reset is
+    /// signed.
     IdentityNeeded {
         /// The database.
         sync_id: SyncId,
     },
+    /// What a recovering device is to load (7.3): keep it as
+    /// [`SyncState::target`](super::SyncState::target), and clear
+    /// [`SyncState::recovering`](super::SyncState::recovering).
+    JoinTarget {
+        /// The database.
+        sync_id: SyncId,
+        /// The relay's batch heads.
+        target: BTreeMap<DeviceId, u64>,
+    },
+    /// Something about a recovery for the app to show or decide (7.3), from
+    /// [`Connection::find_database`](super::Connection::find_database).
+    Recovery(RecoveryUpdate),
     /// A database that joined after a pairing was not added in time (`spec/sync.md` section
     /// 9): the error `pairingFailed`, reason `notAdded`. The connection no longer syncs it;
     /// the app drops its keys and the joining database (what it stored for it), and may pair

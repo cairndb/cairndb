@@ -377,10 +377,15 @@ pub(crate) fn a_relay_with_a_snapshot_of(
 
 /// Whether device `at` started from a snapshot.
 pub(crate) fn started_from_a_snapshot(world: &mut World, at: usize) -> bool {
+    started_from(world, at).is_some()
+}
+
+/// The id of the snapshot device `at` started from, if it did.
+pub(crate) fn started_from(world: &mut World, at: usize) -> Option<[u8; 16]> {
     let kept = world.devices[at].db().read_sync().unwrap();
     let state = kept.meta(SyncMeta::State).unwrap();
     let state = cairndb_sync::protocol::SyncState::decode(state).unwrap();
-    state.started_from.is_some()
+    state.started_from.map(|(id, _)| id)
 }
 
 /// A relay that gives other bytes for the snapshot is asked for it after `retryLater`, then
@@ -482,7 +487,7 @@ fn a_join_cut_off_by_a_restart_goes_on_with_the_batches() {
 }
 
 /// The batches the relay's current snapshot covers are deleted.
-fn delete_covered(world: &World, at: usize) {
+pub(crate) fn delete_covered(world: &World, at: usize) {
     let sync_id = world.devices[at].host.as_ref().unwrap().sync_id().unwrap();
     let header = world.relay.store().inner.snapshot(&sync_id).unwrap();
     let header = SnapshotHeader::decode(&header.expect("a snapshot is current")).unwrap();

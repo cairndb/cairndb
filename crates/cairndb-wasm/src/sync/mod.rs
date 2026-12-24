@@ -11,7 +11,7 @@
 //! write-number record ([`key_store::RecordKeyStore`]), never in the database file: in Node, in the
 //! per-user folder of the records; in a browser, sealed with a key the driver derives from a
 //! non-extractable `WebCrypto` key (`keyWrap`). The recovery words are the one secret handed to
-//! JavaScript, as data for the app to show (`create`), and taken back for a reset.
+//! JavaScript, as data for the app to show (`create`), and taken back for a recovery or a reset.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -37,10 +37,10 @@ mod transport;
 use key_store::key_store;
 use options::options;
 use status::{status_json, to_js, update_json};
-use transport::{JsTransport, blob_answer, fingerprint};
+use transport::{JsTransport, blob_answer, fingerprint, hex_bytes};
 
-/// One database's sync, as the class `Sync`. Made empty; `create`, `forPairing` or `resume`
-/// starts its host.
+/// One database's sync, as the class `Sync`. Made empty; `create`, `forPairing`, `recover` or
+/// `resume` starts its host.
 #[wasm_bindgen(js_name = Sync)]
 pub struct WasmSync {
     host: Option<SyncHost>,
@@ -201,6 +201,35 @@ impl WasmSync {
         Ok(())
     }
 
+    /// A host that recovers a database with the recovery `words` when no other device is at hand;
+    /// `db` must be empty. `wanted` is the sync id of the database to recover, 32 hex digits, when
+    /// the words made several. `config` as `forPairing`'s. Nothing is sent before `start`.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn recover(
+        &mut self,
+        db: &mut WasmDatabase,
+        config: &JsValue,
+        words: &str,
+        wanted: Option<String>,
+    ) -> JsResult<()> {
+        let identity = identity(words).map_err(|e| js(&e))?;
+        let wanted = wanted
+            .map(|id| hex_bytes(&id, "a database's sync id"))
+            .transpose()
+            .map_err(|e| js(&e))?;
+        let origin = string_field(config, "origin")?;
+        let new = new_sync(
+            self.store(db, config)?,
+            self.failed.clone(),
+            config,
+            &origin,
+        )?;
+        let host = SyncHost::for_recovery(db.db_mut().map_err(|e| js(&e))?, new, identity, wanted)
+            .map_err(|e| js(&e))?;
+        self.host = Some(host);
+        Ok(())
+    }
+
     /// The host of a database that synced before, from what it kept; `false` (and no host)
     /// when the database has never synced. The relay's origin is the one kept, so
     /// `config.origin` is not read.
@@ -280,8 +309,8 @@ impl WasmSync {
         self.host.as_ref()?.wakes_at().map(|t| t as f64)
     }
 
-    /// The updates for the app since the last call: pairings, a join that failed, and the
-    /// identity's keys needed for a reset.
+    /// The updates for the app since the last call: pairings, a recovery, a join that failed,
+    /// and the identity's keys needed for a reset or a recovery.
     #[wasm_bindgen(js_name = takeUpdates)]
     pub fn take_updates(&mut self) -> JsResult<Array> {
         let Some(host) = self.host.as_mut() else {
@@ -492,7 +521,8 @@ impl WasmSync {
         })
     }
 
-    /// The recovery words again, for a reset that waits for them after a restart (`words`).
+    /// The recovery words again, for a reset (`words`) or a recovery (`needsWords`) that waits
+    /// for them after a restart.
     #[wasm_bindgen(js_name = sendReset)]
     pub fn send_reset(&mut self, db: &mut WasmDatabase, words: &str, now: f64) -> JsResult<()> {
         let identity = identity(words).map_err(|e| js(&e))?;
@@ -540,7 +570,7 @@ impl WasmSync {
 }
 
 fn not_syncing() -> Error {
-    invalid("the database does not sync: call create, forPairing or resume first")
+    invalid("the database does not sync: call create, forPairing, recover or resume first")
 }
 
 fn no_random() -> Error {

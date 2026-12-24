@@ -27,6 +27,7 @@ export interface WasmSync {
   setFormerKeyWrap(wrap: object): void;
   create(db: unknown, config: object): string;
   forPairing(db: unknown, config: object): void;
+  recover(db: unknown, config: object, words: string, wanted: string | undefined): void;
   resume(db: unknown, config: object): boolean;
   dropHost(): void;
   syncId(): string | undefined;
@@ -172,8 +173,7 @@ export class SyncDriver {
     }
     this.#stopped = true;
     this.#aborts.abort();
-    if (this.#timer !== undefined) clearTimeout(this.#timer);
-    this.#timer = undefined;
+    this.#clearTimer();
     this.#dropSocket();
     this.#sync.free();
   }
@@ -231,6 +231,18 @@ export class SyncDriver {
         this.#step(() => this.#sync.forPairing(db(), this.#config()));
         this.#after();
         return undefined;
+      case "recover": {
+        const words = args[0] as string;
+        // A recovery that a restart cut off goes on with the words.
+        if (this.#needsWords()) return this.#call((d) => this.#sync.sendReset(d, words, now));
+        this.#step(() =>
+          this.#sync.recover(db(), this.#config(), words, args[1] as string | undefined),
+        );
+        // The host of a pairing or a recovery that led to nothing is gone, with its socket.
+        this.#dropSocket();
+        this.#generation++;
+        return this.#call((d) => this.#sync.start(d, now));
+      }
       case "status":
         return this.#sync.running ? this.#sync.status() : undefined;
       case "fingerprint":
@@ -300,7 +312,13 @@ export class SyncDriver {
     }
   }
 
-  /** What `create`, `forPairing` and `resume` take, the transport's functions included. */
+  /** Whether a recovery waits for the recovery words. */
+  #needsWords(): boolean {
+    if (!this.#sync.running) return false;
+    return (this.#sync.status() as { needsWords?: boolean } | undefined)?.needsWords === true;
+  }
+
+  /** What `create`, `forPairing`, `recover` and `resume` take, the transport's functions included. */
   #config(): object {
     return {
       origin: this.#wire.relay,
@@ -345,11 +363,16 @@ export class SyncDriver {
     }
   }
 
-  /** Drops a broken host and resumes it from the database file. */
-  #remake(): void {
+  /** Drops the host, its socket, and the answers still to come for it. */
+  #dropHost(): void {
     this.#dropSocket();
     this.#sync.dropHost();
     this.#generation++;
+  }
+
+  /** Drops a broken host and resumes it from the database file. */
+  #remake(): void {
+    this.#dropHost();
     try {
       const synced = this.#host.run(() => this.#sync.resume(this.#host.database(), this.#config()));
       if (synced && this.#wire.start !== false) {
@@ -363,11 +386,12 @@ export class SyncDriver {
   /** After each step: the host's updates and status to the sessions, and the next timer. */
   #after(): void {
     if (this.#stopped || !this.#sync.running) return;
+    let over = false;
     for (const update of this.#sync.takeUpdates()) {
-      const { type, ...data } = update;
+      const { type, ...data } = update as { type: string; kind?: string };
       const event =
-        type === "pairing"
-          ? { type: "pairing", ...data }
+        type === "pairing" || type === "recovery"
+          ? { type, ...data }
           : type === "identityNeeded"
             ? { type: "syncIdentityNeeded" }
             : type === "joinFailed"
@@ -376,6 +400,14 @@ export class SyncDriver {
                 ? { type, ...data }
                 : undefined;
       if (event) this.#host.broadcast(event as EngineEvent);
+      over ||= type === "recovery" && data.kind !== "joining";
+    }
+    // A recovery that found no database leaves nothing: the host goes too, or it would connect
+    // again for nothing.
+    if (over) {
+      this.#dropHost();
+      this.#clearTimer();
+      return;
     }
     const status = this.#sync.status();
     if (status !== undefined) {
@@ -388,9 +420,13 @@ export class SyncDriver {
     this.#schedule();
   }
 
-  #schedule(): void {
+  #clearTimer(): void {
     if (this.#timer !== undefined) clearTimeout(this.#timer);
     this.#timer = undefined;
+  }
+
+  #schedule(): void {
+    this.#clearTimer();
     const at = this.#sync.wakesAt();
     if (at === undefined || this.#stopped) return;
     const wait = Math.min(Math.max(0, at - Date.now()), MAX_TIMER);

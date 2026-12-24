@@ -1,9 +1,9 @@
 {
-  "default wasm": { "gzip": 845200, "brotli": 668600 },
+  "default wasm": { "gzip": 846200, "brotli": 669500 },
   "default wasm glue": { "gzip": 8600, "brotli": 7500 },
-  "encryption wasm": { "gzip": 1463000, "brotli": 1106500 },
-  "encryption wasm glue": { "gzip": 10600, "brotli": 9300 },
-  "cairndb": { "gzip": 52900, "brotli": 44300 },
-  "cairndb with encryption, sync and attachments": { "gzip": 56000, "brotli": 46900 },
-  "worker": { "gzip": 34100, "brotli": 29500 }
+  "encryption wasm": { "gzip": 1512300, "brotli": 1139000 },
+  "encryption wasm glue": { "gzip": 10700, "brotli": 9400 },
+  "cairndb": { "gzip": 55400, "brotli": 46400 },
+  "cairndb with encryption, sync and attachments": { "gzip": 58600, "brotli": 49000 },
+  "worker": { "gzip": 35700, "brotli": 30800 }
 }

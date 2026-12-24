@@ -129,6 +129,22 @@ impl Database {
         })
     }
 
+    /// The cut-offs that a reset set, which the identity vouches for: a thief's removal can name
+    /// any number.
+    pub(crate) fn named_by_resets(&self) -> BTreeMap<DeviceId, u64> {
+        let state = self.list.state();
+        let mut named = BTreeMap::new();
+        for entry in self.list.entries() {
+            if let Kind::Reset { cutoffs, .. } = &entry.body().kind {
+                named.extend(cutoffs.iter().filter_map(|(id, last)| {
+                    let now = state.cutoffs().get(id)?;
+                    (now.number == last.number).then_some((*id, last.number))
+                }));
+            }
+        }
+        named
+    }
+
     /// Each cut-off by device id: its batch number, and when the relay stored the entry that
     /// last set or moved it.
     pub(crate) fn cutoffs(&self) -> &BTreeMap<DeviceId, (u64, u64)> {

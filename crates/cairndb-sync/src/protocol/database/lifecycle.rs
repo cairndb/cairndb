@@ -15,16 +15,12 @@ use super::{AddAnswer, DatabaseSync, PairedAdd, Session};
 use crate::SendError;
 use crate::batch::Gatherer;
 use crate::device_list::{
-    Body, Cutoff, DeviceId, Entry, EpochStart, Fingerprint, Hash, KeyBytes, Kind, LastBatch,
-    device_id,
+    Body, DeviceId, Entry, EpochStart, Fingerprint, Hash, KeyBytes, Kind, LastBatch, device_id,
 };
 use crate::error::Error;
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::{Action, NewKeysReason, SealingHeld};
 use crate::protocol::status::Notice;
-
-/// The cut-off the list already holds for a device id, if any.
-type ExistingCutoff<'a> = dyn Fn(&DeviceId) -> Option<Cutoff> + 'a;
 
 /// The most parents an entry names (6.1).
 pub(super) const MAX_PARENTS: usize = 256;
@@ -248,20 +244,22 @@ impl DatabaseSync {
         }
     }
 
-    /// The identity's keys again, for a reset that waits for them after a restart (7.8).
+    /// The identity's keys again, for a reset or a recovery that waits for them after a restart
+    /// (7.3, 7.8).
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidValue`] when no reset waits for them or `identity` is not the list's
+    /// [`Error::InvalidValue`] when neither waits for them or `identity` is not the list's
     /// identity.
     pub(crate) fn give_identity(&mut self, identity: PrivateKeys) -> Result<(), Error> {
-        if identity.public_keys().fingerprint() != self.list.identity() {
+        self.check_identity(&identity)?;
+        if self.is_recovery_without_words() {
+            self.go_on_recovering(identity);
+        } else if self.is_words_needed() {
+            self.take_words(identity);
+        } else {
             return Err(Error::InvalidValue);
         }
-        if !self.is_words_needed() {
-            return Err(Error::InvalidValue);
-        }
-        self.take_words(identity);
         Ok(())
     }
 
@@ -307,9 +305,11 @@ impl DatabaseSync {
             return Err(SendError::Refused(Error::InvalidValue));
         }
         let mut cutoffs = BTreeMap::new();
+        let points = self.points_that_count(&kept);
         for device in known.keys().filter(|d| !kept.contains(d)) {
-            let existing = |id: &DeviceId| self.reset_cutoff(device, id);
-            cutoffs.extend(self.cutoffs_of(device, Some(&existing)));
+            for id in self.known_ids(device) {
+                cutoffs.insert(id, self.reset_cutoff(device, &id, &points));
+            }
         }
         let epoch = state.highest_epoch() + 1;
         let kind = |start| Kind::Reset {
@@ -329,7 +329,7 @@ impl DatabaseSync {
 
     /// Takes the keys this device lacks from the identity's grants, which every epoch entry
     /// carries (6.5): a key only removed devices held reaches the others in no other way.
-    fn open_identity_grants<R: RandomSource + ?Sized>(
+    pub(super) fn open_identity_grants<R: RandomSource + ?Sized>(
         &mut self,
         identity: &PrivateKeys,
         random: &R,
@@ -974,7 +974,8 @@ impl DatabaseSync {
     /// stops.
     pub(super) fn outbox_answered(&mut self) {
         // A reset the relay refused is made again in the same session.
-        if !self.outbox_entries.is_empty() || self.is_reset_pending() {
+        // So is an entry that adds this device.
+        if !self.outbox_entries.is_empty() || self.is_identity_entry_due() {
             return;
         }
         if self.lifecycle.identity.take().is_some() {
@@ -1090,6 +1091,8 @@ impl DatabaseSync {
             || self.lifecycle.rotation_outdated
             || !state.is_current(&self.fingerprint)
             || !self.lifecycle.is_settled()
+            // The relay does not know this device yet.
+            || self.is_recovering()
             || state.heads().len() > MAX_PARENTS
         {
             return Ok(());
@@ -1201,63 +1204,6 @@ impl DatabaseSync {
             .map_err(SendError::Random)
     }
 
-    /// The cut-off of `id`, an id of `device`, that a reset names (7.8 step 3),
-    /// or `None` to name what this device holds. A cut-off above 0 is kept: trusted removal
-    /// points name it, and none names less. A `[0, null]` may come from a removal that names
-    /// 0, or from removals that are not trusted naming the lowest number. So the reset reads
-    /// the trusted removal points that name `id`, and names the lowest number they name
-    /// (several hashes there: disputed). If none does, a device none of whose adds stands, and
-    /// that no reset keeps, keeps `[0, null]`, since nothing it wrote was ever taken in, and
-    /// another names what this device holds.
-    fn reset_cutoff(&self, device: &Fingerprint, id: &DeviceId) -> Option<Cutoff> {
-        let state = self.list.state();
-        let cutoff = state.cutoffs().get(id)?;
-        if cutoff.number > 0 {
-            return Some(cutoff.clone());
-        }
-        let mut trusted: Vec<LastBatch> = Vec::new();
-        let mut never_stood = true;
-        for entry in self.list.entries() {
-            let hash = entry.hash();
-            let named = match &entry.body().kind {
-                Kind::RemoveDevice { cutoffs, .. } => cutoffs.get(id),
-                Kind::Reset { keep, cutoffs, .. } => {
-                    // A reset that keeps the device founds it as an add does (6.4 step 4).
-                    if keep.contains(device) {
-                        never_stood = false;
-                    }
-                    cutoffs.get(id)
-                }
-                Kind::Create { device_keys, .. } | Kind::AddDevice { device_keys } => {
-                    if device_keys.fingerprint() == *device && !state.void().contains(&hash) {
-                        never_stood = false;
-                    }
-                    None
-                }
-                Kind::Rotate(_) => None,
-            };
-            let Some(named) = named else {
-                continue;
-            };
-            let sets_aside = [state.void(), state.superseded(), state.untrusted()];
-            if !sets_aside.iter().any(|set| set.contains(&hash)) {
-                trusted.push(*named);
-            }
-        }
-        let Some(lowest) = trusted.iter().map(|batch| batch.number).min() else {
-            return never_stood.then(|| cutoff.clone());
-        };
-        let hashes: BTreeSet<Hash> = trusted
-            .iter()
-            .filter(|batch| batch.number == lowest)
-            .filter_map(|batch| batch.hash)
-            .collect();
-        Some(Cutoff {
-            number: if hashes.is_empty() { 0 } else { lowest },
-            hashes: hashes.into_iter().collect(),
-        })
-    }
-
     /// The device ids of `device` in the list.
     pub(super) fn known_ids(&self, device: &Fingerprint) -> Vec<DeviceId> {
         self.list
@@ -1268,28 +1214,12 @@ impl DatabaseSync {
             .unwrap_or_default()
     }
 
-    /// The cut-offs of every id of `device`: the last batch held of each, contiguous from the
-    /// first; with `existing`, an id's cut-off already in the list is kept, or lowered to what
-    /// is held when it is disputed.
-    pub(super) fn cutoffs_of(
-        &self,
-        device: &Fingerprint,
-        existing: Option<&ExistingCutoff<'_>>,
-    ) -> BTreeMap<DeviceId, LastBatch> {
+    /// The cut-offs of every id of `device` that a removal names: the last batch held of each,
+    /// contiguous from the first.
+    pub(super) fn cutoffs_of(&self, device: &Fingerprint) -> BTreeMap<DeviceId, LastBatch> {
         self.known_ids(device)
             .into_iter()
-            .map(|id| {
-                let cutoff = existing.and_then(|existing| existing(&id));
-                let last = match cutoff {
-                    Some(cutoff) if !cutoff.is_disputed() => LastBatch {
-                        number: cutoff.number,
-                        hash: cutoff.hashes.first().copied(),
-                    },
-                    Some(cutoff) => self.last_held(id, cutoff.number.saturating_sub(1)),
-                    None => self.last_held(id, u64::MAX),
-                };
-                (id, last)
-            })
+            .map(|id| (id, self.last_held(id, u64::MAX)))
             .collect()
     }
 

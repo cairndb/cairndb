@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use cairndb_crypto::{PrivateKeys, RandomSource};
 
 use super::lifecycle::MAX_PARENTS;
+use super::reset_cutoffs::Proven;
 use super::{AddAnswer, DatabaseSync, Session};
 use crate::SendError;
 use crate::device_list::{DeviceId, Entry, Fingerprint, Hash, Kind};
@@ -33,6 +34,10 @@ const FIRST_PAUSE: u64 = 250;
 const LONGEST_PAUSE: u64 = 8_000;
 /// How long the change waits after a refusal that only new batches, or time, can cure.
 const LONG_PAUSE: u64 = 30_000;
+/// How long a reset that cannot prove everything waits before it asks the relay again, doubled each
+/// time up to [`LONGEST_ASK`].
+const FIRST_ASK: u64 = 60_000;
+const LONGEST_ASK: u64 = 60 * 60 * 1000;
 /// An entry the relay takes within this time is waited for.
 const SHORT_WAIT: u64 = 60_000;
 
@@ -54,6 +59,21 @@ pub(super) struct Change {
     too_low: bool,
     /// The identity's keys for a reset, until the database logs in with them.
     identity: Option<PrivateKeys>,
+    /// The identity's grants were not looked at since the relay's last heads.
+    grants_due: bool,
+    /// What a reset proved beyond what is set aside, of each device id. In memory only: after a
+    /// restart it is fetched and proven again.
+    pub(super) proven: BTreeMap<DeviceId, Proven>,
+    /// What the change signed leaves out of what the relay held ([`DatabaseSync::left_out`]).
+    leaves_out: BTreeMap<Fingerprint, u64>,
+    /// The removals the reset signed undoes ([`DatabaseSync::undone_by_reset`]).
+    undoes: Vec<(Fingerprint, Fingerprint)>,
+    /// The highest batch of each id with a cut-off that the relay was seen to hold, in this run.
+    pub(super) seen: BTreeMap<DeviceId, u64>,
+    /// When the relay is asked again for what is not proven, and the wait before that; 0 while
+    /// nothing waits so.
+    ask_at: u64,
+    ask_wait: u64,
 }
 
 /// One fixed target: a device that writes without pause does not move it.
@@ -72,6 +92,13 @@ impl Change {
     /// Whether a change is asked for that the relay has not stored.
     pub(super) fn is_asked(&self) -> bool {
         self.asked.is_some()
+    }
+
+    /// The change asked for, and the relay's batch heads when it was, if they came.
+    pub(super) fn asked_and_goal(&self) -> Option<(&AskedChange, &BTreeMap<DeviceId, u64>)> {
+        self.asked
+            .as_ref()
+            .zip(self.goal.as_ref().map(|g| &g.batches))
     }
 
     /// The connection closed: the time until the next one does not count as waiting, and what is
@@ -187,8 +214,8 @@ impl DatabaseSync {
         keep.dedup();
         keep.retain(|device| *device != self.fingerprint);
         let known = known.keys().copied().collect();
-        let mut removes = match self.change.asked.take() {
-            Some(before) => before.removes,
+        let mut removes = match &self.change.asked {
+            Some(before) => before.removes.clone(),
             None => BTreeMap::new(),
         };
         removes.retain(|device, _| keep.binary_search(device).is_err());
@@ -239,6 +266,7 @@ impl DatabaseSync {
         });
         // Asked again, the target stays: it came after the first request.
         let mut goal = None;
+        let mut proven = BTreeMap::new();
         let mut waited = BTreeMap::new();
         if let Some(before) = before {
             change.anyway |= before.anyway;
@@ -246,6 +274,7 @@ impl DatabaseSync {
             change.target = before.target;
             change.arrived = before.arrived;
             goal = self.change.goal.take();
+            proven = std::mem::take(&mut self.change.proven);
             waited = std::mem::take(&mut self.change.waited);
         }
         self.change = Change {
@@ -253,6 +282,8 @@ impl DatabaseSync {
             goal,
             waited_before: waited.clone(),
             waited,
+            proven,
+            seen: std::mem::take(&mut self.change.seen),
             ..Change::default()
         };
         self.keep_change(out);
@@ -271,7 +302,10 @@ impl DatabaseSync {
     }
 
     fn end_change(&mut self, out: &mut Vec<Action>) {
-        self.change = Change::default();
+        self.change = Change {
+            seen: std::mem::take(&mut self.change.seen),
+            ..Change::default()
+        };
         self.keep_change(out);
     }
 
@@ -376,6 +410,12 @@ impl DatabaseSync {
     /// The relay's heads, the first since the request or a restart: the target. Only what came of
     /// the first one after the request ends the waiting before it.
     pub(super) fn change_heads(&mut self, heads: &DatabaseHeads) {
+        self.change.grants_due = true;
+        for id in self.list.state().cutoffs().keys() {
+            let there = heads.batch_heads.get(id).copied().unwrap_or(0);
+            let seen = self.change.seen.entry(*id).or_default();
+            *seen = (*seen).max(there);
+        }
         if self.change.asked.is_some() && self.change.goal.is_none() {
             let ids = self.ids_that_go();
             let lacking = heads.batch_heads.iter();
@@ -419,12 +459,19 @@ impl DatabaseSync {
             self.change.not_before = 0;
         }
         self.measure_wait(now, out);
+        self.ask_again(now);
         if self.change.not_before > 0 || self.is_change_signed() {
+            return Ok(());
+        }
+        // The identity's session of a recovery only adds this device: a reset waits until it has
+        // loaded, or it would cut off all that the others wrote.
+        if self.is_recovering() {
             return Ok(());
         }
         if self.lifecycle.is_identity_session() {
             return self.make_pending_reset(random, out);
         }
+        self.take_keys_to_prove(random, out)?;
         if !self.is_time_to_sign() || !self.let_go_of_held_entries(now, out) {
             return Ok(());
         }
@@ -453,6 +500,24 @@ impl DatabaseSync {
                 Ok(())
             }
         }
+    }
+
+    /// What a reset has to prove can be sealed under a key that only devices gone since held. The
+    /// identity's grants have it: they are looked at once after each of the relay's heads.
+    fn take_keys_to_prove<R: RandomSource + ?Sized>(
+        &mut self,
+        random: &R,
+        out: &mut Vec<Action>,
+    ) -> Result<(), R::Error> {
+        if !std::mem::take(&mut self.change.grants_due) || self.unproven().is_empty() {
+            return Ok(());
+        }
+        let Some(identity) = self.change.identity.take() else {
+            return Ok(());
+        };
+        let opened = self.open_identity_grants(&identity, random, out);
+        self.change.identity = Some(identity);
+        opened
     }
 
     /// Asks to remove `devices` and signs at once (a test's shortcut).
@@ -495,7 +560,9 @@ impl DatabaseSync {
                 ChangeKind::Remove => !self.devices_ready_to_go().is_empty(),
                 ChangeKind::Leave if asked.anyway => self.is_goal_reached(),
                 ChangeKind::Leave => self.pending_up() == 0 && self.is_held_elsewhere(),
-                ChangeKind::Reset => asked.anyway || self.holds_enough(),
+                ChangeKind::Reset => {
+                    asked.anyway || self.holds_enough() && self.unproven().is_empty()
+                }
             }
     }
 
@@ -538,8 +605,8 @@ impl DatabaseSync {
 
     /// The ids the change still waits for. For a leave, this device's
     /// own while its writes are not all sent. Else those of the devices that go whose last
-    /// batches are not here, and the others whose batches were not asked for yet, which tells
-    /// whether the relay deleted any.
+    /// batches are not here, those whose cut-off a reset raises until all is proven, and the
+    /// others whose batches were not asked for yet, which tells whether the relay deleted any.
     fn waits_for_ids(&self) -> Vec<DeviceId> {
         let Some(goal) = &self.change.goal else {
             return Vec::new();
@@ -550,7 +617,11 @@ impl DatabaseSync {
         }
         let ids = self.ids_that_go();
         let cutoffs = self.list.state().cutoffs();
+        let unproven = self.unproven();
         let waits = goal.batches.iter().filter(|&(id, &there)| {
+            if unproven.contains_key(id) {
+                return true;
+            }
             let taken_in = self.taken_in(id, &ids);
             if ids.contains(id) {
                 return taken_in < there;
@@ -562,10 +633,12 @@ impl DatabaseSync {
     }
 
     /// The last batch of `id` this device took in: for one of `going`, the devices that go, the
-    /// one a removal would name.
+    /// one a removal would name; for one with a cut-off that a reset can raise, the last proven.
     fn taken_in(&self, id: &DeviceId, going: &[DeviceId]) -> u64 {
         if going.contains(id) {
             self.last_held(*id, u64::MAX).number
+        } else if self.asks_reset() && self.list.state().cutoffs().contains_key(id) {
+            self.last_proven(*id).number
         } else {
             self.processed.get(id).copied().unwrap_or(0)
         }
@@ -582,6 +655,39 @@ impl DatabaseSync {
         let arrived = asked.target.iter();
         let arrived = arrived.map(|(id, &there)| self.taken_in(id, &ids).min(there));
         arrived.fold(0, u64::saturating_add)
+    }
+
+    /// What the removal or the reset leaves out if it is signed now: how many of the batches the
+    /// relay held when it was asked for, and still holds, this device does not hold or cannot
+    /// prove, of each device that goes. Nothing brings them back afterwards but a later reset,
+    /// where the device that signed this one is not kept.
+    fn left_out(&self) -> BTreeMap<Fingerprint, u64> {
+        let mut left_out = BTreeMap::new();
+        let Some((asked, goal)) = self.change.asked_and_goal() else {
+            return left_out;
+        };
+        if asked.kind == ChangeKind::Leave {
+            return left_out;
+        }
+        let going = self.ids_that_go();
+        let unproven = self.not_proven_of_all_seen();
+        for (device, ids) in self.list.state().known_device_ids() {
+            let lacks = ids.iter().map(|id| {
+                let there = if going.contains(id) {
+                    let now = self.relay.as_ref().map(|relay| &relay.batch_heads);
+                    let now = now.map_or(u64::MAX, |now| now.get(id).copied().unwrap_or(0));
+                    goal.get(id).copied().unwrap_or(0).min(now)
+                } else {
+                    unproven.get(id).copied().unwrap_or(0)
+                };
+                there.saturating_sub(self.taken_in(id, &going))
+            });
+            let batches = lacks.fold(0, u64::saturating_add);
+            if batches > 0 {
+                left_out.insert(*device, batches);
+            }
+        }
+        left_out
     }
 
     /// The ids of the devices the change takes out of the list, but for this one.
@@ -642,6 +748,26 @@ impl DatabaseSync {
         }
     }
 
+    /// While a reset waits for what it cannot prove, the relay is asked again from time to time: it
+    /// may have it after all, and tells nothing by itself.
+    fn ask_again(&mut self, now: u64) {
+        let anyway = self.change.asked.as_ref().is_none_or(|asked| asked.anyway);
+        if anyway || !self.asks_reset() || !self.is_goal_reached() || self.unproven().is_empty() {
+            self.change.ask_at = 0;
+            self.change.ask_wait = 0;
+            return;
+        }
+        if self.change.ask_at == 0 {
+            self.change.ask_wait = FIRST_ASK;
+        } else if now >= self.change.ask_at {
+            self.change.ask_wait = self.change.ask_wait.saturating_mul(2).min(LONGEST_ASK);
+            self.ask_for_heads();
+        } else {
+            return;
+        }
+        self.change.ask_at = now.saturating_add(self.change.ask_wait);
+    }
+
     /// How much of the target is here.
     fn goal_here(&self) -> u64 {
         let Some(goal) = &self.change.goal else {
@@ -650,8 +776,9 @@ impl DatabaseSync {
         let ids = self.ids_that_go();
         let here = goal.batches.iter().map(|(id, &there)| {
             let fetched = self.fetched.get(id).copied().unwrap_or(0);
-            let held = if ids.contains(id) {
-                self.last_held(*id, there).number
+            let is_cut_off = || self.list.state().cutoffs().contains_key(id);
+            let held = if ids.contains(id) || self.asks_reset() && is_cut_off() {
+                self.taken_in(id, &ids).min(there)
             } else {
                 0
             };
@@ -738,12 +865,15 @@ impl DatabaseSync {
         random: &R,
         out: &mut Vec<Action>,
     ) -> Result<(), SendError<R::Error>> {
+        let mut left_out = self.left_out();
+        left_out.retain(|device, _| devices.contains(device));
+        self.change.leaves_out = left_out;
         for device in devices {
             let state = self.list.state();
             if !state.is_current(device) {
                 continue;
             }
-            let cutoffs = self.cutoffs_of(device, None);
+            let cutoffs = self.cutoffs_of(device);
             let recipients: Vec<Fingerprint> = state
                 .current()
                 .iter()
@@ -770,7 +900,7 @@ impl DatabaseSync {
     ) -> Result<(), SendError<R::Error>> {
         let kind = Kind::RemoveDevice {
             device: self.fingerprint,
-            cutoffs: self.cutoffs_of(&self.fingerprint, None),
+            cutoffs: self.cutoffs_of(&self.fingerprint),
             epoch: None,
         };
         let entry = self.sign_entry(kind, &self.device, random)?;
@@ -795,9 +925,16 @@ impl DatabaseSync {
             return Ok(());
         }
         let reset = |asked: &&AskedChange| asked.kind == ChangeKind::Reset;
-        let Some(AskedChange { keep, known, .. }) = self.change.asked.as_ref().filter(reset) else {
+        let Some(asked) = self.change.asked.as_ref().filter(reset) else {
             return Ok(());
         };
+        let AskedChange { keep, known, .. } = asked;
+        if !asked.anyway && self.is_current_device() && !self.unproven().is_empty() {
+            // A removal that came since cut more off. Only as itself can this device fetch it.
+            self.change.identity = self.lifecycle.take_identity();
+            self.relogin();
+            return Ok(());
+        }
         let state = self.list.state();
         if !self.is_current_device() {
             self.reset_not_made(ErrorCode::DeviceRemoved.name(), out);
@@ -823,6 +960,10 @@ impl DatabaseSync {
         let Some(identity) = self.lifecycle.take_identity() else {
             return Ok(());
         };
+        self.change.leaves_out = self.left_out();
+        let mut kept = keep.clone();
+        kept.push(self.fingerprint);
+        self.change.undoes = self.undone_by_reset(&kept);
         let made = self.make_reset(&identity, &keep, random, out);
         self.lifecycle.put_identity(identity);
         match made {
@@ -851,16 +992,27 @@ impl DatabaseSync {
         if !self.makes_change(entry) {
             return;
         }
+        let mut left_out = std::mem::take(&mut self.change.leaves_out);
+        let undoes = std::mem::take(&mut self.change.undoes);
         let Some(asked) = &mut self.change.asked else {
             return;
         };
         if let Kind::RemoveDevice { device, .. } = &entry.body().kind {
             asked.removes.remove(device);
+            let of_this = left_out.remove_entry(device);
+            self.change.leaves_out =
+                std::mem::replace(&mut left_out, of_this.into_iter().collect());
         }
         if asked.kind == ChangeKind::Remove && !asked.removes.is_empty() {
             self.keep_change(out);
         } else {
             self.end_change(out);
+        }
+        for (device, by) in undoes {
+            self.notice(Notice::RemovalUndone { device, by });
+        }
+        for (device, batches) in left_out {
+            self.notice(Notice::BatchesLeftOut { device, batches });
         }
     }
 
@@ -975,7 +1127,8 @@ impl DatabaseSync {
         let stalls = measured
             .zip(step)
             .map(|(at, left)| at.saturating_add(left.min(WAIT_STEP)));
-        again.into_iter().chain(stalls).min()
+        let asks = (self.change.ask_at > 0).then_some(self.change.ask_at);
+        again.into_iter().chain(stalls).chain(asks).min()
     }
 
     /// The change for the status.
@@ -994,6 +1147,8 @@ impl DatabaseSync {
                 ChangeWait::Loading
             } else if self.change.too_low || !anyway && !self.is_goal_reached() {
                 ChangeWait::Batches
+            } else if !anyway && !self.unproven().is_empty() {
+                ChangeWait::Unproven
             } else {
                 ChangeWait::Relay
             }
@@ -1011,6 +1166,7 @@ impl DatabaseSync {
             devices: devices.copied().collect(),
             keep: asked.keep.clone(),
             waits_for,
+            missing: self.left_out().into_iter().collect(),
         })
     }
 

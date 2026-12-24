@@ -10,7 +10,7 @@ use cairndb_sync::batch::OwnChain;
 use cairndb_sync::device_list::{DeviceId, Fingerprint, SyncId, device_id};
 use cairndb_sync::protocol::{
     Action, AttachmentStore, Connection, DatabaseSync, Event, Failed, NewDatabase, PairingError,
-    PairingId, PairingUpdate, SessionToken, State, Status, SyncOptions, SyncState,
+    PairingId, PairingUpdate, RecoveryUpdate, SessionToken, State, Status, SyncOptions, SyncState,
 };
 use zeroize::Zeroizing;
 
@@ -47,8 +47,13 @@ pub enum HostUpdate {
         /// What happened.
         update: PairingUpdate,
     },
-    /// A reset waits but the identity's keys are gone after a restart: give them with
-    /// [`SyncHost::send_reset`], from the recovery words.
+    /// About a recovery with the recovery words ([`SyncHost::for_recovery`]). After any update
+    /// but [`RecoveryUpdate::Joining`] nothing of it is left: the app drops the host, and may
+    /// start again.
+    Recovery(RecoveryUpdate),
+    /// A reset or a recovery waits but the identity's keys are gone after a restart: give them
+    /// with [`SyncHost::send_reset`], from the recovery words. For a recovery,
+    /// [`Status::needs_words`] is set.
     IdentityNeeded,
     /// The database joined after a pairing but was not added in time: it no longer syncs.
     JoinFailed(PairingError),
@@ -101,6 +106,8 @@ pub struct SyncHost {
     pub(super) next_blob: u64,
     /// The keys made for each pairing of this device as the new one.
     pub(super) pairing_keys: BTreeMap<PairingId, Fingerprint>,
+    /// The keys made for a recovery that has not found its database.
+    recovery_keys: Option<Fingerprint>,
     pub(super) updates: Vec<HostUpdate>,
     /// The smallest padded length of a snapshot's content (`paddingMinimum`).
     pub(super) padding_minimum: u64,
@@ -217,6 +224,34 @@ impl SyncHost {
         check_empty(db)?;
         let host = Self::new(new)?;
         keys::forget_pending(db, host.store.as_ref())?;
+        Ok(host)
+    }
+
+    /// A host that recovers a database with the recovery words, when no device is at hand to pair
+    /// with (`spec/sync.md` section 7.3): `identity` is the identity's keys, derived from the
+    /// words. The database must be empty. Once started, the host asks the relay which databases
+    /// the identity created; with one, or with `wanted` among them, this device adds itself and
+    /// loads it, and then syncs as any other. [`HostUpdate::Recovery`] tells what happened.
+    ///
+    /// `identity` is kept in memory only, until the relay has the entry that adds this device.
+    /// If the app ends before, [`HostUpdate::IdentityNeeded`] asks for the words again.
+    ///
+    /// # Errors
+    ///
+    /// As [`SyncHost::for_pairing`]; the key store's error.
+    pub fn for_recovery(
+        db: &mut Database,
+        new: NewSync<'_>,
+        identity: PrivateKeys,
+        wanted: Option<SyncId>,
+    ) -> Result<Self> {
+        let mut host = Self::for_pairing(db, new)?;
+        let device = keys::make_pending(db, host.store.as_ref())?;
+        host.recovery_keys = Some(device.public_keys().fingerprint());
+        // The machine is off: it has nothing to do yet.
+        host.machine
+            .find_database(identity, device, wanted, 0, &OsRandom)
+            .map_err(|e| invalid(e.name()))?;
         Ok(host)
     }
 
@@ -347,6 +382,7 @@ impl SyncHost {
             blobs: BTreeMap::new(),
             next_blob: 1,
             pairing_keys: BTreeMap::new(),
+            recovery_keys: None,
             updates: Vec::new(),
             padding_minimum: new.options.padding_minimum,
             options: new.options,
@@ -505,6 +541,7 @@ impl SyncHost {
             self.state.target = None;
             self.state.added_by = None;
             self.state.added_before = None;
+            self.state.recovering = false;
             self.state.snapshot_tried = false;
             record::keep_state(db, &self.state)?;
         }
@@ -555,19 +592,57 @@ impl SyncHost {
         let Some(fingerprint) = self.pairing_keys.remove(&pairing) else {
             return Ok(());
         };
-        check_empty(db)?;
         // Keys made for other pairings of this device are not needed: forgotten while the file
         // still names them as pending, so that none is left if the process dies.
         for (_, other) in std::mem::take(&mut self.pairing_keys) {
             keys::forget(self.store.as_ref(), &other)?;
         }
-        self.state = SyncState {
+        let state = SyncState {
             created: true,
             target: Some(target.clone()),
             added_by: *added_by,
             added_before: *added_before,
             ..SyncState::default()
         };
+        self.start_joining(db, sync_id, identity, fingerprint, state, now)
+    }
+
+    /// A recovery found its database, which starts keeping its sync state; or it is over, and the
+    /// keys made for it are forgotten.
+    pub(super) fn recovered(
+        &mut self,
+        db: &mut Database,
+        update: &RecoveryUpdate,
+        now: u64,
+    ) -> Result<()> {
+        let Some(fingerprint) = self.recovery_keys.take() else {
+            return Ok(());
+        };
+        let RecoveryUpdate::Joining { sync_id, identity } = update else {
+            return keys::forget_pending(db, self.store.as_ref());
+        };
+        let state = SyncState {
+            created: true,
+            target: Some(BTreeMap::new()),
+            recovering: true,
+            ..SyncState::default()
+        };
+        self.start_joining(db, sync_id, identity, fingerprint, state, now)
+    }
+
+    /// The database, still empty, takes the id its keys derive, and starts keeping its sync
+    /// state.
+    fn start_joining(
+        &mut self,
+        db: &mut Database,
+        sync_id: &SyncId,
+        identity: &Fingerprint,
+        fingerprint: Fingerprint,
+        state: SyncState,
+        now: u64,
+    ) -> Result<()> {
+        check_empty(db)?;
+        self.state = state;
         record::start(
             db,
             &record::Start {

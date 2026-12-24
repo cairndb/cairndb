@@ -40,7 +40,7 @@ import type {
   Shape,
   Shapes,
 } from "./schema.ts";
-import { DatabaseSync, type PairingEvent, type SyncStatus } from "./sync.ts";
+import { DatabaseSync, type PairingEvent, type RecoveryEvent, type SyncStatus } from "./sync.ts";
 import {
   runTransaction,
   type Transaction,
@@ -101,9 +101,15 @@ export interface DatabaseEvents {
   syncStatus: SyncStatus;
   /** A step of a pairing (`spec/sync.md` section 9). */
   pairing: PairingEvent;
+  /** A step of a recovery with the recovery words (`db.sync.recover`). */
+  recovery: RecoveryEvent;
   /** Sync downloaded the content of these attachments: it is on this device now. */
   attachmentDownloaded: { attachments: AttachmentName[] };
-  /** A reset waits and the recovery words are needed again: call `db.sync.sendReset`. */
+  /**
+   * The recovery words are needed again, after a restart: for a reset (`change.waitsFor` is
+   * `words`), call `db.sync.sendReset`; for a recovery (`needsWords` in the status), call
+   * `db.sync.recover`.
+   */
   syncIdentityNeeded: Record<string, never>;
   /** The database joined by pairing but was not added in time: it no longer syncs. */
   syncJoinFailed: { error: { code: "pairingFailed"; reason: string } };
