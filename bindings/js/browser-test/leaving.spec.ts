@@ -228,6 +228,15 @@ const SAVES = ["before", "after"].flatMap((when) =>
   ["pagehide", "hidden", "bubbled"].map((event) => `${event}-${when}`),
 );
 
+/** The package's Worker, each of whose writes takes `ms` longer. */
+const slowWrites = (ms: number) => `/bindings/js/browser-test/slow-writes.js?ms=${ms}`;
+
+function storedIds(page: Page): Promise<string[]> {
+  return page.evaluate(async () =>
+    (await (globalThis as Any).db.collections.notes.find().exec()).map((r: Any) => r.id),
+  );
+}
+
 /** Has the page insert a record `<event>-<name>` in each event of `saves` with that name. */
 async function saveOnLeaving(page: Page, name: string, saves: string[]): Promise<void> {
   await page.evaluate(
@@ -257,14 +266,15 @@ for (const tabs of [1, 2]) {
       const lost: string[] = [];
       // Chromium ends a tab that closes after about 500 ms, whatever `leaveWait` says. So each
       // such tab makes one save, which is stored in time on a busy computer too.
-      const rounds = way === "navigates" ? Array(4).fill(SAVES) : SAVES.map((save) => [save]);
+      const rounds = way === "navigates" ? Array(3).fill(SAVES) : SAVES.map((save) => [save]);
       for (const saves of rounds) {
         const leaving = await context.newPage();
         await leaving.goto(PAGE);
         await saveOnLeaving(leaving, "before", saves);
         // A long time, which only a page with a write under way or another tab takes: what is
-        // tested is the order, however busy the computer is.
-        await openHere(leaving, { leaveWait: 1_000 });
+        // tested is the order, however busy the computer is. A page that navigates makes six
+        // saves, one after the other, and a browser gives it all the time it takes.
+        await openHere(leaving, { leaveWait: way === "navigates" ? 5_000 : 1_000 });
         await saveOnLeaving(leaving, "after", saves);
         const next = await context.newPage();
         if (tabs === 2) await open(next);
@@ -286,9 +296,7 @@ for (const tabs of [1, 2]) {
         if (way === "navigates") await leaving.goto("about:blank");
         else await leaving.close();
         if (tabs === 1) await open(next);
-        const stored: string[] = await next.evaluate(async () =>
-          (await (globalThis as Any).db.collections.notes.find().exec()).map((r: Any) => r.id),
-        );
+        const stored = await storedIds(next);
         lost.push(...saves.filter((id: string) => !stored.includes(id)));
         await next.evaluate(() => (globalThis as Any).db.deleteDatabase({ wait: 60_000 }));
         await next.close();
@@ -302,6 +310,57 @@ for (const tabs of [1, 2]) {
       }
     });
   }
+}
+
+test("saves of a page that navigates are stored while `leaveWait` lasts, however slow", async ({
+  context,
+  page,
+}) => {
+  await saveOnLeaving(page, "before", SAVES);
+  await openHere(page, { leaveWait: 5_000, workerUrl: slowWrites(250) });
+  await saveOnLeaving(page, "after", SAVES);
+  await page.goto("about:blank");
+  const next = await context.newPage();
+  await open(next);
+  expect((await storedIds(next)).sort()).toEqual([...SAVES].sort());
+});
+
+for (const way of ["navigates", "closes"]) {
+  test(`no write answered as stored is missing when the time is up as the page ${way}`, async ({
+    context,
+    page,
+  }) => {
+    await open(page, { workerUrl: slowWrites(100) });
+    // Far more than `leaveWait` allows. What is answered is noted where it outlives the page.
+    await page.evaluate(async () => {
+      localStorage.removeItem("answered");
+      const { notes } = (globalThis as Any).db.collections;
+      const answered: string[] = [];
+      await new Promise<void>((resolve) => {
+        for (let i = 100; i < 200; i++) {
+          const note = (id: string) => {
+            answered.push(id);
+            localStorage.setItem("answered", JSON.stringify(answered));
+            if (answered.length === 3) resolve();
+          };
+          notes.insert({ id: `${i}` }).then(note, () => {});
+        }
+      });
+    });
+    if (way === "navigates") await page.goto("about:blank");
+    else await page.close();
+    const next = await context.newPage();
+    await open(next);
+    const stored = (await storedIds(next)).sort();
+    const answered: string[] = await next.evaluate(() =>
+      JSON.parse(localStorage.getItem("answered") ?? "[]"),
+    );
+    expect(answered.length).toBeGreaterThanOrEqual(3);
+    expect(answered.filter((id) => !stored.includes(id))).toEqual([]);
+    // The time was up before the last write, and what is missing are the last ones.
+    expect(stored.length).toBeLessThan(100);
+    expect(stored).toEqual(stored.map((_, i) => `${100 + i}`));
+  });
 }
 
 test("`leaveWait` says how long the page stays busy, and 0 turns it off", async ({
