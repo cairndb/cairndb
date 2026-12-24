@@ -11,6 +11,10 @@
  *   opens the database (waiting while the closed tab's file handles are released), says it leads,
  *   and the other tabs send it again what they had in flight, their schemas and their live
  *   queries.
+ * - **Leaving.** A browser may keep the locks of a Worker for seconds after its page has gone, so
+ *   the page says when it goes for good (`pageGone`, `page-leaving.ts`): the Worker closes the
+ *   database and lets its locks go at once. A Worker ended with no such word, as in a crash,
+ *   keeps them until the browser lets them go.
  * - **Fair turns.** The leader serves the other tabs' requests one per task, so that its own
  *   tab's requests are not held back while other tabs keep it busy.
  * - **No write twice.** A forwarded write carries a request id, which the leader stores with the
@@ -27,12 +31,14 @@
  * and takes it before it says hello: the leader watches that lock to learn when the tab closes,
  * so it must be held before the leader can see the tab.
  *
- * **Deleting.** A tab deletes the database only when no other tab has it open (holds its tab
- * lock); otherwise `databaseLocked`. While the leader checks the locks, it answers no hello: a
- * tab that says hello then makes the delete fail with `databaseLocked` too, and is answered once
- * the delete is given up. The leader deletes the files through the core, then removes the
- * database's OPFS directory. A database that is not open is deleted by a Worker of its own
- * (`kind: "delete"`), which takes the database's lock only if it is free.
+ * **Deleting.** A tab deletes the database only when it leads and no other tab holds its tab
+ * lock. While that is not so, it asks who has the database open (`whoIsOpen`): a tab that
+ * answers makes the delete fail with `databaseLocked` at once. A tab that has just closed gives
+ * no answer, and the delete waits for its locks to go, up to `wait`. Until the delete goes ahead
+ * or is given up, its tab answers no hello: a tab that says hello then makes it fail with
+ * `databaseLocked` too, and is answered after that. The leader deletes the files through the
+ * core, then removes the database's OPFS directory. A database that is not open is deleted by a
+ * Worker of its own (`kind: "delete"`), which takes the database's lock only if it is free.
  *
  * **Encryption.** With `encryption`, the Worker loads the encryption build instead of the default
  * one, and unlocks the key file before the database opens (`encryption-unlock.ts`): the ways in
@@ -75,7 +81,10 @@ type Peer =
   | { type: "reply"; to: string; id: string; ok: true; value: unknown }
   | { type: "reply"; to: string; id: string; ok: false; error: ErrorData }
   | { type: "event"; to: string; event: EngineEvent }
-  | { type: "closed"; from: string };
+  | { type: "closed"; from: string }
+  /** Asked before a delete; each tab that has the database open answers `open`. */
+  | { type: "whoIsOpen"; from: string }
+  | { type: "open"; to: string };
 
 /** The parts of a dedicated Worker's global scope used here. */
 interface WorkerScope {
@@ -121,17 +130,19 @@ let engine: Engine | undefined;
 let fatal: ErrorData | undefined;
 /** The tab that leads, as far as this tab knows. */
 let leader: string | undefined;
-/** Settles once this tab knows which tab leads, or that it cannot lead. */
-let leaderKnown: () => void = () => {};
-const leaderFound = new Promise<void>((resolve) => {
-  leaderKnown = resolve;
+/** Settles once this tab leads, or could not open the database as leader (`fatal`). */
+let leadEnded: () => void = () => {};
+const leadSettled = new Promise<void>((resolve) => {
+  leadEnded = resolve;
 });
 let releaseLock: (() => void) | undefined;
 /** Releases this tab's own lock, which tells the leader this tab has gone. */
 let releaseTabLock: (() => void) | undefined;
 let closing = false;
-/** Set while the leader checks whether it may delete the database. */
-let deleting: { helloHeard: boolean } | undefined;
+/** Aborted when this tab closes: a lock it still waits for would go to a Worker that is gone. */
+const locksWanted = new AbortController();
+/** Set while this tab waits to delete the database; aborted with the error that refuses it. */
+let deleting: AbortController | undefined;
 
 /** This tab's last `schemas` request, sent again to each new leader. */
 let schemasRequest: Request | undefined;
@@ -162,6 +173,8 @@ let nextQuestion = 1;
 /** Asks the page, which holds the app's functions, about a way to unlock `side`. */
 function askPage(side: "open" | "from" | "to"): Ask {
   return (request) => {
+    // Closed while it opened: a page that is gone answers nothing.
+    if (closing) return Promise.reject(fatal);
     const id = nextQuestion++;
     return new Promise((resolve, reject) => {
       answersWaited.set(id, { resolve, reject });
@@ -300,22 +313,30 @@ function emit(session: string, event: EngineEvent): void {
 function watch(session: string): void {
   if (session === tab || watched.has(session) || !navigator.locks) return;
   watched.add(session);
+  if (watched.size === 1) post({ kind: "shared", shared: true });
   navigator.locks
-    .request(`${lockName(options, options.name)}:tab:${session}`, () => {
-      watched.delete(session);
-      forgetSession(session);
-    })
+    .request(
+      `${lockName(options, options.name)}:tab:${session}`,
+      { signal: locksWanted.signal },
+      () => {
+        watched.delete(session);
+        if (watched.size === 0) post({ kind: "shared", shared: false });
+        forgetSession(session);
+      },
+    )
     .catch(() => {});
 }
 
 /**
  * As leader: forgets a tab that closed. Its requests still queued are dropped, and any that
- * arrive later are ignored, so that none brings back a live query of a tab that is gone.
+ * arrive later are ignored, so that none brings back a live query of a tab that is gone. Its
+ * writes are still served: an app may write as its page goes.
  */
 function forgetSession(session: string): void {
   closedSessions.add(session);
   for (let i = peerRequests.length - 1; i >= 0; i--) {
-    if (peerRequests[i]?.from === session) peerRequests.splice(i, 1);
+    const queued = peerRequests[i];
+    if (queued?.from === session && queued.request.op !== "write") peerRequests.splice(i, 1);
   }
   engine?.dropSession(session);
 }
@@ -421,48 +442,75 @@ async function removeDirectory(
   }
 }
 
-/** Deletes the database this tab holds, if no other tab has it open. */
+/**
+ * Waits until this tab leads and no other tab holds its tab lock; calls `ask` each time there is
+ * another tab to wait for. Rejects when `stop` aborts, or if this tab cannot open the database as
+ * leader.
+ */
+async function aloneWithDatabase(ask: () => void, stop: AbortSignal): Promise<void> {
+  if (!engine) {
+    // Another tab leads, or the one that led has closed and this tab is about to take over.
+    ask();
+    await new Promise<void>((resolve, reject) => {
+      stop.addEventListener("abort", () => reject(stop.reason), { once: true });
+      leadSettled.then(resolve);
+    });
+    if (fatal) throw fatal;
+  }
+  const prefix = `${lockName(options, options.name)}:tab:`;
+  const own = `${prefix}${tab}`;
+  for (;;) {
+    const { held } = await navigator.locks.query();
+    stop.throwIfAborted();
+    const others = (held ?? []).flatMap(({ name }) =>
+      name?.startsWith(prefix) && name !== own ? [name] : [],
+    );
+    if (others.length === 0) return;
+    ask();
+    // Each is granted once its tab is gone.
+    for (const name of others) await navigator.locks.request(name, { signal: stop }, () => {});
+  }
+}
+
+/**
+ * Deletes the database this tab holds, if no other tab has it open. A tab that has just closed
+ * may still hold its locks for a moment, so locks alone do not refuse the delete: the other tabs
+ * are asked. One that has the database open answers, which refuses at once; one that has closed
+ * does not, and its locks go. Only a tab that does neither, such as a frozen one, takes `wait`.
+ */
 async function deleteHeld(request: Request & { op: "deleteDatabase" }): Promise<void> {
   if (options.storage === "memory") {
     serve(tab, request);
     return;
   }
-  // Just opened: wait until this tab leads, or learns that another does; a leader that does
-  // not answer in time (a frozen tab) counts as another tab holding the database.
-  if (!engine && !fatal && leader === undefined) {
-    const answered = await Promise.race([
-      leaderFound.then(() => true),
-      new Promise<boolean>((resolve) =>
-        setTimeout(() => resolve(false), request.wait ?? DEFAULT_LEADER_WAIT),
-      ),
-    ]);
-    if (!answered) {
-      throw {
-        code: "databaseLocked",
-        message:
-          "no tab answered in time to say whether another tab has the database open: try again once the database has opened",
-      };
-    }
-  }
-  if (fatal) throw fatal;
-  // A second delete while one checks the locks waits for nothing: it is refused.
-  if (!engine || deleting) throw databaseLocked();
-  const prefix = `${lockName(options, options.name)}:tab:`;
-  const own = `${prefix}${tab}`;
-  // No tab may join while the locks are checked: a hello now refuses the delete (`onPeer`).
-  const check = { helloHeard: false };
-  deleting = check;
-  let otherTab: boolean;
+  // A second delete while one waits is refused.
+  if (deleting) throw databaseLocked();
+  const stop = new AbortController();
+  // No tab may join meanwhile: a hello now refuses the delete (`onPeer`).
+  deleting = stop;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // The time runs from the first question, so a tab that is alone deletes with any `wait`.
+  const ask = () => {
+    send({ type: "whoIsOpen", from: tab });
+    timer ??= setTimeout(
+      () =>
+        stop.abort({
+          code: "databaseLocked",
+          message:
+            "another tab may have the database open: it did not answer in time (`wait`); try again, or close the site's other tabs",
+        }),
+      request.wait ?? DEFAULT_LEADER_WAIT,
+    );
+  };
   try {
-    const locks = await navigator.locks.query();
-    otherTab = (locks.held ?? []).some((l) => l.name?.startsWith(prefix) && l.name !== own);
+    await aloneWithDatabase(ask, stop.signal);
+  } catch (error) {
+    // A tab that said hello meanwhile learns who leads now.
+    if (engine) send({ type: "leader", from: tab });
+    throw stop.signal.aborted ? stop.signal.reason : error;
   } finally {
+    clearTimeout(timer);
     deleting = undefined;
-  }
-  if (otherTab || check.helloHeard) {
-    // The tabs that said hello meanwhile learn who leads now.
-    if (check.helloHeard && engine) send({ type: "leader", from: tab });
-    throw databaseLocked();
   }
   let failure: unknown;
   try {
@@ -554,7 +602,6 @@ function followNewLeader(from: string): void {
   if (from === leader || leading) return;
   const first = leader === undefined;
   leader = from;
-  leaderKnown();
   // Taken before the schemas and live queries are forwarded below: `forward` sends them at once
   // and adds them to `inFlight`, and sending them a second time would repeat their results.
   const resend = [...inFlight];
@@ -621,8 +668,8 @@ function setPeerRequestGoing(): void {
 function servePeerRequest(): void {
   const message = peerRequests.shift();
   setPeerRequestGoing();
-  // No longer leading: the tab sends it again to the new leader. Or its tab closed.
-  if (!message || !engine || closedSessions.has(message.from)) return;
+  // No longer leading: the tab sends it again to the new leader.
+  if (!message || !engine) return;
   try {
     const value = serve(message.from, message.request);
     send({ type: "reply", to: message.from, id: message.id, ok: true, value });
@@ -635,20 +682,23 @@ function servePeerRequest(): void {
       error: toErrorData(error),
     });
   }
+  // The write of a tab that closed made the engine know the tab again.
+  if (closedSessions.has(message.from)) engine?.dropSession(message.from);
 }
 
 function onPeer(message: Peer): void {
   switch (message.type) {
     case "hello":
-      if (deleting) deleting.helloHeard = true;
+      if (deleting) deleting.abort(databaseLocked());
       else if (engine) send({ type: "leader", from: tab });
       return;
     case "leader":
       if (message.from !== tab) followNewLeader(message.from);
       return;
     case "request":
-      if (!engine || closedSessions.has(message.from)) return;
-      watch(message.from);
+      if (!engine) return;
+      if (!closedSessions.has(message.from)) watch(message.from);
+      else if (message.request.op !== "write") return;
       peerRequests.push(message);
       setPeerRequestGoing();
       return;
@@ -667,6 +717,12 @@ function onPeer(message: Peer): void {
     case "closed":
       forgetSession(message.from);
       return;
+    case "whoIsOpen":
+      if (!closing) send({ type: "open", to: message.from });
+      return;
+    case "open":
+      if (message.to === tab) deleting?.abort(databaseLocked());
+      return;
   }
 }
 
@@ -679,6 +735,7 @@ async function lead(): Promise<void> {
   const memory = options.storage === "memory";
   if (!memory) {
     await installOpfs(options, options.name);
+    if (closing) throw fatal;
     wasm.removeTemporaryFiles(DATABASE_FILE);
   }
   // A key file request sent while this tab followed ends: this tab unlocks the key file itself,
@@ -730,6 +787,8 @@ async function lead(): Promise<void> {
       }
     }
   }
+  // Nothing below waits: once open, the database is closed by `shutDown`.
+  if (closing) throw fatal;
   const sync =
     options.sync && Sync
       ? {
@@ -770,7 +829,7 @@ async function lead(): Promise<void> {
     },
   );
   leader = tab;
-  leaderKnown();
+  leadEnded();
   // This tab's requests that waited for a leader run here now, and settle with their own
   // answer; a write already stored by the previous leader is recognised by its request id.
   const carried = new Set<Request>([...inFlight.values()].map((entry) => entry.request));
@@ -817,6 +876,7 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
   rules = await loadFunctions<RuleFunction>(options.rules, "rules");
   migrations = await loadFunctions<MigrationFunction>(options.migrations, "migrations");
   keyGenerator = await loadKeyGenerator(options.keyGenerator);
+  if (closing) throw fatal;
   if (options.storage === "memory") {
     await lead();
     return;
@@ -842,18 +902,27 @@ async function init(message: ToWorker & { kind: "init" }): Promise<void> {
       })
       .catch(failed);
   });
+  if (closing) {
+    releaseTabLock?.();
+    throw fatal;
+  }
   send({ type: "hello", from: tab });
   navigator.locks
-    .request(key, async () => {
+    .request(key, { signal: locksWanted.signal }, async () => {
       if (closing) return;
       try {
         await lead();
       } catch (error) {
         fatal = toErrorData(error);
-        leaderKnown();
+        leadEnded();
         openFailed(fatal);
         for (const entry of inFlight.values()) entry.reject(fatal);
         inFlight.clear();
+        if (closing) {
+          // Closed while it opened: what it had taken goes before the lock does.
+          releaseFiles();
+          forgetKeys();
+        }
         return;
       }
       await new Promise<void>((resolve) => {
@@ -929,36 +998,81 @@ async function changeClosed(
   );
 }
 
-function close(id: number): void {
+/** Closes the database and lets its files and locks go; every later request fails with `error`. */
+function shutDown(error: ErrorData): void {
   closing = true;
-  const closed = { code: "databaseClosed", message: "the database is closed" };
-  for (const entry of inFlight.values()) entry.reject(closed);
+  fatal = error;
+  for (const entry of inFlight.values()) entry.reject(error);
   inFlight.clear();
+  deleting?.abort(error);
+  // Opening still: it stops at its next step.
+  for (const { reject } of answersWaited.values()) reject(error);
+  answersWaited.clear();
+  openFailed(error);
   try {
     if (engine) {
-      engine.close();
+      try {
+        engine.close();
+      } catch (error) {
+        releaseFiles();
+        throw error;
+      }
       // Release the files before the lock, so the next tab opens them without waiting.
       if (options.storage !== "memory") wasm.releaseOpfs();
     } else {
       send({ type: "closed", from: tab });
     }
+  } finally {
+    engine = undefined;
+    forgetKeys();
+    releaseLock?.();
+    releaseTabLock?.();
+    locksWanted.abort();
+    channel?.close();
+    channel = undefined;
+  }
+}
+
+/** Wipes the keys this Worker holds now, not when it ends. */
+function forgetKeys(): void {
+  if (unlocked?.unlocked !== undefined) wasm.forgetUnlocked?.(unlocked.unlocked);
+  unlocked = undefined;
+  // The sync device keys' wrapping key and the app's `deviceKeysKey` copy.
+  syncKeyWrap?.free();
+  syncKeyWrap = undefined;
+  options?.sync?.keyWrap?.fill(0);
+}
+
+function close(id: number): void {
+  try {
+    if (!closing) shutDown({ code: "databaseClosed", message: "the database is closed" });
   } catch (error) {
     post({ kind: "response", id, ok: false, error: toErrorData(error) });
     return;
-  } finally {
-    engine = undefined;
-    // The file key unlocked for this tab is wiped now, not when the Worker ends.
-    if (unlocked?.unlocked !== undefined) wasm.forgetUnlocked?.(unlocked.unlocked);
-    unlocked = undefined;
-    // So are the sync device keys' wrapping key and the app's `deviceKeysKey` copy.
-    syncKeyWrap?.free();
-    syncKeyWrap = undefined;
-    options.sync?.keyWrap?.fill(0);
-    releaseLock?.();
-    releaseTabLock?.();
-    channel?.close();
   }
   post({ kind: "response", id, ok: true, value: undefined });
+}
+
+/**
+ * The page is going away. A browser may keep the locks of a Worker whose page is gone for
+ * seconds, and the other tabs would wait for them. Should the page live on all the same, its
+ * requests and live queries fail: none waits for an answer that never comes.
+ */
+function pageGone(): void {
+  if (closing) return;
+  const error = {
+    code: "databaseClosed",
+    message: "the page was left, which closed its database: open it again",
+  };
+  try {
+    shutDown(error);
+  } catch {
+    // The locks are free; the next tab recovers the files, as after a crash.
+  }
+  for (const subscription of subscriptions.keys()) {
+    post({ kind: "event", event: { type: "ended", subscription, error } });
+  }
+  subscriptions.clear();
 }
 
 scope.onmessage = (event: MessageEvent<ToWorker>) => {
@@ -975,6 +1089,9 @@ scope.onmessage = (event: MessageEvent<ToWorker>) => {
       return;
     case "close":
       close(message.id);
+      return;
+    case "pageGone":
+      pageGone();
       return;
     case "giveUp":
       // Node's worker thread only: a browser's Worker is ended instead.

@@ -113,8 +113,8 @@ export type Request =
   | { op: "importChunk"; import: number; chunk: Uint8Array }
   | { op: "importFinish" | "importAbort"; import: number }
   /**
-   * Closes the database and deletes it. In browsers, a tab that does not know yet which tab
-   * leads waits up to `wait` milliseconds (default 5000) to learn it.
+   * Closes the database and deletes it. In browsers, it waits up to `wait` milliseconds
+   * (default 5000) for tabs that hold it and do not answer.
    */
   | { op: "deleteDatabase"; wait?: number | undefined }
   /**
@@ -432,4 +432,6 @@ export interface ConnectOptions extends PlaceOptions {
    * `databaseLocked`, a request with `storage`. None by default.
    */
   timeout?: number | undefined;
+  /** Browsers: how long, in milliseconds, a page that goes away stays busy for its Worker. */
+  leaveWait?: number | undefined;
 }

@@ -212,7 +212,10 @@ test("five tabs write at once while tabs close, the leading one first", async ({
   for (const [, tabPage] of survivors.slice(1)) {
     await tabPage.evaluate(() => (globalThis as unknown as { db: Db }).db.close());
   }
-  await reader.evaluate(() => (globalThis as unknown as { db: Db }).db.deleteDatabase());
+  // A browser may keep the locks of a Worker it ended before it had closed for over 10 seconds.
+  await reader.evaluate(() =>
+    (globalThis as unknown as { db: Db }).db.deleteDatabase({ wait: 60_000 }),
+  );
 });
 
 test("a tab that closes right after a request leaves nothing running in the leader", async ({

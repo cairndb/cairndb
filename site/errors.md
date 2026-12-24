@@ -18,7 +18,7 @@ Every CairnDB error has a **name** that is the same in every language, a **messa
 
 ### Database locked
 
-`databaseLocked` (`DatabaseLockedError`). The database is open in another connection, in this process or another, and a database file is open once at a time. In browsers, deleting a database fails so while another tab has it open, or when no tab answers within 5 seconds (or the `wait` given to `deleteDatabase`) whether it has the database open. In JavaScript, opening fails so too when it takes longer than the `timeout` option.
+`databaseLocked` (`DatabaseLockedError`). The database is open in another connection, in this process or another, and a database file is open once at a time. In browsers, deleting a database fails so while another tab has it open, or when a tab that does not answer, such as a frozen one, still holds it after 5 seconds (or the `wait` given to `db.deleteDatabase()`). In JavaScript, opening fails so too when it takes longer than the `timeout` option.
 
 **Fix:** Close the other connection to this database first: a database file is open once at a time.
 

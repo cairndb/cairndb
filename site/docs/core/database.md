@@ -84,7 +84,7 @@ Deleting fails with:
 
 | Error | When |
 |---|---|
-| [`databaseLocked`](../generated/errors.md#database-locked) | The database is open elsewhere: in another tab, another process, or, for `deleteDatabase(...)`, in this one too. Nothing is deleted, and with `db.deleteDatabase()` the database stays open. In browsers, also when no tab answers within 5 seconds just after the database opened; `db.deleteDatabase({ wait })` gives another time in milliseconds |
+| [`databaseLocked`](../generated/errors.md#database-locked) | The database is open elsewhere: in another tab, another process, or, for `deleteDatabase(...)`, in this one too. Nothing is deleted, and with `db.deleteDatabase()` the database stays open. In browsers, `db.deleteDatabase()` waits up to 5 seconds for a tab that has just closed or does not answer, then fails so too; `db.deleteDatabase({ wait })` gives another time in milliseconds |
 | [`storage`](../generated/errors.md#storage) | A file cannot be removed or opened. If `db.deleteDatabase()` fails so, the database is closed: finish with `deleteDatabase` by its location |
 | [`invalidValue`](../generated/errors.md#invalid-value) | The location is wrong, such as a file that is not a CairnDB database. Nothing is deleted |
 

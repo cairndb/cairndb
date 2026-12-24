@@ -9,8 +9,8 @@ import type { ErrorData } from "./errors.ts";
 export const MAX_DELAY = 2 ** 31 - 1;
 
 /**
- * How long a browser tab that has just opened a database waits, by default, to learn which tab
- * leads before it deletes it (`db.deleteDatabase({ wait })`).
+ * How long a browser tab that deletes a database waits, by default, for tabs that hold it and do
+ * not answer: they have just closed, or are frozen (`db.deleteDatabase({ wait })`).
  */
 export const DEFAULT_LEADER_WAIT = 5_000;
 

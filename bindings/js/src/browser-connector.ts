@@ -16,6 +16,7 @@ import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { InvalidValueError, StorageError } from "./errors.ts";
 import { localConnection } from "./local-connection.ts";
 import { logSettings } from "./log.ts";
+import { toldWhenPageGoes } from "./page-leaving.ts";
 import type {
   ChangeFilesOptions,
   Connection,
@@ -36,7 +37,7 @@ import type { FromWorker, WorkerLocation } from "./worker-messages.ts";
 /** Opens databases in a dedicated Worker per database, or in the page (`thread: "main"`). */
 export const browserConnector: Connector = {
   async connect(options: ConnectOptions): Promise<Connection> {
-    const { rules, migrations, keyGenerator, encryption, ...rest } = options;
+    const { rules, migrations, keyGenerator, encryption, leaveWait, ...rest } = options;
     refuseFileStorage(rest.storage);
     if (options.thread === "main") return openInPage(options);
     // A relative URL is the page's, not the Worker's.
@@ -45,8 +46,10 @@ export const browserConnector: Connector = {
       "In a Worker",
       location.href,
     );
+    const port = workerPort(options.workerUrl, `cairndb:${String(options.name)}`);
     const connection = await connectWorker(
-      workerPort(options.workerUrl, `cairndb:${String(options.name)}`),
+      // A database in memory is gone with its page.
+      rest.storage === "memory" ? port : toldWhenPageGoes(port, leaveWait),
       {
         kind: "init",
         options: {

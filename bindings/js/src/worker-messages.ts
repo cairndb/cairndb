@@ -37,6 +37,8 @@ export type ToWorker =
     }
   | { kind: "request"; id: number; request: Request }
   | { kind: "close"; id: number }
+  /** Browsers: the page goes away for good (`page-leaving.ts`): let the database go at once. */
+  | { kind: "pageGone" }
   /** Node: the app was told the open failed (its `timeout` passed): stop at the next step. */
   | { kind: "giveUp" }
   | { kind: "delete"; options: WorkerLocation }
@@ -60,6 +62,8 @@ export type FromWorker =
    * the process exits, or the thread is ended, while it still holds it.
    */
   | { kind: "locked"; path: string; token: string }
+  /** Browsers: whether this Worker holds the database and other tabs use it. */
+  | { kind: "shared"; shared: boolean }
   | { kind: "deleted" }
   | { kind: "changed" }
   | { kind: "failed"; error: ErrorData }

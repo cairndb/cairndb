@@ -4,7 +4,7 @@
  * through the relay program on localhost.
  */
 import { expect, type Page, test } from "@playwright/test";
-import { ATTACHMENTS, hasOpfs, PACKAGE, PAGE, SYNC, storage } from "./page.ts";
+import { ATTACHMENTS, hasOpfs, PACKAGE, PAGE, SYNC, storage, TESTING } from "./page.ts";
 import { device, NO_RELAY, relayMissing, startRelay } from "./relay.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: the package in the page, typed loosely in tests
@@ -234,6 +234,71 @@ test("two browsers move a file through the relay", async ({ browser, baseURL, pa
       };
     }, code);
     expect(got).toEqual({ states: ["remote", "local"], same: true });
+  } finally {
+    await a.context().close();
+    await b.context().close();
+    await relay.stop();
+  }
+});
+
+test("a file on its way to the relay goes on from the next tab when the page is left", async ({
+  browser,
+  baseURL,
+  page,
+  browserName,
+}) => {
+  test.skip(relayMissing(), NO_RELAY);
+  await page.goto(PAGE);
+  test.skip(
+    browserName === "webkit" && !(await hasOpfs(page)),
+    "no OPFS sync access handles in this WebKit",
+  );
+  const site = new URL(baseURL ?? "").origin;
+  const relay = await startRelay(site);
+  const a = await device(browser, site);
+  const b = await device(browser, site);
+  try {
+    await open(a, { storage: "opfs", relay: relay.origin });
+    await open(b, { storage: "opfs", relay: relay.origin });
+    await a.evaluate(async () => {
+      const g = globalThis as Any;
+      await g.db.sync.create();
+      await g.until(async () => (await g.db.sync.status())?.state === "upToDate");
+    });
+    const second = await a.context().newPage();
+    await second.goto(PAGE);
+    await open(second, { storage: "opfs", relay: relay.origin });
+    const waiting = await a.evaluate(async () => {
+      const g = globalThis as Any;
+      const products = g.db.collections.products;
+      await products.insert({ id: "tea", name: "Tea" });
+      await products.putAttachment("tea", "photo", g.content(12_000_000));
+      return (await g.db.sync.status()).pendingAttachments.streams;
+    });
+    await a.goto("about:blank");
+    expect(waiting, "the file is on its way").toBeGreaterThan(0);
+    const code: number[] = await second.evaluate(async (TESTING) => {
+      const g = globalThis as Any;
+      await g.until(async () => {
+        const status = await g.db.sync.status();
+        return status?.state === "upToDate" && status.pendingAttachments.streams === 0;
+      });
+      const { checkDerivedTables } = await import(TESTING);
+      await checkDerivedTables(g.db);
+      g.db.on("pairing", (event: Any) => {
+        if (event.kind === "asksToJoin") g.db.sync.confirmPairing(event.pairing);
+      });
+      return Array.from((await g.db.sync.pairingCode("scanned")).code as Uint8Array);
+    }, TESTING);
+    const same = await b.evaluate(async (code) => {
+      const g = globalThis as Any;
+      const products = g.db.collections.products;
+      await g.db.sync.pairWithCode(new Uint8Array(code));
+      await g.until(async () => (await products.get("tea")) !== undefined);
+      const read = await products.readAttachment("tea", "photo", { as: "blob" });
+      return (await g.hash(read)) === (await g.hash(g.content(12_000_000)));
+    }, code);
+    expect(same).toBe(true);
   } finally {
     await a.context().close();
     await b.context().close();

@@ -417,10 +417,13 @@ describe("browser options in Node", { skip }, () => {
     ["wasmUrl", new URL("https://example.com/cairndb_wasm_bg.wasm")],
     ["workerUrl", "https://example.com/node-worker.js"],
     ["thread", "shared"],
+    ["leaveWait", -1],
+    ["leaveWait", 0.5],
+    ["leaveWait", "60"],
   ] as const) {
     test(`${name} ${JSON.stringify(value)} is refused`, async () => {
       await assert.rejects(createDatabase({ name: "shop", [name]: value }), InvalidValueError);
-      if (name !== "thread") {
+      if (name !== "thread" && name !== "leaveWait") {
         await assert.rejects(deleteDatabase({ name: "shop", [name]: value }), InvalidValueError);
       }
     });
@@ -443,6 +446,7 @@ describe("browser options in Node", { skip }, () => {
       path,
       folder: "myapp/data",
       opfsRetry: { tries: 2, delay: 10 },
+      leaveWait: 0,
       collections: shop,
     });
     await db.close();

@@ -3,7 +3,7 @@
   "default wasm glue": { "gzip": 8600, "brotli": 7500 },
   "encryption wasm": { "gzip": 1463000, "brotli": 1106500 },
   "encryption wasm glue": { "gzip": 10600, "brotli": 9300 },
-  "cairndb": { "gzip": 52400, "brotli": 43800 },
-  "cairndb with encryption, sync and attachments": { "gzip": 55500, "brotli": 46400 },
+  "cairndb": { "gzip": 52900, "brotli": 44300 },
+  "cairndb with encryption, sync and attachments": { "gzip": 56000, "brotli": 46900 },
   "worker": { "gzip": 34100, "brotli": 29500 }
 }

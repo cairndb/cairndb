@@ -26,6 +26,22 @@ When several tabs of your site open the same database, one tab's Worker holds it
 
 **Give every tab the same `createDatabase` options.** The tab that holds the database decides most of them: its custom rules and migration functions, whether a failing migration function stops the opening, and which log entries are made. Each tab keeps its own `requireIndex` and `development` for its own queries, and gives its own [`encryption`](../encryption-at-rest/unlock.md#in-several-tabs).
 
+## Save as the page goes
+
+A page may be left at any moment, so save as the user works. To save a last change, such as a draft, write it when the page is hidden:
+
+```ts
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") saveDraft();
+});
+```
+
+- **Use `visibilitychange`, not `pagehide`.** It also comes when the user switches to another tab or app, after which a phone may end the page without another event.
+- **Write once, and at once.** Make one write in the listener itself, or one [transaction](../core/transactions.md) for several changes: each write takes its own time, and several can take longer than the page has. Nothing after an `await` for the database runs in a page that is gone.
+- **What you can rely on:** as a page is closed or left, CairnDB closes its databases after your `visibilitychange` listeners have run, and after the `pagehide` listeners you added while the page was visible. A `pagehide` listener added while the page is hidden runs too late, and its writes are refused. The other writes are stored if they finish within `leaveWait`, 60 ms by default. No browser promises this time, so a large write can still be lost. It is never stored in part. When a tab closes, Firefox may also stop one listener halfway, and what it saves is then lost.
+- **What it costs:** the page stays busy for `leaveWait` as it goes, but only if a write is not stored yet, or other tabs use the database that this tab holds. [`leaveWait`](../core/database-options.md#where-and-how-it-runs) changes the time, and `0` turns it off: other tabs may then wait for seconds before one takes over. More than about 500 ms gains nothing when a tab closes in Chromium, which ends the page by then. Each frame of the page, from the same site, that opens a database adds its own time.
+- **When the page may come back:** a page that the browser puts in its back/forward cache keeps its databases open.
+
 ## Ask for storage that stays
 
 A browser may clear a site's storage when the device runs short of space. Ask it not to:
@@ -92,7 +108,7 @@ Nearly all of it is one WebAssembly file, which holds the database engine. A bro
 - **The page must be served over `https`, or from `localhost`.** OPFS needs it.
 - **The browser needs OPFS, Web Locks and `BroadcastChannel`.** CairnDB is tested in Chromium, Firefox and WebKit through Playwright. Safari itself is not tested yet, nor are web views in apps.
 - A tab whose database is held by a tab that stopped answering, for example one the browser froze, waits without end, unless you give a [`timeout`](../core/database-options.md#stop-waiting-after-a-time).
-- When a tab closes, its Worker can hold the files for a few seconds. Another tab's open tries 8 times, one second apart, then fails with [`storage`](../generated/errors.md#storage). `opfsRetry` changes either.
+- When a tab ends without closing its database, as in a crash, its Worker can hold the files for a few seconds. Another tab's open tries 8 times, one second apart, then fails with [`storage`](../generated/errors.md#storage). `opfsRetry` changes either.
 - A tab can [delete a database](../core/database.md#delete-a-database) only while no other tab has it open.
 
 ## Learn more

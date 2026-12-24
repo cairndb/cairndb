@@ -55,7 +55,7 @@ The first alpha: a database that lives on the device, for JavaScript and TypeScr
 - A history of each record, with values you can restore.
 - Schema versions and data migrations, which let devices on different versions of your app work together.
 - Export and import as JSON Lines, local-only collections, several databases at once, events, logs, and errors that each carry a hint and a section on the [errors page](site/errors.md).
-- In browsers, storage in the origin private file system, in a Worker, shared by the tabs of a site. In Node 22.18 or later, a file or memory, in the app's thread or a worker thread.
+- In browsers, storage in the origin private file system, in a Worker, shared by the tabs of a site. When a tab closes, another takes over at once, and what the app saves as the page goes is stored if it finishes in time ([`leaveWait`](site/docs/platforms/web.md#save-as-the-page-goes)). In Node 22.18 or later, a file or memory, in the app's thread or a worker thread.
 - `cairndb/testing`, which syncs databases in one process, for tests.
 
 **React**

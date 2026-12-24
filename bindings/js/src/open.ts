@@ -237,6 +237,16 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput>
    * as it takes.
    */
   timeout?: number;
+  /**
+   * Browsers: how long, in milliseconds, a page that goes away for good stays busy, so that the
+   * database's Worker stores its last writes and closes the database, which another tab then
+   * takes over at once. It does so only if a write has no answer yet or other tabs use the
+   * database this tab holds; the page blocks for that time. With 0 it never does: a browser may
+   * then drop the last writes, and other tabs may wait for seconds. More than about 500 gains
+   * nothing when a tab closes in Chromium, which ends the page by then. 0 to 2,147,483,647;
+   * default 60.
+   */
+  leaveWait?: number;
 }
 
 /** How durable a saved change is: see {@link DatabaseOptions.durability}. */
@@ -326,6 +336,7 @@ export async function openDatabase<const C extends CollectionsInput>(
     );
   }
   checkWholeNumber("timeout", options.timeout, 1, MAX_DELAY);
+  checkWholeNumber("leaveWait", options.leaveWait, 0, MAX_DELAY);
   if (options.onListenerError !== undefined && typeof options.onListenerError !== "function") {
     throw new InvalidValueError("invalidValue", "`onListenerError` must be a function");
   }
@@ -354,6 +365,7 @@ export async function openDatabase<const C extends CollectionsInput>(
       attachments: attachments && { build: attachments.build },
       thread: options.thread,
       timeout: options.timeout,
+      leaveWait: options.leaveWait,
       ...place,
     })
     .catch(typed);

@@ -36,6 +36,7 @@ mldsa
 mmap
 Nikitin
 OPFS
+pagehide
 proc
 PURBs
 Quarkslab
@@ -51,6 +52,7 @@ shellcheck
 syncstate
 tungstenite
 unsets
+visibilitychange
 Vizár
 xchacha
 xwing

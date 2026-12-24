@@ -498,11 +498,13 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
    * (`spec/data-model.md` section 2). Other devices keep their copies. Opening it again creates
    * a new, empty database.
    *
-   * In browsers, a tab that has just opened the database may not know yet whether another tab
-   * holds it: it waits up to `wait` milliseconds (default 5000) to learn it.
+   * In browsers, another tab that has the database open refuses this at once. A tab that has just
+   * closed may hold the database a moment longer, and a frozen tab does not answer: this waits up
+   * to `wait` milliseconds (default 5000) for such a tab to let go.
    *
-   * @throws {DatabaseLockedError} in browsers, if another tab has the database open, or no tab
-   * answers within `wait`; the database stays open then.
+   * @throws {DatabaseLockedError} in browsers, if another tab has the database open or opens it
+   * meanwhile, or a tab that does not answer still holds it after `wait`; the database stays open
+   * then.
    * @throws {StorageError} if a file cannot be removed. The database is closed then; deleting
    * it by its location (the platform's `deleteDatabase`) finishes the work.
    * @throws {InvalidValueError} if `wait` is not a whole number, 0 or more; nothing is deleted.

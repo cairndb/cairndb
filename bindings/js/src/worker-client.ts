@@ -207,7 +207,7 @@ export async function connectWorker(
   let closed = false;
   return {
     request(request) {
-      // Deleting may first wait `wait` to learn which tab leads: that time is its own.
+      // Deleting may first wait `wait` for tabs that have just closed: that time is its own.
       const limit =
         timeout !== undefined && request.op === "deleteDatabase"
           ? Math.min(timeout + (request.wait ?? DEFAULT_LEADER_WAIT), MAX_DELAY)
