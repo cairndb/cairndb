@@ -1,0 +1,56 @@
+name: Site
+
+# Puts the documentation site (site/) online at https://cairndb.github.io/cairndb/ after each push
+# to main (ADR 0002). It can also be started by hand from the Actions tab, on main only. CI builds
+# the same site for pull requests, and runs its code samples (scripts/check.sh js).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # One at a time, and one that has started is not stopped halfway.
+  group: site
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      # The site type-checks its samples against the packages' types, which need no wasm build.
+      - run: pnpm --filter cairndb exec tsc -p tsconfig.build.json
+      - run: pnpm --filter @cairndb/react run build
+      - run: pnpm --filter cairndb-site run build
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site/build
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Only this job may write to GitHub Pages, and it runs no code of the repository.
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -30,7 +30,7 @@ Good to know:
 - **Errors are classes** that extend `CairnDBError`, each with a `code`, a `hint` on how to fix it, and its place on the [errors page](https://github.com/cairndb/cairndb/blob/main/site/errors.md).
 - **Every option** of `createDatabase` is on [Database options](https://github.com/cairndb/cairndb/blob/main/site/docs/core/database-options.md), and every sync option on [Sync options and status](https://github.com/cairndb/cairndb/blob/main/site/docs/sync/options.md).
 
-All the documentation is in [`site/docs/`](https://github.com/cairndb/cairndb/blob/main/site/docs/getting-started/overview.md); the documentation site is not online yet.
+All the documentation is on the [documentation site](https://cairndb.github.io/cairndb/), built from [`site/docs/`](https://github.com/cairndb/cairndb/blob/main/site/docs/getting-started/overview.md).
 
 ## Build and test
 
