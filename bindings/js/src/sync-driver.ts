@@ -49,6 +49,8 @@ export interface WasmSync {
   flush(db: unknown, now: number): void;
   syncNow(db: unknown, now: number): void;
   clearNotices(db: unknown, now: number): void;
+  /** Answers an `admissionNeeded` update: the token, or `undefined` when the app has none. */
+  giveAdmission(db: unknown, syncId: string, token: Uint8Array | undefined, now: number): void;
   blobAnswer(db: unknown, id: number, answer: BlobAnswer, now: number): void;
   startPairing(db: unknown, kind: string, now: number): unknown;
   pairWithCode(db: unknown, code: Uint8Array | string, now: number): unknown;
@@ -143,7 +145,12 @@ function mayPass(error: unknown): boolean {
 }
 
 /** The calls that need no host while a broken one cannot be made again. */
-const NEED_NO_HOST: ReadonlySet<SyncCall> = new Set(["status", "stop", "setAppToken"]);
+const NEED_NO_HOST: ReadonlySet<SyncCall> = new Set([
+  "status",
+  "stop",
+  "setAppToken",
+  "giveAdmission",
+]);
 
 export class SyncDriver {
   readonly #sync: WasmSync;
@@ -309,6 +316,7 @@ export class SyncDriver {
     if (this.#failed && !NEED_NO_HOST.has(call)) this.#remakeNow();
     switch (call) {
       case "create": {
+        this.#refuseTwoAdmissions(args[0]);
         const words = this.#step(() =>
           this.#sync.create(db(), {
             ...this.#config(),
@@ -320,6 +328,7 @@ export class SyncDriver {
         return { recoveryWords: words };
       }
       case "startOver": {
+        this.#refuseTwoAdmissions((args[0] as { admission?: unknown }).admission);
         const options = { ...(args[0] as object), origin: this.#wire.relay };
         const made = this.#step(() =>
           this.#sync.startOver(
@@ -371,6 +380,12 @@ export class SyncDriver {
       case "setAppToken":
         this.#choose({ appToken: { token: args[0] as string | undefined } });
         return undefined;
+      case "giveAdmission":
+        // A host that is gone asks again once it is made again.
+        if (!this.#sync.running) return undefined;
+        return this.#call((d) =>
+          this.#sync.giveAdmission(d, args[0] as string, args[1] as Uint8Array | undefined, now),
+        );
       case "cancelPairing":
         try {
           return this.#step(() => this.#sync.cancelPairing(args[0] as number));
@@ -446,6 +461,16 @@ export class SyncDriver {
       this.#host.broadcast({ type: "syncStartFailed", error: errorData(error) });
     } finally {
       this.#after();
+    }
+  }
+
+  /** The option `admissionToken` and a fixed `admission` exclude each other. */
+  #refuseTwoAdmissions(admission: unknown): void {
+    if (admission !== undefined && this.#wire.options?.askAdmission) {
+      throw syncError(
+        "invalidValue",
+        "give `admission` or the option `admissionToken` of `sync`, not both",
+      );
     }
   }
 
@@ -569,11 +594,13 @@ export class SyncDriver {
           ? { type, ...data }
           : type === "identityNeeded"
             ? { type: "syncIdentityNeeded" }
-            : type === "joinFailed"
-              ? { type: "syncJoinFailed", ...data }
-              : type === "attachmentDownloaded"
-                ? { type, ...data }
-                : undefined;
+            : type === "admissionNeeded"
+              ? { type, ...data }
+              : type === "joinFailed"
+                ? { type: "syncJoinFailed", ...data }
+                : type === "attachmentDownloaded"
+                  ? { type, ...data }
+                  : undefined;
       if (event) this.#host.broadcast(event as EngineEvent);
       over ||= type === "recovery" && data.kind !== "joining";
     }

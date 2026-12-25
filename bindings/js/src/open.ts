@@ -12,7 +12,7 @@ import { internal } from "./internals.ts";
 import { checkLogOptions, type LogOptions, logSettings } from "./log.ts";
 import type { Connector, PlaceOptions } from "./protocol.ts";
 import type { CollectionsInput, SchemaVersion, Shapes } from "./schema.ts";
-import { type Sync, syncParts } from "./sync-data.ts";
+import { ADMISSION_TOKEN, type Sync, syncParts } from "./sync-data.ts";
 
 /** How a database is stored. */
 export type StorageKind = "opfs" | "file" | "memory";
@@ -379,6 +379,7 @@ export async function openDatabase<const C extends CollectionsInput>(
       onListenerError: options.onListenerError,
       attachments: attachments !== undefined,
       paddingMinimum: attachments?.paddingMinimum,
+      admissionToken: options.sync?.[ADMISSION_TOKEN],
     },
   );
   for (const [type, listener] of Object.entries(options.on ?? {})) {

@@ -280,6 +280,9 @@ pub(super) fn update_json(update: &HostUpdate) -> JsonValue {
             value["type"] = "recovery".into();
             value
         }
+        HostUpdate::AdmissionNeeded { sync_id, .. } => {
+            json!({ "type": "admissionNeeded", "syncId": hex(sync_id) })
+        }
         HostUpdate::IdentityNeeded => json!({ "type": "identityNeeded" }),
         HostUpdate::JoinFailed(error) => {
             json!({ "type": "joinFailed", "error": pairing_error_json(*error) })

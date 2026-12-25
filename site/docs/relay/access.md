@@ -17,13 +17,13 @@ A relay asks two questions. **Who may create a database on it?** That is its **a
 
 ## Admission by token
 
-:::warning Not from the package yet
-
-The relay's side works today. The device's side, which gets a token from your server and sends it, is not supported by the `cairndb` package yet: a token names the database's **sync id**, which `create` chooses itself and tells your app only afterwards.
-
-:::
-
 Your app's server decides who may create a database, and the relay checks its decision. They share a secret key.
+
+1. A signed-in person turns sync on, and CairnDB chooses a random **sync id** for the new database.
+2. Your app sends that id to your server, which checks the person and returns a token for it.
+3. CairnDB gives the token to the relay, which checks it and creates the database.
+
+Only the first device needs a token. Devices that [pair](../sync/devices.md#add-a-device) or [recover](../sync/devices.md#recover-with-the-words) need none.
 
 ### 1. Make a key
 
@@ -47,7 +47,7 @@ The key can also be given in `CAIRNDB_RELAY_ADMISSION_KEYS`, but prefer the file
 
 ### 3. Make tokens on your server
 
-A signed-in user's device sends your server the sync id of the database it is about to create, 16 random bytes. Your server makes a token for it: the sync id, when the token expires, and your own id for the account (the **subject**), sealed with an HMAC (a keyed SHA-256 hash). In Node.js:
+Your app sends your server the sync id of the database it is about to create: 16 random bytes, as 32 hexadecimal digits ([step 4](#4-get-the-token-in-your-app)). Check that the person is signed in. Your server makes a token for it: the sync id, when the token expires, and your own id for the account (the **subject**), sealed with an HMAC (a keyed SHA-256 hash). In Node.js:
 
 ```ts file=samples/run/admission-token.ts region=token
 ```
@@ -59,6 +59,19 @@ Read the key from its hexadecimal form, and keep the token short-lived:
 
 - **Treat a token like a session token.** Send it only over HTTPS and never log it. Anyone who holds a valid one can create that one database first, and the device must then start again with a new sync id. It gives no access to any other database.
 - **Use an opaque id as the subject**, never an email address or a name: the relay keeps a SHA-256 of it. `CAIRNDB_RELAY_DATABASES_PER_SUBJECT` limits how many databases one subject may ever create; past it, the relay answers `quotaExceeded`. A token with an empty subject is not counted.
+
+### 4. Get the token in your app
+
+Give `sync` the option `admissionToken`, a function that asks your server:
+
+```ts file=samples/types/sync.ts region=admission
+```
+
+CairnDB calls it with the sync id, 32 hexadecimal digits, each time it is about to create the database on the relay. That can be later than `create`, for example when the device was offline. So give the option every time you open the database. The token is not kept on disk.
+
+- **If your function fails, or takes more than 30 seconds,** sync tries again after a minute (`retryLater`). The status shows the error `admissionUnavailable`, and your function's own error goes to `onListenerError`. People can go on writing meanwhile.
+- **If the relay refuses the token,** sync stops, and the status shows `admissionRefused` or `quotaExceeded`. Call `db.sync.syncNow()` to try again with a new token.
+- **In a browser,** each tab that has the database open may ask your server. Only one token is used.
 
 ### When the relay refuses a token
 

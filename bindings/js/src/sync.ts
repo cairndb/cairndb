@@ -189,10 +189,8 @@ export type RecoveryEvent =
 /** What `create` takes. */
 export interface CreateSyncOptions {
   /**
-   * The value the relay's admission policy asks of a new database, sent as it is. The
-   * open-source relay's admission tokens do not work here yet: a token names the database's
-   * sync id, `create` chooses that id itself, and `syncId` gives it only afterwards, when a
-   * token can no longer be given. Use this only with a relay whose policy needs no sync id.
+   * A fixed value for a relay whose admission policy needs no sync id, sent as it is. For the
+   * open-source relay's admission tokens, give `sync` the option `admissionToken` instead.
    */
   admission?: Uint8Array;
   /** How many recovery words: 12 or 24. Default 24. */

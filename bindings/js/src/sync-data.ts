@@ -8,9 +8,19 @@ import type { SyncWire } from "./protocol.ts";
 
 export const SYNC = Symbol.for("cairndb.sync");
 
+export const ADMISSION_TOKEN = Symbol.for("cairndb.sync.admissionToken");
+
+/**
+ * Gets the relay's admission token for the new database `syncId` (32 hex digits) from the app's
+ * server.
+ */
+export type AdmissionTokenSource = (syncId: string) => Uint8Array | Promise<Uint8Array>;
+
 /** Sync for one database, made by the `sync` function of `cairndb/sync`. */
 export interface Sync {
   readonly [SYNC]: SyncWire;
+  /** Stays where the app runs: a function does not cross to a Worker. */
+  readonly [ADMISSION_TOKEN]?: AdmissionTokenSource | undefined;
 }
 
 /**

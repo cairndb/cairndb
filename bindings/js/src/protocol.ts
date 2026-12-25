@@ -174,6 +174,7 @@ export type SyncCall =
   | "fingerprint"
   | "syncId"
   | "setAppToken"
+  | "giveAdmission"
   | "clearNotices"
   | "startPairing"
   | "pairWithCode"
@@ -333,6 +334,8 @@ export type EngineEvent =
   | ({ type: "recovery" } & Record<string, unknown>)
   /** Sync downloaded the content of these attachments. */
   | { type: "attachmentDownloaded"; attachments: AttachmentName[] }
+  /** The relay's admission token is needed to create the database `syncId` there. */
+  | { type: "admissionNeeded"; syncId: string }
   | { type: "syncIdentityNeeded" }
   | { type: "syncJoinFailed"; error: { code: string; reason: string } }
   | { type: "syncStartFailed"; error: { code: string; message: string } }

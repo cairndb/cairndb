@@ -26,6 +26,20 @@ const db = await createDatabase({
 });
 // #endregion open
 
+// #region admission
+const withToken = sync({
+  relay: "https://relay.example.org",
+  admissionToken: async (syncId) => {
+    // your own server, which checks who is signed in
+    const response = await fetch("/api/admission-token", { method: "POST", body: syncId });
+    if (!response.ok) throw new Error(`no admission token: ${response.status}`);
+    return new Uint8Array(await response.arrayBuffer());
+  },
+});
+
+// #endregion admission
+export { withToken };
+
 // #region create
 // on the first device, once: the database starts syncing
 const { recoveryWords } = await db.sync.create();

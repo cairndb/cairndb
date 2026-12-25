@@ -6,7 +6,7 @@
 
 import { InvalidValueError } from "./errors.ts";
 import { address } from "./open.ts";
-import { SYNC, type Sync } from "./sync-data.ts";
+import { ADMISSION_TOKEN, type AdmissionTokenSource, SYNC, type Sync } from "./sync-data.ts";
 
 export type {
   RemovedBy,
@@ -35,7 +35,7 @@ const BUILD = {
   wasm: new URL("./wasm/encryption/cairndb_wasm_bg.wasm", import.meta.url).href,
 };
 
-export type { Sync } from "./sync-data.ts";
+export type { AdmissionTokenSource, Sync } from "./sync-data.ts";
 
 /**
  * The sync options (`spec/sync.md` section 16). Each has a default; an option outside its
@@ -165,6 +165,14 @@ export interface SyncOptions extends SyncTuning {
    */
   appToken?: string;
   /**
+   * For a relay with token admission: gets the token for a new database from your app's server.
+   * CairnDB calls it with the database's sync id (32 hex digits) each time it is about to create
+   * the database on the relay, so give it at every open. Other devices need no token. When it
+   * fails, or takes more than 30 seconds, sync tries again after `retryLater`; its error goes to
+   * `onListenerError`. Several tabs may each call it.
+   */
+  admissionToken?: AdmissionTokenSource;
+  /**
    * 32 bytes that seal this device's sync keys where CairnDB keeps them, for example a key your
    * app's key management gives. Give the same bytes at every open. In Node the keys are kept
    * unsealed without it, and Node warns once; `false` keeps them unsealed on purpose, with no
@@ -221,6 +229,9 @@ export function sync(options: SyncOptions): Sync {
   if (options.appToken !== undefined && typeof options.appToken !== "string") {
     throw new InvalidValueError("invalidValue", "`appToken` must be a string");
   }
+  if (options.admissionToken !== undefined && typeof options.admissionToken !== "function") {
+    throw new InvalidValueError("invalidValue", "`admissionToken` must be a function");
+  }
   const key = options.deviceKeysKey === false ? undefined : options.deviceKeysKey;
   if (key !== undefined && (!(key instanceof Uint8Array) || key.length !== 32)) {
     throw new InvalidValueError(
@@ -232,7 +243,9 @@ export function sync(options: SyncOptions): Sync {
   for (const name of TUNING) {
     if (options[name] !== undefined) tuning[name] = options[name];
   }
+  if (options.admissionToken) tuning.askAdmission = true;
   return {
+    [ADMISSION_TOKEN]: options.admissionToken,
     [SYNC]: {
       relay,
       options: tuning,

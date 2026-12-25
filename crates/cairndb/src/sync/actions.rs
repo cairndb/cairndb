@@ -320,6 +320,9 @@ impl SyncHost {
             Action::DropBlob { sync_id, address } => {
                 self.request_blob(sync_id, address, Blob::Delete, Pending::Drop);
             }
+            Action::AdmissionNeeded { sync_id } => {
+                self.updates.push(HostUpdate::AdmissionNeeded { sync_id });
+            }
             Action::IdentityNeeded { .. } => self.updates.push(HostUpdate::IdentityNeeded),
             Action::Recovery(update) => {
                 self.recovered(db, &update, now)?;

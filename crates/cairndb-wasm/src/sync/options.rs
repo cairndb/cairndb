@@ -103,6 +103,7 @@ pub(super) fn options(value: &JsValue) -> Result<SyncOptions, Error> {
     if let Some(n) = number("paddingMinimum")? {
         options.padding_minimum = n;
     }
+    options.ask_admission = get(value, "askAdmission").as_bool() == Some(true);
     let compress = get(value, "compressBeforeEncryption");
     if !compress.is_undefined() {
         options.compress_before_encryption = compress

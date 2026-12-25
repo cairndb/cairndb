@@ -38,9 +38,10 @@ function freePort(): Promise<number> {
   });
 }
 
-/** The relay program on a free port, letting pages of `allowed` in. */
+/** The relay program on a free port, letting pages of `allowed` in, with more settings in `env`. */
 export async function startRelay(
   allowed: string,
+  env: Record<string, string> = {},
 ): Promise<{ origin: string; stop(): Promise<void> }> {
   const store = mkdtempSync(join(tmpdir(), "cairndb-browser-relay-"));
   const port = await freePort();
@@ -53,6 +54,7 @@ export async function startRelay(
       CAIRNDB_RELAY_ADMISSION: "open",
       CAIRNDB_RELAY_STORE: join(store, "relay.sqlite3"),
       CAIRNDB_RELAY_ALLOWED_ORIGINS: allowed,
+      ...env,
     },
     stdio: "ignore",
   });

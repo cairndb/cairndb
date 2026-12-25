@@ -315,12 +315,12 @@ Give `leaveOut` and `anyway` to both calls, with the same values.
 | `leaveOut` | list of fingerprints | the devices that this device removed itself | Leaves out what these devices wrote after they were removed. `[]` leaves out nothing. A device that is not removed is refused with `invalidValue`, since nothing would be left out. Changes that build on something left out stay out too, also those this device made |
 | `anyway` | boolean | `false` | Starts over although this device has not loaded the whole database, or a recovery waits for the words. The new database then has only what is here |
 | `words` | `12` or `24` | `24` | Of `startOver`: how many recovery words to make |
-| `admission` | bytes | none | Of `startOver`: what your relay asks for to accept a new database, as in `create` |
+| `admission` | bytes | none | Of `startOver`: a fixed value your relay asks for to accept a new database, as in `create`. For a relay with token admission, give the option [`admissionToken`](../relay/access.md#admission-by-token) instead |
 
 ### Limits of starting over
 
 - **`leaveOut` does not undo what a thief did before the removal**, or what a device did that nobody removed. Those changes are in the records.
-- **The relay hears of the new database last.** If it refuses, the status shows `admissionRefused`, and the old sync is already gone. Start over again, with another `admission` or relay.
+- **The relay hears of the new database last.** If it refuses, the status shows `admissionRefused`, and the old sync is already gone. Call `syncNow()` to ask again, or start over with another `admission` or relay.
 - **If the app ends before the person has the new words**, they are lost. Start over again.
 - **If the status is `stopped` with the error `firstUploadStopped`**, someone put other data where this device's first upload goes. Nothing is lost here: start over again.
 - **Do not copy the file before `pendingUp` is 0.** What a copy on another device had not sent, only the original sends.

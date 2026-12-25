@@ -19,6 +19,7 @@
 //!   (8.2 to 8.4).
 //! - `unreadable`: batches that fail their checks while this device joins (7.3).
 
+mod admission;
 mod change;
 mod left_ids;
 mod lifecycle;
@@ -59,6 +60,7 @@ use crate::device_list::{
 use crate::error::Error;
 use crate::keys::EpochKeys;
 
+use admission::Admission;
 use change::Change;
 pub use left_ids::LeftId;
 use lifecycle::Lifecycle;
@@ -367,6 +369,7 @@ pub struct DatabaseSync {
     /// The cut-offs whose batch was found held under another hash, already reported (6.6).
     splits_noticed: BTreeSet<(DeviceId, u64)>,
     create: Option<Body>,
+    admission: Admission,
     outbox_entries: VecDeque<Vec<u8>>,
     outbox_grants: VecDeque<Vec<u8>>,
     refused_grants: RefusedGrants,
@@ -772,6 +775,7 @@ impl DatabaseSync {
             passed_on: BTreeSet::new(),
             splits_noticed: BTreeSet::new(),
             create: None,
+            admission: Admission::default(),
             outbox_entries: VecDeque::new(),
             outbox_grants: VecDeque::new(),
             refused_grants: RefusedGrants::default(),
@@ -847,16 +851,6 @@ impl DatabaseSync {
         std::mem::take(&mut self.queued)
     }
 
-    /// The `createDatabase` to send before logging in, if the database is new.
-    pub(crate) fn create_request(&self) -> Option<Body> {
-        self.create.clone()
-    }
-
-    /// Whether `createDatabase` may go now: not while held back after an error.
-    pub(crate) fn wants_create(&self, now: u64) -> bool {
-        now >= self.hold
-    }
-
     /// The relay stored the database, or already held it (`databaseExists` after a reply that
     /// was lost): log in now.
     pub(crate) fn created(&mut self, out: &mut Vec<Action>) {
@@ -907,6 +901,7 @@ impl DatabaseSync {
             self.session = Session::Closed;
             self.hold = 0;
         }
+        self.admission_connection_closed();
         self.list_fetched = false;
         self.in_flight = false;
         self.exchanging = false;
@@ -1205,6 +1200,7 @@ impl DatabaseSync {
         if self.session == Session::Stopped && !self.has_left() {
             self.session = Session::Closed;
         }
+        self.admission = Admission::Unasked;
         self.hold = 0;
         self.put_after = 0;
         self.transfers.fetch_after = 0;

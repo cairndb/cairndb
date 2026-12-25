@@ -61,6 +61,15 @@ pub enum Event<'a> {
         /// The database.
         sync_id: SyncId,
     },
+    /// The app's answer to [`Action::AdmissionNeeded`]. One that comes when none is waited for,
+    /// or after the connection closed, changes nothing: the machine asks again when it needs one.
+    Admission {
+        /// The database.
+        sync_id: SyncId,
+        /// The admission value, or `None` when the app has none to give now: the machine asks
+        /// again after `retryLater`.
+        admission: Option<Vec<u8>>,
+    },
     /// Device list entries made on this device and their grants (from pairing), to send.
     AppendEntries {
         /// The database.
@@ -386,6 +395,13 @@ pub enum Action {
         /// [`SyncState::paired_adds`](super::SyncState::paired_adds)): after a restart the app hears
         /// which device was added.
         paired_adds: Vec<Hash>,
+    },
+    /// The new database is about to be created on the relay, and
+    /// [`SyncOptions::ask_admission`](super::SyncOptions::ask_admission) is set: ask the app for
+    /// the relay's admission value, and give it with [`Event::Admission`] within 30 seconds.
+    AdmissionNeeded {
+        /// The database.
+        sync_id: SyncId,
     },
     /// The relay stored the new database (`createDatabase`): a restart logs in rather than
     /// creating it again.

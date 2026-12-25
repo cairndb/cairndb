@@ -356,6 +356,23 @@ impl WasmSync {
         self.call(db, |host, db| host.sync_now(db, millis(now)))
     }
 
+    /// The app's answer to an `admissionNeeded` update for the database `sync_id` (32 hex digits):
+    /// the relay's admission token, or `undefined` when it has none to give now.
+    #[wasm_bindgen(js_name = giveAdmission)]
+    pub fn give_admission(
+        &mut self,
+        db: &mut WasmDatabase,
+        sync_id: &str,
+        token: &JsValue,
+        now: f64,
+    ) -> JsResult<()> {
+        let sync_id = hex_bytes(sync_id, "a database's sync id").map_err(|e| js(&e))?;
+        let token = optional_bytes(token, "admissionToken").map_err(|e| js(&e))?;
+        self.call(db, |host, db| {
+            host.give_admission(db, sync_id, token, millis(now))
+        })
+    }
+
     #[wasm_bindgen(js_name = clearNotices)]
     pub fn clear_notices(&mut self, db: &mut WasmDatabase, now: f64) -> JsResult<()> {
         self.call(db, |host, db| host.clear_notices(db, millis(now)))
