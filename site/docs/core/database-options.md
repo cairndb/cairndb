@@ -47,7 +47,7 @@ A URL names a module that exports the functions. A database in a Worker or worke
 | `requireIndex` | boolean | `false` | Queries with conditions or a sort fail with `noIndex` when no index serves them. In browsers, for this tab's queries. See [Queries](queries.md#indexes) |
 | `log` | object | none | A log callback. See [Events and logs](events-and-logs.md) |
 | `on` | object | none | Event listeners, connected before the database opens |
-| `onListenerError` | function | `reportError`, or `console.error` where there is none | Gets each error thrown by your own functions that the database calls (event listeners, live query listeners, the log callback), and the error of a live query that has no error function. The database carries on either way |
+| `onListenerError` | function | `reportError`, or `console.error` where there is none | Gets each error thrown by your own functions that the database calls (event listeners, live query listeners, the log callback, `admissionToken`), and the error of a live query that has no error function. The database carries on either way |
 
 ## Speed, memory and disk
 

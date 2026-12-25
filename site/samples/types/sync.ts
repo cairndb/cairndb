@@ -1,4 +1,4 @@
-// Samples of the page "Sync" (docs/sync.md). Type-checked by the site's build; two devices
+// Samples of the pages "Sync" (docs/sync.md) and "Who may use your relay" (docs/relay/access.md). Type-checked by the site's build; two devices
 // syncing through the relay program are tested in bindings/js (test/sync.test.ts).
 import { createDatabase } from "cairndb";
 
@@ -27,18 +27,22 @@ const db = await createDatabase({
 // #endregion open
 
 // #region admission
-const withToken = sync({
-  relay: "https://relay.example.org",
-  admissionToken: async (syncId) => {
-    // your own server, which checks who is signed in
-    const response = await fetch("/api/admission-token", { method: "POST", body: syncId });
-    if (!response.ok) throw new Error(`no admission token: ${response.status}`);
-    return new Uint8Array(await response.arrayBuffer());
-  },
+const shop = await createDatabase({
+  name: "shop",
+  collections,
+  encryption: encryption({ key: await keyFromYourServer() }),
+  sync: sync({ relay: "https://relay.example.org", admissionToken }),
 });
 
+/** Asks your own server, which checks who is signed in. */
+async function admissionToken(syncId: string): Promise<Uint8Array> {
+  const response = await fetch("/api/admission-token", { method: "POST", body: syncId });
+  if (!response.ok) throw new Error(`no admission token: ${response.status}`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
 // #endregion admission
-export { withToken };
+export { shop };
 
 // #region create
 // on the first device, once: the database starts syncing

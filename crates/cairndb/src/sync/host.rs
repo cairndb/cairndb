@@ -156,8 +156,9 @@ impl SyncHost {
     ///
     /// `invalidValue` when the database was opened with [`Durability::Normal`], is a file with
     /// no encryption at rest and `new` does not say it is plain on purpose, already syncs,
-    /// or `new` holds an origin or options that are not valid; `storage` or the key store's
-    /// error when keeping what sync needs fails.
+    /// `new` holds an origin or options that are not valid, or `admission` is given with
+    /// [`SyncOptions::ask_admission`](cairndb_sync::protocol::SyncOptions::ask_admission); `storage`
+    /// or the key store's error when keeping what sync needs fails.
     pub fn create(
         db: &mut Database,
         new: NewSync<'_>,
@@ -170,6 +171,7 @@ impl SyncHost {
             return Err(invalid("the database already syncs"));
         }
         let mut host = Self::new(new)?;
+        host.check_admission(admission.as_deref())?;
         keys::forget_pending(db, host.store.as_ref())?;
         let device = keys::make_pending(db, host.store.as_ref())?;
         let fingerprint = device.public_keys().fingerprint();
@@ -203,6 +205,16 @@ impl SyncHost {
         host.sync_id = Some(made.sync_id);
         host.keys = Some(fingerprint);
         Ok(host)
+    }
+
+    /// An app gives one fixed admission value, or is asked for each.
+    pub(super) fn check_admission(&self, fixed: Option<&[u8]>) -> Result<()> {
+        if fixed.is_some() && self.options.ask_admission {
+            return Err(invalid(
+                "give a fixed `admission` or the option `admissionToken`, not both",
+            ));
+        }
+        Ok(())
     }
 
     /// A host for a device that will join a database by pairing ([`SyncHost::pair_with_code`]).

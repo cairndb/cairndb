@@ -4,7 +4,7 @@
 use cairndb_core::{Database, Error, ErrorKind, Result};
 use cairndb_crypto::{OsRandom, PrivateKeys};
 use cairndb_sync::device_list::{Fingerprint, SyncId};
-use cairndb_sync::protocol::{CodeInput, CodeKind, Event, PairingCode, PairingId};
+use cairndb_sync::protocol::{AdmissionValue, CodeInput, CodeKind, Event, PairingCode, PairingId};
 
 use super::host::{SyncHost, check_empty, invalid, send_error};
 use super::keys;
@@ -294,6 +294,7 @@ impl SyncHost {
         now: u64,
     ) -> Result<()> {
         let now = self.begin(now)?;
+        let admission = admission.map(AdmissionValue::new);
         self.handle(db, Event::Admission { sync_id, admission }, now)?;
         self.after(db, now)
     }

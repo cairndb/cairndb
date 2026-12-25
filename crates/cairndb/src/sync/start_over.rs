@@ -427,7 +427,9 @@ impl SyncHost {
     ///
     /// As [`SyncHost::start_over_preview`], and `invalidValue` when `new.token` is not of a
     /// preview that still holds (show it again), when [`StartOverOptions::leave_out`] is `None` and
-    /// the preview has work this device may have written itself ([`SetAsideDevice::maybe_own`]), or
+    /// the preview has work this device may have written itself ([`SetAsideDevice::maybe_own`]), when
+    /// `new.admission` is given with
+    /// [`SyncOptions::ask_admission`](cairndb_sync::protocol::SyncOptions::ask_admission), or
     /// when the relay's origin is not valid;
     /// `storage` or the key store's error when keeping what the new database needs fails. The old database goes on then.
     pub fn start_over(
@@ -443,6 +445,7 @@ impl SyncHost {
         let unread_batches = self.unread_batches();
         // All that can be refused is, before any key is made.
         self.connection_to(new.origin)?;
+        self.check_admission(new.admission.as_deref())?;
         let (leave_out, work) = self.outcome(db, &old, new.options)?;
         old.check_token(&new.token, &work, &leave_out)?;
         let unsure = work.set_aside.values().any(|work| work.maybe_own > 0);

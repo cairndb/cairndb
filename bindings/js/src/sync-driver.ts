@@ -152,6 +152,9 @@ const NEED_NO_HOST: ReadonlySet<SyncCall> = new Set([
   "giveAdmission",
 ]);
 
+/** The host's updates that go to the sessions as they are. */
+const PASSED_ON = new Set(["pairing", "recovery", "admissionNeeded", "attachmentDownloaded"]);
+
 export class SyncDriver {
   readonly #sync: WasmSync;
   readonly #wire: SyncWire;
@@ -316,7 +319,6 @@ export class SyncDriver {
     if (this.#failed && !NEED_NO_HOST.has(call)) this.#remakeNow();
     switch (call) {
       case "create": {
-        this.#refuseTwoAdmissions(args[0]);
         const words = this.#step(() =>
           this.#sync.create(db(), {
             ...this.#config(),
@@ -328,7 +330,6 @@ export class SyncDriver {
         return { recoveryWords: words };
       }
       case "startOver": {
-        this.#refuseTwoAdmissions((args[0] as { admission?: unknown }).admission);
         const options = { ...(args[0] as object), origin: this.#wire.relay };
         const made = this.#step(() =>
           this.#sync.startOver(
@@ -464,16 +465,6 @@ export class SyncDriver {
     }
   }
 
-  /** The option `admissionToken` and a fixed `admission` exclude each other. */
-  #refuseTwoAdmissions(admission: unknown): void {
-    if (admission !== undefined && this.#wire.options?.askAdmission) {
-      throw syncError(
-        "invalidValue",
-        "give `admission` or the option `admissionToken` of `sync`, not both",
-      );
-    }
-  }
-
   /** Whether a recovery waits for the recovery words. */
   #needsWords(): boolean {
     if (!this.#sync.running) return false;
@@ -590,17 +581,13 @@ export class SyncDriver {
     for (const update of this.#sync.takeUpdates()) {
       const { type, ...data } = update as { type: string; kind?: string };
       const event =
-        type === "pairing" || type === "recovery"
-          ? { type, ...data }
-          : type === "identityNeeded"
-            ? { type: "syncIdentityNeeded" }
-            : type === "admissionNeeded"
+        type === "identityNeeded"
+          ? { type: "syncIdentityNeeded" }
+          : type === "joinFailed"
+            ? { type: "syncJoinFailed", ...data }
+            : PASSED_ON.has(type)
               ? { type, ...data }
-              : type === "joinFailed"
-                ? { type: "syncJoinFailed", ...data }
-                : type === "attachmentDownloaded"
-                  ? { type, ...data }
-                  : undefined;
+              : undefined;
       if (event) this.#host.broadcast(event as EngineEvent);
       over ||= type === "recovery" && data.kind !== "joining";
     }

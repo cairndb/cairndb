@@ -41,6 +41,10 @@ Set `CAIRNDB_RELAY_ADMISSION=token`, and put the key in a file, one key per line
 -v /etc/cairndb/admission-keys:/run/admission-keys:ro -e CAIRNDB_RELAY_ADMISSION_KEYS_FILE=/run/admission-keys
 ```
 
+Also set `CAIRNDB_RELAY_DATABASES_PER_SUBJECT`, for example to 10: the number of databases one account may ever create. **Without it there is no limit**, and one signed-in account could fill your relay.
+
+With the Compose file of [Run a relay](../relay.md), set these variables there, and add the key file under `volumes`.
+
 On Linux, make the file readable by the relay's user only (`chmod 600`), or the relay warns at start.
 
 The key can also be given in `CAIRNDB_RELAY_ADMISSION_KEYS`, but prefer the file. A variable shows in `docker inspect`, and the system shows a process's first environment to its own user and to root (on Linux, in `/proc/<pid>/environ`), although the relay removes the key from it once read. The relay never prints a key.
@@ -57,20 +61,29 @@ Read the key from its hexadecimal form, and keep the token short-lived:
 ```ts file=samples/run/admission-token.ts region=use
 ```
 
+- **Take the account's id from your own session,** never from the request. Take only the sync id from the request, and accept only 32 hexadecimal digits.
+- **Limit how often one account may ask for a token.**
+- **Answer with the token's bytes** as the body (`application/octet-stream`), not as JSON or text.
 - **Treat a token like a session token.** Send it only over HTTPS and never log it. Anyone who holds a valid one can create that one database first, and the device must then start again with a new sync id. It gives no access to any other database.
 - **Use an opaque id as the subject**, never an email address or a name: the relay keeps a SHA-256 of it. `CAIRNDB_RELAY_DATABASES_PER_SUBJECT` limits how many databases one subject may ever create; past it, the relay answers `quotaExceeded`. A token with an empty subject is not counted.
 
 ### 4. Get the token in your app
+
+:::note
+
+`admissionToken` comes with the release after 0.1.0-alpha.1. That version ignores it, and the relay answers `admissionRefused`.
+
+:::
 
 Give `sync` the option `admissionToken`, a function that asks your server:
 
 ```ts file=samples/types/sync.ts region=admission
 ```
 
-CairnDB calls it with the sync id, 32 hexadecimal digits, each time it is about to create the database on the relay. That can be later than `create`, for example when the device was offline. So give the option every time you open the database. The token is not kept on disk.
+On the first device, turn sync on with [`db.sync.create()`](../sync.md). CairnDB calls your function with the sync id, 32 hexadecimal digits, each time it is about to create the database on the relay. That can be later than `create`, for example when the device was offline. So give the option every time you open the database. The token is not kept on disk.
 
 - **If your function fails, or takes more than 30 seconds,** sync tries again after a minute (`retryLater`). The status shows the error `admissionUnavailable`, and your function's own error goes to `onListenerError`. People can go on writing meanwhile.
-- **If the relay refuses the token,** sync stops, and the status shows `admissionRefused` or `quotaExceeded`. Call `db.sync.syncNow()` to try again with a new token.
+- **If the relay refuses the token,** sync stops, and the status shows `admissionRefused` or `quotaExceeded`. Call `db.sync.syncNow()` to try again with a new token. After `quotaExceeded`, first raise the account's limit on the relay.
 - **In a browser,** each tab that has the database open may ask your server. Only one token is used.
 
 ### When the relay refuses a token

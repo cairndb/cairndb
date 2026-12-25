@@ -10,6 +10,7 @@ use cairndb_crypto::{Key, check_values_match};
 use crate::batch::{Link, OwnChain};
 use crate::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 use crate::protocol::codes::ErrorCode;
+use crate::protocol::database::AdmissionValue;
 use crate::protocol::pairing::{PairingError, PairingId, PairingUpdate};
 use crate::protocol::recovery::RecoveryUpdate;
 use crate::protocol::state::{RelayFaults, RemovedWork};
@@ -68,7 +69,7 @@ pub enum Event<'a> {
         sync_id: SyncId,
         /// The admission value, or `None` when the app has none to give now: the machine asks
         /// again after `retryLater`.
-        admission: Option<Vec<u8>>,
+        admission: Option<AdmissionValue>,
     },
     /// Device list entries made on this device and their grants (from pairing), to send.
     AppendEntries {
