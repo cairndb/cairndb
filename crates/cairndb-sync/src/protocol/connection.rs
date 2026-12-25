@@ -816,6 +816,9 @@ impl Connection {
         match event {
             Event::Start => {
                 if self.phase == Phase::Off {
+                    for db in self.databases.values_mut() {
+                        db.started();
+                    }
                     self.connect(now, out);
                 }
             }

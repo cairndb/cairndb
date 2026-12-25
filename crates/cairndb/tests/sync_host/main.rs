@@ -52,6 +52,7 @@ macro_rules! host {
     }};
 }
 
+mod admission;
 mod after_theft;
 mod attachment_options;
 mod attachments;

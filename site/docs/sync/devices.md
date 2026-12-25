@@ -315,7 +315,7 @@ Give `leaveOut` and `anyway` to both calls, with the same values.
 | `leaveOut` | list of fingerprints | the devices that this device removed itself | Leaves out what these devices wrote after they were removed. `[]` leaves out nothing. A device that is not removed is refused with `invalidValue`, since nothing would be left out. Changes that build on something left out stay out too, also those this device made |
 | `anyway` | boolean | `false` | Starts over although this device has not loaded the whole database, or a recovery waits for the words. The new database then has only what is here |
 | `words` | `12` or `24` | `24` | Of `startOver`: how many recovery words to make |
-| `admission` | bytes | none | Of `startOver`: a fixed value your relay asks for to accept a new database, as in `create`. For a relay with token admission, give the option [`admissionToken`](../relay/access.md#admission-by-token) instead |
+| `admission` | bytes | none | Of `startOver`: a fixed value your relay asks for to accept a new database, as in `create`. For a relay with token admission, give the option [`admissionToken`](../relay/access.md#admission-by-token) instead: both together fail with `invalidValue` |
 
 ### Limits of starting over
 

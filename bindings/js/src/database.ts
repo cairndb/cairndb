@@ -41,6 +41,7 @@ import type {
   Shapes,
 } from "./schema.ts";
 import { DatabaseSync, type PairingEvent, type RecoveryEvent, type SyncStatus } from "./sync.ts";
+import { AdmissionAnswers } from "./sync-admission.ts";
 import type { AdmissionTokenSource } from "./sync-data.ts";
 import {
   runTransaction,
@@ -192,7 +193,7 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
   readonly #exports = new ExportStreams();
   readonly #downloads = new Downloads();
   readonly #attachments: boolean;
-  readonly #admissionToken: AdmissionTokenSource | undefined;
+  readonly #admission: AdmissionAnswers | undefined;
   readonly #log: LogOptions | undefined;
   readonly #onListenerError: ListenerErrorHandler | undefined;
   #queryOptions: QueryOptions;
@@ -230,7 +231,13 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     this.#log = settings.log;
     this.#onListenerError = settings.onListenerError;
     this.#attachments = settings.attachments ?? false;
-    this.#admissionToken = settings.admissionToken;
+    if (settings.admissionToken) {
+      this.#admission = new AdmissionAnswers(
+        settings.admissionToken,
+        (request) => this.#request(request),
+        (error) => reportListenerError(error, this.#onListenerError),
+      );
+    }
     this.#internals = {
       request: (request) => this.#request(request),
       write: (ops) => this.#write(ops),
@@ -607,32 +614,6 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
     }
   }
 
-  /**
-   * Asks the app for the relay's admission token and gives sync the answer. An error of the app's
-   * function goes to `onListenerError`; sync hears that there is no token, and asks again later.
-   */
-  async #giveAdmission(syncId: string): Promise<void> {
-    // Another tab, whose app gave the function, answers.
-    if (!this.#admissionToken) return;
-    let token: Uint8Array | undefined;
-    try {
-      const given: unknown = await this.#admissionToken(syncId);
-      if (!(given instanceof Uint8Array) || given.length === 0) {
-        throw new InvalidValueError(
-          "invalidValue",
-          "`admissionToken` must give the token's bytes, as a Uint8Array",
-        );
-      }
-      token = given;
-    } catch (error) {
-      reportListenerError(error, this.#onListenerError);
-    }
-    // The database may have closed meanwhile.
-    await this.#request({ op: "sync", call: "giveAdmission", args: [syncId, token] }).catch(
-      () => {},
-    );
-  }
-
   #onEvent(event: EngineEvent): void {
     switch (event.type) {
       case "live":
@@ -648,7 +629,7 @@ export class Database<S extends Record<string, Shape> = Record<string, never>> {
         passLogEntry(this.#log, event, this.#onListenerError);
         return;
       case "admissionNeeded":
-        void this.#giveAdmission(event.syncId);
+        this.#admission?.asked(event.syncId);
         return;
       case "attachmentDownloaded":
         this.#downloads.ended(event.attachments);

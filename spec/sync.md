@@ -362,7 +362,7 @@ When an app turns sync on for a database that has never synced:
 
 1. The device makes the recovery root (returned to the app, encryption.md section 6), the identity's keys, its own device keys for this database, a random sync id and epoch 1's database key.
 2. It signs a `create` with the identity, naming its own keys and every device id under which its log holds writes (at most 512, section 14), and holding the identity's grant of epoch 1, and makes a grant of epoch 1 to itself. It MUST keep the entry, the grant and the first rows of its sync state in one transaction: an app that ends in between then finds a database that syncs, or one that never did.
-3. It sends `createDatabase` with the entry, the grants and the app's admission value. The app gives one value beforehand or, with the option `admissionToken` (section 16), is asked for one with the sync id each time `createDatabase` is about to go, since a value may name the sync id and be short-lived (10.3). The device does not keep a value it asked for across a restart or a closed connection. When the app has none to give, or gives none within 30 seconds, the status shows `admissionUnavailable`, and the device asks again after `retryLater`. After `admissionRefused` it does not send `createDatabase` again until the app asks for an exchange or sync starts anew. The relay checks the entry (6.2) and that no database has this sync id (else `databaseExists`), and asks its admission policy (10.3; else `admissionRefused`). Then it stores all of it in one transaction.
+3. It sends `createDatabase` with the entry, the grants and the app's admission value. The app gives one value beforehand or, with the option `admissionToken` (section 16), is asked for one with the sync id each time `createDatabase` is about to go, since a value may name the sync id and be short-lived (10.3). The device does not keep a value it asked for across a restart or a closed connection. When the app has none to give, or gives none within 30 seconds, the status shows `admissionUnavailable`, and the device asks again after `retryLater`. By itself it asks at most after 1 second, then after waits that double up to `retryLater`, whatever the relay answers and also on a new connection, so that a relay cannot turn devices against the app's server. After `admissionRefused` or `quotaExceeded` it does not send `createDatabase` again until the app asks for an exchange (`syncNow`) or starts sync again; the app is then asked at once. A value given beforehand and `admissionToken` together are refused with `invalidValue`; a database that was made with one and is opened with `admissionToken` uses what the app gives when asked. The relay checks the entry (6.2) and that no database has this sync id (else `databaseExists`), and asks its admission policy (10.3; else `admissionRefused`). Then it stores all of it in one transaction.
 4. It logs in, and syncs its log as batches like any device (7.5).
 
 Unless the app keeps it (encryption.md section 11), the device then forgets the root and the identity's private keys.
@@ -667,7 +667,7 @@ When the recovery words are lost or someone else has them, or the relay is gone 
 5. **One transaction** in the file takes back the work, renames the ids, removes all state of the old sync, and writes that of the new one with its signed `create` ([storage.md section 15.1](storage.md#151-tables-for-sync-and-encryption-phase-2)). Before it, the old database is whole; after it, the new one.
 6. **Then it forgets its old device keys**, the earlier ones too, and creates the database at the relay, the same one or another. It sends its log (7.9, "The first upload") and every attachment it holds whole.
 
-The relay hears of it only after step 5. If it answers `admissionRefused`, nothing of the old sync is left, and the person starts over again with another admission value or relay. If the app ends before it has shown the new words, the person starts over again too.
+The relay hears of it only after step 5. If it answers `admissionRefused`, nothing of the old sync is left, and the app asks for an exchange to try again (7.2 step 3), or the person starts over again with another admission value or relay. If the app ends before it has shown the new words, the person starts over again too.
 
 A database cannot start over if what the new one would hold has writes of more than 512 device ids (section 14). The preview says so: the app exports it and imports that into a new one.
 
@@ -1066,7 +1066,7 @@ Every trade-off is an option with a default ([ADR 0012](../decisions/0012-sync-p
 | `sync` | `on`, `off`, per database; `pause` and `resume` at any time | `off` |
 | Per collection | a local-only collection never syncs ([data-model.md section 3.1](data-model.md#31-local-only-collections)) | synced |
 | `relay` or `store` | a relay origin, or an object store (section 11) | none: the app gives one to turn sync on |
-| `admissionToken` | how the app gives the relay's admission value for a new database when asked, given its sync id (7.2 step 3) | none: a value given beforehand, or none |
+| `admissionToken` | how the app gives the relay's admission value for a new database when asked, given its sync id (7.2 step 3); with a relay only | none: the device sends the value given beforehand, if any |
 | `when` | `live`, `interval`, `manual` | `live` |
 | `interval` | milliseconds between exchanges with a store, over HTTPS, or in `interval` mode | 30,000 |
 | `batchWindow` | milliseconds, 0 or more (0: no transaction waits for a window) | 2,000 |
@@ -1102,7 +1102,7 @@ Relay operator settings (not app options): its public origin (7.1), admission po
 
 An option outside its values is refused with `invalidValue`, and the message names the option.
 
-Some protocol timings are fixed, as they have no trade-off for an app: the challenge wait (4.2), the mailbox read times and the not-added window (9.3), and the minute after which a connection resets its backoff (4.2).
+Some protocol timings are fixed, as they have no trade-off for an app: the challenge wait (4.2), the 30 seconds for an admission value (7.2), under the minute after which the relay closes a connection with no login, the mailbox read times and the not-added window (9.3), and the minute after which a connection resets its backoff (4.2).
 
 **Safety floors, not options:** sealing and signing (encryption.md); every check of sections 6 to 10 on receipt; no gaps and the order of section 7; a sealed batch sent only as the same bytes; the device list rules of section 6; the relay's refusals; the limits of section 14, including the longest retry time a relay may set (24 hours); the random reconnect wait (4.2); a pairing of at most 10 minutes (9.3).
 

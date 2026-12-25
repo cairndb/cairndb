@@ -172,7 +172,7 @@ describe("a relay with token admission", { skip: relayMissing() }, () => {
       await db.collections.notes.insert({ id: "1", text: "meanwhile" });
       await upToDate(db);
       assert.deepEqual(
-        errors.map((error) => (error as Error).message.slice(0, 16)),
+        errors.map((error) => (error as Error).message.replace(/ must give .*/, "")),
         ["signed out", "server down", "`admissionToken`"],
       );
       assert.equal((await db.sync.status())?.error, null);

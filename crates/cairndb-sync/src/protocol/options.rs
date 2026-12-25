@@ -174,10 +174,9 @@ pub struct SyncOptions {
     /// devices put, up to 4 GiB each whatever the collection's `maxSize`.
     pub attachment_download: AttachmentDownload,
     /// Whether the app gives an admission value when asked, by
-    /// [`Action::AdmissionNeeded`](super::Action::AdmissionNeeded), each time a new database is about to be created on the
-    /// relay (7.2 step 3), rather than one fixed value in
-    /// [`NewDatabase::admission`](super::NewDatabase::admission), which goes first. Default
-    /// false.
+    /// [`Action::AdmissionNeeded`](super::Action::AdmissionNeeded), each time a new database is
+    /// about to be created on the relay (7.2 step 3). It then replaces a fixed value in
+    /// [`NewDatabase::admission`](super::NewDatabase::admission). Default false.
     pub ask_admission: bool,
     /// What a device sets aside above one cut-off, and above all of them, in bytes (6.6). Fixed
     /// for apps: a test sets less, to pass it with little work.

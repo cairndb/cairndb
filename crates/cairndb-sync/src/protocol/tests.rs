@@ -2,6 +2,7 @@
 //! keepalive, backoff, `goodbye`, refused messages, and the results of `putBatches`. The
 //! property test in `tests/protocol.rs` runs whole devices against a relay.
 
+mod admission;
 mod slow_links;
 
 use std::collections::BTreeMap;
@@ -46,7 +47,8 @@ impl Fixture {
                 device: PrivateKeys::from_seeds(&seeds),
                 device_ids: vec![DEVICE_ID],
                 epoch_key: Key::from_bytes([1; 32]),
-                admission: None,
+                // One given beforehand, which what the app gives when asked replaces.
+                admission: options.ask_admission.then(|| b"fixed".to_vec()),
             },
             &random,
         )
@@ -965,131 +967,4 @@ fn a_rate_limited_login_holds_that_database_alone() {
             .any(|m| matches!(&m.body, Body::Login { sync_ids, .. } if sync_ids == &[other])),
         "{again:?}"
     );
-}
-
-/// The relay's `error` with `code`.
-fn refusal(code: super::codes::ErrorCode) -> Body {
-    Body::Error {
-        code: code.code(),
-        value: Value::Null,
-    }
-}
-
-#[test]
-fn a_create_the_relay_refuses_waits_for_the_app() {
-    let refused = super::codes::ErrorCode::AdmissionRefused;
-    let mut f = Fixture::new();
-    f.handle(Event::Start);
-    let create = sent(&f.handle(Event::Connected));
-    assert_eq!(
-        sent(&f.receive(create[0].request_id, refusal(refused))),
-        [],
-        "not sent again by itself"
-    );
-    let status = f.connection.status(&SYNC_ID).unwrap();
-    assert_eq!(status.state, super::State::Stopped);
-    assert_eq!(status.error.map(|e| e.name), Some("admissionRefused"));
-    let again = sent(&f.handle(Event::SyncNow));
-    assert!(matches!(again[0].body, Body::CreateDatabase { .. }));
-}
-
-/// A new database whose app is asked for the admission value, connected; the actions of that.
-fn asking() -> (Fixture, Vec<Action>) {
-    let mut f = Fixture::with(SyncOptions {
-        ask_admission: true,
-        ..SyncOptions::default()
-    });
-    f.handle(Event::Start);
-    let actions = f.handle(Event::Connected);
-    let nonce = [5; 32];
-    f.receive(0, Body::Challenge { version: 1, nonce });
-    (f, actions)
-}
-
-const ASKS: Action = Action::AdmissionNeeded { sync_id: SYNC_ID };
-
-fn answer(admission: Option<&[u8]>) -> Event<'static> {
-    Event::Admission {
-        sync_id: SYNC_ID,
-        admission: admission.map(<[u8]>::to_vec),
-    }
-}
-
-/// The admission value of the only message in `actions`, a `createDatabase`, and its request id.
-fn created_with(actions: &[Action]) -> (Option<Vec<u8>>, u32) {
-    let [message] = &sent(actions)[..] else {
-        panic!("one message: {actions:?}");
-    };
-    let Body::CreateDatabase { admission, .. } = &message.body else {
-        panic!("a createDatabase: {message:?}");
-    };
-    (admission.clone(), message.request_id)
-}
-
-#[test]
-fn the_app_is_asked_for_the_admission_value_before_each_create() {
-    let (mut f, actions) = asking();
-    assert!(actions.contains(&ASKS));
-    assert_eq!(sent(&actions), [], "nothing goes before the answer");
-    let (value, id) = created_with(&f.handle(answer(Some(b"one"))));
-    assert_eq!(value.as_deref(), Some(&b"one"[..]));
-    // A second tab's answer is not needed.
-    assert_eq!(f.handle(answer(Some(b"other"))), []);
-
-    // Refused: it waits for the app, then asks for another value.
-    let refused = super::codes::ErrorCode::AdmissionRefused;
-    assert_eq!(f.receive(id, refusal(refused)), []);
-    let again = f.handle(Event::SyncNow);
-    assert_eq!(again, [ASKS]);
-    let (value, id) = created_with(&f.handle(answer(Some(b"two"))));
-    assert_eq!(value.as_deref(), Some(&b"two"[..]));
-
-    // The reply is lost: a fresh value for the next connection.
-    f.handle(Event::Closed);
-    f.now += 60_000;
-    f.handle(Event::Timer);
-    let actions = f.handle(Event::Connected);
-    assert!(actions.contains(&ASKS));
-    let (_, next) = created_with(&f.handle(answer(Some(b"three"))));
-    assert_ne!(id, next);
-    let exists = super::codes::ErrorCode::DatabaseExists;
-    let created = f.receive(next, refusal(exists));
-    assert!(created.contains(&Action::Created { sync_id: SYNC_ID }));
-}
-
-#[test]
-fn without_an_admission_value_sync_asks_again_later() {
-    let error = |f: &Fixture| {
-        let error = f.connection.status(&SYNC_ID).unwrap().error.unwrap();
-        (error.name, error.retry_at)
-    };
-    let later = SyncOptions::default().retry_later;
-
-    let (mut f, _) = asking();
-    assert_eq!(f.handle(answer(None)), []);
-    let at = f.now + later;
-    assert_eq!(error(&f), ("admissionUnavailable", Some(at)));
-    // Another tab has one after all.
-    created_with(&f.handle(answer(Some(b"late"))));
-
-    // No answer: given up after 30 seconds, and asked again after the wait.
-    let (mut f, _) = asking();
-    assert_eq!(f.wait(29_999), []);
-    f.now += 1;
-    assert_eq!(f.connection.wakes_at(), Some(f.now));
-    let actions = f.handle(Event::Timer);
-    assert!(!actions.contains(&ASKS));
-    let at = f.now + later;
-    assert_eq!(error(&f), ("admissionUnavailable", Some(at)));
-    f.wait(later - 1);
-    f.now = at;
-    assert!(f.handle(Event::Timer).contains(&ASKS));
-
-    // An answer that comes once the connection closed is not kept: it may expire.
-    let (mut f, _) = asking();
-    f.handle(Event::Closed);
-    assert_eq!(f.handle(answer(Some(b"old"))), []);
-    f.now += 60_000;
-    f.handle(Event::Timer);
-    assert!(f.handle(Event::Connected).contains(&ASKS));
 }

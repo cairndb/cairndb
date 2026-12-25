@@ -1,7 +1,9 @@
 //! One database's sync on a connection (`spec/sync.md` sections 7.2 to 7.6): what it holds of
 //! the device list, keys and batches, and the exchange with the relay, one request at a time.
 //!
-//! - this file: the state, creating, joining and resuming, the next request of an exchange,
+//! - `admission`: creating the database on the relay, and the admission value the app is asked
+//!   for (7.2).
+//! - this file: the state, joining and resuming, the next request of an exchange,
 //!   heads and status.
 //! - `receive`: entries, grants and batches from the relay, and taking transactions in (7.4,
 //!   7.6).
@@ -60,7 +62,8 @@ use crate::device_list::{
 use crate::error::Error;
 use crate::keys::EpochKeys;
 
-use admission::Admission;
+pub use admission::AdmissionValue;
+use admission::{Admission, AskPace};
 use change::Change;
 pub use left_ids::LeftId;
 use lifecycle::Lifecycle;
@@ -370,6 +373,7 @@ pub struct DatabaseSync {
     splits_noticed: BTreeSet<(DeviceId, u64)>,
     create: Option<Body>,
     admission: Admission,
+    ask_pace: AskPace,
     outbox_entries: VecDeque<Vec<u8>>,
     outbox_grants: VecDeque<Vec<u8>>,
     refused_grants: RefusedGrants,
@@ -776,6 +780,7 @@ impl DatabaseSync {
             splits_noticed: BTreeSet::new(),
             create: None,
             admission: Admission::default(),
+            ask_pace: AskPace::default(),
             outbox_entries: VecDeque::new(),
             outbox_grants: VecDeque::new(),
             refused_grants: RefusedGrants::default(),
@@ -1200,7 +1205,7 @@ impl DatabaseSync {
         if self.session == Session::Stopped && !self.has_left() {
             self.session = Session::Closed;
         }
-        self.admission = Admission::Unasked;
+        self.ask_admission_anew();
         self.hold = 0;
         self.put_after = 0;
         self.transfers.fetch_after = 0;
