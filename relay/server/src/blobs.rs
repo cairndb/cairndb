@@ -156,7 +156,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     /// `malformed` unless it starts at 0, `tooLarge` over the relay's largest blob, and
     /// `quotaExceeded` when its whole size does not fit the database's quota, against which it
     /// counts from its first part.
-    fn may_start(&self, sync_id: &SyncId, offset: u64, size: u64) -> Result<(), ErrorCode> {
+    fn may_start(&mut self, sync_id: &SyncId, offset: u64, size: u64) -> Result<(), ErrorCode> {
         if offset != 0 {
             return Err(ErrorCode::Malformed);
         }
@@ -164,7 +164,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             return Err(ErrorCode::TooLarge);
         }
         if let Some(quota) = self.settings.quota_bytes {
-            let used = self.store.used(sync_id).map_err(store)?;
+            let used = self
+                .make_room_for(sync_id, size, quota)
+                .map_err(|refusal| refusal.code)?;
             if used.saturating_add(size) > quota {
                 return Err(ErrorCode::QuotaExceeded);
             }

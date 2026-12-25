@@ -77,7 +77,7 @@ impl Pending {
 }
 
 /// What became of a batch given to [`DatabaseSync::take`].
-enum Taking {
+pub(super) enum Taking {
     /// Stored, or held already: the fetched vector may move past it.
     Kept {
         /// The bytes of its transactions that go to the core's quarantine now.
@@ -248,8 +248,9 @@ impl DatabaseSync {
     /// A key came: what waited for one is tried again.
     pub(super) fn key_came(&mut self, out: &mut Vec<Action>) {
         // A batch refused for want of this key is asked for again.
-        self.batches_due |= !self.refused.is_empty();
+        self.batches_due |= !self.refused.is_empty() || !self.no_room.is_empty();
         self.refused.clear();
+        self.no_room.clear();
         self.snapshot_key_came();
         self.retry_waiting(out);
         self.retry_waiting_reports(out);
@@ -258,8 +259,8 @@ impl DatabaseSync {
     /// The relay's `batches`: each taken in with every check of `spec/encryption.md` 9.4. A
     /// batch that waits is kept while the waiting batches take at most half of
     /// `catchUpMemory`, and all held batches at most all of it; beyond that, it and the later
-    /// batches of its device id in this reply are dropped and fetched again. A batch that fails
-    /// its checks stops its device id the same way, and is fetched again at the next exchange.
+    /// batches of its device id are dropped, and fetched again once there is room, or at the next
+    /// exchange. A batch that fails its checks stops its device id until the next exchange.
     ///
     /// A few megabytes of batches can decompress to far more. So once what is held passed
     /// `catchUpMemory`, the rest of the reply is not opened, and is fetched again once the core
@@ -314,6 +315,17 @@ impl DatabaseSync {
                 self.advance_fetched(device_id, number);
                 continue;
             }
+            let fetched = self.fetched.get(&device_id).copied().unwrap_or(0);
+            if self.chains.contains_key(&device_id) && number > fetched.saturating_add(1) {
+                // Asked for before this device had new keys: those from the first that another
+                // copy made are fetched again, in order (`spec/sync.md` section 7.9). At once only
+                // if the next request asks for them: this batch would come again without end.
+                self.batches_due |= !self.is_stopped(&device_id)
+                    && !self.stalled.contains(&device_id)
+                    && !to_prove.contains_key(&device_id);
+                dropped.insert(device_id);
+                continue;
+            }
             opened = true;
             let size = object.len();
             match self.take(object, &header, out) {
@@ -330,14 +342,12 @@ impl DatabaseSync {
                 Taking::Waits(mut batch) => {
                     batch.since = now;
                     let size = batch.object.len();
-                    let memory = self.options.catch_up_memory;
-                    if self.memory_used() + size > memory
-                        || self.waiting_bytes() + size > memory / 2
-                    {
-                        dropped.insert(device_id);
-                    } else {
+                    if self.has_room_for(size) {
                         self.waiting.push(batch);
                         self.advance_fetched(device_id, number);
+                    } else {
+                        self.no_room.insert(device_id, size);
+                        dropped.insert(device_id);
                     }
                 }
             }
@@ -354,8 +364,55 @@ impl DatabaseSync {
     /// Takes one sealed batch in (9.4); stores it, quarantines it, or keeps its transactions
     /// for the core.
     fn take(&mut self, object: Vec<u8>, header: &Header, out: &mut Vec<Action>) -> Taking {
+        self.take_checked(object, header, false, out)
+    }
+
+    /// Batch `number` of `device_id`, a removed device, is above its cut-off: the caller keeps its
+    /// transactions apart, and the app is told.
+    fn set_aside(
+        &mut self,
+        device_id: DeviceId,
+        number: u64,
+        transactions: Vec<Vec<u8>>,
+        out: &mut Vec<Action>,
+    ) {
+        self.count_removed_work(device_id, number, &transactions, out);
+        self.notice(Notice::Quarantined {
+            transactions: transactions.len(),
+            reason: QuarantineReason::Removed,
+        });
+        out.push(Action::Quarantine {
+            sync_id: self.sync_id,
+            transactions,
+            reason: QuarantineReason::Removed,
+        });
+    }
+
+    /// As [`DatabaseSync::take`]; `is_own`: the caller said that this device made the batch.
+    pub(super) fn take_checked(
+        &mut self,
+        object: Vec<u8>,
+        header: &Header,
+        is_own: bool,
+        out: &mut Vec<Action>,
+    ) -> Taking {
         let (device_id, number) = (header.device_id, header.number);
-        match take_in(&object, &self.keys, &self.list, &self.held) {
+        let received = match take_in(&object, &self.keys, &self.list, &self.held) {
+            Ok(Received::Ready(taken)) if !is_own && !taken.quarantined => {
+                if self.is_stray(&device_id, number) {
+                    let link = taken.link;
+                    let transactions = taken.batch.into_transactions();
+                    return self.ask_whose(device_id, number, object, link, transactions, out);
+                }
+                if self.follows_own(device_id, number, &taken.link) {
+                    Ok(Received::Ready(taken))
+                } else {
+                    Err(Error::BrokenChain)
+                }
+            }
+            received => received,
+        };
+        match received {
             Ok(Received::Ready(taken)) => {
                 if !self.follows_start(device_id, number, &taken.link) {
                     return Taking::Refused;
@@ -390,16 +447,7 @@ impl DatabaseSync {
                 let mut set_aside = 0;
                 if taken.quarantined {
                     set_aside = cost(&transactions);
-                    self.count_removed_work(device_id, number, &transactions, out);
-                    self.notice(Notice::Quarantined {
-                        transactions: transactions.len(),
-                        reason: QuarantineReason::Removed,
-                    });
-                    out.push(Action::Quarantine {
-                        sync_id: self.sync_id,
-                        transactions,
-                        reason: QuarantineReason::Removed,
-                    });
+                    self.set_aside(device_id, number, transactions, out);
                     // After what it holds: a batch kept as quarantined is never fetched again.
                     out.push(store);
                     self.mark_done(device_id, number);
@@ -693,6 +741,7 @@ impl DatabaseSync {
         }
         self.waiting
             .retain(|batch| now < batch.since.saturating_add(age));
+        self.no_room.clear();
         for (device_id, number) in old {
             self.lower_fetched(device_id, number);
         }
@@ -710,9 +759,21 @@ impl DatabaseSync {
             .min()
     }
 
+    /// The relay's batches of `device_id` from `number` on are not this device's, which it dropped:
+    /// they are fetched and processed as any other's.
+    pub(super) fn fetch_from(&mut self, device_id: DeviceId, number: u64) {
+        let before = number.saturating_sub(1);
+        for vector in [&mut self.processed, &mut self.fetched] {
+            let at = vector.entry(device_id).or_insert(0);
+            *at = (*at).min(before);
+        }
+        self.done
+            .retain(|(id, at)| *id != device_id || *at < number);
+    }
+
     /// Moves the fetched vector past batch `number` of `device_id` if it is the next one, and
     /// past the batches after it that are stored or waiting.
-    fn advance_fetched(&mut self, device_id: DeviceId, number: u64) {
+    pub(super) fn advance_fetched(&mut self, device_id: DeviceId, number: u64) {
         let fetched = self.fetched.entry(device_id).or_insert(0);
         if number != *fetched + 1 {
             return;
@@ -814,7 +875,7 @@ impl DatabaseSync {
     }
 
     /// Whether the core held back or excluded a transaction of a pending batch.
-    fn has_held_back(&self) -> bool {
+    pub(super) fn has_held_back(&self) -> bool {
         self.pending
             .values()
             .any(|pending| pending.transactions.iter().any(|t| !self.is_done(t)))
@@ -860,6 +921,9 @@ impl DatabaseSync {
             self.hand_to_core(out);
         }
         self.drop_held_back(self.options.catch_up_memory);
+        let mut no_room = std::mem::take(&mut self.no_room);
+        no_room.retain(|_, size| !self.has_room_for(*size));
+        self.no_room = no_room;
         if self
             .relay
             .as_ref()
@@ -867,6 +931,7 @@ impl DatabaseSync {
         {
             self.batches_due = true;
         }
+        self.count_unreadable_applied();
     }
 
     fn finish_batches(&mut self) {
@@ -960,6 +1025,13 @@ impl DatabaseSync {
         transactions.map(|t| t.bytes.len()).sum()
     }
 
+    /// Whether a batch of `size` bytes may wait in memory: such batches take at most half of
+    /// `catchUpMemory`, and with the transactions the core has not taken yet at most all of it.
+    fn has_room_for(&self, size: usize) -> bool {
+        let memory = self.options.catch_up_memory;
+        self.memory_used() + size <= memory && self.waiting_bytes() + size <= memory / 2
+    }
+
     fn waiting_bytes(&self) -> usize {
         self.waiting.iter().map(|b| b.object.len()).sum()
     }
@@ -983,7 +1055,11 @@ impl DatabaseSync {
             );
             let any = highest(&mut self.pending.keys().copied());
             let (device_id, number) = if let Some(batch) = waiting {
-                self.waiting.retain(|b| (b.device_id, b.number) != batch);
+                let is_it = |b: &WaitingBatch| (b.device_id, b.number) == batch;
+                let size = self.waiting.iter().find(|b| is_it(b));
+                let size = size.map_or(0, |b| b.object.len());
+                self.no_room.insert(batch.0, size);
+                self.waiting.retain(|b| !is_it(b));
                 batch
             } else if let Some(batch) = stalled.or(any) {
                 self.pending.remove(&batch);

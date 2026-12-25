@@ -60,6 +60,9 @@ pub(super) struct Snapshots {
     putting: Option<(SnapshotHeader, bool)>,
     /// `snapshotRequired` came for batches asked for.
     required: Option<Required>,
+    /// `required` is only to be judged for the own ids it names: the relay said that it deleted
+    /// own batches.
+    only_own: bool,
     /// Whether this device, joining, takes the snapshot by its own choice.
     choice: Choice,
     /// A snapshot's content asked for with [`Action::LoadSnapshot`].
@@ -315,6 +318,7 @@ impl DatabaseSync {
     fn require(&mut self, id: SnapshotId) {
         self.batches_due = false;
         self.snapshots.required = Some(Required::Snapshot(id));
+        self.snapshots.only_own = false;
         self.snapshots.required_until = 0;
         self.snapshots.unread = None;
         self.snapshots.fetch_due = true;
@@ -328,6 +332,39 @@ impl DatabaseSync {
             self.stop_waiting_for_heads();
         }
         chosen
+    }
+
+    /// The current snapshot is fetched and judged for the own ids it names.
+    pub(super) fn judge_own_in(&mut self, id: SnapshotId) {
+        if self.snapshots.required.is_none() && !self.snapshots.not_taken.contains(&id) {
+            self.require(id);
+            self.snapshots.only_own = true;
+        }
+    }
+
+    /// The relay's header is fetched, also when it names no snapshot as current.
+    pub(super) fn fetch_last_header(&mut self) {
+        self.snapshots.fetch_due = true;
+    }
+
+    /// The headers read and checked.
+    pub(super) fn known_frontiers(&self) -> impl Iterator<Item = &Frontier> {
+        let known = self.snapshots.known.iter();
+        known.map(|header| &header.body().frontier)
+    }
+
+    /// The frontier of the snapshot whose content the caller compared, which is not loaded. It cost
+    /// a download: the next one, of the same snapshot too, waits as after any other.
+    pub(super) fn end_snapshot_compare(&mut self, id: SnapshotId) -> Option<Frontier> {
+        let (_, key) = self
+            .snapshots
+            .loading
+            .filter(|(loading, _)| *loading == id)?;
+        self.snapshots.loading = None;
+        self.snapshots.required = None;
+        self.snapshots.failed.remove(&id);
+        self.snapshots.loads.0 = self.snapshots.loads.0.saturating_add(1);
+        self.header(&key).map(|h| h.body().frontier.clone())
     }
 
     /// Records the size of a batch taken in or sealed, for "When" (8.4).
@@ -416,7 +453,7 @@ impl DatabaseSync {
         }
     }
 
-    fn end_batches_wait(&mut self) {
+    pub(super) fn end_batches_wait(&mut self) {
         if std::mem::take(&mut self.snapshots.batches_after) > 0 {
             self.batches_due = true;
         }
@@ -739,19 +776,27 @@ impl DatabaseSync {
                 {
                     return self.batches_wait(now, None);
                 }
-                let failed = self.snapshots.failed.get(&id).map_or(0, |f| f.until);
-                let until = failed.max(self.next_load_at());
-                if until > now {
-                    self.batches_wait(now, Some(until));
-                    // The wait may end before batches would be asked for again.
-                    let after = &mut self.snapshots.batches_after;
-                    *after = until.min(*after);
-                    return;
+                if !self.load_waits(id, now) {
+                    self.require(id);
                 }
-                self.require(id);
             }
             _ => self.no_snapshot_to_take(now),
         }
+    }
+
+    /// Whether the content of snapshot `id` may not be asked for yet, after downloads that failed
+    /// or came one after the other: batches then wait as well.
+    fn load_waits(&mut self, id: SnapshotId, now: u64) -> bool {
+        let failed = self.snapshots.failed.get(&id).map_or(0, |f| f.until);
+        let until = failed.max(self.next_load_at());
+        if until <= now {
+            return false;
+        }
+        self.batches_wait(now, Some(until));
+        // The wait may end before batches would be asked for again.
+        let after = &mut self.snapshots.batches_after;
+        *after = until.min(*after);
+        true
     }
 
     /// When the content of another snapshot may be asked for: at once if batches came since the
@@ -841,41 +886,43 @@ impl DatabaseSync {
             self.notice(Notice::ForkSuspected {
                 device: body.signer,
             });
-            self.snapshots.required = None;
-            self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
+            self.judge_again_later(now);
             return;
         }
-        let number = |id: &DeviceId| body.frontier.get(id).map_or(0, |(n, _)| *n);
-        let sealed = |id: &DeviceId| self.chains.get(id).map_or(0, |chain| chain.number);
-        // Batches of other ids it holds beyond the frontier stay: they are checked
-        // against the content's, and kept (`spec/storage.md` section 5.9).
-        let behind = self.own_ids.iter().any(|id| number(id) > sealed(id))
-            // A batch it holds, or sealed, under another hash: another history.
-            || frontier_held(&body.frontier, &self.holding()) == FrontierHeld::Differs;
-        if behind {
+        let of_a_copy = self.of_another_copy(&body.frontier);
+        if of_a_copy.is_empty() && std::mem::take(&mut self.snapshots.only_own) {
+            // Asked for to see whether it shows own batches that the relay deleted.
+            self.snapshots.required = None;
+            self.batches_due = true;
+            self.send_proven();
+            return;
+        }
+        if self.waits_for_keys(&of_a_copy) {
+            // The core takes it in once new keys have moved this device's own writes.
+            self.judge_again_later(now);
+            return;
+        }
+        if self.is_another_history(&body.frontier, &of_a_copy, now) {
             self.notice(Notice::ForkSuspected {
                 device: body.signer,
             });
-            self.snapshots.required = None;
-            self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
+            self.judge_again_later(now);
             return;
         }
         // Its content is opened in memory: one larger than the app allows is not taken. Nor is
         // one this version cannot decompress.
-        let refused = if !body.content.compression.is_known() {
-            Some(Error::UnsupportedSuite.name())
-        } else if largest > self.options.max_snapshot_bytes {
-            Some(Error::TooLarge.name())
-        } else {
-            None
-        };
+        let refused = self.why_never_taken(&body.content, largest);
         if let Some(reason) = refused {
             if self.end_choice() {
                 return;
             }
             self.not_taken(id, reason);
+            self.judge_again_later(now);
+            return;
+        }
+        // The relay's word on own batches reads the header at once, but the content only in turn.
+        if std::mem::take(&mut self.snapshots.only_own) && self.load_waits(id, now) {
             self.snapshots.required = None;
-            self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
             return;
         }
         // A forked device list can start one epoch number twice, with two keys (6.5): the
@@ -889,9 +936,10 @@ impl DatabaseSync {
             // Its epoch's key comes with the grants; judged again when the relay names it.
             self.snapshots.no_key = Some(body.epoch);
             self.want_grants_of(body.epoch);
-            self.snapshots.required = None;
-            if !self.end_choice() {
-                self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
+            if self.end_choice() {
+                self.snapshots.required = None;
+            } else {
+                self.judge_again_later(now);
             }
             return;
         }
@@ -912,7 +960,51 @@ impl DatabaseSync {
             keys,
             ids: body.frontier.keys().copied().collect(),
             restart: self.target.is_none(),
+            compare: of_a_copy,
         });
+    }
+
+    /// Why a content of this form, of `largest` bytes sealed or opened, is never taken here.
+    fn why_never_taken(&self, content: &ContentForm, largest: u64) -> Option<&'static str> {
+        if !content.compression.is_known() {
+            Some(Error::UnsupportedSuite.name())
+        } else if largest > self.options.max_snapshot_bytes {
+            Some(Error::TooLarge.name())
+        } else {
+            None
+        }
+    }
+
+    /// The snapshot named is not taken now: batches are asked for again later, and it is judged
+    /// again when the relay names it.
+    fn judge_again_later(&mut self, now: u64) {
+        self.snapshots.required = None;
+        self.snapshots.batches_after = now.saturating_add(self.options.retry_later);
+    }
+
+    /// Whether a snapshot with `frontier` tells another history than this device's. For the ids
+    /// `of_a_copy`, which another copy of the machine may have written under, its content is
+    /// compared, unless keys may not change again now.
+    fn is_another_history(
+        &mut self,
+        frontier: &Frontier,
+        of_a_copy: &BTreeSet<DeviceId>,
+        now: u64,
+    ) -> bool {
+        if !of_a_copy.is_empty() && !self.may_change_keys_for_a_snapshot(now) {
+            return true;
+        }
+        let mut rest = frontier.clone();
+        rest.retain(|id, _| !of_a_copy.contains(id));
+        let number = |id: &DeviceId| rest.get(id).map_or(0, |(n, _)| *n);
+        let sealed = |id: &DeviceId| self.chains.get(id).map_or(0, |chain| chain.number);
+        // Batches of other ids it holds beyond the frontier stay: they are checked
+        // against the content's, and kept (`spec/storage.md` section 5.9).
+        self.own_ids
+            .iter()
+            .any(|id| number(id) > sealed(id) && !self.is_compared_beyond(id, number(id)))
+            // A batch it holds, or sealed, under another hash: another history.
+            || frontier_held(&rest, &self.holding()) == FrontierHeld::Differs
     }
 
     /// Whether the header itself shows that `signer` made it after an entry removed it: a head it

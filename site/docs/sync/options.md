@@ -16,8 +16,8 @@ Give them to `sync()`. An option outside its values makes the sync calls fail wi
 | Name | Type | Default | What it does |
 |---|---|---|---|
 | `relay` | string or URL | required | The relay's address: scheme, host and port |
-| `start` | boolean | `true` | Whether a database that synced before starts syncing when it opens. With `false`, it stays off until `db.sync.start()` |
-| `appToken` | string | none | Your app's sign-in token, for a relay that [checks it](../relay/access.md#add-your-own-sign-in) |
+| `start` | boolean | `true` | Whether a database that synced before starts syncing when it opens. With `false`, it stays off until `db.sync.start()`. In [several tabs](#sync-in-several-tabs), only the first one to open the database decides |
+| `appToken` | string | none | Your app's sign-in token, for a relay that [checks it](../relay/access.md#add-your-own-sign-in). `setAppToken` takes its place |
 | `deviceKeysKey` | `Uint8Array` of 32 bytes, or `false` | Node: none; browsers: a key the browser keeps | Seals this device's keys: see [Protect a device's keys](devices.md#protect-a-devices-keys). Give the same bytes at every open. The object `sync()` returns keeps a copy, so that the same options open the database again; CairnDB wipes its other copies when the database closes. `false` keeps the keys unsealed in Node, with no warning; browsers treat it as no value |
 
 ### When devices exchange changes
@@ -75,19 +75,19 @@ Turn it off **on every device**, not only on those that write the secret: the op
 
 | Field | What it holds |
 |---|---|
-| `state` | `off`, `joining`, `connecting`, `syncing`, `upToDate`, `waiting` (before trying again, for a key from another device before it can send, for one that opens another device's changes, for a copy of the changes the relay deleted, or because another device needs a copy of the database that this one cannot make) or `stopped` |
-| `pendingUp` | Transactions of this device the relay has not stored yet |
+| `state` | `off`, `joining`, `connecting`, `syncing`, `upToDate`, `waiting` (before trying again, for a key from another device before it can send, for one that opens another device's changes, for changes of another device that arrived damaged, for a copy of the changes the relay deleted, or because another device needs a copy of the database that this one cannot make) or `stopped`. `upToDate` does not count changes that only this copy of the database holds: the notice [`onlyInThisCopy`](devices.md#changes-that-only-this-copy-holds) tells of them |
+| `pendingUp` | Transactions of this device the relay has not stored yet, without those the notice `onlyInThisCopy` counts |
 | `pendingEntries` | Changes to the device list that this device sends and the relay has not stored yet |
 | `pendingDown` | Batches (groups of transactions) on the relay this device has not taken in yet |
 | `lastExchange` | When the last exchange with the relay succeeded, in milliseconds since 1970 |
-| `error` | The last error's name, and when sync tries again. With `cutoffBelowSnapshot`, this device shows fewer records than the others and cannot get the rest: [export](../core/export-import.md) what only it holds, then pair it again as a new device. A relay that works as it should prevents this. With `snapshotHeldBack`, another device waits for a sealed copy of the database that this one cannot make: the copy would be larger than `maxSnapshotBytes`, or work this device sent was set aside when a device was removed. Raise the option, or [reset](devices.md#recovery-words) with the recovery words |
+| `error` | The last error's name, and when sync tries again. When something fails on the device itself, such as its disk, sync starts itself again: `state` is `waiting` until that works, and each try waits longer than the one before, up to `reconnect.max`. With `cutoffBelowSnapshot`, this device shows fewer records than the others and cannot get the rest: [export](../core/export-import.md) what only it holds, then pair it again as a new device. A relay that works as it should prevents this. With `snapshotHeldBack`, another device waits for a sealed copy of the database that this one cannot make: the copy would be larger than `maxSnapshotBytes`, or work this device sent was set aside when a device was removed. Raise the option, or [reset](devices.md#recovery-words) with the recovery words |
 | `pendingAttachments` | [Files](../attachments.md) this device put that the relay does not hold yet: how many (`streams`) and their `bytes` |
 | `devices` | Each device of the database: its fingerprint, whether it is this device, whether it is current or removed. With `holdsBackSnapshots`, the device has not reported yet: until it does, or is [removed](devices.md), the relay keeps every change and gets no new sealed copy |
-| `change` | The removal, leave or reset your app asked for that is not made yet, or `null`: its `kind` (`remove`, `leave` or `reset`), the `devices` it removes, the devices a reset keeps (`keep`), [what it waits for](devices.md#while-a-removal-waits) (`waitsFor`), and what it would leave out if it were made now (`missing`) |
+| `change` | The removal, leave or reset your app asked for that is not made yet, or `null`: its `kind` (`remove`, `leave` or `reset`), the `devices` it removes, the devices a reset keeps (`keep`), [what it waits for](devices.md#while-a-removal-waits) (`waitsFor`), what it would leave out if it were made now (`missing`), and the files that a leave still waits for and that the relay refused, or this device cannot read ([`notUploaded`](devices.md#leave)) |
 | `snapshot` | The id of the relay's current snapshot (a sealed copy of the database for new devices), as the device last learned it, or `null` |
 | `needsWords` | `true` after a restart in the middle of a recovery: call `recover` again with the words, to go on |
 | `waitingFor` | Transactions held back until changes they depend on arrive (`transactions`), and the device ids they wait for (`deviceIds`) |
-| `notices` | Things that happened that your app may want to tell the person, until `clearNotices`. Each has a `kind`, such as `deviceRemoved`, `needsReset` or [`batchesLeftOut`](devices.md#changes-that-were-left-out) |
+| `notices` | Things that happened that your app may want to tell the person, until `clearNotices`. Each has a `kind`, such as `deviceRemoved`, `needsReset`, [`onlyInThisCopy`](devices.md#changes-that-only-this-copy-holds) or [`batchesLeftOut`](devices.md#changes-that-were-left-out) |
 
 The [specification, section 15](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#15-sync-status-for-the-app) lists every notice.
 
@@ -96,17 +96,29 @@ The [specification, section 15](https://github.com/cairndb/cairndb/blob/main/spe
 | Method | What it does |
 |---|---|
 | `create({ words, admission }?)` | Starts syncing this database, as its first device; returns the recovery words |
-| `start()`, `stop()` | Turns sync on or off |
+| `start()`, `stop()` | Turns sync on or off, in [every tab](#sync-in-several-tabs) |
 | `syncNow()` | Asks for an exchange at once |
 | `flush()` | Sends the writes gathered so far, without waiting for `batchWindow` |
 | `status()` | The status above |
-| `clearNotices()` | Clears the status's `notices`. `resetAdvised` stays until a reset ends its cause |
+| `clearNotices()` | Clears the status's `notices`. `resetAdvised` stays until a reset ends its cause, and `onlyInThisCopy` until its changes are sent |
 | `fingerprint()`, `syncId()` | This device's fingerprint; the database's id on the relay |
 | `recover(words, { syncId }?)` | [Gets a database back](devices.md#recover-with-the-words) on a new, empty device, when every other is lost |
 | `pairingCode(kind)`, `pairWithCode(code)`, `confirmPairing(pairing)`, `cancelPairing(pairing)` | [Add a device](devices.md#add-a-device) |
 | `removeDevices(fingerprints, { anyway }?)`, `leave({ anyway }?)`, `reset(words, keep, { anyway }?)`, `sendReset(words)`, `cancelChange()` | [Remove a device](devices.md#remove-a-device) |
 | `previewStartOver({ leaveOut, anyway }?)`, `startOver(token, { leaveOut, anyway, words, admission }?)` | [Start over](devices.md#start-over) as a new database, when the words or the relay cannot be used |
 | `setAppToken(token)` | Gives a new [sign-in token](../relay/access.md#add-your-own-sign-in) |
+
+## Sync in several tabs
+
+The tabs of a browser that open the same database share it, and share its sync. One tab does the work. When it closes, another takes over, and sync goes on as your app last asked, in whichever tab it asked:
+
+- After `stop()`, sync stays off until `start()`.
+- After `start()`, or a call that turns sync on, such as `create` or `pairWithCode`, it stays on.
+- After `setAppToken(token)`, that token is sent.
+
+A tab that opens later finds the same: its own `start` and `appToken` options do not change what your app asked for. If your app called none of these, the tab that does the work follows its own options, so give the same ones in every tab.
+
+This lasts until the last tab closes the database. The next time it is opened, the options count again. CairnDB keeps the token in memory only, never on disk or in logs.
 
 ## Learn more
 

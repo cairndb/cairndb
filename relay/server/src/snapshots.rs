@@ -112,10 +112,11 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if body.size != blob.size {
             return Err(ErrorCode::Malformed.into());
         }
-        // A header counts against the quota as the rest does (10.3).
+        // A header counts against the quota as the rest does, with the reserve (10.3).
         if let Some(quota) = self.settings.quota_bytes {
-            let used = self.store.used(&sync_id).map_err(internal)?;
-            if used.saturating_add(bytes.len() as u64) > quota {
+            let size = bytes.len() as u64;
+            let used = self.make_room_for(&sync_id, size, quota)?;
+            if !self.fits_with_reserve(used, size) {
                 return Err(ErrorCode::QuotaExceeded.into());
             }
         }

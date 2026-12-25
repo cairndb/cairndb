@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::schedule::MAX_REFUSALS;
 
+/// The reads in a row that fail before the app hears of it: one failure may pass.
+const MAX_FAILED_READS: u32 = 3;
+
 /// An upload: its address and its length.
 type Upload = ([u8; 32], u64);
 
@@ -30,7 +33,7 @@ struct Retry {
     turn: u64,
 }
 
-/// What the relay said of an upload that is not over.
+/// What the relay said, and this device's own reads, of an upload that is not over.
 #[derive(Clone, Copy, Debug, Default)]
 struct Said {
     /// How many bytes it last said it stored after a part.
@@ -41,6 +44,8 @@ struct Said {
     sent_again: bool,
     /// The deletion before it is sent again was asked for, and not answered as done.
     owes_deletion: bool,
+    /// Where this device last failed to read the content, and how often in a row.
+    unread: (u64, u32),
 }
 
 /// The uploads that failed since they were last whole at the relay.
@@ -103,9 +108,29 @@ impl Retries {
         let before = said.wrong;
         *said = Said {
             wrong: before.saturating_add(1),
+            unread: said.unread,
             ..Said::default()
         };
         before
+    }
+
+    /// This device could not read the upload at `address` from `offset`: whether that failed so
+    /// often in a row that the app is to hear of it.
+    pub(super) fn could_not_read(&mut self, address: [u8; 32], offset: u64) -> bool {
+        let said = self.said.entry(address).or_default();
+        said.unread = (offset, said.unread.1.saturating_add(1));
+        said.unread.1 >= MAX_FAILED_READS
+    }
+
+    /// This device read the upload at `address` from `offset`: whether that ends failures before.
+    /// A part before the one that failed says nothing about it.
+    pub(super) fn could_read(&mut self, address: &[u8; 32], offset: u64) -> bool {
+        let failed = self.said.get_mut(address);
+        let Some(said) = failed.filter(|said| said.unread.1 > 0 && said.unread.0 <= offset) else {
+            return false;
+        };
+        said.unread = (0, 0);
+        true
     }
 
     /// The upload at `address` waits until `at`, whatever the app asks for.

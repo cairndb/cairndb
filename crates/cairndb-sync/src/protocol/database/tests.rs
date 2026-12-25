@@ -15,6 +15,7 @@ use cairndb_crypto::{Key, PrivateKeys, Seeds, make_grant};
 use super::{Change, DatabaseSync, EpochKeys, Session, Stored, SyncState, WaitingBatch};
 use crate::batch::Link;
 use crate::batch::{OwnChain, test_transaction};
+use crate::compression::Compression;
 use crate::device_list::{DeviceId, Entry, Fingerprint, Hash, Kind, LastBatch};
 use crate::error::Error;
 use crate::protocol::change::{AskedChange, ChangeKind, ChangeWait};
@@ -24,6 +25,7 @@ use crate::protocol::message::{Body, DatabaseHeads, Outcome, Value};
 use crate::protocol::options::{MIN_CATCH_UP_MEMORY, SyncOptions};
 use crate::protocol::state::RemovedWork;
 use crate::protocol::status::{Notice, State};
+use crate::snapshot::{ContentForm, Frontier, HeaderBody, SnapshotHeader};
 use crate::testing::{A_ID, SYNC_ID, World};
 
 /// A batch of one write, as a device holds it.
@@ -1071,7 +1073,7 @@ fn an_own_batch_above_a_cut_off_moves_or_is_told_of() {
             snapshot: None,
         });
         if copied {
-            b.ids_copied(vec![old_id]);
+            b.ids_copied(vec![(old_id, 1)]);
         }
         let moves = there.is_none()
             && !copied
@@ -1279,8 +1281,49 @@ fn own_batches_after_one_the_relay_refused_are_not_looked_at() {
     assert_eq!(b.next_look(), None);
 }
 
+/// A batch under an own id that comes before those it follows is left. The next request asks for
+/// them at once, unless it leaves the id out: then the same batch would come again without end.
+#[test]
+fn a_batch_that_comes_too_early_is_not_asked_for_without_end() {
+    for is_refused in [false, true] {
+        let (mut b, old_id, _, own) = unanswered();
+        b.fetch_from(old_id, 1);
+        b.held.clear();
+        if is_refused {
+            b.refused.insert(old_id);
+        }
+        let mut out = Vec::new();
+        b.on_batches(vec![own[2].clone()], false, 0, &mut out);
+        assert!(b.held.is_empty(), "refused before: {is_refused}");
+        assert_eq!(b.batches_due, !is_refused);
+    }
+}
+
+/// The header of a snapshot that C made, with `frontier`.
+fn snapshot_of_c(sync: &DatabaseSync, frontier: Frontier) -> Vec<u8> {
+    let world = World::new();
+    let body = HeaderBody {
+        sync_id: SYNC_ID,
+        snapshot_id: [5; 16],
+        previous: None,
+        heads: sync.list.state().heads().iter().copied().collect(),
+        frontier,
+        epoch: 1,
+        address: [3; 32],
+        size: 10,
+        content: ContentForm {
+            compression: Compression::LZ4,
+            size: 30,
+        },
+        signer: world.fingerprint('C'),
+    };
+    let header = SnapshotHeader::sign(body, world.device('C'), &world.random);
+    header.unwrap().encode()
+}
+
 /// The relay deleted the first two batches, as a snapshot covers them, and holds another's bytes
-/// under the third number. Its answers say so: `gap` for those, and `conflict`. The third is judged.
+/// under the third number. Its answers say so: `gap` for those, and `conflict`. The third is judged,
+/// and the first two are stored only if a snapshot shows them: another copy may have sent others.
 #[test]
 fn a_batch_refused_beside_deleted_ones_is_not_taken_for_stored() {
     let (mut b, old_id, _, _) = unanswered();
@@ -1296,14 +1339,48 @@ fn a_batch_refused_beside_deleted_ones_is_not_taken_for_stored() {
         refusal(ErrorCode::Gap, Value::Uint(4)),
         refusal(ErrorCode::Conflict, Value::Bytes(vec![0; 32])),
     ];
+    let waits = |b: &DatabaseSync| -> Vec<u64> {
+        let own = b.unacked.iter();
+        own.map(super::send::OwnBatch::number).collect()
+    };
+    for times in 1..=3 {
+        b.on_put_results(&sent, &results, 0, &mut out);
+        assert_eq!(waits(&b), [1, 2, 3]);
+        let told = Notice::RelayFault {
+            device_id: old_id,
+            number: 1,
+        };
+        assert_eq!(b.notices.contains(&told), times == 3, "{times}");
+    }
+    let shown = b.own_hash(old_id, 2).unwrap();
+    let header = snapshot_of_c(&b, [(old_id, (2, shown))].into());
+    b.on_snapshot(Some(header), 0, &mut out);
     b.on_put_results(&sent, &results, 0, &mut out);
-    let waits: Vec<u64> = b
-        .unacked
-        .iter()
-        .map(super::send::OwnBatch::number)
-        .collect();
-    assert_eq!(waits, [3]);
+    assert_eq!(waits(&b), [3]);
     assert!(b.conflicts.contains(&(old_id, 3)));
+}
+
+/// This device removed the keys of an id left to another copy, and another device removed them too:
+/// what the other's entry counts is not known here, so the writes stay and the app is told.
+#[test]
+fn an_id_that_another_device_removed_too_does_not_move() {
+    for others_too in [false, true] {
+        let (world, mut a, mut b) = two();
+        let (gone, id) = (world.fingerprint('C'), world.id('C'));
+        let mut out = Vec::new();
+        a.remove_now(&[gone], &world.random, &mut out).unwrap();
+        b.remove_now(&[gone], &world.random, &mut out).unwrap();
+        let (own, others) = (b.outbox_entries[0].clone(), a.outbox_entries[0].clone());
+        let grants = b.outbox_grants.len();
+        if others_too {
+            b.on_entries(&[others], false, 0, &mut out);
+        }
+        b.appended(1, grants, &vec![stored(); 1 + grants], 0, &mut out);
+        let own = Entry::decode(&own).unwrap().hash();
+        let left = b.left_id(id, 1, &[own]).unwrap();
+        assert_eq!((left.device_id, left.may_move), (id, !others_too));
+        assert_eq!(b.left_id(id, 1, &[]), None);
+    }
 }
 
 /// B's own removal of its earlier keys leaves out a batch, which the change tells: the removal

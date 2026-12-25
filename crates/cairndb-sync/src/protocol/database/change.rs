@@ -70,6 +70,8 @@ pub(super) struct Change {
     /// nothing waits so.
     ask_at: u64,
     ask_wait: u64,
+    /// Whether files of this device wait to be uploaded, as the caller last said.
+    uploads_wait: bool,
 }
 
 /// One fixed target: a device that writes without pause does not move it.
@@ -154,9 +156,10 @@ impl DatabaseSync {
         Ok(())
     }
 
-    /// Asks to leave the database (7.7): once every own transaction is stored by the relay and
+    /// Asks to leave the database (7.7): once every own transaction and every file this device put
+    /// ([`DatabaseSync::uploads_wait`]) is stored by the relay and
     /// another current device reported that it holds everything this one holds. With `anyway`,
-    /// without that report, and without its unsent writes once their number has not gone
+    /// without that report and those files, and without its unsent writes once their number has not gone
     /// down for [`STALLED`]. Another device
     /// rotates (6.5). This device's earlier keys are the
     /// app's to remove (7.9): another copy may still use them.
@@ -287,6 +290,7 @@ impl DatabaseSync {
             waited,
             proven,
             seen: std::mem::take(&mut self.change.seen),
+            uploads_wait: self.change.uploads_wait,
             ..Change::default()
         };
         self.keep_change(out);
@@ -333,9 +337,22 @@ impl DatabaseSync {
     }
 
     /// Whether the app asked this device to leave and the relay has not stored it.
-    pub(super) fn is_leaving(&self) -> bool {
+    #[must_use]
+    pub fn is_leaving(&self) -> bool {
         let asked = self.change.asked.as_ref();
         asked.is_some_and(|asked| asked.kind == ChangeKind::Leave)
+    }
+
+    /// Whether files of this device `wait` to be uploaded: a leave waits for them (7.7).
+    pub(crate) fn uploads_wait(&mut self, wait: bool) {
+        self.change.uploads_wait = wait;
+    }
+
+    /// Whether the caller last said, by [`Event::Uploads`](crate::protocol::Event::Uploads), that
+    /// files of this device wait to be uploaded.
+    #[must_use]
+    pub fn waits_for_uploads(&self) -> bool {
+        self.change.uploads_wait
     }
 
     /// Whether devices are about to go by an entry of this device that starts an epoch: until
@@ -651,6 +668,7 @@ impl DatabaseSync {
                 ChangeKind::Leave => {
                     !self.lifecycle.is_new_keys_needed()
                         && self.pending_up() == 0
+                        && !self.change.uploads_wait
                         && self.is_held_elsewhere()
                 }
                 ChangeKind::Reset => {
@@ -782,8 +800,9 @@ impl DatabaseSync {
     /// What the removal or the reset leaves out if it is signed now: how many of the batches the
     /// relay held when it was asked for, and still holds, this device does not hold or cannot
     /// prove, of each device that goes. What only another copy of this device's files can send
-    /// ([`DatabaseSync::has_unsealed_of_a_copy`]) counts as one more. Nothing brings them back afterwards but a later reset,
-    /// where the device that signed this one is not kept.
+    /// ([`DatabaseSync::has_unsealed_of_a_copy`]) counts as one more for a reset; after a removal
+    /// it is decided apart ([`DatabaseSync::left_to_decide`]). Nothing brings them back afterwards
+    /// but a later reset, where the device that signed this one is not kept.
     fn left_out(&self) -> BTreeMap<Fingerprint, u64> {
         let mut left_out = BTreeMap::new();
         let Some((asked, goal)) = self.change.asked_and_goal() else {
@@ -807,7 +826,9 @@ impl DatabaseSync {
                 let there = self
                     .stopped_at(id)
                     .map_or(there, |from| there.min(from.saturating_sub(1)));
-                let unsealed = going.contains(id) && self.has_unsealed_of_a_copy(id);
+                let unsealed = asked.kind == ChangeKind::Reset
+                    && going.contains(id)
+                    && self.has_unsealed_of_a_copy(id);
                 let taken_in = self.taken_in(id, &going);
                 // This device's own that wait for the relay are decided about apart (7.5).
                 let own = self.own_from(*id, taken_in.saturating_add(1));
@@ -1346,6 +1367,8 @@ impl DatabaseSync {
             }
         } else if self.pending_up() > 0 && !(asked.anyway && self.is_goal_reached()) {
             ChangeWait::OwnWrites
+        } else if !asked.anyway && self.change.uploads_wait {
+            ChangeWait::Attachments
         } else if asked.anyway || self.is_held_elsewhere() {
             ChangeWait::Relay
         } else {
@@ -1359,6 +1382,7 @@ impl DatabaseSync {
             keep: asked.keep.clone(),
             waits_for,
             missing: self.left_out().into_iter().collect(),
+            not_uploaded: Vec::new(),
         })
     }
 

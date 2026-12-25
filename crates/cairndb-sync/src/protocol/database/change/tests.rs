@@ -249,6 +249,25 @@ fn a_leave_anyway_does_not_wait_for_good_for_own_writes() {
     assert_eq!(cutoffs[&own].number, 0);
 }
 
+/// Files that wait to be uploaded hold a leave up, however long, but not one asked with `anyway`.
+/// What the caller said of them holds when it is asked again (7.7).
+#[test]
+fn a_leave_waits_for_uploads_unless_anyway() {
+    let (world, mut a, _) = two();
+    a.uploads_wait(true);
+    a.leave(false, &mut Vec::new()).unwrap();
+    answered(&mut a, &[]);
+    connected_for(&mut a, &world, 0, 2 * STALLED);
+    assert_eq!(waits_for(&a), Some(ChangeWait::Attachments));
+    assert!(a.outbox_entries.is_empty());
+    a.leave(false, &mut Vec::new()).unwrap();
+    assert!(a.waits_for_uploads());
+    a.leave(true, &mut Vec::new()).unwrap();
+    answered(&mut a, &[]);
+    connected_for(&mut a, &world, 3 * STALLED, WAIT_STEP);
+    assert_eq!(a.outbox_entries.len(), 1);
+}
+
 /// `anyway` counts for the devices it was given for: the others of the same removal go on
 /// waiting for their batches, whichever was asked first (7.7).
 #[test]

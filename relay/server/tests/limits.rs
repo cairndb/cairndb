@@ -27,6 +27,9 @@ const KEPT_SNAPSHOTS: u32 = 64;
 /// The most grants the relay keeps to one recipient of one epoch's key (section 14).
 const PER_EPOCH: u32 = 64;
 
+/// What grants and snapshot headers may use beyond the quota (section 14).
+const RESERVE: u64 = 1 << 20;
+
 /// The snapshot content every header of these tests names.
 const CONTENT: &[u8] = b"snapshot content";
 
@@ -130,11 +133,18 @@ fn made_up_hash(n: u32) -> Hash {
 #[test]
 fn snapshot_headers_count_against_the_quota() {
     let quota = 30_000;
-    let mut world = World::with(Settings {
+    let settings = Settings {
         quota_bytes: Some(quota),
         ..Settings::new(ORIGIN)
-    });
+    };
+    let mut world = World::with(settings.clone());
     world.ready_for_snapshots();
+    // Grants use as much as headers may use beyond the quota, put straight into the store.
+    let mut store = world.relay.store().clone();
+    let recipient = world.a.public_keys().fingerprint();
+    let filler = vec![0; usize::try_from(RESERVE).unwrap()];
+    store.put_grant(&SYNC_ID, &recipient, 1, &filler).unwrap();
+    world.restart_on(store, settings);
     let mut previous = None;
     let mut accepted = 0;
     let refusal = loop {
@@ -151,7 +161,7 @@ fn snapshot_headers_count_against_the_quota() {
     assert_eq!(refusal, error(ErrorCode::QuotaExceeded));
     assert!(accepted > 0);
     let used = world.relay.store().used(&SYNC_ID).unwrap();
-    assert!(used <= quota, "{used} bytes used of {quota}");
+    assert!(used <= quota + RESERVE, "{used} bytes used of {quota}");
 }
 
 #[test]

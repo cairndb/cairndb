@@ -28,6 +28,8 @@ use crate::store::{DatabaseRecord, LowCutoff, RelayStore, StoredEntry};
 struct Held {
     total: BTreeMap<Fingerprint, u64>,
     in_epoch: BTreeMap<(Fingerprint, u32), u64>,
+    /// Whether room was made in the quota for this request.
+    made_room: bool,
 }
 
 /// What the relay reads of a database's device list, built from the store's entries.
@@ -406,7 +408,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     }
 
     /// `appendEntries` (10.3): each entry checked as 6.2 and 6.7 say, in order, then each grant,
-    /// with the quota and the limits of grants per recipient; results in order, entries first.
+    /// with the quota, its reserve, and the limits of grants per recipient; results in order, entries first.
     pub(crate) fn append(
         &mut self,
         connection: ConnectionId,
@@ -693,11 +695,13 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             return Ok((outcome(ErrorCode::QuotaExceeded.into()), false));
         }
         let size = grant.len() as u64;
-        if self
-            .settings
-            .quota_bytes
-            .is_some_and(|quota| used.saturating_add(size) > quota)
+        let quota = self.settings.quota_bytes;
+        if let Some(quota) = quota.filter(|quota| used.saturating_add(size) > *quota)
+            && !std::mem::replace(&mut held.made_room, true)
         {
+            *used = self.make_room_for(sync_id, size, quota)?;
+        }
+        if !self.fits_with_reserve(*used, size) {
             return Ok((outcome(ErrorCode::QuotaExceeded.into()), false));
         }
         let new = self

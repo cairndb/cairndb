@@ -660,6 +660,8 @@ fn read_item(input: &mut dyn Read, max: usize) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+#[cfg(feature = "sync")]
+mod compare;
 mod order;
 mod restart;
 

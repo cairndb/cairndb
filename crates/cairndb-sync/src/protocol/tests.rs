@@ -612,6 +612,7 @@ fn a_report_follows_the_first_acknowledged_batch() {
         refused: Vec::new(),
         set_aside: BTreeMap::new(),
         copied: Vec::new(),
+        brought: BTreeMap::new(),
     });
     let put = sent(&f.handle(Event::Transactions {
         sync_id: SYNC_ID,
@@ -793,8 +794,9 @@ fn a_batch_whose_reply_was_lost_goes_again_as_the_same_bytes() {
         panic!("putBatches");
     };
     assert_eq!(*batches, original);
-    // `gap` 2 says the relay holds batch 1: it counts as acknowledged.
-    let acked = f.receive(
+    // `gap` 2 says that the relay had a batch 1 and deleted it. No snapshot shows that it was this
+    // one, so it is not counted as stored.
+    let after = f.receive(
         after_gap[0].request_id,
         Body::Results {
             results: vec![Outcome {
@@ -803,12 +805,9 @@ fn a_batch_whose_reply_was_lost_goes_again_as_the_same_bytes() {
             }],
         },
     );
-    assert!(acked.contains(&Action::Acknowledged {
-        sync_id: SYNC_ID,
-        device_id: DEVICE_ID,
-        number: 1
-    }));
-    assert_eq!(f.connection.status(&SYNC_ID).unwrap().pending_up, 0);
+    let is_stored = |action: &Action| matches!(action, Action::Acknowledged { .. });
+    assert!(!after.iter().any(is_stored));
+    assert_eq!(f.connection.status(&SYNC_ID).unwrap().pending_up, 1);
 }
 
 #[test]

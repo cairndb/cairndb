@@ -49,6 +49,8 @@ The [status](../sync/options.md#status) counts the files the relay does not have
 
 The reason `tampered` in `attachmentNotUploaded` means that the file on this device was damaged, by its disk for example. It is not sent again until your app opens the database again. If the relay has the whole file, the device downloads it and replaces the damaged one, also with `"onDemand"`. If that fails, it tries again by itself, and a read tries at once. If the relay does not have the file, the damaged one stays, and only putting the file again helps. In an [encrypted database](../encryption-at-rest.md), damage on the disk gives the error `storage` instead, and the file is not repaired from the relay yet.
 
+The reason `storage` in `attachmentNotUploaded` means that this device could not read the file several times in a row. It goes on trying.
+
 ## Free space on the device
 
 ```ts file=samples/types/attachments.ts region=release

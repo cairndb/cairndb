@@ -7,6 +7,8 @@ use crate::cbor::Item;
 use crate::device_list::{DeviceId, Fingerprint};
 use crate::error::Error;
 
+use super::status::AttachmentRef;
+
 /// What the app asked for: kept with the caller from the call until the relay stored it, so that
 /// a restart neither forgets it nor does it twice.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +65,33 @@ pub struct PendingChange {
     /// asked for than this device holds or can prove, and how many. Asked again with `anyway`,
     /// the change leaves them out for good.
     pub missing: Vec<(Fingerprint, u64)>,
+    /// For a leave, this device's files that the relay refused and does not hold, or that are
+    /// damaged or cannot be read on this device, as
+    /// [`Notice::AttachmentNotUploaded`](super::Notice::AttachmentNotUploaded) says why. The
+    /// leave waits for them, tried again or not, until no record shows them or it is asked again
+    /// with `anyway`. Given by the host that runs the machine against the database.
+    pub not_uploaded: Vec<NotUploaded>,
+}
+
+/// Files that were not uploaded for one reason ([`PendingChange::not_uploaded`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NotUploaded {
+    /// The attachments that show them.
+    pub attachments: Vec<AttachmentRef>,
+    /// The error's name.
+    pub reason: &'static str,
+}
+
+impl NotUploaded {
+    /// `attachments`, refused with `reason`.
+    #[must_use]
+    pub fn new(attachments: Vec<AttachmentRef>, reason: &'static str) -> Self {
+        Self {
+            attachments,
+            reason,
+        }
+    }
 }
 
 /// The kinds of [`PendingChange`].
@@ -106,6 +135,10 @@ pub enum ChangeWait {
     /// ends the wait once the number that waits has not gone down for 2 minutes connected; the
     /// others never see those left.
     OwnWrites,
+    /// The files this device put that the relay does not hold yet
+    /// ([`Event::Uploads`](super::Event::Uploads)): a leave waits for them, since nobody could
+    /// get them later. Asking again with `anyway` leaves without them.
+    Attachments,
     /// The report of another current device that it holds everything this one does: asking again
     /// with `anyway` leaves without it, and what only this device holds is lost to the others.
     OtherDevice,

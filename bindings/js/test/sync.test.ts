@@ -3,7 +3,7 @@
  * localhost (`relay.ts`), and the option checks.
  */
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { copyFileSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, test } from "node:test";
@@ -265,6 +265,7 @@ describe("two devices through the relay program", { skip: noRelay }, () => {
         keep: [],
         waitsFor: "connection",
         missing: [],
+        notUploaded: [],
       });
       await a.sync.start();
       await until(
@@ -485,6 +486,61 @@ describe("a recovery with the words through the relay program", { skip: noRelay 
       assert.deepEqual(await recover(db, words), { kind: "failed", reason: "offline" });
     } finally {
       await db.close();
+    }
+  });
+});
+
+describe("a restored file that syncs", { skip: noRelay }, () => {
+  test("a file put back from a backup says how many changes only it holds", async () => {
+    // Its own relay: it opens many connections, which a relay limits for each address.
+    const relay = await startRelay();
+    const origin = relay.origin;
+    const dir = tempDir();
+    const options = {
+      name: "notes",
+      path: join(dir, "a.cairndb"),
+      deviceFolder: join(dir, "devices"),
+      collections: notes,
+      encryption: false as const,
+      sync: sync({ relay: origin, batchWindow: 0, deviceKeysKey: false }),
+    };
+    const first = await createDatabase(options);
+    await first.sync.create();
+    await first.sync.start();
+    await until(
+      "the database to be up to date",
+      async () => (await first.sync.status())?.state === "upToDate",
+    );
+    const device = await first.sync.fingerprint();
+    await first.close();
+
+    // Two changes that are never sent, and a backup that holds them.
+    const stopped = {
+      ...options,
+      sync: sync({ relay: origin, start: false, deviceKeysKey: false }),
+    };
+    const offline = await createDatabase(stopped);
+    await offline.collections.notes.insert({ id: "1", text: "one" });
+    await offline.collections.notes.insert({ id: "2", text: "two" });
+    await offline.close();
+    copyFileSync(options.path, join(dir, "backup"));
+    const later = await createDatabase(stopped);
+    await later.collections.notes.insert({ id: "3", text: "after the backup" });
+    await later.close();
+    copyFileSync(join(dir, "backup"), options.path);
+
+    const restored = await createDatabase(options);
+    try {
+      await restored.collections.notes.insert({ id: "4", text: "after the restore" });
+      const notice = await until("the notice", async () => {
+        const notices = (await restored.sync.status())?.notices ?? [];
+        return notices.find((notice) => notice.kind === "onlyInThisCopy");
+      });
+      assert.deepEqual(notice, { kind: "onlyInThisCopy", device, changes: 2 });
+      assert.notEqual(await restored.sync.fingerprint(), device);
+    } finally {
+      await restored.close();
+      await relay.stop();
     }
   });
 });

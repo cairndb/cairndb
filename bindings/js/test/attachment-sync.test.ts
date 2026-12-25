@@ -283,4 +283,36 @@ describe("attachments through the relay program", { skip: relayMissing() }, () =
       await db.close();
     }
   });
+
+  test("a leave waits for a file the relay refuses, names it, and goes on with `anyway`", async () => {
+    const small = await startRelay({ CAIRNDB_RELAY_MAX_BLOB_BYTES: "1048576" });
+    const db = await device("a", { relay: small.origin })();
+    try {
+      await db.sync.create();
+      await db.collections.products.insert({ id: "tea", name: "Tea" });
+      await db.collections.products.putAttachment("tea", "photo", new Blob([content(3_000_000)]));
+      await db.sync.leave();
+      const change = await until("the refusal", async () => {
+        const status = await db.sync.status();
+        return status?.change?.notUploaded.length ? status.change : undefined;
+      });
+      assert.deepEqual(
+        [change.waitsFor, change.notUploaded],
+        [
+          "attachments",
+          [
+            {
+              attachments: [{ collection: "products", key: "tea", id: "photo" }],
+              reason: "tooLarge",
+            },
+          ],
+        ],
+      );
+      await db.sync.leave({ anyway: true });
+      await until("the leave", async () => (await db.sync.status())?.state === "stopped");
+    } finally {
+      await db.close();
+      await small.stop();
+    }
+  });
 });

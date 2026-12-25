@@ -56,8 +56,14 @@ pub(super) fn resume(db: &Database, store: &dyn KeyStore) -> Result<Option<Resum
     let mut chains: BTreeMap<DeviceId, OwnChain> = BTreeMap::new();
     let mut own_chains = Vec::new();
     let own = db.own_device_ids()?;
+    let held = db.version_vector()?;
     for batch in &record.batches {
-        if own.contains(&batch.device) {
+        // Another copy's batch, stored just before the app ended: the core lacks its transactions,
+        // so it is fetched again as any other device's.
+        let is_to_come = held.get(&batch.device).copied().unwrap_or(0) < batch.last
+            && !batch.quarantined
+            && !db.made_batch(&batch.device, batch.number)?;
+        if own.contains(&batch.device) && !is_to_come {
             let chain = OwnChain {
                 device_id: batch.device,
                 number: batch.number,
@@ -99,7 +105,7 @@ pub(super) fn resume(db: &Database, store: &dyn KeyStore) -> Result<Option<Resum
         entries: record.entries.clone(),
         grants: record.grants.clone(),
         batches,
-        version_vector: db.version_vector()?,
+        version_vector: held,
         chains: own_chains,
         unacknowledged,
         state,
@@ -163,7 +169,7 @@ fn bound_ids(
     Ok(ids)
 }
 
-/// What a database that starts syncing keeps first.
+/// What a database that joins one keeps first.
 pub(super) struct Start<'a> {
     pub sync_id: &'a SyncId,
     pub identity: &'a Fingerprint,
@@ -171,30 +177,28 @@ pub(super) struct Start<'a> {
     /// The device keys' fingerprint.
     pub keys: &'a Fingerprint,
     pub state: &'a SyncState,
-    /// The id the device takes, for a device that joins: the one its keys derive.
-    pub device_id: Option<DeviceId>,
+    /// The id the device takes: the one its keys derive.
+    pub device_id: DeviceId,
 }
 
-/// Writes the first rows of a database that starts syncing, in one SQLite transaction: its
-/// sync id, identity, target and keys' fingerprint, and its state; and for a device that
-/// joins, the id it takes. The keys are no longer pending.
+/// Writes the first rows of a database that joins one, in one SQLite transaction: its sync id,
+/// identity, target and keys' fingerprint, its state, and the id it takes. The keys are no longer
+/// pending.
 pub(super) fn start(db: &mut Database, start: &Start<'_>) -> Result<()> {
     let state = start.state.encode();
-    let mut changes = vec![
+    let changes = [
         SyncChange::Meta(SyncMeta::SyncId, Some(start.sync_id)),
         SyncChange::Meta(SyncMeta::Identity, Some(start.identity)),
         SyncChange::Meta(SyncMeta::Target, Some(start.origin.as_bytes())),
         SyncChange::Meta(SyncMeta::Keys, Some(start.keys)),
         SyncChange::Meta(SyncMeta::State, Some(&state)),
         SyncChange::Meta(SyncMeta::PendingKeys, None),
-    ];
-    if let Some(id) = start.device_id {
-        changes.push(SyncChange::TakeDeviceId {
-            id,
+        SyncChange::TakeDeviceId {
+            id: start.device_id,
             from: &[],
             offset: 0,
-        });
-    }
+        },
+    ];
     db.write_sync(&changes)
 }
 

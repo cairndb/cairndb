@@ -103,7 +103,10 @@ impl SyncHost {
         self.hand_own(db, now)?;
         // The status counts an attachment just put, and its upload starts, at once.
         #[cfg(feature = "attachments")]
-        self.next_transfer(db, now)?;
+        {
+            self.tell_uploads(db, now)?;
+            self.next_transfer(db, now)?;
+        }
         Ok(())
     }
 
@@ -317,9 +320,9 @@ impl SyncHost {
         self.finish_step(db, result, now)
     }
 
-    /// This device leaves the database (`spec/sync.md` section 7.7), once what it wrote is sent
-    /// and another device has reported that it holds everything this one holds; with `anyway`,
-    /// without that report, and without its unsent writes once their number has not gone
+    /// This device leaves the database (`spec/sync.md` section 7.7), once what it wrote is sent,
+    /// the files it put too, and another device has reported that it holds everything this one
+    /// holds; with `anyway`, without that report and those files, and without its unsent writes once their number has not gone
     /// down for 2 minutes connected.
     ///
     /// # Errors
@@ -330,6 +333,8 @@ impl SyncHost {
         let sync_id = self
             .sync_id
             .ok_or_else(|| invalid("the database does not sync"))?;
+        #[cfg(feature = "attachments")]
+        self.tell_uploads_now(db, now)?;
         let result = self.machine.leave(&sync_id, anyway, now, &OsRandom);
         self.finish_step(db, result, now)
     }

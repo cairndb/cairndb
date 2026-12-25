@@ -322,6 +322,7 @@ impl World<'_> {
                 refused: Vec::new(),
                 set_aside: BTreeMap::new(),
                 copied: Vec::new(),
+                brought: BTreeMap::new(),
             };
             let actions = self.devices[at]
                 .machine
@@ -805,6 +806,7 @@ impl World<'_> {
             refused: Vec::new(),
             set_aside: BTreeMap::new(),
             copied: Vec::new(),
+            brought: BTreeMap::new(),
         };
         self.handle(new, held);
     }

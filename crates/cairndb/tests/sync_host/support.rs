@@ -27,6 +27,9 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -238,6 +241,20 @@ impl RelayStore for Store {
         Ok(heads)
     }
 
+    fn batch(
+        &self,
+        sync_id: &SyncId,
+        device_id: &DeviceId,
+        number: u64,
+    ) -> Result<Option<Vec<u8>>, Infallible> {
+        let deleted = self.pruned.borrow();
+        let deleted = deleted.as_ref().and_then(|deleted| deleted.get(device_id));
+        if deleted.is_some_and(|deleted| number <= *deleted) {
+            return Ok(None);
+        }
+        self.inner.batch(sync_id, device_id, number)
+    }
+
     fn batches_from(
         &self,
         sync_id: &SyncId,
@@ -268,7 +285,6 @@ impl RelayStore for Store {
         fn grant_count(&self, sync_id: &SyncId, recipient: &Fingerprint) -> u64;
         fn grant_count_in_epoch(&self, sync_id: &SyncId, recipient: &Fingerprint, epoch: u32) -> u64;
         fn grant(&self, sync_id: &SyncId, hash: &Hash) -> Option<Vec<u8>>;
-        fn batch(&self, sync_id: &SyncId, device_id: &DeviceId, number: u64) -> Option<Vec<u8>>;
         fn used(&self, sync_id: &SyncId) -> u64;
         fn reports(&self, sync_id: &SyncId) -> Reports;
         fn report_count(&self, sync_id: &SyncId) -> u64;
@@ -398,7 +414,6 @@ pub(crate) fn open(dir: &TempDir, record: &Path, zeros: bool, schemas: &[Schema]
 /// One device: its folder, database, host, key store and side of the network.
 pub(crate) struct Device {
     pub(crate) name: char,
-    pub(crate) dir: TempDir,
     pub(crate) db: Option<Database>,
     pub(crate) host: Option<SyncHost>,
     pub(crate) keys: Arc<MemoryKeys>,
@@ -419,6 +434,8 @@ pub(crate) struct Device {
     pub(crate) schemas: Vec<Schema>,
     /// The most memory its host took for one message from the relay.
     pub(crate) peak: usize,
+    /// Last, so that it goes after the database in it is closed: Windows removes no open file.
+    pub(crate) dir: TempDir,
 }
 
 impl Device {

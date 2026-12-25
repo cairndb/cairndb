@@ -109,10 +109,10 @@ pub enum State {
     UpToDate,
     /// Waiting before connecting again (backoff, or no network); or for the key of the current
     /// epoch, which another device gives (6.5): until it comes, this device's writes are not
-    /// sent; or for a batch that no key held opens, or a current device's that was refused;
-    /// or for a snapshot, when the relay deleted batches this device lacks, or when another
-    /// device waits for one that this device cannot make (8.4); or a change of devices is
-    /// pending ([`Status::change`]).
+    /// sent; or for a batch that no key held opens, or one that counts and was refused or
+    /// that transactions held back saw; or for a snapshot, when the relay deleted batches this
+    /// device lacks, or when another device waits for one that this device cannot make (8.4); or
+    /// a change of devices is pending ([`Status::change`]).
     Waiting,
     /// Stopped until the app changes something; [`Status::error`] says why.
     Stopped,
@@ -138,8 +138,8 @@ pub struct StatusError {
     pub retry_at: Option<u64>,
 }
 
-/// A notice for the app (section 15), until the app clears it. [`Notice::ResetAdvised`] stays as long
-/// as the device list says so.
+/// A notice for the app (section 15), until the app clears it. [`Notice::ResetAdvised`] and
+/// [`Notice::OnlyInThisCopy`] stay as long as their cause does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Notice {
@@ -171,6 +171,16 @@ pub enum Notice {
         device: Fingerprint,
         /// How many.
         batches: u64,
+    },
+    /// Only this device's files hold changes made with its earlier keys, before the files were
+    /// copied or put back from a backup, or as such a copy: they were never sent, and whether
+    /// another copy sends them is not known (7.9). It stays, though the app clears it, until
+    /// they come, move, or a cut-off excludes them.
+    OnlyInThisCopy {
+        /// The earlier keys, as the device list names them.
+        device: Fingerprint,
+        /// How many transactions.
+        changes: u64,
     },
     /// A reset made here undid the removal of `device` by `by`, which it did not keep: what `device`
     /// had sent, and that removal set aside, counts again (7.8). It is a thief's removal, or an
@@ -263,8 +273,10 @@ pub enum Notice {
     /// The remote store refused this device's attachment content (7.10): `tooLarge` or
     /// `quotaExceeded`, or, when another device's blob of other bytes at its address could not
     /// be replaced, `addressMismatch` or the error the relay refused the delete with
-    /// (`conflict` when it only marked it). The content stays on the device and is tried
-    /// again. Given by the host that runs the machine against the database.
+    /// (`conflict` when it only marked it). Or this device could not send it: `tampered`, its
+    /// bytes are damaged, or `storage`, it could not be read several times in a row. The content
+    /// stays on the device and is tried again. Given by the host that runs the machine against
+    /// the database.
     AttachmentNotUploaded {
         /// The attachments that show the content.
         attachments: Vec<AttachmentRef>,

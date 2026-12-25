@@ -49,6 +49,10 @@ pub(crate) const MAX_KEPT_SNAPSHOTS: usize = 64;
 /// epoch only, and the epoch its removal starts has room again. One that also starts and fills
 /// 256 epochs reaches the 16,384, which outlasts its removal (threat-model.md 5.3).
 pub(crate) const MAX_GRANTS_PER_EPOCH: u64 = 64;
+/// What grants and snapshot headers may use beyond a database's quota (section 14), so that a
+/// device that fills the quota can still be removed: some 200 grants. A snapshot's content is a blob
+/// and must fit the quota itself. Fixed, as a device that adds without end must meet a limit.
+pub(crate) const QUOTA_RESERVE: u64 = 1 << 20;
 /// How far past the last deletion pass the clock may be before the next pass takes it for a
 /// clock set wrong and is held back: a day, in milliseconds.
 pub(crate) const CLOCK_JUMP: u64 = DAY;

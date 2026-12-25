@@ -11,22 +11,30 @@
 //!   has it (7.7, 7.8);
 //! - `lifecycle`: their entries, new keys and rotations (6.5, 7.7 to
 //!   7.9).
+//! - `left_ids`: what becomes of the writes of an id left to another copy of the files (7.9).
 //! - `recovery`: a device that adds itself with the recovery words (7.3).
+//! - `refused_grants`: grants the relay has no room for, sent again later (7.5).
 //! - `reset_cutoffs`: the cut-offs a reset names, and how it proves them (7.8 step 4).
 //! - `snapshot`: snapshots, and joining or starting again from one
 //!   (8.2 to 8.4).
+//! - `unreadable`: batches that fail their checks while this device joins (7.3).
 
 mod change;
+mod left_ids;
 mod lifecycle;
+mod own_in_snapshot;
 mod receive;
 mod recovery;
+mod refused_grants;
 mod removed_work;
 mod report;
 mod reset_cutoffs;
 mod send;
 mod snapshot;
+mod strays;
 #[cfg(test)]
 mod tests;
+mod unreadable;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -52,12 +60,15 @@ use crate::error::Error;
 use crate::keys::EpochKeys;
 
 use change::Change;
+pub use left_ids::LeftId;
 use lifecycle::Lifecycle;
 use receive::{Pending, WaitingBatch};
 use recovery::Recovery;
+use refused_grants::RefusedGrants;
 use report::Reports;
 use send::{Look, OwnBatch};
 use snapshot::Snapshots;
+use unreadable::Unreadable;
 
 /// The most notices kept for the app. When they are all taken, a notice about one entry,
 /// batch or set of transactions gives way to one about the database; later ones of the same
@@ -275,9 +286,18 @@ pub struct DatabaseSync {
     /// Device ids with transactions the core held back at the last `Applied`: they wait for
     /// other device ids' batches, which are fetched first.
     stalled: BTreeSet<DeviceId>,
+    /// The own ids under which the relay has batches that this device does not know it made.
+    strays: BTreeMap<DeviceId, strays::Stray>,
+    /// How often the relay said that it had an own batch and deleted it, for an id whose batch no
+    /// snapshot shows. Kept in memory only.
+    unproven: BTreeMap<DeviceId, u64>,
     /// The device ids with a batch refused since the relay last gave its heads: asked for again
     /// before that, the relay would give the same one.
     refused: BTreeSet<DeviceId>,
+    /// The device ids with a batch dropped since the relay last gave its heads because too much
+    /// waits in memory, each with that batch's size: asked for again only once there is room
+    /// ([`DatabaseSync::has_room_for`]), else the relay would give the same one without end.
+    no_room: BTreeMap<DeviceId, usize>,
     /// What is set aside of removed devices' work above their cut-offs.
     removed_work: BTreeMap<DeviceId, RemovedWork>,
     /// The transactions of the last `Apply`, by place: (device id, batch number, index).
@@ -291,8 +311,12 @@ pub struct DatabaseSync {
     /// For each device id, the lowest write the core set aside for a cut-off, a snapshot or as
     /// dependent, as it last said.
     set_aside: BTreeMap<DeviceId, u64>,
-    /// The earlier own ids that another copy of the files may use too, as the core last said.
-    copied_ids: BTreeSet<DeviceId>,
+    /// The earlier own ids that another copy of the files may use too, each with how many
+    /// transactions no batch has, as the core last said.
+    copied_ids: BTreeMap<DeviceId, u64>,
+    /// For each own id, the last write that others are known to hold, beside what the batches
+    /// held here say ([`Event::CoreState`](super::Event::CoreState)).
+    brought: BTreeMap<DeviceId, u64>,
     gatherer: Gatherer,
     /// Groups of own transactions not sealed yet (no current key, the list needs a rotation,
     /// or the group could not be signed), in order.
@@ -345,6 +369,7 @@ pub struct DatabaseSync {
     create: Option<Body>,
     outbox_entries: VecDeque<Vec<u8>>,
     outbox_grants: VecDeque<Vec<u8>>,
+    refused_grants: RefusedGrants,
     /// Actions made outside an event (at creation), given with the next event's.
     queued: Vec<Action>,
     target: Option<BTreeMap<DeviceId, u64>>,
@@ -379,6 +404,7 @@ pub struct DatabaseSync {
     reports: Reports,
     lifecycle: Lifecycle,
     recovery: Recovery,
+    unreadable: Unreadable,
     change: Change,
     snapshots: Snapshots,
 }
@@ -537,6 +563,7 @@ impl DatabaseSync {
                     relay_faults,
                     gave_up_at,
                     own_removals: _,
+                    left_ids: _,
                 },
         } = stored;
         check_resumed_ids(&device_ids)?;
@@ -578,6 +605,7 @@ impl DatabaseSync {
             sync.resume_previous_keys(previous)?;
         }
         sync.resume_lifecycle(new_keys_needed, earlier_keys, sealing_held);
+        sync.resume_comparing();
         sync.notices = notices;
         sync.relay_faults = relay_faults;
         sync.gave_up_at = gave_up_at;
@@ -659,7 +687,9 @@ impl DatabaseSync {
         }
         for id in ids {
             let held = self.core_vector.get(&id).copied().unwrap_or(0);
-            let mut number = started.get(&id).copied().unwrap_or(0);
+            // Under an id of this device, only what another copy made is here: it follows the chain.
+            let own = self.chains.get(&id).map_or(0, |chain| chain.number);
+            let mut number = started.get(&id).copied().unwrap_or(0).max(own);
             while let Some(link) = links.get(&(id, number.saturating_add(1))) {
                 if !link.quarantined && link.last_write > held {
                     break;
@@ -707,14 +737,18 @@ impl DatabaseSync {
             waiting: Vec::new(),
             pending: BTreeMap::new(),
             stalled: BTreeSet::new(),
+            strays: BTreeMap::new(),
+            unproven: BTreeMap::new(),
             refused: BTreeSet::new(),
+            no_room: BTreeMap::new(),
             removed_work: BTreeMap::new(),
             handed: Vec::new(),
             applying: false,
             apply_again: false,
             core_vector: BTreeMap::new(),
             set_aside: BTreeMap::new(),
-            copied_ids: BTreeSet::new(),
+            copied_ids: BTreeMap::new(),
+            brought: BTreeMap::new(),
             gatherer: Gatherer::new(options.gather()).expect("the default options are valid"),
             unsealed: VecDeque::new(),
             chains: BTreeMap::new(),
@@ -740,6 +774,7 @@ impl DatabaseSync {
             create: None,
             outbox_entries: VecDeque::new(),
             outbox_grants: VecDeque::new(),
+            refused_grants: RefusedGrants::default(),
             queued: Vec::new(),
             target: None,
             added_by: None,
@@ -765,6 +800,7 @@ impl DatabaseSync {
             change: Change::default(),
             lifecycle: Lifecycle::default(),
             recovery: Recovery::default(),
+            unreadable: Unreadable::default(),
             snapshots: Snapshots::default(),
         }
     }
@@ -931,8 +967,13 @@ impl DatabaseSync {
                 if code == ErrorCode::RateLimited {
                     self.transfers.fetch.slower();
                 }
-                if let Requested::Conflict(id, _) = requested {
+                if let Requested::Conflict(id, number) = requested {
                     self.look_failed(id);
+                    if code == ErrorCode::SnapshotRequired {
+                        // Deleted meanwhile: sent again, the batch is answered with `gap`.
+                        self.conflicts.remove(&(*id, *number));
+                        self.blocked.remove(id);
+                    }
                 }
                 self.transfers.fetch_after = self.transfers.fetch_after.max(until);
             }
@@ -1014,6 +1055,9 @@ impl DatabaseSync {
         self.blocked.retain(|_, until| *until > now);
         self.reports_tick(now);
         self.keyless_tick(now);
+        self.refused_grants_tick(now);
+        self.unreadable_tick(now);
+        self.compare_tick(now);
     }
 
     /// Whether batches this exchange needs wait after a refusal: the exchange is not over.
@@ -1083,7 +1127,45 @@ impl DatabaseSync {
         {
             notices.push(Notice::ResetAdvised);
         }
+        notices.extend(self.only_in_this_copy());
         notices
+    }
+
+    /// The changes that only this device's files hold, as far as it knows: an earlier id was left
+    /// to another copy of the files, which has not sent them (7.9). Nothing is said before
+    /// this device has taken in what the relay has, since they may be there.
+    fn only_in_this_copy(&self) -> Vec<Notice> {
+        if self.copied_ids.values().all(|changes| *changes == 0)
+            || self.relay.is_none()
+            || self.pending_down() > 0
+            || !self.is_current_device()
+        {
+            return Vec::new();
+        }
+        let devices = self.list.state().known_device_ids().iter();
+        devices
+            .filter(|(device, _)| **device != self.fingerprint)
+            .filter_map(|(device, ids)| {
+                let changes = ids.iter().filter_map(|id| self.copied_ids.get(id)).sum();
+                (changes > 0).then_some(Notice::OnlyInThisCopy {
+                    device: *device,
+                    changes,
+                })
+            })
+            .collect()
+    }
+
+    /// How many batches the relay has that this device has not taken in. Those above a removed
+    /// device's cut-off do not count: they are set aside, if they open at all.
+    fn pending_down(&self) -> u64 {
+        let cutoffs = self.list.state().cutoffs();
+        self.relay.as_ref().map_or(0, |relay| {
+            let heads = relay.batch_heads.iter();
+            heads
+                .map(|(id, &n)| (id, cutoffs.get(id).map_or(n, |c| n.min(c.number))))
+                .map(|(id, n)| n.saturating_sub(self.fetched.get(id).copied().unwrap_or(0)))
+                .fold(0, u64::saturating_add)
+        })
     }
 
     /// The app read the notices.
@@ -1130,6 +1212,7 @@ impl DatabaseSync {
         self.blocked.clear();
         self.holds_nothing_back.clear();
         self.snapshot_sync_now();
+        self.send_refused_grants();
         self.ask_for_heads();
     }
 
@@ -1138,6 +1221,7 @@ impl DatabaseSync {
     pub(crate) fn on_heads(&mut self, heads: DatabaseHeads, act: bool) {
         if act {
             self.refused.clear();
+            self.no_room.clear();
             let own: BTreeSet<&Hash> = self.list.state().heads().iter().collect();
             let theirs: BTreeSet<&Hash> = heads.entry_heads.iter().collect();
             if own != theirs || !self.list.missing_parents().is_empty() {
@@ -1156,14 +1240,21 @@ impl DatabaseSync {
             self.look_for_own_batches(&heads);
         }
         self.relay = Some(heads);
+        self.end_comparing_at_head();
         self.batches_due |= act && !self.to_prove().is_empty();
+    }
+
+    /// Whether nothing more of `id` is asked for before the next exchange: the relay would give a
+    /// batch again that was refused, or for which there is no room.
+    fn is_stopped(&self, id: &DeviceId) -> bool {
+        self.refused.contains(id) || self.no_room.contains_key(id)
     }
 
     fn relay_has_more(&self, heads: &DatabaseHeads) -> bool {
         heads
             .batch_heads
             .iter()
-            .filter(|(id, _)| !self.refused.contains(*id) && !self.is_rest_left_out(**id))
+            .filter(|(id, _)| !self.is_stopped(id) && !self.is_rest_left_out(**id))
             .any(|(id, &n)| n > self.fetched.get(id).copied().unwrap_or(0))
     }
 
@@ -1209,7 +1300,12 @@ impl DatabaseSync {
                 })
                 .cloned()
                 .collect(),
-            grants: self.outbox_grants.iter().cloned().collect(),
+            grants: self
+                .outbox_grants
+                .iter()
+                .chain(self.refused_grants.iter())
+                .cloned()
+                .collect(),
             paired_adds: self
                 .paired_adds
                 .iter()
@@ -1252,7 +1348,8 @@ impl DatabaseSync {
     /// The relay's `results` for an `appendEntries` of the first `entries` entries and
     /// `grants` grants of the outbox, entries first. Those stored leave the outbox; those
     /// refused with an error to fix or retry stay, and the database waits before sending them
-    /// again; those refused for good leave it with a notice.
+    /// again; grants the relay has no room for are set aside for later; those refused for good
+    /// leave it with a notice.
     pub(crate) fn appended(
         &mut self,
         entries: usize,
@@ -1271,6 +1368,7 @@ impl DatabaseSync {
             .collect();
         let mut again_entries = Vec::new();
         let mut again_grants = Vec::new();
+        let mut no_room = Vec::new();
         let mut wait = 0;
         for (place, outcome) in results.iter().enumerate() {
             if place < entries
@@ -1321,6 +1419,9 @@ impl DatabaseSync {
                         again_grants.push(item);
                     }
                 }
+                Handling::Report if place >= entries && code == ErrorCode::QuotaExceeded => {
+                    no_room.push(item);
+                }
                 Handling::Report | Handling::Drop => {
                     if place < entries {
                         let hash = Entry::decode(&item).ok().map(|entry| entry.hash());
@@ -1339,6 +1440,10 @@ impl DatabaseSync {
         }
         for grant in again_grants.into_iter().rev() {
             self.outbox_grants.push_front(grant);
+        }
+        if let Some(again_at) = self.keep_refused_grants(no_room, sent_grants.len(), now) {
+            let code = ErrorCode::QuotaExceeded;
+            self.set_error(code.name(), Some(code), Some(again_at));
         }
         // Those of an entry that was refused are not sent again: no entry names their key.
         self.drop_grants_without_entry();
@@ -1382,12 +1487,15 @@ impl DatabaseSync {
                     self.count_keyless_exchange(now);
                     self.count_lost_key_exchange();
                     self.end_recovery_without_keys();
+                    self.count_unreadable_exchange(now);
                     self.end_conflict_waits();
+                    self.end_compare_waits();
                     self.snapshot_exchange_ended();
                 }
                 if self.blocked.is_empty()
                     && self.put_after == 0
                     && self.append_after == 0
+                    && self.refused_grants.is_empty()
                     && self.reports.after == 0
                     && !self.snapshot_waits()
                     && self.error.is_some_and(|error| error.retry_at.is_some())
@@ -1592,7 +1700,7 @@ impl DatabaseSync {
         if let Some(relay) = &self.relay {
             let others_due = relay.batch_heads.iter().any(|(id, &n)| {
                 !self.stalled.contains(id)
-                    && !self.refused.contains(id)
+                    && !self.is_stopped(id)
                     && !self.is_rest_left_out(*id)
                     && n > self.fetched.get(id).copied().unwrap_or(0)
             });
@@ -1604,7 +1712,8 @@ impl DatabaseSync {
             let left_out = relay.batch_heads.keys();
             let left_out =
                 left_out.filter(|id| self.is_rest_left_out(**id) && !to_prove.contains_key(*id));
-            for id in self.refused.iter().chain(stalled).chain(left_out) {
+            let stopped = self.refused.iter().chain(self.no_room.keys());
+            for id in stopped.chain(stalled).chain(left_out) {
                 if let Some(&head) = relay.batch_heads.get(id) {
                     let at = since.entry(*id).or_insert(0);
                     *at = (*at).max(head);
@@ -1676,10 +1785,13 @@ impl DatabaseSync {
             blocked,
             report,
             self.keyless_wakes_at().filter(|_| open),
+            self.unreadable_wakes_at().filter(|_| open),
+            self.refused_grants_wake_at().filter(|_| open),
             self.change_wakes_at().filter(|_| open && room),
             self.recovery_wakes_at().filter(|_| open && room),
             self.waiting_wakes_at(),
             snapshot,
+            self.compare_wakes_at().filter(|_| open),
         ]
         .into_iter()
         .flatten()
@@ -1737,16 +1849,6 @@ impl DatabaseSync {
                 }
             })
             .collect();
-        let cutoffs = self.list.state().cutoffs();
-        let pending_down = self.relay.as_ref().map_or(0, |relay| {
-            let heads = relay.batch_heads.iter();
-            // Those above a removed device's cut-off are set aside, if they open at all.
-            let counting =
-                heads.map(|(id, &n)| (id, cutoffs.get(id).map_or(n, |c| n.min(c.number))));
-            counting
-                .map(|(id, n)| n.saturating_sub(self.fetched.get(id).copied().unwrap_or(0)))
-                .fold(0, u64::saturating_add)
-        });
         let own_error = if self.starts_above_a_cutoff() {
             Some(CUTOFF_BELOW_SNAPSHOT)
         } else {
@@ -1760,7 +1862,7 @@ impl DatabaseSync {
         Status {
             state,
             pending_up: self.pending_up(),
-            pending_down,
+            pending_down: self.pending_down(),
             waiting_for: self.waiting_for(),
             last_exchange: self.last_exchange,
             error: self.error.or(own_error),
@@ -1841,11 +1943,23 @@ impl DatabaseSync {
         })
     }
 
-    /// Whether a batch waits here for a key, or a current device's was refused.
+    /// Whether a batch waits here for a key, one that counts was refused or found no room, or the
+    /// core holds back transactions that saw one that is missing. A removed device's counts at or
+    /// below its cut-off: a join can end without it, and what other devices built on it is
+    /// then left out here.
     fn waits_for_batches(&self) -> bool {
-        let current = self.list.state().current_device_ids();
-        let is_current = |id: &DeviceId| current.values().any(|own| own.contains(id));
-        self.keyless_batches().next().is_some() || self.refused.iter().any(is_current)
+        let state = self.list.state();
+        let current = state.current_device_ids();
+        let counts = |id: &DeviceId| {
+            let processed = self.processed.get(id).copied().unwrap_or(0);
+            let cutoff = state.cutoffs().get(id);
+            current.values().any(|own| own.contains(id))
+                || cutoff.is_some_and(|cutoff| processed < cutoff.number)
+        };
+        self.keyless_batches().next().is_some()
+            || self.refused.iter().any(counts)
+            || self.no_room.keys().any(counts)
+            || !self.applying && self.has_held_back()
     }
 
     fn waiting_for(&self) -> WaitingFor {
@@ -1870,6 +1984,7 @@ impl DatabaseSync {
     fn after_list_change(&mut self) {
         // A batch refused may be good by the list as it is now.
         self.batches_due |= !std::mem::take(&mut self.refused).is_empty();
+        self.batches_due |= !std::mem::take(&mut self.no_room).is_empty();
         // So is work of a removed device that was left out, if it no longer is (6.6).
         let relay = self.relay.as_ref();
         self.batches_due |= relay.is_some_and(|relay| self.relay_has_more(relay));
@@ -2113,9 +2228,15 @@ impl DatabaseSync {
         self.reports.core_known = true;
     }
 
-    /// The earlier ids of this device that another copy of the files may use too.
-    pub(crate) fn ids_copied(&mut self, copied: Vec<DeviceId>) {
+    /// The earlier ids of this device that another copy of the files may use too, each with how
+    /// many transactions are in no batch the core knows.
+    pub(crate) fn ids_copied(&mut self, copied: Vec<(DeviceId, u64)>) {
         self.copied_ids = copied.into_iter().collect();
+    }
+
+    /// For each own id, the last write that others hold as far as the core knows.
+    pub(crate) fn writes_brought(&mut self, brought: BTreeMap<DeviceId, u64>) {
+        self.brought = brought;
     }
 
     /// The relay shows this device another history than the snapshot it started from: the

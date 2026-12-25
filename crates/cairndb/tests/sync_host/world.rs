@@ -23,6 +23,9 @@ pub(crate) struct World {
     pub(crate) updates: BTreeMap<&'static str, i64>,
     /// The same, by the device that made them.
     pub(crate) updates_by: BTreeMap<(usize, &'static str), i64>,
+    /// Each update that [`World::write`] made: the device, the record's key, and what the
+    /// device held before it.
+    pub(crate) updates_saw: Vec<(usize, &'static str, BTreeMap<DeviceId, u64>)>,
     /// Logins and reports each device sent, in order.
     pub(crate) signed: Vec<Signed>,
     /// How the relay's blob answers go wrong, for the hostile store tests.
@@ -169,6 +172,7 @@ impl World {
             step: 0,
             updates: BTreeMap::new(),
             updates_by: BTreeMap::new(),
+            updates_saw: Vec::new(),
             signed: Vec::new(),
             hostile: Hostile::No,
             put_offsets: Vec::new(),
@@ -316,6 +320,7 @@ impl World {
             let name = format!("{}{}", self.devices[at].name, self.step);
             let db = self.devices[at].db();
             let exists = db.get("items", key).unwrap().is_some();
+            let saw = db.version_vector().unwrap();
             db.write(|tx| {
                 if exists {
                     let change = BTreeMap::from([("name".to_owned(), Value::from(name.as_str()))]);
@@ -335,6 +340,7 @@ impl World {
             if exists {
                 *self.updates.entry(key).or_default() += 1;
                 *self.updates_by.entry((at, key)).or_default() += 1;
+                self.updates_saw.push((at, key, saw));
             }
             self.step += 1;
         }
@@ -523,8 +529,11 @@ impl World {
         self.open_and_close();
         let now = self.now;
         let mut moved = true;
+        let mut rounds = 0;
         while moved {
             moved = false;
+            rounds += 1;
+            assert!(rounds < 100_000, "the devices ask the relay without end");
             for at in 0..self.devices.len() {
                 if self.devices[at].host.is_none() || self.stopped_joining(at) {
                     continue;

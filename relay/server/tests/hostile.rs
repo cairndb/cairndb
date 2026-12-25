@@ -176,6 +176,46 @@ fn batches_at_wrong_numbers_and_over_others_are_refused() {
     assert_eq!(reply, error(ErrorCode::Unauthenticated));
 }
 
+/// Two copies of one machine number their batches alike: what follows a batch that met other bytes
+/// chains on it, and is not stored above the other copy's.
+#[test]
+fn what_follows_a_batch_refused_with_conflict_is_not_stored() {
+    let mut world = World::new();
+    let a_id = device_id(&SYNC_ID, &world.a.public_keys().fingerprint());
+    let first = batch(a_id, 1, 1, 0);
+    let mut put = |batches| {
+        world.request(
+            A,
+            Body::PutBatches {
+                sync_id: SYNC_ID,
+                batches,
+            },
+        )
+    };
+    put(vec![first.clone()]);
+    let results = put(vec![batch(a_id, 1, 1, 1), batch(a_id, 2, 1, 1)]);
+    let conflict = Value::Bytes(Sha256::digest(&first).to_vec());
+    let results_wanted = vec![
+        refused(ErrorCode::Conflict, conflict),
+        refused(ErrorCode::Gap, Value::Uint(1)),
+    ];
+    assert_eq!(
+        results,
+        Body::Results {
+            results: results_wanted
+        }
+    );
+    // The number is still free.
+    let results = put(vec![batch(a_id, 2, 1, 0)]);
+    let results_wanted = vec![stored(0)];
+    assert_eq!(
+        results,
+        Body::Results {
+            results: results_wanted
+        }
+    );
+}
+
 #[test]
 fn only_the_first_uploader_deletes_its_snapshot_content() {
     let mut world = World::new();

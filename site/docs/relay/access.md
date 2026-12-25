@@ -82,7 +82,7 @@ A relay can also check your app's own sign-in on every connection. This needs a 
 ```ts file=samples/types/sync.ts region=sign-in
 ```
 
-CairnDB sends it in the header `cairndb-app-token` with each new connection and each download or upload, and never reads it. Call `setAppToken` again when your sign-in refreshes the token; a connection that is already open goes on.
+CairnDB sends it in the header `cairndb-app-token` with each new connection and each download or upload, and never reads it. Call `setAppToken` when your sign-in refreshes the token. It holds [in every tab](../sync/options.md#sync-in-several-tabs); a connection that is already open goes on.
 
 **In browsers, also set a cookie.** A browser cannot add a header to a WebSocket connection, so for one without the header the relay reads the cookie `cairndb-app-token` instead. Have your sign-in set it for the relay's address, with `SameSite=None; Secure` when the relay is on another site.
 

@@ -404,6 +404,7 @@ impl Net {
             refused: Vec::new(),
             set_aside: BTreeMap::new(),
             copied: Vec::new(),
+            brought: BTreeMap::new(),
         };
         self.handle(E, held);
     }

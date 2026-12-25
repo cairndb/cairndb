@@ -497,6 +497,58 @@ mod tests {
         assert_eq!(capped, 1);
     }
 
+    /// The writes of a batch that is dropped after a take moved the later ones: a second take
+    /// moves them from the same id. A file as it was before a take still moves nothing.
+    #[test]
+    fn a_second_take_moves_what_the_first_left_under_an_id() {
+        use crate::{SyncChange, SyncMeta};
+        let platform = Arc::new(TestPlatform::new(1, 7));
+        let mut db = open(&platform);
+        db.write_sync(&[SyncChange::Meta(SyncMeta::SyncId, Some(&[3; 16]))])
+            .unwrap();
+        let [y, z, v, w] = [[0x0a; 16], [0x0b; 16], [0x0c; 16], [0x0d; 16]];
+        let take = |db: &mut Database, id, from: &[(DeviceId, u64)]| {
+            db.write_sync(&[SyncChange::TakeDeviceId {
+                id,
+                from,
+                offset: 7,
+            }])
+            .unwrap();
+        };
+        let vector = |db: &Database| db.version_vector().unwrap();
+        db.take_device_id(y).unwrap();
+        insert_key(&mut db, "a");
+        let batch = crate::SyncBatch {
+            device: y,
+            number: 1,
+            previous: [0; 32],
+            hash: [0; 32],
+            first: 1,
+            last: 1,
+            quarantined: false,
+        };
+        assert!(db.claim_batch(y, 1, &[SyncChange::Batch(&batch)]).unwrap());
+        insert_key(&mut db, "b");
+        take(&mut db, z, &[(y, 1)]);
+        let first = 3 + JUMP + 7;
+        assert_eq!(platform.load_write_number(&y).unwrap(), Some(first));
+
+        let forget = SyncChange::ForgetBatches { device: y, from: 1 };
+        db.write_sync(&[forget]).unwrap();
+        take(&mut db, v, &[(y, 0), (z, 0)]);
+        assert_eq!(vector(&db).get(&v), Some(&2), "both moved");
+        assert_eq!(vector(&db).get(&y), None);
+        assert_eq!(db.left_device_ids().unwrap(), Vec::<DeviceId>::new());
+        let second = first + JUMP + 7;
+        assert_eq!(platform.load_write_number(&y).unwrap(), Some(second));
+
+        // Another copy that moved the record since then keeps what is left there.
+        platform.store_write_number(&v, 99).unwrap();
+        take(&mut db, w, &[(v, 0)]);
+        assert_eq!(vector(&db).get(&v), Some(&2));
+        assert_eq!(db.left_device_ids().unwrap(), [v]);
+    }
+
     /// The log entries of `event` a platform's logger saw.
     fn logged(platform: TestPlatform, event: &'static str) -> (TestPlatform, Arc<AtomicUsize>) {
         let count = Arc::new(AtomicUsize::new(0));

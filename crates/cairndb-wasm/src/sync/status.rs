@@ -120,12 +120,16 @@ fn change_json(change: &PendingChange) -> JsonValue {
             ChangeWait::Unproven => "unproven",
             ChangeWait::Loading => "loading",
             ChangeWait::OwnWrites => "ownWrites",
+            ChangeWait::Attachments => "attachments",
             ChangeWait::OtherDevice => "otherDevice",
             ChangeWait::Relay => "relay",
             _ => "unknown",
         },
         "missing": change.missing.iter().map(|(device, batches)| json!({
             "fingerprint": hex(device), "batches": batches,
+        })).collect::<Vec<_>>(),
+        "notUploaded": change.not_uploaded.iter().map(|refused| json!({
+            "attachments": attachments_json(&refused.attachments), "reason": refused.reason,
         })).collect::<Vec<_>>(),
     })
 }
@@ -139,6 +143,9 @@ fn notice_json(notice: &Notice) -> JsonValue {
         Notice::ResetNotMade { reason } => json!({ "kind": "resetNotMade", "reason": reason }),
         Notice::BatchesLeftOut { device, batches } => {
             json!({ "kind": "batchesLeftOut", "device": hex(device), "batches": batches })
+        }
+        Notice::OnlyInThisCopy { device, changes } => {
+            json!({ "kind": "onlyInThisCopy", "device": hex(device), "changes": changes })
         }
         Notice::RemovalUndone { device, by } => {
             json!({ "kind": "removalUndone", "device": hex(device), "by": hex(by) })

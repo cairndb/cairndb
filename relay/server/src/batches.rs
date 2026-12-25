@@ -135,8 +135,12 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             *head = (*head).max(gone);
         }
         let mut used = self.store.used(&sync_id).map_err(internal)?;
+        let mut made_room = false;
         let mut results = Vec::new();
         let mut changed = false;
+        // By device id, the first number this request met other bytes at: what follows there chains
+        // on a batch that the relay does not hold.
+        let mut conflicts: BTreeMap<DeviceId, u64> = BTreeMap::new();
         for batch in batches {
             let header = Header::read(batch).ok();
             let at_number = match header {
@@ -146,14 +150,34 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                     .map_err(internal)?,
                 None => None,
             };
-            let held = Held {
+            let quota = self.settings.quota_bytes;
+            let mut held = Held {
                 at_number: at_number.as_deref(),
                 highest: header.map_or(0, |h| highest.get(&h.device_id).copied().unwrap_or(0)),
-                quota_left: self.settings.quota_bytes.map(|q| q.saturating_sub(used)),
+                quota_left: quota.map(|q| q.saturating_sub(used)),
             };
             let max = self.settings.max_batch_bytes;
-            if let Some(result) = check_batch(batch, header, &sync_id, max, &facts, &held) {
+            let mut refusal = check_batch(batch, header, &sync_id, max, &facts, &held);
+            let is_full = |r: &Outcome| r.code == ErrorCode::QuotaExceeded.code();
+            if let Some(quota) =
+                quota.filter(|_| !made_room && refusal.as_ref().is_some_and(is_full))
+            {
+                made_room = true;
+                used = self.make_room_for(&sync_id, batch.len() as u64, quota)?;
+                held.quota_left = Some(quota.saturating_sub(used));
+                refusal = check_batch(batch, header, &sync_id, max, &facts, &held);
+            }
+            if let Some(result) = refusal {
+                if let Some(h) = header.filter(|_| result.code == ErrorCode::Conflict.code()) {
+                    let first = conflicts.entry(h.device_id).or_insert(h.number);
+                    *first = (*first).min(h.number);
+                }
                 results.push(result);
+                continue;
+            }
+            let conflict = header.and_then(|h| conflicts.get(&h.device_id));
+            if let Some(&first) = conflict {
+                results.push(outcome(Refusal::with(ErrorCode::Gap, Value::Uint(first))));
                 continue;
             }
             let (per_second, burst) = (self.settings.batches_per_second, self.settings.batch_burst);

@@ -322,7 +322,9 @@ fn check(world: &World, copied: &Copied, seed: u64) {
     );
 }
 
-/// A is gone, so B alone knows what A sealed: it tells how many batches reach nobody.
+/// A is gone, so B alone knows what A sealed: it tells how many batches reach nobody. What A had
+/// in no batch counts if B removed A's keys, unless junk under A's id made B give it up: else B
+/// tells of it as of one batch more.
 fn check_what_is_told(world: &World, copied: &Copied, seed: u64) {
     let [_, b, c, _] = copied.devices;
     let cutoff = cutoff_of(world, c, copied.old_id);
@@ -333,19 +335,25 @@ fn check_what_is_told(world: &World, copied: &Copied, seed: u64) {
         .max()
         .unwrap_or(0)
         .max(copied.last_sent);
-    let lacks = sealed.saturating_sub(cutoff) + u64::from(copied.unsealed);
+    let status = world.devices[b].status().unwrap();
+    let by_b = remover(world, c, copied.old).is_some_and(|by| {
+        let mut devices = status.devices.iter().filter(|d| d.fingerprint == by);
+        devices.any(|d| d.this_device || d.earlier_keys_of_this_device)
+    });
+    let unsealed = u64::from(copied.unsealed);
+    let lacks = sealed.saturating_sub(cutoff) + if by_b { 0 } else { unsealed };
     let told = told_left_out(world, b, copied.old);
     // Junk above them that B's own removal cuts off counts too: B cannot read it.
-    let most = lacks + copied.junk.saturating_sub(sealed.max(cutoff));
-    let status = world.devices[b].status().unwrap();
+    let stays = if by_b && copied.junk > 0 { unsealed } else { 0 };
+    let most = lacks + stays + copied.junk.saturating_sub(sealed.max(cutoff));
     assert!(
         (lacks..=most).contains(&told),
         "seed {seed}: {lacks} to {most} of {sealed} batches left out, {told} told: {status:?}"
     );
 }
 
-/// The number that the cut-off of `id` names, as `at` knows it.
-fn cutoff_of(world: &World, at: usize, id: DeviceId) -> u64 {
+/// The device list as `at` holds it.
+fn list_of(world: &World, at: usize) -> DeviceList {
     let db = world.devices[at].db.as_ref().unwrap();
     let entries = db.read_sync().unwrap().entries;
     let first = Entry::decode(&entries[0]).unwrap();
@@ -353,6 +361,21 @@ fn cutoff_of(world: &World, at: usize, id: DeviceId) -> u64 {
     for entry in &entries {
         list.receive(entry).unwrap();
     }
+    list
+}
+
+/// The keys that removed `device`, as `at` knows it.
+fn remover(world: &World, at: usize, device: Fingerprint) -> Option<Fingerprint> {
+    let list = list_of(world, at);
+    let removal = list.entries().find(|entry| {
+        matches!(&entry.body().kind, Kind::RemoveDevice { device: gone, .. } if *gone == device)
+    });
+    removal.map(|entry| entry.body().signer)
+}
+
+/// The number that the cut-off of `id` names, as `at` knows it.
+fn cutoff_of(world: &World, at: usize, id: DeviceId) -> u64 {
+    let list = list_of(world, at);
     let cutoffs = list.state().cutoffs();
     cutoffs.get(&id).map_or(u64::MAX, |cutoff| cutoff.number)
 }

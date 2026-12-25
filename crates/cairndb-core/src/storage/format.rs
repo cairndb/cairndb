@@ -121,9 +121,8 @@ CREATE INDEX cairn_conflicts_record ON cairn_conflicts (collection, key, field);
 ";
 
 /// What sync keeps in the file (`spec/storage.md` section 15.1): the `own`, `claimed`,
-/// `pending`, `capped`, `brought` and `dropped` columns of `cairn_devices` (`own` set for the device id in use), and
-/// the sync tables. Format 2 files made
-/// before them gain them here; they change nothing an older core of format 2 would misread, and
+/// `pending`, `capped`, `brought`, `dropped` and `moved` columns of `cairn_devices` (`own` set
+/// for the device id in use), and the sync tables. Format 2 files made before them gain them here; they change nothing an older core of format 2 would misread, and
 /// no core that writes format 2 has been released (section 4.6).
 fn add_sync_layout(conn: &Connection) -> Result<()> {
     let has_own: bool = conn.query_row(
@@ -138,7 +137,9 @@ fn add_sync_layout(conn: &Connection) -> Result<()> {
                WHERE dev = (SELECT value FROM cairn_meta WHERE name = 'device');",
         )?;
     }
-    for column in ["claimed", "pending", "capped", "brought", "dropped"] {
+    for column in [
+        "claimed", "pending", "capped", "brought", "dropped", "moved",
+    ] {
         let has: bool = conn.query_row(
             "SELECT count(*) FROM pragma_table_info('cairn_devices') WHERE name = ?1",
             [column],

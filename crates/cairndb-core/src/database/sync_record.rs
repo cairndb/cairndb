@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use super::meta::{meta, set_meta, to_u64, write_number_to_i64};
 use super::{Database, SqlTransaction};
@@ -432,9 +432,42 @@ impl Database {
             .collect()
     }
 
+    /// The ids of [`Database::left_device_ids`], each with how many of its transactions are in no
+    /// batch this file knows: as far as it knows, no other device has them.
+    ///
+    /// **Unstable**: for the sync host. It may change or go in any version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when SQLite fails.
+    pub fn left_unsent(&self) -> Result<Vec<(DeviceId, u64)>> {
+        let known: BTreeMap<DeviceId, u64> = self.saw_caps()?.into_iter().collect();
+        let mut left = Vec::new();
+        for id in self.left_device_ids()? {
+            let unsent = match known.get(&id) {
+                Some(known) => self.transactions_above(&id, *known)?,
+                None => 0,
+            };
+            left.push((id, unsent));
+        }
+        Ok(left)
+    }
+
+    /// How many transactions of `id` the log holds with writes above `number`.
+    fn transactions_above(&self, id: &DeviceId, number: u64) -> Result<u64> {
+        let count = self
+            .conn
+            .prepare_cached(
+                "SELECT count(*) FROM cairn_transactions
+                 WHERE dev = (SELECT dev FROM cairn_devices WHERE id = ?1) AND first > ?2",
+            )?
+            .query_row(params![id, write_number_to_i64(number)?], |r| r.get(0))?;
+        to_u64(count)
+    }
+
     /// The own ids no other copy uses, each with the last write of a batch this device sealed
-    /// under it (0 without one): the writes above it are in no batch, so no other device has
-    /// them. An id is left out while the file does not hold the last batch claimed under it, as
+    /// under it, or that others are known to hold ([`Database::brought_writes`]), 0 without one:
+    /// the writes above it are in no batch, so no other device has them. An id is left out while the file does not hold the last batch claimed under it, as
     /// when the relay's are fetched again (`spec/sync.md` section 8.4): what was sealed is not
     /// known then. Batches dropped ([`SyncChange::ForgetBatches`]) do not count as claimed.
     ///
@@ -447,8 +480,9 @@ impl Database {
         let rows = self
             .conn
             .prepare_cached(
-                "SELECT d.id, coalesce((SELECT b.last FROM cairn_batches b WHERE b.dev = d.dev
-                                        ORDER BY b.number DESC LIMIT 1), 0)
+                "SELECT d.id, max(d.brought,
+                                  coalesce((SELECT b.last FROM cairn_batches b WHERE b.dev = d.dev
+                                            ORDER BY b.number DESC LIMIT 1), 0))
                  FROM cairn_devices d
                  WHERE d.own = 1 AND d.local = 0 AND d.capped = 0 AND d.pending = 0
                    AND CASE d.dropped WHEN 0 THEN d.claimed ELSE d.dropped - 1 END
@@ -460,6 +494,26 @@ impl Database {
         rows.into_iter()
             .map(|(id, last)| Ok((fixed(id)?, super::meta::to_u64(last)?)))
             .collect()
+    }
+
+    /// Whether this device made batch `number` of its own id `id`: it claimed that number, and did
+    /// not drop the batch. The file need not hold it any more ([`Database::sealed_own_ids`]).
+    ///
+    /// **Unstable**: for the sync host. It may change or go in any version, without notice.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when SQLite fails.
+    pub fn made_batch(&self, id: &DeviceId, number: u64) -> Result<bool> {
+        let made: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT CASE dropped WHEN 0 THEN claimed ELSE min(claimed, dropped - 1) END
+                 FROM cairn_devices WHERE id = ?1 AND own = 1",
+            )?
+            .query_row([id.as_slice()], |r| r.get(0))
+            .optional()?;
+        Ok(number <= to_u64(made.unwrap_or(0))?)
     }
 
     /// Whether an earlier own id, whose batches this device sealed, holds transactions that are
@@ -1059,6 +1113,24 @@ mod tests {
         (batch.number, batch.first, batch.last) = (2, 2, 2);
         db.write_sync(&[SyncChange::Batch(&batch)]).unwrap();
         assert_eq!(db.sealed_own_ids().unwrap(), [(first, 2)]);
+    }
+
+    /// A batch claimed is this device's own, also when the file does not hold it, but not once it
+    /// was dropped, nor under an id that is not its own.
+    #[test]
+    fn a_device_knows_the_batches_it_made() {
+        let mut db = open();
+        let id = db.device_id();
+        let made = |db: &Database| [1, 2, 3].map(|n| db.made_batch(&id, n).unwrap());
+        assert_eq!(made(&db), [false; 3]);
+        assert!(db.claim_batch(id, 1, &[]).unwrap());
+        assert!(db.claim_batch(id, 2, &[]).unwrap());
+        assert_eq!(made(&db), [true, true, false]);
+        assert!(!db.made_batch(&[7; 16], 1).unwrap());
+        let from = 2;
+        db.write_sync(&[SyncChange::ForgetBatches { device: id, from }])
+            .unwrap();
+        assert_eq!(made(&db), [true, false, false]);
     }
 
     #[test]

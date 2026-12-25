@@ -152,9 +152,17 @@ export interface SyncOptions extends SyncTuning {
    * Every device of a database gives the same one.
    */
   relay: string | URL;
-  /** Whether a database that synced before starts syncing when it opens. Default `true`. */
+  /**
+   * Whether a database that synced before starts syncing when it opens. Default `true`. A tab
+   * that opens a database another tab has open changes nothing: sync stays on or off as it is.
+   * Once the app has called `start` or `stop`, or turned sync on, that counts until no tab has the
+   * database open.
+   */
   start?: boolean;
-  /** The app's own sign-in token, if the relay's operator checks one; see `setAppToken`. */
+  /**
+   * The app's own sign-in token, if the relay's operator checks one. The tab that holds the
+   * database sends its own, until the app calls `setAppToken` in any tab.
+   */
   appToken?: string;
   /**
    * 32 bytes that seal this device's sync keys where CairnDB keeps them, for example a key your

@@ -11,6 +11,9 @@
  *   opens the database (waiting while the closed tab's file handles are released), says it leads,
  *   and the other tabs send it again what they had in flight, their schemas and their live
  *   queries.
+ * - **Sync goes on as the app last chose.** The leader tells every tab what `stop`, `start` and
+ *   `setAppToken` last asked for (`syncChoice`), also a tab that says hello later, so that the
+ *   next leader goes on with it. The app token stays in the tabs' memory.
  * - **Leaving.** A browser may keep the locks of a Worker for seconds after its page has gone, so
  *   the page says when it goes for good (`pageGone`, `page-leaving.ts`): the Worker closes the
  *   database and lets its locks go at once. A Worker ended with no such word, as in a crash,
@@ -63,7 +66,7 @@ import { type Ask, unlockExisting, waysForNew, waysForOpen } from "./encryption-
 import { Engine, type MigrationFunction, type RuleFunction } from "./engine.ts";
 import { type ErrorData, toErrorData } from "./errors.ts";
 import { Handover } from "./handover.ts";
-import type { EngineEvent, PlaceOptions, Request } from "./protocol.ts";
+import type { EngineEvent, PlaceOptions, Request, SyncChoice } from "./protocol.ts";
 import {
   buildFor,
   checkEncryptionBuild,
@@ -76,7 +79,9 @@ import type { FromWorker, LogSettings, ToWorker, WorkerLocation } from "./worker
 /** What the tabs' Workers send each other on the channel. */
 type Peer =
   | { type: "hello"; from: string }
-  | { type: "leader"; from: string }
+  | { type: "leader"; from: string; syncChoice: SyncChoice | undefined }
+  /** The leader's app chose about sync. */
+  | { type: "syncChoice"; choice: SyncChoice }
   | { type: "request"; from: string; id: string; request: Request }
   | { type: "reply"; to: string; id: string; ok: true; value: unknown }
   | { type: "reply"; to: string; id: string; ok: false; error: ErrorData }
@@ -150,6 +155,8 @@ let schemasRequest: Request | undefined;
 const subscriptions = new Map<number, Request>();
 /** The last result the page got of each live query, to compare after a change of leader. */
 const handover = new Handover((before, after) => wasm.liveChanges(before, after));
+/** What the app last chose about sync, in any tab, since a tab opened the database. */
+let syncChoice: SyncChoice | undefined;
 /** Requests forwarded to the leader and not answered yet, by request id. */
 const inFlight = new Map<
   string,
@@ -301,6 +308,21 @@ function postEvent(event: EngineEvent): void {
 
 function send(message: Peer): void {
   channel?.postMessage(message);
+}
+
+/** As leader: tells the other tabs that this one leads. */
+function sayLeader(): void {
+  send({ type: "leader", from: tab, syncChoice });
+}
+
+/**
+ * Another tab told what the app chose about sync. It may arrive once this tab has taken over from
+ * that one: the engine then follows it, unless the app chose again here.
+ */
+function learnSyncChoice(choice: SyncChoice | undefined): void {
+  if (!choice || choice.version <= (syncChoice?.version ?? 0)) return;
+  syncChoice = choice;
+  engine?.adoptSyncChoice(choice);
 }
 
 /** Delivers an engine event to the session it concerns. */
@@ -506,7 +528,7 @@ async function deleteHeld(request: Request & { op: "deleteDatabase" }): Promise<
     await aloneWithDatabase(ask, stop.signal);
   } catch (error) {
     // A tab that said hello meanwhile learns who leads now.
-    if (engine) send({ type: "leader", from: tab });
+    if (engine) sayLeader();
     throw stop.signal.aborted ? stop.signal.reason : error;
   } finally {
     clearTimeout(timer);
@@ -690,10 +712,14 @@ function onPeer(message: Peer): void {
   switch (message.type) {
     case "hello":
       if (deleting) deleting.abort(databaseLocked());
-      else if (engine) send({ type: "leader", from: tab });
+      else if (engine) sayLeader();
       return;
     case "leader":
+      learnSyncChoice(message.syncChoice);
       if (message.from !== tab) followNewLeader(message.from);
+      return;
+    case "syncChoice":
+      learnSyncChoice(message.choice);
       return;
     case "request":
       if (!engine) return;
@@ -799,6 +825,11 @@ async function lead(): Promise<void> {
             else if (wrap) made.setKeyWrap(wrap);
             return made;
           },
+          choice: () => syncChoice,
+          chosen: (choice: SyncChoice) => {
+            syncChoice = choice;
+            send({ type: "syncChoice", choice });
+          },
         }
       : undefined;
   engine = new Engine(
@@ -864,7 +895,7 @@ async function lead(): Promise<void> {
       entry.reject(toErrorData(error));
     }
   }
-  send({ type: "leader", from: tab });
+  sayLeader();
   openedNow();
 }
 
@@ -1024,6 +1055,8 @@ function shutDown(error: ErrorData): void {
     }
   } finally {
     engine = undefined;
+    // It may hold the app's token.
+    syncChoice = undefined;
     forgetKeys();
     releaseLock?.();
     releaseTabLock?.();

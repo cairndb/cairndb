@@ -18,6 +18,7 @@
 //! - `host`: [`SyncHost`], its making, its status, and what each call does after.
 //! - `calls`: the app's calls on a host.
 //! - `own`: this device's own ids, keys and transactions.
+//! - `left_ids`: what the files hold of an id left to another copy, once its keys are removed.
 //! - `actions`: carrying out the machine's actions.
 //! - `record`: what sync keeps in the database file, and reading it back to resume.
 //! - `keys`: the device's keys in the key store.
@@ -32,6 +33,7 @@ mod attachments;
 mod calls;
 mod host;
 mod keys;
+mod left_ids;
 mod own;
 mod record;
 mod start_over;
@@ -40,13 +42,13 @@ mod transport;
 /// What sync keeps in the database file, for reading it ([`crate::Database::read_sync`]).
 pub use cairndb_core::{SyncMeta, SyncRecord};
 pub use cairndb_sync::device_list::{Fingerprint, SyncId};
-#[cfg(feature = "attachments")]
-pub use cairndb_sync::protocol::AttachmentRef;
 pub use cairndb_sync::protocol::{
     AttachmentDownload, AttachmentStore, ChangeKind, ChangeWait, CodeInput, CodeKind, ErrorCode,
     FoundDatabase, Notice, PairingCode, PairingError, PairingId, PairingUpdate, PendingAttachments,
     PendingChange, RecoveryError, RecoveryUpdate, SessionToken, State, Status, SyncOptions,
 };
+#[cfg(feature = "attachments")]
+pub use cairndb_sync::protocol::{AttachmentRef, NotUploaded};
 pub use host::{HostUpdate, NewSync, SyncHost};
 pub use keys::forget_device_keys;
 /// For a key store that seals its keys again; not part of the API.

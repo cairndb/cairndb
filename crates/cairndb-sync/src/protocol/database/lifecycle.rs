@@ -102,6 +102,11 @@ impl Lifecycle {
         self.identity.is_none() && self.previous.is_none()
     }
 
+    /// Whether new keys are needed for `reason`.
+    pub(super) fn needs_keys_for(&self, reason: NewKeysReason) -> bool {
+        self.new_keys_needed == Some(reason)
+    }
+
     /// Whether an entry of this device that starts an epoch was refused for good, and none
     /// stored since: nothing is sealed.
     pub(super) fn is_epoch_refused(&self) -> bool {
@@ -177,6 +182,11 @@ impl DatabaseSync {
     /// Whether this device is current in the list it holds.
     pub(super) fn is_current_device(&self) -> bool {
         self.list.state().is_current(&self.fingerprint)
+    }
+
+    /// Whether new keys are already asked for because another copy uses the ones this device has.
+    pub(super) fn needs_equivocation_keys(&self) -> bool {
+        self.lifecycle.needs_keys_for(NewKeysReason::Equivocation)
     }
 
     /// Asks the caller for new keys, once until they are given (7.9).
@@ -473,6 +483,7 @@ impl DatabaseSync {
         // again.
         self.gatherer = Gatherer::new(self.options.gather()).expect("checked by `Connection::new`");
         self.unsealed.clear();
+        self.fetch_kept_back();
         self.reports.claim = None;
         self.fingerprint = new;
         self.lifecycle.previous = Some(Previous {

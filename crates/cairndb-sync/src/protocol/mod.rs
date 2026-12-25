@@ -36,10 +36,10 @@ mod status;
 #[cfg(test)]
 mod tests;
 
-pub use change::{AskedChange, ChangeKind, ChangeWait, PendingChange};
+pub use change::{AskedChange, ChangeKind, ChangeWait, NotUploaded, PendingChange};
 pub use codes::{ErrorCode, Handling};
 pub use connection::{Connection, ConnectionState, SessionToken};
-pub use database::{DatabaseSync, Joining, NewDatabase, Stored};
+pub use database::{DatabaseSync, Joining, LeftId, NewDatabase, Stored};
 pub use events::{
     Action, ContentKey, Event, Failed, NewKeysReason, NotLoaded, QuarantineReason, SealingHeld,
     Unacknowledged,

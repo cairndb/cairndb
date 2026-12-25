@@ -409,7 +409,8 @@ fn a_column_of_an_earlier_snapshot_table_goes() {
          ) STRICT, WITHOUT ROWID;
          INSERT INTO cairn_snapshots VALUES (zeroblob(16), x'01', 3);
          ALTER TABLE cairn_devices DROP COLUMN brought;
-         ALTER TABLE cairn_devices DROP COLUMN dropped;",
+         ALTER TABLE cairn_devices DROP COLUMN dropped;
+         ALTER TABLE cairn_devices DROP COLUMN moved;",
     )
     .unwrap();
     conn.close().unwrap();

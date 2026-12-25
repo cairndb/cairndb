@@ -255,7 +255,7 @@ impl Database {
                 if row.set_aside {
                     self.conn.execute(
                         "UPDATE cairn_devices SET own = 0, claimed = 0, pending = 0, capped = 0,
-                           brought = 0, dropped = 0, refused = 0 WHERE dev = ?1",
+                           brought = 0, dropped = 0, moved = 0, refused = 0 WHERE dev = ?1",
                         [row.dev],
                     )?;
                 } else {
@@ -275,7 +275,7 @@ impl Database {
             }
             self.conn.execute(
                 "UPDATE cairn_devices SET id = ?1, own = 1, claimed = 0, pending = 0, capped = 0,
-                   brought = 0, dropped = 0, refused = 0 WHERE dev = ?2",
+                   brought = 0, dropped = 0, moved = 0, refused = 0 WHERE dev = ?2",
                 params![new.as_slice(), row.dev],
             )?;
             if row.set_aside {

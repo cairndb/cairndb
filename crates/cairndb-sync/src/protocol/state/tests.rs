@@ -151,6 +151,7 @@ fn state_of(case: &Value) -> SyncState {
             }
         }),
         own_removals: list(part("ownRemovals"), fixed),
+        left_ids: part("leftIds").map_or_else(BTreeMap::new, vector),
         relay_faults: part("relayFaults").map_or_else(BTreeMap::new, |map| {
             let ids = map.as_object().unwrap().iter();
             ids.map(|(id, faults)| {

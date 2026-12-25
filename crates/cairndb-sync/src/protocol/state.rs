@@ -91,6 +91,11 @@ pub struct SyncState {
     /// others with the same keys. The machine does not read it: it is for starting over
     /// (`spec/sync.md` section 7.11).
     pub own_removals: Vec<Hash>,
+    /// The ids left to another copy of the files (`spec/storage.md` section 4.5), each with
+    /// [`DatabaseSync::list_number`](super::DatabaseSync::list_number) when this device found it
+    /// left, and 0 once it was decided what becomes of the writes under it that no batch holds
+    /// ([`DatabaseSync::left_to_decide`](super::DatabaseSync::left_to_decide)). The machine does not read it.
+    pub left_ids: BTreeMap<DeviceId, u64>,
 }
 
 /// How often the relay said that it holds another batch under an own number, and showed bytes
@@ -137,6 +142,7 @@ mod key {
     pub(super) const RELAY_FAULTS: u64 = 20;
     pub(super) const GAVE_UP_AT: u64 = 21;
     pub(super) const OWN_REMOVALS: u64 = 22;
+    pub(super) const LEFT_IDS: u64 = 23;
 }
 
 impl SyncState {
@@ -233,6 +239,10 @@ impl SyncState {
             key::OWN_REMOVALS,
             list(&self.own_removals, |hash| bytes(hash)),
         );
+        put(
+            key::LEFT_IDS,
+            (!self.left_ids.is_empty()).then(|| vector(&self.left_ids)),
+        );
         Item::Map(
             parts
                 .into_iter()
@@ -309,6 +319,12 @@ impl SyncState {
                 }
                 key::GAVE_UP_AT => state.gave_up_at = some_of(item, unsigned)?,
                 key::OWN_REMOVALS => state.own_removals = some_of(item, fixed)?,
+                key::LEFT_IDS => {
+                    state.left_ids = read_vector(item)?;
+                    if state.left_ids.is_empty() {
+                        return Err(Error::Malformed);
+                    }
+                }
                 _ => return Err(Error::Malformed),
             }
         }

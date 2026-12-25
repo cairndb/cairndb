@@ -9,13 +9,13 @@ use cairndb_sync::SendError;
 use cairndb_sync::batch::OwnChain;
 use cairndb_sync::device_list::{DeviceId, Fingerprint, MAX_FIRST_DEVICE_IDS, SyncId, device_id};
 use cairndb_sync::protocol::{
-    Action, AttachmentStore, Connection, DatabaseSync, Event, Failed, NewDatabase, PairingError,
-    PairingId, PairingUpdate, RecoveryUpdate, SessionToken, State, Status, StatusError,
-    SyncOptions, SyncState,
+    Action, AttachmentStore, Connection, DatabaseSync, Event, Failed, NewDatabase, Notice,
+    PairingError, PairingId, PairingUpdate, RecoveryUpdate, SessionToken, State, Status,
+    StatusError, SyncOptions, SyncState,
 };
 use zeroize::Zeroizing;
 
-use super::actions::Pending;
+use super::actions::{EntryRow, Kept, Pending};
 use super::transport::Transport;
 use super::{keys, record};
 use crate::encryption::KeyStore;
@@ -126,6 +126,8 @@ pub struct SyncHost {
     pub(super) first_upload_stopped: bool,
     /// Earlier keys whose seeds were forgotten, in this process.
     pub(super) forgotten: std::collections::BTreeSet<Fingerprint>,
+    /// The earlier keys whose changes only this file holds, which the log named already.
+    only_here: std::collections::BTreeSet<Fingerprint>,
     /// A step failed part way: the file may be behind the machine, so the host takes no more
     /// calls; the app resumes it from the database ([`SyncHost::resume`]).
     pub(super) broken: bool,
@@ -163,37 +165,34 @@ impl SyncHost {
         let device = keys::make_pending(db, host.store.as_ref())?;
         let fingerprint = device.public_keys().fingerprint();
         let device_ids = db.own_device_ids()?;
-        let (sync_id, sync) = match first_steps(identity, device, device_ids, admission.clone()) {
+        let origin = host.origin.clone();
+        let write = || {
+            let machine = Connection::new(&origin, host.options)
+                .map_err(|_| invalid("the relay's origin or the sync options are not valid"))?;
+            let made = NewDatabaseRows::make(machine, identity, device, device_ids, admission)?;
+            // In one SQLite transaction: a database that ends in between syncs as made, or not.
+            let entries = made.kept.entries()?;
+            let mut changes = made.changes(&origin, &entries);
+            changes.push(SyncChange::Meta(SyncMeta::PendingKeys, None));
+            let padding = host.padding_minimum.to_be_bytes();
+            changes.extend(host.core_rows(&padding));
+            db.write_sync(&changes)?;
+            Ok(made)
+        };
+        let made = match write() {
             Ok(made) => made,
-            Err(e) => {
-                keys::forget_pending(db, host.store.as_ref())?;
-                return Err(e);
+            Err(error) => {
+                // Still named as pending: one that is not forgotten now is when sync next starts.
+                let _ = keys::forget_pending(db, host.store.as_ref());
+                return Err(error);
             }
         };
-        host.state = SyncState {
-            admission,
-            ..SyncState::default()
-        };
-        let identity = identity.public_keys().fingerprint();
-        record::start(
-            db,
-            &record::Start {
-                sync_id: &sync_id,
-                identity: &identity,
-                origin: &host.origin,
-                keys: &fingerprint,
-                state: &host.state,
-                device_id: None,
-            },
-        )?;
-        host.tell_core(db)?;
-        host.machine.add(sync);
-        host.sync_id = Some(sync_id);
+        #[cfg(feature = "attachments")]
+        cairndb_core::attachments::forget_asked(db);
+        host.machine = made.machine;
+        host.state = made.state;
+        host.sync_id = Some(made.sync_id);
         host.keys = Some(fingerprint);
-        // The `create` entry and this device's grant go into the file now, as the machine
-        // queued them: a database closed before `start` resumes from them. With the machine
-        // off, `Stop` does nothing else.
-        host.handle(db, Event::Stop, 0)?;
         Ok(host)
     }
 
@@ -379,6 +378,7 @@ impl SyncHost {
             generation: 0,
             first_upload_stopped: false,
             forgotten: std::collections::BTreeSet::new(),
+            only_here: std::collections::BTreeSet::new(),
             broken: false,
             #[cfg(feature = "attachments")]
             transfers: super::attachments::Transfers::default(),
@@ -390,17 +390,21 @@ impl SyncHost {
     /// and whether `attachmentStore` is `none` (`spec/sync.md` section 7.10). Called
     /// once the database syncs: when it is created or joined, and at each resume.
     fn tell_core(&self, db: &mut Database) -> Result<()> {
-        let value = self.padding_minimum.to_be_bytes();
         #[cfg(feature = "attachments")]
         cairndb_core::attachments::forget_asked(db);
+        db.write_sync(&self.core_rows(&self.padding_minimum.to_be_bytes()))
+    }
+
+    /// The rows of [`SyncHost::tell_core`]; `padding` is the `paddingMinimum`, big-endian.
+    pub(super) fn core_rows<'a>(&self, padding: &'a [u8; 8]) -> [SyncChange<'a>; 2] {
         let store = match self.options.attachment_store {
             AttachmentStore::None => Some(&b"none"[..]),
             _ => None,
         };
-        db.write_sync(&[
-            SyncChange::Meta(SyncMeta::PaddingMinimum, Some(&value)),
+        [
+            SyncChange::Meta(SyncMeta::PaddingMinimum, Some(padding)),
             SyncChange::Meta(SyncMeta::AttachmentStore, store),
-        ])
+        ]
     }
 
     /// The database's sync id, once it syncs.
@@ -509,8 +513,13 @@ impl SyncHost {
         if self.sync_id.is_none() {
             return Ok(());
         }
+        self.note_left_ids(db)?;
         let event = self.core_state(db)?;
-        self.handle(db, event, now)
+        self.handle(db, event, now)?;
+        // A leave kept over a restart waits for the files as before.
+        #[cfg(feature = "attachments")]
+        self.tell_uploads(db, now)?;
+        Ok(())
     }
 
     /// After each call: new keys made when the core writes under an id the keys do not own,
@@ -548,21 +557,49 @@ impl SyncHost {
             return Ok(());
         }
         self.forget_removed_keys()?;
+        self.note_left_ids(db)?;
         self.check_owned(db, now)?;
+        self.decide_left_ids(db, now)?;
         #[cfg(feature = "attachments")]
         self.next_transfer(db, now)?;
+        self.log_only_here(db);
         // Only a current device adds new keys; a removed one waits for a reset to keep it.
         let current = self
             .status()
             .is_some_and(|s| s.devices.iter().any(|d| d.this_device && d.current));
-        let new_keys = self.state.new_keys_needed.is_some() && self.previous.is_none() && current;
+        let sync = self.sync_id.and_then(|id| self.machine.database(&id));
+        let new_keys = self.state.new_keys_needed.is_some()
+            && self.previous.is_none()
+            && current
+            && !sync.is_some_and(DatabaseSync::is_comparing);
         // The relay holds other batches under this device's ids, or nothing it can use there, and
         // no later keys could send the rest as it is: the person starts over again.
         self.first_upload_stopped = new_keys && !self.unsent_first_ids(db)?.is_empty();
         if new_keys && !self.first_upload_stopped {
             self.replace_keys(db, now)?;
         }
-        self.hand_own(db, now)
+        self.hand_own(db, now)?;
+        #[cfg(feature = "attachments")]
+        self.tell_uploads(db, now)?;
+        Ok(())
+    }
+
+    /// Warns, once for each of this device's earlier keys, of changes that only this file holds
+    /// ([`Notice::OnlyInThisCopy`]).
+    fn log_only_here(&mut self, db: &Database) {
+        for notice in self.status().map(|s| s.notices).unwrap_or_default() {
+            if let Notice::OnlyInThisCopy { device, changes } = notice
+                && self.only_here.insert(device)
+            {
+                db.log_sync_warning(
+                    "onlyInThisCopy",
+                    &format!(
+                        "only this copy of the database holds {changes} changes made before its \
+                         files were copied or put back"
+                    ),
+                );
+            }
+        }
     }
 
     /// Whether the database waits to be added after a pairing (or does not sync yet).
@@ -651,7 +688,7 @@ impl SyncHost {
                 origin: &self.origin,
                 keys: &fingerprint,
                 state: &self.state,
-                device_id: Some(device_id(sync_id, &fingerprint)),
+                device_id: device_id(sync_id, &fingerprint),
             },
         )?;
         self.tell_core(db)?;
@@ -661,10 +698,77 @@ impl SyncHost {
     }
 }
 
+/// A new database (`spec/sync.md` section 7.2): its machine, still off, and the first rows of its
+/// sync state, for the caller to write in one SQLite transaction.
+pub(super) struct NewDatabaseRows {
+    pub(super) machine: Connection,
+    pub(super) sync_id: SyncId,
+    pub(super) state: SyncState,
+    /// The `create` and the first device's grant.
+    pub(super) kept: Kept,
+    identity: Fingerprint,
+    keys: Fingerprint,
+    encoded: Vec<u8>,
+}
+
+impl NewDatabaseRows {
+    /// As [`first_steps`], with the database added to `machine`.
+    pub(super) fn make(
+        mut machine: Connection,
+        identity: &PrivateKeys,
+        device: PrivateKeys,
+        device_ids: Vec<DeviceId>,
+        admission: Option<Vec<u8>>,
+    ) -> Result<Self> {
+        let keys = device.public_keys().fingerprint();
+        let (sync_id, sync) = first_steps(identity, device, device_ids, admission.clone())?;
+        machine.add(sync);
+        // With the machine off, `Stop` only gives the rows to keep.
+        let actions = machine
+            .handle(Event::Stop, 0, &OsRandom)
+            .map_err(|_| no_random())?;
+        let mut kept = Kept::default();
+        for action in actions {
+            let _ = kept.take(action);
+        }
+        let mut state = SyncState {
+            admission,
+            ..SyncState::default()
+        };
+        kept.put_in(&mut state);
+        Ok(Self {
+            machine,
+            sync_id,
+            kept,
+            identity: identity.public_keys().fingerprint(),
+            keys,
+            encoded: state.encode(),
+            state,
+        })
+    }
+
+    /// The rows; `entries` are those of `kept`.
+    pub(super) fn changes<'a>(
+        &'a self,
+        origin: &'a str,
+        entries: &'a [EntryRow<'a>],
+    ) -> Vec<SyncChange<'a>> {
+        let mut changes = vec![
+            SyncChange::Meta(SyncMeta::SyncId, Some(&self.sync_id)),
+            SyncChange::Meta(SyncMeta::Identity, Some(&self.identity)),
+            SyncChange::Meta(SyncMeta::Target, Some(origin.as_bytes())),
+            SyncChange::Meta(SyncMeta::Keys, Some(&self.keys)),
+            SyncChange::Meta(SyncMeta::State, Some(&self.encoded)),
+        ];
+        changes.extend(self.kept.changes(entries));
+        changes
+    }
+}
+
 /// A new database's machine (`spec/sync.md` section 7.2), with a new sync id and epoch 1's key
 /// from the operating system's random source: `identity` signs the `create`, which names the
 /// first `device` and the `device_ids` its log uses.
-pub(super) fn first_steps(
+fn first_steps(
     identity: &PrivateKeys,
     device: PrivateKeys,
     device_ids: Vec<DeviceId>,

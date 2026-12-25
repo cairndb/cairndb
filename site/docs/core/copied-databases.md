@@ -57,7 +57,7 @@ A database that syncs also has **device keys**, kept in the device folder for th
 | At another path, or on another device | The copy finds no device keys, and its sync calls fail with [`keyUnavailable`](../generated/errors.md#key-unavailable). Open a new, empty database there and pair it. |
 | At the same path on the same device | The database makes new device keys and goes on syncing, with the two risks below. |
 
-- Changes that were in the backup but had never been sent stay in the restored file only. They do not reach other devices.
+- Changes that were in the backup but had never been sent stay in the restored file only. They do not reach other devices, and the notice [`onlyInThisCopy`](../sync/devices.md#changes-that-only-this-copy-holds) says so. If no other copy has them, remove the old entry on this device, as below: it then sends them.
 - In rare cases the file holds the same changes twice, so a counter can count them twice.
 
 The status's `devices` list then has one entry more, for the device's earlier keys, with `earlierKeysOfThisDevice` set. Remove it with [`removeDevices`](../sync/devices.md#remove-a-device) if no other copy still uses those keys.
@@ -66,7 +66,7 @@ The status's `devices` list then has one entry more, for the device's earlier ke
 
 If the database file and the device folder are copied or put back **together**, CairnDB cannot tell. Restoring a whole machine from a snapshot does this.
 
-**What you see.** Both copies give different changes the same numbers. A device that receives both keeps the first and refuses the second, and every later change under that device id, with [`writeIdReused`](../generated/errors.md#write-id-reused). Changes it already holds are not affected. With sync, it can also show as a `batchConflict` or `equivocation` notice, or not at all: a device may take a new change for an old one. So do not wait for an error. If you know that both were put back together, act.
+**What you see.** Both copies give different changes the same numbers. A device that receives both keeps the first and refuses the second, and every later change under that device id, with [`writeIdReused`](../generated/errors.md#write-id-reused). Changes it already holds are not affected. With sync, a copy that finds changes of the other copy on the relay makes new device keys and goes on, and the notice `equivocation` says so. Changes that both copies held and had not sent count once in most cases. They count twice if one copy sends only part of them, for example because its connection ends, and the rest more than 30 seconds later. No notice tells you which changes those are. This does not repair every case. So do not wait for an error. If you know that both were put back together, act.
 
 **What to do:**
 

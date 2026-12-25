@@ -98,3 +98,13 @@ impl World {
         true
     }
 }
+
+/// From now on `commits` commits reach the file; then the app has ended.
+pub(crate) fn end_after(commits: u32) {
+    LEFT.set(Some(commits));
+}
+
+/// How many commits were left, if [`end_after`] was called; every commit reaches the file again.
+pub(crate) fn commits_left() -> Option<u32> {
+    LEFT.take()
+}

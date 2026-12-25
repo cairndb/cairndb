@@ -231,7 +231,7 @@ pub(crate) fn upload_junk_at(
 }
 
 /// The device at `at` uploads `object` as a batch. Gives whether the relay stored it.
-fn upload(world: &mut World, at: usize, object: Vec<u8>) -> bool {
+pub(crate) fn upload(world: &mut World, at: usize, object: Vec<u8>) -> bool {
     let body = Body::PutBatches {
         sync_id: sync_id(world, at),
         batches: vec![object],

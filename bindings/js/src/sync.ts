@@ -18,15 +18,16 @@ export type SyncState =
   | "stopped";
 
 /** A notice for the app, until it clears it with `clearNotices` (`spec/sync.md` section 15).
- * `resetAdvised` stays until a reset ends its cause. */
+ * `resetAdvised` stays until a reset ends its cause, and `onlyInThisCopy` until the changes it
+ * tells of are sent. */
 export interface SyncNotice {
   /** `deviceRemoved`, `needsReset`, `resetAdvised`, `reinstated`, `resetNotMade`,
-   * `batchesLeftOut`, `removalUndone`, `snapshotOfRemovedDevice`, `batchConflict`, `equivocation`, `forkSuspected`, `keyNotRecovered`, `relayFault`,
+   * `batchesLeftOut`, `onlyInThisCopy`, `removalUndone`, `snapshotOfRemovedDevice`, `batchConflict`, `equivocation`, `forkSuspected`, `keyNotRecovered`, `relayFault`,
    * `batchRefused`, `quarantined`, `invalidEntry`, `unsupportedVersion`, `snapshotNotTaken`,
    * `attachmentNotUploaded` or `attachmentNotDownloaded`. */
   kind: string;
   /** The notice's data, by its kind: `reason`, `deviceId`, `number`, `error`, `device`, `by`,
-   * `transactions`, `batches`, `hash`, `snapshot`, `epoch`, `attachments`. */
+   * `transactions`, `batches`, `changes`, `hash`, `snapshot`, `epoch`, `attachments`. */
   [field: string]: unknown;
 }
 
@@ -81,6 +82,9 @@ export interface PendingChange {
    *   ones as fast as they are sent.
    * - `otherDevice`: another device's report that it holds everything this one holds. `leave`
    *   with `anyway` does not wait for it.
+   * - `attachments`: before a leave, the files this device put and the relay does not hold yet.
+   *   `pendingAttachments` counts them, and `notUploaded` names those the relay refused. `leave`
+   *   with `anyway` leaves without them: the other devices never get them.
    * - `relay`: the relay's newest device list, or its answer.
    */
   waitsFor:
@@ -90,6 +94,7 @@ export interface PendingChange {
     | "unproven"
     | "loading"
     | "ownWrites"
+    | "attachments"
     | "otherDevice"
     | "relay";
   /**
@@ -98,6 +103,16 @@ export interface PendingChange {
    * While `waitsFor` is `batches`, they are on their way.
    */
   missing: { fingerprint: string; batches: number }[];
+  /**
+   * Before a leave, this device's files that the relay refused, or that are damaged or cannot be
+   * read here, by the `reason` of the notice `attachmentNotUploaded`, such as `tooLarge`,
+   * `quotaExceeded`, `tampered` or `storage`. Unlike the notice, they stay named while the leave
+   * waits for them.
+   */
+  notUploaded: {
+    attachments: { collection: string; key: string; id: string }[];
+    reason: string;
+  }[];
 }
 
 /** The sync status of the database (`spec/sync.md` section 15). */
@@ -213,12 +228,19 @@ export class DatabaseSync {
     };
   }
 
-  /** Turns sync on: the device connects to the relay and sends what it has not sent. */
+  /**
+   * Turns sync on: the device connects to the relay and sends what it has not sent. Like `stop`,
+   * it holds in every tab until the last one closes the database, whatever the option `start`
+   * says. The next time the database is opened, the option counts again.
+   */
   async start(): Promise<void> {
     await this.#call("start");
   }
 
-  /** Turns sync off until `start`. */
+  /**
+   * Turns sync off until `start`, in every tab, also when another tab takes over the database. A
+   * database that no tab had open starts as the option `start` says.
+   */
   async stop(): Promise<void> {
     await this.#call("stop");
   }
@@ -251,7 +273,9 @@ export class DatabaseSync {
   /**
    * Sets the app's own sign-in token, sent to the relay with each new connection and blob
    * request, for an access check the relay's operator adds. Call it again when the token is
-   * refreshed. In browsers the WebSocket cannot carry it: the relay reads a cookie instead.
+   * refreshed. It holds in every tab until the last one closes the database, in place of the
+   * option `appToken`; `undefined` takes the token back. It is kept in memory only. In browsers
+   * the WebSocket cannot carry it: the relay reads a cookie instead.
    */
   async setAppToken(token: string | undefined): Promise<void> {
     await this.#call("setAppToken", token);
@@ -325,11 +349,11 @@ export class DatabaseSync {
   }
 
   /**
-   * This device leaves the database, once what it wrote is sent and another device has reported
-   * that it holds everything this one holds. Until then the status shows it as `change`. With
-   * `anyway` it leaves without that report, and once the number of unsent changes has
-   * not gone down for two minutes online, also without sending the rest: what only this device holds is lost to the
-   * others.
+   * This device leaves the database, once what it wrote is sent, the files it put too, and
+   * another device has reported that it holds everything this one holds. Until then the status
+   * shows it as `change`. With `anyway` it leaves without that report and those files, and once
+   * the number of unsent changes has not gone down for two minutes online, also without sending
+   * the rest: what only this device holds is lost to the others.
    */
   async leave(options: { anyway?: boolean } = {}): Promise<void> {
     await this.#call("leave", options.anyway === true);

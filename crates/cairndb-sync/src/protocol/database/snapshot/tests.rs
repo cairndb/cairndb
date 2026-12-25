@@ -954,25 +954,92 @@ fn enough_bytes_make_a_snapshot() {
     ));
 }
 
-/// A snapshot naming one of this device's own ids above what it sealed is someone else's
-/// history: not taken (8.4, "Using one").
+/// A snapshot naming one of this device's own ids above what it sealed: another copy of the machine
+/// made that, or its signer made it up. Its content is loaded only to be compared, before new keys;
+/// after three such changes of keys in a day it is not taken, and the app is told (7.9).
 #[test]
-fn a_snapshot_above_what_this_device_sealed_is_not_taken() {
+fn a_snapshot_above_what_this_device_sealed_is_only_compared() {
+    for changes in [2, 3] {
+        let (world, _a, mut b) = two();
+        let own = b.own_ids[0];
+        let body = HeaderBody {
+            frontier: BTreeMap::from([(own, (3, HASH))]),
+            ..header(&world, &b, 'C', SNAPSHOT).body().clone()
+        };
+        let signed = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
+        b.gave_up_at = vec![0; changes];
+        b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
+        next(&mut b);
+        let mut out = Vec::new();
+        b.on_snapshot(Some(signed.encode()), 0, &mut out);
+        let compared: Vec<_> = out
+            .iter()
+            .filter_map(|action| match action {
+                Action::LoadSnapshot { compare, .. } => Some(compare.clone()),
+                _ => None,
+            })
+            .collect();
+        let told = b.notices.contains(&Notice::ForkSuspected {
+            device: world.fingerprint('C'),
+        });
+        if changes < 3 {
+            assert_eq!(compared, [[own].into()]);
+            assert!(!told);
+        } else {
+            assert_eq!(compared, []);
+            assert!(told);
+        }
+        assert!(
+            !b.needs_equivocation_keys(),
+            "no new keys before it is compared"
+        );
+    }
+}
+
+/// The content that is compared is downloaded no more often than any other: also when the relay
+/// says that it deleted own batches, and after a comparison.
+#[test]
+fn a_content_to_compare_waits_as_any_other_download() {
     let (world, _a, mut b) = two();
     let own = b.own_ids[0];
-    let body = HeaderBody {
-        frontier: BTreeMap::from([(own, (3, HASH))]),
-        ..header(&world, &b, 'C', SNAPSHOT).body().clone()
-    };
-    let signed = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
-    b.snapshot_required(&Value::Bytes(SNAPSHOT.to_vec()), 0);
-    next(&mut b);
-    let mut out = Vec::new();
-    b.on_snapshot(Some(signed.encode()), 0, &mut out);
-    assert!(
-        !out.iter()
+    let later = b.options.retry_later;
+    let asks = |b: &mut DatabaseSync, id: SnapshotId, now: u64, only_own: bool| {
+        let body = HeaderBody {
+            snapshot_id: id,
+            frontier: BTreeMap::from([(own, (3, HASH))]),
+            ..header(&world, b, 'C', id).body().clone()
+        };
+        let signed = SnapshotHeader::sign(body, world.device('C'), &world.random).unwrap();
+        if only_own {
+            b.judge_own_in(id);
+        } else {
+            b.snapshot_required(&Value::Bytes(id.to_vec()), now);
+        }
+        if !std::mem::take(&mut b.snapshots.fetch_due) {
+            return false;
+        }
+        let mut out = Vec::new();
+        b.on_snapshot(Some(signed.encode()), now, &mut out);
+        out.iter()
             .any(|action| matches!(action, Action::LoadSnapshot { .. }))
-    );
+    };
+    let [one, other] = [[71; 16], [72; 16]];
+    assert!(asks(&mut b, one, 1, true));
+    b.snapshot_not_loaded(one, NotLoaded::BrokenOff, 1);
+    for id in [one, other] {
+        assert!(!asks(&mut b, id, later, true), "the first one failed");
+        assert!(!b.snapshot_waits() || b.snapshots.required.is_none());
+    }
+    let now = 1 + later;
+    assert!(asks(&mut b, one, now, true));
+    let compared = BTreeMap::from([(own, (9, false))]);
+    b.snapshot_compared(one, &compared, now, &mut Vec::new());
+    assert!(b.needs_equivocation_keys());
+    // With new keys the snapshot is needed again, to start from it.
+    b.fetch_kept_back();
+    b.own_ids = vec![[9; 16]];
+    assert!(!asks(&mut b, one, now + 2 * later - 1, false));
+    assert!(asks(&mut b, one, now + 2 * later, false));
 }
 
 /// The snapshot named is judged only once the entries its heads name are held.

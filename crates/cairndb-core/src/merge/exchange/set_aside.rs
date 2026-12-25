@@ -97,7 +97,7 @@ const TAKE_BACK_BYTES: usize = 16 << 20;
 /// The reasons that sync's changes never take a transaction back from (`spec/storage.md` section
 /// 5.7): a schema move quarantined the transaction itself, or it stayed out when the person
 /// started over.
-const LASTING_REASONS: [&str; 3] = ["schemaMismatch", "invalidValue", "startedOver"];
+pub(super) const LASTING_REASONS: [&str; 3] = ["schemaMismatch", "invalidValue", "startedOver"];
 
 impl Database {
     /// Carries out a cut-off of another device's id (`spec/sync.md` section 6.6): quarantines,
@@ -1056,7 +1056,7 @@ fn number(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-fn device_id(bytes: &[u8]) -> Result<DeviceId> {
+pub(super) fn device_id(bytes: &[u8]) -> Result<DeviceId> {
     DeviceId::try_from(bytes)
         .map_err(|_| Error::new(ErrorKind::Storage, "a device id that is not 16 bytes"))
 }

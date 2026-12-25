@@ -12,7 +12,7 @@ use cairndb_crypto::{PrivateKeys, RandomSource};
 
 use super::codes::{ErrorCode, Handling};
 use super::database::{AddAnswer, DatabaseSync, Joining, Requested};
-use super::events::{Action, Event, Failed};
+use super::events::{Action, Event, Failed, QuarantineReason};
 use super::login::login;
 use super::message::{Body, Message, Value};
 use super::options::{MAX_RETRY_WAIT, MIN_RETRY, SyncOptions, When};
@@ -22,7 +22,7 @@ use super::pairing::{
     Replied,
 };
 use super::recovery::{Looked, Lookup, RecoveryError, RecoveryUpdate};
-use super::status::{State as StatusState, Status};
+use super::status::{Notice, State as StatusState, Status};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
@@ -886,6 +886,25 @@ impl Connection {
                     db.set_error(error.name(), None, None);
                 }
             }
+            event @ (Event::CoreState { .. }
+            | Event::OwnCompared { .. }
+            | Event::IdNotOwned { .. }
+            | Event::SetAside { .. }
+            | Event::LeftStays { .. }
+            | Event::Uploads { .. }) => self.core_event(event, out),
+            event @ (Event::SnapshotMade { .. }
+            | Event::SnapshotNotMade { .. }
+            | Event::SnapshotLoaded { .. }
+            | Event::SnapshotCompared { .. }
+            | Event::SnapshotNotLoaded { .. }) => self.snapshot_event(event, now, out),
+        }
+        self.tick(now, random, out);
+        self.pump(now, random, out)
+    }
+
+    /// The events that tell what the core holds.
+    fn core_event(&mut self, event: Event<'_>, out: &mut Vec<Action>) {
+        match event {
             Event::CoreState {
                 sync_id,
                 version_vector,
@@ -894,11 +913,24 @@ impl Connection {
                 refused,
                 set_aside,
                 copied,
+                brought,
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
                     db.core_holds(version_vector);
                     db.core_state(schema, quarantined, refused, set_aside);
                     db.ids_copied(copied);
+                    db.writes_brought(brought);
+                }
+            }
+            Event::OwnCompared {
+                sync_id,
+                device_id,
+                number,
+                made_here,
+                holds_all,
+            } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.own_compared(device_id, number, made_here, holds_all, out);
                 }
             }
             Event::IdNotOwned { sync_id } => {
@@ -906,13 +938,29 @@ impl Connection {
                     db.id_not_owned();
                 }
             }
-            event @ (Event::SnapshotMade { .. }
-            | Event::SnapshotNotMade { .. }
-            | Event::SnapshotLoaded { .. }
-            | Event::SnapshotNotLoaded { .. }) => self.snapshot_event(event, now, out),
+            Event::SetAside {
+                sync_id,
+                transactions,
+            } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.notice(Notice::Quarantined {
+                        transactions,
+                        reason: QuarantineReason::Removed,
+                    });
+                }
+            }
+            Event::LeftStays { sync_id, device_id } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.left_stays(&device_id, out);
+                }
+            }
+            Event::Uploads { sync_id, wait } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.uploads_wait(wait);
+                }
+            }
+            _ => {}
         }
-        self.tick(now, random, out);
-        self.pump(now, random, out)
     }
 
     fn connect(&mut self, now: u64, out: &mut Vec<Action>) {
@@ -1587,6 +1635,15 @@ impl Connection {
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
                     db.snapshot_loaded(snapshot_id, &frontier, &version_vector, out);
+                }
+            }
+            Event::SnapshotCompared {
+                sync_id,
+                snapshot_id,
+                compared,
+            } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.snapshot_compared(snapshot_id, &compared, now, out);
                 }
             }
             Event::SnapshotNotLoaded {

@@ -33,7 +33,13 @@ The project's rule for releases is that a new version reads the store of the ver
 
 ## Quotas
 
-Each database may use 1 GiB by default (`CAIRNDB_RELAY_QUOTA_BYTES`): its changes, keys, reports, snapshots and files together. A file counts at its full size from its first part. Past the quota, the relay refuses new data for that database with `quotaExceeded`; what is stored stays readable. The same answer comes past 64 grants of one key, or 16,384 keys in all granted to one device. The list of devices has limits of its own: see [the protocol's errors](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#13-errors).
+Each database may use 1 GiB by default (`CAIRNDB_RELAY_QUOTA_BYTES`): its changes, keys, reports, snapshots and files together. A file counts at its full size from its first part. Past the quota, the relay refuses new data for that database with `quotaExceeded`; what is stored stays readable. The same answer comes past 64 grants of one key, or 16,384 keys in all granted to one device.
+
+When the quota is used up, the relay first deletes what no device can need any more: changes that removed devices sent past the cut-off that a [reset](../sync/devices.md#after-a-theft) set. Keys and snapshot records may use 1 MiB more than the quota, so that a stolen device that filled it can still be removed.
+
+Some of what a stolen device stored stays, because it may be needed: the changes the other devices took in, its files, and, for 90 days after a removal without a reset, its changes past the cut-off. If a database stays full after the removal, raise the quota, or the person [starts over](../sync/devices.md#start-over) with a new database.
+
+The list of devices has limits of its own: see [the protocol's errors](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#13-errors).
 
 ## What the relay deletes
 
@@ -43,7 +49,7 @@ Once an hour, the relay deletes what no device should need any more:
 |---|---|
 | Changes that a **snapshot** covers (one device's packed copy of the database, which a new device downloads instead of every change since the start) | once the snapshot has been current for 30 days (`CAIRNDB_RELAY_SNAPSHOT_GRACE_DAYS`) |
 | Snapshots that are no longer current | after the same time, or earlier, the oldest first, once 64 are kept |
-| Changes a removed device sent past its **cut-off** (the last change of it that the other devices keep) | 90 days after the removal |
+| Changes a removed device sent past its **cut-off** (the last change of it that the other devices keep) | 90 days after the removal, or, if a reset with the recovery words set the cut-off, sooner when the quota needs the space |
 | Attachment files the devices no longer need | 30 days after the first request to delete them that still stands (`CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS`). The requests of a device removed before then do not count, so a stolen device removed in time deletes nothing |
 | Unfinished uploads | after 7 days (`CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS`) |
 

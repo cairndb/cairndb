@@ -127,11 +127,18 @@ impl World {
         world
     }
 
-    /// Sends `body` from `connection` and returns the reply.
     /// The relay stops and starts again on its store, and the devices connect again.
     pub fn restart(&mut self) {
         self.relay = Relay::new(Settings::new(ORIGIN), self.relay.store().clone());
         self.connect();
+    }
+
+    /// The relay starts again with `settings` on `store`; A and B log in.
+    pub fn restart_on(&mut self, store: MemoryStore, settings: Settings) {
+        self.relay = Relay::new(settings, store);
+        self.connect();
+        self.log_in(A, &self.a.clone());
+        self.log_in(B, &self.b.clone());
     }
 
     /// Opens the connections, none logged in.
@@ -144,6 +151,7 @@ impl World {
         }
     }
 
+    /// Sends `body` from `connection` and returns the reply.
     pub fn request(&mut self, connection: u64, body: Body) -> Body {
         self.next_id += 1;
         let bytes = Message::new(self.next_id, body).encode();

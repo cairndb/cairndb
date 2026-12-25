@@ -127,6 +127,8 @@ impl SyncHost {
         // The take's own offset (`spec/storage.md` section 15.1), drawn before anything
         // changes: without random bytes no keys are made and nothing is taken.
         let offset = take_offset()?;
+        // Judged while the machine still has the old keys.
+        let left = self.left_ids_that_move(db)?;
         let device = keys::make_pending(db, self.store.as_ref())?;
         let new = device.public_keys().fingerprint();
         let actions = match self.machine.replace_keys(&sync_id, device, now, &OsRandom) {
@@ -142,7 +144,8 @@ impl SyncHost {
             }
         };
         let id = device_id(&sync_id, &new);
-        let from = self.unsent(db)?;
+        let mut from = self.unsent(db)?;
+        from.extend(&left);
         let mut kept = Kept::default();
         let rest: Vec<Action> = actions
             .into_iter()
@@ -150,6 +153,7 @@ impl SyncHost {
             .collect();
         let mut state = self.state.clone();
         state.new_keys_needed = None;
+        state.left_ids.extend(left.iter().map(|(id, _)| (*id, 0)));
         kept.put_in(&mut state);
         let encoded = state.encode();
         let mut changes = vec![
@@ -195,14 +199,17 @@ impl SyncHost {
     /// The own ids that may hold transactions never sent, each with the last write number that
     /// stays under it, the last one sealed: the current id, and every earlier one. Writes the
     /// original made under its id before a copy stay: the original sends them. So do the
-    /// transactions of every id the core left for another copy (`spec/storage.md` section 4.5).
+    /// transactions of every id the core left for another copy (`spec/storage.md` section 4.5),
+    /// until this device removed its keys ([`SyncHost::left_ids_that_move`]).
     fn unsent(&self, db: &Database) -> Result<Vec<(DeviceId, u64)>> {
         let core = db.device_id();
         let mut from = db.sealed_own_ids()?;
         from.retain(|(id, _)| *id != core);
         if !db.left_device_ids()?.contains(&core) {
+            // Also what a copy of the whole machine sent under it, as this device wrote it.
             let sealed = self.chains.get(&core).map_or(0, |chain| chain.last_write);
-            from.push((core, sealed));
+            let brought = db.brought_writes()?.get(&core).copied().unwrap_or(0);
+            from.push((core, sealed.max(brought)));
         }
         Ok(from)
     }

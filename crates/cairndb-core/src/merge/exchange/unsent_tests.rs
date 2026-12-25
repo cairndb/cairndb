@@ -32,7 +32,7 @@ fn schema(rule: &str) -> Schema {
     .unwrap()
 }
 
-fn open(device: u8, rule: &str) -> (Database, Arc<TestPlatform>) {
+pub(super) fn open(device: u8, rule: &str) -> (Database, Arc<TestPlatform>) {
     open_with(device, &[schema(rule)])
 }
 
@@ -50,15 +50,15 @@ fn open_with(device: u8, schemas: &[Schema]) -> (Database, Arc<TestPlatform>) {
     (db, platform)
 }
 
-fn id(key: &str) -> BTreeMap<String, Value> {
+pub(super) fn id(key: &str) -> BTreeMap<String, Value> {
     BTreeMap::from([("id".to_owned(), Value::from(key))])
 }
 
-fn text(value: &str) -> BTreeMap<String, Value> {
+pub(super) fn text(value: &str) -> BTreeMap<String, Value> {
     BTreeMap::from([("text".to_owned(), Value::from(value))])
 }
 
-fn sync(from: &Database, to: &mut Database) {
+pub(super) fn sync(from: &Database, to: &mut Database) {
     let entries = from.entries_since(&to.version_vector().unwrap()).unwrap();
     let report = to.apply(&entries).unwrap();
     assert!(
@@ -77,7 +77,7 @@ fn shown(db: &Database) -> (Value, Vec<Value>) {
     (note.values["text"].clone(), versions)
 }
 
-fn take(db: &mut Database, new: u8) {
+pub(super) fn take(db: &mut Database, new: u8) {
     let from = db.sealed_own_ids().unwrap();
     db.write_sync(&[SyncChange::TakeDeviceId {
         id: [new; 16],
@@ -567,6 +567,69 @@ fn an_old_edit_from_before_a_schema_move_does_not_replace_a_newer_one() {
     assert_eq!(meet(true), [expected.clone(), expected]);
 }
 
+/// Two old changes of one record, the second made and translated while the first was set aside.
+/// Once both move under one id, the second saw the first, so its translation takes it in, as on
+/// every other device.
+#[test]
+fn a_moved_change_is_translated_with_what_it_saw_by_then() {
+    let version = |n: u32, fields: &[&str], step: &str| {
+        let fields: Vec<_> = ["id"].iter().chain(fields).collect();
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|field| format!(r#""{field}": {{"type": "string"}}"#))
+            .collect();
+        Schema::parse(&format!(
+            r#"{{"version": {n}, "collections": {{
+                "notes": {{"primaryKey": "id", "fields": {{{}}}{step}}},
+                "marks": {{"primaryKey": "id", "fields": {{"id": {{"type": "string"}}}}}}}}}}"#,
+            fields.join(", ")
+        ))
+        .unwrap()
+    };
+    let schemas = [
+        version(1, &["first", "last"], ""),
+        version(
+            2,
+            &["name"],
+            r#", "migrate": [{"from": ["first", "last"],
+                "set": {"name": {"join": ["first", "last"], "by": " "}}}]"#,
+        ),
+    ];
+    let set = |field: &str, value: &str| BTreeMap::from([(field.to_owned(), Value::from(value))]);
+    let (mut a, _) = open_with(b'A', &schemas[..1]);
+    let (mut b, _) = open_with(b'B', &schemas);
+    let (mut removed, _) = open_with(b'C', &schemas[..1]);
+    let mut note = id("n");
+    note.extend(set("first", "Ada"));
+    note.extend(set("last", "Lovelace"));
+    a.insert("notes", &note).unwrap();
+    sync(&a, &mut b);
+    let sealed = [SyncChange::Batch(&batch(a.device_id(), 1, 1, 1))];
+    assert!(a.claim_batch(a.device_id(), 1, &sealed).unwrap());
+
+    removed.insert("marks", &id("removed")).unwrap();
+    let gone = removed.device_id();
+    sync(&removed, &mut a);
+    sync(&removed, &mut b);
+    a.update("notes", "n", &set("first", "Augusta")).unwrap();
+    a.cutoff(gone, Some(0)).unwrap();
+    assert_eq!(
+        a.get("notes", "n").unwrap().unwrap().values["first"],
+        Value::from("Ada"),
+        "set aside with what it saw"
+    );
+    a.update("notes", "n", &set("last", "King")).unwrap();
+    a.migrate(&schemas).unwrap();
+    a.cutoff(gone, None).unwrap();
+    take(&mut a, 0x0a);
+    sync(&a, &mut b);
+    for db in [&a, &b] {
+        db.check_derived_tables().unwrap();
+        let note = db.get("notes", "n").unwrap().unwrap();
+        assert_eq!(note.values["name"], Value::from("Augusta King"));
+    }
+}
+
 /// A backup of the file from before the take is put back: the change that moved is not moved
 /// again, so it counts once on the other devices.
 #[test]
@@ -940,6 +1003,19 @@ impl World {
         self.ends.insert(id, vec![0]);
         self.devices[n].batches = 0;
         self.devices[n].keys = id;
+        // What it left to another holder may never be sent, so what it moved does not name it,
+        // also where it was made while both had one id.
+        let (known, _) = self.known_marks(n);
+        let held = self.devices[n].db.entries_since(&BTreeMap::new()).unwrap();
+        let left: BTreeSet<String> = held.iter().filter_map(mark_of).collect();
+        let left: BTreeSet<&String> = left.difference(&known).collect();
+        for entry in &held {
+            if decode(entry.as_bytes()).unwrap().device == id
+                && let Some(made) = mark_of(entry).and_then(|mark| self.made.get_mut(&mark))
+            {
+                made.showed.retain(|other| !left.contains(other));
+            }
+        }
     }
 
     fn send(&mut self, n: usize) {

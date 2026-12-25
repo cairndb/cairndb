@@ -5,13 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairndb_core::{Database, Result, StartOverWork, SyncChange, SyncMeta};
-use cairndb_crypto::{OsRandom, PrivateKeys};
+use cairndb_crypto::PrivateKeys;
 use cairndb_sync::device_list::{DeviceId, Entry, Fingerprint, Kind, LastBatch, SyncId};
-use cairndb_sync::protocol::{AttachmentStore, Connection, Event, State, SyncState};
+use cairndb_sync::protocol::{Connection, State};
 use sha2::{Digest, Sha256};
 
-use super::actions::Kept;
-use super::host::{SyncHost, check_first_ids, first_steps, invalid};
+use super::host::{NewDatabaseRows, SyncHost, check_first_ids, invalid};
 use super::{keys, record};
 
 /// How the person starts over.
@@ -530,43 +529,21 @@ impl SyncHost {
         agree: impl FnOnce(&StartOverWork) -> Result<()>,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<StartOverWork> {
-        let keys = device.public_keys().fingerprint();
-        let (sync_id, sync) = first_steps(new.identity, device, new_ids, new.admission.clone())?;
-        let mut machine = self.connection_to(new.origin)?;
-        machine.add(sync);
-        // With the machine off, `Stop` only gives the rows to keep.
-        let actions = machine
-            .handle(Event::Stop, 0, &OsRandom)
-            .map_err(|_| super::host::no_random())?;
-        let mut kept = Kept::default();
-        for action in actions {
-            let _ = kept.take(action);
-        }
-        let entries = kept.entries()?;
-        let identity = new.identity.public_keys().fingerprint();
-        let state = SyncState {
-            admission: new.admission.clone(),
-            ..SyncState::default()
-        }
-        .encode();
+        let machine = self.connection_to(new.origin)?;
+        let made = NewDatabaseRows::make(
+            machine,
+            new.identity,
+            device,
+            new_ids,
+            new.admission.clone(),
+        )?;
+        let entries = made.kept.entries()?;
         // Named as pending, so that they are forgotten now or when the database next opens.
         let old_keys = old_keys.concat();
+        let mut changes = made.changes(new.origin, &entries);
+        changes.push(SyncChange::Meta(SyncMeta::PendingKeys, Some(&old_keys)));
         let padding = self.padding_minimum.to_be_bytes();
-        let store = match self.options.attachment_store {
-            AttachmentStore::None => Some(&b"none"[..]),
-            _ => None,
-        };
-        let mut changes = vec![
-            SyncChange::Meta(SyncMeta::SyncId, Some(&sync_id)),
-            SyncChange::Meta(SyncMeta::Identity, Some(&identity)),
-            SyncChange::Meta(SyncMeta::Target, Some(new.origin.as_bytes())),
-            SyncChange::Meta(SyncMeta::Keys, Some(&keys)),
-            SyncChange::Meta(SyncMeta::State, Some(&state)),
-            SyncChange::Meta(SyncMeta::PendingKeys, Some(&old_keys)),
-            SyncChange::Meta(SyncMeta::PaddingMinimum, Some(&padding)),
-            SyncChange::Meta(SyncMeta::AttachmentStore, store),
-        ];
-        changes.extend(kept.changes(&entries));
+        changes.extend(self.core_rows(&padding));
         db.start_over(leave_out, ids, &changes, agree, progress)
     }
 

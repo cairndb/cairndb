@@ -638,6 +638,18 @@ impl Database {
         Ok((to_u64(count)?, to_u64(bytes)?))
     }
 
+    /// Whether a record shows any of the streams [`Database::content_to_upload`] gives.
+    pub(crate) fn content_shown_to_upload(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT EXISTS (SELECT 1 FROM cairn_contents c WHERE {TO_UPLOAD}
+                   AND EXISTS (SELECT 1 FROM cairn_attachments s
+                               WHERE s.address = c.address AND s.role = 2))"
+            ))?
+            .query_row([self.local.dev], |r| r.get(0))?)
+    }
+
     /// Whether the stream at `address` is one [`Database::content_to_upload`] gives.
     pub(crate) fn content_uploading(&self, address: &[u8; 32]) -> Result<bool> {
         Ok(self

@@ -16,6 +16,7 @@
 //! - `mailbox`: the pairing mailbox (9.4).
 //! - `deletion`: the deletion pass: covered batches, old snapshots, removed devices' batches
 //!   above their cut-offs, and unfinished blobs (6.7, 8.4, 10.3).
+//! - `quota`: what makes room when a database's quota is used up, and the reserve beyond it (10.3).
 //! - `limits`: rate limits per address and per device (14).
 //! - `access`: the app's access hook and admission policy, open by default; `admission`:
 //!   admission by a token the app's server signs (10.3).
@@ -32,6 +33,7 @@ mod limits;
 mod login;
 mod mailbox;
 mod memory;
+mod quota;
 mod relay;
 mod reports;
 mod settings;

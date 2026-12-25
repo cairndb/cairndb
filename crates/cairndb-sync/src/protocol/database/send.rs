@@ -640,11 +640,22 @@ impl DatabaseSync {
                     // Only batches of this request count: the relay's word moves nothing else. One
                     // that it refused beside these, for another reason than its number, is not
                     // known to be stored.
+                    // Nor is one that no snapshot shows: the relay deletes only what one covers,
+                    // and another copy may have sent others at those numbers (7.9).
+                    let mut unproven = false;
                     for (&(id, below), outcome) in sent.iter().zip(results) {
                         let is_gap = outcome.code == ErrorCode::Gap.code();
                         if id == device_id && below < expected && is_gap {
-                            self.acknowledge(id, below, out);
+                            if self.is_shown_by_a_snapshot(id, below) {
+                                self.acknowledge(id, below, out);
+                            } else {
+                                unproven = true;
+                            }
                         }
+                    }
+                    if unproven {
+                        self.on_unproven(device_id, number, now);
+                        continue;
                     }
                     // A number this device sealed and no longer holds cannot go again.
                     let sealed = self.chains.get(&device_id).map_or(0, |c| c.number);
@@ -846,6 +857,12 @@ impl DatabaseSync {
                 // lowered chain has stored that nothing is sealed under the id any more.
                 out.append(&mut self.queued);
                 self.drop_own_batches(device_id, number, out);
+                // The heads known here may be from before it.
+                if let Some(relay) = &mut self.relay {
+                    let head = relay.batch_heads.entry(device_id).or_insert(0);
+                    *head = (*head).max(number);
+                }
+                self.compare_from(device_id, number);
             }
             Verdict::RelayFault => self.on_relay_fault(device_id, number, now, out),
         }
@@ -864,12 +881,8 @@ impl DatabaseSync {
         let may_give_up = self.is_current_device() && self.may_give_up_again(now);
         let times = self.count_fault(device_id, number, may_give_up, out);
         if times >= FAULTS {
-            self.gave_up_at.push(now);
             self.give_up(device_id, number, out);
-            out.push(Action::GaveUpAt {
-                sync_id: self.sync_id,
-                times: self.gave_up_at.clone(),
-            });
+            self.count_forced_change(now, out);
             self.set_error("relayFault", None, None);
             return;
         }
@@ -884,9 +897,75 @@ impl DatabaseSync {
         self.set_error("relayFault", None, Some(later));
     }
 
+    /// Counts a change of keys that others could cause, as a number given up.
+    pub(super) fn count_forced_change(&mut self, now: u64, out: &mut Vec<Action>) {
+        self.gave_up_at.push(now);
+        out.push(Action::GaveUpAt {
+            sync_id: self.sync_id,
+            times: self.gave_up_at.clone(),
+        });
+    }
+
+    /// The own batches of each id that waited for a snapshot which shows them go again.
+    pub(super) fn send_proven(&mut self) {
+        let shown = |id: &DeviceId| {
+            let first = self.own_from(*id, 0).first().copied();
+            first.is_some_and(|number| self.is_shown_by_a_snapshot(*id, number))
+        };
+        let ids: Vec<DeviceId> = self.unproven.keys().copied().filter(shown).collect();
+        for id in ids {
+            self.blocked.remove(&id);
+        }
+    }
+
+    /// The relay says that it had own batch `number` of `device_id` and deleted it, and no snapshot
+    /// known here shows it: the batch waits, and the current snapshot is judged. After
+    /// [`FAULTS`] times the app is told.
+    fn on_unproven(&mut self, device_id: DeviceId, number: u64, now: u64) {
+        if self.own_from(device_id, 0).first() != Some(&number) {
+            return;
+        }
+        let later = now.saturating_add(self.options.retry_later);
+        self.blocked.insert(device_id, later);
+        let times = self.unproven.entry(device_id).or_insert(0);
+        *times = times.saturating_add(1);
+        if *times >= FAULTS {
+            self.notice(Notice::RelayFault { device_id, number });
+            self.set_error("relayFault", None, Some(later));
+        } else {
+            self.set_error(ErrorCode::Gap.name(), Some(ErrorCode::Gap), Some(later));
+        }
+        self.heads_due = true;
+        match self.relay.as_ref().and_then(|relay| relay.snapshot) {
+            Some(id) => self.judge_own_in(id),
+            // Its header is served all the same: the last one, whose signer was removed.
+            None => self.fetch_last_header(),
+        }
+    }
+
+    /// The hash of own batch `number` of `device_id`, while it is known.
+    pub(super) fn own_hash(&self, device_id: DeviceId, number: u64) -> Option<Hash> {
+        let own = self.unacked.iter();
+        let mut own = own.filter(|b| b.device_id == device_id && b.number == number);
+        let kept = self.snapshots.own.get(&(device_id, number));
+        let chain = self.chains.get(&device_id);
+        own.find_map(|b| b.hash)
+            .or(kept.map(|(hash, _)| *hash))
+            .or(chain.filter(|c| c.number == number).map(|c| c.hash))
+    }
+
+    /// Whether a snapshot names an own batch of `device_id` at `number` or after it, with the hash
+    /// this device signed: whoever signed the snapshot held it, and all before it.
+    fn is_shown_by_a_snapshot(&self, device_id: DeviceId, number: u64) -> bool {
+        self.known_frontiers().any(|frontier| {
+            let named = frontier.get(&device_id).filter(|(n, _)| *n >= number);
+            named.is_some_and(|(n, hash)| self.own_hash(device_id, *n) == Some(*hash))
+        })
+    }
+
     /// Whether another number may be given up now: [`GIVE_UPS`] within [`GIVE_UP_TIME`]. A time
     /// ahead of the clock, which was put back, does not count.
-    fn may_give_up_again(&mut self, now: u64) -> bool {
+    pub(super) fn may_give_up_again(&mut self, now: u64) -> bool {
         self.gave_up_at
             .retain(|at| *at <= now && now - *at < GIVE_UP_TIME);
         self.gave_up_at.len() < GIVE_UPS
@@ -926,7 +1005,7 @@ impl DatabaseSync {
     /// though the relay shows it later. What was in it moved under a new id.
     pub(super) fn given_up(&self, id: &DeviceId) -> Option<u64> {
         self.stopped_at(id)
-            .filter(|_| !self.copied_ids.contains(id))
+            .filter(|_| !self.copied_ids.contains_key(id))
     }
 
     /// The first number of `id` that this device gave up, also where the writes were left to
@@ -959,9 +1038,14 @@ impl DatabaseSync {
         self.needs_newer_keys(NewKeysReason::BatchConflict);
         out.append(&mut self.queued);
         self.drop_own_batches(device_id, number, out);
-        if self.copied_ids.contains(&device_id) {
+        if self.copied_ids.contains_key(&device_id) {
             self.left_out_own(&device_id, batches, out);
         }
+    }
+
+    /// The ids of the own batches that wait for the relay.
+    pub(super) fn waiting_own_ids(&self) -> BTreeSet<DeviceId> {
+        self.unacked.iter().map(|batch| batch.device_id).collect()
     }
 
     /// The numbers from `number` on of the own batches of `device_id` that wait for the relay.
@@ -974,7 +1058,7 @@ impl DatabaseSync {
     fn earlier_cutoffs(&self) -> BTreeMap<DeviceId, u64> {
         let cutoffs = self.list.state().cutoffs().iter();
         let earlier = cutoffs.filter(|(id, _)| {
-            (self.chains.contains_key(*id) || self.copied_ids.contains(*id))
+            (self.chains.contains_key(*id) || self.copied_ids.contains_key(*id))
                 && !self.own_ids.contains(*id)
         });
         earlier.map(|(id, cutoff)| (*id, cutoff.number)).collect()
@@ -1070,14 +1154,20 @@ impl DatabaseSync {
     /// Whether the files hold writes under `id`, an id left to another copy, that are in no batch
     /// sealed or received here.
     fn copy_wrote_more(&self, id: &DeviceId) -> bool {
-        if !self.copied_ids.contains(id) {
-            return false;
-        }
+        self.copied_ids.contains_key(id) && self.has_writes_in_no_batch(id)
+    }
+
+    /// Whether the core holds writes under `id`, an own id, that are in no batch sealed or
+    /// received here, and that no other device is known to hold.
+    pub(super) fn has_writes_in_no_batch(&self, id: &DeviceId) -> bool {
         let sealed = self.chains.get(id).map_or(0, |chain| chain.last_write);
-        let received = self.received_link(*id, self.last_held(*id, u64::MAX).number);
-        let received = received.map_or(0, |link| link.last_write);
+        // The highest, also while one before it is still to come: what the core holds up to its last
+        // write came with it.
+        let mut received = self.held.range((*id, 0)..=(*id, u64::MAX));
+        let received = received.next_back().map_or(0, |(_, link)| link.last_write);
+        let brought = self.brought.get(id).copied().unwrap_or(0);
         let held = self.core_vector.get(id).copied().unwrap_or(0);
-        held > sealed.max(received)
+        held > sealed.max(received).max(brought)
     }
 
     /// After a restart: only what the list says from now on is new. But while an entry of this
@@ -1118,7 +1208,7 @@ impl DatabaseSync {
             }
             let there = self.relay.as_ref().map(|relay| &relay.batch_heads);
             let shown = there.and_then(|heads| heads.get(&device_id)).copied();
-            let is_copied = self.copied_ids.contains(&device_id);
+            let is_copied = self.copied_ids.contains_key(&device_id);
             let own = self.unacked.iter().filter(|b| b.device_id == device_id);
             let sent = own.filter(|batch| batch.may_be_there).map(|b| b.number);
             // The later ones chain on it.
@@ -1142,7 +1232,12 @@ impl DatabaseSync {
     }
 
     /// The app learns that `batches` own ones of `device_id` reach nobody.
-    fn left_out_own(&mut self, device_id: &DeviceId, batches: usize, out: &mut Vec<Action>) {
+    pub(super) fn left_out_own(
+        &mut self,
+        device_id: &DeviceId,
+        batches: usize,
+        out: &mut Vec<Action>,
+    ) {
         let mut known = self.list.state().known_device_ids().iter();
         let device = known.find(|(_, ids)| ids.contains(device_id));
         if let Some((&device, _)) = device
@@ -1159,7 +1254,12 @@ impl DatabaseSync {
     /// this device's. They leave the batches to send, and the id's chain goes back to the last
     /// batch the relay holds, so that cut-offs name it ([`Action::OwnBatchesDropped`]). Nothing
     /// is sealed under the id again: new keys are asked for, or were made.
-    fn drop_own_batches(&mut self, device_id: DeviceId, number: u64, out: &mut Vec<Action>) {
+    pub(super) fn drop_own_batches(
+        &mut self,
+        device_id: DeviceId,
+        number: u64,
+        out: &mut Vec<Action>,
+    ) {
         let previous = self
             .unacked
             .iter()
@@ -1272,6 +1372,7 @@ impl DatabaseSync {
             .retain(|b| !(b.device_id == device_id && b.number == number));
         if self.unacked.len() < before {
             self.beyond_unborne.remove(&device_id);
+            self.unproven.remove(&device_id);
             let faults = self.relay_faults.get(&device_id);
             if faults.is_some_and(|faults| faults.number == number) {
                 self.relay_faults.remove(&device_id);
@@ -1287,6 +1388,7 @@ impl DatabaseSync {
                 device_id,
                 number,
             });
+            self.stray_after_answers(&device_id);
         }
     }
 }

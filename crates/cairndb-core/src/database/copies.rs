@@ -136,16 +136,24 @@ impl Database {
 
     /// What the record outside the file holds for the id whose `dev` is `dev`, as this file
     /// knows it: its write number, or that of the last write set aside, plus the batch numbers
-    /// claimed under it. Setting writes aside lowers `held` and leaves the record.
+    /// claimed under it. Setting writes aside lowers `held` and leaves the record. Once a take
+    /// moved the record of the id, it holds what that take gave it: nothing is written under the
+    /// id again.
     #[cfg(feature = "sync")]
     pub(crate) fn version_of(&self, dev: i64) -> Result<u64> {
-        let held: i64 = self
+        let (held, moved): (i64, i64) = self
             .conn
-            .prepare_cached("SELECT held FROM cairn_devices WHERE dev = ?1")?
-            .query_row([dev], |r| r.get(0))?;
-        let held = u64::try_from(held).map_err(|_| {
-            crate::error::Error::new(ErrorKind::Storage, "a write number is negative")
-        })?;
+            .prepare_cached("SELECT held, moved FROM cairn_devices WHERE dev = ?1")?
+            .query_row([dev], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let number = |n: i64| {
+            u64::try_from(n).map_err(|_| {
+                crate::error::Error::new(ErrorKind::Storage, "a write number is negative")
+            })
+        };
+        if moved != 0 {
+            return number(moved);
+        }
+        let held = number(held)?;
         Ok(held.max(self.last_set_aside(dev)?) + self.claimed_of(dev)?)
     }
 

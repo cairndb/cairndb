@@ -36,9 +36,9 @@ pub(super) fn any_conflict_on<'f>(
 impl Database {
     /// What the platform's write-number record holds for `device`, as this file knows it
     /// (`spec/storage.md` sections 4.5 and 15.1): the id's write number plus the batch numbers
-    /// claimed under it, which only a database that syncs claims; 0 for an id the file does
-    /// not know. A number the platform recorded for a write is at or below it once that write
-    /// is stored.
+    /// claimed under it, which only a database that syncs claims, or what a take of a device id
+    /// moved it to; 0 for an id the file does not know. A number the platform recorded for a
+    /// write is at or below it once that write is stored.
     ///
     /// **Unstable**: for the wasm package's forwarded writes. It may change or go in any
     /// version, without notice.
@@ -47,18 +47,16 @@ impl Database {
     ///
     /// `storage` if SQLite fails.
     pub fn recorded_number(&self, device: &DeviceId) -> Result<u64> {
-        let row: Option<(i64, i64)> = self
+        let recorded: Option<i64> = self
             .conn
             .query_row(
-                "SELECT held, claimed FROM cairn_devices WHERE id = ?1 AND local = 0",
+                "SELECT CASE moved WHEN 0 THEN held + claimed ELSE moved END
+                 FROM cairn_devices WHERE id = ?1 AND local = 0",
                 [device.to_vec()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()?;
-        Ok(match row {
-            Some((held, claimed)) => to_u64(held)? + to_u64(claimed)?,
-            None => 0,
-        })
+        to_u64(recorded.unwrap_or(0))
     }
 
     /// The device's version vector: for each device whose writes it holds, the highest write

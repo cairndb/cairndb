@@ -15,7 +15,10 @@ use std::sync::Arc;
 use cairndb_core::attachments::{self as core, MAX_PART_BYTES};
 use cairndb_core::{Database, ErrorKind, Result};
 use cairndb_sync::device_list::Fingerprint;
-use cairndb_sync::protocol::{AttachmentRef, ErrorCode, Notice, PendingAttachments, Status};
+use cairndb_sync::protocol::{
+    AttachmentRef, ChangeKind, DatabaseSync, ErrorCode, Event, NotUploaded, Notice,
+    PendingAttachments, Status,
+};
 
 mod deleting;
 mod downloading;
@@ -87,6 +90,10 @@ pub(super) struct Transfers {
     notices: Vec<Notice>,
     /// The uploads left, as of the host's last call.
     pending: PendingAttachments,
+    /// The uploads the relay refused, or whose bytes are damaged or cannot be read, and that are
+    /// not over: the attachments and the error's name, for the status of a leave that waits for
+    /// them.
+    refused: BTreeMap<[u8; 32], NotUploaded>,
 }
 
 impl Transfers {
@@ -131,6 +138,24 @@ impl Transfers {
     pub(super) fn add_to(&self, status: &mut Status) {
         status.pending_attachments = self.pending;
         status.notices.extend(self.notices.iter().cloned());
+        if let Some(change) = &mut status.change
+            && change.kind == ChangeKind::Leave
+        {
+            let mut by_reason: BTreeMap<&'static str, BTreeSet<AttachmentRef>> = BTreeMap::new();
+            for refused in self.refused.values() {
+                let attachments = refused.attachments.iter().cloned();
+                by_reason
+                    .entry(refused.reason)
+                    .or_default()
+                    .extend(attachments);
+            }
+            let by_reason = by_reason.into_iter();
+            change.not_uploaded = by_reason
+                .map(|(reason, attachments)| {
+                    NotUploaded::new(attachments.into_iter().collect(), reason)
+                })
+                .collect();
+        }
     }
 
     /// The app read the notices.
@@ -267,6 +292,38 @@ enum Held {
 }
 
 impl SyncHost {
+    /// While this device waits to leave, tells the machine whether files still wait to be
+    /// uploaded.
+    pub(super) fn tell_uploads(&mut self, db: &mut Database, now: u64) -> Result<()> {
+        let sync = self.sync_id.and_then(|id| self.machine.database(&id));
+        if sync.is_some_and(DatabaseSync::is_leaving) {
+            self.tell_uploads_now(db, now)?;
+        }
+        Ok(())
+    }
+
+    /// Tells the machine whether files that a record shows wait to be uploaded, if that changed
+    /// (`spec/sync.md` section 7.7). Those that no record shows any more are missed by nobody.
+    pub(super) fn tell_uploads_now(&mut self, db: &mut Database, now: u64) -> Result<()> {
+        let Some(sync_id) = self.sync_id else {
+            return Ok(());
+        };
+        let mut refused = BTreeMap::new();
+        for (address, before) in &self.transfers.refused {
+            let attachments = shown(db, address)?;
+            if !attachments.is_empty() && core::uploading(db, address)? {
+                refused.insert(*address, NotUploaded::new(attachments, before.reason));
+            }
+        }
+        self.transfers.refused = refused;
+        let wait = core::shown_to_upload(db)?;
+        let sync = self.machine.database(&sync_id);
+        if sync.is_none_or(|sync| sync.waits_for_uploads() == wait) {
+            return Ok(());
+        }
+        self.handle(db, Event::Uploads { sync_id, wait }, now)
+    }
+
     /// Starts the next transfer, if sync runs, none is out, and the relay can be reached. After
     /// a failure the host is called again at `retryLater`, so that nothing that waits is
     /// forgotten.
@@ -563,14 +620,10 @@ impl SyncHost {
             self.transfers.yielded = Some((address, requests, replaced));
             return Ok(());
         }
-        let mut bytes = Vec::new();
-        core::read(db, &address, stored, &mut bytes)?;
-        if bytes.is_empty() {
-            // The device store no longer holds it (dropped meanwhile): nothing to send.
+        let Some(bytes) = self.part_to_send(db, address, stored)? else {
             self.upload_waits(address, Held::Alone, now);
             return Ok(());
-        }
-        bytes.truncate(MAX_PART_BYTES);
+        };
         let blob = Blob::PutPart {
             offset: stored,
             size: length,
@@ -580,15 +633,45 @@ impl SyncHost {
         Ok(())
     }
 
+    /// The part of the upload at `address` from `offset`, or `None` when the storage no longer
+    /// holds it.
+    fn part_to_send(
+        &mut self,
+        db: &Database,
+        address: [u8; 32],
+        offset: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut bytes = Vec::new();
+        let read = core::read(db, &address, offset, &mut bytes);
+        if read.is_err() || bytes.is_empty() {
+            self.could_not_read(db, address, offset)?;
+            return read.map(|()| None);
+        }
+        if self.transfers.retries.could_read(&address, offset) {
+            // Not named as unreadable any more; what the relay said of it stays.
+            let unreadable = ErrorKind::Storage.name();
+            self.transfers
+                .refused
+                .retain(|at, refused| *at != address || refused.reason != unreadable);
+        }
+        bytes.truncate(MAX_PART_BYTES);
+        Ok(Some(bytes))
+    }
+
     /// The relay says it holds the upload `stream` whole; `sent` if this device just sent its end.
     fn relay_holds(&mut self, db: &Database, stream: Stream, sent: bool) -> Result<()> {
-        let (address, _) = stream;
+        let (address, length) = stream;
         // A storage that cannot say is not taken to hold it: the relay's copy may be the only one.
         let fits = sent
             || match core::check_stored(db, &address) {
                 // It left use meanwhile.
                 Err(e) if e.kind() == ErrorKind::NotFound => true,
-                checked => checked?,
+                Err(error) => {
+                    // Named if that lasts; the caller tries it again later.
+                    self.could_not_read(db, address, length)?;
+                    return Err(error);
+                }
+                Ok(fits) => fits,
             };
         if fits {
             self.transfers.retries.over(&address);
@@ -667,6 +750,15 @@ impl SyncHost {
         self.not_uploaded(db, &address, "tampered")
     }
 
+    /// This device could not read the upload at `address` from `offset`: once that failed a few
+    /// times in a row, the app hears of it. It is tried again all the same.
+    fn could_not_read(&mut self, db: &Database, address: [u8; 32], offset: u64) -> Result<()> {
+        if self.transfers.retries.could_not_read(address, offset) {
+            return self.not_uploaded(db, &address, ErrorKind::Storage.name());
+        }
+        Ok(())
+    }
+
     /// Tells the app of the attachments whose content at `address` was not uploaded.
     fn not_uploaded(
         &mut self,
@@ -675,6 +767,8 @@ impl SyncHost {
         reason: &'static str,
     ) -> Result<()> {
         let attachments = shown(db, address)?;
+        let refused = NotUploaded::new(attachments.clone(), reason);
+        self.transfers.refused.insert(*address, refused);
         self.transfers.notice(Notice::AttachmentNotUploaded {
             attachments,
             reason,

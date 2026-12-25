@@ -13,6 +13,9 @@
 //!   entries a device lacks.
 //! - [`apply`]: applying entries, each in a savepoint of one SQLite transaction.
 //! - [`queue`]: the order entries are tried in, each once it holds what it needs.
+//! - `copied_batch`: how much of a batch that a copy of the machine sent this device holds too
+//!   (feature `sync`).
+//! - `left_unsent`: whether what an id left to another copy never sent may move (feature `sync`).
 //! - [`set_aside`]: quarantine and take-back for sync's cut-offs.
 //! - `set_aside_work`: what each device's set-aside transactions hold, for a person to judge
 //!   (feature `sync`).
@@ -23,7 +26,15 @@
 
 mod apply;
 mod checks;
+#[cfg(feature = "sync")]
+mod copied_batch;
+#[cfg(all(test, feature = "sync"))]
+mod copied_batch_tests;
 mod entry;
+#[cfg(feature = "sync")]
+mod left_unsent;
+#[cfg(all(test, feature = "sync"))]
+mod left_unsent_tests;
 mod queue;
 #[cfg(test)]
 mod removed_fields_tests;
@@ -46,6 +57,8 @@ pub(crate) use entry::{
     MAX_ENTRY_BYTES, attachments_bound, count_log_move, encode_transaction, transaction_bound,
     write_bound,
 };
+#[cfg(feature = "sync")]
+pub use left_unsent::LeftUnsent;
 pub use set_aside::SetAsideReport;
 #[cfg(feature = "sync")]
 pub(crate) use set_aside::{MovedWrites, cap, raise};

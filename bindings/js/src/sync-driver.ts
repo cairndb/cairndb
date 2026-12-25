@@ -11,7 +11,8 @@
  */
 
 import type { ErrorData } from "./errors.ts";
-import type { EngineEvent, SyncCall, SyncWire } from "./protocol.ts";
+import type { EngineEvent, SyncCall, SyncChoice, SyncWire } from "./protocol.ts";
+import type { SyncStatus } from "./sync.ts";
 import { type BlobAnswer, BlobClient, type BlobRequest } from "./sync-blobs.ts";
 
 /** The wasm host (`crates/cairndb-wasm`, `WasmSync`, class `Sync`). */
@@ -89,6 +90,10 @@ export interface DriverHost {
   broadcast(event: EngineEvent): void;
   /** Node's WebSocket (`node-socket.ts`); without it, the browser's. */
   openSocket?: OpenSocket | undefined;
+  /** What the app chose while another tab held the database. */
+  choice?: SyncChoice | undefined;
+  /** The app chose: `choice` is what the next tab that holds the database goes on with. */
+  chosen?(choice: SyncChoice): void;
 }
 
 /** The longest a timer waits before the driver checks the host again. */
@@ -100,21 +105,60 @@ const DEFAULT_TRANSFER_TIMEOUT = 300_000;
 /** The largest message the relay sends (`spec/sync.md` section 14): 6 MiB. */
 const MAX_MESSAGE_BYTES = 6 * 1024 * 1024;
 
+/** The waits before a host that could not be made again is tried again: `reconnect`'s defaults. */
+const REMAKE_WAIT = { first: 1_000, max: 60_000 };
+
+/** The status of a host that never gave one. */
+const NO_STATUS: SyncStatus = {
+  state: "off",
+  pendingUp: 0,
+  pendingDown: 0,
+  pendingEntries: 0,
+  pendingAttachments: { streams: 0, bytes: 0 },
+  change: null,
+  needsWords: false,
+  snapshot: null,
+  waitingFor: { transactions: 0, deviceIds: [] },
+  lastExchange: null,
+  error: null,
+  notices: [],
+  devices: [],
+};
+
 /** The error of a sync call that the driver cannot make. */
 function syncError(code: string, message: string): ErrorData {
   return { code, message };
 }
 
+/** What a sync step threw, as an error the app gets. */
+function errorData(error: unknown): ErrorData {
+  const { code, message } = error as { code?: unknown; message?: unknown };
+  return { code: String(code ?? "storage"), message: String(message ?? error) };
+}
+
+/** Whether `error` may pass, such as a full disk: wrong options or a missing key do not. */
+function mayPass(error: unknown): boolean {
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return code === "storage" || code === "storageFull";
+}
+
+/** The calls that need no host while a broken one cannot be made again. */
+const NEED_NO_HOST: ReadonlySet<SyncCall> = new Set(["status", "stop", "setAppToken"]);
+
 export class SyncDriver {
   readonly #sync: WasmSync;
   readonly #wire: SyncWire;
   readonly #host: DriverHost;
-  /** The app's own sign-in token, sent with the WebSocket upgrade and each blob request. */
-  #appToken: string | undefined;
+  /** What the app chose by its calls, here or in the tab that held the database before. */
+  #choice: SyncChoice;
   #socket: WebSocket | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
   /** The status last sent, as JSON, to send only changes. */
   #lastStatus = "";
+  /** The broken host could not be made again: why, how often, and when it is tried again. */
+  #failed: { error: ErrorData; times: number; retryAt: number } | undefined;
+  /** Why sync cannot run while the database is open, whatever is tried: each call gives it. */
+  #unusable: { error: unknown } | undefined;
   /** Set once the database closes: nothing more is started. */
   #stopped = false;
   /** Counts the `connect` calls; a pending one runs only while no later call or drop came. */
@@ -130,11 +174,11 @@ export class SyncDriver {
     // A copy of the wrapping key, which is zeroed once used; the app's own stays as it gave it.
     this.#wire = { ...wire, keyWrap: wire.keyWrap && new Uint8Array(wire.keyWrap) };
     this.#host = host;
-    this.#appToken = wire.appToken;
+    this.#choice = host.choice ?? { version: 0 };
     const transferTimeout = wire.options?.transferTimeout;
     this.#blobs = new BlobClient({
       relay: wire.relay,
-      appToken: () => this.#appToken,
+      appToken: () => this.#appToken(),
       sessionToken: () => (this.#stopped ? undefined : this.#sync.sessionToken()),
       signal: this.#aborts.signal,
       transferTimeout:
@@ -142,21 +186,62 @@ export class SyncDriver {
     });
   }
 
+  /** Whether the app wants sync on: as it last chose, else as the option `start` says. */
+  #isWanted(): boolean {
+    return this.#choice.start ?? this.#wire.start !== false;
+  }
+
+  /** The app's own sign-in token, sent with the WebSocket upgrade and each blob request. */
+  #appToken(): string | undefined {
+    return this.#choice.appToken ? this.#choice.appToken.token : this.#wire.appToken;
+  }
+
+  /** The app chose: it holds for this driver's next host, and for the next tab's driver. */
+  #choose(choice: Partial<SyncChoice>): void {
+    this.#choice = { ...this.#choice, ...choice, version: this.#choice.version + 1 };
+    this.#host.chosen?.(this.#choice);
+  }
+
   /**
-   * Resumes the sync of a database that synced before, and starts it unless the app asked
-   * for it off (`start: false`). Called once the database opens.
+   * What the app chose in the tab that held the database before. It may arrive once this one has
+   * started: a later choice made here counts more.
+   */
+  adopt(choice: SyncChoice): void {
+    if (this.#stopped || choice.version <= this.#choice.version) return;
+    const wasWanted = this.#isWanted();
+    this.#choice = choice;
+    const isWanted = this.#isWanted();
+    if (!this.#sync.running || isWanted === wasWanted) return;
+    this.#safely((db, now) => (isWanted ? this.#sync.start(db, now) : this.#sync.stop(db, now)));
+  }
+
+  /**
+   * Resumes the sync of a database that synced before, and starts it unless the app turned it
+   * off (`stop`, or `start: false`). Called once the database opens, which it does whatever
+   * happens here: an error that may pass is tried again, and another one is given to each call.
    */
   open(): void {
+    try {
+      this.#resume();
+    } catch (error) {
+      this.#dropHost();
+      if (mayPass(error)) this.#remakeLater(error);
+      else this.#unusable = { error };
+    }
+    this.#after();
+  }
+
+  /** Makes the host from the database file, on or off as the app last chose. */
+  #resume(): void {
     let synced: boolean;
     try {
-      synced = this.#step(() => this.#sync.resume(this.#host.database(), this.#config()));
+      synced = this.#host.run(() => this.#sync.resume(this.#host.database(), this.#config()));
     } finally {
       this.#dropKeyWrap();
     }
-    if (synced && this.#wire.start !== false) {
-      this.#step(() => this.#sync.start(this.#host.database(), Date.now()));
+    if (synced && this.#isWanted()) {
+      this.#host.run(() => this.#sync.start(this.#host.database(), Date.now()));
     }
-    this.#after();
   }
 
   /** Once the wasm side keeps the key store, the wrapping key is not kept here too. */
@@ -210,6 +295,18 @@ export class SyncDriver {
   handle(call: SyncCall, args: unknown[]): unknown {
     const now = Date.now();
     const db = () => this.#host.database();
+    if (call === "start" || call === "stop") {
+      // Kept even if the call fails: a host made again does what the app asked for last.
+      if (this.#sync.running || this.#failed || this.#unusable) {
+        this.#choose({ start: call === "start" });
+      }
+    }
+    if (this.#unusable) {
+      // Sync is off as it is.
+      if (call === "stop") return undefined;
+      throw this.#unusable.error;
+    }
+    if (this.#failed && !NEED_NO_HOST.has(call)) this.#remakeNow();
     switch (call) {
       case "create": {
         const words = this.#step(() =>
@@ -233,7 +330,11 @@ export class SyncDriver {
           ),
         );
         // The new database is made, but its host failed on the way: it is made again.
-        if (this.#sync.broken) this.#remake();
+        if (this.#sync.broken) {
+          // The last status was the old database's.
+          this.#lastStatus = "";
+          this.#remake();
+        }
         this.#startNew();
         return made;
       }
@@ -251,16 +352,24 @@ export class SyncDriver {
         // The host of a pairing or a recovery that led to nothing is gone, with its socket.
         this.#dropSocket();
         this.#generation++;
+        this.#choose({ start: true });
         return this.#call((d) => this.#sync.start(d, now));
       }
+      case "stop":
+        if (this.#failed) {
+          this.#sendStatus(this.#failedStatus(this.#failed));
+          return undefined;
+        }
+        return this.#call((d) => this.#sync.stop(d, now));
       case "status":
+        if (this.#failed) return this.#failedStatus(this.#failed);
         return this.#sync.running ? this.#sync.status() : undefined;
       case "fingerprint":
         return this.#sync.running ? this.#sync.fingerprint() : undefined;
       case "syncId":
         return this.#sync.running ? this.#sync.syncId() : undefined;
       case "setAppToken":
-        this.#appToken = args[0] as string | undefined;
+        this.#choose({ appToken: { token: args[0] as string | undefined } });
         return undefined;
       case "cancelPairing":
         try {
@@ -273,6 +382,7 @@ export class SyncDriver {
         // It connects at once, to reach the relay's mailbox.
         if (!this.#sync.running) {
           this.#step(() => this.#sync.forPairing(db(), this.#config()));
+          this.#choose({ start: true });
           this.#step(() => this.#sync.start(db(), now));
         }
         return this.#call((database) =>
@@ -283,8 +393,6 @@ export class SyncDriver {
           switch (call) {
             case "start":
               return this.#sync.start(database, now);
-            case "stop":
-              return this.#sync.stop(database, now);
             case "syncNow":
               return this.#sync.syncNow(database, now);
             case "flush":
@@ -330,14 +438,12 @@ export class SyncDriver {
    * is a `syncStartFailed` event, and the app can call `start` again.
    */
   #startNew(): void {
+    this.#choose({ start: true });
     try {
+      if (this.#failed) throw this.#failed.error;
       this.#step(() => this.#sync.start(this.#host.database(), Date.now()));
     } catch (error) {
-      const { code, message } = error as { code?: unknown; message?: unknown };
-      this.#host.broadcast({
-        type: "syncStartFailed",
-        error: { code: String(code ?? "storage"), message: String(message ?? error) },
-      });
+      this.#host.broadcast({ type: "syncStartFailed", error: errorData(error) });
     } finally {
       this.#after();
     }
@@ -401,17 +507,55 @@ export class SyncDriver {
     this.#generation++;
   }
 
-  /** Drops a broken host and resumes it from the database file. */
+  /**
+   * Drops a broken host and resumes it from the database file, on or off as the app last chose.
+   * When that fails, sync waits: the status says so, with the error and when it is tried again.
+   */
   #remake(): void {
     this.#dropHost();
+    this.#clearTimer();
     try {
-      const synced = this.#host.run(() => this.#sync.resume(this.#host.database(), this.#config()));
-      if (synced && this.#wire.start !== false) {
-        this.#host.run(() => this.#sync.start(this.#host.database(), Date.now()));
-      }
-    } catch {
-      // The status stays as it was; the app's next call reports the error.
+      this.#resume();
+      // A database that turns out never to have synced has no status to follow the error.
+      if (this.#failed && !this.#sync.running) this.#sendStatus(NO_STATUS);
+      this.#failed = undefined;
+    } catch (error) {
+      this.#dropHost();
+      this.#remakeLater(error);
     }
+  }
+
+  /** The host could not be made again: it is tried again after a wait, longer each time. */
+  #remakeLater(error: unknown): void {
+    const times = (this.#failed?.times ?? 0) + 1;
+    const { first, max } = {
+      ...REMAKE_WAIT,
+      ...(this.#wire.options?.reconnect as Partial<typeof REMAKE_WAIT> | undefined),
+    };
+    const wait = Math.min(first * 2 ** (times - 1), max, MAX_TIMER);
+    this.#failed = { error: errorData(error), times, retryAt: Date.now() + wait };
+    this.#sendStatus(this.#failedStatus(this.#failed));
+    this.#wakeIn(wait, () => {
+      this.#remake();
+      this.#after();
+    });
+  }
+
+  /** A call of the app needs the host that could not be made again: it is tried again now. */
+  #remakeNow(): void {
+    this.#remake();
+    this.#after();
+    if (this.#failed) throw this.#failed.error;
+  }
+
+  /** The status while there is no host: the last one it gave, with why it is gone. */
+  #failedStatus({ error, retryAt }: { error: ErrorData; retryAt: number }): SyncStatus {
+    const last = this.#lastStatus ? (JSON.parse(this.#lastStatus) as SyncStatus) : NO_STATUS;
+    return {
+      ...last,
+      state: this.#isWanted() ? "waiting" : "off",
+      error: { name: error.code, relayCode: null, retryAt },
+    };
   }
 
   /** After each step: the host's updates and status to the sessions, and the next timer. */
@@ -441,14 +585,16 @@ export class SyncDriver {
       return;
     }
     const status = this.#sync.status();
-    if (status !== undefined) {
-      const json = JSON.stringify(status);
-      if (json !== this.#lastStatus) {
-        this.#lastStatus = json;
-        this.#host.broadcast({ type: "syncStatus", ...(status as object) } as EngineEvent);
-      }
-    }
+    if (status !== undefined) this.#sendStatus(status as object);
     this.#schedule();
+  }
+
+  /** Sends `status` to the sessions, if it changed. */
+  #sendStatus(status: object): void {
+    const json = JSON.stringify(status);
+    if (json === this.#lastStatus) return;
+    this.#lastStatus = json;
+    this.#host.broadcast({ type: "syncStatus", ...status } as EngineEvent);
   }
 
   #clearTimer(): void {
@@ -460,13 +606,20 @@ export class SyncDriver {
     this.#clearTimer();
     const at = this.#sync.wakesAt();
     if (at === undefined || this.#stopped) return;
-    const wait = Math.min(Math.max(0, at - Date.now()), MAX_TIMER);
-    this.#timer = setTimeout(() => {
-      this.#timer = undefined;
+    this.#wakeIn(Math.min(Math.max(0, at - Date.now()), MAX_TIMER), () => {
       this.#safely((db, now) => {
         // A timer set to the longest wait only checks the host again.
         if (now >= at) this.#sync.tick(db, now);
       });
+    });
+  }
+
+  /** Sets the one timer: `wake` runs after `wait` milliseconds. */
+  #wakeIn(wait: number, wake: () => void): void {
+    this.#clearTimer();
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      wake();
     }, wait);
     // In Node, sync's timer does not keep the process running.
     (this.#timer as { unref?: () => void }).unref?.();
@@ -535,7 +688,7 @@ export class SyncDriver {
   #openSocket(): WebSocket {
     const url = this.#socketUrl();
     const open = this.#host.openSocket;
-    return open ? open(url, this.#appToken, MAX_MESSAGE_BYTES) : new WebSocket(url);
+    return open ? open(url, this.#appToken(), MAX_MESSAGE_BYTES) : new WebSocket(url);
   }
 
   #dropSocket(): void {

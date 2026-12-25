@@ -355,6 +355,7 @@ fn devices(port: u16) -> [Device; 2] {
             refused: Vec::new(),
             set_aside: BTreeMap::new(),
             copied: Vec::new(),
+            brought: std::collections::BTreeMap::new(),
         };
         device.handle(port, core);
         device.handle(port, Event::Start);

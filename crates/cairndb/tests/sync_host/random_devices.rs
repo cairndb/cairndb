@@ -9,6 +9,7 @@ use super::random_downloads::Random;
 use super::random_thieves::{Thieves, remove_thieves, take_back};
 use super::*;
 use cairndb::SnapshotLoad;
+use std::collections::BTreeSet;
 
 /// In milliseconds.
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -72,7 +73,7 @@ fn a_device_added_while_a_removal_waits_gets_its_key() {
 
 /// A, offline, is asked to remove C without its last batches (`anyway`), while B takes in a later
 /// write of C's and writes after it: A and B both set that write aside, and wait for nothing
-/// (6.6).
+/// (6.6). B, whose own write goes with it, tells the app.
 #[test]
 fn a_write_that_saw_a_removed_devices_cut_write_is_set_aside_everywhere() {
     let mut world = World::new(options());
@@ -96,6 +97,8 @@ fn a_write_that_saw_a_removed_devices_cut_write_is_set_aside_everywhere() {
         let status = world.devices[at].status().unwrap();
         assert_eq!(status.state, State::UpToDate, "{status:?}");
         assert_eq!(status.waiting_for.transactions, 0, "{status:?}");
+        let told = |notice: &Notice| matches!(notice, Notice::Quarantined { .. });
+        assert!(status.notices.iter().any(told), "{status:?}");
     }
     assert_same_records(&world, &[a, b]);
     // A restart keeps it so, for what comes after as well.
@@ -638,6 +641,35 @@ fn reset_and_pair(world: &mut World, by: usize, joined: &mut Vec<usize>, random:
     delete_covered(world);
 }
 
+/// For each record, the updates of the `current` devices that saw a write of a removed device above
+/// its cut-off, made before their device heard of the removal: they are set aside with that write
+/// (`spec/storage.md` section 5.7).
+fn built_on_left_out(
+    world: &mut World,
+    relay: &RelayList,
+    current: &[usize],
+) -> BTreeMap<&'static str, i64> {
+    // The earlier keys of a current device are removed too, but it moved what it wrote.
+    let mut own = BTreeSet::new();
+    for &at in current {
+        let ids = world.devices[at].db().sealed_own_ids().unwrap();
+        own.extend(ids.into_iter().map(|(id, _)| id));
+    }
+    let counts = world.devices[current[0]].db().version_vector().unwrap();
+    let is_left_out = |(id, &last): (&DeviceId, &u64)| {
+        relay.cutoffs.contains_key(id)
+            && !own.contains(id)
+            && last > counts.get(id).copied().unwrap_or(0)
+    };
+    let mut updates = BTreeMap::new();
+    for (at, key, saw) in &world.updates_saw {
+        if current.contains(at) && saw.iter().any(is_left_out) {
+            *updates.entry(*key).or_default() += 1;
+        }
+    }
+    updates
+}
+
 fn tells_of_batches_left_out(world: &World, at: usize) -> bool {
     let status = world.devices[at].status().unwrap();
     let mut notices = status.notices.iter();
@@ -838,10 +870,18 @@ fn random_devices(seed: u64, met: &mut Met) {
     // A reset may keep the keys a device replaced meanwhile. No device has them any more, so
     // they hold back every snapshot (`holdsBackSnapshots`) until the person removes them.
     left.retain(|&at| relay.is_current(&world, at));
-    // A device that waits for such a snapshot to join cannot remove them: another one does.
+    // A device that waits for such a snapshot, to join or since the relay deleted what it lacks,
+    // cannot remove them: another one does.
+    let has_all = |at: usize| {
+        let status = world.devices[at].status().unwrap();
+        let error = status.error.map(|error| error.name);
+        status.state != State::Joining && error != Some("snapshotRequired")
+    };
+    let joined_at = |at: usize| world.devices[at].status().unwrap().state != State::Joining;
     let sure = *left
         .iter()
-        .find(|&&at| world.devices[at].status().unwrap().state != State::Joining)
+        .find(|&&at| has_all(at))
+        .or_else(|| left.iter().find(|&&at| joined_at(at)))
         .expect("a device that has joined is left");
     let own: Vec<_> = (0..world.devices.len())
         .filter_map(|at| own_fingerprint(&world, at))
@@ -914,6 +954,7 @@ fn random_devices(seed: u64, met: &mut Met) {
     assert_same_records(&world, &current);
     check_snapshots(&mut world, &mut checked);
     met.end(&mut world, current[0]);
+    let on_left_out = built_on_left_out(&mut world, &relay, &current);
     // No update counts twice; one that a removal or a reset sets aside not at all. When devices
     // only left, each update counts, whoever started again or took new keys.
     for record in world.devices[current[0]].records().into_iter().flatten() {
@@ -935,11 +976,13 @@ fn random_devices(seed: u64, met: &mut Met) {
             .filter(|at| !current.contains(at))
             .filter_map(|at| world.updates_by.get(&(at, record.key.as_str())))
             .sum();
+        let on_left_out = on_left_out.get(record.key.as_str()).copied().unwrap_or(0);
         assert!(
             !thieves.devices.is_empty()
                 || (0..world.devices.len()).any(|at| tells_of_batches_left_out(&world, at))
-                || stock.units() >= (made - of_removed).into(),
-            "seed {seed}: {made} updates, {of_removed} of removed devices, {record:?}"
+                || stock.units() >= (made - of_removed - on_left_out).into(),
+            "seed {seed}: {made} updates, {of_removed} of removed devices, \
+             {on_left_out} on what was left out, {record:?}"
         );
     }
 }

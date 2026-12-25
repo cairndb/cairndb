@@ -684,6 +684,16 @@ pub fn upload_totals(db: &Database) -> Result<(u64, u64)> {
     db.content_upload_totals()
 }
 
+/// Whether a record shows any content that [`to_upload`] would give: what the other devices
+/// would miss if this one stopped now.
+///
+/// # Errors
+///
+/// `storage` if SQLite fails.
+pub fn shown_to_upload(db: &Database) -> Result<bool> {
+    Ok(super::content::has_store(db)? && db.content_shown_to_upload()?)
+}
+
 /// Whether a read found `attachment` does not fit the stream at its address, since the
 /// database opened.
 #[must_use]

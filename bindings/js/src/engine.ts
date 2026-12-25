@@ -13,6 +13,7 @@ import type {
   LogLevel,
   QueryOptions,
   Request,
+  SyncChoice,
   SyncWire,
   VersionData,
 } from "./protocol.ts";
@@ -113,7 +114,15 @@ export interface EngineConfig extends Omit<WasmOpenConfig, "schemas" | "notify">
   development: boolean;
   /** Sync, with the build's `Sync` class to run it (`makeSync`). */
   sync?:
-    | { wire: SyncWire; makeSync: () => WasmSync; openSocket?: OpenSocket | undefined }
+    | {
+        wire: SyncWire;
+        makeSync: () => WasmSync;
+        openSocket?: OpenSocket | undefined;
+        /** What the app chose while another tab held the database, as known when it opens. */
+        choice?: () => SyncChoice | undefined;
+        /** The app chose: for the next tab that holds the database. */
+        chosen?: (choice: SyncChoice) => void;
+      }
     | undefined;
 }
 
@@ -181,8 +190,6 @@ export class Engine {
   #queryOptions: QueryOptions = { requireIndex: false, development: false };
   /** Sync, once the database is open, if it was opened with `sync`. */
   #sync: SyncDriver | undefined;
-  /** Why sync could not resume when the database opened, given to each sync call. */
-  #syncError: unknown;
 
   /**
    * `open` opens the wasm database; `emit` delivers an event to a session; `deleteFiles` deletes
@@ -274,6 +281,11 @@ export class Engine {
     sync?.close();
   }
 
+  /** What the app chose in the tab that held the database before, if it arrives late. */
+  adoptSyncChoice(choice: SyncChoice): void {
+    this.#sync?.adopt(choice);
+  }
+
   /** Starts sync once the database opened, resuming a database that synced before. */
   #startSync(db: WasmDb): void {
     const config = this.#config.sync;
@@ -286,14 +298,11 @@ export class Engine {
       run: (step) => this.#runStep(step),
       broadcast: (event) => this.#broadcast(event),
       openSocket: config.openSocket,
+      choice: config.choice?.(),
+      chosen: (choice) => config.chosen?.(choice),
     });
     this.#sync = sync;
-    try {
-      sync.open();
-    } catch (error) {
-      // The database opens all the same; each sync call reports why sync could not resume.
-      this.#syncError = error;
-    }
+    sync.open();
   }
 
   /**
@@ -313,7 +322,6 @@ export class Engine {
 
   #syncRequest(call: Extract<Request, { op: "sync" }>): unknown {
     if (!this.#sync) throw noSync();
-    if (this.#syncError !== undefined) throw this.#syncError;
     return this.#sync.handle(call.call, call.args);
   }
 

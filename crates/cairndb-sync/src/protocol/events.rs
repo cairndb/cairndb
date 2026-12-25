@@ -91,8 +91,12 @@ pub enum Event<'a> {
         set_aside: BTreeMap<DeviceId, u64>,
         /// The earlier ids of this device that another copy of the database's files may use too
         /// (`spec/storage.md` section 4.5): what was never sent under them is not this device's
-        /// to move under a new id.
-        copied: Vec<DeviceId>,
+        /// to move under a new id. Each with how many transactions the core holds that no batch
+        /// it knows has: only the files hold them, until that copy sends them.
+        copied: Vec<(DeviceId, u64)>,
+        /// For each own id, the last write that others are known to hold though this device may
+        /// not have the batch that carried it.
+        brought: BTreeMap<DeviceId, u64>,
     },
     /// The caller made the content of the snapshot [`Action::MakeSnapshot`] asked for, encrypted
     /// it and uploaded it as a blob (`spec/sync.md` section 8.4): the machine signs the header
@@ -149,6 +153,31 @@ pub enum Event<'a> {
         /// Why.
         reason: NotLoaded,
     },
+    /// The answer to [`Action::LoadSnapshot`] with ids to compare: the content passed its checks,
+    /// and what it holds of them is compared. Give [`Event::CoreState`] before it.
+    SnapshotCompared {
+        /// The database.
+        sync_id: SyncId,
+        /// The snapshot's id.
+        snapshot_id: SnapshotId,
+        /// For each id compared, the last write of the content, and whether the core holds all its
+        /// transactions of that id.
+        compared: BTreeMap<DeviceId, (u64, bool)>,
+    },
+    /// The answer to [`Action::CompareOwn`].
+    OwnCompared {
+        /// The database.
+        sync_id: SyncId,
+        /// The device id.
+        device_id: DeviceId,
+        /// The batch's number.
+        number: u64,
+        /// Whether this device claimed that number and did not drop its batch.
+        made_here: bool,
+        /// Whether the core holds all its transactions as they are: this device made them before
+        /// the machine was copied.
+        holds_all: bool,
+    },
     /// The core writes under a device id this device's keys do not own: the database was
     /// copied or restored, or a cut-off set this device's own writes aside
     /// (`spec/sync.md` section 7.9). The machine asks for new keys, and seals and reports
@@ -156,6 +185,35 @@ pub enum Event<'a> {
     IdNotOwned {
         /// The database.
         sync_id: SyncId,
+    },
+    /// A cut-off of another device's id made the core set aside transactions that it had taken in,
+    /// which may be this device's own. The app is told
+    /// ([`Notice::Quarantined`](super::Notice::Quarantined)).
+    SetAside {
+        /// The database.
+        sync_id: SyncId,
+        /// How many.
+        transactions: usize,
+    },
+    /// The writes of an id left to another copy that no batch holds stay under it, though this
+    /// device removed its keys ([`DatabaseSync::left_to_decide`](super::DatabaseSync::left_to_decide)):
+    /// another copy may hold them under another id. The app is told
+    /// ([`Notice::BatchesLeftOut`](super::Notice::BatchesLeftOut)).
+    LeftStays {
+        /// The database.
+        sync_id: SyncId,
+        /// The id.
+        device_id: DeviceId,
+    },
+    /// Whether files that this device put, and a record shows, wait to be uploaded: a leave
+    /// waits for them (`spec/sync.md` section 7.7). The caller gives it before a leave is asked
+    /// for, and while one is pending before [`Event::Start`] and whenever it changes; until then
+    /// none waits.
+    Uploads {
+        /// The database.
+        sync_id: SyncId,
+        /// Whether any waits.
+        wait: bool,
     },
 }
 
@@ -170,7 +228,8 @@ pub enum NewKeysReason {
     Refused,
     /// The relay holds another holder's bytes under one of this device's batch numbers.
     BatchConflict,
-    /// This device's keys signed two different batches under one number.
+    /// This device's keys signed a batch that this device did not make: another copy of the
+    /// machine uses them.
     Equivocation,
     /// The relay refused for good the entry adding the keys given with
     /// [`Connection::replace_keys`](super::Connection::replace_keys): the database's keys are
@@ -224,6 +283,25 @@ pub enum Action {
         /// The database.
         sync_id: SyncId,
         /// The transactions, as canonical encodings.
+        transactions: Vec<Vec<u8>>,
+    },
+    /// The relay has this batch under an id of this device's keys, validly signed with them, and
+    /// the machine does not know it: give [`Event::OwnCompared`]. Another copy of the files uses
+    /// the same keys, or this device forgot the batch to start again from a snapshot.
+    CompareOwn {
+        /// The database.
+        sync_id: SyncId,
+        /// The device id.
+        device_id: DeviceId,
+        /// The batch's number.
+        number: u64,
+        /// Whether it is the first one of that id that the machine asks about.
+        is_first: bool,
+        /// Whether it comes right after the last batch known. If not, no other device takes it in:
+        /// compare nothing, and say that the core does not hold all of it.
+        follows: bool,
+        /// Its transactions. Those that the core holds as they are, up to the first that differs,
+        /// are sent: they MUST NOT move with new keys.
         transactions: Vec<Vec<u8>>,
     },
     /// Quarantine these transactions (`spec/storage.md` section 5.7). One of them may come
@@ -553,6 +631,10 @@ pub enum Action {
         /// says), keeping its own writes above the frontier as they are: it is not joining.
         /// What the machine was handed of them and has not sealed, it seals: do not hand it again.
         restart: bool,
+        /// If not empty: do not take the content in. Ids of this device's keys, under which the
+        /// snapshot holds more than this device made: check the content, compare what it holds of
+        /// them with the core (`compare_snapshot`), and give [`Event::SnapshotCompared`].
+        compare: BTreeSet<DeviceId>,
     },
     /// Delete the blob at `address` (`DELETE /v1/blobs/{syncId}/{address}`): the content of a
     /// snapshot this device made that will not be put, because the relay refused its header or

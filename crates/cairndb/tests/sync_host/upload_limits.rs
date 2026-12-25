@@ -25,16 +25,22 @@ fn one_device() -> (World, usize) {
 impl World {
     /// Changes one byte of the last part of every content device `at` holds, while its database is
     /// closed, and makes it forget that the relay holds them; then its host starts.
-    fn damage(&mut self, at: usize) {
+    pub(super) fn damage(&mut self, at: usize) {
+        self.change_file(
+            at,
+            "UPDATE cairn_content_parts AS p SET bytes = CAST(substr(bytes, 1, length(bytes) - 1)
+                 || CASE substr(bytes, -1) WHEN x'00' THEN x'01' ELSE x'00' END AS BLOB)
+             WHERE offset = (SELECT MAX(offset) FROM cairn_content_parts WHERE content = p.content);
+             UPDATE cairn_contents SET remote = 0;",
+        );
+    }
+
+    /// Runs `sql` on the database file of device `at` while it is closed; then its host starts.
+    pub(super) fn change_file(&mut self, at: usize, sql: &str) {
         self.reopen(at, |path| {
             let conn = rusqlite::Connection::open(path.join("db.cairn")).unwrap();
-            conn.execute_batch(
-                "UPDATE cairn_content_parts AS p SET bytes = CAST(substr(bytes, 1, length(bytes) - 1)
-                     || CASE substr(bytes, -1) WHEN x'00' THEN x'01' ELSE x'00' END AS BLOB)
-                 WHERE offset = (SELECT MAX(offset) FROM cairn_content_parts WHERE content = p.content);
-                 UPDATE cairn_contents SET remote = 0;",
-            )
-            .unwrap();
+            conn.execute_batch(&format!("PRAGMA ignore_check_constraints = 1; {sql}"))
+                .unwrap();
         });
         let now = self.now;
         host!(self, at, |h, db| h.start(db, now)).unwrap();
@@ -354,26 +360,17 @@ fn rows_without_address(world: &mut World, at: usize) -> i64 {
 fn content_the_storage_cannot_check_does_not_count_as_uploaded() {
     let (mut world, a) = one_device();
     world.stored(a, "k1", &content(11, 3_000));
-    let change = |world: &mut World, sql: &str| {
-        world.reopen(a, |path| {
-            let conn = rusqlite::Connection::open(path.join("db.cairn")).unwrap();
-            conn.execute_batch(&format!("PRAGMA ignore_check_constraints = 1; {sql}"))
-                .unwrap();
-        });
-        let now = world.now;
-        host!(world, a, |h, db| h.start(db, now)).unwrap();
-    };
     // SQLite gives a place no part can have, which is an error of the storage.
     world.storage_fails = true;
-    change(
-        &mut world,
+    world.change_file(
+        a,
         "UPDATE cairn_content_parts SET offset = -1; UPDATE cairn_contents SET remote = 0;",
     );
     world.pass(20);
     let uploads = |world: &World| world.devices[a].status().unwrap().pending_attachments;
     assert_eq!(uploads(&world).streams, 1);
     // The storage works again.
-    change(&mut world, "UPDATE cairn_content_parts SET offset = 0;");
+    world.change_file(a, "UPDATE cairn_content_parts SET offset = 0;");
     world.pass(20);
     assert_eq!(uploads(&world).streams, 0);
 }

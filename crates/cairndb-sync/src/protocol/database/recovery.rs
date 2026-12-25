@@ -276,11 +276,7 @@ impl DatabaseSync {
     /// ([`Notice::KeyNotRecovered`]). Joining, it could not remove the device that made the
     /// wrong grant, whose cut-off then settles what waits.
     pub(super) fn end_recovery_without_keys(&mut self) {
-        let waits: Vec<(DeviceId, u32)> = self
-            .waiting
-            .iter()
-            .filter_map(|batch| Some((batch.device_id, batch.key_of?)))
-            .collect();
+        let waits = self.epochs_not_opened();
         if waits.is_empty() || self.recovery.active || self.applying || !self.is_recovered() {
             return;
         }
@@ -290,6 +286,7 @@ impl DatabaseSync {
             // Nothing after a batch that waits can be taken in before it.
             self.fetched.get(id).copied().unwrap_or(0) >= counts
                 || waits.iter().any(|(waiting, _)| waiting == id)
+                || self.no_room.contains_key(id)
         };
         if !self
             .target
@@ -298,9 +295,24 @@ impl DatabaseSync {
         {
             return;
         }
+        self.go_on_without_what_waits();
+    }
+
+    /// The device ids with a batch that waits for a key, with its epoch.
+    fn epochs_not_opened(&self) -> Vec<(DeviceId, u32)> {
+        let waits = self.waiting.iter();
+        let waits = waits.filter_map(|batch| Some((batch.device_id, batch.key_of?)));
+        waits.collect()
+    }
+
+    /// Ends the join though batches are missing, and tells the app of the keys that a recovery
+    /// did not find.
+    pub(super) fn go_on_without_what_waits(&mut self) {
         self.end_joining();
-        for (_, epoch) in waits {
-            self.notice(Notice::KeyNotRecovered { epoch });
+        if self.is_recovered() {
+            for (_, epoch) in self.epochs_not_opened() {
+                self.notice(Notice::KeyNotRecovered { epoch });
+            }
         }
     }
 

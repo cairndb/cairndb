@@ -210,6 +210,20 @@ export interface SyncWire {
   plainOnDisk?: boolean | undefined;
 }
 
+/**
+ * What the app last chose by the calls of `db.sync` since the database was opened: it holds until
+ * no tab has the database open, in place of the options `start` and `appToken`. The token is a
+ * secret: it is kept in memory only, and never logged.
+ */
+export interface SyncChoice {
+  /** Counts the choices: of two, the one with the higher number is the later one. */
+  version: number;
+  /** Whether sync is on, once the app turned it on or off. */
+  start?: boolean;
+  /** The app's sign-in token, once the app gave one or took it back. */
+  appToken?: { token: string | undefined };
+}
+
 /** The result of one item of a bulk write: its key, or the error that left it out. */
 export type BulkItemData = { key: string } | { error: ErrorData };
 

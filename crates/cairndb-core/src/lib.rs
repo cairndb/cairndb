@@ -68,13 +68,13 @@ pub use merge::WriteId;
 pub use merge::conflicts::{Conflicts, DeleteConflict, Deletion, FieldConflict};
 pub use merge::custom::{CustomInput, RuleFailure, RuleFunction, Rules, Version};
 pub use merge::exchange::SetAsideReport;
-#[cfg(feature = "sync")]
-pub use merge::exchange::SetAsideWork;
 /// The raw change log's types: only with the calls that take and give them.
 #[cfg(feature = "raw-entries")]
 pub use merge::exchange::{
     ApplyReport, Entry, EntryCursor, EntryPage, SNAPSHOT_FORMAT, SnapshotLoad, SnapshotReport,
 };
+#[cfg(feature = "sync")]
+pub use merge::exchange::{LeftUnsent, SetAsideWork};
 pub use merge::history::{HistoryChange, HistoryEntry, HistoryKind};
 pub use merge::quarantine::QuarantineReport;
 pub use migrate::{

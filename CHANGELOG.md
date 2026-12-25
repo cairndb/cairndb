@@ -37,11 +37,13 @@ The first alpha: a database that lives on the device, for JavaScript and TypeScr
 - **A device that was removed cannot come back.** Pair it again as a new device. What only it held must be exported from it first ([Devices](site/docs/sync/devices.md#remove-a-device)).
 - **A thief with an unlocked device can remove the person's other devices, if they are first.** The recovery words then take the database back on a new device: recover, then reset ([Devices](site/docs/sync/devices.md#after-a-theft)). What the thief read stays read.
 - **Recovery brings back what was sent, and nothing else.** What a lost device had not sent to the relay is gone, and so is a database whose words are lost along with every device ([Devices](site/docs/sync/devices.md#recover-with-the-words)).
+- **Copies of a whole computer can count a change twice.** That happens when both copies are used and one sends the changes that both held in parts, more than 30 seconds apart. No notice names those changes ([Copied databases](site/docs/core/copied-databases.md#fix-a-copy-that-was-not-noticed)).
+- **A thief can fill the relay's space for the database**, and removing the thief does not always free it. Other devices then cannot send until the relay's operator gives the database more space, or you start over ([threat model](spec/threat-model.md#53-an-unlocked-device)).
 - Removing a device does not take back what it already read, and there is no forward secrecy: whoever gets a key of the database can read what was sealed under it before.
 - A file attached to a record can become unavailable when a removed device's changes come back into use after the relay deleted the file ([Security](site/docs/security/claims.md#what-a-removed-device-keeps)).
 - In an encrypted database, an attached file that the disk damaged is not repaired from the relay yet: reading it fails with `storage` ([Attachments](site/docs/attachments/sync.md)).
 - **One of the person's own devices, if someone else controls it, can stop the others from taking in changes**, by writing one record or set too large to store. Nothing already stored is lost ([threat model](spec/threat-model.md#59-content-from-current-devices)).
-- A database that syncs stays with the relay it started with.
+- A database that syncs stays with the relay it started with, unless you [start over](site/docs/sync/devices.md#start-over).
 - In Node, one process at a time opens a database file. In the app's own thread, opening a database blocks that thread, so `migrationProgress` events arrive once opening ends.
 - Reads inside a transaction are not supported.
 
@@ -73,7 +75,9 @@ The first alpha: a database that lives on the device, for JavaScript and TypeScr
 - Sync between the devices of one person through a relay. Changes are encrypted and signed on the device; the relay cannot read them, but sees metadata such as the number of devices, sizes and times.
 - Pairing a new device with a scanned or a typed code, removing a device, and resetting the device list with the recovery words.
 - Recovery: when every device is lost, the recovery words bring the database back on a new device (`db.sync.recover`). It is then a device like any other, and can remove the lost ones.
+- Starting over: when the recovery words are lost or known to someone else, or the relay is gone, `db.sync.startOver` makes a new synced database from this device's records. `previewStartOver` first says what it keeps and what it leaves out.
 - Sync status as data for your app.
+- A device put back from a backup, or a copied one, makes new keys and goes on. The app is told of changes that only one copy holds ([copied databases](site/docs/core/copied-databases.md)).
 - Changes, and the copies of the database that new devices download, are compressed before they are encrypted. The option `compressBeforeEncryption` turns it off ([when to do that](site/docs/sync/options.md#when-to-turn-compression-off)).
 
 **Attachments** (`cairndb/attachments`)

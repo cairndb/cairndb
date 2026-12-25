@@ -93,6 +93,7 @@ The status field `change` holds the removal, leave or reset that is not made yet
 | `unproven` | A reset would leave out changes that a removal cut off, since this device cannot fetch or check them. `change.missing` says from which device, and how many batches (groups of changes). After a theft the number can be far too high: a thief's device can name changes that never existed | Stay online, in case they come. This wait does not end by itself. `{ anyway: true }` goes on without them, and **they are lost for good** |
 | `loading` | This device has not loaded the database, and the devices it removes may be the only ones that can give it the records | Open the app on another device. This wait does not end by itself. `{ anyway: true }` ends it, but **if no other device holds the records, all of them are lost for good** |
 | `ownWrites` | This device still sends what it wrote: before it leaves, or before a removal or reset of its own earlier entry in the list | Stay online. A removal or reset goes on once nothing was sent for two minutes online. With `leave({ anyway: true })` it leaves once the number of unsent changes has not gone down for two minutes online. An app that writes as fast as it sends gets there too, so stop writing first. The other devices never get what was not sent |
+| `attachments` | [Files](../attachments.md) this device put are not on the relay yet: before it leaves. `pendingAttachments` in the status counts them, and `change.notUploaded` names those the relay refused or this device cannot read | Stay online. This wait does not end by itself for a file that is refused, or cannot be read, each time. `leave({ anyway: true })` leaves without the files, and **the other devices never get them** |
 | `otherDevice` | Another device has not said yet that it holds everything a leaving device holds | Open the app on another device. Or call `leave({ anyway: true })` |
 | `words` | A reset waits for the recovery words again, after a restart. A `syncIdentityNeeded` event says so too | Call `sendReset(recoveryWords)` |
 | `relay` | The relay's answer | Stay online |
@@ -112,7 +113,7 @@ The notice `batchesLeftOut` says that a removal or a reset left out changes whic
 There are two reasons for it:
 
 - **They did not arrive in time.** The device that made the removal or the reset did not have them, and went on without them.
-- **They were written before this device's files were copied or restored**, and the old entry in the list was removed before they were sent. This device cannot tell whether another copy sends them too. If it sent them again, a counter could count them twice.
+- **They were written before this device's files were copied or restored**, and the old entry in the list was removed before they were sent, by another device or while it was not clear that no other copy has them. This device cannot tell whether another copy sends them too. If it sent them again, a counter could count them twice.
 
 There can be several such notices for one device: add up their `batches`. In rare cases the app is told of the same groups again after a restart.
 
@@ -125,9 +126,30 @@ More can be missing than the notice counts:
 
 So compare whole records, not only the number.
 
+### Changes that only this copy holds
+
+The notice `onlyInThisCopy` says that this device holds changes that no other device has, and does not send them. It has two fields: `device`, the entry in the device list they were made under, and `changes`, how many there are.
+
+It appears after a database file was [copied or put back from a backup](../core/copied-databases.md) while it held changes that were not sent yet. Another copy of the file may still send the same changes. If this one sent them too, a counter would count them twice, so this copy leaves them to the other one. `state` can say `upToDate` meanwhile.
+
+- **The other copy still works:** open it and let it sync. The notice goes once its changes arrive.
+- **The other copy is gone:** remove the entry in the notice's `device` with [`removeDevices`](#remove-a-device), **on this device**. It then sends the changes itself, and the notice goes.
+
+Ask the person first. If the other copy still works, it is removed from the database, and what it has not sent is lost. Removing the entry on another device does not help: that device does not hold the changes.
+
+In rare cases this device cannot be sure that no other copy has the changes. Then it keeps them out, and the notice becomes [`batchesLeftOut`](#changes-that-were-left-out).
+
+`clearNotices()` does not remove this notice.
+
 ### Leave
 
-`leave()` first sends what this device wrote. Then it waits until another device says that it holds everything this one does, which takes about a minute while another device is online. The two minutes in the table add up over connections, so they also pass in an app that is opened for a minute at a time.
+`leave()` first sends what this device wrote, and uploads the [files](../attachments.md) it put. Then it waits until another device says that it holds everything this one does, which takes about a minute while another device is online. The two minutes in the table add up over connections, so they also pass in an app that is opened for a minute at a time.
+
+The relay can refuse a file, for example because it is too large or the database has no room left there. `change.notUploaded` then names it while the leave waits: a list of `{ attachments, reason }`, where each attachment has its `collection`, `key` and `id`, and `reason` is an error name such as `tooLarge` or `quotaExceeded`. It also names a file this device cannot send: with the reason `tampered` the file is damaged, and with `storage` it could not be read several times in a row. Show the person which files they are, and let them choose:
+
+- save the files elsewhere, then call `leave({ anyway: true })`
+- remove the files from their records; the leave then goes on by itself
+- stay, with `cancelChange()`
 
 The last device of a database has no other to wait for, so it leaves only with `leave({ anyway: true })`. After that no device can sync the database. If another device exists but has not loaded everything yet, `anyway` can lose for it what only this device held.
 

@@ -449,7 +449,12 @@
                       "minItems": 1,
                       "items": { "type": "integer", "minimum": 0 }
                     },
-                    "ownRemovals": { "type": "array", "items": { "$ref": "#/$defs/hash" }, "minItems": 1 }
+                    "ownRemovals": { "type": "array", "items": { "$ref": "#/$defs/hash" }, "minItems": 1 },
+                    "leftIds": {
+                      "type": "object",
+                      "minProperties": 1,
+                      "additionalProperties": { "type": "integer", "minimum": 0 }
+                    }
                   },
                   "additionalProperties": false
                 },

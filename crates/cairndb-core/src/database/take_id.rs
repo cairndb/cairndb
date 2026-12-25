@@ -70,7 +70,8 @@ impl Database {
     /// file can put the records back, now or when the database next opens. An id with nothing
     /// above its write number in `from` moves nothing and is left out. An id whose record
     /// another copy moved first stays: that copy sends or moves its transactions, and what
-    /// new writes saw of it is capped. `None` when `id` is already the device's and nothing
+    /// new writes saw of it is capped. Nor does the record move of an id left to another copy,
+    /// whose transactions the caller judged ([`Database::judge_left`]). `None` when `id` is already the device's and nothing
     /// moves.
     pub(super) fn prepare_take(
         &mut self,
@@ -136,6 +137,9 @@ impl Database {
         }
         let mut versions = Vec::new();
         for (&dev, &(old, _)) in &sources {
+            if self.is_left(dev)? {
+                continue;
+            }
             let version = self.version_of(dev)?;
             // Records hold numbers up to i64::MAX on every platform.
             if version > i64::MAX.unsigned_abs() - JUMP - OFFSETS {
@@ -176,6 +180,19 @@ impl Database {
             });
         }
         Ok(Some(TakePlan { id, sources, moved }))
+    }
+
+    /// Whether the id of the device row `dev` is left to another copy of the files.
+    fn is_left(&self, dev: i64) -> Result<bool> {
+        let left = "SELECT capped FROM cairn_devices WHERE dev = ?1";
+        Ok(self.conn.query_row(left, [dev], |r| r.get(0))?)
+    }
+
+    /// Whether another copy that shares this file's record of write numbers moved the
+    /// transactions of `id`, whose device row is `dev`, to an id of its own.
+    pub(crate) fn is_taken_elsewhere(&self, id: &DeviceId, dev: i64) -> Result<bool> {
+        let there = self.platform.load_write_number(id)?.unwrap_or(0);
+        Ok(there >= self.version_of(dev)?.saturating_add(JUMP))
     }
 
     /// Moves each record of `versions` (`dev`, id, value, target) to its target, into `moved`;
@@ -236,6 +253,13 @@ impl Database {
         for (id, last) in self.own_not_set_aside(&plan.sources)? {
             let at = stays.entry(id).or_insert(last);
             *at = (*at).min(last);
+        }
+        // The next take of what stays under an id moves its record from here.
+        for (old, _, target) in &plan.moved {
+            self.conn.execute(
+                "UPDATE cairn_devices SET moved = ?1 WHERE id = ?2",
+                params![write_number_to_i64(*target)?, old.to_vec()],
+            )?;
         }
         let (held, moved) = self.move_unsent(id, dev, &plan.sources, &stays)?;
         self.move_set_aside(&plan.sources, &stays, moved)?;
@@ -462,8 +486,9 @@ impl Database {
                 params![digest.to_vec(), row.txn],
             )?;
         }
-        // Conflicts, delete conflicts and counter totals name writes by device: computed again.
-        derived::recompute(self, records)?;
+        // Conflicts, delete conflicts and counter totals name writes by device: computed again. So
+        // are the translations: a moved write can have seen more than when it was translated.
+        derived::recompute_with(self, records, crate::migrate::Reuse::None)?;
         if !in_order {
             // A reader of the log by local number has given the old ones: it starts again.
             count_log_move(&self.conn)?;

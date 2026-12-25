@@ -2,7 +2,7 @@
 //! store or record is written to the database file before the next action, so before any
 //! message that depends on it is sent.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 
 use cairndb_core::{
@@ -165,6 +165,8 @@ pub(super) enum Pending {
         content: ContentForm,
         keys: Vec<ContentKey>,
         load: SnapshotLoad,
+        /// The ids to compare it for, in place of loading it.
+        compare: BTreeSet<DeviceId>,
     },
     /// A blob deleted: nothing follows.
     Drop,
@@ -249,21 +251,38 @@ impl SyncHost {
                 sync_id,
                 transactions,
             } => events.extend(self.apply(db, sync_id, transactions)?),
+            Action::CompareOwn {
+                sync_id,
+                device_id,
+                number,
+                is_first,
+                follows,
+                transactions,
+            } => {
+                let made_here = db.made_batch(&device_id, number)?;
+                if !made_here && is_first {
+                    log_a_copy(db);
+                }
+                let entries: Vec<Entry> = transactions.into_iter().map(Entry::from_bytes).collect();
+                let holds_all = !made_here && follows && db.compare_batch(&device_id, &entries)?;
+                events.push(Event::OwnCompared {
+                    sync_id,
+                    device_id,
+                    number,
+                    made_here,
+                    holds_all,
+                });
+            }
             Action::Quarantine { transactions, .. } => {
                 let entries: Vec<Entry> = transactions.into_iter().map(Entry::from_bytes).collect();
                 db.quarantine_received(&entries)?;
                 events.push(self.core_state(db)?);
             }
             Action::Cutoff {
+                sync_id,
                 device_id,
                 last_write,
-                ..
-            } => {
-                // A cut-off on this device's own id moves the core to a new id; new keys follow
-                // after this call's actions (`SyncHost::after`).
-                db.cutoff(device_id, last_write)?;
-                events.push(self.core_state(db)?);
-            }
+            } => events.extend(self.cut_off(db, sync_id, device_id, last_write)?),
             Action::Snapshots { headers, .. } => keep_headers(db, headers)?,
             Action::MakeSnapshot {
                 sync_id,
@@ -280,6 +299,7 @@ impl SyncHost {
                 keys,
                 ids,
                 restart,
+                compare,
             } => {
                 let mut load = SnapshotLoad::default();
                 load.ids = Some(ids);
@@ -291,6 +311,7 @@ impl SyncHost {
                     content,
                     keys,
                     load,
+                    compare,
                 };
                 if !self.request_blob(sync_id, address, Blob::Get { size }, pending) {
                     events.push(not_loaded(sync_id, snapshot_id, NotLoaded::Unreached));
@@ -308,6 +329,13 @@ impl SyncHost {
             Action::Pairing { pairing, update } => {
                 self.joined(db, pairing, &update, now)?;
                 self.updates.push(HostUpdate::Pairing { pairing, update });
+            }
+            Action::StoreBatch { device_id, .. } => {
+                self.keep(db, action)?;
+                // It may hold what only this file had.
+                if db.left_device_ids()?.contains(&device_id) {
+                    events.push(self.core_state(db)?);
+                }
             }
             other => self.keep(db, other)?,
         }
@@ -685,6 +713,7 @@ impl SyncHost {
                 content,
                 keys,
                 load,
+                compare,
             } => match answer {
                 BlobAnswer::Bytes(bytes) => self.load_snapshot(
                     db,
@@ -696,11 +725,16 @@ impl SyncHost {
                     content,
                     &keys,
                     load,
+                    &compare,
                 )?,
                 BlobAnswer::BrokenOff => not_loaded(sync_id, snapshot_id, NotLoaded::BrokenOff),
                 _ => not_loaded(sync_id, snapshot_id, NotLoaded::Unreached),
             },
         };
+        if matches!(event, Event::SnapshotCompared { .. }) {
+            // What others hold, before the machine judges by it.
+            self.give_core_state(db, now)?;
+        }
         self.handle(db, event, now)
     }
 
@@ -722,6 +756,7 @@ impl SyncHost {
         form: ContentForm,
         keys: &[ContentKey],
         mut load: SnapshotLoad,
+        compare: &BTreeSet<DeviceId>,
     ) -> Result<Event<'static>> {
         let not_loaded = |reason| not_loaded(sync_id, snapshot_id, reason);
         if bytes.len() as u64 != size || <[u8; 32]>::from(Sha256::digest(&bytes)) != address {
@@ -739,6 +774,23 @@ impl SyncHost {
         let Ok(mut content) = ContentReader::new(form, &stream) else {
             return Ok(not_loaded(NotLoaded::Refused));
         };
+        if !compare.is_empty() {
+            return match db.compare_snapshot(&mut content, &load, compare) {
+                Ok(compared) => {
+                    db.log_sync_warning(
+                        "copied",
+                        "a snapshot holds changes that another copy of the database made with \
+                         this device's keys: this one takes new keys",
+                    );
+                    Ok(Event::SnapshotCompared {
+                        sync_id,
+                        snapshot_id,
+                        compared,
+                    })
+                }
+                Err(e) => Ok(not_loaded(why_refused(content.is_damaged(), &e))),
+            };
+        }
         load.restart |= !db.version_vector()?.is_empty() || db.quarantine_counts()?.0 > 0;
         let mut state = self.state.clone();
         state.started_broken = false;
@@ -758,13 +810,7 @@ impl SyncHost {
                     version_vector: db.version_vector()?,
                 })
             }
-            // The core cannot tell a stream that does not decompress from storage that fails.
-            Err(_) if content.is_damaged() => Ok(not_loaded(NotLoaded::Refused)),
-            // The device's own storage failing may pass; any other refusal is the content's.
-            Err(e) if matches!(e.kind(), ErrorKind::Storage | ErrorKind::StorageFull) => {
-                Ok(not_loaded(NotLoaded::Storage))
-            }
-            Err(_) => Ok(not_loaded(NotLoaded::Refused)),
+            Err(e) => Ok(not_loaded(why_refused(content.is_damaged(), &e))),
         }
     }
 
@@ -804,6 +850,29 @@ impl SyncHost {
         keys::forget(self.store.as_ref(), &refused)
     }
 
+    /// Gives the core a cut-off. One on this device's own id moves the core to a new id; new keys
+    /// follow after this call's actions (`SyncHost::after`).
+    fn cut_off(
+        &self,
+        db: &mut Database,
+        sync_id: SyncId,
+        device_id: DeviceId,
+        last_write: Option<u64>,
+    ) -> Result<Vec<Event<'static>>> {
+        let is_own = db.own_device_ids()?.contains(&device_id);
+        let transactions = db.cutoff(device_id, last_write)?.quarantined;
+        let mut events = Vec::new();
+        // What was cut off under an own id moves under the new keys, or is told of then.
+        if transactions > 0 && !is_own {
+            events.push(Event::SetAside {
+                sync_id,
+                transactions,
+            });
+        }
+        events.push(self.core_state(db)?);
+        Ok(events)
+    }
+
     /// The machine's [`Event::CoreState`] from what the core holds now.
     pub(super) fn core_state(&self, db: &Database) -> Result<Event<'static>> {
         let sync_id = self.sync_id.ok_or_else(|| storage("no database syncs"))?;
@@ -815,7 +884,8 @@ impl SyncHost {
             quarantined,
             refused,
             set_aside: db.set_aside_from()?,
-            copied: db.left_device_ids()?,
+            copied: db.left_unsent()?,
+            brought: db.brought_writes()?,
         })
     }
 }
@@ -905,4 +975,24 @@ impl Write for Wiping {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Why the core refused a snapshot's content. It cannot tell a stream that does not decompress
+/// (`is_damaged`) from storage that fails, and the device's own storage failing may pass; any other
+/// refusal is the content's.
+fn why_refused(is_damaged: bool, error: &cairndb_core::Error) -> NotLoaded {
+    let is_storage = matches!(error.kind(), ErrorKind::Storage | ErrorKind::StorageFull);
+    if is_storage && !is_damaged {
+        NotLoaded::Storage
+    } else {
+        NotLoaded::Refused
+    }
+}
+
+/// Logs that another copy of the whole machine uses this device's keys.
+fn log_a_copy(db: &Database) {
+    db.log_sync_warning(
+        "copied",
+        "another copy of the database sent changes with this device's keys: this one takes new keys",
+    );
 }
