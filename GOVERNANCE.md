@@ -2,7 +2,7 @@
 
 ## Roles
 
-- **Maintainers** decide what is merged and released, accept or reject ADRs, and set the roadmap. The maintainers will be listed in `.github/CODEOWNERS` once the project's GitHub organisation exists.
+- **Maintainers** decide what is merged and released, accept or reject ADRs, and set the roadmap. The maintainers are the owners of the project's [GitHub organisation](https://github.com/cairndb).
 - **Contributors** are everyone who opens an issue, discussion or pull request.
 
 ## How decisions are made

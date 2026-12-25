@@ -22,6 +22,6 @@ Each format carries its own version number, so a newer CairnDB never silently br
 
 | Release | Storage format ([storage.md 4.6](storage.md#46-storage-format-upgrades)) | Export format ([data-model.md 12](data-model.md#12-export-and-import)) | Key file ([encryption.md 5.1](encryption.md#51-the-key-file)) | Sync protocol ([sync.md 4.1](sync.md#41-endpoints)) | Suites ([encryption.md 2.2](encryption.md#22-suite-1)) |
 |---|---|---|---|---|---|
-| 0.1.0-alpha.1 (not yet released) | writes 2; reads 1 (upgraded to 2) and 2 | writes and reads 1 | writes and reads 1 | 1 | 1 |
+| 0.1.0-alpha.1 | writes 2; reads 1 (upgraded to 2) and 2 | writes and reads 1 | writes and reads 1 | 1 | 1 |
 
 A release that adds or changes a format adds a row.

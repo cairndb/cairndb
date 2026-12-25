@@ -18,7 +18,7 @@ Your app reads and writes on the device, so it is fast and works with no network
 
 :::info CairnDB is in alpha
 
-The first alpha, `0.1.0-alpha.1`, is not yet published on npm. The encryption has **not been reviewed by an outside security expert**. Expect breaking changes, also in how data is stored, and do not keep the only copy of important data in it. See [Releases](../releases.md) and [Security](../security.md).
+The first alpha, `0.1.0-alpha.1`, is on npm. The encryption has **not been reviewed by an outside security expert**. Expect breaking changes, also in how data is stored, and do not keep the only copy of important data in it. See [Releases](../releases.md) and [Security](../security.md).
 
 :::
 

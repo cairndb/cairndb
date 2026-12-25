@@ -4,7 +4,7 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
-## [0.1.0-alpha.1] - not yet released
+## [0.1.0-alpha.1] - 2026-12-25
 
 The first alpha: a database that lives on the device, for JavaScript and TypeScript in browsers and Node (npm `cairndb`), with React hooks (npm `@cairndb/react`), and end-to-end encrypted sync between the devices of one person through a relay you run. The [documentation](site/docs/getting-started/overview.md) describes each part.
 

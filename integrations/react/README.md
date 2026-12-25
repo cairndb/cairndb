@@ -2,7 +2,7 @@
 
 React hooks for CairnDB: live queries that re-render a component when, and only when, their result changes.
 
-- **State:** alpha (`0.1.0-alpha.1`), **not published on npm yet**. Once it is, install it with `npm install @cairndb/react@alpha cairndb@alpha`; until then, build it from this repository (see "Build and test" below), run `npm pack` in its folder, and install the `.tgz` file in your app with `npm install <path to the .tgz>`.
+- **State:** alpha (`0.1.0-alpha.1`), on npm under the `alpha` tag. Install it with `npm install @cairndb/react@alpha cairndb@alpha`.
 - **Needs:** React 19 and the [`cairndb`](https://github.com/cairndb/cairndb/tree/main/bindings/js) package (both peer dependencies).
 - **Runs in:** the browsers `cairndb` runs in. On the server there is no database: the hooks give `loading` (see "Server rendering" below).
 

@@ -12,10 +12,10 @@ These are done once. The first release waits for all of them.
 
 - [ ] The maintainers have decided to publish, and to make the repository public.
 - [ ] npm: the project's account can publish `cairndb` and owns the organisation `cairndb`, with two-factor authentication on. `npm view cairndb` shows no package of someone else.
-- [ ] The address for code of conduct reports is in `SUPPORT.md`, and `CODE_OF_CONDUCT.md` no longer says it is to be set.
+- [ ] `SUPPORT.md` says how to report a breach of the code of conduct, and `CODE_OF_CONDUCT.md` points to it.
 - [ ] The history, not only the current files, has been searched for secrets, personal details and names that must not be public (`git log --all -p`, and `git log --all --format='%an %ae %cn %ce'`). Branches and tags that should not be public are gone from GitHub.
 - [ ] The repository is public. The packages' READMEs link to it.
-- [ ] On GitHub: private vulnerability reporting is on (`SECURITY.md` relies on it), Discussions are on (`SUPPORT.md` relies on them), and `main` is protected.
+- [ ] On GitHub: private vulnerability reporting is on (`SECURITY.md` and `SUPPORT.md` rely on it), Discussions are on (`SUPPORT.md` relies on them), and `main` is protected.
 
 The documentation site is not needed for the first release: the READMEs link to the pages in the repository. There is no workflow that puts it online yet.
 

@@ -9,12 +9,6 @@ In a few minutes you will open a database, store records, query them, and keep a
 
 ## 1. Install
 
-:::note Not published yet
-
-The alpha is not on npm yet: the install commands on these pages work once it is published. Until then, build the packages from the [repository](https://github.com/cairndb/cairndb#install) and install the files you built.
-
-:::
-
 <tabs>
 <tab label="npm">
 

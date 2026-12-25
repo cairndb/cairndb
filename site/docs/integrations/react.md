@@ -11,7 +11,7 @@ description: React hooks for live queries, with components that render again onl
 npm install @cairndb/react@alpha cairndb@alpha
 ```
 
-It needs React 19. The packages are not on npm yet: see the [quickstart](../getting-started/quickstart.md#1-install).
+It needs React 19.
 
 ## Set up the hooks
 

@@ -9,7 +9,7 @@
   <img alt="licence: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue?style=flat-square" />
 </p>
 
-> **CairnDB is in alpha.** The first alpha, `0.1.0-alpha.1`, is the local database for JavaScript and TypeScript, with React hooks, encryption at rest, attachments (files kept with records), and end-to-end encrypted sync between the devices of one person through a relay you run. It is **not published on npm yet**: until it is, build the packages from this repository ([scripts/README.md](scripts/README.md)). A test runs the [quickstart](#quickstart) as written. The encryption has **not been reviewed** by an outside security expert. Do not keep the only copy of data you cannot lose in an alpha. Sharing, direct sync and the other platforms below are **planned**. Expect breaking changes between alphas. Follow the [roadmap](ROADMAP.md) and the [decisions](decisions/).
+> **CairnDB is in alpha.** The first alpha, `0.1.0-alpha.1`, is the local database for JavaScript and TypeScript, with React hooks, encryption at rest, attachments (files kept with records), and end-to-end encrypted sync between the devices of one person through a relay you run. It is on npm under the `alpha` tag. A test runs the [quickstart](#quickstart) as written. The encryption has **not been reviewed** by an outside security expert. Do not keep the only copy of data you cannot lose in an alpha. Sharing, direct sync and the other platforms below are **planned**. Expect breaking changes between alphas. Follow the [roadmap](ROADMAP.md) and the [decisions](decisions/).
 
 <br />
 
@@ -69,8 +69,6 @@ One Rust core, the same concepts on every platform.
 The first alpha is the local database for JavaScript and TypeScript, in browsers and Node 22.18 or later, with encryption at rest, attachments and sync. Sharing comes in a later phase.
 
 #### Install
-
-The alpha is not on npm yet: the install commands in this section work once it is published. Until then, build the packages from this repository, run `npm pack` in `bindings/js` (and `integrations/react`), and install the `.tgz` files in your app with `npm install <path to the .tgz>`.
 
 ```sh
 npm install cairndb@alpha
