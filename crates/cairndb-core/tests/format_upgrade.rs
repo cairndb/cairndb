@@ -1,7 +1,7 @@
 //! Storage format upgrades (`spec/storage.md` section 4.6): a database written by the format-1
 //! core opens, is upgraded to the current format, and holds the same records.
 //!
-//! `fixtures/format-1.sqlite` was written by the core at commit `4fcb520` (format 1): device A
+//! `fixtures/format-1.sqlite` was written by the core at commit `a47ebdc` (format 1): device A
 //! (the file) inserted `tea`, `mug` and `gone`, deleted `gone`, and exchanged writes with an
 //! in-memory device B, so that `price` of `tea` has a conflict (4.0 against 4.5), B subtracted
 //! 0.50 from `tea`'s `stock` and added `kitchen` to `mug`'s `tags`. A second session moved the
