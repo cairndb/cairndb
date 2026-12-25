@@ -17,7 +17,7 @@ These are done once. The first release waits for all of them.
 - [ ] The repository is public. The packages' READMEs link to it.
 - [ ] On GitHub: private vulnerability reporting is on (`SECURITY.md` and `SUPPORT.md` rely on it), Discussions are on (`SUPPORT.md` relies on them), and `main` is protected.
 
-The documentation site is not needed for the first release: the READMEs link to the pages in the repository. There is no workflow that puts it online yet.
+The documentation site is not part of a release: the workflow [`site.yml`](.github/workflows/site.yml) puts it online after each push to `main`.
 
 ## 1. Choose the commit
 

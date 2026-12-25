@@ -1,6 +1,6 @@
 # site
 
-The documentation site, built with [Docusaurus](https://docusaurus.io/). It is not deployed yet.
+The documentation site, built with [Docusaurus](https://docusaurus.io/). The workflow [`site.yml`](../.github/workflows/site.yml) puts it online at <https://cairndb.github.io/cairndb/> after each push to `main`.
 
 ```sh
 pnpm --filter cairndb-site run build         # writes build/; a broken link or anchor fails it

@@ -11,6 +11,6 @@ Each phase ends with something that works. Dates are added when a phase starts.
 | 4. Collaboration | Shared spaces with their own keys; invites returned as data for the app to deliver; three roles (admin, writer, reader); removing a member; presence messages; collaborative text | — |
 | 5. Mobile and release | Swift and Kotlin packages, React Native and Capacitor, full-text search, a data viewer, more examples, publishing | — |
 
-**The first alpha, `0.1.0-alpha.1`, is published on npm.** It holds phase 1 and the first part of phase 2, for JavaScript and TypeScript; the [changelog](CHANGELOG.md) lists what is in it and its limits. The documentation site is not yet online. The encryption has not been reviewed by an outside security expert, and no review is planned for now ([Security](site/docs/security.md)).
+**The first alpha, `0.1.0-alpha.1`, is published on npm.** It holds phase 1 and the first part of phase 2, for JavaScript and TypeScript; the [changelog](CHANGELOG.md) lists what is in it and its limits. The [documentation site](https://cairndb.github.io/cairndb/) is online. The encryption has not been reviewed by an outside security expert, and no review is planned for now ([Security](site/docs/security.md)).
 
 1.0 follows once the API and wire format are stable.
