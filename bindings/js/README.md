@@ -20,7 +20,7 @@ The package has three add-ons and a tool for tests. An app downloads only what i
 | `cairndb/attachments` | [Attachments](https://github.com/cairndb/cairndb/blob/main/site/docs/attachments.md): files kept with records |
 | `cairndb/testing` | [Test databases](https://github.com/cairndb/cairndb/blob/main/site/docs/core/testing.md) that merge in one process, with a clock the test sets |
 
-The add-ons share one larger wasm build, about 600 KB more (gzipped). The encryption has **not been reviewed by an outside security expert**: see [Security](https://github.com/cairndb/cairndb/blob/main/site/docs/security.md).
+The add-ons share one larger wasm build, about 700 KB more (gzipped). The encryption has **not been reviewed by an outside security expert**: see [Security](https://github.com/cairndb/cairndb/blob/main/site/docs/security.md).
 
 Good to know:
 

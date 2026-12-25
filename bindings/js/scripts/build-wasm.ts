@@ -11,10 +11,10 @@
  * version the workspace pins (`cargo install wasm-bindgen-cli --version 0.2.129 --locked`).
  *
  * Apps download the files compressed, so that is the size that counts (`check-size.ts` keeps it
- * within limits). The Rust profile `wasm` optimises for size, and `.cargo/config.toml` leaves out
- * the parts of SQLite that nothing uses. Binaryen's `wasm-opt` is not run: measured on 2026-12-10
- * and again on 2026-12-22 (`-Oz`, version 132), the files got 8 to 10 % smaller raw but 5 to 9 %
- * larger compressed.
+ * within limits). The Rust profile `wasm` optimises for size (the cryptography for speed), and
+ * `.cargo/config.toml` leaves out the parts of SQLite that nothing uses. Binaryen's `wasm-opt` is
+ * not run: measured on 2026-12-10 and again on 2026-12-22 (`-Oz`, version 132), the files got 8 to
+ * 10 % smaller raw but 5 to 9 % larger compressed.
  *
  * Run: node scripts/build-wasm.ts
  */

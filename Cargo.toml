@@ -105,10 +105,45 @@ opt-level = 3
 [profile.test.package.cairndb-core]
 opt-level = 2
 
-# The wasm file of the npm package: optimised for size, which costs no measurable speed there.
+# The wasm file of the npm package: optimised for size, but for the cryptography below.
 [profile.wasm]
 inherits = "release"
 opt-level = "z"
 lto = true
 strip = true
 panic = "abort"
+
+# The cryptography is optimised for speed: 40 MB of attachments are stored and read about twice as
+# fast in Node (measured on 2026-12-25), for 21 KB more to download (gzipped).
+[profile.wasm.package.cairndb-crypto]
+opt-level = 3
+
+[profile.wasm.package.chacha20]
+opt-level = 3
+
+[profile.wasm.package.chacha20poly1305]
+opt-level = 3
+
+[profile.wasm.package.poly1305]
+opt-level = 3
+
+[profile.wasm.package.cipher]
+opt-level = 3
+
+[profile.wasm.package.universal-hash]
+opt-level = 3
+
+[profile.wasm.package.hybrid-array]
+opt-level = 3
+
+[profile.wasm.package.inout]
+opt-level = 3
+
+[profile.wasm.package.sha2]
+opt-level = 3
+
+[profile.wasm.package."digest@0.11.3"]
+opt-level = 3
+
+[profile.wasm.package."block-buffer@0.12.2"]
+opt-level = 3

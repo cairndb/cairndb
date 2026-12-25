@@ -84,7 +84,7 @@ These calls, and `changeEncryptionKey`, make a new copy of the database and then
 - Giving `encryption` to a database that exists unencrypted, or opening an encrypted one without `encryption` or without its key file, fails with [`invalidValue`](generated/errors.md#invalid-value). So does an `encryption` object you wrote yourself instead of taking it from `encryption()`.
 - A database in memory has no file to protect: `encryption` with `storage: "memory"` fails with `invalidValue`. A browser without the private file system (OPFS) can keep databases in memory only, so it cannot open an encrypted one.
 - In browsers, each tab gives its own `encryption`, even while another tab holds the database: see [Unlock in several tabs](encryption-at-rest/unlock.md#in-several-tabs).
-- Encryption is a separate part of the package. An app that imports it downloads about 600 KB more (gzipped); [sync](sync.md) and [attachments](attachments.md) use the same part.
+- Encryption is a separate part of the package. An app that imports it downloads about 700 KB more (gzipped); [sync](sync.md) and [attachments](attachments.md) use the same part.
 - In native Rust programs, encryption at rest works too; unlocking with the system's key store or the recovery words is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
 
 ## Learn more
