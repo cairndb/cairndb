@@ -3,8 +3,11 @@ import { InvalidValueError } from "./errors.ts";
 import type { Request } from "./protocol.ts";
 import type { AdmissionTokenSource } from "./sync-data.ts";
 
-/** How long a call of the app's function counts as under way, in milliseconds. */
-const PATIENCE = 60_000;
+/**
+ * How long a call of the app's function counts as under way, in milliseconds: less than the 30
+ * seconds after which sync gives up on it, so that a call that hangs never holds up the next.
+ */
+const PATIENCE = 25_000;
 
 export class AdmissionAnswers {
   readonly #source: AdmissionTokenSource;

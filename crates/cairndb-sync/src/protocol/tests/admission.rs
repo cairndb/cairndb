@@ -162,6 +162,8 @@ fn a_relay_cannot_make_the_app_be_asked_without_pause() {
         while !actions.contains(&ASKS) {
             // The next wake is a retry, or the keepalive, which the relay answers.
             f.now = f.connection.wakes_at().unwrap();
+            let error = f.connection.status(&SYNC_ID).unwrap().error.unwrap();
+            assert!(error.retry_at >= Some(f.now), "the status says when");
             actions = f.handle(Event::Timer);
             for message in sent(&actions) {
                 assert_eq!(message.body, Body::Ping);
@@ -183,4 +185,36 @@ fn the_value_the_app_gives_replaces_a_fixed_one_and_is_not_shown() {
     assert!(format!("{event:?}").contains("AdmissionValue(..)"));
     let (value, _) = created_with(&f.handle(event));
     assert_eq!(value.as_deref(), Some(&b"secret"[..]));
+}
+
+/// Nor does one that closes each connection once the app was asked; the app's own start asks at
+/// once.
+#[test]
+fn closing_connections_does_not_make_the_app_be_asked_more_often() {
+    let mut f = Fixture::with(SyncOptions {
+        ask_admission: true,
+        retry_later: 600_000,
+        ..SyncOptions::default()
+    });
+    let mut asked = Vec::new();
+    let mut actions = f.handle(Event::Start);
+    while asked.len() < 14 {
+        if actions.contains(&Action::Connect) {
+            actions = f.handle(Event::Connected);
+            let nonce = [5; 32];
+            f.receive(0, Body::Challenge { version: 1, nonce });
+        }
+        if actions.contains(&ASKS) {
+            asked.push(f.now);
+        }
+        f.handle(Event::Closed);
+        f.now = f.connection.wakes_at().unwrap();
+        actions = f.handle(Event::Timer);
+    }
+    let waits: Vec<u64> = asked.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(waits[10..].iter().all(|wait| *wait >= 600_000), "{waits:?}");
+
+    f.handle(Event::Stop);
+    f.handle(Event::Start);
+    assert!(f.handle(Event::Connected).contains(&ASKS));
 }
