@@ -18,7 +18,8 @@ const ADMISSION_UNAVAILABLE: &str = "admissionUnavailable";
 const FIRST_ASK_WAIT: u64 = 1_000;
 
 /// An admission value an app gave when asked (`spec/sync.md` section 10.3). It admits whoever
-/// holds it, so its bytes are wiped from memory when it is dropped, and never shown by `Debug`.
+/// holds it, so these bytes are wiped from memory when it is dropped, and never shown by `Debug`.
+/// The message that carries it to the relay is a copy, which is not wiped.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AdmissionValue(Zeroizing<Vec<u8>>);
 
@@ -87,7 +88,11 @@ impl DatabaseSync {
                 }
                 Admission::Unasked | Admission::Missing => {
                     if now < self.ask_pace.not_before {
-                        self.hold_until(self.ask_pace.not_before);
+                        let until = self.ask_pace.not_before;
+                        self.hold_until(until);
+                        if let Some(error) = &mut self.error {
+                            error.retry_at = Some(until);
+                        }
                         return None;
                     }
                     let longest = self.options.retry_later;
