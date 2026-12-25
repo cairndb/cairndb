@@ -48,6 +48,15 @@ pub enum HostUpdate {
         /// What happened.
         update: PairingUpdate,
     },
+    /// The database is about to be created on the relay, and
+    /// [`SyncOptions::ask_admission`](cairndb_sync::protocol::SyncOptions::ask_admission) is set:
+    /// give the relay's admission value for it with [`SyncHost::give_admission`] within 30
+    /// seconds.
+    #[non_exhaustive]
+    AdmissionNeeded {
+        /// The database.
+        sync_id: SyncId,
+    },
     /// About a recovery with the recovery words ([`SyncHost::for_recovery`]). After any update
     /// but [`RecoveryUpdate::Joining`] nothing of it is left: the app drops the host, and may
     /// start again.

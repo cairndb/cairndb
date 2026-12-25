@@ -48,11 +48,11 @@ The Compose file, the `Caddyfile` and the nginx example were checked with each p
 |---|---|---|
 | `closed` | no one; the databases already there keep working | a relay for your own devices, once their databases are on it |
 | `open` | anyone who reaches the relay, up to 10 a day from one address | your own computer or a private network; briefly, while your own devices create their databases |
-| `token` | a device with a token from your app's server | an app with users. **It does not work from the `cairndb` package yet** |
+| `token` | a device with a token from your app's server | an app with users: see [Admission by token](relay/access.md#admission-by-token) |
 
 :::warning Do not leave a relay on the internet open
 
-Anyone who reaches it can create databases, and someone with many addresses can fill its disk. Until `token` works from the package, run it `open` only while your own devices create their databases, then `closed`. Or [check your own sign-in](relay/access.md#add-your-own-sign-in) in a Rust program that embeds the relay.
+Anyone who reaches it can create databases, and someone with many addresses can fill its disk. For an app with users, choose `token`. For your own devices, run it `open` only while they create their databases, then `closed`.
 
 :::
 
@@ -97,7 +97,6 @@ A relay that misbehaves can refuse service, lose or delete data, or hold back ch
 
 ## Limits
 
-- [Token admission](relay/access.md#admission-by-token) does not work from the package yet.
 - Plain HTTPS requests at `POST /v1/sync`, for devices that cannot keep a WebSocket open, answer 501 for now.
 - One relay process serves one store. To serve more devices than one machine can, run more relays, each with its own databases.
 

@@ -3,7 +3,7 @@
 
 use cairndb_core::{Database, Error, ErrorKind, Result};
 use cairndb_crypto::{OsRandom, PrivateKeys};
-use cairndb_sync::device_list::Fingerprint;
+use cairndb_sync::device_list::{Fingerprint, SyncId};
 use cairndb_sync::protocol::{CodeInput, CodeKind, Event, PairingCode, PairingId};
 
 use super::host::{SyncHost, check_empty, invalid, send_error};
@@ -276,6 +276,26 @@ impl SyncHost {
             keys::forget(self.store.as_ref(), &keys)?;
         }
         Ok(added)
+    }
+
+    /// The app's answer to [`HostUpdate::AdmissionNeeded`](super::HostUpdate::AdmissionNeeded)
+    /// for the database `sync_id`: the relay's admission value, or `None` when it has none to give
+    /// now. The host then asks again after `retryLater`. An answer that no longer fits, or for
+    /// another database, changes nothing (`spec/sync.md` section 7.2).
+    ///
+    /// # Errors
+    ///
+    /// As [`SyncHost::start`].
+    pub fn give_admission(
+        &mut self,
+        db: &mut Database,
+        sync_id: SyncId,
+        admission: Option<Vec<u8>>,
+        now: u64,
+    ) -> Result<()> {
+        let now = self.begin(now)?;
+        self.handle(db, Event::Admission { sync_id, admission }, now)?;
+        self.after(db, now)
     }
 
     /// The app read the status's notices: they are cleared (`spec/sync.md` section 15).

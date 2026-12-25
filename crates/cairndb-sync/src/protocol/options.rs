@@ -173,6 +173,12 @@ pub struct SyncOptions {
     /// `attachmentDownload`: default [`AttachmentDownload::OnDemand`]. It takes what current
     /// devices put, up to 4 GiB each whatever the collection's `maxSize`.
     pub attachment_download: AttachmentDownload,
+    /// Whether the app gives an admission value when asked, by
+    /// [`Action::AdmissionNeeded`](super::Action::AdmissionNeeded), each time a new database is about to be created on the
+    /// relay (7.2 step 3), rather than one fixed value in
+    /// [`NewDatabase::admission`](super::NewDatabase::admission), which goes first. Default
+    /// false.
+    pub ask_admission: bool,
     /// What a device sets aside above one cut-off, and above all of them, in bytes (6.6). Fixed
     /// for apps: a test sets less, to pass it with little work.
     #[doc(hidden)]
@@ -293,6 +299,7 @@ impl Default for SyncOptions {
             attachment_retry_max: 60 * 60 * 1000,
             attachment_store: AttachmentStore::Sync,
             attachment_download: AttachmentDownload::OnDemand,
+            ask_admission: false,
             removed_work: (MAX_REMOVED_WORK, MAX_REMOVED_WORK_OF_ALL),
         }
     }

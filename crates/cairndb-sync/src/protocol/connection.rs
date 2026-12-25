@@ -875,6 +875,13 @@ impl Connection {
                     db.clear_notices(out);
                 }
             }
+            Event::Admission { sync_id, admission } => {
+                if self.phase == Phase::Open
+                    && let Some(db) = self.databases.get_mut(&sync_id)
+                {
+                    db.admission_given(admission, now);
+                }
+            }
             Event::AppendEntries {
                 sync_id,
                 entries,
@@ -1272,9 +1279,10 @@ impl Connection {
         ids.rotate_left(after);
         for sync_id in &ids {
             let db = self.databases.get_mut(sync_id).expect("listed");
-            if let Some(body) = db.create_request() {
-                if !self.creating.contains(sync_id) && db.wants_create(now) {
-                    db.hold_over();
+            if db.is_new() {
+                if !self.creating.contains(sync_id)
+                    && let Some(body) = db.create_request(now, out)
+                {
                     creates.push((*sync_id, body));
                 }
             } else {
