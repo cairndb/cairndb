@@ -58,7 +58,7 @@ A URL names a module that exports the functions. A database in a Worker or worke
 | `statementCache` | whole number, 0 or more | `128` | How many database commands are kept ready to run again (shared). Raise it if your app writes to many collections in turn. `0` makes every write slower |
 | `batchWrites` | whole number, at least 1 | `1000` | About how many changes one batch translates when the database moves to a new schema version with migration steps (shared). Lower it to use less memory or get progress events more often; raise it to finish sooner |
 | `checkpoint` | `{ pages, sizeLimit }`, whole numbers, 0 or more | `pages` `1000`, `sizeLimit` none | When recent changes move from the [write-ahead log](../getting-started/glossary.md) into the database file (shared): see [below](#keep-the-write-ahead-log-small) |
-| `pageSize` | power of two, 512 to 65536 | `4096` | The size in bytes of the [pages](../getting-started/glossary.md) a **new** file is made of; a file that exists keeps its own. Larger pages can suit large records. With `encryption`, at least 1024, even for a file that already exists |
+| `pageSize` | power of two, 512 to 65536 | `4096` | The size in bytes of the [pages](../getting-started/glossary.md) a **new** file is made of; a file that exists keeps its own. Larger pages can make the file larger: measure with your own records before you change it. With `encryption`, at least 1024, even for a file that already exists |
 
 ## Where and how it runs
 
