@@ -17,12 +17,14 @@
 //!   deletion are in the same transactions as the rest. Each blob's row keeps the SHA-256 state of
 //!   its bytes so far, so the last part only finishes the hash.
 
+mod accounts;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use cairndb_relay::{
-    BlobInfo, BlobMark, DatabaseRecord, LowCutoff, RelayStore, Reports, SessionRecord, StoredEntry,
-    StoredSnapshot,
+    AccountRecord, BlobInfo, BlobMark, DatabaseRecord, LowCutoff, RelayStore, Reports, Reserve,
+    SessionRecord, StoredEntry, StoredSnapshot,
 };
 use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -37,10 +39,11 @@ pub(crate) struct SqliteStore {
 const APPLICATION_ID: i64 = 0x4344_4252;
 /// The store's format, in `user_version`. A later format comes with its upgrade from this one.
 /// Formats 1 (before each blob kept its hash state) and 2 (before the deletion pass kept its
-/// times) were never released, and are refused; formats 3 (before blobs kept their marks) and
-/// 4 (before grants were found by recipient and kept their epoch) and 5 (before cut-offs that
-/// are too low were kept) are upgraded at open.
-const FORMAT: i64 = 6;
+/// times) were never released, and are refused; formats 3 (before blobs kept their marks),
+/// 4 (before grants were found by recipient and kept their epoch), 5 (before cut-offs that
+/// are too low were kept) and 6 (before the bytes of each database and account were kept) are
+/// upgraded at open.
+const FORMAT: i64 = 7;
 
 /// What format 3 lacks.
 const MARKS: &str = "
@@ -224,6 +227,8 @@ impl SqliteStore {
     fn prepare(db: Connection) -> rusqlite::Result<Self> {
         db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         db.pragma_update(None, "foreign_keys", "OFF")?;
+        // So that a row that `INSERT OR REPLACE` takes away counts as deleted (`accounts`).
+        db.pragma_update(None, "recursive_triggers", "ON")?;
         // Taking the write lock now makes a second process fail here, not at its first write.
         db.execute_batch("BEGIN IMMEDIATE;")?;
         let result = Self::create_or_check(&db);
@@ -256,11 +261,12 @@ impl SqliteStore {
             db.execute_batch(MARKS)?;
             db.execute_batch(LOW_CUTOFFS)?;
             db.execute_batch(GRANTS_BY_RECIPIENT)?;
+            accounts::add(db)?;
             db.pragma_update(None, "application_id", APPLICATION_ID)?;
             db.pragma_update(None, "user_version", FORMAT)?;
             return Ok(());
         }
-        if application == APPLICATION_ID && (3..=5).contains(&version) {
+        if application == APPLICATION_ID && (3..=6).contains(&version) {
             db.execute_batch(MARKS)?;
             db.execute_batch(LOW_CUTOFFS)?;
             if version < 5 {
@@ -268,6 +274,7 @@ impl SqliteStore {
                 fill_grant_epochs(db)?;
                 db.execute_batch(GRANTS_BY_RECIPIENT)?;
             }
+            accounts::add(db)?;
             db.pragma_update(None, "user_version", FORMAT)?;
             return Ok(());
         }
@@ -357,6 +364,30 @@ impl RelayStore for SqliteStore {
                 record.admission
             ])?;
         Ok(())
+    }
+
+    fn account(&self, account: &Hash) -> rusqlite::Result<AccountRecord> {
+        accounts::read(&self.db, account)
+    }
+
+    fn set_account_limit(&mut self, account: &Hash, limit: Option<u64>) -> rusqlite::Result<()> {
+        accounts::set_limit(&self.db, account, limit)
+    }
+
+    fn set_account_reserve(&mut self, account: &Hash, reserve: Reserve) -> rusqlite::Result<()> {
+        accounts::set_reserve(&self.db, account, reserve)
+    }
+
+    fn drop_account(&mut self, account: &Hash) -> rusqlite::Result<Vec<SyncId>> {
+        accounts::drop_account(&self.db, account)
+    }
+
+    fn is_dropped(&self, sync_id: &SyncId) -> rusqlite::Result<bool> {
+        accounts::is_dropped(&self.db, sync_id)
+    }
+
+    fn purge_dropped(&mut self) -> rusqlite::Result<bool> {
+        accounts::purge(&self.db)
     }
 
     fn entries(&self, sync_id: &SyncId) -> rusqlite::Result<Vec<StoredEntry>> {
@@ -576,17 +607,11 @@ impl RelayStore for SqliteStore {
     }
 
     fn used(&self, sync_id: &SyncId) -> rusqlite::Result<u64> {
-        // `length` of a blob column reads its size, not its bytes.
         self.db
-            .prepare_cached(
-                "SELECT
-                   (SELECT COALESCE(SUM(length(bytes)), 0) FROM batches WHERE sync_id = ?1)
-                 + (SELECT COALESCE(SUM(length(bytes)), 0) FROM reports WHERE sync_id = ?1)
-                 + (SELECT COALESCE(SUM(length(header)), 0) FROM snapshots WHERE sync_id = ?1)
-                 + (SELECT COALESCE(SUM(length(bytes)), 0) FROM grants WHERE sync_id = ?1)
-                 + (SELECT COALESCE(SUM(size), 0) FROM blobs WHERE sync_id = ?1)",
-            )?
+            .prepare_cached("SELECT used FROM databases WHERE sync_id = ?1")?
             .query_row([sync_id], |row| row.get(0))
+            .optional()
+            .map(Option::unwrap_or_default)
     }
 
     fn reports(&self, sync_id: &SyncId) -> rusqlite::Result<Reports> {
@@ -1212,11 +1237,14 @@ mod tests {
     fn older_formats_gain_what_they_lack_at_open() {
         let dir = std::env::temp_dir().join(format!("cairndb-relay-f3-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for format in [3, 4, 5] {
+        for format in [3, 4, 5, 6] {
             let path = dir.join(format!("format{format}.sqlite3"));
             drop(SqliteStore::open(&path).unwrap());
             let old = Connection::open(&path).unwrap();
-            old.execute_batch("DROP TABLE low_cutoffs").unwrap();
+            if format < 6 {
+                old.execute_batch("DROP TABLE low_cutoffs").unwrap();
+            }
+            accounts::remove(&old).unwrap();
             if format < 5 {
                 // The grants table as format 4 kept it, without epochs, holding one grant of
                 // epoch 3.
@@ -1245,9 +1273,28 @@ mod tests {
             if format == 3 {
                 old.execute_batch("DROP TABLE blob_marks").unwrap();
             }
+            // A database of an account, with a batch of 40 bytes.
+            old.execute(
+                "INSERT INTO databases (sync_id, identity, created, admission)
+                 VALUES (?1, ?2, 1, ?3)",
+                params![SYNC_ID, [2_u8; 32], [3_u8; 32]],
+            )
+            .unwrap();
+            old.execute(
+                "INSERT INTO batches (sync_id, device_id, number, bytes) VALUES (?1, ?2, 1, ?3)",
+                params![SYNC_ID, [4_u8; 16], [0_u8; 40].as_slice()],
+            )
+            .unwrap();
             old.pragma_update(None, "user_version", format).unwrap();
             drop(old);
             let mut store = SqliteStore::open(&path).unwrap();
+            for (number, used) in [(2, 140), (3, 150)] {
+                assert_eq!(store.used(&SYNC_ID).unwrap(), used, "format {format}");
+                assert_eq!(store.account(&[3; 32]).unwrap().used, used);
+                store
+                    .put_batch(&SYNC_ID, &[4; 16], number, &[0; 10])
+                    .unwrap();
+            }
             let mark = BlobMark {
                 address: [5; 32],
                 device: [1; 32],

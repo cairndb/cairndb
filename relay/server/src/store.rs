@@ -36,6 +36,27 @@ pub struct DatabaseRecord {
     pub admission: Option<Hash>,
 }
 
+/// An app's account, as the admission policy counts databases (10.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccountRecord {
+    /// The bytes its databases use together: the sum of [`RelayStore::used`] over them.
+    pub used: u64,
+    /// The bytes they may use together, if the app's server set a limit.
+    pub limit: Option<u64>,
+    /// What it used of its reserve.
+    pub reserve: Reserve,
+}
+
+/// The bytes of grants and snapshot headers stored past an account's limit, which the relay
+/// counts (10.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reserve {
+    /// The bytes.
+    pub used: u64,
+    /// The limit they were stored past: the count means nothing under another one.
+    pub limit: u64,
+}
+
 /// A device list entry as stored, with when the relay stored it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredEntry {
@@ -171,6 +192,61 @@ pub trait RelayStore {
     ///
     /// The store's error.
     fn put_database(&mut self, record: DatabaseRecord) -> Result<(), Self::Error>;
+
+    // Accounts, each named by the SHA-256 that `DatabaseRecord::admission` holds.
+
+    /// The account `account`; one the store does not know uses nothing and has no limit. The
+    /// relay reads it on every write, so a store keeps the sum rather than work it out.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn account(&self, account: &Hash) -> Result<AccountRecord, Self::Error>;
+
+    /// Keeps the account's limit, or that it has none, also when it has no database yet.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn set_account_limit(&mut self, account: &Hash, limit: Option<u64>) -> Result<(), Self::Error>;
+
+    /// Keeps the account's [`AccountRecord::reserve`].
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn set_account_reserve(&mut self, account: &Hash, reserve: Reserve) -> Result<(), Self::Error>;
+
+    /// Forgets the account and every database counted under it, and returns their sync ids. From
+    /// then on no read finds them; their content may stay until [`RelayStore::purge_dropped`]
+    /// has removed it.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn drop_account(&mut self, account: &Hash) -> Result<Vec<SyncId>, Self::Error>;
+
+    /// Whether content of the dropped database `sync_id` is still stored: no database with this
+    /// sync id is stored until it is gone. For a store whose [`RelayStore::drop_account`] leaves
+    /// content behind.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn is_dropped(&self, sync_id: &SyncId) -> Result<bool, Self::Error> {
+        let _ = sync_id;
+        Ok(false)
+    }
+
+    /// Removes a part of the dropped databases' content, small enough not to hold requests up,
+    /// and returns whether any is left. As for [`RelayStore::is_dropped`].
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn purge_dropped(&mut self) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
 
     // Entries and grants.
 

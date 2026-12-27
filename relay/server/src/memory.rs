@@ -9,8 +9,8 @@ use cairndb_sync::device_list::{DeviceId, Fingerprint, Hash, SyncId};
 
 use crate::relay::sha256;
 use crate::store::{
-    BlobInfo, BlobMark, DatabaseRecord, LowCutoff, RelayStore, Reports, SessionRecord, StoredEntry,
-    StoredSnapshot,
+    AccountRecord, BlobInfo, BlobMark, DatabaseRecord, LowCutoff, RelayStore, Reports, Reserve,
+    SessionRecord, StoredEntry, StoredSnapshot,
 };
 
 /// A relay store in memory. [`RelayStore::begin`] copies everything it holds, and
@@ -22,6 +22,8 @@ pub struct MemoryStore {
     sessions: BTreeMap<Hash, SessionRecord>,
     mailboxes: BTreeMap<[u8; 16], Mailbox>,
     last_sweep: Option<u64>,
+    /// Each account's limit and what it used of its reserve.
+    accounts: BTreeMap<Hash, AccountRow>,
     /// What it held at `begin`, while a transaction is open.
     saved: Option<Box<MemoryStore>>,
 }
@@ -37,6 +39,13 @@ struct StoredGrant {
     recipient: Fingerprint,
     epoch: u32,
     bytes: Arc<[u8]>,
+}
+
+/// What is kept of an account beside its databases.
+#[derive(Clone, Copy, Debug, Default)]
+struct AccountRow {
+    limit: Option<u64>,
+    reserve: Reserve,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +146,40 @@ impl RelayStore for MemoryStore {
             },
         );
         Ok(())
+    }
+
+    fn account(&self, account: &Hash) -> Result<AccountRecord, Infallible> {
+        let AccountRow { limit, reserve } = self.accounts.get(account).copied().unwrap_or_default();
+        let mut used = 0;
+        for db in self.databases.values() {
+            if db.record.admission.as_ref() == Some(account) {
+                used += self.used(&db.record.sync_id)?;
+            }
+        }
+        Ok(AccountRecord {
+            used,
+            limit,
+            reserve,
+        })
+    }
+
+    fn set_account_limit(&mut self, account: &Hash, limit: Option<u64>) -> Result<(), Infallible> {
+        self.accounts.entry(*account).or_default().limit = limit;
+        Ok(())
+    }
+
+    fn set_account_reserve(&mut self, account: &Hash, reserve: Reserve) -> Result<(), Infallible> {
+        self.accounts.entry(*account).or_default().reserve = reserve;
+        Ok(())
+    }
+
+    fn drop_account(&mut self, account: &Hash) -> Result<Vec<SyncId>, Infallible> {
+        self.accounts.remove(account);
+        Ok(self
+            .databases
+            .extract_if(.., |_, db| db.record.admission.as_ref() == Some(account))
+            .map(|(sync_id, _)| sync_id)
+            .collect())
     }
 
     fn entries(&self, sync_id: &SyncId) -> Result<Vec<StoredEntry>, Infallible> {

@@ -10,7 +10,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairndb_crypto::OsRandom;
-use cairndb_relay::{Access, BlobUpload, ConnectionId, Deleted, Output, Relay, RelayStore};
+use cairndb_relay::{
+    Access, Account, BlobUpload, ConnectionId, Deleted, Output, Relay, RelayStore,
+};
 use cairndb_sync::device_list::{Hash, SyncId};
 use cairndb_sync::protocol::{Body, ErrorCode, MAX_MESSAGE_BYTES, Message, Value};
 use std::sync::Arc;
@@ -97,6 +99,17 @@ impl BlobKey {
     }
 }
 
+/// What the app's server asks about an account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccountRequest {
+    /// What it stores and may store.
+    Read,
+    /// Its limit in bytes from now on, or none of its own.
+    Limit(Option<u64>),
+    /// To delete it, with its databases.
+    Delete,
+}
+
 /// What the server asks of the relay.
 pub(crate) enum Command {
     /// A WebSocket opened: where its messages go. The reply says whether it may stay open.
@@ -161,6 +174,13 @@ pub(crate) enum Command {
     DeleteBlob {
         key: BlobKey,
         reply: oneshot::Sender<Result<Deleted, ErrorCode>>,
+    },
+    /// A request of the app's server about the account `account`; the reply is what it stores
+    /// and may store then.
+    Account {
+        account: Vec<u8>,
+        request: AccountRequest,
+        reply: oneshot::Sender<Result<Account, ErrorCode>>,
     },
     /// The program is stopping: `goodbye` to every WebSocket, then the relay and its store are
     /// closed and the thread ends. The reply comes once the store is closed.
@@ -306,6 +326,25 @@ fn handle<S: RelayStore, A: Access>(
         | Command::BlobLength { .. }
         | Command::GetBlob { .. }
         | Command::DeleteBlob { .. }) => handle_blob(relay, blob, time),
+        Command::Account {
+            account,
+            request,
+            reply,
+        } => {
+            let done = match request {
+                AccountRequest::Read => Ok(Vec::new()),
+                AccountRequest::Limit(limit) => {
+                    relay.set_account_limit(&account, limit).map(|_| Vec::new())
+                }
+                AccountRequest::Delete => relay.delete_account(&account, time),
+            };
+            let (out, result) = match done {
+                Ok(out) => (out, relay.account(&account)),
+                Err(code) => (Vec::new(), Err(code)),
+            };
+            let _ = reply.send(result);
+            return (out, None);
+        }
         Command::Stop { .. } => unreachable!("handled by the loop"),
     }
     (Vec::new(), None)

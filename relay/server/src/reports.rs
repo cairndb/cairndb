@@ -55,6 +55,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             let hash = Value::Bytes(crate::relay::sha256(held).to_vec());
             return Err(Refusal::with(ErrorCode::Conflict, hash));
         }
+        // No limit holds a report back, but it may take the account past its own: what the account
+        // used of its reserve is settled first.
+        self.room(&sync_id)?;
         self.store
             .put_report(&sync_id, &session.signer, header.sequence, report)
             .map_err(internal)

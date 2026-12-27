@@ -1,5 +1,6 @@
 //! The relay's HTTP endpoints (`spec/sync.md` section 4.1): the WebSocket at `/v1/sync`
-//! (`socket`), the blob requests (`blobs`), and `/v1/health`. Each request becomes a
+//! (`socket`), the blob requests (`blobs`), the app's server's requests about accounts
+//! (`accounts`), and `/v1/health`. Each request becomes a
 //! [`Command`] to the relay's thread.
 //!
 //! HTTP is plain: TLS is ended in front of the relay, by a proxy or the host's load balancer
@@ -11,6 +12,7 @@
 //! WebSocket reads before a login (`read_limit`). Requests from web pages are let through from
 //! the relay's own origin and the origins the operator lists (`cors`).
 
+mod accounts;
 mod blobs;
 pub(crate) mod cors;
 mod limits;
@@ -38,6 +40,7 @@ use tower_service::Service;
 
 use crate::actor::Command;
 use crate::config::Config;
+use crate::keys::AccountKeys;
 use crate::network::Network;
 use limits::{AddressSlot, Addresses, Rates};
 
@@ -78,6 +81,8 @@ struct Shared {
     max_blob_bytes: u64,
     /// The cookie that carries the app's token when no header does, for the app's access hook.
     app_token_cookie: String,
+    /// The keys with which the app's server asks about accounts; none when it may not.
+    account_keys: AccountKeys,
     /// The relay's own origin, as a browser writes it: always let in (`cors`).
     own_origin: Option<String>,
     /// The web origins whose pages may make requests (`cors`). None: no CORS headers, and a
@@ -133,10 +138,11 @@ pub async fn serve(
         rates: Rates::new(),
         max_blob_bytes: config.settings.max_blob_bytes,
         app_token_cookie: config.app_token_cookie.clone(),
+        account_keys: config.account_keys.clone(),
         own_origin: cors::normalize(&config.settings.origin),
         allowed_origins: config.allowed_origins.clone(),
     });
-    let router = Router::new()
+    let mut router = Router::new()
         .route("/v1/health", get(health))
         .route("/v1/sync", get(socket::sync_socket).post(plain_request))
         .route(
@@ -145,8 +151,14 @@ pub async fn serve(
                 .head(blobs::blob)
                 .put(blobs::blob)
                 .delete(blobs::blob),
-        )
-        .with_state(shared.clone());
+        );
+    if !shared.account_keys.is_empty() {
+        let account = get(accounts::account)
+            .put(accounts::account)
+            .delete(accounts::account);
+        router = router.route("/v1/accounts/{account}", account);
+    }
+    let router = router.with_state(shared.clone());
     let open = Arc::new(Semaphore::new(config.max_connections));
     tokio::select! {
         () = accept(&listener, &router, &shared, &open) => {}
@@ -237,7 +249,9 @@ async fn admit(
     let Some(address) = client_address(shared, request.headers(), peer, from_proxy) else {
         return Ok(refusal(ErrorCode::Malformed));
     };
-    if let Err(wait) = shared.rates.count(address, Instant::now()) {
+    // The app's server asks for all its users from one address, so its requests do not count.
+    let is_app_server = accounts::is_app_server(shared, &request);
+    if !is_app_server && let Err(wait) = shared.rates.count(address, Instant::now()) {
         return Ok(refusal_with(ErrorCode::RateLimited, Value::Uint(wait)));
     }
     request.extensions_mut().insert(Client {

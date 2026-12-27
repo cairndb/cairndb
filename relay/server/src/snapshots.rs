@@ -113,13 +113,12 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             return Err(ErrorCode::Malformed.into());
         }
         // A header counts against the quota as the rest does, with the reserve (10.3).
-        if let Some(quota) = self.settings.quota_bytes {
-            let size = bytes.len() as u64;
-            let used = self.make_room_for(&sync_id, size, quota)?;
-            if !self.fits_with_reserve(used, size) {
-                return Err(ErrorCode::QuotaExceeded.into());
-            }
+        let size = bytes.len() as u64;
+        let mut room = self.make_room_for(&sync_id, size)?;
+        if !room.fits_with_reserve(size) {
+            return Err(ErrorCode::QuotaExceeded.into());
         }
+        self.use_room(&mut room, size)?;
         self.make_room(&sync_id, &kept, body.address)?;
         self.store
             .set_snapshot(&sync_id, Some(bytes), now)

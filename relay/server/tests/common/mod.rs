@@ -82,6 +82,11 @@ impl World {
     }
 
     pub fn with(settings: Settings) -> Self {
+        Self::admitted(settings, None)
+    }
+
+    /// As [`World::with`], the database created with `admission`, which it is counted under.
+    pub fn admitted(settings: Settings, admission: Option<&[u8]>) -> Self {
         let identity = keys();
         let a_seeds = Seeds::generate(&SEEDED).unwrap();
         let (a, b) = (PrivateKeys::from_seeds(&a_seeds), keys());
@@ -117,7 +122,7 @@ impl World {
                 sync_id: SYNC_ID,
                 entry: create,
                 grants: Vec::new(),
-                admission: None,
+                admission: admission.map(<[u8]>::to_vec),
             },
         );
         assert_eq!(created, Body::Ok);
@@ -236,6 +241,18 @@ pub fn add_entry(
         },
     };
     Entry::sign(body, signer, &SEEDED).unwrap().encode()
+}
+
+/// A report of the device of `keys` as the relay reads it, which is its clear header: filler stands
+/// for the seal.
+pub fn report(keys: &PrivateKeys) -> Vec<u8> {
+    let mut report = vec![0x04, 0, 1];
+    report.extend(SYNC_ID);
+    report.extend(1_u32.to_be_bytes());
+    report.extend(keys.public_keys().fingerprint());
+    report.extend(1_u64.to_be_bytes());
+    report.extend([7; 200]);
+    report
 }
 
 pub fn reply(out: &[Output], connection: u64, id: u32) -> Option<Body> {

@@ -8,12 +8,14 @@
 //!   one at a time.
 //! - `reply_memory`: the memory for large WebSocket replies, and one address's part of it.
 //! - `http`: the endpoints of section 4.1, which turn requests into commands to that thread:
-//!   the WebSocket (`http::socket`), the blob requests (`http::blobs`), the limits per client
+//!   the WebSocket (`http::socket`), the blob requests (`http::blobs`), the app's server's
+//!   requests about accounts (`http::accounts`), the limits per client
 //!   address (`http::limits`) and the time limit on writing an answer (`http::write_deadline`).
 
 mod actor;
 mod config;
 mod http;
+mod keys;
 mod network;
 mod reply_memory;
 mod sqlite;
@@ -24,6 +26,7 @@ use cairndb_relay::{Access, AdmissionRequest, Admit, Open, Relay};
 use cairndb_sync::device_list::{Fingerprint, SyncId};
 
 pub use config::{Admission, Config};
+pub use keys::AccountKeys;
 use reply_memory::ReplyMemory;
 use sqlite::SqliteStore;
 
