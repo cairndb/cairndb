@@ -64,10 +64,12 @@ A stolen or lost device can still be removed: the keys for that may use 1 MiB be
 
 ### In your app
 
-- **For changes,** the [status](../sync/options.md#status) shows the error `quotaExceeded`. It is the same error as for a full database.
+- **For changes,** the [status](../sync/options.md#status) shows the error `quotaExceeded`. It is the same error as for a full database. `retryAt` says when sync tries again.
 - **For a file,** the status shows the notice [`attachmentNotUploaded`](../attachments/sync.md) with the reason `quotaExceeded`.
 
-After you raise the limit, call `db.sync.syncNow()` on each device, for example when your app learns that the person paid. The waiting changes go then. Without the call, they go when the app next opens the database. Files are tried again by themselves, after a minute by default.
+After you raise the limit, the waiting changes go by themselves. Sync tries again after a minute (`retryLater`), then after twice as long each time, up to an hour. So it can take up to an hour. To send them at once, call `db.sync.syncNow()` on each device, for example when your app learns that the person paid. Files are tried again every minute by default.
+
+Changes from the person's other devices still arrive while these wait.
 
 ## When someone stops paying
 
