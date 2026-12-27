@@ -9,8 +9,10 @@ use std::collections::BTreeMap;
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use super::super::receive::{Pending, WaitingBatch};
+use super::super::send::OwnBatch;
 use super::super::tests::{next, syncs, two};
 use super::super::{DatabaseSync, Requested, Session};
+use super::Started;
 use crate::batch::{Header, Link, OwnChain, test_transaction};
 use crate::compression::Compression;
 use crate::device_list::{DeviceId, Entry, Fingerprint, Hash, Kind, LastBatch};
@@ -510,7 +512,7 @@ fn snapshot_required_with_none_makes_and_puts_one() {
         address: [3; 32],
     };
     let mut out = Vec::new();
-    b.snapshot_refused(ErrorCode::Gap, &Value::Null, &mut out);
+    b.snapshot_refused(ErrorCode::Gap, &Value::Null, 0, &mut out);
     assert_eq!(out, std::slice::from_ref(&dropped));
     assert!(b.heads_due);
     let (id, _) = made(&prepare(&world, &mut b)).expect("made again");
@@ -522,6 +524,7 @@ fn snapshot_required_with_none_makes_and_puts_one() {
     b.snapshot_refused(
         ErrorCode::SnapshotConflict,
         &Value::Bytes(vec![9; 16]),
+        0,
         &mut out,
     );
     assert_eq!(out, [dropped]);
@@ -680,7 +683,7 @@ fn a_snapshot_whose_blob_is_missing_is_dropped() {
     prepare(&world, &mut b);
     b.put_snapshot_request().unwrap();
     let mut out = Vec::new();
-    b.snapshot_refused(ErrorCode::BlobNotFound, &Value::Null, &mut out);
+    b.snapshot_refused(ErrorCode::BlobNotFound, &Value::Null, 0, &mut out);
     assert_eq!(out, [], "no blob to drop");
     assert_eq!(prepare(&world, &mut b), []);
     let Some(Action::MakeSnapshot { snapshot_id, .. }) = prepare(&world, &mut b).first().cloned()
@@ -690,26 +693,85 @@ fn a_snapshot_whose_blob_is_missing_is_dropped() {
     panic!("made again at the same frontier: {snapshot_id:?}");
 }
 
-/// A header the relay has no room for is dropped, and nothing else of the database waits.
+/// The next snapshot `b` makes at `now`, put and refused for lack of room. Whether there was one.
+fn refused_for_room(world: &World, b: &mut DatabaseSync, now: u64) -> bool {
+    b.snapshot_tick(now);
+    b.snapshot_exchange_ended();
+    let mut out = Vec::new();
+    b.snapshot_prepare(now, &world.random, &mut out).unwrap();
+    let id = out.iter().find_map(|action| match action {
+        Action::MakeSnapshot { snapshot_id, .. } => Some(*snapshot_id),
+        _ => None,
+    });
+    let Some(id) = id else {
+        return false;
+    };
+    b.snapshot_made(id, [3; 32], 10, FORM, &mut Vec::new());
+    b.snapshot_prepare(now, &world.random, &mut Vec::new())
+        .unwrap();
+    b.put_snapshot_request().expect("a putSnapshot");
+    out.clear();
+    let is_held = b.snapshot_refused(ErrorCode::QuotaExceeded, &Value::Null, now, &mut out);
+    assert!(!is_held, "the database goes on");
+    assert!(matches!(out[..], [Action::DropBlob { .. }]));
+    true
+}
+
+fn shown_error(b: &DatabaseSync) -> Option<(&'static str, Option<u64>)> {
+    let error = b.status(State::Connecting).error;
+    error.map(|error| (error.name, error.retry_at))
+}
+
+/// A header the relay has no room for is dropped, and nothing else of the database waits. Nobody
+/// needs that snapshot, so nothing waits for room.
 #[test]
 fn a_snapshot_with_no_room_on_the_relay_stops_nothing() {
     let (world, a, mut b) = two();
     stable_a_batch(&world, &a, &mut b);
     b.options.snapshot_transactions = 1;
-    let Some(Action::MakeSnapshot { snapshot_id, .. }) = prepare(&world, &mut b).first().cloned()
-    else {
-        panic!("a MakeSnapshot");
-    };
-    b.snapshot_made(snapshot_id, [3; 32], 10, FORM, &mut Vec::new());
-    prepare(&world, &mut b);
-    b.put_snapshot_request().unwrap();
-    let mut out = Vec::new();
-    let is_held = b.snapshot_refused(ErrorCode::QuotaExceeded, &Value::Null, &mut out);
-    assert!(!is_held, "the database goes on");
-    assert!(matches!(out[..], [Action::DropBlob { .. }]));
-    let error = b.status(State::Connecting).error;
-    assert_eq!(error.map(|error| error.name), Some("quotaExceeded"));
-    assert_eq!(prepare(&world, &mut b), [], "not made again at once");
+    b.snapshots.turn_at = 1;
+    assert!(refused_for_room(&world, &mut b, 1));
+    assert_eq!(shown_error(&b), None);
+    assert!(!refused_for_room(&world, &mut b, 1), "not again at once");
+}
+
+/// A snapshot this device must make costs an upload each time the relay has no room for its
+/// header: it waits longer each time, and at once goes only what the app asks for.
+#[test]
+fn a_snapshot_that_must_be_made_waits_for_room() {
+    const MINUTE: u64 = 60_000;
+    for forked in [false, true] {
+        let (world, a, mut b) = two();
+        stable_a_batch(&world, &a, &mut b);
+        if forked {
+            b.snapshots.fork_floor = Some(BTreeMap::from([(A_ID, 1)]));
+        } else {
+            b.snapshot_required(&Value::Null, 0);
+            b.snapshots.batches_after = 0;
+        }
+        let mut made = Vec::new();
+        for second in 0..8 * 60 {
+            if refused_for_room(&world, &mut b, second * 1_000) {
+                made.push(second / 60);
+            }
+        }
+        assert_eq!(made, [0, 1, 3, 7], "forked {forked}");
+        let again = 15 * MINUTE;
+        assert_eq!(shown_error(&b), Some(("quotaExceeded", Some(again))));
+        assert_eq!(b.snapshot_wakes_at(), Some(again));
+
+        // The app asks: at once, and the waits start anew.
+        b.sync_now();
+        assert_eq!(shown_error(&b), None);
+        assert!(refused_for_room(&world, &mut b, 8 * MINUTE));
+        let again = 9 * MINUTE;
+        assert_eq!(shown_error(&b), Some(("quotaExceeded", Some(again))));
+
+        // Another device made it: nothing waits for room any more.
+        b.snapshots.null_required = false;
+        b.snapshots.fork_floor = None;
+        assert_eq!(shown_error(&b), None);
+    }
 }
 
 /// The status names the devices that hold stability back: current, with no settled report.
@@ -818,6 +880,41 @@ fn a_frontier_names_no_writes_the_core_set_aside() {
     ));
 }
 
+/// This device lacks the batch that a cut-off below its start names. The person must act on that,
+/// so it is shown before what waits for room.
+#[test]
+fn a_cut_off_below_the_start_is_shown_before_the_wait_for_room() {
+    let (world, mut a, mut b) = two();
+    let (own, c_id) = (b.own_ids[0], world.id('C'));
+    let link = Link {
+        hash: HASH,
+        previous: [0; 32],
+        first_write: 1,
+        last_write: 1,
+        quarantined: false,
+    };
+    a.held.insert((c_id, 1), link);
+    a.processed.insert(c_id, 1);
+    a.fetched.insert(c_id, 1);
+    a.remove_now(&[world.fingerprint('C')], &world.random, &mut Vec::new())
+        .unwrap();
+    b.snapshots.started = Some(Started {
+        id: SNAPSHOT,
+        key: [1; 32],
+        signer: a.fingerprint,
+        frontier: BTreeMap::from([(c_id, (5, [5; 32]))]),
+        writes: [(c_id, 9)].into(),
+        broken: false,
+    });
+    let removal = a.outbox_entries[0].clone();
+    b.on_entries(&[removal], false, 0, &mut Vec::new());
+    b.batch_has_no_room(own, 0);
+    b.unacked
+        .push_back(OwnBatch::new(own, 1, vec![1], 1, None, None));
+    b.logged_in();
+    assert_eq!(shown_error(&b), Some(("cutoffBelowSnapshot", None)));
+}
+
 /// The core set aside writes of an own batch that this device reported. C waits for a snapshot,
 /// so one is made without that batch. If the relay deleted the batch, it refuses the snapshot:
 /// none can be made then, and the status says so.
@@ -852,6 +949,14 @@ fn a_device_that_keeps_a_snapshot_back_is_not_up_to_date() {
     let relay_error = b.error.take();
     let error = b.status(State::UpToDate).error.unwrap();
     assert_eq!(error.name, "snapshotHeldBack");
+    // What waits for room does not hide it.
+    b.batch_has_no_room(own, 0);
+    b.unacked
+        .push_back(OwnBatch::new(own, 2, vec![1], 1, None, None));
+    b.logged_in();
+    assert_eq!(shown_error(&b), Some(("snapshotHeldBack", None)));
+    b.sync_now();
+    b.unacked.clear();
     b.error = relay_error;
     b.snapshots.batches_after = 0;
     b.session = Session::Open;
@@ -909,7 +1014,7 @@ fn a_put_lost_or_held_back_goes_again() {
     ] {
         b.heads_due = false;
         let mut out = Vec::new();
-        b.snapshot_refused(code, &Value::Null, &mut out);
+        b.snapshot_refused(code, &Value::Null, 0, &mut out);
         let lacks_entry = matches!(code, ErrorCode::UnknownEpoch | ErrorCode::UnknownDevice);
         let looked_for = b.heads_due || out.iter().any(|a| matches!(a, Action::Outbox { .. }));
         assert_eq!(
@@ -1241,6 +1346,7 @@ fn a_conflict_naming_its_own_snapshot_is_a_put_whose_reply_was_lost() {
     b.snapshot_refused(
         ErrorCode::SnapshotConflict,
         &Value::Bytes(id.to_vec()),
+        0,
         &mut out,
     );
     assert!(
@@ -1503,7 +1609,12 @@ fn a_frontier_refused_as_too_low_is_not_offered_again() {
     b.snapshot_made(id, [3; 32], 10, FORM, &mut Vec::new());
     prepare(&world, &mut b);
     b.put_snapshot_request().expect("a putSnapshot");
-    b.snapshot_refused(ErrorCode::SnapshotConflict, &Value::Null, &mut Vec::new());
+    b.snapshot_refused(
+        ErrorCode::SnapshotConflict,
+        &Value::Null,
+        0,
+        &mut Vec::new(),
+    );
     b.snapshots.fetch_due = false;
     assert_eq!(make(&mut b), None);
     b.snapshots.too_low = BTreeMap::from([(A_ID, (0, HASH))]);

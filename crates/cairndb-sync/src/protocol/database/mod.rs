@@ -1220,7 +1220,6 @@ impl DatabaseSync {
         self.reports.after = 0;
         self.blocked.clear();
         self.holds_nothing_back.clear();
-        // It says once more if it still has no room.
         self.ask_for_room();
         self.snapshot_sync_now();
         self.ask_for_heads();
@@ -1451,10 +1450,7 @@ impl DatabaseSync {
         for grant in again_grants.into_iter().rev() {
             self.outbox_grants.push_front(grant);
         }
-        if let Some(again_at) = self.keep_refused_grants(no_room, sent_grants.len(), now) {
-            let code = ErrorCode::QuotaExceeded;
-            self.set_error(code.name(), Some(code), Some(again_at));
-        }
+        self.keep_refused_grants(no_room, sent_grants.len(), now);
         // Those of an entry that was refused are not sent again: no entry names their key.
         self.drop_grants_without_entry();
         if wait > 0 && !(self.outbox_entries.is_empty() && self.outbox_grants.is_empty()) {
@@ -1487,7 +1483,7 @@ impl DatabaseSync {
             None if self.exchanging && !self.fetch_waits(now) => {
                 // The exchange ended: entries kept aside and heads named by reports count it
                 // (6.2, 6.8). An error the device was to retry is over when nothing waits for
-                // its retry; what waits for room on the relay is shown apart (`shown_error`).
+                // its retry; what waits for room on the relay is shown apart (`room_error`).
                 // Reports refused again and again end no exchange: nothing else was asked for, so
                 // what is waited for could not come.
                 self.exchanging = false;
@@ -1876,7 +1872,8 @@ impl DatabaseSync {
             pending_down: self.pending_down(),
             waiting_for: self.waiting_for(),
             last_exchange: self.last_exchange,
-            error: self.shown_error().or(own_error),
+            // The person must act on the device's own error; what waits for room goes by itself.
+            error: self.error.or(own_error).or_else(|| self.room_error()),
             notices: self.shown_notices(),
             devices,
             pending_entries: self.outbox_entries.len(),

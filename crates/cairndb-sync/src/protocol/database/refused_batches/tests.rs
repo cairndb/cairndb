@@ -3,6 +3,7 @@
 #[cfg(target_family = "wasm")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
+use super::super::room_wait::RoomWait;
 use super::super::tests::{next, two};
 use super::super::{DatabaseSync, Requested};
 use crate::batch::test_transaction;
@@ -128,8 +129,8 @@ fn with_room_for_a_part_the_rest_waits_from_there() {
     b.on_put_results(&sent, &results, 0, &mut Vec::new());
     assert_eq!(b.own_from(id, 0), [2, 3, 4]);
     assert!(
-        b.has_batches_to_send(&id),
-        "a removal of the id waits a while"
+        !b.has_batches_to_send(&id),
+        "a removal of the id does not wait"
     );
     assert_eq!(puts(&mut b, MINUTE - 1), None);
 
@@ -157,18 +158,36 @@ fn a_new_connection_neither_shortens_the_wait_nor_hides_it() {
     assert!(puts(&mut b, MINUTE).is_some());
 }
 
+/// However often the app asks, the next try by itself is a minute later. Each try the app asks for
+/// sends one batch, not all that wait.
 #[test]
 fn an_app_that_asks_for_sync_or_starts_it_need_not_wait() {
     for ask in [DatabaseSync::sync_now, DatabaseSync::started] {
-        let (_, mut b, _) = with_batches(1);
+        let (_, mut b, id) = with_batches(3);
         let sent = puts(&mut b, 0).unwrap();
         refuse(&mut b, &sent, 0);
-        ask(&mut b);
-        assert_eq!(shown(&b), None);
-        let sent = puts(&mut b, 1).unwrap();
-        refuse(&mut b, &sent, 1);
-        assert_eq!(shown(&b), Some(no_room(1 + 2 * MINUTE)));
+        for now in 1..=6 {
+            ask(&mut b);
+            assert_eq!(shown(&b), None);
+            let sent = puts(&mut b, now).unwrap();
+            assert_eq!(sent, [(id, 1)]);
+            refuse(&mut b, &sent, now);
+            assert_eq!(puts(&mut b, now), None, "no loop");
+            assert_eq!(shown(&b), Some(no_room(now + MINUTE)));
+        }
+        let sent = puts(&mut b, 6 + MINUTE).unwrap();
+        refuse(&mut b, &sent, 6 + MINUTE);
+        assert_eq!(shown(&b), Some(no_room(6 + 3 * MINUTE)));
     }
+}
+
+/// A refusal that comes once the wait before it is over, with no timer in between, starts another.
+#[test]
+fn a_refusal_never_names_a_time_already_past() {
+    let mut wait = RoomWait::default();
+    assert_eq!(wait.refused(0, MINUTE), MINUTE);
+    assert_eq!(wait.refused(1, MINUTE), MINUTE, "under way");
+    assert_eq!(wait.refused(5 * MINUTE, MINUTE), 7 * MINUTE);
 }
 
 #[test]

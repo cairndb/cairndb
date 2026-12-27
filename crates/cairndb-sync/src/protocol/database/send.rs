@@ -360,9 +360,13 @@ impl DatabaseSync {
     }
 
     /// Whether own batches of `id` are on their way to the relay: a removal of its device waits
-    /// for them (7.7).
+    /// for them (7.7). Not for those the relay had no room for: a thief with the device's keys can
+    /// have filled it, and what the removal's cut-off leaves out so moves under a new id
+    /// ([`DatabaseSync::settle_beyond_cutoffs`]).
     pub(super) fn has_batches_to_send(&self, id: &DeviceId) -> bool {
-        self.unacked.iter().any(|batch| batch.device_id == *id) && !self.is_not_sent_again(id)
+        self.unacked.iter().any(|batch| batch.device_id == *id)
+            && !self.is_not_sent_again(id)
+            && !self.refused_batches.contains(id)
     }
 
     /// Own transactions not yet acknowledged: waiting in the window, waiting to be sealed, or
@@ -638,7 +642,7 @@ impl DatabaseSync {
             .zip(results)
             .any(|(_, outcome)| outcome.code == 0)
         {
-            self.batch_found_room();
+            self.refused_batches.room_found();
         }
         for (&(device_id, number), outcome) in sent.iter().zip(results) {
             if outcome.code == 0 {
@@ -1300,6 +1304,7 @@ impl DatabaseSync {
         self.unacked
             .retain(|b| !(b.device_id == device_id && b.number >= number));
         self.blocked.remove(&device_id);
+        self.refused_batches.forget(&device_id);
         // It may name batches dropped here, which no other device will ever hold.
         self.reports.claim = None;
         // The relay's batches at those numbers are the ones; this device's hashes are not.

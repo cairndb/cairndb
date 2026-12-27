@@ -8,8 +8,9 @@ use super::{DatabaseSync, StatusError};
 use crate::device_list::DeviceId;
 use crate::protocol::codes::ErrorCode;
 
-/// The own device ids with a batch refused with `quotaExceeded`: none of their batches goes
-/// before the wait ends. In memory only: a new start of the app tries at once.
+/// The own device ids with a batch refused with `quotaExceeded`, until the relay stores a batch.
+/// None of their batches goes while the wait is under way. In memory only: a new start of the app
+/// tries at once.
 #[derive(Debug, Default)]
 pub(super) struct RefusedBatches {
     ids: BTreeSet<DeviceId>,
@@ -17,20 +18,30 @@ pub(super) struct RefusedBatches {
 }
 
 impl RefusedBatches {
-    pub(super) fn holds_back(&self, id: &DeviceId) -> bool {
+    /// Whether the relay had no room for a batch of `id`, also while it is asked again.
+    pub(super) fn contains(&self, id: &DeviceId) -> bool {
         self.ids.contains(id)
+    }
+
+    /// Whether the batches of `id` wait now.
+    pub(super) fn holds_back(&self, id: &DeviceId) -> bool {
+        self.wait.ends_at().is_some() && self.contains(id)
     }
 
     /// Whether the next batch only asks if there is room now: it goes alone, so that a try costs
     /// little traffic while there is none.
     pub(super) fn asks_for_room(&self) -> bool {
-        self.wait.was_refused()
+        !self.ids.is_empty()
     }
 
-    /// The batches may go again now.
-    fn end_wait(&mut self) {
+    pub(super) fn forget(&mut self, id: &DeviceId) {
+        self.ids.remove(id);
+    }
+
+    /// The relay stored a batch.
+    pub(super) fn room_found(&mut self) {
         self.ids.clear();
-        self.wait.end();
+        self.wait.start_anew();
     }
 }
 
@@ -38,12 +49,10 @@ impl DatabaseSync {
     /// The relay has no room for a batch of `id`.
     pub(super) fn batch_has_no_room(&mut self, id: DeviceId, now: u64) {
         self.refused_batches.ids.insert(id);
-        let again_at = self
-            .refused_batches
-            .wait
-            .refused(now, self.options.retry_later);
-        let code = ErrorCode::QuotaExceeded;
-        self.set_error(code.name(), Some(code), Some(again_at));
+        let retry_later = self.options.retry_later;
+        self.refused_batches.wait.refused(now, retry_later);
+        // This is the last error now ([`Self::room_error`]).
+        self.error = None;
     }
 
     /// The relay refused a `putBatches` of the batches `sent` as a whole for lack of room.
@@ -54,59 +63,54 @@ impl DatabaseSync {
         }
     }
 
-    /// The relay stored an own batch: the next one it has no room for waits `retryLater` again.
-    pub(super) fn batch_found_room(&mut self) {
-        self.refused_batches.wait.room_found();
-        if self.is_quota_error() {
-            self.error = None;
-        }
+    fn batches_wait_for_room(&self) -> bool {
+        !self
+            .refused_batches
+            .ids
+            .is_disjoint(&self.waiting_own_ids())
     }
 
     /// When the batches refused go again; none while no batch waits for that.
     pub(super) fn refused_batches_wake_at(&self) -> Option<u64> {
-        let ids = &self.refused_batches.ids;
-        let waits = !ids.is_empty() && !ids.is_disjoint(&self.waiting_own_ids());
-        self.refused_batches.wait.ends_at().filter(|_| waits)
+        let ends_at = self.refused_batches.wait.ends_at();
+        ends_at.filter(|_| self.batches_wait_for_room())
     }
 
     pub(super) fn refused_batches_tick(&mut self, now: u64) {
-        if self.refused_batches.wait.has_ended(now) {
-            self.refused_batches.end_wait();
-        }
+        self.refused_batches.wait.tick(now);
     }
 
-    /// The app asks for sync itself: all that the relay had no room for goes at once. The waits
-    /// after it are as long as if it had not.
+    /// The app asks for sync itself: all that the relay had no room for goes at once. If there
+    /// still is none, the waits after that start anew, so that an app that asks often does not
+    /// lengthen them.
     pub(super) fn ask_for_room(&mut self) {
-        if self.is_quota_error() {
+        // The relay's refusal to create the database.
+        let code = self.error.and_then(|error| error.code);
+        if code == Some(ErrorCode::QuotaExceeded) {
             self.error = None;
         }
-        self.refused_batches.end_wait();
-        self.send_refused_grants();
+        self.refused_batches.wait.start_anew();
+        self.refused_grants_go_at_once();
+        self.snapshot_goes_at_once();
     }
 
-    /// The error for the status: while something waits for room on the relay, that it does and
-    /// when it goes again, unless another error came since. A new connection does not hide it.
-    pub(super) fn shown_error(&self) -> Option<StatusError> {
+    /// While something waits for room on the relay, the error for the status: that it does, and
+    /// when it goes again. A new connection does not end it. It is worked out from what waits, so
+    /// it goes once nothing does.
+    pub(super) fn room_error(&self) -> Option<StatusError> {
+        let batches = self.refused_batches.wait.shown_at();
         let waits = [
-            self.refused_batches_wake_at(),
-            self.refused_grants_wake_at(),
+            batches.filter(|_| self.batches_wait_for_room()),
+            self.refused_grants_shown_at(),
+            self.snapshot_room_shown_at(),
         ];
-        let again_at = waits.into_iter().flatten().min();
-        if again_at.is_none() || !(self.error.is_none() || self.is_quota_error()) {
-            return self.error;
-        }
         let code = ErrorCode::QuotaExceeded;
+        let again_at = waits.into_iter().flatten().min()?;
         Some(StatusError {
             name: code.name(),
             code: Some(code),
-            retry_at: again_at,
+            retry_at: Some(again_at),
         })
-    }
-
-    fn is_quota_error(&self) -> bool {
-        let code = self.error.and_then(|error| error.code);
-        code == Some(ErrorCode::QuotaExceeded)
     }
 }
 
