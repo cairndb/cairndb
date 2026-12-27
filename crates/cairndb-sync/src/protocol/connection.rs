@@ -1771,7 +1771,8 @@ impl Connection {
     /// (the connection, shared with other databases, stays open); a code to fix, or to report
     /// for one item, holds it back and tries again later; a code that is about the whole
     /// database stops it until the app asks again. Refused batches and reports hold back only
-    /// the asking for them: the database's own changes still go.
+    /// the asking for them: the database's own changes still go. Batches the relay has no room for
+    /// hold back nothing else.
     #[expect(clippy::too_many_arguments, reason = "the parts of one refusal")]
     fn request_failed<R: RandomSource + ?Sized>(
         &mut self,
@@ -1794,7 +1795,9 @@ impl Connection {
             (Handling::Retry, Value::Uint(wait)) => (*wait).clamp(MIN_RETRY, MAX_RETRY_WAIT),
             _ => self.options.retry_later,
         };
-        if stops_the_database(code) {
+        if let (Requested::Put(sent), ErrorCode::QuotaExceeded) = (requested, code) {
+            db.put_has_no_room(sent, now);
+        } else if stops_the_database(code) {
             db.stop(code);
         } else {
             let until = now.saturating_add(wait);

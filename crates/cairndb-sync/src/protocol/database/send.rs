@@ -374,21 +374,28 @@ impl DatabaseSync {
     }
 
     /// A `putBatches` with the own batches not acknowledged, each device id in increasing
-    /// number, up to 256 and 4 MiB, or less on a slow link; at least one.
+    /// number, up to 256 and 4 MiB, or less on a slow link; at least one, and only one after the
+    /// relay had no room.
     pub(super) fn put_request(&self) -> Option<(Body, Requested)> {
         let most = usize::try_from(self.transfers.put.bytes()).unwrap_or(usize::MAX);
+        let most_batches = if self.refused_batches.asks_for_room() {
+            1
+        } else {
+            MAX_PUT_BATCHES
+        };
         let mut size = 0;
         let mut sent = Vec::new();
         let mut batches = Vec::new();
         for batch in &self.unacked {
             // One above a cut-off counts nowhere (`settle_beyond_cutoffs`).
             if self.blocked.contains_key(&batch.device_id)
+                || self.refused_batches.holds_back(&batch.device_id)
                 || self.beyond_own_cutoff(batch.device_id, batch.number)
             {
                 continue;
             }
             if !batches.is_empty()
-                && (batches.len() == MAX_PUT_BATCHES || size + batch.object.len() > most)
+                && (batches.len() == most_batches || size + batch.object.len() > most)
             {
                 break;
             }
@@ -467,6 +474,7 @@ impl DatabaseSync {
                 || batch.asked.is_some()
                 || batch.number > there
                 || self.blocked.contains_key(&id)
+                || self.refused_batches.holds_back(&id)
                 || self.own_ids.contains(&id) && !leaves
                 || self.beyond_own_cutoff(id, batch.number)
             {
@@ -613,6 +621,8 @@ impl DatabaseSync {
     ///   reported to the app as a conflict on the relay's word.
     /// - `unknownEpoch`, `unknownDevice`, and retry codes: every batch waits and goes again
     ///   later.
+    /// - `quotaExceeded`: the device id's batches go again later, and later each time
+    ///   ([`RoomWait`](super::room_wait::RoomWait)).
     /// - anything else: the device id's batches are not sent again in this session.
     pub(crate) fn on_put_results(
         &mut self,
@@ -623,6 +633,13 @@ impl DatabaseSync {
     ) {
         let later = now.saturating_add(self.options.retry_later);
         self.note_refused(sent, results, out);
+        if sent
+            .iter()
+            .zip(results)
+            .any(|(_, outcome)| outcome.code == 0)
+        {
+            self.batch_found_room();
+        }
         for (&(device_id, number), outcome) in sent.iter().zip(results) {
             if outcome.code == 0 {
                 // The relay sends its new heads to the other devices only, and a snapshot's
@@ -718,6 +735,7 @@ impl DatabaseSync {
                     }
                     self.set_error(code.name(), Some(code), (!gives_up).then_some(later));
                 }
+                (ErrorCode::QuotaExceeded, _) => self.batch_has_no_room(device_id, now),
                 _ => {
                     self.blocked.insert(device_id, u64::MAX);
                     self.set_error(code.name(), Some(code), None);

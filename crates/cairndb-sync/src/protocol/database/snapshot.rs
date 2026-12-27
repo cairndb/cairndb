@@ -1298,7 +1298,8 @@ impl DatabaseSync {
     /// again (after `listChanged`, one signed anew over the same content) once the hold is over, or the login, or the entries the relay lacks (sent first).
     /// Otherwise it is dropped, with its content's blob: after `snapshotConflict` the current
     /// one is fetched, after `gap` the relay's heads, and a duty is tried again at the next
-    /// exchange, with a frontier the relay holds. Other errors go on as for any request.
+    /// exchange, with a frontier the relay holds. After `quotaExceeded` everything else goes on.
+    /// Other errors go on as for any request.
     ///
     /// `snapshotConflict` naming this header's own snapshot means an earlier send of it was
     /// stored and its reply lost: it is taken as stored, and its content kept.
@@ -1373,7 +1374,10 @@ impl DatabaseSync {
         self.set_error(code.name(), Some(code), None);
         !matches!(
             code,
-            ErrorCode::SnapshotConflict | ErrorCode::Gap | ErrorCode::BlobNotFound
+            ErrorCode::SnapshotConflict
+                | ErrorCode::Gap
+                | ErrorCode::BlobNotFound
+                | ErrorCode::QuotaExceeded
         )
     }
 

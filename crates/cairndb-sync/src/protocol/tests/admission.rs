@@ -17,7 +17,12 @@ fn refusal(code: ErrorCode) -> Body {
 
 #[test]
 fn a_create_the_relay_refuses_waits_for_the_app() {
-    let refused = ErrorCode::AdmissionRefused;
+    for refused in [ErrorCode::AdmissionRefused, ErrorCode::QuotaExceeded] {
+        a_create_refused_with(refused);
+    }
+}
+
+fn a_create_refused_with(refused: ErrorCode) {
     let mut f = Fixture::new();
     f.handle(Event::Start);
     let create = sent(&f.handle(Event::Connected));
@@ -32,7 +37,7 @@ fn a_create_the_relay_refuses_waits_for_the_app() {
     assert_eq!(f.wait(later), [], "nor later");
     let status = f.connection.status(&SYNC_ID).unwrap();
     assert_eq!(status.state, State::Stopped);
-    assert_eq!(status.error.map(|e| e.name), Some("admissionRefused"));
+    assert_eq!(status.error.map(|e| e.name), Some(refused.name()));
     let again = sent(&f.handle(Event::SyncNow));
     assert!(matches!(again[0].body, Body::CreateDatabase { .. }));
 
