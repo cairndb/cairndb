@@ -173,8 +173,8 @@ export interface DatabaseOptions<C extends CollectionsInput = CollectionsInput>
   cacheSize?: number;
   /**
    * The page size of a new database file, in bytes: a power of two from 512 to 65536 (1024 or
-   * more when encrypted, even for a database that exists), default 4096. Larger pages suit large
-   * records; smaller ones suit small records changed one at a time. A database that already exists
+   * more when encrypted, even for a database that exists), default 4096. Larger pages can make the
+   * file larger: measure with your own records before you change it. A database that already exists
    * keeps its own page size, whatever this says.
    */
   pageSize?: number;
