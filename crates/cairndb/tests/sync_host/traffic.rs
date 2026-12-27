@@ -87,6 +87,7 @@ fn name(message: &[u8]) -> &'static str {
         61 => "pong",
         98 => "ok",
         1..=6 => "login",
+        11 => "appendEntries",
         10..=16 => "device list",
         40..=42 => "snapshot header",
         50..=52 => "pairing",

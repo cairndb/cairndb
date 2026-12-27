@@ -112,7 +112,8 @@ pub enum State {
     /// sent; or for a batch that no key held opens, or one that counts and was refused or
     /// that transactions held back saw; or for a snapshot, when the relay deleted batches this
     /// device lacks, or when another device waits for one that this device cannot make (8.4); or
-    /// a change of devices is pending ([`Status::change`]).
+    /// for the relay to take this device's batches, or entries or a login that it refuses since
+    /// it lost data (7.5); or a change of devices is pending ([`Status::change`]).
     Waiting,
     /// Stopped until the app changes something; [`Status::error`] says why.
     Stopped,

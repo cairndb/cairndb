@@ -82,6 +82,7 @@ mod random_machine_copies;
 mod random_recoveries;
 mod random_thieves;
 mod recovery;
+mod relay_restored;
 mod removals;
 mod removed_fields;
 mod removed_work;

@@ -1712,7 +1712,8 @@ impl Connection {
 
     /// A login refused for one database (7.1), with the value of the `error` that refused it: `notDevice` and
     /// `unknownDatabase` while joining are tried again a little later, by that database alone
-    /// (the partner's `createDatabase` or entry may not be stored yet); a retry code
+    /// (the partner's `createDatabase` or entry may not be stored yet), and so is `notDevice` when
+    /// this device's own list says that it is current; a retry code
     /// (`rateLimited` among them) holds that database alone back for the wait given, or
     /// `retryLater`, and the connection, shared with other databases, stays open; codes to log
     /// in again close the connection and wait; other codes stop the database until the app
@@ -1742,6 +1743,11 @@ impl Connection {
         }
         if matches!(code, ErrorCode::NotDevice | ErrorCode::UnknownDatabase) && db.is_joining() {
             // Only this database waits: the connection, shared with others, stays open.
+            db.not_added_yet(code, now);
+            return;
+        }
+        if code == ErrorCode::NotDevice && db.was_added() {
+            // The relay lost the entry that adds this device: another device brings it back (7.5).
             db.not_added_yet(code, now);
             return;
         }
