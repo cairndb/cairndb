@@ -244,8 +244,8 @@ impl Database {
                 Value::Uint(u64::from(state.highest_epoch())),
             ));
         }
-        // The recipient must be known too (beyond 10.3's checks): a grant for no device of the
-        // list could only ever fill the store.
+        // The recipient must be known too: a grant for no device of the list could only ever fill
+        // the store.
         let known = |device: &Fingerprint| {
             *device == self.record.identity || state.known_device_ids().contains_key(device)
         };
