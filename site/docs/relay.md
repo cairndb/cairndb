@@ -103,6 +103,7 @@ A relay that misbehaves can refuse service, lose or delete data, or hold back ch
 ## Learn more
 
 - [Operate a relay](relay/operate.md): backups, upgrades, quotas and what it deletes.
+- [Limit what an account stores](relay/accounts.md): for an app with users, such as paid storage.
 - [Relay options](relay/options.md): every setting.
 - [Security](security.md) and the [threat model](https://github.com/cairndb/cairndb/blob/main/spec/threat-model.md)
 - [The relay program's README](https://github.com/cairndb/cairndb/blob/main/relay/server/program/README.md): every limit, exactly.

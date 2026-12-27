@@ -7,6 +7,10 @@ description: Every term these pages use, each in a sentence or two.
 
 The words these pages use, in alphabetical order. Every page uses them in these senses only.
 
+**Account.** On a relay: one user of your app. All databases created with the same subject belong to one account. See [Limit what an account stores](../relay/accounts.md).
+
+**Account key.** The secret with which your app's server reads, limits and deletes accounts on a relay. It is not the admission key.
+
 **Admission.** Whether a relay lets a device create a new database on it: for anyone (`open`), for no one (`closed`), or only with a short-lived token that the app's own server signs (`token`). See [Run a relay](../relay/access.md).
 
 **App token.** Your app's own sign-in token, which CairnDB passes to a relay for an access check its operator adds, without reading it. See [Sync](../relay/access.md#add-your-own-sign-in).
@@ -135,7 +139,7 @@ The words these pages use, in alphabetical order. Every page uses them in these 
 
 **Snapshot.** In sync: a sealed copy of a database that a device puts on the relay, for devices that join or fall far behind to start from. Not a snapshot of a virtual machine.
 
-**Subject.** In a relay's admission token: the app's own opaque id for the account a database is created for. See [Run a relay](../relay/access.md#admission-by-token).
+**Subject.** In a relay's admission token: the app's own opaque id for the account a database is created for. The relay can [limit what one account stores](../relay/accounts.md). See [Admission by token](../relay/access.md#admission-by-token).
 
 **Sync.** Devices exchanging the changes the other lacks, through a relay. See [Sync](../sync.md).
 

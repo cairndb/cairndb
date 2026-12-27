@@ -22,6 +22,8 @@ Everything is in one SQLite file in the volume, `cairndb-relay.sqlite3`. While t
 
 To restore, put the copy back while the relay is stopped. Devices keep full copies of their databases: once the relay is back, they are meant to send it again what it lost since the backup, as far as they still hold it.
 
+If you use [account limits](accounts.md), a restore also brings back the limits and the deleted accounts of that time. Have your server set every limit again, and repeat the deletions made since the backup.
+
 ## Upgrade
 
 1. Back up the store. An older version refuses a store that a newer one has written, so the backup is your way back.
@@ -29,7 +31,7 @@ To restore, put the copy back while the relay is stopped. Devices keep full copi
 3. Stop the relay: `docker stop relay`. It tells every device to come back in 5 seconds or more, closes its store, and exits within about 5 seconds.
 4. Start the new image on the same volume.
 
-The project's rule for releases is that a new version reads the store of the version before it. Before the first release that rule does not hold yet: a development store of an older format is refused, and you start again from empty.
+The project's rule for releases is that a new version reads the store of the version before it. The relay upgrades an older store when it starts, which can take a while for a large one.
 
 ## Quotas
 
@@ -38,6 +40,8 @@ Each database may use 1 GiB by default (`CAIRNDB_RELAY_QUOTA_BYTES`): its change
 When the quota is used up, the relay first deletes what no device can need any more: changes that removed devices sent past the cut-off that a [reset](../sync/devices.md#after-a-theft) set. Keys and snapshot records may use 1 MiB more than the quota, so that a stolen device that filled it can still be removed.
 
 Some of what a stolen device stored stays, because it may be needed: the changes the other devices took in, its files, and, for 90 days after a removal without a reset, its changes past the cut-off. If a database stays full after the removal, raise the quota, or the person [starts over](../sync/devices.md#start-over) with a new database.
+
+To limit all the databases of one account together, see [Limit what an account stores](accounts.md).
 
 The list of devices has limits of its own: see [the protocol's errors](https://github.com/cairndb/cairndb/blob/main/spec/sync.md#13-errors).
 
@@ -55,6 +59,8 @@ Once an hour, the relay deletes what no device should need any more:
 
 Each pass deletes a limited amount, and the next goes on a minute later. SQLite reuses the space; the file does not shrink by itself.
 
+An account that [your server deletes](accounts.md#delete-an-account) is gone for its devices at once. The relay frees its space over the next seconds or minutes, outside these passes.
+
 ### The clock warning
 
 If the clock is more than a day past the last time the relay deleted, it deletes nothing and prints a warning every hour, so that a clock set wrong deletes nothing early. This also happens after the relay was stopped for more than a day. Check the host's clock. If it is right, set `CAIRNDB_RELAY_ACCEPT_CLOCK=1` and start the relay with it once, then remove the setting in the same way.
@@ -68,6 +74,8 @@ Any proxy works that does three things:
 - It sets a header to the client's address, which you name in `CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER`. The relay counts its limits per address; without the header, every client counts as the proxy.
 
 The relay reads that header only from the proxies in `CAIRNDB_RELAY_TRUSTED_PROXIES` (this host's own address by default), so that a client that gets around the proxy cannot choose its address. It warns at start when these two settings look wrong. Never open the relay's own port to the public.
+
+If you use [account limits](accounts.md) and your app's server runs on the same host or on an encrypted private network, it can connect to the relay directly. Then make the proxy refuse `/v1/accounts/`, so that no one can try keys from the internet. Otherwise use the relay's `https` address: the relay itself speaks plain HTTP, and the key would travel unprotected.
 
 ### nginx
 
