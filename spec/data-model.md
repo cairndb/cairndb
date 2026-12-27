@@ -36,13 +36,38 @@ A database's **location** is a file path, as the platform names files. It is nev
 - an empty SQLite database that another app has marked (with an application id or a user version);
 - an empty main file beside a write-ahead log that holds writes.
 
-A file is judged as SQLite will read it once it has recovered it from a stop. A main file left part-way through a checkpoint is read with its write-ahead log. One left part-way through a commit in rollback-journal mode, as those that create a CairnDB database are, has a journal and no write-ahead log, and may not read alone. Then the journal decides:
+A file is judged as SQLite will read it once it has recovered it from a stop. A main file left part-way through a checkpoint is read with its write-ahead log. One left part-way through a commit in rollback-journal mode, as those that create a CairnDB database are, has a journal beside it and no write-ahead log, and may not read alone.
 
-- **The page 1 it puts back names CairnDB's tables:** the file is a CairnDB database, whose last commit is undone.
-- **It undoes a transaction begun on an empty file, or puts back the page 1 of a SQLite database of one page that holds nothing:** the file is an empty file. It is a CairnDB database's cut create, which deleting removes, if what the commit wrote shows CairnDB's tables or names them in the file's first page. If that page 1 was itself cut short (its change counter follows the one put back, and its last sector is still blank) before it named `cairn_meta` or any table of another app, the file is treated as an empty main file with a journal beside it (below).
-- **Otherwise:** the journal changes nothing, and the file is judged on its own. So beside another app's file, whose page 1 names that app's tables, no journal makes it CairnDB's.
+SQLite plays back any journal it finds beside a file, also one left by another file. So the main file's own bytes decide whether a journal counts.
 
-An empty main file with a rollback journal beside it is opened as any empty file, and deleting refuses it, changing nothing but the lock file. Judging it writes nothing to the file or beside it (on native platforms the lock file, empty, is made beside it first); a file whose recovery cannot be known that way (its journal does not put page 1 back, names a super-journal, or is longer than the core reads) is judged on its main file alone.
+**A main file that reads as a whole CairnDB database in WAL mode** (bytes 18 and 19 of its page 1 are 2). It takes its writes through its log, so the only journal of its own is that of a change of the mode, which every new database makes once. Playing that journal back changes nothing but the mode. A journal is the file's own if both hold:
+
+- it cuts the file to the number of pages that the file's page 1 gives; and
+- each page it puts back is the same as in the file, except in page 1 the bytes that a change of the mode writes: 18 and 19 (the mode), 24 to 27 (the change counter), and 92 to 99 (the counter and the SQLite version of the last write). A journal that was still being written puts no page back.
+
+Beside any other journal (a backup put in the place of a cut create, say), opening fails with `storage` and changes nothing. The message says that the journal does not match the database, and asks to keep and copy both files. Deleting removes that journal first, then the database.
+
+**A main file that reads as a whole CairnDB database in another mode.** CairnDB leaves a file so only while it creates or first opens it, but another tool may have changed the mode. The journal is played back, as SQLite does for any file.
+
+**A main file that does not read.** The journal counts only if the file's page 1 shows that both belong to one commit:
+
+- the change counter of the file's page 1 is the same as in the page 1 that the journal puts back, or the next;
+- the journal cuts the file to the number of pages that the page 1 it puts back gives; and
+- the file's page 1 lists the table `cairn_meta`, by its exact row in the list of tables, or was itself cut short: its counter is the next, its last sector is still blank, and it names no table that is not CairnDB's.
+
+| The page 1 it puts back | The file is |
+|---|---|
+| lists `cairn_meta` | a CairnDB database, whose last commit is undone |
+| is that of a SQLite database of one page that holds nothing, and the main file's page 1 lists `cairn_meta` | a CairnDB database's cut create: an empty file, which deleting removes |
+| is that of a SQLite database of one page that holds nothing, and the main file's page 1 was cut short | an empty file with a journal beside it (below) |
+
+With any other journal the file is refused, as it is without one. So is a file that holds another app's tables, whatever journal lies beside it.
+
+**A main file that reads as empty.** With a rollback journal beside it, it is opened as any empty file. Deleting refuses it, changing nothing but the lock file, unless its page 1 still lists `cairn_meta` from a cut create that was being undone. If the file has bytes, the journal must be one that puts no page back, or that puts back a database of one page that holds nothing. Otherwise the file is refused before SQLite reads it, since what comes back may be another app's tables.
+
+After a power cut the sectors of page 1 may have reached the disk in any order, so a new database whose create was cut off may still be refused. So may one on a device that tells SQLite a file grows only once its new bytes are written (`SQLITE_IOCAP_SAFE_APPEND`), if the journal's page did not reach the disk whole. Nothing is lost in either case: its first open had not finished, and it held no data.
+
+Judging a file writes nothing to it or beside it (on native platforms the lock file, empty, is made beside it first). A journal that cannot be judged this way (it does not put page 1 back, names a super-journal, holds more than the records of one commit, or is longer than the core reads) counts as any other journal above. Where the platform cannot read the journal, the file is judged on its main file alone.
 
 An encrypted database (phase 2, [encryption.md section 5](encryption.md#5-encryption-at-rest)) is a main file with a key file beside it (its name with `-key` added) that has at least one readable copy ([encryption.md section 5.2](encryption.md#52-opening-the-key-file)); its main file is not readable as SQLite without the key, and is a CairnDB database for opening and deleting. Deleting needs no key, so it recognises the key file by its form alone: 8,192 bytes, with copy A or copy B starting with the magic `"CAIRNKEY"` (a key file of a newer version counts, so that a database a newer version made can be deleted). A main file that is not SQLite and has no such key file is treated as another app's file, even if it is an encrypted database whose key file was lost ([encryption.md section 5.7](encryption.md#57-creating-an-encrypted-database)).
 
