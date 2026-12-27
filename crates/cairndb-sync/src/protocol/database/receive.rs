@@ -127,6 +127,11 @@ impl DatabaseSync {
         self.lifecycle.rotation_outdated &= more;
         if changed {
             self.after_list_change();
+            let grants = self.outbox_grants.len();
+            self.drop_grants_without_entry();
+            if self.outbox_grants.len() < grants {
+                self.keep_outbox(out);
+            }
             self.retry_waiting(out);
             self.snapshot_after_list_change(now, out);
         }

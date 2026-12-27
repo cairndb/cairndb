@@ -45,7 +45,7 @@ mod unreadable;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use cairndb_crypto::{Key, PrivateKeys, RandomSource, database_key_check, make_grant};
+use cairndb_crypto::{GrantHeader, Key, PrivateKeys, RandomSource, database_key_check, make_grant};
 
 use super::codes::{ErrorCode, Handling};
 use super::events::{Action, Unacknowledged};
@@ -374,6 +374,8 @@ pub struct DatabaseSync {
     /// Entries of other devices put in the outbox because the relay lacked them: a refusal of
     /// one does not take it out of this device's list.
     passed_on: BTreeSet<Hash>,
+    /// How often in a row the relay answered `unknownParent`, though the entries it lacks went.
+    parents_asked: u32,
     /// The cut-offs whose batch was found held under another hash, already reported (6.6).
     splits_noticed: BTreeSet<(DeviceId, u64)>,
     create: Option<Body>,
@@ -783,6 +785,7 @@ impl DatabaseSync {
             beyond_unborne: BTreeMap::new(),
             cutoffs_given: BTreeMap::new(),
             passed_on: BTreeSet::new(),
+            parents_asked: 0,
             splits_noticed: BTreeSet::new(),
             create: None,
             admission: Admission::default(),
@@ -1378,7 +1381,13 @@ impl DatabaseSync {
         let mut again_entries = Vec::new();
         let mut again_grants = Vec::new();
         let mut no_room = Vec::new();
+        // The devices whose `addDevice` stays: worked out at the first grant that needs them, as
+        // the results of the entries come first.
+        let mut to_add = None;
+        let mut stored_grants = 0;
         let mut wait = 0;
+        // How long the entries wait, if the relay lacks a parent of one.
+        let mut parents_wait = None;
         for (place, outcome) in results.iter().enumerate() {
             if place < entries
                 && let Some(hash) = sent_entries
@@ -1388,6 +1397,13 @@ impl DatabaseSync {
             {
                 let code = ErrorCode::from_code(outcome.code).unwrap_or(ErrorCode::Internal);
                 let handling = (outcome.code != 0).then(|| code.handling());
+                // One built on an entry refused before it in this answer left the list with that.
+                if outcome.code == ErrorCode::UnknownParent.code()
+                    && parents_wait.is_none()
+                    && self.list.entry(&hash).is_some()
+                {
+                    parents_wait = Some(self.next_parents_wait());
+                }
                 if outcome.code != 0 && self.own_entry_refused(&hash, code, now, out) {
                     continue;
                 }
@@ -1397,12 +1413,16 @@ impl DatabaseSync {
                     self.entries_due = true;
                     continue;
                 }
+                if outcome.code == 0 && !self.passed_on.contains(&hash) {
+                    self.parents_asked = 0;
+                }
                 if outcome.code == 0 || matches!(handling, Some(Handling::Report | Handling::Drop))
                 {
                     self.own_entry_answered(&hash, outcome.code, out);
                 }
             }
             if outcome.code == 0 {
+                stored_grants += usize::from(place >= entries);
                 continue;
             }
             let code = ErrorCode::from_code(outcome.code).unwrap_or(ErrorCode::Internal);
@@ -1418,6 +1438,7 @@ impl DatabaseSync {
                 Handling::Retry | Handling::Fix | Handling::Login => {
                     let this_wait = match (code.handling(), &outcome.value) {
                         (Handling::Retry, Value::Uint(wait)) => (*wait).clamp(1, MAX_RETRY_WAIT),
+                        _ if code == ErrorCode::UnknownParent => parents_wait.unwrap_or(0),
                         _ => self.options.retry_later,
                     };
                     wait = wait.max(this_wait);
@@ -1433,7 +1454,13 @@ impl DatabaseSync {
                 }
                 // Refused only since the relay did not take the entry before it yet.
                 Handling::Report
-                    if place >= entries && self.waits_for_its_device(&item, &again_entries) =>
+                    if place >= entries
+                        && code == ErrorCode::InvalidEntry
+                        && GrantHeader::read(&item).is_ok_and(|header| {
+                            to_add
+                                .get_or_insert_with(|| self.devices_to_add(&again_entries))
+                                .contains(&header.recipient)
+                        }) =>
                 {
                     again_grants.push(item);
                 }
@@ -1456,7 +1483,11 @@ impl DatabaseSync {
         for grant in again_grants.into_iter().rev() {
             self.outbox_grants.push_front(grant);
         }
-        self.keep_refused_grants(no_room, sent_grants.len(), now);
+        if let Some(parents_wait) = parents_wait {
+            self.send_entries_relay_lacks(out);
+            wait = wait.max(parents_wait);
+        }
+        self.keep_refused_grants(no_room, stored_grants, now);
         // Those of an entry that was refused are not sent again.
         self.drop_grants_without_entry();
         if wait > 0 && !(self.outbox_entries.is_empty() && self.outbox_grants.is_empty()) {

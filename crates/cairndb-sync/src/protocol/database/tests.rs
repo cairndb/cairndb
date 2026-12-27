@@ -10,7 +10,7 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use sha2::{Digest, Sha256};
 
-use cairndb_crypto::{Key, PrivateKeys, Seeds, make_grant};
+use cairndb_crypto::{GrantHeader, Key, PrivateKeys, Seeds, make_grant};
 
 use super::{Change, DatabaseSync, EpochKeys, Session, Stored, SyncState, WaitingBatch};
 use crate::batch::Link;
@@ -3807,4 +3807,192 @@ fn grants_to_a_new_device_go_with_the_entry_that_adds_it() {
     a.forget_own_entry(&hash, &mut Vec::new());
     a.drop_grants_without_entry();
     assert!(a.outbox_grants.is_empty());
+}
+
+fn outcome(code: u64) -> Outcome {
+    Outcome {
+        code,
+        value: Value::Null,
+    }
+}
+
+/// A, whose `addDevice` of a new device, with its grants, is the next thing to send.
+fn pairing_a_new_device() -> (World, DatabaseSync, Hash, usize) {
+    let (world, mut a, _) = two();
+    let new = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let keys = KeyBytes::of(new.public_keys());
+    let hash = a.add_paired_device(&keys, &world.random, &mut Vec::new());
+    let grants = a.outbox_grants.len();
+    assert_ne!(grants, 0);
+    (world, a, hash.unwrap(), grants)
+}
+
+#[test]
+fn grants_go_with_an_entry_that_is_made_again() {
+    let (_, mut a, _, grants) = pairing_a_new_device();
+    let results = vec![outcome(ErrorCode::ListChanged.code()); 1 + grants];
+    a.appended(1, grants, &results, 0, &mut Vec::new());
+    assert!(a.outbox_entries.is_empty());
+    assert!(a.outbox_grants.is_empty());
+}
+
+/// More entries wait than one request takes, so the grants go before theirs.
+#[test]
+fn grants_that_go_before_their_entry_are_kept() {
+    let (_, mut a, _, grants) = pairing_a_new_device();
+    let other = a.list.entries().next().unwrap().encode();
+    let others = 64;
+    for _ in 0..others {
+        a.outbox_entries.push_front(other.clone());
+    }
+    let mut results = vec![outcome(0); others];
+    results.extend(vec![outcome(ErrorCode::InvalidEntry.code()); grants]);
+    a.appended(others, grants, &results, 0, &mut Vec::new());
+    assert_eq!((a.outbox_entries.len(), a.outbox_grants.len()), (1, grants));
+}
+
+/// The relay lacks the entry of C, on which the new one is built. A relay that says so again
+/// and again gets the entries after ever longer waits, an hour at most.
+#[test]
+fn the_parents_a_relay_lacks_go_first_and_not_without_pause() {
+    let (_, mut a, new, grants) = pairing_a_new_device();
+    let added = a.list.entry(&new).unwrap().clone();
+    let parent = added.body().parents[0];
+    let before = a.list.entry(&parent).unwrap().body().parents.clone();
+    a.relay = Some(DatabaseHeads {
+        entry_heads: before,
+        ..heads_of(&a, &[], 0)
+    });
+    let retry_later = a.options.retry_later;
+    let mut now = 1_000;
+    let mut wait = 0;
+    for times in 0..12 {
+        let sent = a.outbox_entries.len();
+        let results: Vec<Outcome> = (0..sent)
+            .map(|_| outcome(ErrorCode::UnknownParent.code()))
+            .chain((0..grants).map(|_| outcome(ErrorCode::InvalidEntry.code())))
+            .collect();
+        a.appended(sent, grants, &results, now, &mut Vec::new());
+        let queued = a.outbox_entries.iter();
+        let queued: Vec<Hash> = queued.map(|e| Entry::decode(e).unwrap().hash()).collect();
+        assert_eq!(queued, [parent, new]);
+        assert_eq!(a.outbox_grants.len(), grants);
+        let next = a.append_after.saturating_sub(now);
+        assert_eq!(next == 0, times == 0);
+        assert!(next >= wait && next <= retry_later.max(60 * 60 * 1_000));
+        (now, wait) = (now + next, next);
+    }
+    assert_eq!(wait, 60 * 60 * 1_000);
+    a.appended(
+        2,
+        grants,
+        &vec![outcome(0); 2 + grants],
+        now,
+        &mut Vec::new(),
+    );
+    assert!(a.outbox_entries.is_empty());
+    assert_eq!(a.parents_asked, 0);
+}
+
+/// B removed the new device before A's grants to it went.
+#[test]
+fn grants_to_a_device_that_another_removed_are_let_go() {
+    let (world, mut a, mut b) = two();
+    let new = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let keys = KeyBytes::of(new.public_keys());
+    let device = keys.fingerprint();
+    let mut out = Vec::new();
+    a.add_paired_device(&keys, &world.random, &mut out).unwrap();
+    let grants = a.outbox_grants.len();
+    let added = a.outbox_entries[0].clone();
+    let mut results = vec![outcome(0)];
+    results.extend(vec![outcome(ErrorCode::RateLimited.code()); grants]);
+    a.appended(1, grants, &results, 0, &mut out);
+    assert_eq!(a.outbox_grants.len(), grants);
+    b.on_entries(&[added], false, 0, &mut Vec::new());
+    b.remove_now(&[device], &world.random, &mut Vec::new())
+        .unwrap();
+    out.clear();
+    a.on_entries(&[b.outbox_entries[0].clone()], false, 0, &mut out);
+    assert!(!a.list.state().is_current(&device));
+    assert!(a.outbox_grants.is_empty());
+    assert!(keeps_no_grants(&out), "nor does a restart bring them back");
+}
+
+/// C added a device, and B removed C without having seen that. The new device is removed with C,
+/// but it is current again if a removal that saw its entry comes (6.4, "Removed devices do not
+/// come back"), and nothing would give it these grants once more.
+#[test]
+fn grants_to_a_device_that_may_become_current_again_are_kept() {
+    let world = World::with_devices(4);
+    let create = world.create();
+    let add_b = world.add('A', 'B', 2, &create);
+    let add_c = world.add('A', 'C', 3, &add_b);
+    let add_d = world.add('C', 'D', 4, &add_c);
+    let none = LastBatch {
+        number: 0,
+        hash: None,
+    };
+    let removal = world.remove('B', 'C', none, 2, 4, &add_c);
+    let device = world.fingerprint('D');
+    let (world, mut a, _) = syncs(world, &[&create, &add_b, &add_c, &add_d]);
+    let key = World::epoch_key(1);
+    let grant = make_grant(
+        &SYNC_ID,
+        1,
+        &key,
+        world.device('D').public_keys(),
+        &a.device,
+        &world.random,
+    )
+    .unwrap();
+    a.outbox_grants.push_back(grant);
+    a.on_entries(&[removal.encode()], false, 0, &mut Vec::new());
+    assert!(a.list.state().removed().contains(&device));
+    assert_eq!(a.outbox_grants.len(), 1);
+}
+
+fn keeps_no_grants(out: &[Action]) -> bool {
+    let kept = out.iter().rev().find_map(|action| match action {
+        Action::Outbox { grants, .. } => Some(grants.is_empty()),
+        _ => None,
+    });
+    kept == Some(true)
+}
+
+/// The relay can refuse this device's own removal, and the person can give it up then: the new
+/// device would stay, with no key.
+#[test]
+fn grants_to_a_device_stay_until_its_removal_is_answered() {
+    let (world, mut a, new, grants) = pairing_a_new_device();
+    let device = match &a.list.entry(&new).unwrap().body().kind {
+        Kind::AddDevice { device_keys } => device_keys.fingerprint(),
+        kind => panic!("{kind:?}"),
+    };
+    for code in [ErrorCode::ListChanged.code(), 0] {
+        a.outbox_entries.clear();
+        let mut out = Vec::new();
+        a.remove_devices(&[device], false, &mut out).unwrap();
+        a.sign_removals(&[device], &world.random, &mut out).unwrap();
+        a.drop_grants_without_entry();
+        assert!(a.outbox_grants.len() > grants);
+        a.appended(1, 0, &[outcome(code)], 0, &mut out);
+        let to_new = a
+            .outbox_grants
+            .iter()
+            .filter(|grant| GrantHeader::read(grant).unwrap().recipient == device);
+        assert_eq!(to_new.count(), if code == 0 { 0 } else { grants });
+    }
+}
+
+#[test]
+fn grants_under_refused_new_keys_go_with_their_entry() {
+    let (world, mut a, _) = two();
+    let new = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    a.replace_keys(new, &world.random, &mut Vec::new()).unwrap();
+    assert!(!a.outbox_grants.is_empty());
+    let mut out = Vec::new();
+    a.new_keys_refused(&mut out);
+    assert!(a.outbox_grants.is_empty());
+    assert!(keeps_no_grants(&out), "nor does a restart bring them back");
 }

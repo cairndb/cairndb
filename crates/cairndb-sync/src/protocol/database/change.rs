@@ -383,7 +383,7 @@ impl DatabaseSync {
     }
 
     /// Whether the outbox holds the entry of the change: the relay may have it.
-    fn is_change_signed(&self) -> bool {
+    pub(super) fn is_change_signed(&self) -> bool {
         self.change.asked.is_some()
             && self.outbox_entries.iter().any(|bytes| {
                 Entry::decode(bytes).is_ok_and(|entry| {

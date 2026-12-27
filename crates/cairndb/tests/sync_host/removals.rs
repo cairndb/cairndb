@@ -405,3 +405,55 @@ fn a_phone_paired_right_after_a_crossed_removal_gets_its_keys() {
     assert_up_to_date(&world, &[a, b, new]);
     assert_same_records(&world, &[a, b, new]);
 }
+
+/// A device that alone is online after the relay's operator put back a backup from before it added
+/// another: the relay lacks that entry, and nothing but the device list shows it.
+fn with_an_older_relay() -> World {
+    let mut world = some_devices(1);
+    let backup = world.relay.store().inner.clone();
+    let lost = world.add('C');
+    world.pair(0, lost, CodeKind::Scanned, false);
+    world.settle();
+    world.lose_network(1);
+    world.lose_network(lost);
+    world.restore_relay(backup);
+    world.pass(5);
+    world
+}
+
+/// The relay refuses what is built on an entry it lacks with `unknownParent`: the device sends
+/// that entry first, then the new device's, at once (7.5, "Order").
+#[test]
+fn a_phone_pairs_on_a_relay_put_back_from_a_backup() {
+    let mut world = with_an_older_relay();
+    let new = world.add('D');
+    let start = world.now;
+    world.pair(0, new, CodeKind::Scanned, false);
+    assert!(world.now - start < 20_000, "nothing waits");
+    world.pass(200);
+    assert_up_to_date(&world, &[0, new]);
+    assert_same_records(&world, &[0, new]);
+}
+
+#[test]
+fn a_removal_goes_to_a_relay_put_back_from_a_backup() {
+    for reset in [false, true] {
+        let mut world = with_an_older_relay();
+        let (a, b, lost) = (0, 1, 2);
+        let (now, keep) = (world.clock(a), fingerprint(&world, b));
+        if reset {
+            let words = PrivateKeys::from_seeds(&world.identity);
+            host!(world, a, |h, db| h.reset(db, words, &[keep], true, now)).unwrap();
+        } else {
+            remove(&mut world, a, lost);
+        }
+        world.pass(200);
+        assert_eq!(change(&world, a), None, "reset {reset}");
+        world.regain_network(b);
+        world.regain_network(lost);
+        world.pass(200);
+        assert!(is_stopped(&world, lost));
+        assert_up_to_date(&world, &[a, b]);
+        assert_same_records(&world, &[a, b]);
+    }
+}
