@@ -97,7 +97,11 @@ export interface SyncTuning {
   reconnect?: { first: number; max: number };
   /** The wait before a joining device that is not added yet logs in again. */
   joinRetry?: { first: number; max: number };
-  /** Milliseconds before a refused request is tried again. Default 60,000. */
+  /**
+   * Milliseconds before a refused request is tried again, from 1,000 to 24 hours. Default 60,000.
+   * When the relay has no room (`quotaExceeded`), this is the first wait, and each is twice the
+   * last, up to an hour.
+   */
   retryLater?: number;
   /** Milliseconds a pairing lasts, from 60,000 to 600,000. Default 600,000. */
   pairingLifetime?: number;

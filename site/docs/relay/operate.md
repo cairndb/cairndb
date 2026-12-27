@@ -39,7 +39,7 @@ Each database may use 1 GiB by default (`CAIRNDB_RELAY_QUOTA_BYTES`): its change
 
 When the quota is used up, the relay first deletes what no device can need any more: changes that removed devices sent past the cut-off that a [reset](../sync/devices.md#after-a-theft) set. Keys and snapshot records may use 1 MiB more than the quota, so that a stolen device that filled it can still be removed.
 
-After you raise the quota, the devices send what waited by themselves, within an hour. An app can [make them do it at once](accounts.md#in-your-app).
+After you raise the quota, the devices send what waited by themselves: each within an hour, while its app is open and online. An app can [make them do it at once](accounts.md#in-your-app).
 
 Some of what a stolen device stored stays, because it may be needed: the changes the other devices took in, its files, and, for 90 days after a removal without a reset, its changes past the cut-off. If a database stays full after the removal, raise the quota, or the person [starts over](../sync/devices.md#start-over) with a new database.
 
