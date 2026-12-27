@@ -386,15 +386,32 @@ impl DatabaseSync {
         Ok(())
     }
 
-    /// Drops the grants of the outbox for an epoch that no entry starts any more, as the relay
-    /// refused the entry of this device that did.
+    /// Drops the grants of the outbox for an epoch that no entry starts any more, or to a device
+    /// that none adds, as the relay refused the entry of this device that did.
     pub(super) fn drop_grants_without_entry(&mut self) {
         let list = &self.list;
         self.outbox_grants.retain(|grant| {
             GrantHeader::read(grant).map_or(true, |header| {
-                !list.opening_key_checks(header.epoch).is_empty()
+                list.public_keys(&header.recipient).is_some()
+                    && !list.opening_key_checks(header.epoch).is_empty()
             })
         });
+    }
+
+    /// Whether the entry that adds the recipient of `grant` is still to be sent, or among
+    /// `again`, those the relay refused for now. Until it has that entry, the relay refuses the
+    /// grant too. Without its grants the new device could read nothing, not even say so: its
+    /// reports are sealed under a key as well.
+    pub(super) fn waits_for_its_device(&self, grant: &[u8], again: &[Vec<u8>]) -> bool {
+        let Ok(header) = GrantHeader::read(grant) else {
+            return false;
+        };
+        let entries = again.iter().chain(&self.outbox_entries);
+        let mut entries = entries.filter_map(|bytes| Entry::decode(bytes).ok());
+        entries.any(|entry| {
+            matches!(&entry.body().kind, Kind::AddDevice { device_keys }
+                if device_keys.fingerprint() == header.recipient)
+        })
     }
 
     /// The heads of the list as the relay holds it: own entries waiting in the outbox are

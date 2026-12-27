@@ -16,7 +16,7 @@ use super::{Change, DatabaseSync, EpochKeys, Session, Stored, SyncState, Waiting
 use crate::batch::Link;
 use crate::batch::{OwnChain, test_transaction};
 use crate::compression::Compression;
-use crate::device_list::{DeviceId, Entry, Fingerprint, Hash, Kind, LastBatch};
+use crate::device_list::{DeviceId, Entry, Fingerprint, Hash, KeyBytes, Kind, LastBatch};
 use crate::error::Error;
 use crate::protocol::change::{AskedChange, ChangeKind, ChangeWait};
 use crate::protocol::codes::ErrorCode;
@@ -3744,4 +3744,67 @@ fn a_removed_devices_batch_in_an_unknown_compression_is_refused_in_silence() {
     };
     assert_eq!(told(&mut b), 1, "of a current device, the app is told");
     assert_eq!(told(&mut a), 0);
+}
+
+/// A pairs a device while the relay takes no entry but a removal: it refuses the `addDevice` for
+/// now, and so the grants to a device it does not know. What A keeps for its next start, and
+/// the entry and the grants.
+fn paired_but_refused_for_now() -> (World, DatabaseSync, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let (world, mut a, _) = two();
+    let new = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let keys = KeyBytes::of(new.public_keys());
+    let mut out = Vec::new();
+    a.add_paired_device(&keys, &world.random, &mut out).unwrap();
+    let grants: Vec<Vec<u8>> = a.outbox_grants.iter().cloned().collect();
+    assert!(!grants.is_empty());
+    let mut results = vec![Outcome {
+        code: ErrorCode::RateLimited.code(),
+        value: Value::Uint(30_000),
+    }];
+    results.extend(grants.iter().map(|_| Outcome {
+        code: ErrorCode::InvalidEntry.code(),
+        value: Value::Null,
+    }));
+    a.appended(1, grants.len(), &results, 1_000, &mut out);
+    let kept = out.into_iter().rev().find_map(|action| match action {
+        Action::Outbox {
+            entries, grants, ..
+        } => Some((entries, grants)),
+        _ => None,
+    });
+    let (entries, kept) = kept.expect("the outbox kept");
+    assert_eq!(kept, grants, "a restart does not lose them");
+    (world, a, entries, grants)
+}
+
+#[test]
+fn grants_to_a_new_device_wait_with_the_entry_that_adds_it() {
+    let (_, mut a, entry, sent) = paired_but_refused_for_now();
+    let error = a.error.expect("the app is told");
+    assert_eq!(error.code, Some(ErrorCode::RateLimited));
+    assert_eq!(error.retry_at, Some(31_000));
+    let mut appends = |now: u64| {
+        a.waits_tick(now);
+        while let Some((body, _)) = a.next_request(now) {
+            a.reply_came();
+            if let Body::AppendEntries {
+                entries, grants, ..
+            } = body
+            {
+                return Some((entries, grants));
+            }
+        }
+        None
+    };
+    assert_eq!(appends(30_999), None);
+    assert_eq!(appends(31_000), Some((entry, sent)));
+}
+
+#[test]
+fn grants_to_a_new_device_go_with_the_entry_that_adds_it() {
+    let (_, mut a, entry, _) = paired_but_refused_for_now();
+    let hash = Entry::decode(&entry[0]).unwrap().hash();
+    a.forget_own_entry(&hash, &mut Vec::new());
+    a.drop_grants_without_entry();
+    assert!(a.outbox_grants.is_empty());
 }

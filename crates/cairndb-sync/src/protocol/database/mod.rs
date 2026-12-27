@@ -1357,8 +1357,8 @@ impl DatabaseSync {
     /// The relay's `results` for an `appendEntries` of the first `entries` entries and
     /// `grants` grants of the outbox, entries first. Those stored leave the outbox; those
     /// refused with an error to fix or retry stay, and the database waits before sending them
-    /// again; grants the relay has no room for are set aside for later; those refused for good
-    /// leave it with a notice.
+    /// again; so do the grants to a device whose `addDevice` stays; grants the relay has no room
+    /// for are set aside for later; those refused for good leave it with a notice.
     pub(crate) fn appended(
         &mut self,
         entries: usize,
@@ -1431,6 +1431,12 @@ impl DatabaseSync {
                 Handling::Report if place >= entries && code == ErrorCode::QuotaExceeded => {
                     no_room.push(item);
                 }
+                // Refused only since the relay did not take the entry before it yet.
+                Handling::Report
+                    if place >= entries && self.waits_for_its_device(&item, &again_entries) =>
+                {
+                    again_grants.push(item);
+                }
                 Handling::Report | Handling::Drop => {
                     if place < entries {
                         let hash = Entry::decode(&item).ok().map(|entry| entry.hash());
@@ -1451,7 +1457,7 @@ impl DatabaseSync {
             self.outbox_grants.push_front(grant);
         }
         self.keep_refused_grants(no_room, sent_grants.len(), now);
-        // Those of an entry that was refused are not sent again: no entry names their key.
+        // Those of an entry that was refused are not sent again.
         self.drop_grants_without_entry();
         if wait > 0 && !(self.outbox_entries.is_empty() && self.outbox_grants.is_empty()) {
             // Only the outbox waits: fetching goes on.

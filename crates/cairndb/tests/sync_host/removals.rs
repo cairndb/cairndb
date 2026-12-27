@@ -385,3 +385,23 @@ fn cut_off_at(kind: ChangeKind, commits: u32, offline: bool) -> bool {
     assert_eq!(entries.iter().filter(|d| d.current).count(), 2, "{shown}");
     over
 }
+
+/// Two devices remove a lost one at the same moment, so the relay refuses one of the removals and
+/// takes no new device for half a minute. A phone paired in that time gets the keys all the same,
+/// with the entry that adds it (7.5).
+#[test]
+fn a_phone_paired_right_after_a_crossed_removal_gets_its_keys() {
+    let mut world = some_devices(2);
+    let (a, b, lost) = (0, 1, 2);
+    remove(&mut world, a, lost);
+    remove(&mut world, b, lost);
+    world.pass(3);
+    assert!(is_stopped(&world, lost));
+    let new = world.add('D');
+    let start = world.now;
+    world.pair(a, new, CodeKind::Scanned, false);
+    assert!(world.now - start > 20_000, "the relay made it wait");
+    world.pass(200);
+    assert_up_to_date(&world, &[a, b, new]);
+    assert_same_records(&world, &[a, b, new]);
+}
