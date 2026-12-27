@@ -3756,7 +3756,7 @@ fn paired_but_refused_for_now() -> (World, DatabaseSync, Vec<Vec<u8>>, Vec<Vec<u
     let mut out = Vec::new();
     a.add_paired_device(&keys, &world.random, &mut out).unwrap();
     let grants: Vec<Vec<u8>> = a.outbox_grants.iter().cloned().collect();
-    assert!(!grants.is_empty());
+    assert_ne!(grants.len(), 0);
     let mut results = vec![Outcome {
         code: ErrorCode::RateLimited.code(),
         value: Value::Uint(30_000),
