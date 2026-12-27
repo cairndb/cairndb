@@ -1,6 +1,7 @@
 //! The limit of an app's account on the relay (`spec/sync.md` section 10.4), as its devices meet
 //! it: they keep everything, go on reading, and send what waits once there is room (7.5).
 
+use super::own_batch_cutoff::told_left_out;
 use super::*;
 
 const ACCOUNT: &[u8] = b"user-1";
@@ -173,6 +174,39 @@ fn others_changes_arrive_while_own_ones_wait_for_room() {
     world.pass(70);
     world.settle();
     assert_eq!(error(&world, a), None);
+}
+
+/// The files of a device whose batch the relay had no room for are copied, and the copy takes keys
+/// of its own. The person removes the earlier keys, which a thief may have filled the quota with:
+/// it does not wait for room. Another copy may still send the batch, so the device says that it is
+/// left out, and what it wrote since reaches the relay once there is room (7.5, 7.7 step 5).
+#[test]
+fn the_earlier_keys_are_removed_while_there_is_no_room() {
+    for anyway in [false, true] {
+        let (mut world, a) = refused();
+        let old = fingerprint(&world, a);
+        let b = world.copy(a, 'B');
+        world.lose(a);
+        let now = world.clock(b);
+        host!(world, b, |h, db| h.start(db, now)).unwrap();
+        world.write(b, 1);
+        world.pass(10);
+        assert_ne!(fingerprint(&world, b), old, "B has keys of its own");
+        assert_eq!(error(&world, b), Some("quotaExceeded"));
+
+        let now = world.clock(b);
+        host!(world, b, |h, db| h.remove_devices(db, &[old], anyway, now)).unwrap();
+        world.pass(10);
+        let status = world.devices[b].status().unwrap();
+        assert_eq!(status.change, None, "anyway {anyway}: {status:?}");
+        let gone = status.devices.iter().find(|d| d.fingerprint == old);
+        assert!(!gone.unwrap().current, "anyway {anyway}");
+        assert_eq!(told_left_out(&world, b, old), 1, "anyway {anyway}");
+
+        world.relay.set_account_limit(ACCOUNT, None).unwrap();
+        world.pass(60 * 60);
+        assert_eq!((waiting(&world, b), error(&world, b)), (0, None));
+    }
 }
 
 #[test]

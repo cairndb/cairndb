@@ -1699,7 +1699,7 @@ impl Connection {
             (Requested::PutSnapshot, Body::Ok) => db.snapshot_stored(out),
             (Requested::PutSnapshot, Body::Error { code, value }) => {
                 let known = ErrorCode::from_code(code).unwrap_or(ErrorCode::Internal);
-                if db.snapshot_refused(known, &value, out) {
+                if db.snapshot_refused(known, &value, now, out) {
                     self.request_failed(sync_id, requested, code, &value, now, random, out);
                 }
             }

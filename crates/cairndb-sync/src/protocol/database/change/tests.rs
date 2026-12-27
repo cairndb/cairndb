@@ -8,6 +8,7 @@ use cairndb_crypto::Seeds;
 use super::super::tests::two;
 use super::*;
 use crate::batch::test_transaction;
+use crate::protocol::events::NewKeysReason;
 use crate::protocol::message::{Body, Outcome, Value};
 use crate::testing::{SYNC_ID, World};
 
@@ -469,4 +470,85 @@ fn an_automatic_entry_does_not_end_or_hold_up_what_the_person_asks_for() {
             assert!(a.change.goal.is_some(), "{case}");
         }
     }
+}
+
+/// The relay has no room for a batch sealed under this device's earlier keys. A thief who has them
+/// can have filled it, so their removal does not wait (7.7 step 5), at any time after the refusal.
+/// The writes in the batch are not lost: they go again under the new keys' id.
+#[test]
+fn a_removal_does_not_wait_for_a_batch_the_relay_has_no_room_for() {
+    for anyway in [false, true] {
+        for now in [1, 60_000, 60_001] {
+            let (world, _, mut b) = two();
+            let (old, old_id) = (b.fingerprint, b.own_ids[0]);
+            let mut out = Vec::new();
+            b.own_transactions(vec![test_transaction(old_id, 1, 1)], 0);
+            b.flush_window();
+            b.seal(0, &world.random, &mut out).unwrap();
+            let sent = [(old_id, 1)];
+            b.batches_go(&sent, &mut out);
+            let new = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+            b.replace_keys(new, &world.random, &mut out).unwrap();
+            let outcome = |code: u64| Outcome {
+                code,
+                value: Value::Uint(0),
+            };
+            let (entries, grants) = (b.outbox_entries.len(), b.outbox_grants.len());
+            b.appended(
+                entries,
+                grants,
+                &vec![outcome(0); entries + grants],
+                0,
+                &mut out,
+            );
+            let full = Outcome {
+                code: ErrorCode::QuotaExceeded.code(),
+                value: Value::Null,
+            };
+            b.on_put_results(&sent, &[full], 0, &mut out);
+            b.reports.core_known = true;
+            b.logged_in();
+
+            b.remove_devices(&[old], anyway, &mut out).unwrap();
+            answered(&mut b, &[]);
+            b.waits_tick(now);
+            out.clear();
+            b.make_change(now, &world.random, &mut out).unwrap();
+            let what = format!("anyway {anyway}, at {now}");
+            assert_eq!(b.outbox_entries.len(), 1, "{what}");
+
+            let grants = b.outbox_grants.len();
+            b.appended(1, grants, &vec![outcome(0); 1 + grants], now, &mut out);
+            b.settle_beyond_cutoffs(&mut out);
+            out.extend(b.take_queued());
+            let dropped = |action: &Action| matches!(action, Action::OwnBatchesDropped { device_id, from: 1, .. } if *device_id == old_id);
+            assert!(out.iter().any(dropped), "{what}: {out:?}");
+            let moves = |action: &Action| {
+                matches!(
+                    action,
+                    Action::NewKeysNeeded {
+                        reason: NewKeysReason::IdNotOwned,
+                        ..
+                    }
+                )
+            };
+            assert!(out.iter().any(moves), "{what}: {out:?}");
+            assert_eq!(b.notices, [], "{what}: nothing is left out");
+        }
+    }
+}
+
+/// A leave does wait for what the relay has no room for: with it, the writes would be gone.
+#[test]
+fn a_leave_waits_for_a_batch_the_relay_has_no_room_for() {
+    let (world, mut a, _) = two();
+    let own = a.own_ids[0];
+    a.own_transactions(vec![test_transaction(own, 1, 1)], 0);
+    a.seal(0, &world.random, &mut Vec::new()).unwrap();
+    a.batch_has_no_room(own, 0);
+    a.leave(false, &mut Vec::new()).unwrap();
+    answered(&mut a, &[]);
+    connected_for(&mut a, &world, 0, 2 * STALLED);
+    assert_eq!(waits_for(&a), Some(ChangeWait::OwnWrites));
+    assert!(a.outbox_entries.is_empty());
 }

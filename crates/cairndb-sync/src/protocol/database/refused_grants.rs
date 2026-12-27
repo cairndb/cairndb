@@ -1,4 +1,4 @@
-//! Grants the relay has no room for (`spec/sync.md` section 7.5, "Results"): they are kept with
+//! Grants the relay has no room for (`spec/sync.md` section 7.5, "No room"): they are kept with
 //! the outbox and sent again later. Without them, a device could never read an epoch.
 
 use std::collections::BTreeMap;
@@ -32,19 +32,14 @@ impl RefusedGrants {
 
 impl DatabaseSync {
     /// The relay answered for `sent` grants and refused `refused` of them for lack of room, which
-    /// wait now ([`RoomWait`]). Returns when they are sent again.
-    pub(super) fn keep_refused_grants(
-        &mut self,
-        refused: Vec<Vec<u8>>,
-        sent: usize,
-        now: u64,
-    ) -> Option<u64> {
+    /// wait now ([`RoomWait`]).
+    pub(super) fn keep_refused_grants(&mut self, refused: Vec<Vec<u8>>, sent: usize, now: u64) {
         let waiting = &mut self.refused_grants;
         if refused.is_empty() {
             if sent > 0 && waiting.is_empty() {
-                waiting.wait.room_found();
+                waiting.wait.start_anew();
             }
-            return None;
+            return;
         }
         waiting.grants.extend(refused);
         let mut alike = BTreeMap::new();
@@ -59,23 +54,36 @@ impl DatabaseSync {
         });
         newest.reverse();
         waiting.grants = newest;
-        Some(waiting.wait.refused(now, self.options.retry_later))
+        waiting.wait.refused(now, self.options.retry_later);
+        // This is the last error now (`room_error`).
+        self.error = None;
     }
 
     pub(super) fn refused_grants_wake_at(&self) -> Option<u64> {
         self.refused_grants.wait.ends_at()
     }
 
-    /// The time to send them again has passed.
+    /// The time for the status, while they wait or are on their way again.
+    pub(super) fn refused_grants_shown_at(&self) -> Option<u64> {
+        let waits = !self.refused_grants.is_empty() || !self.outbox_grants.is_empty();
+        self.refused_grants.wait.shown_at().filter(|_| waits)
+    }
+
+    /// Sends them again once their time has come.
     pub(super) fn refused_grants_tick(&mut self, now: u64) {
-        if self.refused_grants.wait.has_ended(now) {
+        if self.refused_grants.wait.tick(now) {
             self.send_refused_grants();
         }
     }
 
+    /// The app asks for sync itself.
+    pub(super) fn refused_grants_go_at_once(&mut self) {
+        self.refused_grants.wait.start_anew();
+        self.send_refused_grants();
+    }
+
     /// Puts them back in the outbox, but for those to a device removed since.
-    pub(super) fn send_refused_grants(&mut self) {
-        self.refused_grants.wait.end();
+    fn send_refused_grants(&mut self) {
         let state = self.list.state();
         let grants = std::mem::take(&mut self.refused_grants.grants);
         self.outbox_grants

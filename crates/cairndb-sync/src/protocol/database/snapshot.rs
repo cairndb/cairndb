@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cairndb_crypto::RandomSource;
 
+use super::room_wait::RoomWait;
 use super::{DatabaseSync, Requested};
 use crate::batch::{HeldBatches, Link, OwnChain};
 use crate::device_list::{DeviceId, Entry, Fingerprint, Hash, Kind};
@@ -115,6 +116,9 @@ pub(super) struct Snapshots {
     too_large: BTreeMap<DeviceId, u64>,
     /// When this device's turn to make a snapshot comes ([`TURN`]); 0 while it waits for none.
     turn_at: u64,
+    /// The relay had no room for the header of the last one put: none is made before this wait
+    /// ends, since each costs an upload of its content.
+    room_wait: RoomWait,
     /// Whether making and the duties are to be looked at again.
     pub(super) check_due: bool,
     /// Not before this time are batches fetched again (`snapshotRequired` with no snapshot).
@@ -444,6 +448,7 @@ impl DatabaseSync {
     /// The wait after a `snapshotRequired` that this device could not follow is over: batches
     /// are fetched again, and the relay says again what it needs.
     pub(crate) fn snapshot_tick(&mut self, now: u64) {
+        self.snapshots.check_due |= self.snapshots.room_wait.tick(now);
         if now >= self.snapshots.batches_after {
             self.end_batches_wait();
         }
@@ -488,6 +493,23 @@ impl DatabaseSync {
         self.end_batches_wait();
     }
 
+    /// The app asks for sync itself: a snapshot the relay had no room for is made at once.
+    pub(super) fn snapshot_goes_at_once(&mut self) {
+        self.snapshots.check_due |= self.snapshots.room_wait.ends_at().is_some();
+        self.snapshots.room_wait.start_anew();
+    }
+
+    /// Whether this device must make a snapshot, however little became stable (8.4, "When").
+    fn must_make_snapshot(&self) -> bool {
+        self.snapshots.null_required || self.snapshots.fork_floor.is_some()
+    }
+
+    /// The time for the status, while a snapshot this device must make waits for room.
+    pub(super) fn snapshot_room_shown_at(&self) -> Option<u64> {
+        let shown_at = self.snapshots.room_wait.shown_at();
+        shown_at.filter(|_| self.must_make_snapshot())
+    }
+
     /// A key came: it may open a content that none did.
     pub(super) fn snapshot_key_came(&mut self) {
         if self.end_load_waits(|reason| reason == NotLoaded::NoKey) {
@@ -516,6 +538,7 @@ impl DatabaseSync {
         [waits.batches_after, waits.required_until, waits.turn_at]
             .into_iter()
             .filter(|&at| at > 0)
+            .chain(waits.room_wait.ends_at())
             .min()
     }
 
@@ -1287,6 +1310,7 @@ impl DatabaseSync {
         self.snapshots.fork_floor = None;
         self.snapshots.tried.clear();
         self.snapshots.too_large.clear();
+        self.snapshots.room_wait.start_anew();
         self.prune_sizes(&header.body().frontier);
         self.keep_header(header, out);
         self.check_current_snapshot();
@@ -1298,7 +1322,8 @@ impl DatabaseSync {
     /// again (after `listChanged`, one signed anew over the same content) once the hold is over, or the login, or the entries the relay lacks (sent first).
     /// Otherwise it is dropped, with its content's blob: after `snapshotConflict` the current
     /// one is fetched, after `gap` the relay's heads, and a duty is tried again at the next
-    /// exchange, with a frontier the relay holds. After `quotaExceeded` everything else goes on.
+    /// exchange, with a frontier the relay holds. After `quotaExceeded` everything else goes on,
+    /// and none is made before a wait that grows ([`RoomWait`]).
     /// Other errors go on as for any request.
     ///
     /// `snapshotConflict` naming this header's own snapshot means an earlier send of it was
@@ -1309,6 +1334,7 @@ impl DatabaseSync {
         &mut self,
         code: ErrorCode,
         value: &Value,
+        now: u64,
         out: &mut Vec<Action>,
     ) -> bool {
         if code == ErrorCode::SnapshotConflict
@@ -1371,13 +1397,17 @@ impl DatabaseSync {
                 .map(|(id, (n, _))| (*id, *n))
                 .collect();
         }
+        if code == ErrorCode::QuotaExceeded {
+            let retry_later = self.options.retry_later;
+            self.snapshots.room_wait.refused(now, retry_later);
+            // This is the last error now (`room_error`).
+            self.error = None;
+            return false;
+        }
         self.set_error(code.name(), Some(code), None);
         !matches!(
             code,
-            ErrorCode::SnapshotConflict
-                | ErrorCode::Gap
-                | ErrorCode::BlobNotFound
-                | ErrorCode::QuotaExceeded
+            ErrorCode::SnapshotConflict | ErrorCode::Gap | ErrorCode::BlobNotFound
         )
     }
 
@@ -1467,10 +1497,13 @@ impl DatabaseSync {
         self.snapshots.cannot_make = false;
         // The wait goes on only if this look finds that a snapshot is still worth making.
         let turn_at = std::mem::take(&mut self.snapshots.turn_at);
+        if self.snapshots.room_wait.ends_at().is_some() {
+            return Ok(());
+        }
         if !self.may_make_snapshot() {
             return Ok(());
         }
-        let must = self.snapshots.null_required || self.snapshots.fork_floor.is_some();
+        let must = self.must_make_snapshot();
         let current = self.current_header();
         let current_numbers: BTreeMap<DeviceId, u64> = current
             .map(|header| {

@@ -1,4 +1,4 @@
-//! Grants the relay has no room for (`spec/sync.md` section 7.5, "Results").
+//! Grants the relay has no room for (`spec/sync.md` section 7.5, "No room").
 
 #[cfg(target_family = "wasm")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -11,6 +11,7 @@ use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::Action;
 use crate::protocol::message::{Body, Outcome, Value};
 use crate::protocol::options::SyncOptions;
+use crate::protocol::status::State;
 use crate::testing::World;
 
 const MINUTE: u64 = 60_000;
@@ -70,7 +71,8 @@ fn a_grant_the_relay_has_no_room_for_is_sent_again() {
     let (world, mut a, _) = two();
     let kept = removed_without_room(&world, &mut a, 1_000);
     assert!(!kept.is_empty(), "a restart does not lose them");
-    let error = a.error.expect("the app is told");
+    let error = a.status(State::Connecting).error;
+    let error = error.expect("the app is told");
     assert_eq!(error.code, Some(ErrorCode::QuotaExceeded));
     let later = SyncOptions::default().retry_later;
     assert_eq!(error.retry_at, Some(1_000 + later));
@@ -120,7 +122,16 @@ fn an_exchange_the_app_asks_for_sends_them_at_once() {
     let kept = removed_without_room(&world, &mut a, 1_000);
     a.sync_now();
     let (at, grants) = sent_again(&mut a, 2_000);
-    assert_eq!((at, grants), (2_000, kept));
+    assert_eq!((at, &grants), (2_000, &kept));
+    // Asked again and again, the next try by itself comes no later.
+    for now in 2_000..2_006 {
+        refuse(&mut a, 0, now);
+        a.sync_now();
+        assert_eq!(sent_again(&mut a, now).0, now);
+    }
+    refuse(&mut a, 0, 3_000);
+    let later = SyncOptions::default().retry_later;
+    assert_eq!(sent_again(&mut a, 3_000).0, 3_000 + later);
 }
 
 #[test]
