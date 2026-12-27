@@ -84,8 +84,8 @@ fn shown(b: &DatabaseSync) -> Option<(&'static str, Option<u64>)> {
     error.map(|error| (error.name, error.retry_at))
 }
 
-fn no_room(again_at: u64) -> Option<(&'static str, Option<u64>)> {
-    Some((FULL.name(), Some(again_at)))
+fn no_room(again_at: u64) -> (&'static str, Option<u64>) {
+    (FULL.name(), Some(again_at))
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn a_relay_with_no_room_for_a_day_is_asked_less_and_less_often() {
         }
         assert_eq!(puts(&mut b, now), None);
         let wakes = b.wakes_at(true, true).expect("a time to try again");
-        assert_eq!(shown(&b), no_room(wakes));
+        assert_eq!(shown(&b), Some(no_room(wakes)));
         assert!(wakes > now);
         now = wakes;
     }
@@ -152,7 +152,7 @@ fn a_new_connection_neither_shortens_the_wait_nor_hides_it() {
     b.connection_closed();
     b.logged_in();
     quiet(&mut b);
-    assert_eq!(shown(&b), no_room(MINUTE));
+    assert_eq!(shown(&b), Some(no_room(MINUTE)));
     assert_eq!(puts(&mut b, MINUTE - 1), None);
     assert!(puts(&mut b, MINUTE).is_some());
 }
@@ -167,7 +167,7 @@ fn an_app_that_asks_for_sync_or_starts_it_need_not_wait() {
         assert_eq!(shown(&b), None);
         let sent = puts(&mut b, 1).unwrap();
         refuse(&mut b, &sent, 1);
-        assert_eq!(shown(&b), no_room(1 + 2 * MINUTE));
+        assert_eq!(shown(&b), Some(no_room(1 + 2 * MINUTE)));
     }
 }
 
@@ -202,7 +202,7 @@ fn a_later_error_is_shown_first() {
     assert_eq!(b.status(State::Connecting).error, Some(later));
     b.heads_due = true;
     assert_eq!(puts(&mut b, 1_000), None, "the exchange ends");
-    assert_eq!(shown(&b), no_room(MINUTE));
+    assert_eq!(shown(&b), Some(no_room(MINUTE)));
 }
 
 /// The relay refuses the whole request, not each batch: the database goes on all the same.
@@ -211,7 +211,7 @@ fn a_put_refused_whole_for_lack_of_room_goes_again_too() {
     let (_, mut b, _) = with_batches(2);
     let sent = puts(&mut b, 0).unwrap();
     b.put_has_no_room(&sent, 0);
-    assert_eq!(shown(&b), no_room(MINUTE));
+    assert_eq!(shown(&b), Some(no_room(MINUTE)));
     assert_ne!(b.status(State::Connecting).state, State::Stopped);
     assert_eq!(puts(&mut b, MINUTE - 1), None);
     assert!(puts(&mut b, MINUTE).is_some());
@@ -230,6 +230,6 @@ fn a_longer_retry_later_counts() {
         let sent = puts(&mut b, now).unwrap();
         refuse(&mut b, &sent, now);
         now += 2 * 60 * MINUTE;
-        assert_eq!(shown(&b), no_room(now));
+        assert_eq!(shown(&b), Some(no_room(now)));
     }
 }
