@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cairndb_crypto::RandomSource;
 
+use super::room_wait::LONGEST_WAIT;
 use super::{DatabaseSync, Requested, Session};
 use crate::SendError;
 use crate::batch::{Header, OwnChain, Received, Waiting, open, span};
@@ -1322,9 +1323,26 @@ impl DatabaseSync {
         });
     }
 
-    /// The relay answered `unknownDevice` or `unknownEpoch`: it lacks an entry this device
-    /// holds. Every entry held that is neither one of the relay's last heads nor an ancestor of
-    /// one goes into the outbox, parents first, unless it is there already (7.5, "Order").
+    /// How long the entries wait after the relay answered `unknownParent`: not at all the first
+    /// time, then `retryLater`, then twice as long each time, up to an hour, until it stores an
+    /// entry made here. So a relay that goes on saying so, or that says it lacks the whole
+    /// list, does not get the list again without pause.
+    pub(super) fn next_parents_wait(&mut self) -> u64 {
+        let asked = self.parents_asked;
+        self.parents_asked = asked.saturating_add(1);
+        let Some(doublings) = asked.checked_sub(1) else {
+            return 0;
+        };
+        let retry_later = self.options.retry_later;
+        let factor = 1u64.checked_shl(doublings).unwrap_or(u64::MAX);
+        let wait = retry_later.saturating_mul(factor);
+        wait.min(LONGEST_WAIT.max(retry_later))
+    }
+
+    /// The relay answered `unknownDevice`, `unknownEpoch` or `unknownParent`: it lacks an entry
+    /// this device holds. Every entry held that is neither one of the relay's last heads nor an
+    /// ancestor of one goes into the outbox, parents first, unless it is there already (7.5,
+    /// "Order").
     pub(super) fn send_entries_relay_lacks(&mut self, out: &mut Vec<Action>) {
         let Some(relay) = &self.relay else {
             self.heads_due = true;
@@ -1363,6 +1381,10 @@ impl DatabaseSync {
         self.passed_on
             .extend(lacking.iter().map(|entry| entry.hash()));
         self.outbox_entries.extend(entries);
+        // One that waits already may be built on one of these.
+        let number = |bytes: &Vec<u8>| Entry::decode(bytes).map_or(0, |e| e.body().number);
+        let outbox = self.outbox_entries.make_contiguous();
+        outbox.sort_by_cached_key(number);
         self.keep_outbox(out);
     }
 

@@ -2,7 +2,7 @@
 //! section 7.5, "No room").
 
 /// The longest wait.
-const LONGEST_WAIT: u64 = 60 * 60 * 1000;
+pub(super) const LONGEST_WAIT: u64 = 60 * 60 * 1000;
 
 /// `retryLater` the first time, then twice as long each time, up to an hour. It starts anew once
 /// the relay has room, or the app asks for a try.

@@ -205,6 +205,22 @@ impl World {
         }
     }
 
+    /// The relay's operator puts a backup of its store back, and every connection ends.
+    pub(crate) fn restore_relay(&mut self, backup: MemoryStore) {
+        let store = Store {
+            inner: backup,
+            pruned: self.pruned.clone(),
+            changed: self.changed.clone(),
+        };
+        self.relay = Relay::new(Settings::new(ORIGIN), store);
+        for at in 0..self.devices.len() {
+            if !self.devices[at].offline && self.devices[at].host.is_some() {
+                self.lose_network(at);
+                self.regain_network(at);
+            }
+        }
+    }
+
     /// Notes a login or a report device `at` sends.
     pub(crate) fn note_signed(&mut self, at: usize, bytes: &[u8]) {
         let Ok(message) = Message::decode(bytes) else {

@@ -386,32 +386,42 @@ impl DatabaseSync {
         Ok(())
     }
 
-    /// Drops the grants of the outbox for an epoch that no entry starts any more, or to a device
-    /// that none adds, as the relay refused the entry of this device that did.
+    /// Drops the grants of the outbox for an epoch that no entry starts any more, as the relay
+    /// refused the entry of this device that did, and those to a device that is not current: one
+    /// that no entry adds any more, or one removed since. The latter stay while the device may be
+    /// current again: while a removal or a reset of this device waits for its answer, since the
+    /// relay can refuse it, and when only the entry that adds the device does not stand (6.4).
     pub(super) fn drop_grants_without_entry(&mut self) {
         let list = &self.list;
+        let state = list.state();
+        let own_change = self.is_change_signed();
+        let may_return = |device: &Fingerprint| {
+            let mut ids = state.known_device_ids().get(device).into_iter().flatten();
+            own_change || ids.any(|id| state.unfounded().contains(id))
+        };
         self.outbox_grants.retain(|grant| {
             GrantHeader::read(grant).map_or(true, |header| {
-                list.public_keys(&header.recipient).is_some()
-                    && !list.opening_key_checks(header.epoch).is_empty()
+                let recipient = &header.recipient;
+                let gets_it = *recipient == list.identity()
+                    || state.is_current(recipient)
+                    || list.public_keys(recipient).is_some() && may_return(recipient);
+                gets_it && !list.opening_key_checks(header.epoch).is_empty()
             })
         });
     }
 
-    /// Whether the entry that adds the recipient of `grant` is still to be sent, or among
-    /// `again`, those the relay refused for now. Until it has that entry, the relay refuses the
-    /// grant too. Without its grants the new device could read nothing, not even say so: its
-    /// reports are sealed under a key as well.
-    pub(super) fn waits_for_its_device(&self, grant: &[u8], again: &[Vec<u8>]) -> bool {
-        let Ok(header) = GrantHeader::read(grant) else {
-            return false;
-        };
+    /// The devices whose `addDevice` is still to be sent, or among `again`, those the relay
+    /// refused for now. Until it has that entry, the relay refuses the grants to the device too.
+    /// Without them the new device could read nothing, not even say so: its reports are sealed
+    /// under a key as well.
+    pub(super) fn devices_to_add(&self, again: &[Vec<u8>]) -> BTreeSet<Fingerprint> {
         let entries = again.iter().chain(&self.outbox_entries);
-        let mut entries = entries.filter_map(|bytes| Entry::decode(bytes).ok());
-        entries.any(|entry| {
-            matches!(&entry.body().kind, Kind::AddDevice { device_keys }
-                if device_keys.fingerprint() == header.recipient)
-        })
+        let entries = entries.filter_map(|bytes| Entry::decode(bytes).ok());
+        let added = entries.filter_map(|entry| match &entry.body().kind {
+            Kind::AddDevice { device_keys } => Some(device_keys.fingerprint()),
+            _ => None,
+        });
+        added.collect()
     }
 
     /// The heads of the list as the relay holds it: own entries waiting in the outbox are
@@ -946,6 +956,8 @@ impl DatabaseSync {
         });
         if let Some(add) = add {
             self.forget_own_entry(&add, out);
+            self.drop_grants_without_entry();
+            self.keep_outbox(out);
         }
         let old = previous.keys.public_keys().fingerprint();
         self.device = previous.keys;

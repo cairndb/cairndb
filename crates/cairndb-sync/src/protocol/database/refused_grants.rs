@@ -31,12 +31,12 @@ impl RefusedGrants {
 }
 
 impl DatabaseSync {
-    /// The relay answered for `sent` grants and refused `refused` of them for lack of room, which
-    /// wait now ([`RoomWait`]).
-    pub(super) fn keep_refused_grants(&mut self, refused: Vec<Vec<u8>>, sent: usize, now: u64) {
+    /// The relay stored `stored` of the grants sent and refused `refused` of them for lack of room,
+    /// which wait now ([`RoomWait`]).
+    pub(super) fn keep_refused_grants(&mut self, refused: Vec<Vec<u8>>, stored: usize, now: u64) {
         let waiting = &mut self.refused_grants;
         if refused.is_empty() {
-            if sent > 0 && waiting.is_empty() {
+            if stored > 0 && waiting.is_empty() {
                 waiting.wait.start_anew();
             }
             return;
@@ -63,10 +63,19 @@ impl DatabaseSync {
         self.refused_grants.wait.ends_at()
     }
 
-    /// The time for the status, while they wait or are on their way again.
+    /// The time for the status, while they wait or are on their way again. A grant that waits for
+    /// the entry adding its device does not count: the relay did not say that it has no room.
     pub(super) fn refused_grants_shown_at(&self) -> Option<u64> {
-        let waits = !self.refused_grants.is_empty() || !self.outbox_grants.is_empty();
-        self.refused_grants.wait.shown_at().filter(|_| waits)
+        let shown_at = self.refused_grants.wait.shown_at()?;
+        let on_their_way = || {
+            let to_add = self.devices_to_add(&[]);
+            self.outbox_grants.iter().any(|grant| {
+                GrantHeader::read(grant).is_ok_and(|header| !to_add.contains(&header.recipient))
+            })
+        };
+        let waits =
+            !self.refused_grants.is_empty() || !self.outbox_grants.is_empty() && on_their_way();
+        waits.then_some(shown_at)
     }
 
     /// Sends them again once their time has come.

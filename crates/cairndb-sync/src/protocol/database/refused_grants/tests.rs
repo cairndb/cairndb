@@ -3,10 +3,11 @@
 #[cfg(target_family = "wasm")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
-use cairndb_crypto::GrantHeader;
+use cairndb_crypto::{GrantHeader, PrivateKeys, Seeds};
 
 use super::super::DatabaseSync;
 use super::super::tests::two;
+use crate::device_list::KeyBytes;
 use crate::protocol::codes::ErrorCode;
 use crate::protocol::events::Action;
 use crate::protocol::message::{Body, Outcome, Value};
@@ -143,4 +144,31 @@ fn a_grant_to_a_device_removed_since_is_let_go() {
     let (_, grants) = sent_again(&mut a, 1_000 + SyncOptions::default().retry_later);
     let to_b = |grant: &Vec<u8>| GrantHeader::read(grant).unwrap().recipient == b;
     assert!(!grants.iter().any(to_b));
+}
+
+/// Grants for which there was no room are on their way again, and new ones for a device whose
+/// entry the relay does not take yet are refused with it: that says nothing about the room.
+#[test]
+fn grants_that_wait_for_their_device_say_nothing_about_the_room() {
+    let (world, mut a, _) = two();
+    let kept = removed_without_room(&world, &mut a, 1_000);
+    let (at, _) = sent_again(&mut a, 1_000);
+    refuse(&mut a, 0, at);
+    let next = a.refused_grants_wake_at();
+    a.refused_grants_tick(next.unwrap());
+    let shown = a.refused_grants_shown_at();
+    assert!(shown.is_some() && a.outbox_grants.len() == kept.len());
+    // Those go; then only the new device's are left.
+    a.outbox_grants.clear();
+    let new = PrivateKeys::from_seeds(&Seeds::generate(&world.random).unwrap());
+    let keys = KeyBytes::of(new.public_keys());
+    a.add_paired_device(&keys, &world.random, &mut Vec::new())
+        .unwrap();
+    assert_eq!(a.refused_grants_shown_at(), None);
+    let grants = a.outbox_grants.len();
+    let mut results = vec![answer(ErrorCode::RateLimited.code())];
+    results.extend(vec![answer(ErrorCode::InvalidEntry.code()); grants]);
+    a.appended(1, grants, &results, 5_000, &mut Vec::new());
+    assert_eq!(a.outbox_grants.len(), grants);
+    assert!(a.refused_grants.wait.shown_at().is_some(), "no new start");
 }
