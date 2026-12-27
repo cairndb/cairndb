@@ -43,11 +43,23 @@ pub(crate) fn read_keys(
     name: &str,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Vec<Key>>, String> {
+    read_secret(variable, name, warnings)?
+        .map(|(name, text)| parse_keys(&name, &text))
+        .transpose()
+}
+
+/// The text in the variable `name`, or in the file that `name` with `_FILE` names, with the name
+/// of the variable that gave it; `None` when neither is set. The text is wiped from memory once
+/// dropped. Adds to `warnings` when other users can read the file.
+pub(crate) fn read_secret(
+    variable: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Option<(String, Zeroizing<String>)>, String> {
     let file = format!("{name}_FILE");
-    // The keys' text is wiped from memory once read.
     match (variable(name).map(Zeroizing::new), variable(&file)) {
         (None, None) => Ok(None),
-        (Some(text), None) => parse_keys(name, &text).map(Some),
+        (Some(text), None) => Ok(Some((name.to_owned(), text))),
         (None, Some(path)) => {
             let text = std::fs::read_to_string(&path)
                 .map(Zeroizing::new)
@@ -58,7 +70,7 @@ pub(crate) fn read_keys(
                      make it readable by the relay's user only (chmod 600)"
                 ));
             }
-            parse_keys(&file, &text).map(Some)
+            Ok(Some((file, text)))
         }
         (Some(_), Some(_)) => Err(format!("{name} and {file}: set only one")),
     }

@@ -15,9 +15,11 @@
 //!   (`user_version`): another file, or a format this program does not know, is refused.
 //! - **Blobs** are in the same file, in parts as they arrive, so that a blob's checks and its
 //!   deletion are in the same transactions as the rest. Each blob's row keeps the SHA-256 state of
-//!   its bytes so far, so the last part only finishes the hash.
+//!   its bytes so far, so the last part only finishes the hash. With an object storage, attachment
+//!   content leaves the file once an object holds it (`objects`).
 
 mod accounts;
+mod objects;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -41,9 +43,9 @@ const APPLICATION_ID: i64 = 0x4344_4252;
 /// Formats 1 (before each blob kept its hash state) and 2 (before the deletion pass kept its
 /// times) were never released, and are refused; formats 3 (before blobs kept their marks),
 /// 4 (before grants were found by recipient and kept their epoch), 5 (before cut-offs that
-/// are too low were kept) and 6 (before the bytes of each database and account were kept) are
-/// upgraded at open.
-const FORMAT: i64 = 7;
+/// are too low were kept), 6 (before the bytes of each database and account were kept) and 7
+/// (before an object storage could hold attachment content) are upgraded at open.
+const FORMAT: i64 = 8;
 
 /// What format 3 lacks.
 const MARKS: &str = "
@@ -262,11 +264,12 @@ impl SqliteStore {
             db.execute_batch(LOW_CUTOFFS)?;
             db.execute_batch(GRANTS_BY_RECIPIENT)?;
             accounts::add(db)?;
+            objects::add(db)?;
             db.pragma_update(None, "application_id", APPLICATION_ID)?;
             db.pragma_update(None, "user_version", FORMAT)?;
             return Ok(());
         }
-        if application == APPLICATION_ID && (3..=6).contains(&version) {
+        if application == APPLICATION_ID && (3..=7).contains(&version) {
             db.execute_batch(MARKS)?;
             db.execute_batch(LOW_CUTOFFS)?;
             if version < 5 {
@@ -274,7 +277,10 @@ impl SqliteStore {
                 fill_grant_epochs(db)?;
                 db.execute_batch(GRANTS_BY_RECIPIENT)?;
             }
-            accounts::add(db)?;
+            if version < 7 {
+                accounts::add(db)?;
+            }
+            objects::add(db)?;
             db.pragma_update(None, "user_version", FORMAT)?;
             return Ok(());
         }
@@ -284,6 +290,11 @@ impl SqliteStore {
             )));
         }
         Ok(())
+    }
+
+    /// Whether an object storage holds any blob's bytes: the relay then needs it.
+    pub(crate) fn any_moved(&self) -> rusqlite::Result<bool> {
+        objects::any_moved(&self.db)
     }
 }
 
@@ -710,7 +721,7 @@ impl RelayStore for SqliteStore {
     fn blob(&self, sync_id: &SyncId, address: &Hash) -> rusqlite::Result<Option<BlobInfo>> {
         self.db
             .prepare_cached(
-                "SELECT stored, size, uploader, snapshot, hash_state, touched FROM blobs
+                "SELECT stored, size, uploader, snapshot, hash_state, touched, object FROM blobs
                  WHERE sync_id = ?1 AND address = ?2",
             )?
             .query_row(params![sync_id, address], |row| {
@@ -721,6 +732,7 @@ impl RelayStore for SqliteStore {
                     snapshot: row.get(3)?,
                     hash_state: row.get(4)?,
                     touched: row.get(5)?,
+                    object: row.get(6)?,
                 })
             })
             .optional()
@@ -824,6 +836,35 @@ impl RelayStore for SqliteStore {
             .prepare_cached("DELETE FROM blobs WHERE sync_id = ?1 AND address = ?2")?
             .execute(params![sync_id, address])?;
         Ok(())
+    }
+
+    fn blob_to_move(
+        &self,
+        after: Option<(&SyncId, &Hash)>,
+        largest: u64,
+    ) -> rusqlite::Result<Option<(SyncId, Hash, u64)>> {
+        objects::blob_to_move(&self.db, after, largest)
+    }
+
+    fn move_blob(
+        &mut self,
+        sync_id: &SyncId,
+        address: &Hash,
+        object: &str,
+    ) -> rusqlite::Result<bool> {
+        objects::move_blob(&self.db, sync_id, address, object)
+    }
+
+    fn list_object(&mut self, object: &str) -> rusqlite::Result<()> {
+        objects::list(&self.db, object)
+    }
+
+    fn listed_object(&self, after: &str) -> rusqlite::Result<Option<String>> {
+        objects::listed(&self.db, after)
+    }
+
+    fn unlist_object(&mut self, object: &str) -> rusqlite::Result<()> {
+        objects::unlist(&self.db, object)
     }
 
     fn blob_marks(&self, sync_id: &SyncId) -> rusqlite::Result<Vec<BlobMark>> {
@@ -1191,6 +1232,7 @@ mod tests {
             snapshot: true,
             hash_state: vec![1],
             touched: 1,
+            object: None,
         };
         store.create_blob(&SYNC_ID, &[5; 32], info).unwrap();
         store
@@ -1234,17 +1276,24 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one store of each format, checked in full"
+    )]
     fn older_formats_gain_what_they_lack_at_open() {
         let dir = std::env::temp_dir().join(format!("cairndb-relay-f3-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for format in [3, 4, 5, 6] {
+        for format in [3, 4, 5, 6, 7] {
             let path = dir.join(format!("format{format}.sqlite3"));
             drop(SqliteStore::open(&path).unwrap());
             let old = Connection::open(&path).unwrap();
             if format < 6 {
                 old.execute_batch("DROP TABLE low_cutoffs").unwrap();
             }
-            accounts::remove(&old).unwrap();
+            objects::remove(&old).unwrap();
+            if format < 7 {
+                accounts::remove(&old).unwrap();
+            }
             if format < 5 {
                 // The grants table as format 4 kept it, without epochs, holding one grant of
                 // epoch 3.
@@ -1262,6 +1311,13 @@ mod tests {
                 )
                 .unwrap();
             }
+            // A database of an account, before what it stores, as format 7 keeps the sum.
+            old.execute(
+                "INSERT INTO databases (sync_id, identity, created, admission)
+                 VALUES (?1, ?2, 1, ?3)",
+                params![SYNC_ID, [2_u8; 32], [3_u8; 32]],
+            )
+            .unwrap();
             let mut grant = vec![0; 100];
             grant[19..23].copy_from_slice(&3_u32.to_be_bytes());
             let epoch = if format < 5 { "" } else { ", 3" };
@@ -1273,28 +1329,39 @@ mod tests {
             if format == 3 {
                 old.execute_batch("DROP TABLE blob_marks").unwrap();
             }
-            // A database of an account, with a batch of 40 bytes.
-            old.execute(
-                "INSERT INTO databases (sync_id, identity, created, admission)
-                 VALUES (?1, ?2, 1, ?3)",
-                params![SYNC_ID, [2_u8; 32], [3_u8; 32]],
-            )
-            .unwrap();
+            // A batch of 40 bytes.
             old.execute(
                 "INSERT INTO batches (sync_id, device_id, number, bytes) VALUES (?1, ?2, 1, ?3)",
                 params![SYNC_ID, [4_u8; 16], [0_u8; 40].as_slice()],
             )
             .unwrap();
+            // An attachment of 5 bytes.
+            old.execute(
+                "INSERT INTO blobs
+                 (sync_id, address, size, stored, uploader, snapshot, hash_state, touched)
+                 VALUES (?1, ?2, 5, 5, ?3, 0, x'', 1)",
+                params![SYNC_ID, [6_u8; 32], [1_u8; 32]],
+            )
+            .unwrap();
             old.pragma_update(None, "user_version", format).unwrap();
             drop(old);
             let mut store = SqliteStore::open(&path).unwrap();
-            for (number, used) in [(2, 140), (3, 150)] {
+            for (number, used) in [(2, 145), (3, 155)] {
                 assert_eq!(store.used(&SYNC_ID).unwrap(), used, "format {format}");
                 assert_eq!(store.account(&[3; 32]).unwrap().used, used);
                 store
                     .put_batch(&SYNC_ID, &[4; 16], number, &[0; 10])
                     .unwrap();
             }
+            // The attachment stored before can move, and its object is listed once it is deleted.
+            assert_eq!(
+                store.blob_to_move(None, 100).unwrap(),
+                Some((SYNC_ID, [6; 32], 5))
+            );
+            store.list_object("object").unwrap();
+            assert!(store.move_blob(&SYNC_ID, &[6; 32], "object").unwrap());
+            store.delete_blob(&SYNC_ID, &[6; 32]).unwrap();
+            assert_eq!(store.listed_object("").unwrap().as_deref(), Some("object"));
             let mark = BlobMark {
                 address: [5; 32],
                 device: [1; 32],
@@ -1447,6 +1514,7 @@ mod tests {
                 snapshot: false,
                 hash_state: Vec::new(),
                 touched,
+                object: None,
             };
             store.create_blob(&SYNC_ID, &address, info).unwrap();
             store

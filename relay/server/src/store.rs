@@ -84,6 +84,9 @@ pub struct BlobInfo {
     /// When it was started or its last part was stored: a blob left unfinished is deleted a
     /// while after (10.3).
     pub touched: u64,
+    /// The object of the operator's object storage that holds the bytes; `None` while the store
+    /// itself does ([`Relay::start_blob_move`](crate::Relay::start_blob_move)).
+    pub object: Option<String>,
 }
 
 impl BlobInfo {
@@ -509,7 +512,7 @@ pub trait RelayStore {
         now: u64,
     ) -> Result<(), Self::Error>;
 
-    /// Up to `length` bytes of the blob at `address`, from `start`.
+    /// Up to `length` bytes of the blob at `address`, from `start`: none when an object holds them.
     ///
     /// # Errors
     ///
@@ -522,7 +525,9 @@ pub trait RelayStore {
         length: usize,
     ) -> Result<Vec<u8>, Self::Error>;
 
-    /// Deletes the blob at `address`, with its marks.
+    /// Deletes the blob at `address`, with its marks. The object that holds its bytes, if one does,
+    /// is then listed as one to delete, in the same transaction, as with any other deletion of a
+    /// blob ([`RelayStore::purge_dropped`] too).
     ///
     /// # Errors
     ///
@@ -569,6 +574,72 @@ pub trait RelayStore {
     ///
     /// The store's error.
     fn unmark_device(&mut self, sync_id: &SyncId, device: &Fingerprint) -> Result<(), Self::Error>;
+
+    // Attachment content in an object storage (`objects`), for a store that names objects in
+    // `BlobInfo::object`. By default no blob is moved.
+
+    /// The first blob after `after`, by sync id and address, that is whole, not empty, at most
+    /// `largest` bytes, attachment content of a database that is not dropped, and whose bytes the
+    /// store itself holds; with its size.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn blob_to_move(
+        &self,
+        after: Option<(&SyncId, &Hash)>,
+        largest: u64,
+    ) -> Result<Option<(SyncId, Hash, u64)>, Self::Error> {
+        let _ = (after, largest);
+        Ok(None)
+    }
+
+    /// Names `object` as what holds the blob's bytes, takes it off the list of objects to delete,
+    /// and deletes the bytes from the store. Returns false, and changes nothing, unless `object` is
+    /// on the list and the blob is there, whole, with its bytes in the store.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn move_blob(
+        &mut self,
+        sync_id: &SyncId,
+        address: &Hash,
+        object: &str,
+    ) -> Result<bool, Self::Error> {
+        let _ = (sync_id, address, object);
+        Ok(false)
+    }
+
+    /// Lists `object` as one to delete.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn list_object(&mut self, object: &str) -> Result<(), Self::Error> {
+        let _ = object;
+        Ok(())
+    }
+
+    /// The first object after `after`, by name, that is listed as one to delete.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn listed_object(&self, after: &str) -> Result<Option<String>, Self::Error> {
+        let _ = after;
+        Ok(None)
+    }
+
+    /// Takes `object` off that list.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn unlist_object(&mut self, object: &str) -> Result<(), Self::Error> {
+        let _ = object;
+        Ok(())
+    }
 
     // Cut-offs that are too low.
 

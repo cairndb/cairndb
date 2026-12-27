@@ -271,6 +271,7 @@ mod tests {
             snapshot: false,
             hash_state: Vec::new(),
             touched: 1,
+            object: None,
         }
     }
 

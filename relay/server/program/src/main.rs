@@ -58,13 +58,17 @@ fn main() -> ExitCode {
 /// that programs the relay starts do not inherit the keys and nothing in it reads them again.
 /// The system keeps the environment the process started with: on Linux, whoever may read
 /// `/proc/<pid>/environ` (the same user, or root) still sees the keys there. The key files
-/// (`CAIRNDB_RELAY_ADMISSION_KEYS_FILE`, `CAIRNDB_RELAY_ACCOUNT_KEYS_FILE`) keep them out of it.
+/// (such as `CAIRNDB_RELAY_ADMISSION_KEYS_FILE`) keep them out of it.
 #[allow(
     unsafe_code,
     reason = "removing a variable from the environment, before any other thread runs"
 )]
 fn forget_keys() {
-    for name in ["CAIRNDB_RELAY_ADMISSION_KEYS", "CAIRNDB_RELAY_ACCOUNT_KEYS"] {
+    for name in [
+        "CAIRNDB_RELAY_ADMISSION_KEYS",
+        "CAIRNDB_RELAY_ACCOUNT_KEYS",
+        "CAIRNDB_RELAY_S3_SECRET",
+    ] {
         if std::env::var_os(name).is_some() {
             // SAFETY: called from `main` before the runtime or any other thread is started, so
             // no other thread can be reading or writing the environment at the same time.

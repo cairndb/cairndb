@@ -11,7 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairndb_crypto::OsRandom;
 use cairndb_relay::{
-    Access, Account, BlobUpload, ConnectionId, Deleted, Output, Relay, RelayStore,
+    Access, Account, BlobBytes, BlobMove, BlobUpload, ConnectionId, Deleted, Output, Relay,
+    RelayStore,
 };
 use cairndb_sync::device_list::{Hash, SyncId};
 use cairndb_sync::protocol::{Body, ErrorCode, MAX_MESSAGE_BYTES, Message, Value};
@@ -163,12 +164,12 @@ pub(crate) enum Command {
         key: BlobKey,
         reply: oneshot::Sender<Result<Option<(u64, u64)>, ErrorCode>>,
     },
-    /// Up to 4 MiB of a whole blob from `start`, and its size.
+    /// Up to 4 MiB of a whole blob from `start`, or where to read them, and its size.
     GetBlob {
         key: BlobKey,
         start: u64,
         end: Option<u64>,
-        reply: oneshot::Sender<Result<(Vec<u8>, u64), ErrorCode>>,
+        reply: oneshot::Sender<Result<(BlobBytes, u64), ErrorCode>>,
     },
     /// Deletes snapshot content.
     DeleteBlob {
@@ -182,9 +183,42 @@ pub(crate) enum Command {
         request: AccountRequest,
         reply: oneshot::Sender<Result<Account, ErrorCode>>,
     },
+    /// A step of moving content to the object storage, or of deleting an object there.
+    Object(ObjectRequest),
     /// The program is stopping: `goodbye` to every WebSocket, then the relay and its store are
     /// closed and the thread ends. The reply comes once the store is closed.
     Stop { reply: oneshot::Sender<()> },
+}
+
+/// What the thread of the object storage asks (`object_mover`).
+pub(crate) enum ObjectRequest {
+    /// To begin the move of the next blob after `after`, to an object named with `id`.
+    StartMove {
+        after: Option<BlobMove>,
+        id: [u8; 8],
+        reply: oneshot::Sender<Result<Option<BlobMove>, ErrorCode>>,
+    },
+    /// Up to 4 MiB of the blob from `start`; none once it is deleted.
+    ReadMove {
+        blob: BlobMove,
+        start: u64,
+        reply: oneshot::Sender<Result<Vec<u8>, ErrorCode>>,
+    },
+    /// The storage holds the object: whether the blob is still there and now moved.
+    FinishMove {
+        blob: BlobMove,
+        reply: oneshot::Sender<Result<bool, ErrorCode>>,
+    },
+    /// The next object to delete after `after`.
+    NextDeletion {
+        after: String,
+        reply: oneshot::Sender<Result<Option<String>, ErrorCode>>,
+    },
+    /// The storage no longer holds the object.
+    Deleted {
+        object: String,
+        reply: oneshot::Sender<Result<(), ErrorCode>>,
+    },
 }
 
 /// What goes with the reply to a connection's request: its place, and its turn, given back when
@@ -345,6 +379,7 @@ fn handle<S: RelayStore, A: Access>(
             let _ = reply.send(result);
             return (out, None);
         }
+        Command::Object(request) => handle_object(relay, request),
         Command::Stop { .. } => unreachable!("handled by the loop"),
     }
     (Vec::new(), None)
@@ -406,7 +441,7 @@ fn handle_blob<S: RelayStore, A: Access>(relay: &mut Relay<S, A>, command: Comma
             reply,
         } => {
             let range = (start, end);
-            let result = relay.get_blob(
+            let result = relay.find_blob_bytes(
                 &key.token,
                 key.app(),
                 &key.sync_id,
@@ -421,6 +456,27 @@ fn handle_blob<S: RelayStore, A: Access>(relay: &mut Relay<S, A>, command: Comma
             let _ = reply.send(result);
         }
         _ => unreachable!("only blob requests come here"),
+    }
+}
+
+/// A step of the object storage's thread, answered on its reply channel.
+fn handle_object<S: RelayStore, A: Access>(relay: &mut Relay<S, A>, request: ObjectRequest) {
+    match request {
+        ObjectRequest::StartMove { after, id, reply } => {
+            let _ = reply.send(relay.start_blob_move(after.as_ref(), id));
+        }
+        ObjectRequest::ReadMove { blob, start, reply } => {
+            let _ = reply.send(relay.read_blob_move(&blob, start));
+        }
+        ObjectRequest::FinishMove { blob, reply } => {
+            let _ = reply.send(relay.finish_blob_move(&blob));
+        }
+        ObjectRequest::NextDeletion { after, reply } => {
+            let _ = reply.send(relay.object_to_delete(&after));
+        }
+        ObjectRequest::Deleted { object, reply } => {
+            let _ = reply.send(relay.object_deleted(&object));
+        }
     }
 }
 

@@ -13,6 +13,8 @@
 //! - `reports`, `snapshots`: `putReport` and `fetchReports` (8.1), `putSnapshot` and
 //!   `fetchSnapshot` (8.4).
 //! - `blobs`: blob uploads, downloads and `DELETE` (4.1).
+//! - `objects`: attachment content moved to an object storage of the operator's, and the deletion
+//!   of its objects (10.1).
 //! - `mailbox`: the pairing mailbox (9.4).
 //! - `deletion`: the deletion pass: covered batches, old snapshots, removed devices' batches
 //!   above their cut-offs, and unfinished blobs (6.7, 8.4, 10.3).
@@ -37,6 +39,7 @@ mod limits;
 mod login;
 mod mailbox;
 mod memory;
+mod objects;
 mod quota;
 mod relay;
 mod reports;
@@ -51,9 +54,10 @@ pub use admission::{
     ADMISSION_TOKEN_LONGEST_LIFE, ADMISSION_TOKEN_VERSION, MAX_ADMISSION_SUBJECT, TokenAdmission,
     admission_token,
 };
-pub use blobs::{BlobUpload, Deleted, MAX_BLOB_READ};
+pub use blobs::{BlobBytes, BlobUpload, Deleted, MAX_BLOB_READ};
 pub use limits::address_key;
 pub use memory::MemoryStore;
+pub use objects::BlobMove;
 pub use relay::{ConnectionId, Output, Relay};
 pub use settings::{InvalidSetting, Settings};
 pub use store::{
