@@ -1357,6 +1357,44 @@ impl DatabaseSync {
         }
     }
 
+    /// The relay's answer `result`, 0 for stored, to the entry `hash` sent to it. `parents_wait`
+    /// gets how long the entries wait if the relay lacks a parent of this one. Returns whether
+    /// that is all there is to do for the entry.
+    fn sent_entry_answered(
+        &mut self,
+        hash: &Hash,
+        result: u64,
+        parents_wait: &mut Option<u64>,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let code = ErrorCode::from_code(result).unwrap_or(ErrorCode::Internal);
+        let handling = (result != 0).then(|| code.handling());
+        // One built on an entry refused before it in this answer left the list with that.
+        if result == ErrorCode::UnknownParent.code()
+            && parents_wait.is_none()
+            && self.list.entry(hash).is_some()
+        {
+            *parents_wait = Some(self.next_parents_wait());
+        }
+        if result != 0 && self.own_entry_refused(hash, code, now, out) {
+            return true;
+        }
+        if code == ErrorCode::ListChanged {
+            // Another entry than a removal is refused so for the number of heads.
+            self.own_entry_answered(hash, result, out);
+            self.entries_due = true;
+            return true;
+        }
+        if result == 0 && !self.passed_on.contains(hash) {
+            self.parents_asked = 0;
+        }
+        if result == 0 || matches!(handling, Some(Handling::Report | Handling::Drop)) {
+            self.own_entry_answered(hash, result, out);
+        }
+        false
+    }
+
     /// The relay's `results` for an `appendEntries` of the first `entries` entries and
     /// `grants` grants of the outbox, entries first. Those stored leave the outbox; those
     /// refused with an error to fix or retry stay, and the database waits before sending them
@@ -1394,32 +1432,9 @@ impl DatabaseSync {
                     .get(place)
                     .and_then(|bytes| Entry::decode(bytes).ok())
                     .map(|entry| entry.hash())
+                && self.sent_entry_answered(&hash, outcome.code, &mut parents_wait, now, out)
             {
-                let code = ErrorCode::from_code(outcome.code).unwrap_or(ErrorCode::Internal);
-                let handling = (outcome.code != 0).then(|| code.handling());
-                // One built on an entry refused before it in this answer left the list with that.
-                if outcome.code == ErrorCode::UnknownParent.code()
-                    && parents_wait.is_none()
-                    && self.list.entry(&hash).is_some()
-                {
-                    parents_wait = Some(self.next_parents_wait());
-                }
-                if outcome.code != 0 && self.own_entry_refused(&hash, code, now, out) {
-                    continue;
-                }
-                if code == ErrorCode::ListChanged {
-                    // Another entry than a removal is refused so for the number of heads.
-                    self.own_entry_answered(&hash, outcome.code, out);
-                    self.entries_due = true;
-                    continue;
-                }
-                if outcome.code == 0 && !self.passed_on.contains(&hash) {
-                    self.parents_asked = 0;
-                }
-                if outcome.code == 0 || matches!(handling, Some(Handling::Report | Handling::Drop))
-                {
-                    self.own_entry_answered(&hash, outcome.code, out);
-                }
+                continue;
             }
             if outcome.code == 0 {
                 stored_grants += usize::from(place >= entries);
