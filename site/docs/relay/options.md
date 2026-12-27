@@ -33,8 +33,18 @@ The settings marked "With `token`" are for that admission only: with another one
 | `CAIRNDB_RELAY_ADMISSION_KEYS_FILE` | path | none | With `token`: a file of admission keys, each 64 hexadecimal digits, one per line |
 | `CAIRNDB_RELAY_ADMISSION_KEYS` | keys, separated by commas | none | With `token`: the admission keys, if not in a file (set only one of the two) |
 | `CAIRNDB_RELAY_ADMISSION_TOKEN_MINUTES` | number, at least 1 | 60 | With `token`: how far ahead a token's expiry may be |
-| `CAIRNDB_RELAY_DATABASES_PER_SUBJECT` | number, at least 1 | no limit | With `token`: the databases one subject's tokens may create, in all; past it, `quotaExceeded` |
+| `CAIRNDB_RELAY_DATABASES_PER_SUBJECT` | number, at least 1 | no limit | With `token`: the databases one subject may have; past it, `quotaExceeded` |
 | `CAIRNDB_RELAY_DATABASES_PER_ADDRESS` | number, at least 1 | 10 with `open`, otherwise no limit | The databases one client address may create in a day; past it, `rateLimited` with the wait |
+
+## Accounts
+
+All of these need the admission `token`: with another one, the relay does not start. See [Limit what an account stores](accounts.md).
+
+| Name | Type | Default | What it does |
+|---|---|---|---|
+| `CAIRNDB_RELAY_ACCOUNT_KEYS_FILE` | path | none | A file of account keys, each 64 hexadecimal digits, one per line. With no key, the relay does not serve `/v1/accounts` |
+| `CAIRNDB_RELAY_ACCOUNT_KEYS` | keys, separated by commas | none | The account keys, if not in a file (set only one of the two) |
+| `CAIRNDB_RELAY_ACCOUNT_BYTES` | number | no limit | The space all databases of one account may use together, unless your server sets another limit for it; at most 2^53 - 1. Each database also keeps its own limit, `CAIRNDB_RELAY_QUOTA_BYTES`. With `0`, an account stores nothing until your server gives it a limit |
 
 ## Space and deletion
 
