@@ -4,10 +4,12 @@
 
 #![allow(dead_code, reason = "each test file uses part of it")]
 
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairndb_crypto::{Key, OsRandom, PrivateKeys, Seeds};
@@ -75,12 +77,24 @@ pub fn origin(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+/// A port nothing listens on, which no other test takes while this process runs: a port only found
+/// free may be given to another test too before the relay listens on it. Each port has a file
+/// whose lock says that it is taken; the system gives the lock back when the process ends. The
+/// ports lie below those that systems choose from by themselves.
 pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static TAKEN: Mutex<Vec<File>> = Mutex::new(Vec::new());
+    let folder = std::env::temp_dir().join("cairndb-relay-test-ports");
+    std::fs::create_dir_all(&folder).unwrap();
+    // Not all from the same port on, so that few are tried in vain.
+    let first = 10_000 + u16::try_from(std::process::id() % 20_000).unwrap();
+    for port in (first..32_000).chain(10_000..first) {
+        let file = File::create(folder.join(port.to_string())).unwrap();
+        if file.try_lock().is_ok() && TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            TAKEN.lock().unwrap().push(file);
+            return port;
+        }
+    }
+    panic!("no free port")
 }
 
 pub fn now() -> u64 {
