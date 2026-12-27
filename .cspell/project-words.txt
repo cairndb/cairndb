@@ -10,6 +10,7 @@ Certbot
 cfrg
 chacha
 clippy
+cloudflarestorage
 CNSA
 collab
 cutoff
@@ -44,6 +45,7 @@ Reyhanitabar
 Rogaway
 rsqlite
 rusqlite
+rustls
 RUSTSEC
 rustup
 savepoint
@@ -52,6 +54,7 @@ shellcheck
 syncstate
 tungstenite
 unsets
+ureq
 visibilitychange
 Vizár
 xchacha

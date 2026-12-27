@@ -5,7 +5,7 @@ description: Run the relay that a person's devices sync through, with Docker and
 
 # Run a relay
 
-A **relay** is the server that devices [sync](sync.md) through. Each device sends its changes to it, sealed so that only the database's devices can read them, and fetches the changes of the others. You run it yourself: one program, `cairndb-relay`, that keeps everything in one SQLite file.
+A **relay** is the server that devices [sync](sync.md) through. Each device sends its changes to it, sealed so that only the database's devices can read them, and fetches the changes of the others. You run it yourself: one program, `cairndb-relay`, that keeps everything in one SQLite file. Attachment files can go to [object storage](relay/object-storage.md) instead.
 
 To try sync on your own computer, follow [Sync two devices](sync/first-sync.md#1-start-a-relay) instead: there, one command is enough. This page puts a relay on the internet.
 
@@ -104,6 +104,7 @@ A relay that misbehaves can refuse service, lose or delete data, or hold back ch
 
 - [Operate a relay](relay/operate.md): backups, upgrades, quotas and what it deletes.
 - [Limit what an account stores](relay/accounts.md): for an app with users, such as paid storage.
+- [Keep files in object storage](relay/object-storage.md): such as Amazon S3 or Cloudflare R2.
 - [Relay options](relay/options.md): every setting.
 - [Security](security.md) and the [threat model](https://github.com/cairndb/cairndb/blob/main/spec/threat-model.md)
 - [The relay program's README](https://github.com/cairndb/cairndb/blob/main/relay/server/program/README.md): every limit, exactly.

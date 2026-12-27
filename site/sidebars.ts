@@ -52,7 +52,14 @@ const sidebars: SidebarsConfig = {
         {
           type: "category",
           label: "Relay",
-          items: ["relay", "relay/access", "relay/accounts", "relay/operate", "relay/options"],
+          items: [
+            "relay",
+            "relay/access",
+            "relay/accounts",
+            "relay/object-storage",
+            "relay/operate",
+            "relay/options",
+          ],
         },
       ],
     },
