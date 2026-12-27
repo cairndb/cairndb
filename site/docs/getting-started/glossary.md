@@ -111,7 +111,7 @@ The words these pages use, in alphabetical order. Every page uses them in these 
 
 **Provisional value.** The value a field in conflict shows until the conflict is resolved: the later of the competing values.
 
-**Object storage.** A service that stores files of any size in buckets, such as Amazon S3. A relay can keep attachment files there. See [Keep files in object storage](../relay/object-storage.md).
+**Object storage.** A service that stores files of any size, such as Amazon S3. Each stored file is an **object**, and objects are kept in a **bucket**, a named container. A storage is **S3-compatible** if it answers the same requests as Amazon S3. A relay can keep attachment files there. See [Keep files in object storage](../relay/object-storage.md).
 
 **Proxy.** A server in front of the relay that holds its certificate, so that devices reach it over HTTPS.
 

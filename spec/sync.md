@@ -829,7 +829,7 @@ Vectors: `pairing-001` (scanned) and `pairing-002` (typed).
 
 ### 10.1 What it stores
 
-Per database: the entries and the state computed from them; the SHA-256 of what its admission was counted under (10.3), if anything; grants; for each device id, the batches by number with their epoch, and the highest number deleted; the latest report per fingerprint; the current snapshot header and those it replaced, until deleted; for each current device and the identity, the last removal or reset refused for a cut-off that is too low, how long it has been tried and when last (6.7); blobs, each with the fingerprint that uploaded it and the marks of attachment content asked to be deleted (4.1); storage used; creation time. Per account (10.4): the SHA-256 that names it, the storage its databases use, its limit and what it used of its reserve; also the sync ids of its deleted databases until their content is gone. Outside databases: sessions (a hash of each token, its fingerprint, its databases, its expiry) and mailboxes. The relay MUST NOT write IP addresses to its database or logs; it MAY keep them in memory for rate limits.
+Per database: the entries and the state computed from them; the SHA-256 of what its admission was counted under (10.3), if anything; grants; for each device id, the batches by number with their epoch, and the highest number deleted; the latest report per fingerprint; the current snapshot header and those it replaced, until deleted; for each current device and the identity, the last removal or reset refused for a cut-off that is too low, how long it has been tried and when last (6.7); blobs, each with the fingerprint that uploaded it and the marks of attachment content asked to be deleted (4.1), and the name of the object that holds its content, if one does (below); storage used; creation time. Per account (10.4): the SHA-256 that names it, the storage its databases use, its limit and what it used of its reserve; also the sync ids of its deleted databases until their content is gone. Outside databases: the names of the objects to delete from the operator's object storage (below), which hold the sync id of their database and stay until they are deleted there; sessions (a hash of each token, its fingerprint, its databases, its expiry) and mailboxes. The relay MUST NOT write IP addresses to its database or logs; it MAY keep them in memory for rate limits.
 
 The relay stores an object and commits before it tells anyone of it (`heads`), so a device never hears of a batch it then cannot fetch.
 
@@ -837,7 +837,7 @@ A relay MAY keep the content of whole attachment blobs in an object storage of i
 
 - keep its own copy of the content until the storage has confirmed that it holds all of it, so that a crash at any point leaves the content in one of the two;
 - answer a `GET` whose content the storage does not give, or gives with another length, with `unavailable` or `internal`, and never with `blobNotFound`: the blob exists;
-- delete the content from the storage once it deletes the blob, trying until that is done, and never delete by it the content of a later upload to the same address.
+- delete the content from the storage once it deletes the blob, trying until the storage has confirmed it, and never delete by it the content of a later upload to the same address. An object that the storage makes only after that, from a request to store it that the relay had given up, MAY stay there unused.
 
 ### 10.2 `putBatches`
 

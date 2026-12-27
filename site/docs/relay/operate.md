@@ -20,9 +20,9 @@ Everything is in one SQLite file in the volume, `cairndb-relay.sqlite3`. While t
 - **Stop, copy, start.** `docker stop relay` leaves the whole store in the one file. Copy it, for example with `docker cp relay:/data/cairndb-relay.sqlite3 .` (with the Compose file, `docker compose cp relay:/data/cairndb-relay.sqlite3 .`), then `docker start relay`. Devices reconnect by themselves.
 - **Take a snapshot of the disk** at one instant, while the relay runs. Keep both files from the same snapshot.
 
-To restore, put the copy back while the relay is stopped. Devices keep full copies of their databases: once the relay is back, they are meant to send it again what it lost since the backup, as far as they still hold it.
+To restore, put the copy back while the relay is stopped. Devices keep full copies of their databases: once the relay is back, they are meant to send it again what it lost since the backup, as far as they still hold it. **This does not cover attachment files**: a file uploaded after the backup is lost to the relay. Devices that have it keep it, and the others cannot download it.
 
-If you keep files in [object storage](object-storage.md#back-up-both), the store and the bucket belong together.
+If you keep files in [object storage](object-storage.md#back-up-both), back up the store first and then the bucket. Files uploaded after the backup are lost to the relay in the same way, although their objects may still be in the bucket.
 
 If you use [account limits](accounts.md), a restore also brings back the limits and the deleted accounts of that time. Have your server set every limit again, and repeat the deletions made since the backup.
 

@@ -84,7 +84,7 @@ This takes all the account's databases from the relay, and its limit. It cannot 
 
 **Devices keep their data.** They stop syncing, and the status shows `unknownDatabase`. The person can go on using the app on each device. To sync again later, they [start over](../sync/devices.md#start-over) with a new database. Someone who has only the recovery words left, and no device, cannot get the data back.
 
-The relay frees the space over the next seconds or minutes. The store's file does not shrink: SQLite uses the space again.
+The relay frees the space over the next seconds or minutes. The store's file does not shrink: SQLite uses the space again. If the relay keeps files in [object storage](object-storage.md), it answers your server before they are deleted there. While that storage is down, or if the relay's key may not delete, they stay there, and the relay keeps trying.
 
 ## The requests
 
