@@ -45,11 +45,12 @@ impl ListFacts {
 }
 
 /// What 10.2 reads of the store for one batch: the bytes held at its number, the highest
-/// number stored or deleted for its device id, and whether the quota has room for it.
+/// number stored or deleted for its device id, and whether it fits the database's quota and its
+/// account's limit.
 pub(crate) struct Held<'a> {
     pub(crate) at_number: Option<&'a [u8]>,
     pub(crate) highest: u64,
-    pub(crate) quota_left: Option<u64>,
+    pub(crate) fits: bool,
 }
 
 /// The result of 10.2 for one batch, the first that applies, or `None` when it is to be
@@ -93,10 +94,7 @@ pub(crate) fn check_batch(
         let highest = Value::Uint(u64::from(list.highest_epoch));
         return Some(outcome(Refusal::with(ErrorCode::UnknownEpoch, highest)));
     }
-    if held
-        .quota_left
-        .is_some_and(|left| (batch.len() as u64) > left)
-    {
+    if !held.fits {
         return Some(outcome(ErrorCode::QuotaExceeded.into()));
     }
     None
@@ -134,7 +132,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             let head = highest.entry(id).or_default();
             *head = (*head).max(gone);
         }
-        let mut used = self.store.used(&sync_id).map_err(internal)?;
+        let mut room = self.room(&sync_id)?;
         let mut made_room = false;
         let mut results = Vec::new();
         let mut changed = false;
@@ -150,21 +148,19 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                     .map_err(internal)?,
                 None => None,
             };
-            let quota = self.settings.quota_bytes;
+            let size = batch.len() as u64;
             let mut held = Held {
                 at_number: at_number.as_deref(),
                 highest: header.map_or(0, |h| highest.get(&h.device_id).copied().unwrap_or(0)),
-                quota_left: quota.map(|q| q.saturating_sub(used)),
+                fits: room.fits(size),
             };
             let max = self.settings.max_batch_bytes;
             let mut refusal = check_batch(batch, header, &sync_id, max, &facts, &held);
             let is_full = |r: &Outcome| r.code == ErrorCode::QuotaExceeded.code();
-            if let Some(quota) =
-                quota.filter(|_| !made_room && refusal.as_ref().is_some_and(is_full))
-            {
+            if !made_room && refusal.as_ref().is_some_and(is_full) {
                 made_room = true;
-                used = self.make_room_for(&sync_id, batch.len() as u64, quota)?;
-                held.quota_left = Some(quota.saturating_sub(used));
+                room = self.make_room_for(&sync_id, size)?;
+                held.fits = room.fits(size);
                 refusal = check_batch(batch, header, &sync_id, max, &facts, &held);
             }
             if let Some(result) = refusal {
@@ -193,7 +189,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 .put_batch(&sync_id, &h.device_id, h.number, batch)
                 .map_err(internal)?;
             highest.insert(h.device_id, h.number);
-            used += batch.len() as u64;
+            room.add(size);
             changed = true;
             results.push(stored(false));
         }
@@ -376,7 +372,7 @@ mod tests {
             let held = Held {
                 at_number: at_number.map(Vec::as_slice),
                 highest,
-                quota_left: None,
+                fits: true,
             };
             let result = check_batch(&batch, header, &sync_id, max, &facts, &held);
             let result = result.unwrap_or_else(|| {

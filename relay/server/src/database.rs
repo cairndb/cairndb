@@ -15,10 +15,11 @@ use cairndb_sync::protocol::{Body, ErrorCode, MAX_GRANT_HASHES, Outcome, Value};
 use cairndb_sync::snapshot::SnapshotHeader;
 
 use crate::access::{Access, AdmissionRequest, Admit};
+use crate::quota::Room;
 use crate::relay::{Answer, ConnectionId, Refusal, Relay, internal, sha256};
 use crate::settings::{
     BEYOND_CUTOFF_KEPT, DAY, LOW_CUTOFF_GAP, LOW_CUTOFF_WAIT, MAX_GRANTS_PER_EPOCH, MAX_HEADS,
-    MAX_REPLY_OBJECTS, REMOVALS_FIRST,
+    MAX_REPLY_OBJECTS, MINUTE, REMOVALS_FIRST,
 };
 use crate::store::{DatabaseRecord, LowCutoff, RelayStore, StoredEntry};
 
@@ -342,6 +343,10 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if self.store.database(&sync_id).map_err(internal)?.is_some() {
             return Err(ErrorCode::DatabaseExists.into());
         }
+        // One of a deleted account, whose content is still being removed (10.4).
+        if self.store.is_dropped(&sync_id).map_err(internal)? {
+            return Err(Refusal::with(ErrorCode::RateLimited, Value::Uint(MINUTE)));
+        }
         let address = self
             .connections
             .get(&connection)
@@ -386,6 +391,11 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         // A refused create stores nothing: the grants' size is checked before any write.
         let size: u64 = grants.iter().map(|g| g.len() as u64).sum();
         if self.settings.quota_bytes.is_some_and(|quota| size > quota) {
+            return Err(ErrorCode::QuotaExceeded.into());
+        }
+        if let Some(account) = counted_as
+            && !self.account_may_create(account, size)?
+        {
             return Err(ErrorCode::QuotaExceeded.into());
         }
         self.store.put_database(record).map_err(internal)?;
@@ -446,9 +456,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .session(connection, &sync_id, true)
             .map(|_| ())
             .or_else(|refusal| if changed { Ok(()) } else { Err(refusal) });
-        let mut used = match self.store.used(&sync_id) {
-            Ok(used) => used,
-            Err(error) => return Answer::reply(Err(internal(error))),
+        let mut room = match self.room(&sync_id) {
+            Ok(room) => room,
+            Err(refusal) => return Answer::reply(Err(refusal)),
         };
         let mut held = Held::default();
         for grant in grants {
@@ -456,7 +466,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 results.push(outcome(refusal.clone()));
                 continue;
             }
-            match self.append_grant(&sync_id, grant, &mut used, &mut held) {
+            match self.append_grant(&sync_id, grant, &mut room, &mut held) {
                 Ok((result, new)) => {
                     // Its recipient learns by the push that a key it lacks may be there.
                     changed |= new;
@@ -652,13 +662,13 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
 
     /// One grant of `appendEntries`: its result and whether it is new, or `internal`. A grant
     /// already stored is stored again, outside the quota and the limit per recipient (section
-    /// 14). `used` is the database's bytes, and `held` the grants of each recipient, and of each
+    /// 14). `room` is what the database has left, and `held` the grants of each recipient, and of each
     /// recipient and epoch, read so far; both are kept up to date.
     fn append_grant(
         &mut self,
         sync_id: &SyncId,
         grant: &[u8],
-        used: &mut u64,
+        room: &mut Room,
         held: &mut Held,
     ) -> Result<(Outcome, bool), Refusal> {
         let db = self.databases.get(sync_id).expect("read by the caller");
@@ -695,13 +705,10 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             return Ok((outcome(ErrorCode::QuotaExceeded.into()), false));
         }
         let size = grant.len() as u64;
-        let quota = self.settings.quota_bytes;
-        if let Some(quota) = quota.filter(|quota| used.saturating_add(size) > *quota)
-            && !std::mem::replace(&mut held.made_room, true)
-        {
-            *used = self.make_room_for(sync_id, size, quota)?;
+        if !room.fits(size) && !std::mem::replace(&mut held.made_room, true) {
+            *room = self.make_room_for(sync_id, size)?;
         }
-        if !self.fits_with_reserve(*used, size) {
+        if !room.fits_with_reserve(size) {
             return Ok((outcome(ErrorCode::QuotaExceeded.into()), false));
         }
         let new = self
@@ -709,7 +716,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .put_grant(sync_id, &recipient, epoch, grant)
             .map_err(internal)?;
         if new {
-            *used += size;
+            self.use_room(room, size)?;
             held.total.insert(recipient, total + 1);
             held.in_epoch.insert((recipient, epoch), in_epoch + 1);
         }

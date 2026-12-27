@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::access::Access;
 use crate::relay::{Relay, sha256};
 use crate::store::{BlobInfo, BlobMark, RelayStore};
+use crate::transaction::failed;
 
 /// The most bytes of a blob one download answers: the client asks again for the rest.
 pub const MAX_BLOB_READ: usize = 4 << 20;
@@ -69,8 +70,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         // A blob that does not match its address is dropped, and the drop kept: the outer
         // result is the transaction's, the inner one the upload's.
         self.atomically(|relay| {
-            relay.store.unmark_blob(sync_id, address).map_err(store)?;
-            let info = match relay.store.blob(sync_id, address).map_err(store)? {
+            relay.store.unmark_blob(sync_id, address).map_err(failed)?;
+            let info = match relay.store.blob(sync_id, address).map_err(failed)? {
                 Some(info) if info.is_complete() => return Ok(Ok(info.size)),
                 Some(info) => info,
                 None => {
@@ -90,7 +91,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                     relay
                         .store
                         .create_blob(sync_id, address, info.clone())
-                        .map_err(store)?;
+                        .map_err(failed)?;
                     info
                 }
             };
@@ -104,16 +105,16 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             // The hash goes on from where the parts before left it, so the last part only
             // finishes it: no part reads the blob back.
             let state =
-                SerializedState::<Sha256>::try_from(info.hash_state.as_slice()).map_err(store)?;
-            let mut hasher = Sha256::deserialize(&state).map_err(store)?;
+                SerializedState::<Sha256>::try_from(info.hash_state.as_slice()).map_err(failed)?;
+            let mut hasher = Sha256::deserialize(&state).map_err(failed)?;
             hasher.update(upload.bytes);
             relay
                 .store
                 .append_blob(sync_id, address, upload.bytes, &hasher.serialize(), now)
-                .map_err(store)?;
+                .map_err(failed)?;
             let stored = info.stored + upload.bytes.len() as u64;
             if stored == info.size && Hash::from(hasher.finalize()) != *address {
-                relay.store.delete_blob(sync_id, address).map_err(store)?;
+                relay.store.delete_blob(sync_id, address).map_err(failed)?;
                 return Ok(Err(ErrorCode::AddressMismatch));
             }
             Ok(Ok(stored))
@@ -140,8 +141,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     ) -> Result<Option<u64>, ErrorCode> {
         self.blob_device(token, app_token, sync_id, now)?;
         self.atomically(|relay| {
-            relay.store.unmark_blob(sync_id, address).map_err(store)?;
-            match relay.store.blob(sync_id, address).map_err(store)? {
+            relay.store.unmark_blob(sync_id, address).map_err(failed)?;
+            match relay.store.blob(sync_id, address).map_err(failed)? {
                 Some(info) if info.is_complete() => Ok(Some(info.size)),
                 Some(info) if offset != info.stored || size != info.size => {
                     Err(ErrorCode::Malformed)
@@ -154,8 +155,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
 
     /// Whether a blob of `size` bytes not stored yet may start with a part at `offset`:
     /// `malformed` unless it starts at 0, `tooLarge` over the relay's largest blob, and
-    /// `quotaExceeded` when its whole size does not fit the database's quota, against which it
-    /// counts from its first part.
+    /// `quotaExceeded` when its whole size does not fit the database's quota and its account's
+    /// limit, against which it counts from its first part.
     fn may_start(&mut self, sync_id: &SyncId, offset: u64, size: u64) -> Result<(), ErrorCode> {
         if offset != 0 {
             return Err(ErrorCode::Malformed);
@@ -163,13 +164,11 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if size > self.settings.max_blob_bytes {
             return Err(ErrorCode::TooLarge);
         }
-        if let Some(quota) = self.settings.quota_bytes {
-            let used = self
-                .make_room_for(sync_id, size, quota)
-                .map_err(|refusal| refusal.code)?;
-            if used.saturating_add(size) > quota {
-                return Err(ErrorCode::QuotaExceeded);
-            }
+        let room = self
+            .make_room_for(sync_id, size)
+            .map_err(|refusal| refusal.code)?;
+        if !room.fits(size) {
+            return Err(ErrorCode::QuotaExceeded);
         }
         Ok(())
     }
@@ -189,7 +188,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         now: u64,
     ) -> Result<Option<(u64, u64)>, ErrorCode> {
         self.blob_device(token, app_token, sync_id, now)?;
-        let blob = self.store.blob(sync_id, address).map_err(store)?;
+        let blob = self.store.blob(sync_id, address).map_err(failed)?;
         Ok(blob.map(|b| (b.stored, b.size)))
     }
 
@@ -214,7 +213,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         let info = self
             .store
             .blob(sync_id, address)
-            .map_err(store)?
+            .map_err(failed)?
             .filter(BlobInfo::is_complete)
             .ok_or(ErrorCode::BlobNotFound)?;
         // A range past the end is cut at it (RFC 9110 section 14.1.2); one that starts at or
@@ -229,7 +228,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         let bytes = self
             .store
             .read_blob(sync_id, address, start, length)
-            .map_err(store)?;
+            .map_err(failed)?;
         Ok((bytes, info.size))
     }
 
@@ -261,18 +260,18 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             let blob = relay
                 .store
                 .blob(sync_id, address)
-                .map_err(store)?
+                .map_err(failed)?
                 .ok_or(ErrorCode::BlobNotFound)?;
             // A blob not yet whole may be deleted by any current device: that cancels an
             // upload another device started with other bytes at the address (7.10).
             if !blob.is_complete() {
-                relay.store.delete_blob(sync_id, address).map_err(store)?;
+                relay.store.delete_blob(sync_id, address).map_err(failed)?;
                 return Ok(Deleted::Gone);
             }
             let named = relay
                 .store
                 .snapshots(sync_id)
-                .map_err(store)?
+                .map_err(failed)?
                 .iter()
                 .filter_map(|s| SnapshotHeader::decode(&s.header).ok())
                 .any(|h| h.body().address == *address);
@@ -283,7 +282,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 if blob.uploader != device {
                     return Err(ErrorCode::Conflict);
                 }
-                relay.store.delete_blob(sync_id, address).map_err(store)?;
+                relay.store.delete_blob(sync_id, address).map_err(failed)?;
                 return Ok(Deleted::Gone);
             }
             relay
@@ -296,7 +295,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                         at: now,
                     },
                 )
-                .map_err(store)?;
+                .map_err(failed)?;
             relay
                 .sweep_by(sync_id, now.saturating_add(grace))
                 .map_err(|r| r.code)?;
@@ -316,7 +315,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         let session = self
             .store
             .session(&sha256(token))
-            .map_err(store)?
+            .map_err(failed)?
             .filter(|s| now < s.expires && !s.identity)
             .ok_or(ErrorCode::Unauthenticated)?;
         let device = *session
@@ -338,25 +337,4 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             Err(ErrorCode::DeviceRemoved)
         }
     }
-
-    /// Runs `f` in a transaction of the store.
-    fn atomically<T>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T, ErrorCode>,
-    ) -> Result<T, ErrorCode> {
-        self.store.begin().map_err(store)?;
-        let result = f(self);
-        let result = match result {
-            Ok(value) => self.store.commit().map(|()| value).map_err(store),
-            Err(code) => Err(code),
-        };
-        if result.is_err() {
-            self.store.rollback();
-        }
-        result
-    }
-}
-
-fn store<E: std::fmt::Debug>(_: E) -> ErrorCode {
-    ErrorCode::Internal
 }

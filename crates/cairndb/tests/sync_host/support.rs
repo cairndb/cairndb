@@ -281,6 +281,8 @@ impl RelayStore for Store {
         fn low_cutoff(&self, sync_id: &SyncId, signer: &Fingerprint) -> Option<LowCutoff>;
         fn databases_of(&self, identity: &Fingerprint) -> Vec<SyncId>;
         fn admitted(&self, admission: &Hash) -> u64;
+        fn account(&self, account: &Hash) -> AccountRecord;
+        fn is_dropped(&self, sync_id: &SyncId) -> bool;
         fn entries(&self, sync_id: &SyncId) -> Vec<StoredEntry>;
         fn grant_count(&self, sync_id: &SyncId, recipient: &Fingerprint) -> u64;
         fn grant_count_in_epoch(&self, sync_id: &SyncId, recipient: &Fingerprint, epoch: u32) -> u64;
@@ -303,6 +305,10 @@ impl RelayStore for Store {
         fn begin(&mut self) -> ();
         fn commit(&mut self) -> ();
         fn put_database(&mut self, record: DatabaseRecord) -> ();
+        fn set_account_limit(&mut self, account: &Hash, limit: Option<u64>) -> ();
+        fn set_account_reserve(&mut self, account: &Hash, reserve: Reserve) -> ();
+        fn drop_account(&mut self, account: &Hash) -> Vec<SyncId>;
+        fn purge_dropped(&mut self) -> bool;
         fn put_entry(&mut self, sync_id: &SyncId, entry: StoredEntry) -> ();
         fn put_grant(&mut self, sync_id: &SyncId, recipient: &Fingerprint, epoch: u32, grant: &[u8]) -> bool;
         fn put_batch(&mut self, sync_id: &SyncId, device_id: &DeviceId, number: u64, batch: &[u8]) -> ();

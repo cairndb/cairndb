@@ -1212,6 +1212,11 @@ impl DatabaseSync {
         self.reports.after = 0;
         self.blocked.clear();
         self.holds_nothing_back.clear();
+        // What the relay had no room for goes again: it says so once more if it still has none.
+        let full = Some(ErrorCode::QuotaExceeded);
+        if self.error.is_some_and(|error| error.code == full) {
+            self.error = None;
+        }
         self.snapshot_sync_now();
         self.send_refused_grants();
         self.ask_for_heads();

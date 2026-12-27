@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use cairndb_crypto::Key;
 use cairndb_relay::{MAX_BLOB_READ, Settings, TokenAdmission};
 use cairndb_sync::protocol::{Connection, MAX_MESSAGE_BYTES, SyncOptions};
-use zeroize::Zeroizing;
 
+use crate::keys::{AccountKeys, read_keys};
 use crate::network::{LOOPBACK, Network};
 
 /// Everything the program reads at start.
@@ -30,8 +30,13 @@ pub struct Config {
     /// ([`run_with`](crate::run_with)) when a request has no `cairndb-app-token` header, as a
     /// browser's WebSocket cannot send one: `cairndb-app-token` by default.
     pub app_token_cookie: String,
-    /// A warning about the admission key file, such as other users being able to read it.
-    pub(crate) key_file_warning: Option<String>,
+    /// The keys with which the app's server asks about accounts, limits them and deletes them
+    /// (`spec/sync.md` section 10.4), from `CAIRNDB_RELAY_ACCOUNT_KEYS_FILE` or
+    /// `CAIRNDB_RELAY_ACCOUNT_KEYS`: any of them is accepted. With none, the relay serves no
+    /// such request.
+    pub account_keys: AccountKeys,
+    /// Warnings about the key files, such as other users being able to read one.
+    pub(crate) key_file_warnings: Vec<String>,
     /// The request header that a proxy in front of the relay sets to the client's address
     /// (`CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER`, for example `X-Forwarded-For`): the limits per
     /// address count by that address, its last value, the one the proxy added. It is read only
@@ -123,9 +128,17 @@ const LEAST_BUFFER_BYTES: usize = 2 * (MAX_BLOB_READ + MAX_MESSAGE_BYTES);
 /// Each database's quota unless the operator sets one: 1 GiB.
 const DEFAULT_QUOTA: u64 = 1 << 30;
 
+/// What all the databases of one account may use together, unless the app's server sets another
+/// limit.
+const ACCOUNT_BYTES: &str = "CAIRNDB_RELAY_ACCOUNT_BYTES";
+
+/// The admission keys; with `_FILE` after it, the file that holds them.
+const ADMISSION_KEYS: &str = "CAIRNDB_RELAY_ADMISSION_KEYS";
+
 /// The variables that hold settings, each with the field of [`Settings`] it sets.
 const VARIABLES: &[(&str, &str)] = &[
     ("CAIRNDB_RELAY_QUOTA_BYTES", "quota_bytes"),
+    (ACCOUNT_BYTES, "account_bytes"),
     ("CAIRNDB_RELAY_MAX_BLOB_BYTES", "max_blob_bytes"),
     (
         "CAIRNDB_RELAY_ENTRIES_PER_DEVICE_PER_DAY",
@@ -151,46 +164,67 @@ const VARIABLES: &[(&str, &str)] = &[
     ),
 ];
 
+/// What the operator agreed with the app's server: the admission policy and the account keys, with
+/// the warnings about their files.
+fn app_server(
+    variable: &impl Fn(&str) -> Option<String>,
+) -> Result<(Admission, AccountKeys, Vec<String>), String> {
+    let mut warnings = Vec::new();
+    let keys = read_keys(variable, ADMISSION_KEYS, &mut warnings)?;
+    let admission_keys = AccountKeys::new(keys.as_deref().unwrap_or_default());
+    let admission = admission(variable, keys)?;
+    let account_keys = account_keys(variable, &admission, &admission_keys, &mut warnings)?;
+    Ok((admission, account_keys, warnings))
+}
+
+/// `CAIRNDB_RELAY_ACCOUNT_KEYS` or its file, none of them one of the `admission_keys`. What is
+/// about accounts is set only with `token`: an account is a token's subject.
+fn account_keys(
+    variable: &impl Fn(&str) -> Option<String>,
+    admission: &Admission,
+    admission_keys: &AccountKeys,
+    warnings: &mut Vec<String>,
+) -> Result<AccountKeys, String> {
+    const KEYS: &str = "CAIRNDB_RELAY_ACCOUNT_KEYS";
+    let keys = read_keys(variable, KEYS, warnings)?;
+    let is_set = keys.is_some() || variable(ACCOUNT_BYTES).is_some();
+    if is_set && !matches!(admission, Admission::Token(_)) {
+        return Err(format!(
+            "{KEYS}, {KEYS}_FILE and {ACCOUNT_BYTES}: only with CAIRNDB_RELAY_ADMISSION=token"
+        ));
+    }
+    let keys = keys.unwrap_or_default();
+    if keys.iter().any(|key| admission_keys.accept(key.as_bytes())) {
+        return Err(format!(
+            "{KEYS}: one of them is an admission key too; make another, so that who can make \
+             tokens cannot delete accounts"
+        ));
+    }
+    Ok(AccountKeys::new(&keys))
+}
+
 /// `CAIRNDB_RELAY_ADMISSION`, and with `token` its keys. No default: whether anyone may
 /// create databases is the operator's choice to make.
 fn admission(
-    variable: impl Fn(&str) -> Option<String>,
-) -> Result<(Admission, Option<String>), String> {
-    const KEYS: &str = "CAIRNDB_RELAY_ADMISSION_KEYS";
-    const KEYS_FILE: &str = "CAIRNDB_RELAY_ADMISSION_KEYS_FILE";
+    variable: &impl Fn(&str) -> Option<String>,
+    keys: Option<Vec<Key>>,
+) -> Result<Admission, String> {
+    const KEYS: &str = ADMISSION_KEYS;
     const TOKEN_MINUTES: &str = "CAIRNDB_RELAY_ADMISSION_TOKEN_MINUTES";
-    let mut shared = None;
-    // The keys' text is wiped from memory once read.
-    let (keys, name) = match (variable(KEYS).map(Zeroizing::new), variable(KEYS_FILE)) {
-        (None, None) => (None, KEYS),
-        (Some(keys), None) => (Some(keys), KEYS),
-        (None, Some(path)) => {
-            let text =
-                std::fs::read_to_string(&path).map_err(|e| format!("{KEYS_FILE}: {path}: {e}"))?;
-            shared = shared_with_others(&path).then(|| {
-                format!(
-                    "{KEYS_FILE}: {path} can be read by users other than its owner; \
-                     make it readable by the relay's user only (chmod 600)"
-                )
-            });
-            (Some(Zeroizing::new(text)), KEYS_FILE)
-        }
-        (Some(_), Some(_)) => return Err(format!("{KEYS} and {KEYS_FILE}: set only one")),
-    };
     let admission = match variable("CAIRNDB_RELAY_ADMISSION").as_deref() {
         Some("open") => Admission::Open,
         Some("closed") => Admission::Closed,
         Some("token") => {
-            let keys = keys.as_deref().ok_or(format!(
-                "CAIRNDB_RELAY_ADMISSION=token needs {KEYS} or {KEYS_FILE}"
+            let keys = keys.ok_or(format!(
+                "CAIRNDB_RELAY_ADMISSION=token needs {KEYS} or {KEYS}_FILE"
             ))?;
-            let minutes = number(&variable, TOKEN_MINUTES, 60, 1)?;
+            let minutes = number(variable, TOKEN_MINUTES, 60, 1)?;
             let longest = u64::try_from(minutes)
                 .ok()
                 .and_then(|m| m.checked_mul(60_000))
                 .ok_or(format!("{TOKEN_MINUTES}: too large"))?;
-            let tokens = admission_keys(name, keys)?.with_longest_life(longest);
-            return Ok((Admission::Token(tokens), shared));
+            let tokens = TokenAdmission::new(keys).ok_or(format!("{KEYS}: no key"))?;
+            return Ok(Admission::Token(tokens.with_longest_life(longest)));
         }
         other => {
             return Err(format!(
@@ -202,48 +236,10 @@ fn admission(
     };
     if keys.is_some() || variable(TOKEN_MINUTES).is_some() {
         return Err(format!(
-            "{KEYS}, {KEYS_FILE} and {TOKEN_MINUTES}: only with CAIRNDB_RELAY_ADMISSION=token"
+            "{KEYS}, {KEYS}_FILE and {TOKEN_MINUTES}: only with CAIRNDB_RELAY_ADMISSION=token"
         ));
     }
-    Ok((admission, None))
-}
-
-/// Whether the file at `path` can be read by its group or by others (Unix only).
-#[cfg(unix)]
-fn shared_with_others(path: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o044 != 0)
-}
-
-/// Other systems have no mode bits to look at.
-#[cfg(not(unix))]
-fn shared_with_others(_: &str) -> bool {
-    false
-}
-
-/// The admission keys in `text`: each 64 hexadecimal digits, separated by commas, spaces or
-/// lines. The message never shows a key.
-fn admission_keys(name: &str, text: &str) -> Result<TokenAdmission, String> {
-    let keys = text
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let digits = part.as_bytes();
-            if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
-                return None;
-            }
-            let mut key = Zeroizing::new([0; 32]);
-            for (byte, pair) in key.iter_mut().zip(digits.chunks(2)) {
-                let pair = std::str::from_utf8(pair).ok()?;
-                *byte = u8::from_str_radix(pair, 16).ok()?;
-            }
-            Some(Key::from_bytes(*key))
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or(format!(
-            "{name}: each key is 64 hexadecimal digits (32 bytes, as `openssl rand -hex 32` gives)"
-        ))?;
-    TokenAdmission::new(keys).ok_or_else(|| format!("{name}: no key"))
+    Ok(admission)
 }
 
 /// The limits on creating databases: per address a day (10 by default on an open relay) and,
@@ -348,7 +344,7 @@ impl Config {
         };
         let store = variable("CAIRNDB_RELAY_STORE")
             .map_or_else(|| PathBuf::from("cairndb-relay.sqlite3"), PathBuf::from);
-        let (admission, key_file_warning) = admission(&variable)?;
+        let (admission, account_keys, key_file_warnings) = app_server(&variable)?;
         let mut settings = Settings::new(&origin);
         settings.quota_bytes = Some(DEFAULT_QUOTA);
         database_limits(&variable, &admission, &mut settings)?;
@@ -418,7 +414,8 @@ impl Config {
             store,
             settings,
             admission,
-            key_file_warning,
+            account_keys,
+            key_file_warnings,
             app_token_cookie: "cairndb-app-token".to_owned(),
             client_address_header,
             trusted_proxies,
@@ -460,13 +457,26 @@ impl Config {
     /// start.
     #[must_use]
     pub fn warnings(&self) -> Vec<String> {
-        let mut warnings: Vec<String> = self.key_file_warning.iter().cloned().collect();
+        let mut warnings = self.key_file_warnings.clone();
         if self.settings.accept_clock {
             warnings.push(
                 "CAIRNDB_RELAY_ACCEPT_CLOCK=1: the first deletion pass takes the clock as right \
                  however far it is past the last one; unset it once the relay has started"
                     .to_owned(),
             );
+        }
+        let is_limited = !self.account_keys.is_empty() || self.settings.account_bytes.is_some();
+        if is_limited && self.settings.databases_per_admission.is_none() {
+            warnings.push(
+                "accounts have a limit in bytes but not in databases, whose lists of devices are \
+                 not counted: set CAIRNDB_RELAY_DATABASES_PER_SUBJECT too"
+                    .to_owned(),
+            );
+        }
+        if self.settings.account_bytes == Some(0) && self.account_keys.is_empty() {
+            warnings.push(format!(
+                "{ACCOUNT_BYTES}=0 and no account key: no account can store anything"
+            ));
         }
         let named = self.trusted_proxies != LOOPBACK;
         match &self.client_address_header {
@@ -591,6 +601,7 @@ fn set(settings: &mut Settings, field: &str, value: u64) -> Result<(), ()> {
     let size = |value: u64| usize::try_from(value).map_err(|_| ());
     match field {
         "quota_bytes" => settings.quota_bytes = Some(value),
+        "account_bytes" => settings.account_bytes = Some(value),
         "max_blob_bytes" => settings.max_blob_bytes = value,
         "entries_per_device_per_day" => settings.entries_per_device_per_day = value,
         "entries_per_database" => settings.entries_per_database = value,
@@ -640,6 +651,52 @@ mod tests {
     }
 
     const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    #[test]
+    fn account_keys_come_with_token_admission_and_are_never_shown() {
+        let token = ("CAIRNDB_RELAY_ADMISSION", "token");
+        let admission = ("CAIRNDB_RELAY_ADMISSION_KEYS", KEY);
+        let none = config(&[ORIGIN, token, admission]).unwrap();
+        assert!(none.account_keys.is_empty());
+        assert_eq!(none.settings.account_bytes, None);
+
+        let other = "5a".repeat(32);
+        let two = format!("{other},{}", "5b".repeat(32));
+        let keys = ("CAIRNDB_RELAY_ACCOUNT_KEYS", two.as_str());
+        let bytes = ("CAIRNDB_RELAY_ACCOUNT_BYTES", "0");
+        let set = config(&[ORIGIN, token, admission, keys, bytes]).unwrap();
+        assert_eq!(set.settings.account_bytes, Some(0));
+        assert!(set.account_keys.accept(&[0x5a; 32]) && set.account_keys.accept(&[0x5b; 32]));
+        assert!(!set.account_keys.accept(&[0x5c; 32]));
+        let admission_key = crate::keys::hexadecimal_key(KEY).unwrap();
+        assert!(!set.account_keys.accept(&admission_key), "another key");
+        assert_eq!(format!("{:?}", set.account_keys), "AccountKeys(2 keys)");
+
+        // Two warnings without a limit on databases and without a key, none with both.
+        let count = |set: &[(&str, &str)]| config(set).unwrap().warnings().len();
+        assert_eq!(count(&[ORIGIN, token, admission, bytes]), 2);
+        let per_subject = ("CAIRNDB_RELAY_DATABASES_PER_SUBJECT", "3");
+        assert_eq!(
+            count(&[ORIGIN, token, admission, keys, bytes, per_subject]),
+            0
+        );
+
+        let same = ("CAIRNDB_RELAY_ACCOUNT_KEYS", KEY);
+        let error = config(&[ORIGIN, token, admission, same]).unwrap_err();
+        assert!(error.contains("admission key too") && !error.contains(KEY));
+        let too_much = ("CAIRNDB_RELAY_ACCOUNT_BYTES", "9007199254740992");
+        assert!(config(&[ORIGIN, token, admission, too_much]).is_err());
+        for wrong in [keys, bytes] {
+            let error = config(&[ORIGIN, OPEN, wrong]).unwrap_err();
+            assert!(error.contains("only with CAIRNDB_RELAY_ADMISSION=token"));
+        }
+        for bad in [&other[..62], " , "] {
+            let bad = ("CAIRNDB_RELAY_ACCOUNT_KEYS", bad);
+            let error = config(&[ORIGIN, token, admission, bad]).unwrap_err();
+            assert!(error.starts_with("CAIRNDB_RELAY_ACCOUNT_KEYS"), "{error}");
+            assert!(!error.contains("5a5a"), "the key is not shown");
+        }
+    }
 
     #[test]
     fn token_admission_needs_keys_and_never_shows_them() {

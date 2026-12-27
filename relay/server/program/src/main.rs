@@ -22,7 +22,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    forget_admission_keys();
+    forget_keys();
     eprintln!(
         "cairndb-relay: {} on {}, store {}",
         config.settings.origin,
@@ -54,20 +54,22 @@ fn main() -> ExitCode {
     }
 }
 
-/// Removes `CAIRNDB_RELAY_ADMISSION_KEYS` from the process's environment once it is read, so
+/// Removes the variables that hold keys from the process's environment once they are read, so
 /// that programs the relay starts do not inherit the keys and nothing in it reads them again.
 /// The system keeps the environment the process started with: on Linux, whoever may read
-/// `/proc/<pid>/environ` (the same user, or root) still sees the keys there. The key file
-/// (`CAIRNDB_RELAY_ADMISSION_KEYS_FILE`) keeps them out of it.
+/// `/proc/<pid>/environ` (the same user, or root) still sees the keys there. The key files
+/// (`CAIRNDB_RELAY_ADMISSION_KEYS_FILE`, `CAIRNDB_RELAY_ACCOUNT_KEYS_FILE`) keep them out of it.
 #[allow(
     unsafe_code,
     reason = "removing a variable from the environment, before any other thread runs"
 )]
-fn forget_admission_keys() {
-    if std::env::var_os("CAIRNDB_RELAY_ADMISSION_KEYS").is_some() {
-        // SAFETY: called from `main` before the runtime or any other thread is started, so no
-        // other thread can be reading or writing the environment at the same time.
-        unsafe { std::env::remove_var("CAIRNDB_RELAY_ADMISSION_KEYS") };
+fn forget_keys() {
+    for name in ["CAIRNDB_RELAY_ADMISSION_KEYS", "CAIRNDB_RELAY_ACCOUNT_KEYS"] {
+        if std::env::var_os(name).is_some() {
+            // SAFETY: called from `main` before the runtime or any other thread is started, so
+            // no other thread can be reading or writing the environment at the same time.
+            unsafe { std::env::remove_var(name) };
+        }
     }
 }
 

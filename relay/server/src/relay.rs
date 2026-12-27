@@ -70,6 +70,10 @@ pub struct Relay<S, A = Open> {
     pub(crate) removals_first: HashMap<SyncId, u64>,
     /// When [`Relay::tick`] next runs the deletion pass.
     pub(crate) next_sweep: u64,
+    /// When [`Relay::tick`] next removes a part of deleted databases' content (10.4).
+    pub(crate) next_purge: u64,
+    /// Whether such content is known to be left, so that [`Relay::wakes_at`] says when.
+    pub(crate) purging: bool,
     /// How far past the last deletion pass the clock was when a pass was last held back, until
     /// [`Relay::take_held_deletions`] reads it.
     pub(crate) held: Option<u64>,
@@ -201,6 +205,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             limits: Limits::default(),
             removals_first: HashMap::new(),
             next_sweep: 0,
+            next_purge: 0,
+            purging: false,
             held: None,
         }
     }
@@ -388,6 +394,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         }
         self.sweep_mailboxes(now);
         self.sweep(now);
+        self.purge(now);
         // A failure leaves them for the next tick: an expired session is refused when read.
         let _ = self.store.delete_sessions_until(now);
         let settings = &self.settings;
@@ -434,12 +441,15 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         self.held.take()
     }
 
-    /// When [`Relay::tick`] next has something to do for a connection: a push held back, its 90
-    /// seconds of silence, its minute without a login, or the expiry of one of its sessions.
+    /// When [`Relay::tick`] next has something to do: for a connection, a push held back, its 90
+    /// seconds of silence, its minute without a login, or the expiry of one of its sessions; or
+    /// the next part of a deleted account's content to remove.
     /// It may be sooner than needed, never later.
     #[must_use]
     pub fn wakes_at(&self) -> Option<u64> {
-        self.wake.peek().map(|Reverse((at, _))| *at)
+        let connection = self.wake.peek().map(|Reverse((at, _))| *at);
+        let purge = self.purging.then_some(self.next_purge);
+        connection.into_iter().chain(purge).min()
     }
 
     /// Queues connection `id`'s next wake, unless one as soon is queued.
@@ -715,10 +725,20 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     /// meets the access hook. A token of a
     /// connection already closed ends by itself within 10 minutes.
     pub fn end_sessions(&mut self, signer: &Fingerprint, now: u64) -> Vec<Output> {
+        self.close_sessions(now, |_, theirs| theirs == signer)
+    }
+
+    /// Says `goodbye` `sessionExpired` to every connection with a session that `ends` names, by
+    /// its database and signer, closes them and ends their tokens.
+    pub(crate) fn close_sessions(
+        &mut self,
+        now: u64,
+        ends: impl Fn(&SyncId, &Fingerprint) -> bool,
+    ) -> Vec<Output> {
         let theirs: Vec<ConnectionId> = self
             .connections
             .iter()
-            .filter(|(_, c)| c.sessions.values().any(|s| s.signer == *signer))
+            .filter(|(_, c)| c.sessions.iter().any(|(id, s)| ends(id, &s.signer)))
             .map(|(id, _)| *id)
             .collect();
         let mut out = Vec::new();

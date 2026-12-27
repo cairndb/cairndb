@@ -49,8 +49,8 @@ pub(crate) const MAX_KEPT_SNAPSHOTS: usize = 64;
 /// epoch only, and the epoch its removal starts has room again. One that also starts and fills
 /// 256 epochs reaches the 16,384, which outlasts its removal (threat-model.md 5.3).
 pub(crate) const MAX_GRANTS_PER_EPOCH: u64 = 64;
-/// What grants and snapshot headers may use beyond a database's quota (section 14), so that a
-/// device that fills the quota can still be removed: some 200 grants. A snapshot's content is a blob
+/// What grants and snapshot headers may use beyond a database's quota, and beyond an account's
+/// limit (section 14), so that a device that fills either can still be removed: some 200 grants. A snapshot's content is a blob
 /// and must fit the quota itself. Fixed, as a device that adds without end must meet a limit.
 pub(crate) const QUOTA_RESERVE: u64 = 1 << 20;
 /// How far past the last deletion pass the clock may be before the next pass takes it for a
@@ -71,6 +71,10 @@ pub struct Settings {
     pub max_blob_bytes: u64,
     /// The bytes a database may use (10.3); `None` for no quota.
     pub quota_bytes: Option<u64>,
+    /// The bytes the databases of one account may use together (10.4), for an account with no
+    /// limit of its own ([`Relay::set_account_limit`](crate::Relay::set_account_limit)); `None`
+    /// for no limit. With 0, an account stores nothing until it is given a limit.
+    pub account_bytes: Option<u64>,
     /// The databases one admission value may create (10.3), counted under what the admission
     /// policy says ([`Admit`](crate::Admit)); `None` for no limit.
     pub databases_per_admission: Option<u64>,
@@ -126,6 +130,7 @@ impl Settings {
             max_batch_bytes: cairndb_sync::batch::MAX_SEALED_BATCH_BYTES,
             max_blob_bytes: 1 << 30,
             quota_bytes: None,
+            account_bytes: None,
             databases_per_admission: None,
             databases_per_address: None,
             entries_per_device_per_day: 100,
@@ -155,7 +160,13 @@ impl Settings {
     pub fn check(&self) -> Result<(), InvalidSetting> {
         let spec = Self::new(&self.origin);
         let one = |field, value: u64, most: u64| (field, value, 1, most);
-        let ranges: [(&'static str, u64, u64, u64); 15] = [
+        let ranges: [(&'static str, u64, u64, u64); 16] = [
+            (
+                "account_bytes",
+                self.account_bytes.unwrap_or(0),
+                0,
+                crate::accounts::MAX_ACCOUNT_BYTES,
+            ),
             one(
                 "max_batch_bytes",
                 self.max_batch_bytes as u64,

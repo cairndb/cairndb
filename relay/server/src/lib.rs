@@ -16,14 +16,18 @@
 //! - `mailbox`: the pairing mailbox (9.4).
 //! - `deletion`: the deletion pass: covered batches, old snapshots, removed devices' batches
 //!   above their cut-offs, and unfinished blobs (6.7, 8.4, 10.3).
-//! - `quota`: what makes room when a database's quota is used up, and the reserve beyond it (10.3).
+//! - `quota`: the room a database has under its quota and its account's limit, what makes more
+//!   when it is used up, and the reserve beyond it (10.3, 10.4).
+//! - `accounts`: how much an app's account stores, its limit, and its deletion (10.4).
 //! - `limits`: rate limits per address and per device (14).
 //! - `access`: the app's access hook and admission policy, open by default; `admission`:
 //!   admission by a token the app's server signs (10.3).
 //! - `settings`: the operator's settings.
+//! - `transaction`: one transaction of the store for what is not a device's message.
 //! - `store` and `memory`: [`RelayStore`], what the relay keeps (10.1), and [`MemoryStore`].
 
 mod access;
+mod accounts;
 mod admission;
 mod batches;
 mod blobs;
@@ -39,8 +43,10 @@ mod reports;
 mod settings;
 mod snapshots;
 mod store;
+mod transaction;
 
 pub use access::{Access, AdmissionRequest, Admit, Closed, Open};
+pub use accounts::{Account, MAX_ACCOUNT_BYTES};
 pub use admission::{
     ADMISSION_TOKEN_LONGEST_LIFE, ADMISSION_TOKEN_VERSION, MAX_ADMISSION_SUBJECT, TokenAdmission,
     admission_token,
@@ -51,6 +57,6 @@ pub use memory::MemoryStore;
 pub use relay::{ConnectionId, Output, Relay};
 pub use settings::{InvalidSetting, Settings};
 pub use store::{
-    BlobInfo, BlobMark, DatabaseRecord, LowCutoff, RelayStore, Reports, SessionRecord, StoredEntry,
-    StoredSnapshot,
+    AccountRecord, BlobInfo, BlobMark, DatabaseRecord, LowCutoff, RelayStore, Reports, Reserve,
+    SessionRecord, StoredEntry, StoredSnapshot,
 };
