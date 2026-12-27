@@ -20,7 +20,26 @@ Everything is in one SQLite file in the volume, `cairndb-relay.sqlite3`. While t
 - **Stop, copy, start.** `docker stop relay` leaves the whole store in the one file. Copy it, for example with `docker cp relay:/data/cairndb-relay.sqlite3 .` (with the Compose file, `docker compose cp relay:/data/cairndb-relay.sqlite3 .`), then `docker start relay`. Devices reconnect by themselves.
 - **Take a snapshot of the disk** at one instant, while the relay runs. Keep both files from the same snapshot.
 
-To restore, put the copy back while the relay is stopped. Devices keep full copies of their databases: once the relay is back, they are meant to send it again what it lost since the backup, as far as they still hold it. **This does not cover attachment files**: a file uploaded after the backup is lost to the relay. Devices that have it keep it, and the others cannot download it.
+To restore, put the copy back while the relay is stopped.
+
+### What a restore brings back
+
+**Restore only when the newer store is lost, and use the newest backup you have.** No device loses records, since each keeps its own full copy. But the relay lacks what it stored after the backup, and the devices bring back only a part of that:
+
+| Stored after the backup | After the restore |
+|---|---|
+| Devices added or removed, and new keys | A device that knows of them sends them again when it next connects. Until then, a removed device is let in again, and an added one waits with the error `notDevice` |
+| Changes to records | **They do not come back.** A device that wrote some can send nothing more: its status is `waiting` with the error `relayLostData`. Its new changes stay on it, and a new device cannot get all records |
+| A device paired after the backup that had not loaded yet | Pair it again |
+| [Attachment files](../attachments/sync.md) | They are not sent again. A device that holds a file keeps it |
+| Databases created after the backup | They are gone from the relay, and sync stops with `unknownDatabase` |
+
+So after a restore:
+
+1. **Open the app on a device that removed another one**, before the removed device connects. If the removed device adds a device first, the relay does not take the removal again, and the others show `relayLostData`.
+2. **For each database whose devices show `relayLostData` or `unknownDatabase`**, put the newer store back if you still can. Otherwise the person [starts over](../sync/devices.md#start-over) from the device with the most complete records.
+
+Keep the store you replace until every device is up to date.
 
 If you keep files in [object storage](object-storage.md#back-up-both), back up the store first and then the bucket. Files uploaded after the backup are lost to the relay in the same way, although their objects may still be in the bucket.
 
