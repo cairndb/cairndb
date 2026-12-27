@@ -87,8 +87,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
 
     /// Ends a move whose object the storage confirmed to hold every byte: in one transaction the
     /// blob's row names the object, and the object leaves the list of those to delete. The bytes
-    /// then leave the store with [`Relay::remove_moved_bytes`]. Returns false, with nothing changed, when the blob was deleted meanwhile:
-    /// the object stays on the list.
+    /// then leave the store with [`Relay::remove_moved_bytes`]. Returns false, with nothing
+    /// changed, when the blob was deleted meanwhile: the object stays on the list.
     ///
     /// # Errors
     ///

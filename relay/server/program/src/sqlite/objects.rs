@@ -14,8 +14,7 @@ const STEP_BYTES: u64 = 8 << 20;
 
 /// What format 7 lacks. `parts_left` is 1 while a moved blob may still have parts here: it is on
 /// the blob's row, so that it goes with the blob and never holds for a later upload.
-/// `objects_to_delete` has no sync id of its own: its rows outlive the
-/// database they come from.
+/// `objects_to_delete` has no sync id of its own: its rows outlive the database they come from.
 const OBJECTS: &str = "
 ALTER TABLE blobs ADD COLUMN object TEXT;
 ALTER TABLE blobs ADD COLUMN parts_left INTEGER NOT NULL DEFAULT 0;
