@@ -88,7 +88,7 @@ pub(super) fn sign(
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={}/{scope},SignedHeaders={names},Signature={}",
         config.key_id,
-        hex(&mac(&key, &text))
+        hex(&*mac(&key, &text))
     );
     Signed {
         authorization,
@@ -98,10 +98,11 @@ pub(super) fn sign(
     }
 }
 
-fn mac(key: &[u8], text: &str) -> [u8; 32] {
+/// The HMAC-SHA-256 of `text`: a key of the signature, or the signature itself.
+fn mac(key: &[u8], text: &str) -> Zeroizing<[u8; 32]> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes a key of any length");
     mac.update(text.as_bytes());
-    mac.finalize().into_bytes().into()
+    Zeroizing::new(mac.finalize().into_bytes().into())
 }
 
 /// `time` as `20130524T000000Z`.
@@ -164,7 +165,6 @@ mod tests {
             endpoint: "https://examplebucket.s3.amazonaws.com".to_owned(),
             region: "us-east-1".to_owned(),
             bucket: String::new(),
-            prefix: String::new(),
             key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
             secret: Secret::new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
         };

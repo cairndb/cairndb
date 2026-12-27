@@ -4,11 +4,14 @@
 
 #![allow(dead_code, reason = "each test file uses part of it")]
 
+pub mod attachments;
+pub mod storage;
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,12 +34,23 @@ impl RelayProcess {
 
     /// As [`RelayProcess::start`], with more environment variables.
     pub fn start_with(port: u16, store: &Path, variables: &[(&str, &str)]) -> Self {
+        Self::start_writing(port, store, variables, Stdio::inherit())
+    }
+
+    /// As [`RelayProcess::start_with`], with its log added to the file `log`.
+    pub fn start_logging(port: u16, store: &Path, variables: &[(&str, &str)], log: &Path) -> Self {
+        let log = File::options().create(true).append(true).open(log).unwrap();
+        Self::start_writing(port, store, variables, log.into())
+    }
+
+    fn start_writing(port: u16, store: &Path, variables: &[(&str, &str)], log: Stdio) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_cairndb-relay"))
             .env("CAIRNDB_RELAY_ORIGIN", origin(port))
             .env("CAIRNDB_RELAY_ADMISSION", "open")
             .env("CAIRNDB_RELAY_LISTEN", format!("127.0.0.1:{port}"))
             .env("CAIRNDB_RELAY_STORE", store)
             .envs(variables.iter().copied())
+            .stderr(log)
             .spawn()
             .expect("the relay starts");
         let relay = Self { child };

@@ -42,7 +42,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(cairndb_relay_server::run(config)) {
+    match run_and_end(runtime, cairndb_relay_server::run(config)) {
         Ok(()) => {
             eprintln!("cairndb-relay: stopped");
             ExitCode::SUCCESS
@@ -52,6 +52,14 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Runs `work` and ends `runtime` without waiting for its other threads: one may be reading from
+/// an object storage that does not answer.
+fn run_and_end<T>(runtime: tokio::runtime::Runtime, work: impl Future<Output = T>) -> T {
+    let done = runtime.block_on(work);
+    runtime.shutdown_background();
+    done
 }
 
 /// Removes the variables that hold keys from the process's environment once they are read, so
@@ -112,5 +120,27 @@ fn health() -> ExitCode {
             eprintln!("cairndb-relay health: {address}: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn the_program_ends_while_a_storage_is_silent() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let started = Instant::now();
+        run_and_end(runtime, async {
+            let (reading, begun) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                reading.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(20));
+            });
+            begun.await.unwrap();
+        });
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

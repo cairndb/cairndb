@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use cairndb_relay::address_key;
+use cairndb_sync::protocol::ErrorCode;
 
 use crate::network::address_block;
 
@@ -122,6 +123,33 @@ impl<K: Eq + Hash + Copy> Drop for AddressSlot<K> {
                 open.remove(&self.key);
             }
         }
+    }
+}
+
+/// The blob transfers in flight, by client address and by session token.
+pub(super) struct Transfers {
+    addresses: Arc<Addresses>,
+    tokens: Arc<Addresses<[u8; 32]>>,
+}
+
+/// A blob transfer's places among its address's and its token's transfers in flight.
+pub(super) type Transfer = (AddressSlot, AddressSlot<[u8; 32]>);
+
+impl Transfers {
+    /// At most `per_address` for one address, and [`TRANSFERS_PER_TOKEN`] for one token.
+    pub(super) fn new(per_address: usize) -> Self {
+        Self {
+            addresses: Arc::new(Addresses::transfers(per_address)),
+            tokens: Arc::new(Addresses::keys(TRANSFERS_PER_TOKEN)),
+        }
+    }
+
+    /// Places for one more transfer of `address` with `token`: `rateLimited` when either has as
+    /// many in flight as it may.
+    pub(super) fn take(&self, address: IpAddr, token: [u8; 32]) -> Result<Transfer, ErrorCode> {
+        let by_address = self.addresses.take(address).ok_or(ErrorCode::RateLimited)?;
+        let by_token = self.tokens.take_key(token).ok_or(ErrorCode::RateLimited)?;
+        Ok((by_address, by_token))
     }
 }
 

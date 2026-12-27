@@ -6,6 +6,7 @@
 //! What fails is told in words for the operator's log, never with the secret, a signature or an
 //! object's name.
 
+mod settings;
 mod signature;
 
 use std::fmt::Write as _;
@@ -18,10 +19,15 @@ use ureq::http::{Response, header};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body, SendBody};
 
-use signature::{Signed, sign};
+use crate::log::Trouble;
+use signature::{Secret, Signed, sign};
 
-pub(crate) use signature::Secret;
+pub(crate) use settings::ObjectStorageConfig;
 
+/// The largest object S3-compatible storage takes in one request.
+pub(crate) const MAX_OBJECT_BYTES: u64 = 5 << 30;
+/// The most a download answers of a blob that an object holds: what a device asks for at a time.
+pub(crate) const MOVED_READ: usize = 1 << 20;
 /// How long connecting may take, with TLS.
 const CONNECT_TIME: Duration = Duration::from_secs(10);
 /// How long the storage may take to begin its answer once it has an upload, or to take more of it.
@@ -34,35 +40,27 @@ const REQUEST_TIME: Duration = Duration::from_secs(30);
 const LEAST_UPLOAD_RATE: u64 = 16 << 10;
 /// The most read of the answer to a refused request, for its error code.
 const MOST_OF_A_REFUSAL: u64 = 16 << 10;
-/// The least time between two lines about the storage's trouble in the log.
-const BETWEEN_TELLINGS: Duration = Duration::from_mins(10);
-
-/// Where the object storage is and how to sign requests to it.
-#[derive(Clone, Debug)]
-pub(crate) struct ObjectStorageConfig {
-    /// `https://host[:port]`, or `http` for this host itself.
-    pub(crate) endpoint: String,
-    pub(crate) region: String,
-    pub(crate) bucket: String,
-    /// What each object's key begins with, with a `/` at its end unless it is empty.
-    pub(crate) prefix: String,
-    pub(crate) key_id: String,
-    pub(crate) secret: Secret,
-}
+/// How long no read is tried after one that got no answer in its time, or no connection: each
+/// more would hold its place for [`REQUEST_TIME`] too.
+const DOWN_TIME: Duration = Duration::from_secs(10);
+/// The most read of an object at once: between two of these a read whose client has gone ends.
+const PIECE: usize = 64 << 10;
 
 /// Why the storage did not do what was asked.
 #[derive(Debug)]
 pub(crate) enum StorageError {
     /// It cannot be reached, is too slow, or says that it cannot serve now.
     Unavailable(String),
-    /// It refused, does not have the object, or sent something other than what was asked.
+    /// It refused, or sent something other than what was asked.
     Failed(String),
+    /// It does not have the object, or one of another length: the attachment's bytes are gone.
+    Gone(String),
 }
 
 impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unavailable(text) | Self::Failed(text) => f.write_str(text),
+            Self::Unavailable(text) | Self::Failed(text) | Self::Gone(text) => f.write_str(text),
         }
     }
 }
@@ -74,8 +72,10 @@ pub(crate) struct ObjectStorage {
     agent: Agent,
     /// [`REQUEST_TIME`], or less in tests.
     request_time: Duration,
-    /// When the log last told of trouble.
-    told: Mutex<Option<Instant>>,
+    /// Until when no read is tried.
+    down_until: Mutex<Option<Instant>>,
+    trouble: Trouble,
+    gone: Trouble,
 }
 
 impl ObjectStorage {
@@ -102,7 +102,9 @@ impl ObjectStorage {
             agent: agent.build().new_agent(),
             config,
             request_time: REQUEST_TIME,
-            told: Mutex::new(None),
+            down_until: Mutex::new(None),
+            trouble: Trouble::default(),
+            gone: Trouble::default(),
         })
     }
 
@@ -156,50 +158,96 @@ impl ObjectStorage {
         Ok(())
     }
 
+    /// Whether a read just got no answer: the next would most likely wait for nothing as well.
+    pub(crate) fn is_down(&self) -> bool {
+        let until = self
+            .down_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        until.is_some_and(|until| Instant::now() < until)
+    }
+
     /// The `length` bytes, at least one, from `start` of `object`, a blob of `size` bytes: exactly
-    /// those or an error.
+    /// those or an error. `None` once `wanted` says that nobody waits for them any more.
     pub(crate) fn get(
         &self,
         object: &str,
         start: u64,
         length: usize,
         size: u64,
-    ) -> Result<Vec<u8>, StorageError> {
+        wanted: impl Fn() -> bool,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
         let last = start + length as u64 - 1;
-        let mut answer = self.ask("GET", object, Some(format!("bytes={start}-{last}")))?;
+        let mut answer = self
+            .ask("GET", object, Some(format!("bytes={start}-{last}")))
+            .inspect_err(|_| self.set_down())?;
         let whole = start == 0 && length as u64 == size;
-        let as_asked = match answer.status().as_u16() {
+        match answer.status().as_u16() {
             206 => {
                 let range = answer.headers().get(header::CONTENT_RANGE);
-                range.is_some_and(|r| {
-                    r.as_bytes() == format!("bytes {start}-{last}/{size}").as_bytes()
-                })
+                let range = range.and_then(|range| range.to_str().ok()).unwrap_or("");
+                if range != format!("bytes {start}-{last}/{size}") {
+                    return Err(other_range(range, size));
+                }
             }
             // The whole object, which only a request for all of it may take.
-            200 => whole,
-            _ => return Err(refused("GET", &mut answer).0),
-        };
-        if !as_asked {
-            return Err(StorageError::Failed(
-                "GET: the storage sent another range than the one asked, or the object has \
-                 another length than the attachment"
-                    .to_owned(),
-            ));
+            200 if whole => {}
+            200 => {
+                return Err(StorageError::Failed(
+                    "GET: the storage sent the whole object, not the range asked".to_owned(),
+                ));
+            }
+            // The range starts past the object's end.
+            416 => return Err(other_length()),
+            _ => {
+                return Err(match refused("GET", &mut answer) {
+                    (error, Some(code)) if code == "NoSuchKey" => {
+                        StorageError::Gone(error.to_string())
+                    }
+                    (error, _) => error,
+                });
+            }
         }
-        // One byte more than asked would show an object that is too long.
+        // One byte more than asked shows an object that is too long.
         let mut bytes = Vec::with_capacity(length + 1);
-        answer
-            .body_mut()
-            .as_reader()
-            .take(length as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| StorageError::Unavailable(format!("GET: {e}")))?;
+        let mut body = answer.body_mut().as_reader();
+        loop {
+            if !wanted() {
+                return Ok(None);
+            }
+            let piece = PIECE.min(length + 1 - bytes.len());
+            let read = body
+                .by_ref()
+                .take(piece as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|e| self.cut_short(e))?;
+            if read < piece || bytes.len() > length {
+                break;
+            }
+        }
         if bytes.len() != length {
             return Err(StorageError::Failed(
                 "GET: the storage sent another length than it said".to_owned(),
             ));
         }
-        Ok(bytes)
+        Ok(Some(bytes))
+    }
+
+    /// An answer that ended before its last byte.
+    fn cut_short(&self, error: std::io::Error) -> StorageError {
+        let error = ureq::Error::from(error);
+        if matches!(error, ureq::Error::Timeout(_)) {
+            self.set_down();
+        }
+        unreachable("GET", &error)
+    }
+
+    fn set_down(&self) {
+        let mut until = self
+            .down_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *until = Some(Instant::now() + DOWN_TIME);
     }
 
     /// Deletes `object`: `Ok` too when the storage does not have it.
@@ -215,20 +263,18 @@ impl ObjectStorage {
         }
     }
 
-    /// Writes `error` to the log, unless it told of trouble in the last ten minutes: while the
-    /// storage is down, every try fails.
+    /// Tells the log of `error`: while the storage is down, every try fails, so not each time.
     pub(crate) fn tell(&self, error: &StorageError) {
-        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
-        if told.is_some_and(|at| at.elapsed() < BETWEEN_TELLINGS) {
-            return;
+        match error {
+            StorageError::Gone(_) => self.gone.tell(&format!(
+                "error: an attachment's file is gone from the object storage ({error}): the relay \
+                 cannot give it to devices until its object is back in the bucket"
+            )),
+            StorageError::Unavailable(_) | StorageError::Failed(_) => self.trouble.tell(&format!(
+                "warning: the object storage: {error}. The relay keeps trying; attachments that \
+                 are not in the object storage yet stay in the relay's store"
+            )),
         }
-        *told = Some(Instant::now());
-        drop(told);
-        eprintln!(
-            "cairndb-relay: warning: the object storage: {error}. The relay keeps trying, and \
-             nothing is lost meanwhile (told at most every {} minutes)",
-            BETWEEN_TELLINGS.as_secs() / 60
-        );
     }
 
     /// A request without a body.
@@ -264,7 +310,7 @@ impl ObjectStorage {
     /// The object's path, which needs no escapes: every part of it is of letters, digits and
     /// `-._/`. The bucket is in the path, not in the host.
     fn path(&self, object: &str) -> String {
-        format!("/{}/{}{object}", self.config.bucket, self.config.prefix)
+        format!("/{}/{object}", self.config.bucket)
     }
 
     fn url(&self, object: &str) -> String {
@@ -299,6 +345,21 @@ fn tls() -> Result<TlsConfig, String> {
 /// A request that got no answer.
 fn unreachable(method: &str, error: &ureq::Error) -> StorageError {
     StorageError::Unavailable(format!("{method}: {error}"))
+}
+
+/// The error for an answer with `range` instead of the one asked, of a blob of `size` bytes.
+fn other_range(range: &str, size: u64) -> StorageError {
+    let holds = range
+        .rsplit_once('/')
+        .and_then(|(_, size)| size.parse::<u64>().ok());
+    match holds {
+        Some(holds) if holds != size => other_length(),
+        _ => StorageError::Failed("GET: the storage sent another range than the one asked".into()),
+    }
+}
+
+fn other_length() -> StorageError {
+    StorageError::Gone("GET: the object has another length than the attachment".to_owned())
 }
 
 /// What a refusal says, and its error code, such as `AccessDenied`. A `HEAD` has none.
@@ -339,14 +400,13 @@ mod tests {
     use super::*;
 
     /// A storage whose server answers the requests that come with `answers`, one connection each,
-    /// and then no more. An empty answer is none: the connection stays open and silent.
+    /// and then no more. The connection stays open and silent after one that does not close it.
     fn storage(answers: &[&str]) -> ObjectStorage {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let config = ObjectStorageConfig {
             endpoint: format!("http://{}", listener.local_addr().unwrap()),
             region: "us-east-1".to_owned(),
             bucket: "bucket".to_owned(),
-            prefix: String::new(),
             key_id: "key".to_owned(),
             secret: Secret::new("the-secret"),
         };
@@ -371,7 +431,7 @@ mod tests {
                 reader.read_exact(&mut vec![0; length]).unwrap();
                 let mut stream = reader.into_inner();
                 stream.write_all(answer.as_bytes()).unwrap();
-                if answer.is_empty() {
+                if !answer.contains("Connection: close") {
                     silent.push(stream);
                 }
             }
@@ -383,19 +443,18 @@ mod tests {
     }
 
     /// What reading 4 bytes from 2 of a blob of 10 gives when the storage sends `answer`.
-    fn read(answer: &str) -> Result<Vec<u8>, StorageError> {
-        storage(&[answer]).get("object", 2, 4, 10)
+    fn read(answer: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        storage(&[answer]).get("object", 2, 4, 10, || true)
     }
 
     #[test]
     fn a_read_gives_exactly_the_bytes_asked_or_an_error() {
         let part = "HTTP/1.1 206 x\r\nConnection: close\r\n";
         let good = format!("{part}Content-Range: bytes 2-5/10\r\nContent-Length: 4\r\n\r\n2345");
-        assert_eq!(read(&good).unwrap(), b"2345");
+        assert_eq!(read(&good).unwrap().unwrap(), b"2345");
         for wrong in [
-            // Another range, another size, no range, all of it, a redirect, one byte too many.
+            // Another range, no range, all of it, a redirect, one byte too many or too few.
             format!("{part}Content-Range: bytes 0-3/10\r\nContent-Length: 4\r\n\r\n0123"),
-            format!("{part}Content-Range: bytes 2-5/11\r\nContent-Length: 4\r\n\r\n2345"),
             format!("{part}Content-Length: 4\r\n\r\n2345"),
             "HTTP/1.1 200 x\r\nContent-Length: 10\r\n\r\n0123456789".to_owned(),
             "HTTP/1.1 307 x\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n"
@@ -405,6 +464,20 @@ mod tests {
         ] {
             let error = read(&wrong).unwrap_err();
             assert!(matches!(error, StorageError::Failed(_)), "{error} {wrong}");
+        }
+        let body = "<Error><Code>NoSuchKey</Code></Error>";
+        for gone in [
+            // Longer, shorter, too short for the range, not there.
+            format!("{part}Content-Range: bytes 2-5/11\r\nContent-Length: 4\r\n\r\n2345"),
+            format!("{part}Content-Range: bytes 2-3/4\r\nContent-Length: 2\r\n\r\n23"),
+            "HTTP/1.1 416 x\r\nContent-Length: 0\r\n\r\n".to_owned(),
+            format!(
+                "HTTP/1.1 404 x\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        ] {
+            let error = read(&gone).unwrap_err();
+            assert!(matches!(error, StorageError::Gone(_)), "{error} {gone}");
         }
         for passing in [
             // Cut short, silent, busy, not HTTP.
@@ -416,6 +489,25 @@ mod tests {
             let error = read(&passing).unwrap_err();
             let unavailable = matches!(error, StorageError::Unavailable(_));
             assert!(unavailable, "{error} {passing}");
+        }
+    }
+
+    /// A read that got no answer keeps the next from waiting as long; one that was refused, or
+    /// ended early with its connection, does not.
+    #[test]
+    fn a_storage_that_does_not_answer_is_down_for_a_while() {
+        let cut = "HTTP/1.1 200 x\r\nContent-Length: 4\r\nConnection: close\r\n\r\n23";
+        let stuck = "HTTP/1.1 200 x\r\nContent-Length: 4\r\n\r\n23";
+        for (answer, down) in [
+            ("", true),
+            ("HTTP/1.1 503 x\r\nContent-Length: 0\r\n\r\n", false),
+            (cut, false),
+            (stuck, true),
+        ] {
+            let storage = storage(&[answer]);
+            assert!(!storage.is_down());
+            storage.get("object", 0, 4, 4, || true).unwrap_err();
+            assert_eq!(storage.is_down(), down, "{answer}");
         }
     }
 
@@ -458,7 +550,7 @@ mod tests {
     fn the_secret_is_never_shown() {
         let storage = storage(&["HTTP/1.1 403 x\r\nContent-Length: 0\r\n\r\n"]);
         let shown = format!("{:?}", storage.config);
-        let error = format!("{:?}", storage.get("object", 0, 1, 1));
+        let error = format!("{:?}", storage.get("object", 0, 1, 1, || true));
         for text in [shown, error] {
             assert!(!text.contains("the-secret"), "{text}");
         }
@@ -469,7 +561,7 @@ mod tests {
         let mut config = storage(&[]).config;
         config.endpoint = "https://127.0.0.1:1".to_owned();
         let storage = ObjectStorage::new(config).unwrap();
-        let error = storage.get("object", 0, 1, 1).unwrap_err();
+        let error = storage.get("object", 0, 1, 1, || true).unwrap_err();
         assert!(matches!(error, StorageError::Unavailable(_)), "{error}");
     }
 }

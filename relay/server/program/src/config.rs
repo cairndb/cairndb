@@ -3,7 +3,8 @@
 //! "Relay operator settings"). The origin and the admission policy are required; every other
 //! value has a default. The limits of section 14 may be lowered, never raised
 //! ([`Settings::check`]). The program's own limits on connections and memory, the proxies it
-//! trusts, and the web origins it lets in (CORS) are read here too.
+//! trusts, and the web origins it lets in (CORS) are read here too; the keys and the object storage's
+//! settings in modules of their own (`keys`, `object_storage::settings`).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -12,9 +13,9 @@ use cairndb_crypto::Key;
 use cairndb_relay::{MAX_BLOB_READ, Settings, TokenAdmission};
 use cairndb_sync::protocol::{Connection, MAX_MESSAGE_BYTES, SyncOptions};
 
-use crate::keys::{AccountKeys, read_keys, read_secret};
+use crate::keys::{AccountKeys, read_keys};
 use crate::network::{LOOPBACK, Network};
-use crate::object_storage::{ObjectStorageConfig, Secret};
+use crate::object_storage::{MAX_OBJECT_BYTES, MOVED_READ, ObjectStorageConfig};
 
 /// Everything the program reads at start.
 #[derive(Clone, Debug)]
@@ -37,8 +38,8 @@ pub struct Config {
     /// such request.
     pub account_keys: AccountKeys,
     /// The S3-compatible object storage that keeps attachment content, from
-    /// `CAIRNDB_RELAY_S3_ENDPOINT`, `_BUCKET`, `_KEY_ID`, `_SECRET` or `_SECRET_FILE`, `_REGION`
-    /// and `_PREFIX`: none by default, and the store keeps everything.
+    /// `CAIRNDB_RELAY_S3_ENDPOINT`, `_BUCKET`, `_KEY_ID`, `_SECRET` or `_SECRET_FILE` and
+    /// `_REGION`: none by default, and the store keeps everything.
     pub(crate) object_storage: Option<ObjectStorageConfig>,
     /// Warnings about the key files, such as other users being able to read one.
     pub(crate) key_file_warnings: Vec<String>,
@@ -168,93 +169,6 @@ const VARIABLES: &[(&str, &str)] = &[
         "unfinished_blob_lifetime",
     ),
 ];
-
-/// The settings of the object storage. With any of them set, all but the region and the prefix
-/// must be. No message shows the secret.
-fn object_storage(
-    variable: &impl Fn(&str) -> Option<String>,
-    warnings: &mut Vec<String>,
-) -> Result<Option<ObjectStorageConfig>, String> {
-    const ENDPOINT: &str = "CAIRNDB_RELAY_S3_ENDPOINT";
-    const BUCKET: &str = "CAIRNDB_RELAY_S3_BUCKET";
-    const KEY_ID: &str = "CAIRNDB_RELAY_S3_KEY_ID";
-    const SECRET: &str = "CAIRNDB_RELAY_S3_SECRET";
-    const REGION: &str = "CAIRNDB_RELAY_S3_REGION";
-    const PREFIX: &str = "CAIRNDB_RELAY_S3_PREFIX";
-    let secret = read_secret(variable, SECRET, warnings)?;
-    let [endpoint, bucket, key_id, region, prefix] =
-        [ENDPOINT, BUCKET, KEY_ID, REGION, PREFIX].map(variable);
-    if secret.is_none()
-        && [&endpoint, &bucket, &key_id, &region, &prefix]
-            .iter()
-            .all(|value| value.is_none())
-    {
-        return Ok(None);
-    }
-    let (Some(endpoint), Some(bucket), Some(key_id), Some((secret_name, secret))) =
-        (endpoint, bucket, key_id, secret)
-    else {
-        return Err(format!(
-            "an object storage needs {ENDPOINT}, {BUCKET}, {KEY_ID}, and {SECRET} or {SECRET}_FILE"
-        ));
-    };
-    // The object's address is built from these, and signed: no character in them needs an escape.
-    let plain = |text: &str, others: &[u8]| {
-        !text.is_empty()
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || others.contains(&b))
-    };
-    let dots = |text: &str| text.split('/').any(|part| matches!(part, "" | "." | ".."));
-    let text = endpoint.trim();
-    let endpoint = crate::http::cors::normalize(text.strip_suffix('/').unwrap_or(text))
-        .filter(|origin| origin.starts_with("https://") || is_this_host(origin))
-        .ok_or(format!(
-            "{ENDPOINT}: https:// and a host, without a path or a bucket, such as \
-             https://s3.eu-central-1.amazonaws.com (http:// only for this host itself), not {endpoint}"
-        ))?;
-    if !plain(&bucket, b"-._") || dots(&bucket) {
-        return Err(format!("{BUCKET}: not a bucket's name: {bucket}"));
-    }
-    if !plain(&key_id, b"-._") {
-        return Err(format!("{KEY_ID}: not an access key id"));
-    }
-    let region = region.unwrap_or_else(|| "us-east-1".to_owned());
-    if !plain(&region, b"-") {
-        return Err(format!("{REGION}: not a region's name: {region}"));
-    }
-    let prefix = match prefix.as_deref().map(|text| text.trim_matches('/')) {
-        None | Some("") => String::new(),
-        Some(text) if plain(text, b"-._/") && !dots(text) => format!("{text}/"),
-        Some(text) => {
-            return Err(format!(
-                "{PREFIX}: letters, digits and `-._/` only, not {text}"
-            ));
-        }
-    };
-    let secret = secret.trim();
-    if secret.is_empty() || !secret.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(format!("{secret_name}: not a secret access key"));
-    }
-    Ok(Some(ObjectStorageConfig {
-        endpoint,
-        region,
-        bucket,
-        prefix,
-        key_id,
-        secret: Secret::new(secret),
-    }))
-}
-
-/// Whether `origin`, as `normalize` writes it, is `http` on this host.
-fn is_this_host(origin: &str) -> bool {
-    let host = origin.strip_prefix("http://").unwrap_or_default();
-    let name = match host.rsplit_once(':') {
-        Some((name, port)) if !port.contains(']') => name,
-        _ => host,
-    };
-    matches!(name, "localhost" | "127.0.0.1" | "[::1]")
-}
 
 /// What the operator agreed with the app's server: the admission policy and the account keys, with
 /// the warnings about their files.
@@ -437,7 +351,8 @@ impl Config {
         let store = variable("CAIRNDB_RELAY_STORE")
             .map_or_else(|| PathBuf::from("cairndb-relay.sqlite3"), PathBuf::from);
         let (admission, account_keys, mut key_file_warnings) = app_server(&variable)?;
-        let object_storage = object_storage(&variable, &mut key_file_warnings)?;
+        let object_storage =
+            ObjectStorageConfig::from_variables(&variable, &mut key_file_warnings)?;
         let mut settings = Settings::new(&origin);
         settings.quota_bytes = Some(DEFAULT_QUOTA);
         database_limits(&variable, &admission, &mut settings)?;
@@ -539,6 +454,24 @@ impl Config {
     pub fn transfers_at_once(&self) -> usize {
         let quarter = self.transfer_bytes / 4 / MAX_BLOB_READ;
         self.transfers_per_address.min(quarter.max(1))
+    }
+
+    /// The part of [`Config::transfer_bytes`] for downloads of attachments that an object storage
+    /// holds: a quarter, in whole MiB, at least one.
+    pub(crate) fn moved_bytes(&self) -> usize {
+        (self.transfer_bytes / 4 / MOVED_READ).max(1) * MOVED_READ
+    }
+
+    /// Checks that every blob fits an object, when there is an object storage.
+    pub(crate) fn check_object_size(&self) -> Result<(), String> {
+        let largest = self.settings.max_blob_bytes;
+        if self.object_storage.is_some() && largest > MAX_OBJECT_BYTES {
+            return Err(format!(
+                "CAIRNDB_RELAY_MAX_BLOB_BYTES (`max_blob_bytes`): at most {MAX_OBJECT_BYTES} \
+                 (5 GiB) with an object storage, which takes no more in one request, not {largest}"
+            ));
+        }
+        Ok(())
     }
 
     /// Checks the three shares of the buffer again, as a program that embeds the relay may set
@@ -1133,101 +1066,5 @@ mod tests {
         for refused in ["0", "-7", "7.5", "a week", "", huge.as_str()] {
             assert!(grace(refused).is_err(), "{refused:?}");
         }
-    }
-
-    const S3: [(&str, &str); 4] = [
-        ("CAIRNDB_RELAY_S3_ENDPOINT", "https://s3.example.org/"),
-        ("CAIRNDB_RELAY_S3_BUCKET", "attachments"),
-        ("CAIRNDB_RELAY_S3_KEY_ID", "key-id"),
-        ("CAIRNDB_RELAY_S3_SECRET", "not/shown+anywhere="),
-    ];
-
-    /// [`S3`] with `changes`: another value, or one more.
-    fn s3(changes: &[(&'static str, &'static str)]) -> Result<Config, String> {
-        let mut pairs = vec![ORIGIN, OPEN];
-        pairs.extend(S3);
-        pairs.extend(changes);
-        config(&pairs)
-    }
-
-    #[test]
-    fn an_object_storage_is_off_or_given_in_full() {
-        assert!(config(&[ORIGIN, OPEN]).unwrap().object_storage.is_none());
-        let storage = s3(&[]).unwrap().object_storage.unwrap();
-        assert_eq!(storage.endpoint, "https://s3.example.org");
-        assert_eq!((&*storage.region, &*storage.prefix), ("us-east-1", ""));
-        for (missing, (name, _)) in S3.iter().enumerate() {
-            let mut pairs = vec![ORIGIN, OPEN];
-            pairs.extend(S3);
-            pairs.remove(2 + missing);
-            let error = config(&pairs).unwrap_err();
-            assert!(error.contains(name), "{error}");
-        }
-        let prefixed = s3(&[
-            ("CAIRNDB_RELAY_S3_PREFIX", "/a/b/"),
-            ("CAIRNDB_RELAY_S3_REGION", "eu-central-1"),
-        ]);
-        let storage = prefixed.unwrap().object_storage.unwrap();
-        assert_eq!(
-            (&*storage.region, &*storage.prefix),
-            ("eu-central-1", "a/b/")
-        );
-    }
-
-    #[test]
-    fn an_object_storage_is_reached_over_https_or_on_this_host() {
-        for (endpoint, good) in [
-            ("http://127.0.0.1:9000", true),
-            ("http://localhost:9000", true),
-            ("http://[::1]:9000", true),
-            ("https://storage.internal:9000", true),
-            ("http://storage.internal:9000", false),
-            ("http://127.0.0.1.example.org", false),
-            ("https://s3.example.org/bucket", false),
-            ("https://user@s3.example.org", false),
-            ("s3.example.org", false),
-            ("", false),
-        ] {
-            let read = s3(&[("CAIRNDB_RELAY_S3_ENDPOINT", endpoint)]);
-            assert_eq!(read.is_ok(), good, "{endpoint}");
-        }
-    }
-
-    #[test]
-    fn what_an_object_storage_could_not_be_asked_with_is_refused_and_the_secret_not_shown() {
-        for (name, value) in [
-            ("CAIRNDB_RELAY_S3_BUCKET", "a/b"),
-            ("CAIRNDB_RELAY_S3_BUCKET", ".."),
-            ("CAIRNDB_RELAY_S3_PREFIX", "a//b"),
-            ("CAIRNDB_RELAY_S3_PREFIX", "../b"),
-            ("CAIRNDB_RELAY_S3_PREFIX", "a b"),
-            ("CAIRNDB_RELAY_S3_REGION", "eu/central"),
-            ("CAIRNDB_RELAY_S3_KEY_ID", "a\nb"),
-            ("CAIRNDB_RELAY_S3_SECRET", "hidden words"),
-            ("CAIRNDB_RELAY_S3_SECRET", ""),
-            ("CAIRNDB_RELAY_S3_SECRET_FILE", "both"),
-        ] {
-            let error = s3(&[(name, value)]).unwrap_err();
-            assert!(error.contains("CAIRNDB_RELAY_S3_"), "{error}");
-            assert!(
-                !error.contains("hidden") && !error.contains("shown"),
-                "{error}"
-            );
-        }
-        assert!(!format!("{:?}", s3(&[]).unwrap()).contains("shown"));
-    }
-
-    #[test]
-    fn an_object_storages_secret_is_read_from_a_file() {
-        let name = format!("cairndb-s3-secret-{}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        std::fs::write(&path, "from-the-file\n").unwrap();
-        let mut pairs = vec![ORIGIN, OPEN];
-        pairs.extend(&S3[..3]);
-        let file = path.display().to_string();
-        pairs.push(("CAIRNDB_RELAY_S3_SECRET_FILE", &file));
-        assert!(config(&pairs).unwrap().object_storage.is_some());
-        std::fs::remove_file(&path).unwrap();
-        assert!(config(&pairs).is_err());
     }
 }

@@ -209,6 +209,11 @@ pub(crate) enum ObjectRequest {
         blob: BlobMove,
         reply: oneshot::Sender<Result<bool, ErrorCode>>,
     },
+    /// To remove a part of the bytes that moved blobs still have in the store: whether any may be
+    /// left.
+    RemoveMoved {
+        reply: oneshot::Sender<Result<bool, ErrorCode>>,
+    },
     /// The next object to delete after `after`.
     NextDeletion {
         after: String,
@@ -470,6 +475,9 @@ fn handle_object<S: RelayStore, A: Access>(relay: &mut Relay<S, A>, request: Obj
         }
         ObjectRequest::FinishMove { blob, reply } => {
             let _ = reply.send(relay.finish_blob_move(&blob));
+        }
+        ObjectRequest::RemoveMoved { reply } => {
+            let _ = reply.send(relay.remove_moved_bytes());
         }
         ObjectRequest::NextDeletion { after, reply } => {
             let _ = reply.send(relay.object_to_delete(&after));

@@ -20,6 +20,10 @@ pub enum Fault {
     DoneButSilent,
     /// Answers with half the bytes, then closes.
     CutShort,
+    /// Does what is asked after this time.
+    Late(Duration),
+    /// Answers 4 KiB of the bytes ten times a second.
+    Trickle,
 }
 
 #[derive(Default)]
@@ -28,6 +32,8 @@ struct State {
     faults: HashMap<&'static str, Fault>,
     /// The methods and paths of the requests, as they came.
     requests: Vec<String>,
+    /// The answers that trickled to their end.
+    trickled: usize,
 }
 
 pub struct Storage {
@@ -86,6 +92,11 @@ impl Storage {
             .count()
     }
 
+    /// How many answers of [`Fault::Trickle`] went out to their last byte.
+    pub fn trickled(&self) -> usize {
+        self.state.lock().unwrap().trickled
+    }
+
     /// Waits until `done` is true of the objects.
     pub fn wait(&self, what: &str, done: impl Fn(&BTreeMap<String, Vec<u8>>) -> bool) {
         wait_until(what, || done(&self.objects()));
@@ -140,6 +151,7 @@ fn answer(stream: TcpStream, state: &Mutex<State>) {
             return;
         }
         Some(Fault::Silent) => return silent(),
+        Some(Fault::Late(time)) => std::thread::sleep(time),
         _ => {}
     }
     let signed = headers["authorization"].starts_with("AWS4-HMAC-SHA256 Credential=test-key/");
@@ -170,6 +182,16 @@ fn answer(stream: TcpStream, state: &Mutex<State>) {
     };
     match fault {
         Some(Fault::DoneButSilent) => silent(),
+        Some(Fault::Trickle) => {
+            respond(&mut stream, status, &extra, &[], bytes.len());
+            for piece in bytes.chunks(4 << 10) {
+                if stream.write_all(piece).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            state.lock().unwrap().trickled += 1;
+        }
         Some(Fault::CutShort) => {
             let half = &bytes[..bytes.len() / 2];
             respond(&mut stream, status, &extra, half, bytes.len());
