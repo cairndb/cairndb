@@ -35,13 +35,22 @@ struct State {
     committed: usize,
 }
 
+/// The writes that are also cut off part-way, at every multiple of a number of bytes.
+#[derive(Clone, Copy)]
+enum Parts {
+    None,
+    /// Those of the database file's page 1, by which a cut create is told from another file.
+    PageOne(usize),
+    Every(usize),
+}
+
 /// What is recorded, while a recording runs.
 struct Recording {
     folder: PathBuf,
     /// The sector size and device characteristics SQLite is told, or the system's own.
     device: Option<(c_int, c_int)>,
-    /// Also states with only the start of a write, at every multiple of this many bytes.
-    part: Option<usize>,
+    /// Which writes are also cut off part-way.
+    parts: Parts,
     committed: usize,
     states: Vec<State>,
 }
@@ -98,6 +107,11 @@ impl Recording {
                 files,
                 committed,
             });
+        } else if let Some(last) = self.states.last_mut()
+            && last.after.contains(" bytes of ")
+        {
+            // The rest of the write changed nothing: this is the state of the whole write.
+            last.after = after;
         }
     }
 }
@@ -125,7 +139,12 @@ fn change(
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    if let (Some((bytes, offset)), Some(part)) = (write, recording.part) {
+    let part = match (recording.parts, write) {
+        (Parts::PageOne(part), Some((_, 0))) if file == "db.sqlite" => Some(part),
+        (Parts::Every(part), _) => Some(part),
+        _ => None,
+    };
+    if let (Some((bytes, offset)), Some(part)) = (write, part) {
         for length in (part..bytes.len()).step_by(part) {
             let mut files = before.clone();
             let held = files.entry(file.clone()).or_default();
@@ -336,7 +355,7 @@ unsafe extern "C" fn x_delete(_: *mut ffi::sqlite3_vfs, name: *const c_char, syn
 fn record(
     folder: &Path,
     device: Option<(c_int, c_int)>,
-    part: Option<usize>,
+    parts: Parts,
     run: impl FnOnce(&dyn Fn()),
 ) -> Vec<State> {
     static RECORDER: OnceLock<System> = OnceLock::new();
@@ -356,7 +375,7 @@ fn record(
     *recording() = Some(Recording {
         folder: folder.to_owned(),
         device,
-        part,
+        parts,
         committed: 0,
         states: Vec::new(),
     });
@@ -365,7 +384,10 @@ fn record(
     run(&|| recording().as_mut().unwrap().committed += 1);
     // SAFETY: as above.
     unsafe { assert_eq!(ffi::sqlite3_vfs_register(system(), 1), ffi::SQLITE_OK) };
-    recording().take().unwrap().states
+    let mut done = recording().take().unwrap();
+    // What the app was told after the last change.
+    done.add("the end".to_owned(), files_in(folder));
+    done.states
 }
 
 // --- The databases --------------------------------------------------------------------------
@@ -413,6 +435,14 @@ fn create_and_write(folder: &Path, page_size: u32, encrypted: bool, committed: &
     db.close().unwrap();
 }
 
+/// Whether the database file of `state` holds `text` anywhere.
+fn holds(state: &State, text: &str) -> bool {
+    state.files.get("db.sqlite").is_some_and(|file| {
+        file.windows(text.len())
+            .any(|bytes| bytes == text.as_bytes())
+    })
+}
+
 /// What is wrong with how the database of `state` opens and is deleted in `folder`, if anything.
 fn fault(folder: &Path, state: &State, page_size: u32, encrypted: bool) -> Option<String> {
     write_folder(folder, &state.files);
@@ -435,8 +465,9 @@ fn fault(folder: &Path, state: &State, page_size: u32, encrypted: bool) -> Optio
             .join("db.sqlite")
             .exists()
             .then(|| "deleting left the file".to_owned()),
-        // Nothing of CairnDB's reached the file: refused as another app's empty file is.
-        Err(e) if e.kind() == ErrorKind::InvalidValue && state.committed == 0 => {
+        // Nothing that names CairnDB's tables reached the file: refused as another app's empty
+        // file is.
+        Err(e) if e.kind() == ErrorKind::InvalidValue && !holds(state, "cairn_meta") => {
             (files_in(folder) != state.files).then(|| "a refused delete changed it".to_owned())
         }
         Err(e) => Some(format!("deleting: {e}")),
@@ -497,27 +528,27 @@ fn a_new_database_killed_after_any_change_of_its_files_opens_whole() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // The page size, what the device tells SQLite, and the parts a write may be cut into. Unix
     // and Windows tell the first; other sector sizes and `SAFE_APPEND` are of other systems.
-    let mut settings = vec![(4096, Some((4096, POWERSAFE)), None)];
+    let mut settings = vec![(4096, Some((4096, POWERSAFE)), Parts::PageOne(512))];
     if all_states() {
         settings.extend([
-            (4096, None, None),
-            (512, Some((4096, POWERSAFE)), None),
-            (4096, Some((4096, POWERSAFE)), Some(512)),
-            (4096, Some((4096, 0)), None),
-            (4096, Some((65_536, 0)), None),
-            (4096, Some((4096, POWERSAFE | SAFE_APPEND)), None),
-            (512, Some((512, 0)), None),
-            (512, Some((4096, 0)), None),
-            (1024, Some((4096, POWERSAFE)), Some(512)),
-            (8192, Some((4096, POWERSAFE)), Some(4096)),
-            (65_536, Some((4096, POWERSAFE)), Some(32_768)),
+            (4096, None, Parts::None),
+            (512, Some((4096, POWERSAFE)), Parts::None),
+            (4096, Some((4096, POWERSAFE)), Parts::Every(512)),
+            (4096, Some((4096, 0)), Parts::None),
+            (4096, Some((65_536, 0)), Parts::None),
+            (4096, Some((4096, POWERSAFE | SAFE_APPEND)), Parts::None),
+            (512, Some((512, 0)), Parts::None),
+            (512, Some((4096, 0)), Parts::None),
+            (1024, Some((4096, POWERSAFE)), Parts::Every(512)),
+            (8192, Some((4096, POWERSAFE)), Parts::Every(4096)),
+            (16_384, Some((4096, POWERSAFE)), Parts::PageOne(4096)),
+            (65_536, Some((4096, POWERSAFE)), Parts::PageOne(4096)),
         ]);
     }
     let mut wrong = Vec::new();
-    let mut commits = 0;
-    for (page_size, device, part) in settings {
+    for (page_size, device, parts) in settings {
         let made = folder("made");
-        let states = record(&made, device, part, |committed| {
+        let states = record(&made, device, parts, |committed| {
             create_and_write(&made, page_size, false, committed);
         });
         let faults = check_all(&states, |folder, state| {
@@ -526,6 +557,7 @@ fn a_new_database_killed_after_any_change_of_its_files_opens_whole() {
         wrong.extend(faults.into_iter().map(|(after, fault)| {
             format!("pages of {page_size}, device {device:?}, {after}: {fault}")
         }));
+        let mut commits = 0;
         // A second kill, while SQLite undoes the commit that the first one cut off and the
         // database is made again: from the first write of each commit to the file.
         for state in states.iter().filter(|s| {
@@ -534,7 +566,7 @@ fn a_new_database_killed_after_any_change_of_its_files_opens_whole() {
         }) {
             commits += 1;
             write_folder(&made, &state.files);
-            let again = record(&made, device, None, |_| {
+            let again = record(&made, device, parts, |_| {
                 // One that does not open was found above.
                 let _ = open(&made, page_size, false).map(Database::close);
             });
@@ -545,11 +577,131 @@ fn a_new_database_killed_after_any_change_of_its_files_opens_whole() {
                 format!("pages of {page_size}, device {device:?}, killed again, {after}: {fault}")
             }));
         }
+        // Every commit made with a rollback journal was cut off: the empty page 1, the tables,
+        // those of later formats, and the change to WAL mode.
+        assert_eq!(commits, 4, "pages of {page_size}, device {device:?}");
         let _ = std::fs::remove_dir_all(&made);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    // Every commit made with a rollback journal was cut off.
-    assert!(commits >= 3, "{commits}");
+}
+
+/// Whether SQLite cannot read the list of tables of the database file in `folder` alone, without
+/// the journal beside it.
+fn unreadable_alone(folder: &Path) -> bool {
+    let path = folder.join("db.sqlite").display().to_string();
+    let conn = rusqlite::Connection::open_with_flags(
+        format!(
+            "file:///{}?immutable=1",
+            path.replace('\\', "/").trim_start_matches('/')
+        ),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .unwrap();
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .is_err()
+}
+
+/// How many rows the test itself wrote to `cairn_meta` are in the database in `folder`.
+fn marks(folder: &Path) -> usize {
+    let conn = rusqlite::Connection::open(folder.join("db.sqlite")).unwrap();
+    conn.query_row(
+        "SELECT count(*) FROM cairn_meta WHERE name LIKE 'mark%'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| usize::try_from(n).unwrap())
+    .unwrap()
+}
+
+/// A database in use that another tool took out of WAL mode and writes to with a rollback
+/// journal. CairnDB itself never does: it uses WAL mode on every platform. Killed after any
+/// change of its files, in the change of the mode, in ordinary commits and in commits that change
+/// the list of tables, it opens with its notes and every commit, and it is deleted.
+#[test]
+fn a_database_in_use_outside_wal_mode_opens_whole_after_any_change_of_its_files() {
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut wrong = Vec::new();
+    // States whose file reads only once the journal is played back.
+    let unreadable = AtomicUsize::new(0);
+    for mode in ["DELETE", "TRUNCATE", "PERSIST"] {
+        let made = folder("rollback");
+        create_and_write(&made, 4096, false, &|| ());
+        let path = made.join("db.sqlite");
+        let states = record(
+            &made,
+            Some((4096, POWERSAFE)),
+            Parts::PageOne(512),
+            |committed| {
+                // The recording file system has no shared memory: only an exclusive connection
+                // reads WAL mode, and leaves it.
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))
+                    .unwrap();
+                conn.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))
+                    .unwrap();
+                drop(conn);
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                let now: String = conn
+                    .query_row(&format!("PRAGMA journal_mode = {mode}"), [], |r| r.get(0))
+                    .unwrap();
+                assert!(now.eq_ignore_ascii_case(mode), "{now}");
+                for commit in 0..4 {
+                    conn.execute_batch("BEGIN").unwrap();
+                    conn.execute(
+                        "INSERT INTO cairn_meta (name, value) VALUES (?1, ?2)",
+                        (format!("mark{commit}"), "x".repeat(9_000)),
+                    )
+                    .unwrap();
+                    if commit % 2 == 1 {
+                        for n in 0..15 {
+                            conn.execute_batch(&format!(
+                                "CREATE TABLE cairn_test_{commit}_{n} (id TEXT PRIMARY KEY, x)"
+                            ))
+                            .unwrap();
+                        }
+                    }
+                    conn.execute_batch("COMMIT").unwrap();
+                    committed();
+                }
+            },
+        );
+        assert_eq!(states.last().unwrap().committed, 4);
+        let faults = check_all(&states, |folder, state| {
+            write_folder(folder, &state.files);
+            unreadable.fetch_add(unreadable_alone(folder).into(), Ordering::Relaxed);
+            let db = match open(folder, 4096, false) {
+                Ok(db) => db,
+                Err(e) => return Some(format!("opening: {e}")),
+            };
+            let notes = (0..3)
+                .filter(|n| db.get("notes", &format!("n{n}")).unwrap().is_some())
+                .count();
+            db.close().unwrap();
+            let marks = marks(folder);
+            if notes < 3 || marks < state.committed {
+                return Some(format!("{notes} notes, {marks} of {}", state.committed));
+            }
+            write_folder(folder, &state.files);
+            let platform = SystemPlatform::new(folder.join("devices")).unwrap();
+            Database::delete_database_file(&folder.join("db.sqlite"), &platform)
+                .err()
+                .map(|e| format!("deleting: {e}"))
+        });
+        wrong.extend(
+            faults
+                .into_iter()
+                .map(|(after, fault)| format!("{mode}, {after}: {fault}")),
+        );
+        let _ = std::fs::remove_dir_all(&made);
+    }
+    let unreadable = unreadable.into_inner();
+    println!("{unreadable} states do not read without their journal");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(unreadable > 0, "no commit left the file unreadable alone");
 }
 
 /// The same for an encrypted database, which has no rollback journal: its key file, its file
@@ -560,9 +712,13 @@ fn a_new_encrypted_database_killed_after_any_change_of_its_files_opens_whole() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let made = folder("sealed");
-    let part = all_states().then_some(512);
+    let parts = if all_states() {
+        Parts::Every(512)
+    } else {
+        Parts::None
+    };
     let device = Some((4096, POWERSAFE));
-    let states = record(&made, device, part, |committed| {
+    let states = record(&made, device, parts, |committed| {
         create_and_write(&made, 4096, true, committed);
     });
     assert!(
@@ -577,8 +733,9 @@ fn a_new_encrypted_database_killed_after_any_change_of_its_files_opens_whole() {
 }
 
 /// Another app's database made as CairnDB makes its own, incremental vacuum first and the tables
-/// in later commits: at every kill it is refused and left as it is, unless SQLite itself makes
-/// it empty and no name of a table has reached it, as any empty file.
+/// in later commits, with names close to CairnDB's: at every kill it is refused and left as it
+/// is, unless SQLite itself makes it empty and no name of a table has reached it, as any empty
+/// file.
 #[test]
 fn another_apps_new_database_is_refused_after_any_change_of_its_files() {
     let _one = ONE_AT_A_TIME
@@ -592,8 +749,12 @@ fn another_apps_new_database_is_refused_after_any_change_of_its_files() {
     };
     for &page_size in page_sizes {
         let made = folder("foreign");
-        let part = if page_size == 4096 { 512 } else { 32_768 };
-        let states = record(&made, Some((4096, POWERSAFE)), Some(part), |committed| {
+        let parts = if page_size == 4096 {
+            Parts::Every(512)
+        } else {
+            Parts::PageOne(4096)
+        };
+        let states = record(&made, Some((4096, POWERSAFE)), parts, |committed| {
             let conn = rusqlite::Connection::open(made.join("db.sqlite")).unwrap();
             conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))
                 .unwrap();
@@ -603,9 +764,14 @@ fn another_apps_new_database_is_refused_after_any_change_of_its_files() {
             .unwrap();
             for commit in 0..2 {
                 conn.execute_batch("BEGIN").unwrap();
+                if commit == 0 {
+                    // Names close to CairnDB's.
+                    conn.execute_batch("CREATE TABLE cairn_metadata (id INTEGER PRIMARY KEY)")
+                        .unwrap();
+                }
                 for n in 0..15 {
                     conn.execute_batch(&format!(
-                        "CREATE TABLE notes_{commit}_{n} (id TEXT PRIMARY KEY, title TEXT, body TEXT)"
+                        "CREATE TABLE notes_{commit}_{n} (id TEXT PRIMARY KEY, cairn_meta TEXT)"
                     ))
                     .unwrap();
                 }
@@ -632,10 +798,7 @@ fn another_apps_new_database_is_refused_after_any_change_of_its_files() {
                 });
             }
             // Taken as an empty file: it holds nothing, and names no table.
-            let named = state
-                .files
-                .get("db.sqlite")
-                .is_some_and(|file| file.windows(6).any(|w| w == b"notes_"));
+            let named = holds(state, "notes_") || holds(state, "cairn_metadata");
             write_folder(folder, &state.files);
             let conn = rusqlite::Connection::open(folder.join("db.sqlite")).unwrap();
             let tables: i64 = conn

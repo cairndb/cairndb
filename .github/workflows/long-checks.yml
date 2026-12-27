@@ -41,3 +41,7 @@ jobs:
         run: cargo test --locked --release -p cairndb --all-features --lib a_transfer_that_is_good -- --nocapture
         env:
           CAIRNDB_SCHEDULE_STREAMS: "3"
+      - name: Every state a kill can leave a new database's files in
+        run: cargo test --locked --release -p cairndb --all-features --test every_cut
+        env:
+          CAIRNDB_EVERY_CUT: "1"
