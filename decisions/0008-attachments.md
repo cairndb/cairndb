@@ -75,3 +75,17 @@ The attachments add-on is the facade's `attachments` module, behind its `attachm
 Attachment content moves between devices through the relay's blob requests, which the sync host sends through its `Transport`. The rules of those transfers (`HEAD` before an upload, a blob of other bytes deleted once and sent again, what each relay error means, when a transfer waits `retryLater`, one part of at most 1 MiB per request) are in the host's `attachments` module, not in the sync crate's state machine. Every step reads or writes the device store, which only the host reaches, and none changes the protocol's state: batches never wait for transfers, nor transfers for batches. The machine still owns the session whose token the requests carry. Moving them into the machine would need new actions for each step, for no change in behaviour. A later change may do so if a binding needs them without the facade. The app's own remote store (decision 3, amended) is not built yet: until it is, the relay is the only remote store, and these rules are written for its blob requests.
 
 - **Status of this amendment:** accepted 2026-12-19. It changes where the transfer rules live, not what they do.
+
+### 2026-12-27: a relay may keep content in object storage
+
+- **Status of this amendment:** accepted 2026-12-27. It adds a setting of the relay's program; devices, the protocol and the remote store of decision 6 stay as they are.
+
+A relay's operator can have attachment content kept in an S3-compatible object storage instead of the relay's own disk ([sync.md section 10.1](../spec/sync.md#101-what-it-stores)). It is off by default. The choices:
+
+1. **Devices go on using the relay's blob requests**, for uploads and downloads. So logins, the access hook, the address check, quotas, accounts and the grace period hold without a second set of rules, and no device needs a key or an address of the storage. The price is that the traffic passes the relay. Links with which a device reaches the storage directly could come later.
+2. **An upload lands in the relay's store first.** The device has its answer once the relay has the bytes; a thread of the program then makes the object, asks the storage for its length, and drops the relay's copy in one transaction. The storage can be down without an upload failing.
+3. **Each move makes an object with a name of its own:** the sync id, the address and 8 random bytes. The name is in the store's list of objects to delete before the first byte is sent, leaves it in the transaction that makes the blob's row name it, and is listed again by a trigger when the row goes. So a crash leaves no object unknown, and a late deletion never meets a later upload of the same address, as it could if the address alone were the name.
+4. **Attachment content only.** Snapshots and unfinished uploads stay in the store: they are few, or short-lived, and read as a whole.
+5. **There is no way back** once content has moved, and a relay with moved content does not start without the settings, since it would report attachments that exist as failing.
+
+Considered and not chosen: passing an upload straight on to the storage (it ties each upload to the storage being up, and the relay would answer for bytes it does not hold); moving snapshots too (two more rules, for content that is replaced and small beside attachments).

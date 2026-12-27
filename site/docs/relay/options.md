@@ -16,6 +16,8 @@ You set the relay up with environment variables. Two are required: `CAIRNDB_RELA
 | `CAIRNDB_RELAY_STORE` | path | `cairndb-relay.sqlite3` (`/data/cairndb-relay.sqlite3` in the image) | The store's file |
 | `CAIRNDB_RELAY_ALLOWED_ORIGINS` | origins, separated by commas | none | The web origins whose pages may sync through the relay, such as `https://app.example.org` (see [Let web apps in](../relay.md#let-web-apps-in)) |
 
+To keep files in Amazon S3, Cloudflare R2 or a like storage, see the options of [object storage](object-storage.md#options).
+
 ## Behind a proxy
 
 | Name | Type | Default | What it does |

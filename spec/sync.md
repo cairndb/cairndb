@@ -833,6 +833,12 @@ Per database: the entries and the state computed from them; the SHA-256 of what 
 
 The relay stores an object and commits before it tells anyone of it (`heads`), so a device never hears of a batch it then cannot fetch.
 
+A relay MAY keep the content of whole attachment blobs in an object storage of its operator's. Devices do not see it: they use the blob requests of section 4.1, and what those say of access, quotas, marks and grace periods holds as before. Such a relay MUST:
+
+- keep its own copy of the content until the storage has confirmed that it holds all of it, so that a crash at any point leaves the content in one of the two;
+- answer a `GET` whose content the storage does not give, or gives with another length, with `unavailable` or `internal`, and never with `blobNotFound`: the blob exists;
+- delete the content from the storage once it deletes the blob, trying until that is done, and never delete by it the content of a later upload to the same address.
+
 ### 10.2 `putBatches`
 
 For each batch in order, the relay reads its header (encryption.md section 9.3) and gives the first of these results that applies:

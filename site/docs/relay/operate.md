@@ -22,6 +22,8 @@ Everything is in one SQLite file in the volume, `cairndb-relay.sqlite3`. While t
 
 To restore, put the copy back while the relay is stopped. Devices keep full copies of their databases: once the relay is back, they are meant to send it again what it lost since the backup, as far as they still hold it.
 
+If you keep files in [object storage](object-storage.md#back-up-both), the store and the bucket belong together.
+
 If you use [account limits](accounts.md), a restore also brings back the limits and the deleted accounts of that time. Have your server set every limit again, and repeat the deletions made since the backup.
 
 ## Upgrade
