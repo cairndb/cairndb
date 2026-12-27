@@ -43,7 +43,8 @@ use crate::config::Config;
 use crate::keys::AccountKeys;
 use crate::network::Network;
 use crate::object_storage::ObjectStorage;
-use limits::{AddressSlot, Addresses, Rates};
+use blobs::MovedBlobs;
+use limits::{AddressSlot, Addresses, Rates, Transfers};
 
 /// How long a client has to send a request's headers.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -71,14 +72,13 @@ struct Shared {
     transfer_budget: Arc<Semaphore>,
     /// How much that is in all.
     transfer_bytes: usize,
-    /// The operator's object storage, if there is one: it holds attachment content.
-    storage: Option<Arc<ObjectStorage>>,
+    /// The downloads of what the operator's object storage holds, if there is one.
+    moved: Option<MovedBlobs>,
     /// The connections each client address holds open.
     addresses: Arc<Addresses>,
     /// The blob uploads and downloads each client address, and each session token, has in
     /// flight.
-    transfers: Arc<Addresses>,
-    token_transfers: Arc<Addresses<[u8; 32]>>,
+    transfers: Transfers,
     rates: Rates,
     /// The relay's largest blob, given with `tooLarge`.
     max_blob_bytes: u64,
@@ -127,6 +127,11 @@ pub async fn serve(
     config: &Config,
     stop: impl Future<Output = ()>,
 ) {
+    // Downloads from the object storage have a share of their own, so that a slow storage never
+    // holds up uploads and what the relay's store serves.
+    let moved_bytes = storage.as_ref().map_or(0, |_| config.moved_bytes());
+    let moved = storage.map(|storage| MovedBlobs::new(storage, moved_bytes));
+    let transfer_bytes = config.transfer_bytes - moved_bytes;
     let shared = Arc::new(Shared {
         commands,
         next_connection: AtomicU64::new(1),
@@ -134,12 +139,11 @@ pub async fn serve(
         trusted_proxies: config.trusted_proxies.clone(),
         warned_untrusted: AtomicBool::new(false),
         budget: Arc::new(Semaphore::new(config.message_bytes())),
-        transfer_budget: Arc::new(Semaphore::new(config.transfer_bytes)),
-        transfer_bytes: config.transfer_bytes,
-        storage,
+        transfer_budget: Arc::new(Semaphore::new(transfer_bytes)),
+        transfer_bytes,
+        moved,
         addresses: Arc::new(Addresses::new(config.connections_per_address)),
-        transfers: Arc::new(Addresses::transfers(config.transfers_at_once())),
-        token_transfers: Arc::new(Addresses::keys(limits::TRANSFERS_PER_TOKEN)),
+        transfers: Transfers::new(config.transfers_at_once()),
         rates: Rates::new(),
         max_blob_bytes: config.settings.max_blob_bytes,
         app_token_cookie: config.app_token_cookie.clone(),

@@ -576,10 +576,11 @@ pub trait RelayStore {
     fn unmark_device(&mut self, sync_id: &SyncId, device: &Fingerprint) -> Result<(), Self::Error>;
 
     // Attachment content in an object storage (`objects`), for a store that names objects in
-    // `BlobInfo::object`. By default no blob is moved.
+    // `BlobInfo::object`. A store implements all six of these methods or none: with none, no blob
+    // is moved.
 
-    /// The first blob after `after`, by sync id and address, that is whole, not empty, at most
-    /// `largest` bytes, attachment content of a database that is not dropped, and whose bytes the
+    /// The first blob after `after`, by sync id and address, that is whole, not empty,
+    /// attachment content of a database that is not dropped, and whose bytes the
     /// store itself holds; with its size.
     ///
     /// # Errors
@@ -588,14 +589,13 @@ pub trait RelayStore {
     fn blob_to_move(
         &self,
         after: Option<(&SyncId, &Hash)>,
-        largest: u64,
     ) -> Result<Option<(SyncId, Hash, u64)>, Self::Error> {
-        let _ = (after, largest);
+        let _ = after;
         Ok(None)
     }
 
-    /// Names `object` as what holds the blob's bytes, takes it off the list of objects to delete,
-    /// and deletes the bytes from the store. Returns false, and changes nothing, unless `object` is
+    /// Names `object` as what holds the blob's bytes and takes it off the list of objects to delete.
+    /// The bytes may stay in the store until [`RelayStore::remove_moved_bytes`]. Returns false, and changes nothing, unless `object` is
     /// on the list and the blob is there, whole, with its bytes in the store.
     ///
     /// # Errors
@@ -611,32 +611,43 @@ pub trait RelayStore {
         Ok(false)
     }
 
-    /// Lists `object` as one to delete.
+    /// Removes a part of the bytes that moved blobs still have in the store, small enough not to
+    /// hold requests up, and returns whether any may be left. Those of a blob deleted meanwhile are
+    /// gone with it, and those of a later upload to its address stay.
     ///
     /// # Errors
     ///
     /// The store's error.
-    fn list_object(&mut self, object: &str) -> Result<(), Self::Error> {
+    fn remove_moved_bytes(&mut self) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
+    /// Adds `object` to the list of objects to delete.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn add_object_to_delete(&mut self, object: &str) -> Result<(), Self::Error> {
         let _ = object;
         Ok(())
     }
 
-    /// The first object after `after`, by name, that is listed as one to delete.
+    /// The first object after `after`, by name, on the list of objects to delete.
     ///
     /// # Errors
     ///
     /// The store's error.
-    fn listed_object(&self, after: &str) -> Result<Option<String>, Self::Error> {
+    fn next_object_to_delete(&self, after: &str) -> Result<Option<String>, Self::Error> {
         let _ = after;
         Ok(None)
     }
 
-    /// Takes `object` off that list.
+    /// Removes `object` from the list of objects to delete.
     ///
     /// # Errors
     ///
     /// The store's error.
-    fn unlist_object(&mut self, object: &str) -> Result<(), Self::Error> {
+    fn remove_object_to_delete(&mut self, object: &str) -> Result<(), Self::Error> {
         let _ = object;
         Ok(())
     }

@@ -8,10 +8,18 @@
 use cairndb_sync::device_list::{Hash, SyncId};
 use rusqlite::{Connection, OptionalExtension, params};
 
-/// What format 7 lacks. `objects_to_delete` has no sync id of its own: its rows outlive the
+/// The most rows, and about the most bytes, that one step takes from the parts of a moved blob.
+const STEP_ROWS: usize = 1_000;
+const STEP_BYTES: u64 = 8 << 20;
+
+/// What format 7 lacks. `parts_left` is 1 while a moved blob may still have parts here: it is on
+/// the blob's row, so that it goes with the blob and never holds for a later upload.
+/// `objects_to_delete` has no sync id of its own: its rows outlive the
 /// database they come from.
 const OBJECTS: &str = "
 ALTER TABLE blobs ADD COLUMN object TEXT;
+ALTER TABLE blobs ADD COLUMN parts_left INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX moved_blobs_with_parts ON blobs (sync_id, address) WHERE parts_left = 1;
 CREATE INDEX blobs_to_move ON blobs (sync_id, address)
     WHERE object IS NULL AND snapshot = 0 AND stored = size AND size > 0;
 CREATE TABLE objects_to_delete (
@@ -37,18 +45,17 @@ pub(super) fn any_moved(db: &Connection) -> rusqlite::Result<bool> {
 pub(super) fn blob_to_move(
     db: &Connection,
     after: Option<(&SyncId, &Hash)>,
-    largest: u64,
 ) -> rusqlite::Result<Option<(SyncId, Hash, u64)>> {
     // No sync id is empty, so without `after` every blob comes after it.
     let (sync_id, address): (&[u8], &[u8]) = after.map_or((&[], &[]), |(id, a)| (id, a));
     db.prepare_cached(
         "SELECT sync_id, address, size FROM blobs
          WHERE object IS NULL AND snapshot = 0 AND stored = size AND size > 0
-           AND (sync_id, address) > (?1, ?2) AND size <= ?3
+           AND (sync_id, address) > (?1, ?2)
            AND sync_id NOT IN (SELECT sync_id FROM dropped)
          ORDER BY sync_id, address LIMIT 1",
     )?
-    .query_row(params![sync_id, address, largest], |row| {
+    .query_row(params![sync_id, address], |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
     })
     .optional()
@@ -62,7 +69,7 @@ pub(super) fn move_blob(
 ) -> rusqlite::Result<bool> {
     let moved = db
         .prepare_cached(
-            "UPDATE blobs SET object = ?3
+            "UPDATE blobs SET object = ?3, parts_left = 1
              WHERE sync_id = ?1 AND address = ?2
                AND object IS NULL AND snapshot = 0 AND stored = size
                AND EXISTS (SELECT 1 FROM objects_to_delete WHERE object = ?3)",
@@ -71,19 +78,50 @@ pub(super) fn move_blob(
     if moved == 0 {
         return Ok(false);
     }
-    unlist(db, object)?;
-    db.prepare_cached("DELETE FROM blob_parts WHERE sync_id = ?1 AND address = ?2")?
-        .execute(params![sync_id, address])?;
+    remove_to_delete(db, object)?;
     Ok(true)
 }
 
-pub(super) fn list(db: &Connection, object: &str) -> rusqlite::Result<()> {
+/// Removes up to [`STEP_ROWS`] parts, and about [`STEP_BYTES`], of one moved blob; false when no
+/// moved blob has any left.
+pub(super) fn remove_moved_bytes(db: &Connection) -> rusqlite::Result<bool> {
+    let blob: Option<(SyncId, Hash)> = db
+        .prepare_cached("SELECT sync_id, address FROM blobs WHERE parts_left = 1 LIMIT 1")?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((sync_id, address)) = blob else {
+        return Ok(false);
+    };
+    let mut query = db.prepare_cached(
+        "SELECT rowid, length(bytes) FROM blob_parts WHERE sync_id = ?1 AND address = ?2 LIMIT ?3",
+    )?;
+    let mut found = query.query(params![sync_id, address, STEP_ROWS])?;
+    let (mut parts, mut bytes) = (Vec::<i64>::new(), 0);
+    while bytes < STEP_BYTES
+        && let Some(row) = found.next()?
+    {
+        parts.push(row.get(0)?);
+        bytes += row.get::<_, u64>(1)?;
+    }
+    drop(found);
+    if parts.is_empty() {
+        db.prepare_cached("UPDATE blobs SET parts_left = 0 WHERE sync_id = ?1 AND address = ?2")?
+            .execute(params![sync_id, address])?;
+    }
+    let mut delete = db.prepare_cached("DELETE FROM blob_parts WHERE rowid = ?1")?;
+    for part in parts {
+        delete.execute([part])?;
+    }
+    Ok(true)
+}
+
+pub(super) fn add_to_delete(db: &Connection, object: &str) -> rusqlite::Result<()> {
     db.prepare_cached("INSERT OR IGNORE INTO objects_to_delete (object) VALUES (?1)")?
         .execute([object])?;
     Ok(())
 }
 
-pub(super) fn listed(db: &Connection, after: &str) -> rusqlite::Result<Option<String>> {
+pub(super) fn next_to_delete(db: &Connection, after: &str) -> rusqlite::Result<Option<String>> {
     db.prepare_cached(
         "SELECT object FROM objects_to_delete WHERE object > ?1 ORDER BY object LIMIT 1",
     )?
@@ -91,7 +129,7 @@ pub(super) fn listed(db: &Connection, after: &str) -> rusqlite::Result<Option<St
     .optional()
 }
 
-pub(super) fn unlist(db: &Connection, object: &str) -> rusqlite::Result<()> {
+pub(super) fn remove_to_delete(db: &Connection, object: &str) -> rusqlite::Result<()> {
     db.prepare_cached("DELETE FROM objects_to_delete WHERE object = ?1")?
         .execute([object])?;
     Ok(())
@@ -102,7 +140,8 @@ pub(super) fn unlist(db: &Connection, object: &str) -> rusqlite::Result<()> {
 pub(super) fn remove(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "DROP TRIGGER object_of_deleted_blob; DROP TABLE objects_to_delete;
-         DROP INDEX blobs_to_move; ALTER TABLE blobs DROP COLUMN object;",
+         DROP INDEX blobs_to_move; DROP INDEX moved_blobs_with_parts;
+         ALTER TABLE blobs DROP COLUMN object; ALTER TABLE blobs DROP COLUMN parts_left;",
     )
 }
 
@@ -195,6 +234,7 @@ mod tests {
         let blob = relay.start_blob_move(after, [id; 8]).unwrap().unwrap();
         assert_eq!(relay.read_blob_move(&blob, 0).unwrap(), b"0123456789");
         assert!(relay.finish_blob_move(&blob).unwrap());
+        while relay.remove_moved_bytes().unwrap() {}
         blob
     }
 
@@ -240,6 +280,7 @@ mod tests {
         assert_eq!(relay.read_blob_move(&blob, 4).unwrap(), b"456789");
         assert!(relay.finish_blob_move(&blob).unwrap());
         assert_eq!(objects(relay.store()), (vec![blob.object.clone()], vec![]));
+        while relay.remove_moved_bytes().unwrap() {}
         assert_eq!(parts(relay.store()), 2);
         assert_eq!(relay.store().used(&ONE).unwrap(), used);
         assert_eq!(relay.store().account(&ACCOUNT).unwrap(), account);
@@ -272,7 +313,6 @@ mod tests {
             ..unfinished
         };
         store.create_blob(&ONE, &[7; 32], empty).unwrap();
-        assert_eq!(store.blob_to_move(None, 9).unwrap(), None, "too large");
         let mut relay = relay(store);
         let first = relay.start_blob_move(None, [1; 8]).unwrap().unwrap();
         let second = relay
@@ -297,7 +337,7 @@ mod tests {
     fn a_blob_deleted_during_its_move_leaves_its_object_to_delete() {
         let mut store = store();
         let object = "one".to_owned();
-        store.list_object(&object).unwrap();
+        store.add_object_to_delete(&object).unwrap();
         store.delete_blob(&ONE, &ADDRESS).unwrap();
         assert!(!store.move_blob(&ONE, &ADDRESS, &object).unwrap());
         assert_eq!(objects(&store), (vec![], vec![object.clone()]));
@@ -307,6 +347,7 @@ mod tests {
         assert!(store.move_blob(&ONE, &ADDRESS, &object).unwrap());
         // An object that is not listed may be deleted already: no row ever names it.
         assert!(!store.move_blob(&TWO, &ADDRESS, "gone").unwrap());
+        while store.remove_moved_bytes().unwrap() {}
         assert_eq!(objects(&store), (vec![object], vec![]));
         assert_eq!(parts(&store), 2);
     }
@@ -338,6 +379,52 @@ mod tests {
         assert_eq!(objects(relay.store()), (vec![second.object], vec![]));
     }
 
+    /// The bytes of a moved blob go in steps, also across a crash; those of a second upload to its
+    /// address stay.
+    #[test]
+    fn a_moved_blobs_bytes_go_in_steps_and_a_second_uploads_stay() {
+        let file = File::new("steps");
+        let mut store = file.open();
+        let part = vec![7; 4 << 20];
+        let put = |store: &mut SqliteStore| {
+            let info = BlobInfo {
+                stored: 0,
+                size: 5 * part.len() as u64,
+                uploader: [9; 32],
+                snapshot: false,
+                hash_state: Vec::new(),
+                touched: 1,
+                object: None,
+            };
+            store.create_blob(&ONE, &ADDRESS, info).unwrap();
+            for _ in 0..5 {
+                store.append_blob(&ONE, &ADDRESS, &part, &[], 1).unwrap();
+            }
+        };
+        put(&mut store);
+        let mut relay = relay(store);
+        let blob = relay.start_blob_move(None, [1; 8]).unwrap().unwrap();
+        assert!(relay.finish_blob_move(&blob).unwrap());
+        assert_eq!(parts(relay.store()), 5, "none in the move itself");
+        assert!(relay.remove_moved_bytes().unwrap());
+        assert_eq!(parts(relay.store()), 3);
+        let mut store = file.reopen(relay);
+        assert!(store.remove_moved_bytes().unwrap());
+        assert_eq!(parts(&store), 1);
+        // Deleted and uploaded again before the last step.
+        store.delete_blob(&ONE, &ADDRESS).unwrap();
+        put(&mut store);
+        assert!(!store.remove_moved_bytes().unwrap());
+        assert_eq!(parts(&store), 5);
+        // Moved as well, all of it goes in the end.
+        let mut relay = self::relay(store);
+        let blob = relay.start_blob_move(None, [2; 8]).unwrap().unwrap();
+        assert!(relay.finish_blob_move(&blob).unwrap());
+        while relay.remove_moved_bytes().unwrap() {}
+        assert_eq!(parts(relay.store()), 0);
+        assert_eq!(objects(relay.store()).0, [blob.object]);
+    }
+
     /// Each way a blob's row goes lists its object: one deleted, one put in place of another, one
     /// of a deleted account.
     #[test]
@@ -352,7 +439,7 @@ mod tests {
         assert_eq!(objects(&store).1, std::slice::from_ref(&one.object));
         store.drop_account(&ACCOUNT).unwrap();
         assert_eq!(
-            store.blob_to_move(None, u64::MAX >> 1).unwrap(),
+            store.blob_to_move(None).unwrap(),
             None,
             "of a deleted account"
         );

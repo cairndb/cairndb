@@ -4,6 +4,8 @@
 //! from the memory WebSocket messages take, so that slow transfers never hold up sync messages;
 //! other transfers may wait for them.
 
+mod moved;
+
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,11 +26,12 @@ use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot};
 use tokio::time::Instant;
 
-use super::limits::{AddressSlot, TRANSFERS_FULL_WAIT};
+use super::limits::{TRANSFERS_FULL_WAIT, Transfer};
 use super::write_deadline::least_rate_time;
 use super::{Client, Shared, app_token, ask, refusal_with, refused};
 use crate::actor::{BlobKey, Command};
-use crate::object_storage::StorageError;
+
+pub(super) use moved::MovedBlobs;
 
 /// The wait told with `unavailable`, in milliseconds, when the object storage is down.
 const STORAGE_WAIT: u64 = 10_000;
@@ -153,7 +156,7 @@ async fn put_blob(
         Ok(Some(_)) => Some(Ok(StatusCode::OK.into_response())),
         Err(code) => Some(Err(code)),
     };
-    let transfer = transfer(shared, address, key.token);
+    let transfer = shared.transfers.take(address, key.token);
     if let Some(early) = early {
         // Read on only with a place among the transfers, held until the reading ends.
         if transfer.is_ok() {
@@ -420,23 +423,6 @@ impl Upload {
     }
 }
 
-/// A blob transfer's places among its address's and its token's transfers in flight.
-type Transfer = (AddressSlot, AddressSlot<[u8; 32]>);
-
-/// Places for one more blob transfer of `address` with `token`: `rateLimited` when either has
-/// as many in flight as it may.
-fn transfer(shared: &Shared, address: IpAddr, token: [u8; 32]) -> Result<Transfer, ErrorCode> {
-    let by_address = shared
-        .transfers
-        .take(address)
-        .ok_or(ErrorCode::RateLimited)?;
-    let by_token = shared
-        .token_transfers
-        .take_key(token)
-        .ok_or(ErrorCode::RateLimited)?;
-    Ok((by_address, by_token))
-}
-
 /// `bytes` of the memory for transfers, waiting for them if they are all taken.
 async fn take(memory: &Arc<Semaphore>, bytes: usize) -> Result<OwnedSemaphorePermit, ErrorCode> {
     memory
@@ -474,7 +460,8 @@ fn most_answered(free: usize, all: usize) -> usize {
     if free < all / 2 {
         SHORT_ANSWER
     } else {
-        MAX_BLOB_READ
+        // `all` may be less, once downloads from an object storage have their share.
+        MAX_BLOB_READ.min(all)
     }
 }
 
@@ -577,7 +564,7 @@ async fn get_blob(
         reply,
     };
     ask(shared, asked, answer).await?;
-    let mut transfer = transfer(shared, address, key.token)?;
+    let transfer = shared.transfers.take(address, key.token)?;
     // The most this answer holds, until the answer says how much it is.
     let free = shared.transfer_budget.available_permits();
     let most = most_answered(free, shared.transfer_bytes) as u64;
@@ -602,41 +589,45 @@ async fn get_blob(
         }
         other => other?,
     };
-    let length = match &found {
-        BlobBytes::Stored(bytes) => bytes.len(),
-        BlobBytes::InObject { length, .. } => *length,
-    };
-    drop(budget.split(budget.num_permits().saturating_sub(length)));
-    let bytes = match found {
-        BlobBytes::Stored(bytes) => bytes,
+    let ranged = headers.contains_key(header::RANGE);
+    match found {
+        BlobBytes::Stored(bytes) => {
+            drop(budget.split(budget.num_permits().saturating_sub(bytes.len())));
+            Ok(download(bytes, budget, transfer, start, size, ranged))
+        }
         BlobBytes::InObject {
             object,
             start,
             length,
         } => {
-            let storage = shared.storage.clone().ok_or(ErrorCode::Internal)?;
-            // The place and the memory stay taken until the storage is done, also when the client
-            // is gone before.
-            let read = tokio::task::spawn_blocking(move || {
-                let read = storage.get(&object, start, length, size);
-                if let Err(error) = &read {
-                    storage.tell(error);
-                }
-                (read, transfer, budget)
-            });
-            let read = read.await.map_err(|_| ErrorCode::Internal)?;
-            (transfer, budget) = (read.1, read.2);
-            match read.0 {
-                Ok(bytes) => bytes,
-                Err(error) => return Err(not_read(shared, key, &error).await),
-            }
+            // It takes from the share of such downloads instead.
+            drop((budget, transfer));
+            let part = moved::Part {
+                object,
+                start,
+                length,
+                size,
+            };
+            let (bytes, budget, transfer) = moved::read(shared, key, address, part).await?;
+            Ok(download(bytes, budget, transfer, start, size, ranged))
         }
-    };
+    }
+}
+
+/// The answer with `bytes` from `start` of a blob of `size` bytes: 200 when they are all of it and
+/// the request was not `ranged`, otherwise 206.
+fn download(
+    bytes: Vec<u8>,
+    budget: OwnedSemaphorePermit,
+    transfer: Transfer,
+    start: u64,
+    size: u64,
+    ranged: bool,
+) -> Response {
     if size == 0 {
-        return Ok(StatusCode::OK.into_response());
+        return StatusCode::OK.into_response();
     }
     let length = bytes.len() as u64;
-    let whole = start == 0 && length == size;
     let body = Body::new(Download {
         rest: Bytes::from_owner(Answer {
             bytes,
@@ -645,32 +636,17 @@ async fn get_blob(
         transfer: Some(transfer),
         until: Instant::now() + answer_time(length),
     });
-    if whole && headers.get(header::RANGE).is_none() {
-        return Ok((StatusCode::OK, body).into_response());
+    if start == 0 && length == size && !ranged {
+        return (StatusCode::OK, body).into_response();
     }
     let last = (start + length).saturating_sub(1);
     let range = format!("bytes {start}-{last}/{size}");
-    Ok((
+    (
         StatusCode::PARTIAL_CONTENT,
         [(header::CONTENT_RANGE, range)],
         body,
     )
-        .into_response())
-}
-
-/// The answer when the object storage did not give a blob's bytes. Deleted meanwhile, it is
-/// `blobNotFound`; otherwise it exists, and the device asks again: later for anything when the
-/// storage is down (`unavailable`), later for this blob when only it failed (`internal`).
-async fn not_read(shared: &Shared, key: BlobKey, error: &StorageError) -> ErrorCode {
-    let (reply, answer) = oneshot::channel();
-    match ask(shared, Command::BlobLength { key, reply }, answer).await {
-        Err(code) => code,
-        Ok(None) => ErrorCode::BlobNotFound,
-        Ok(Some(_)) => match error {
-            StorageError::Unavailable(_) => ErrorCode::Unavailable,
-            StorageError::Failed(_) => ErrorCode::Internal,
-        },
-    }
+        .into_response()
 }
 
 async fn delete_blob(shared: &Shared, key: BlobKey) -> Result<Response, ErrorCode> {

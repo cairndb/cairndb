@@ -1,0 +1,14 @@
+# Keeps attachment files in an S3-compatible object storage. Save it as compose.override.yaml
+# beside compose.yaml: Compose then reads both. Replace the endpoint, the region, the bucket and
+# the key id with your own, and put the secret in the file relay-s3-secret, which the image's
+# user (65532) must be able to read.
+services:
+  relay:
+    environment:
+      CAIRNDB_RELAY_S3_ENDPOINT: https://s3.eu-central-1.amazonaws.com
+      CAIRNDB_RELAY_S3_REGION: eu-central-1
+      CAIRNDB_RELAY_S3_BUCKET: my-relay-files
+      CAIRNDB_RELAY_S3_KEY_ID: your-access-key-id
+      CAIRNDB_RELAY_S3_SECRET_FILE: /run/secrets/relay-s3
+    volumes:
+      - ./relay-s3-secret:/run/secrets/relay-s3:ro

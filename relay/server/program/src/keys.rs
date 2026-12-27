@@ -1,5 +1,6 @@
-//! The keys that the operator shares with the app's server: how they are written and read at
-//! start, and the check of an account key on a request.
+//! The keys that the operator shares with the app's server: how they are written, and the check of
+//! an account key on a request. [`read_secret`] reads any secret at start, from a variable or a
+//! file: these keys, and the object storage's.
 
 use cairndb_crypto::Key;
 use sha2::{Digest, Sha256};

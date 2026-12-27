@@ -841,9 +841,8 @@ impl RelayStore for SqliteStore {
     fn blob_to_move(
         &self,
         after: Option<(&SyncId, &Hash)>,
-        largest: u64,
     ) -> rusqlite::Result<Option<(SyncId, Hash, u64)>> {
-        objects::blob_to_move(&self.db, after, largest)
+        objects::blob_to_move(&self.db, after)
     }
 
     fn move_blob(
@@ -855,16 +854,20 @@ impl RelayStore for SqliteStore {
         objects::move_blob(&self.db, sync_id, address, object)
     }
 
-    fn list_object(&mut self, object: &str) -> rusqlite::Result<()> {
-        objects::list(&self.db, object)
+    fn remove_moved_bytes(&mut self) -> rusqlite::Result<bool> {
+        objects::remove_moved_bytes(&self.db)
     }
 
-    fn listed_object(&self, after: &str) -> rusqlite::Result<Option<String>> {
-        objects::listed(&self.db, after)
+    fn add_object_to_delete(&mut self, object: &str) -> rusqlite::Result<()> {
+        objects::add_to_delete(&self.db, object)
     }
 
-    fn unlist_object(&mut self, object: &str) -> rusqlite::Result<()> {
-        objects::unlist(&self.db, object)
+    fn next_object_to_delete(&self, after: &str) -> rusqlite::Result<Option<String>> {
+        objects::next_to_delete(&self.db, after)
+    }
+
+    fn remove_object_to_delete(&mut self, object: &str) -> rusqlite::Result<()> {
+        objects::remove_to_delete(&self.db, object)
     }
 
     fn blob_marks(&self, sync_id: &SyncId) -> rusqlite::Result<Vec<BlobMark>> {
@@ -1355,13 +1358,16 @@ mod tests {
             }
             // The attachment stored before can move, and its object is listed once it is deleted.
             assert_eq!(
-                store.blob_to_move(None, 100).unwrap(),
+                store.blob_to_move(None).unwrap(),
                 Some((SYNC_ID, [6; 32], 5))
             );
-            store.list_object("object").unwrap();
+            store.add_object_to_delete("object").unwrap();
             assert!(store.move_blob(&SYNC_ID, &[6; 32], "object").unwrap());
             store.delete_blob(&SYNC_ID, &[6; 32]).unwrap();
-            assert_eq!(store.listed_object("").unwrap().as_deref(), Some("object"));
+            assert_eq!(
+                store.next_object_to_delete("").unwrap().as_deref(),
+                Some("object")
+            );
             let mark = BlobMark {
                 address: [5; 32],
                 device: [1; 32],

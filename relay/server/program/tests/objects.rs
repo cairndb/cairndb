@@ -3,242 +3,18 @@
 //! trouble and with the relay killed at each step.
 
 mod common;
-#[path = "common/storage.rs"]
-mod storage;
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use cairndb_crypto::{Key, PrivateKeys};
-use cairndb_relay::admission_token;
-use cairndb_sync::protocol::{Body, ErrorCode, Message as Wire};
+use cairndb_sync::protocol::ErrorCode;
 use sha2::{Digest, Sha256};
 
-use common::{
-    Folder, RelayProcess, SYNC_ID, connect, free_port, http, http_bytes, http_raw, now, request,
-};
-use storage::{Fault, Storage, wait_until};
-
-const ACCOUNT_KEY: &str = "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c";
-const ADMISSION_KEY: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
-
-/// A relay with token admission, so that the tests can delete the account, and one device.
-struct World {
-    port: u16,
-    folder: Folder,
-    endpoint: Option<String>,
-    relay: Option<RelayProcess>,
-    device: PrivateKeys,
-    /// Open while its token is used.
-    session: Option<Box<dyn std::any::Any>>,
-    token: String,
-}
-
-impl World {
-    /// `endpoint` is of the object storage; without one, the relay has none.
-    fn new(name: &str, endpoint: Option<String>) -> Self {
-        let folder = Folder::new(name);
-        let port = free_port();
-        let relay = start(port, &folder.0, endpoint.as_deref());
-        let mut world = Self {
-            port,
-            folder,
-            endpoint,
-            relay: Some(relay),
-            device: create(port),
-            session: None,
-            token: String::new(),
-        };
-        world.log_in();
-        world
-    }
-
-    fn log_in(&mut self) {
-        let (socket, token) = common::log_in_again(self.port, &self.device);
-        self.session = Some(Box::new(socket));
-        self.token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
-    }
-
-    /// Kills the relay, as a crash does.
-    fn kill(&mut self) {
-        self.relay = None;
-    }
-
-    fn start_again(&mut self) {
-        self.kill();
-        let relay = start(self.port, &self.folder.0, self.endpoint.as_deref());
-        self.relay = Some(relay);
-        self.log_in();
-    }
-
-    /// What the relay says when started without the storage's settings, which it must refuse; it
-    /// is killed before.
-    fn refusal_without_storage(&self) -> String {
-        let mut relay = Command::new(env!("CARGO_BIN_EXE_cairndb-relay"))
-            .env("CAIRNDB_RELAY_ORIGIN", common::origin(self.port))
-            .env("CAIRNDB_RELAY_LISTEN", format!("127.0.0.1:{}", self.port))
-            .env("CAIRNDB_RELAY_STORE", self.path())
-            .envs(RELAY)
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while relay.try_wait().unwrap().is_none() {
-            if Instant::now() > deadline {
-                relay.kill().unwrap();
-                panic!("the relay started without the storage: nothing was moved");
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let output = relay.wait_with_output().unwrap();
-        assert!(!output.status.success());
-        String::from_utf8(output.stderr).unwrap()
-    }
-
-    fn request(&self, method: &str, blob: &[u8], headers: &str, body: &[u8]) -> Vec<u8> {
-        let mut request = format!(
-            "{method} /v1/blobs/{}/{} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\
-             {headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-            hex(&SYNC_ID),
-            hex(&Sha256::digest(blob)),
-            self.token,
-            body.len()
-        )
-        .into_bytes();
-        request.extend_from_slice(body);
-        request
-    }
-
-    /// A request for `blob`; its status and its answer, with the headers, as bytes.
-    fn ask(&self, method: &str, blob: &[u8], headers: &str, body: &[u8]) -> (u16, Vec<u8>) {
-        let request = self.request(method, blob, headers, body);
-        let answer = http_raw(self.port, &[&request], Duration::ZERO).unwrap();
-        let status = std::str::from_utf8(&answer[9..12]).unwrap();
-        (status.parse().unwrap(), answer)
-    }
-
-    fn put(&self, blob: &[u8]) {
-        assert_eq!(self.ask("PUT", blob, "", blob).0, 200);
-    }
-
-    /// Asserts that the relay gives all of `blob`, and a range of it.
-    fn check(&self, blob: &[u8]) {
-        let (status, answer) = self.ask("GET", blob, "", &[]);
-        assert_eq!(status, 200);
-        assert!(answer.ends_with(blob));
-        let (status, answer) = self.ask("GET", blob, "Range: bytes=2-5\r\n", &[]);
-        assert_eq!(status, 206);
-        assert!(answer.ends_with(&[b"\r\n\r\n", &blob[2..6]].concat()));
-        let answer = String::from_utf8_lossy(&answer).to_ascii_lowercase();
-        let range = format!("content-range: bytes 2-5/{}", blob.len());
-        assert!(answer.contains(&range), "{answer}");
-        assert_eq!(self.ask("HEAD", blob, "", &[]).0, 200);
-    }
-
-    /// The status and the error of a refused `GET`.
-    fn refusal(&self, blob: &[u8]) -> (u16, ErrorCode) {
-        let (status, answer) = self.ask("GET", blob, "", &[]);
-        let body = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-        let Body::Error { code, .. } = Wire::decode(&answer[body..]).unwrap().body else {
-            panic!("an error")
-        };
-        (status, ErrorCode::from_code(code).unwrap())
-    }
-
-    fn account(&self, method: &str) -> String {
-        let request = format!(
-            "{method} /v1/accounts/user HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {ACCOUNT_KEY}\r\n\
-             Content-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        let answer = http(self.port, &request).unwrap();
-        answer.split_once("\r\n\r\n").unwrap().1.to_owned()
-    }
-
-    fn path(&self) -> PathBuf {
-        self.folder.0.join("relay.sqlite3")
-    }
-
-    /// Whether the store's file, with its log, holds `bytes`.
-    fn stores(&self, bytes: &[u8]) -> bool {
-        ["", "-wal"].iter().any(|end| {
-            let path = format!("{}{end}", self.path().display());
-            std::fs::read(path)
-                .unwrap_or_default()
-                .windows(bytes.len())
-                .any(|window| window == bytes)
-        })
-    }
-}
-
-fn variables(endpoint: &str) -> [(&'static str, String); 5] {
-    [
-        ("CAIRNDB_RELAY_S3_ENDPOINT", endpoint.to_owned()),
-        ("CAIRNDB_RELAY_S3_BUCKET", "attachments".to_owned()),
-        ("CAIRNDB_RELAY_S3_PREFIX", "relay-1".to_owned()),
-        ("CAIRNDB_RELAY_S3_KEY_ID", "test-key".to_owned()),
-        ("CAIRNDB_RELAY_S3_SECRET", "test-secret".to_owned()),
-    ]
-}
-
-const RELAY: [(&str, &str); 3] = [
-    ("CAIRNDB_RELAY_ADMISSION", "token"),
-    ("CAIRNDB_RELAY_ADMISSION_KEYS", ADMISSION_KEY),
-    ("CAIRNDB_RELAY_ACCOUNT_KEYS", ACCOUNT_KEY),
-];
-
-fn start(port: u16, folder: &Path, endpoint: Option<&str>) -> RelayProcess {
-    let storage = endpoint.map(variables);
-    let mut all = RELAY.to_vec();
-    all.extend(storage.iter().flatten().map(|(k, v)| (*k, v.as_str())));
-    RelayProcess::start_with(port, &folder.join("relay.sqlite3"), &all)
-}
-
-/// Creates the database [`SYNC_ID`] for the account `user`; its device's keys.
-fn create(port: u16) -> PrivateKeys {
-    let mut socket = connect(port).unwrap();
-    if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_ref() {
-        stream.set_nonblocking(false).unwrap();
-    }
-    let _challenge = socket.read().unwrap();
-    let (body, keys) = common::new_database(SYNC_ID);
-    let Body::CreateDatabase {
-        sync_id,
-        entry,
-        grants,
-        ..
-    } = body
-    else {
-        unreachable!()
-    };
-    let key = Key::from_bytes([0x5a; 32]);
-    let created = Body::CreateDatabase {
-        sync_id,
-        entry,
-        grants,
-        admission: admission_token(&key, &SYNC_ID, now() + 60_000, b"user"),
-    };
-    assert_eq!(request(&mut socket, 1, created), Body::Ok);
-    keys
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::new(), |text, b| format!("{text}{b:02x}"))
-}
-
-/// The start of the path of every object that holds `blob`.
-fn path_of(blob: &[u8]) -> String {
-    let address = hex(&Sha256::digest(blob));
-    format!("/attachments/relay-1/{}/{address}/", hex(&SYNC_ID))
-}
-
-const ONE: &[u8] = b"the first attachment of the test, 0123456789";
-const TWO: &[u8] = b"another attachment, uploaded some time after";
+use common::attachments::{ONE, TWO, World, hex, path_of};
+use common::storage::{Fault, Storage, wait_until};
+use common::{SYNC_ID, http_bytes};
 
 #[test]
 fn an_attachment_moves_and_is_read_and_goes_with_its_account() {
@@ -288,7 +64,7 @@ fn an_attachment_moves_and_is_read_and_goes_with_its_account() {
     world.check(ONE);
     assert_eq!(storage.objects().len(), 2, "until the grace has passed");
     world.account("DELETE");
-    storage.wait("deleted", std::collections::BTreeMap::is_empty);
+    storage.wait("deleted", BTreeMap::is_empty);
 }
 
 #[test]
@@ -307,7 +83,7 @@ fn a_storage_in_trouble_loses_and_misreports_nothing() {
         if before == 0 {
             world.put(ONE);
         }
-        wait_until("tried", || storage.count("PUT") > before + 1);
+        wait_until("tried", || storage.count("PUT") > before);
         world.check(ONE);
         assert!(world.stores(ONE));
     }
@@ -348,7 +124,7 @@ fn a_storage_in_trouble_loses_and_misreports_nothing() {
     wait_until("tried twice", || storage.count("DELETE") > before + 1);
     assert_eq!(storage.objects().len(), 1);
     storage.mend();
-    storage.wait("deleted", std::collections::BTreeMap::is_empty);
+    storage.wait("deleted", BTreeMap::is_empty);
 }
 
 /// Killed at each step of a move, the relay has the content afterwards, and the storage has one
@@ -399,8 +175,8 @@ fn a_relay_killed_at_any_step_of_a_move_keeps_the_content() {
     wait_until("at the step", || storage.count("DELETE") > before);
     world.kill();
     storage.mend();
-    let _relay = start(world.port, &world.folder.0, world.endpoint.as_deref());
-    storage.wait("deleted", std::collections::BTreeMap::is_empty);
+    world.start_without_login();
+    storage.wait("deleted", BTreeMap::is_empty);
 }
 
 /// Turned on for a relay with attachments, the storage gets them; from then on the relay needs it.
@@ -461,4 +237,29 @@ fn another_server_takes_gives_and_deletes_attachments() {
     world.start_again();
     world.account("DELETE");
     std::thread::sleep(Duration::from_secs(8));
+}
+
+/// A file whose move is refused is sent less and less often, though the deletion of the objects
+/// it may have left behind works each time.
+#[test]
+fn a_refused_move_is_tried_less_and_less_often() {
+    let tries = |name: &str, method: &'static str| {
+        let storage = Storage::start();
+        let world = World::new(name, Some(storage.endpoint()));
+        storage.set(method, Fault::Refuse(403, "AccessDenied"));
+        world.put(ONE);
+        wait_until("tried", || storage.count("PUT") > 0);
+        std::thread::sleep(Duration::from_secs(12));
+        world.check(ONE);
+        (storage.count("PUT"), storage.count("DELETE"))
+    };
+    std::thread::scope(|scope| {
+        let put = scope.spawn(|| tries("objects-pace-put", "PUT"));
+        let head = scope.spawn(|| tries("objects-pace-head", "HEAD"));
+        for (method, tried) in [("PUT", put), ("HEAD", head)] {
+            let (puts, deletions) = tried.join().unwrap();
+            assert!((2..=4).contains(&puts), "{method} refused: {puts} tries");
+            assert!(deletions >= puts - 1, "the objects are deleted");
+        }
+    });
 }
