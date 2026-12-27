@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use cairndb_relay::{Deleted, MAX_BLOB_READ};
+use cairndb_relay::{BlobBytes, Deleted, MAX_BLOB_READ};
 use cairndb_sync::protocol::{ErrorCode, Value};
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
@@ -28,7 +28,10 @@ use super::limits::{AddressSlot, TRANSFERS_FULL_WAIT};
 use super::write_deadline::least_rate_time;
 use super::{Client, Shared, app_token, ask, refusal_with, refused};
 use crate::actor::{BlobKey, Command};
+use crate::object_storage::StorageError;
 
+/// The wait told with `unavailable`, in milliseconds, when the object storage is down.
+const STORAGE_WAIT: u64 = 10_000;
 /// How long an upload may send nothing before it ends.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most bytes of an upload stored at once: each part is one transaction of the store. A
@@ -76,6 +79,7 @@ pub(super) async fn blob(
         let value = match code {
             ErrorCode::TooLarge => Value::Uint(shared.max_blob_bytes),
             ErrorCode::RateLimited => Value::Uint(TRANSFERS_FULL_WAIT),
+            ErrorCode::Unavailable => Value::Uint(STORAGE_WAIT),
             _ => Value::Null,
         };
         refusal_with(code, value)
@@ -573,7 +577,7 @@ async fn get_blob(
         reply,
     };
     ask(shared, asked, answer).await?;
-    let transfer = transfer(shared, address, key.token)?;
+    let mut transfer = transfer(shared, address, key.token)?;
     // The most this answer holds, until the answer says how much it is.
     let free = shared.transfer_budget.available_permits();
     let most = most_answered(free, shared.transfer_bytes) as u64;
@@ -583,12 +587,12 @@ async fn get_blob(
     let mut budget = take(&shared.transfer_budget, need).await?;
     let (reply, answer) = oneshot::channel();
     let command = Command::GetBlob {
-        key,
+        key: key.clone(),
         start,
         end: Some(end),
         reply,
     };
-    let (bytes, size) = match ask(shared, command, answer).await {
+    let (found, size) = match ask(shared, command, answer).await {
         Err(ErrorCode::Malformed) => {
             return Ok(refused(
                 StatusCode::RANGE_NOT_SATISFIABLE,
@@ -598,7 +602,36 @@ async fn get_blob(
         }
         other => other?,
     };
-    drop(budget.split(budget.num_permits().saturating_sub(bytes.len())));
+    let length = match &found {
+        BlobBytes::Stored(bytes) => bytes.len(),
+        BlobBytes::InObject { length, .. } => *length,
+    };
+    drop(budget.split(budget.num_permits().saturating_sub(length)));
+    let bytes = match found {
+        BlobBytes::Stored(bytes) => bytes,
+        BlobBytes::InObject {
+            object,
+            start,
+            length,
+        } => {
+            let storage = shared.storage.clone().ok_or(ErrorCode::Internal)?;
+            // The place and the memory stay taken until the storage is done, also when the client
+            // is gone before.
+            let read = tokio::task::spawn_blocking(move || {
+                let read = storage.get(&object, start, length, size);
+                if let Err(error) = &read {
+                    storage.tell(error);
+                }
+                (read, transfer, budget)
+            });
+            let read = read.await.map_err(|_| ErrorCode::Internal)?;
+            (transfer, budget) = (read.1, read.2);
+            match read.0 {
+                Ok(bytes) => bytes,
+                Err(error) => return Err(not_read(shared, key, &error).await),
+            }
+        }
+    };
     if size == 0 {
         return Ok(StatusCode::OK.into_response());
     }
@@ -623,6 +656,21 @@ async fn get_blob(
         body,
     )
         .into_response())
+}
+
+/// The answer when the object storage did not give a blob's bytes. Deleted meanwhile, it is
+/// `blobNotFound`; otherwise it exists, and the device asks again: later for anything when the
+/// storage is down (`unavailable`), later for this blob when only it failed (`internal`).
+async fn not_read(shared: &Shared, key: BlobKey, error: &StorageError) -> ErrorCode {
+    let (reply, answer) = oneshot::channel();
+    match ask(shared, Command::BlobLength { key, reply }, answer).await {
+        Err(code) => code,
+        Ok(None) => ErrorCode::BlobNotFound,
+        Ok(Some(_)) => match error {
+            StorageError::Unavailable(_) => ErrorCode::Unavailable,
+            StorageError::Failed(_) => ErrorCode::Internal,
+        },
+    }
 }
 
 async fn delete_blob(shared: &Shared, key: BlobKey) -> Result<Response, ErrorCode> {

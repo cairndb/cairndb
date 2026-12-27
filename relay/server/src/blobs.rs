@@ -30,6 +30,23 @@ pub enum Deleted {
     Marked,
 }
 
+/// The bytes a download answers with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlobBytes {
+    /// These, from the store.
+    Stored(Vec<u8>),
+    /// `length` bytes from `start` of an object in the operator's object storage, which the server
+    /// reads itself: reading it may take long, and must not hold other requests up.
+    InObject {
+        /// The object, as [`BlobMove::object`](crate::BlobMove::object) named it.
+        object: String,
+        /// Where they start.
+        start: u64,
+        /// How many they are.
+        length: usize,
+    },
+}
+
 /// One part of an upload: `bytes` from `offset` of a blob of `size` bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct BlobUpload<'a> {
@@ -87,6 +104,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                         snapshot: upload.snapshot,
                         hash_state: Sha256::new().serialize().to_vec(),
                         touched: now,
+                        object: None,
                     };
                     relay
                         .store
@@ -200,7 +218,31 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     ///
     /// As [`Relay::put_blob`] for the token; `blobNotFound` when the blob is not all there;
     /// `malformed` for a range with no byte of it; `internal`.
+    ///
+    /// `unavailable` when an object storage holds them: a program that has blobs moved there
+    /// ([`Relay::start_blob_move`]) calls [`Relay::find_blob_bytes`] instead.
     pub fn get_blob(
+        &mut self,
+        token: &[u8; 32],
+        app_token: Option<&[u8]>,
+        sync_id: &SyncId,
+        address: &Hash,
+        range: (u64, Option<u64>),
+        now: u64,
+    ) -> Result<(Vec<u8>, u64), ErrorCode> {
+        match self.find_blob_bytes(token, app_token, sync_id, address, range, now)? {
+            (BlobBytes::Stored(bytes), size) => Ok((bytes, size)),
+            (BlobBytes::InObject { .. }, _) => Err(ErrorCode::Unavailable),
+        }
+    }
+
+    /// As [`Relay::get_blob`], but of bytes that an object holds it says where they are, for the
+    /// program to read them there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Relay::get_blob`], without `unavailable`.
+    pub fn find_blob_bytes(
         &mut self,
         token: &[u8; 32],
         app_token: Option<&[u8]>,
@@ -208,7 +250,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         address: &Hash,
         (start, end): (u64, Option<u64>),
         now: u64,
-    ) -> Result<(Vec<u8>, u64), ErrorCode> {
+    ) -> Result<(BlobBytes, u64), ErrorCode> {
         self.blob_device(token, app_token, sync_id, now)?;
         let info = self
             .store
@@ -225,10 +267,18 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         }
         let length = length.min(MAX_BLOB_READ as u64);
         let length = usize::try_from(length).map_err(|_| ErrorCode::Malformed)?;
-        let bytes = self
-            .store
-            .read_blob(sync_id, address, start, length)
-            .map_err(failed)?;
+        let bytes = match info.object {
+            Some(object) => BlobBytes::InObject {
+                object,
+                start,
+                length,
+            },
+            None => BlobBytes::Stored(
+                self.store
+                    .read_blob(sync_id, address, start, length)
+                    .map_err(failed)?,
+            ),
+        };
         Ok((bytes, info.size))
     }
 

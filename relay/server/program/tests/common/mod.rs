@@ -139,6 +139,12 @@ pub fn http_bytes(port: u16, request: &[u8]) -> Option<String> {
 /// brings it. The answer is read only once every piece is written; `None` also when a piece
 /// could not be.
 pub fn http_pieces(port: u16, pieces: &[&[u8]], pause: Duration) -> Option<String> {
+    let response = http_raw(port, pieces, pause)?;
+    Some(String::from_utf8_lossy(&response).into_owned())
+}
+
+/// As [`http_pieces`], the response as its bytes.
+pub fn http_raw(port: u16, pieces: &[&[u8]], pause: Duration) -> Option<Vec<u8>> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -174,7 +180,7 @@ pub fn http_pieces(port: u16, pieces: &[&[u8]], pause: Duration) -> Option<Strin
             }
         }
     }
-    Some(String::from_utf8_lossy(&response).into_owned())
+    Some(response)
 }
 
 pub fn connect(port: u16) -> Option<WebSocket<MaybeTlsStream<TcpStream>>> {

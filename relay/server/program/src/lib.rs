@@ -6,6 +6,8 @@
 //! - `sqlite`: `SqliteStore`, the store on disk.
 //! - `actor`: the relay's own thread, which owns the relay and its store and takes requests
 //!   one at a time.
+//! - `object_storage`: the requests to the operator's S3-compatible storage, if there is one;
+//!   `object_mover`: the thread that moves attachment content there and deletes it.
 //! - `reply_memory`: the memory for large WebSocket replies, and one address's part of it.
 //! - `http`: the endpoints of section 4.1, which turn requests into commands to that thread:
 //!   the WebSocket (`http::socket`), the blob requests (`http::blobs`), the app's server's
@@ -17,16 +19,19 @@ mod config;
 mod http;
 mod keys;
 mod network;
+mod object_mover;
+mod object_storage;
 mod reply_memory;
 mod sqlite;
 
 use std::sync::Arc;
 
-use cairndb_relay::{Access, AdmissionRequest, Admit, Open, Relay};
+use cairndb_relay::{Access, AdmissionRequest, Admit, Open, Relay, RelayStore};
 use cairndb_sync::device_list::{Fingerprint, SyncId};
 
 pub use config::{Admission, Config};
 pub use keys::AccountKeys;
+use object_storage::ObjectStorage;
 use reply_memory::ReplyMemory;
 use sqlite::SqliteStore;
 
@@ -37,8 +42,8 @@ use sqlite::SqliteStore;
 /// # Errors
 ///
 /// A message when [`Config::buffer_bytes`], [`Config::transfer_bytes`] and
-/// [`Config::reply_bytes`] leave a share too small, the store cannot be opened or the address
-/// cannot be listened on.
+/// [`Config::reply_bytes`] leave a share too small, the store cannot be opened, an object storage
+/// that `config` does not name holds some of its content, or the address cannot be listened on.
 pub async fn run(config: Config) -> Result<(), String> {
     run_with(config, Open).await
 }
@@ -72,13 +77,41 @@ pub async fn run_with<A: Access + Send + 'static>(config: Config, access: A) -> 
     };
     let store = SqliteStore::open(&config.store)
         .map_err(|e| format!("the store {}: {e}", config.store.display()))?;
+    let storage = config
+        .object_storage
+        .clone()
+        .map(ObjectStorage::new)
+        .transpose()?
+        .map(Arc::new);
+    // Without the settings, the relay could serve none of what was moved: it does not start.
+    if storage.is_none() && store.any_moved().map_err(|e| format!("the store: {e}"))? {
+        return Err(format!(
+            "the store {} has attachments in an object storage: set the CAIRNDB_RELAY_S3_ \
+             variables as they were when they were moved there",
+            config.store.display()
+        ));
+    }
+    if storage.is_none()
+        && store
+            .listed_object("")
+            .map_err(|e| format!("the store: {e}"))?
+            .is_some()
+    {
+        eprintln!(
+            "cairndb-relay: warning: objects that are to be deleted are still in the object \
+             storage: set the CAIRNDB_RELAY_S3_ variables again, or delete them there yourself"
+        );
+    }
     let replies = Arc::new(ReplyMemory::new(config.reply_bytes));
     let relay = Relay::with_access(config.settings.clone(), store, policy);
     let commands = actor::start(relay, replies);
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| format!("listening on {}: {e}", config.listen))?;
-    http::serve(listener, commands, &config, stop_signal()).await;
+    if let Some(storage) = &storage {
+        object_mover::start(commands.clone(), storage.clone());
+    }
+    http::serve(listener, commands, storage, &config, stop_signal()).await;
     Ok(())
 }
 

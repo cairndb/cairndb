@@ -42,6 +42,7 @@ use crate::actor::Command;
 use crate::config::Config;
 use crate::keys::AccountKeys;
 use crate::network::Network;
+use crate::object_storage::ObjectStorage;
 use limits::{AddressSlot, Addresses, Rates};
 
 /// How long a client has to send a request's headers.
@@ -70,6 +71,8 @@ struct Shared {
     transfer_budget: Arc<Semaphore>,
     /// How much that is in all.
     transfer_bytes: usize,
+    /// The operator's object storage, if there is one: it holds attachment content.
+    storage: Option<Arc<ObjectStorage>>,
     /// The connections each client address holds open.
     addresses: Arc<Addresses>,
     /// The blob uploads and downloads each client address, and each session token, has in
@@ -120,6 +123,7 @@ struct Client {
 pub async fn serve(
     listener: TcpListener,
     commands: mpsc::Sender<Command>,
+    storage: Option<Arc<ObjectStorage>>,
     config: &Config,
     stop: impl Future<Output = ()>,
 ) {
@@ -132,6 +136,7 @@ pub async fn serve(
         budget: Arc::new(Semaphore::new(config.message_bytes())),
         transfer_budget: Arc::new(Semaphore::new(config.transfer_bytes)),
         transfer_bytes: config.transfer_bytes,
+        storage,
         addresses: Arc::new(Addresses::new(config.connections_per_address)),
         transfers: Arc::new(Addresses::transfers(config.transfers_at_once())),
         token_transfers: Arc::new(Addresses::keys(limits::TRANSFERS_PER_TOKEN)),
