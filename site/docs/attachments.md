@@ -122,7 +122,7 @@ In a collection's schema, `attachments` is `true`, or an object with:
 - Without `attachments()`, opening a schema that turns attachments on fails with [`notSupported`](generated/errors.md#not-supported). Once a schema has `attachments`, a later version cannot turn it off ([`schemaChangeNotAllowed`](generated/errors.md#schema-change-not-allowed)).
 - When the device's storage is full, a put, or a read that must download, fails with [`storageFull`](generated/errors.md#storage-full).
 - In browsers, if the tab that holds the database closes while another tab stores a file or reads a stream, that fails with [`storage`](generated/errors.md#storage): do it again. A read still waiting for its download goes on.
-- Keeping files in your own storage, in place of the relay, is [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
+- A relay can [keep files in object storage](relay/object-storage.md), such as Amazon S3, instead of on its disk. Devices that use such a storage directly, without a relay, are [planned](https://github.com/cairndb/cairndb/blob/main/ROADMAP.md).
 
 ## Learn more
 
