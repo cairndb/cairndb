@@ -690,6 +690,28 @@ fn a_snapshot_whose_blob_is_missing_is_dropped() {
     panic!("made again at the same frontier: {snapshot_id:?}");
 }
 
+/// A header the relay has no room for is dropped, and nothing else of the database waits.
+#[test]
+fn a_snapshot_with_no_room_on_the_relay_stops_nothing() {
+    let (world, a, mut b) = two();
+    stable_a_batch(&world, &a, &mut b);
+    b.options.snapshot_transactions = 1;
+    let Some(Action::MakeSnapshot { snapshot_id, .. }) = prepare(&world, &mut b).first().cloned()
+    else {
+        panic!("a MakeSnapshot");
+    };
+    b.snapshot_made(snapshot_id, [3; 32], 10, FORM, &mut Vec::new());
+    prepare(&world, &mut b);
+    b.put_snapshot_request().unwrap();
+    let mut out = Vec::new();
+    let is_held = b.snapshot_refused(ErrorCode::QuotaExceeded, &Value::Null, &mut out);
+    assert!(!is_held, "the database goes on");
+    assert!(matches!(out[..], [Action::DropBlob { .. }]));
+    let error = b.status(State::Connecting).error;
+    assert_eq!(error.map(|error| error.name), Some("quotaExceeded"));
+    assert_eq!(prepare(&world, &mut b), [], "not made again at once");
+}
+
 /// The status names the devices that hold stability back: current, with no settled report.
 #[test]
 fn devices_with_no_settled_report_hold_snapshots_back() {

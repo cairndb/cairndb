@@ -142,10 +142,13 @@ impl DatabaseSync {
         self.ask_pace = AskPace::default();
     }
 
-    /// The app starts sync: a new database that the relay refused is tried again.
+    /// The app starts sync: a new database that the relay refused is tried again, and so is what
+    /// it had no room for.
     pub(crate) fn started(&mut self) {
         if self.is_new() {
             self.sync_now();
+        } else {
+            self.ask_for_room();
         }
     }
 

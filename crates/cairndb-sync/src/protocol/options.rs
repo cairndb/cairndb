@@ -146,7 +146,8 @@ pub struct SyncOptions {
     pub join_retry: Backoff,
     /// `retryLater`: milliseconds a database waits before it tries again a request the relay
     /// refused with an error to fix or to report for one item, or with a retry error that gave
-    /// no time (section 13). From 1,000 to 24 hours. Default 60,000.
+    /// no time (section 13), and the first wait before it sends again what the relay had no room
+    /// for (7.5). From 1,000 to 24 hours. Default 60,000.
     pub retry_later: u64,
     /// `pairingLifetime`: milliseconds a pairing lasts on each side from its start (9.3), from
     /// 60,000 to 600,000. The upper bound is a floor: the relay deletes a mailbox 10 minutes

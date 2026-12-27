@@ -6,9 +6,8 @@ use std::collections::BTreeMap;
 use cairndb_crypto::GrantHeader;
 
 use super::DatabaseSync;
+use super::room_wait::RoomWait;
 
-/// The longest wait before they are sent again.
-const LONGEST_WAIT: u64 = 60 * 60 * 1000;
 /// The most kept of those that give one device the key of one epoch, the newest: a device that
 /// says again that it lacks the key gets another, with the same key.
 const KEPT_ALIKE: usize = 8;
@@ -18,10 +17,7 @@ const KEPT_ALIKE: usize = 8;
 #[derive(Debug, Default)]
 pub(super) struct RefusedGrants {
     grants: Vec<Vec<u8>>,
-    /// When they are sent again; 0 while there are none.
-    again_at: u64,
-    /// How often in a row grants were refused so.
-    times: u32,
+    wait: RoomWait,
 }
 
 impl RefusedGrants {
@@ -36,8 +32,7 @@ impl RefusedGrants {
 
 impl DatabaseSync {
     /// The relay answered for `sent` grants and refused `refused` of them for lack of room, which
-    /// wait now: `retryLater` the first time, then twice as long each time, up to an hour.
-    /// Returns when they are sent again.
+    /// wait now ([`RoomWait`]). Returns when they are sent again.
     pub(super) fn keep_refused_grants(
         &mut self,
         refused: Vec<Vec<u8>>,
@@ -47,7 +42,7 @@ impl DatabaseSync {
         let waiting = &mut self.refused_grants;
         if refused.is_empty() {
             if sent > 0 && waiting.is_empty() {
-                waiting.times = 0;
+                waiting.wait.room_found();
             }
             return None;
         }
@@ -64,30 +59,23 @@ impl DatabaseSync {
         });
         newest.reverse();
         waiting.grants = newest;
-        if waiting.again_at == 0 {
-            let retry_later = self.options.retry_later;
-            let factor = 1u64.checked_shl(waiting.times).unwrap_or(u64::MAX);
-            let wait = retry_later.saturating_mul(factor);
-            waiting.again_at = now.saturating_add(wait.min(LONGEST_WAIT.max(retry_later)));
-            waiting.times = waiting.times.saturating_add(1);
-        }
-        Some(waiting.again_at)
+        Some(waiting.wait.refused(now, self.options.retry_later))
     }
 
     pub(super) fn refused_grants_wake_at(&self) -> Option<u64> {
-        (self.refused_grants.again_at > 0).then_some(self.refused_grants.again_at)
+        self.refused_grants.wait.ends_at()
     }
 
     /// The time to send them again has passed.
     pub(super) fn refused_grants_tick(&mut self, now: u64) {
-        if self.refused_grants_wake_at().is_some_and(|at| now >= at) {
+        if self.refused_grants.wait.has_ended(now) {
             self.send_refused_grants();
         }
     }
 
     /// Puts them back in the outbox, but for those to a device removed since.
     pub(super) fn send_refused_grants(&mut self) {
-        self.refused_grants.again_at = 0;
+        self.refused_grants.wait.end();
         let state = self.list.state();
         let grants = std::mem::take(&mut self.refused_grants.grants);
         self.outbox_grants

@@ -15,8 +15,10 @@
 //!   7.9).
 //! - `left_ids`: what becomes of the writes of an id left to another copy of the files (7.9).
 //! - `recovery`: a device that adds itself with the recovery words (7.3).
+//! - `refused_batches`: own batches the relay has no room for, sent again later (7.5).
 //! - `refused_grants`: grants the relay has no room for, sent again later (7.5).
 //! - `reset_cutoffs`: the cut-offs a reset names, and how it proves them (7.8 step 4).
+//! - `room_wait`: the wait before what the relay had no room for goes again (7.5).
 //! - `snapshot`: snapshots, and joining or starting again from one
 //!   (8.2 to 8.4).
 //! - `unreadable`: batches that fail their checks while this device joins (7.3).
@@ -28,10 +30,12 @@ mod lifecycle;
 mod own_in_snapshot;
 mod receive;
 mod recovery;
+mod refused_batches;
 mod refused_grants;
 mod removed_work;
 mod report;
 mod reset_cutoffs;
+mod room_wait;
 mod send;
 mod snapshot;
 mod strays;
@@ -69,6 +73,7 @@ pub use left_ids::LeftId;
 use lifecycle::Lifecycle;
 use receive::{Pending, WaitingBatch};
 use recovery::Recovery;
+use refused_batches::RefusedBatches;
 use refused_grants::RefusedGrants;
 use report::Reports;
 use send::{Look, OwnBatch};
@@ -377,6 +382,7 @@ pub struct DatabaseSync {
     outbox_entries: VecDeque<Vec<u8>>,
     outbox_grants: VecDeque<Vec<u8>>,
     refused_grants: RefusedGrants,
+    refused_batches: RefusedBatches,
     /// Actions made outside an event (at creation), given with the next event's.
     queued: Vec<Action>,
     target: Option<BTreeMap<DeviceId, u64>>,
@@ -784,6 +790,7 @@ impl DatabaseSync {
             outbox_entries: VecDeque::new(),
             outbox_grants: VecDeque::new(),
             refused_grants: RefusedGrants::default(),
+            refused_batches: RefusedBatches::default(),
             queued: Vec::new(),
             target: None,
             added_by: None,
@@ -1056,6 +1063,7 @@ impl DatabaseSync {
         self.reports_tick(now);
         self.keyless_tick(now);
         self.refused_grants_tick(now);
+        self.refused_batches_tick(now);
         self.unreadable_tick(now);
         self.compare_tick(now);
     }
@@ -1212,13 +1220,9 @@ impl DatabaseSync {
         self.reports.after = 0;
         self.blocked.clear();
         self.holds_nothing_back.clear();
-        // What the relay had no room for goes again: it says so once more if it still has none.
-        let full = Some(ErrorCode::QuotaExceeded);
-        if self.error.is_some_and(|error| error.code == full) {
-            self.error = None;
-        }
+        // It says once more if it still has no room.
+        self.ask_for_room();
         self.snapshot_sync_now();
-        self.send_refused_grants();
         self.ask_for_heads();
     }
 
@@ -1483,8 +1487,9 @@ impl DatabaseSync {
             None if self.exchanging && !self.fetch_waits(now) => {
                 // The exchange ended: entries kept aside and heads named by reports count it
                 // (6.2, 6.8). An error the device was to retry is over when nothing waits for
-                // its retry. Reports refused again and again end no exchange: nothing else was
-                // asked for, so what is waited for could not come.
+                // its retry; what waits for room on the relay is shown apart (`shown_error`).
+                // Reports refused again and again end no exchange: nothing else was asked for, so
+                // what is waited for could not come.
                 self.exchanging = false;
                 if std::mem::take(&mut self.exchanged) || self.reports.after == 0 {
                     self.last_exchange = Some(now);
@@ -1501,7 +1506,6 @@ impl DatabaseSync {
                 if self.blocked.is_empty()
                     && self.put_after == 0
                     && self.append_after == 0
-                    && self.refused_grants.is_empty()
                     && self.reports.after == 0
                     && !self.snapshot_waits()
                     && self.error.is_some_and(|error| error.retry_at.is_some())
@@ -1793,6 +1797,7 @@ impl DatabaseSync {
             self.keyless_wakes_at().filter(|_| open),
             self.unreadable_wakes_at().filter(|_| open),
             self.refused_grants_wake_at().filter(|_| open),
+            self.refused_batches_wake_at().filter(|_| open),
             self.change_wakes_at().filter(|_| open && room),
             self.recovery_wakes_at().filter(|_| open && room),
             self.waiting_wakes_at(),
@@ -1871,7 +1876,7 @@ impl DatabaseSync {
             pending_down: self.pending_down(),
             waiting_for: self.waiting_for(),
             last_exchange: self.last_exchange,
-            error: self.error.or(own_error),
+            error: self.shown_error().or(own_error),
             notices: self.shown_notices(),
             devices,
             pending_entries: self.outbox_entries.len(),
