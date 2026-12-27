@@ -11,7 +11,7 @@ use super::local_id::LocalDevice;
 use super::meta::{meta_i64, set_meta, to_u64};
 use super::path::check_path;
 use super::path::open_file;
-use super::probe::{check_file_is_cairndb, check_is_cairndb};
+use super::probe::{Checked, check_file_is_cairndb, check_is_cairndb, journal_of_another};
 use super::settings::{
     Checkpoint, DEFAULT_CACHE_SIZE, DEFAULT_PAGE_SIZE, Durability, FileSettings, set_new_page_size,
 };
@@ -479,7 +479,9 @@ fn connect_with(
         platform.make_private_file(path)?;
         layer::connect(path, &layer_settings, statements)?
     } else {
-        check_file_is_cairndb(path, platform)?;
+        if check_file_is_cairndb(path, platform)? == Checked::JournalOfAnother {
+            return Err(journal_of_another());
+        }
         platform.make_private_file(path)?;
         connect(location, statements, settings.page_size)?
     };

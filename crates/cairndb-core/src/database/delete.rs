@@ -274,6 +274,11 @@ impl Database {
         if checked == Checked::EmptyWithJournal {
             return Err(not_cairndb());
         }
+        // A whole CairnDB database: the journal, which is not its own, goes first, so that no
+        // connection plays it back.
+        if checked == Checked::JournalOfAnother {
+            platform.remove_file(&suffixed(path, "-journal"))?;
+        }
         let conn = match open_file(path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
             Ok(conn) => conn,
             // SQLite says the same for no file as for one it may not open, which may be

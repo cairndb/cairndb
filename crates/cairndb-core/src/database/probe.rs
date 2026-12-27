@@ -85,10 +85,10 @@ pub(crate) fn check_is_cairndb(conn: &Connection) -> Result<bool> {
 /// A stop can leave the main file part-way through a write that SQLite finishes or undoes
 /// when it next opens the file: a checkpoint, which copies pages from the log into it, or one of
 /// the commits that create a database, in rollback-journal mode. Read alone, such a main file may
-/// not show CairnDB's tables, or not read at all. With no log, what the journal ([`journal`])
-/// puts back tells what SQLite makes of the file ([`cut_commit`]); with no journal to play
-/// back, the log is read ([`read_through_log`]). Any other journal keeps the main file's
-/// verdict: a connection that may write would play it back into the file.
+/// not show CairnDB's tables, or not read at all. A journal ([`journal`]) that belongs to the
+/// main file tells what SQLite makes of it ([`through_journal`]); with no journal to play
+/// back, the log is read ([`read_through_log`]). Any other journal changes no verdict, and a
+/// file it would change is refused: a connection that may write would play it back.
 pub(crate) fn check_file_is_cairndb(path: &Path, platform: &dyn Platform) -> Result<Checked> {
     let probe = match read_immutable(path)? {
         Probe::Missing => return Ok(Checked::AsItIs),
@@ -98,8 +98,7 @@ pub(crate) fn check_file_is_cairndb(path: &Path, platform: &dyn Platform) -> Res
     let journal = journal(path, platform)?;
     // A log with writes is no SQLite database.
     let log = matches!(read_immutable(&suffixed(path, "-wal"))?, Probe::NotSqlite);
-    // CairnDB creates a database before it turns WAL mode on, so a cut create has no log.
-    if !log && let Some(checked) = cut_commit(path, platform, &probe, &journal)? {
+    if let Some(checked) = through_journal(path, platform, &probe, &journal, log)? {
         return Ok(checked);
     }
     let refusal = match probe {
@@ -141,10 +140,14 @@ pub(crate) enum Checked {
     CutCreate,
     /// An empty file with a rollback journal beside it (a create's cut before anything that
     /// names its tables reached the file, or another app's), or a file such a journal makes
-    /// empty: it cannot be told from another app's file. Opening makes a
-    /// database in it, as in any empty file; deleting refuses it before a connection would play
-    /// back or remove the journal.
+    /// empty: it cannot be told from another app's file. Opening makes a database in it, as in
+    /// any empty file; deleting refuses it before a connection would play back or remove the
+    /// journal.
     EmptyWithJournal,
+    /// A whole CairnDB database in WAL mode beside a rollback journal that is not its own, such
+    /// as that of the file a backup replaced: SQLite would play the journal back into it. Opening
+    /// refuses it ([`journal_of_another`]); deleting removes the journal first.
+    JournalOfAnother,
 }
 
 /// Whether a rollback journal is beside the database file at `path`, whatever it holds: SQLite
@@ -157,80 +160,161 @@ fn has_journal(path: &Path, platform: &dyn Platform) -> Result<bool> {
     }
 }
 
-/// What the file at `path`, with no log beside it, is once SQLite has undone the commit that a
-/// stop cut off, whose journal is `journal`; `None` if that does not show it is CairnDB's or
-/// empty. `probe` is what the main file read alone shows.
+/// What the file at `path` is once SQLite has played back `journal`, the journal beside it;
+/// `None` if the journal says nothing about it. `probe` is what the main file read alone shows,
+/// and `log` whether a log with writes lies beside it.
 ///
 /// Creating a database takes a few commits: SQLite writes an empty page 1 when incremental
-/// vacuum is set, then the tables are made, then those of later formats. So a create's journal
-/// cuts the file to nothing, or puts back the empty page 1, or a page 1 that names CairnDB's
-/// tables.
+/// vacuum is set, then the tables are made, then those of later formats, then WAL mode is turned
+/// on. So the first commit's journal cuts the file to nothing, and no table has then reached the
+/// file; the second's puts back the empty page 1; a later one's puts back a page 1 that names
+/// CairnDB's tables. None has a log beside it.
 ///
-/// A file that becomes empty was CairnDB's cut create only if what its commit wrote of the main
-/// file is CairnDB's: SQLite writes pages in order, so page 1, which holds the start of the list
-/// of tables, is there and names `cairn_meta`. Beside another app's file, it stays that app's.
-fn cut_commit(
+/// A journal says nothing of a file by itself: it may be left from another file, and SQLite
+/// plays it back all the same. So the main file's own bytes decide:
+///
+/// - One that reads whole as CairnDB's in WAL mode takes its writes through its log. Only a
+///   change of the mode itself leaves a journal beside it, and playing that back changes nothing
+///   else ([`PageOne::only_changes_the_mode_of`]). Any other journal is not its own.
+/// - One that reads whole as CairnDB's in another mode is SQLite's to recover, as ever.
+/// - One that does not read counts as CairnDB's only if its page 1 shows that both are of one
+///   commit ([`PageOne::is_of_the_commit_of`]). SQLite writes pages in order, so page 1, which
+///   holds the start of the list of tables, is there.
+fn through_journal(
     path: &Path,
     platform: &dyn Platform,
     probe: &Probe,
     journal: &Journal,
+    log: bool,
 ) -> Result<Option<Checked>> {
     let before = match journal {
-        Journal::NewFile => None,
+        Journal::None | Journal::Unread => return Ok(None),
         Journal::PutsBack(before) => Some(before),
-        Journal::None | Journal::Other => return Ok(None),
+        Journal::NewFile | Journal::NoPages(_) | Journal::Other => None,
     };
-    if !matches!(probe, Probe::Kind(FileKind::CairnDb) | Probe::Damaged(_)) {
-        return Ok(None);
+    let start = start_of_file(path, platform)?;
+    let page = page_one(&start);
+    match probe {
+        Probe::Kind(FileKind::CairnDb) if page.get(18) == Some(&WAL_VERSION) => {
+            let own = match journal {
+                Journal::PutsBack(before) => before.only_changes_the_mode_of(&start),
+                Journal::NoPages(pages) => pages.is_none_or(|n| word(page, 28) == Some(n)),
+                _ => false,
+            };
+            Ok(Some(if own {
+                Checked::AsItIs
+            } else {
+                Checked::JournalOfAnother
+            }))
+        }
+        Probe::Kind(FileKind::CairnDb) => {
+            let empties = matches!(journal, Journal::NewFile)
+                || before.is_some_and(PageOne::is_empty_database);
+            Ok(Some(if empties && !log {
+                Checked::CutCreate
+            } else {
+                Checked::AsItIs
+            }))
+        }
+        Probe::Damaged(_) if !log => {
+            let Some(before) = before else {
+                return Ok(None);
+            };
+            if !before.is_of_the_commit_of(page) {
+                return Ok(None);
+            }
+            Ok(if names_cairn_meta(page) {
+                if names_cairn_meta(&before.page) {
+                    // The check after opening reads the file whole.
+                    Some(Checked::AsItIs)
+                } else {
+                    before.is_empty_database().then_some(Checked::CutCreate)
+                }
+            } else {
+                (before.is_empty_database() && before.next_was_cut_short(page))
+                    .then_some(Checked::EmptyWithJournal)
+            })
+        }
+        // SQLite removes the journal beside a file of no bytes. Any other file it puts back as
+        // it was, which may be another app's with its tables. A journal that puts nothing
+        // back, as a create's may while the file is still empty, changes nothing.
+        Probe::Kind(FileKind::Empty) if !page.is_empty() => match (journal, before) {
+            (Journal::NewFile | Journal::NoPages(_), _) => Ok(None),
+            (_, Some(before)) if before.is_empty_database() => {
+                // SQLite was putting the empty page 1 back when it was stopped too.
+                let ours = before.is_of_the_commit_of(page) && names_cairn_meta(page);
+                Ok((ours && !log).then_some(Checked::CutCreate))
+            }
+            _ => Err(not_cairndb()),
+        },
+        _ => Ok(None),
     }
-    // A CairnDB database that a later commit changed: the check after opening reads it whole.
-    if before.is_some_and(|before| names_cairn_meta(&before.page)) {
-        return Ok(Some(Checked::AsItIs));
-    }
-    if before.is_some_and(|before| !before.is_empty_database()) {
-        return Ok(None);
-    }
-    if matches!(probe, Probe::Kind(FileKind::CairnDb)) {
-        return Ok(Some(Checked::CutCreate));
-    }
-    let page = first_page(path, platform)?;
-    Ok(if names_cairn_meta(&page) {
-        Some(Checked::CutCreate)
-    } else if before.is_some_and(|before| before.next_was_cut_short(&page)) {
-        Some(Checked::EmptyWithJournal)
-    } else {
-        None
-    })
 }
 
-/// The first page of the file at `path`, or as much of it as is there; nothing if the platform
-/// cannot read it.
-fn first_page(path: &Path, platform: &dyn Platform) -> Result<Vec<u8>> {
-    let mut bytes = match platform.read_file(path, 65_536) {
-        Err(e) if e.kind() == ErrorKind::NotSupported => return Ok(Vec::new()),
-        other => other?.unwrap_or_default(),
-    };
+/// The first 65,536 bytes of the file at `path` (the largest page, and the largest sector), or as
+/// many as are there; none if the platform cannot read it.
+fn start_of_file(path: &Path, platform: &dyn Platform) -> Result<Vec<u8>> {
+    match platform.read_file(path, 65_536) {
+        Err(e) if e.kind() == ErrorKind::NotSupported => Ok(Vec::new()),
+        other => Ok(other?.unwrap_or_default()),
+    }
+}
+
+/// Page 1 of a file that starts with `start`, or as much of it as is there.
+fn page_one(start: &[u8]) -> &[u8] {
     // The page size is at byte 16; 1 means 65,536.
-    let page_size = match bytes.get(16..18) {
+    let page_size = match start.get(16..18) {
         Some(&[0, 1]) => 65_536,
         Some(&[high, low]) => usize::from(u16::from_be_bytes([high, low])),
         _ => 0,
     };
-    bytes.truncate(page_size);
-    Ok(bytes)
+    &start[..start.len().min(page_size)]
 }
 
-/// Whether `page`, a file's page 1, holds the name `cairn_meta`, as the page 1 a CairnDB create
+/// The version at bytes 18 and 19 of a file in WAL mode.
+const WAL_VERSION: u8 = 2;
+
+/// Whether `page`, a file's page 1, lists the table `cairn_meta`, as the page 1 a CairnDB create
 /// writes does: as a leaf of the list of tables (pages of 8,192 bytes or more), or, when the
 /// list takes more pages, in the bytes page 1 held before it split, which SQLite leaves in
-/// place unless `secure_delete` is on (CairnDB never turns it on for a database file).
+/// place unless `secure_delete` is on (CairnDB never turns it on for a database file). A row of
+/// the list holds the type, the name, the table's name, the number of its first page (1 to 4
+/// bytes) and the statement, one right after the other.
 fn names_cairn_meta(page: &[u8]) -> bool {
-    holds(page, b"cairn_meta")
+    const ROW: &[u8] = b"tablecairn_metacairn_meta";
+    const STATEMENT: &[u8] = b"CREATE TABLE cairn_meta (";
+    page.windows(ROW.len())
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == ROW)
+        .any(|(at, _)| {
+            let rest = &page[at + ROW.len()..];
+            (1..=4).any(|n| {
+                rest.get(n..)
+                    .is_some_and(|rest| rest.starts_with(STATEMENT))
+            })
+        })
 }
 
-/// Whether `text` is anywhere in `bytes`.
-fn holds(bytes: &[u8], text: &[u8]) -> bool {
-    bytes.windows(text.len()).any(|w| w == text)
+/// Whether a row of the list of tables in `page`, whose end is still blank, names something that
+/// is not CairnDB's: a row's type is followed by a name that does not start with `cairn_`, or
+/// with SQLite's own name for an index of such a table. The last name may be cut short.
+fn names_another(page: &[u8]) -> bool {
+    [&b"table"[..], b"index", b"view", b"trigger"]
+        .iter()
+        .any(|kind| {
+            page.windows(kind.len())
+                .enumerate()
+                // Not the `index` in `sqlite_autoindex_`, part of a name.
+                .filter(|(at, bytes)| bytes == kind && !page[..*at].ends_with(b"sqlite_auto"))
+                .any(|(at, _)| {
+                    let name = &page[at + kind.len()..];
+                    let is = |start: &[u8]| {
+                        let same = start.iter().zip(name).take_while(|(a, b)| a == b).count();
+                        same == start.len() || name[same..].iter().all(|&b| b == 0)
+                    };
+                    !is(b"cairn_") && !is(b"sqlite_autoindex_cairn_")
+                })
+        })
 }
 
 /// What the file at `path`, whose main file read alone shows another app's tables or does not
@@ -262,9 +346,16 @@ enum Journal {
     NewFile,
     /// The journal of a transaction on a file that held pages, page 1 among those it puts back.
     PutsBack(PageOne),
-    /// Any other: one that does not put page 1 back or names a super-journal, one SQLite reads
-    /// otherwise, one longer than [`MAX_JOURNAL`], or one there that the platform cannot read.
+    /// A journal that puts no page back: SQLite at most cuts the file to the number of pages
+    /// given, if there is one. A stop leaves one before the first write to the file, where SQLite
+    /// does not wait for the device (`synchronous` off, or `SAFE_APPEND`); elsewhere it keeps the
+    /// first bytes zero until the journal is on the disk ([`Journal::None`]).
+    NoPages(Option<u32>),
+    /// Any other that SQLite may play back: one that does not put page 1 back or names a
+    /// super-journal, one SQLite may read otherwise, or one longer than [`MAX_JOURNAL`].
     Other,
+    /// One there, or perhaps there, that the platform cannot read.
+    Unread,
 }
 
 /// Page 1 of a database file as a rollback journal puts it back.
@@ -272,6 +363,8 @@ struct PageOne {
     page: Vec<u8>,
     /// How many pages the file then has.
     pages: u32,
+    /// The other pages the journal puts back, by number.
+    others: Vec<(u32, Vec<u8>)>,
 }
 
 impl PageOne {
@@ -288,23 +381,57 @@ impl PageOne {
             && self.page[103..105] == [0; 2]
     }
 
+    /// The change counter (byte 24), which SQLite raises by one each time it writes page 1.
+    fn counter(&self) -> Option<u32> {
+        word(&self.page, 24)
+    }
+
+    /// Whether `page`, the main file's page 1, may be of the commit whose journal puts this page
+    /// back: its change counter is the next, as the commit writes it, or the same, before the
+    /// commit wrote it or once SQLite has put it back. The count of pages this page holds (byte
+    /// 28) is the one the journal cuts the file to.
+    fn is_of_the_commit_of(&self, page: &[u8]) -> bool {
+        let next = self.counter().map(|counter| counter.wrapping_add(1));
+        let counter = word(page, 24);
+        page.len() == self.page.len()
+            && word(&self.page, 28) == Some(self.pages)
+            && (counter == self.counter() || counter == next)
+    }
+
+    /// Whether playing the journal back into the file that starts with `start` changes nothing but
+    /// what a change of the journal mode writes to page 1: the mode (bytes 18 and 19), the change
+    /// counter (24), and the counter and SQLite version of the last write (92 and 96). On a device
+    /// whose sectors are larger than a page, SQLite also puts back the other pages of page 1's
+    /// sector, unchanged.
+    fn only_changes_the_mode_of(&self, start: &[u8]) -> bool {
+        let page = page_one(start);
+        let size = self.page.len();
+        let same_page = |number: u32, other: &[u8]| {
+            let at = usize::try_from(number - 1)
+                .ok()
+                .and_then(|n| n.checked_mul(size));
+            at.and_then(|at| start.get(at..at.checked_add(size)?)) == Some(other)
+        };
+        page.len() == size
+            && word(page, 28) == Some(self.pages)
+            && (0..size)
+                .all(|at| page[at] == self.page[at] || matches!(at, 18..=19 | 24..=27 | 92..=99))
+            && self.others.iter().all(|(n, other)| same_page(*n, other))
+    }
+
     /// Whether `page` is the page 1 the journal's own transaction wrote over this empty one, cut
-    /// off part-way before it named another app's table: its change counter (byte 24) is the
-    /// next, and its last sector is still blank. SQLite fills a page from its end, so a page 1
-    /// written whole that lists a table has bytes there. A row of the list holds its type right
-    /// before its name, so what was written names no table, or some of CairnDB's.
+    /// off part-way before it named another app's table: its change counter is the next, and its
+    /// last sector is still blank. SQLite fills a page from its end, so a page 1 written whole
+    /// that lists a table has bytes there.
     fn next_was_cut_short(&self, page: &[u8]) -> bool {
         const SECTOR: usize = 512;
         page.len() == self.page.len()
             && page.len() > SECTOR
             // No bytes are reserved at the page's end, which would be blank too.
             && page[20] == 0
-            && word(page, 24) == word(&self.page, 24).map(|counter| counter.wrapping_add(1))
+            && word(page, 24) == self.counter().map(|counter| counter.wrapping_add(1))
             && page[page.len() - SECTOR..].iter().all(|&b| b == 0)
-            && (holds(page, b"cairn_")
-                || ![&b"table"[..], b"index", b"view", b"trigger"]
-                    .iter()
-                    .any(|kind| holds(page, kind)))
+            && !names_another(page)
     }
 }
 
@@ -326,7 +453,10 @@ const MAX_JOURNAL: usize = 1 << 20;
 /// 0 pages at the start (byte 16), sector and page sizes SQLite accepts (bytes 20 and 24; a
 /// sector of at least 512 bytes, the least SQLite reads a journal header from), and nothing
 /// after the header (zeros to the end of its sector: no page, no super-journal's name). It is
-/// [`Journal::PutsBack`] when SQLite would put page 1 back from it ([`page_one_put_back`]).
+/// [`Journal::PutsBack`] when SQLite would put page 1 back from it ([`page_one_put_back`]), and
+/// [`Journal::NoPages`] when it holds no page SQLite would put back: it has no whole header, or
+/// no whole record.
+/// Where SQLite may play back something else, it is [`Journal::Other`].
 fn journal(path: &Path, platform: &dyn Platform) -> Result<Journal> {
     let file = suffixed(path, "-journal");
     let bytes = match platform.read_file(&file, MAX_JOURNAL + 1) {
@@ -334,8 +464,8 @@ fn journal(path: &Path, platform: &dyn Platform) -> Result<Journal> {
         Err(e) if e.kind() == ErrorKind::NotSupported => {
             return Ok(match platform.file_exists(&file) {
                 Ok(false) => Journal::None,
-                Ok(true) => Journal::Other,
-                Err(e) if e.kind() == ErrorKind::NotSupported => Journal::Other,
+                Ok(true) => Journal::Unread,
+                Err(e) if e.kind() == ErrorKind::NotSupported => Journal::Unread,
                 Err(e) => return Err(e),
             });
         }
@@ -346,6 +476,10 @@ fn journal(path: &Path, platform: &dyn Platform) -> Result<Journal> {
     };
     if bytes.first().copied().unwrap_or(0) == 0 {
         return Ok(Journal::None);
+    }
+    // SQLite reads a header only from a whole sector, and nothing without its magic.
+    if bytes.len() < 512 || !bytes.starts_with(&JOURNAL_MAGIC) {
+        return Ok(Journal::NoPages(None));
     }
     if bytes.len() > MAX_JOURNAL {
         return Ok(Journal::Other);
@@ -358,22 +492,26 @@ fn journal(path: &Path, platform: &dyn Platform) -> Result<Journal> {
     ) else {
         return Ok(Journal::Other);
     };
-    let valid = bytes[..8] == JOURNAL_MAGIC
-        && sector.is_power_of_two()
+    let valid = sector.is_power_of_two()
         && (512..=MAX_SECTOR).contains(&sector)
         && page_size.is_power_of_two()
         && (512..=65_536).contains(&page_size);
     let (Ok(sector), Ok(page_size)) = (usize::try_from(sector), usize::try_from(page_size)) else {
         return Ok(Journal::Other);
     };
-    if !valid || bytes.len() < sector {
+    if !valid {
         return Ok(Journal::Other);
     }
+    if bytes.len() < sector {
+        return Ok(Journal::NoPages(Some(pages)));
+    }
     if pages > 0 {
-        let page = page_one_put_back(&bytes, records, sector, page_size);
-        return Ok(page.map_or(Journal::Other, |page| {
-            Journal::PutsBack(PageOne { page, pages })
-        }));
+        let none = records == 0 || (records == u32::MAX && bytes.len() - sector < page_size + 8);
+        if none && !bytes[sector..].starts_with(&JOURNAL_MAGIC) {
+            return Ok(Journal::NoPages(Some(pages)));
+        }
+        return Ok(page_one_put_back(&bytes, records, pages, sector, page_size)
+            .map_or(Journal::Other, Journal::PutsBack));
     }
     let new_file = (records == 0 || records == u32::MAX)
         && bytes.len() == sector
@@ -387,35 +525,71 @@ fn journal(path: &Path, platform: &dyn Platform) -> Result<Journal> {
 }
 
 /// Page 1 as SQLite puts it back from the journal `bytes`, whose valid header counts `records`
-/// page records (`0xffffffff`: as many as there are). Each is a page number, the page, and a
-/// checksum: the header's number at byte 12 and every 200th byte of the page added up. SQLite
-/// stops at the first record that does not hold. `None` if page 1 is not among those before,
-/// or if the journal ends as one that names a super-journal does, which decides whether SQLite
-/// plays it back.
+/// page records (`0xffffffff`: as many as there are) of a file of `pages` pages. Each is a page
+/// number, the page, and a checksum: the header's number at byte 12 and every 200th byte of the
+/// page added up.
+///
+/// `None` unless it is the plain journal of one commit cut off, which SQLite plays back from
+/// start to end: every record counted is there and holds, for a page the file had, page 1 once
+/// among them. SQLite itself takes less: it stops at a record that does not hold or is for a
+/// page no file has, passes over one past the file's end, lets a later record of a page win, and
+/// goes on at a further header in the next sector. A journal that ends as one that names a
+/// super-journal does is `None` too: whether that file is there decides whether SQLite plays the
+/// journal back.
 fn page_one_put_back(
     bytes: &[u8],
     records: u32,
+    pages: u32,
     sector: usize,
     page_size: usize,
-) -> Option<Vec<u8>> {
+) -> Option<PageOne> {
     if bytes.ends_with(&JOURNAL_MAGIC) {
         return None;
     }
     let start = word(bytes, 12)?;
-    let count = usize::try_from(records).unwrap_or(usize::MAX);
-    for record in bytes[sector..].chunks_exact(page_size + 8).take(count) {
+    let length = page_size + 8;
+    let there = (bytes.len() - sector) / length;
+    let count = match usize::try_from(records) {
+        Ok(_) if records == u32::MAX => there,
+        Ok(count) if count <= there => count,
+        _ => return None,
+    };
+    let end = sector + count * length;
+    if bytes
+        .get(end.next_multiple_of(sector)..)
+        .is_some_and(|rest| rest.starts_with(&JOURNAL_MAGIC))
+    {
+        return None;
+    }
+    // SQLite never uses the page that holds this byte, and its number ends a journal's records.
+    let unused = 0x4000_0000 / page_size + 1;
+    let mut page_one = None;
+    let mut others = Vec::new();
+    for record in bytes[sector..end].chunks_exact(length) {
+        let number = word(record, 0)?;
         let page = &record[4..4 + page_size];
         let sum = (1..page_size.div_ceil(200))
             .map(|n| u32::from(page[page_size - 200 * n]))
             .fold(start, u32::wrapping_add);
-        match word(record, 0)? {
-            _ if word(record, 4 + page_size)? != sum => return None,
-            0 => return None,
-            1 => return Some(page.to_vec()),
-            _ => {}
+        if number == 0
+            || number > pages
+            || usize::try_from(number) == Ok(unused)
+            || word(record, 4 + page_size)? != sum
+            || (number == 1 && page_one.is_some())
+        {
+            return None;
+        }
+        if number == 1 {
+            page_one = Some(page.to_vec());
+        } else {
+            others.push((number, page.to_vec()));
         }
     }
-    None
+    Some(PageOne {
+        page: page_one?,
+        pages,
+        others,
+    })
 }
 
 /// What reading a file as immutable found.
@@ -522,6 +696,17 @@ pub(crate) fn cannot_be_opened(cause: &dyn std::fmt::Display) -> Error {
     )
 }
 
+/// The error for a whole CairnDB database beside a rollback journal that is not its own.
+pub(crate) fn journal_of_another() -> Error {
+    Error::new(
+        ErrorKind::Storage,
+        "the database is whole, but the file beside it with `-journal` added to its name holds \
+         pages that do not match it, and opening would write them into it; the journal may be of \
+         another database, such as one that a backup replaced. Nothing was changed. Keep both \
+         files, and copy them somewhere safe before you try anything",
+    )
+}
+
 /// The error for a file that is not SQLite to the core: another app's file, or an encrypted
 /// database, whose pages open only with its key file and its key (`spec/encryption.md` section
 /// 5.7). Opening and deleting leave it as they find it.
@@ -568,24 +753,101 @@ mod tests {
         bytes
     }
 
-    /// Page 1 is taken from a journal only as SQLite takes it: from a record that holds, with
-    /// every record before it, among those counted, and from no journal with a super-journal.
+    /// Page 1 is taken only from the plain journal of one commit. Where SQLite would stop early
+    /// or go on past the records counted, nothing is.
     #[test]
-    fn page_one_is_taken_from_a_journal_as_sqlite_takes_it() {
-        let page = |bytes: &[u8], records| page_one_put_back(bytes, records, 512, 1024);
+    fn page_one_is_taken_only_from_a_journal_sqlite_plays_back_plainly() {
+        let page = |bytes: &[u8], records| {
+            page_one_put_back(bytes, records, 3, 512, 1024).map(|before| before.page)
+        };
         let journal = journal_of(&[(2, 7), (1, 9)]);
         assert_eq!(page(&journal, 2), Some(vec![9; 1024]));
         assert_eq!(page(&journal, u32::MAX), Some(vec![9; 1024]));
         assert_eq!(page(&journal, 1), None, "the record is not counted");
+        assert_eq!(page(&journal, 3), None, "a record is missing");
         assert_eq!(page(&journal[..journal.len() - 1], 2), None, "cut short");
-        assert_eq!(page(&journal_of(&[(2, 7)]), 1), None, "no page 1");
+        for (pages, why) in [
+            (&[(2, 7)][..], "no page 1"),
+            (&[(1, 9), (1, 8)], "a later record of page 1 wins"),
+            (&[(1, 9), (0, 8)], "page 0"),
+            (&[(1, 9), (4, 8)], "a page past the file's end"),
+            (&[(1, 9), (0x10_0001, 8)], "the page SQLite never uses"),
+        ] {
+            let count = u32::try_from(pages.len()).unwrap();
+            assert_eq!(page(&journal_of(pages), count), None, "{why}");
+        }
         for record in 0..2 {
             let mut damaged = journal.clone();
             damaged[512 + 1032 * record + 4 + 824] ^= 1;
             assert_eq!(page(&damaged, 2), None, "record {record} does not hold");
         }
-        let mut named = journal;
+        let mut named = journal.clone();
         named.extend_from_slice(&JOURNAL_MAGIC);
         assert_eq!(page(&named, 2), None, "a super-journal is named");
+        // What an older, longer transaction left after the records is not read, but for a
+        // header at the next sector.
+        let mut longer = journal;
+        longer.resize(3072, 5);
+        assert_eq!(page(&longer, 2), Some(vec![9; 1024]));
+        let mut next = longer;
+        next.extend_from_slice(&journal_of(&[(1, 8)]));
+        assert_eq!(page(&next, 2), None, "a further header");
+    }
+
+    /// A journal of a change of the mode puts back what the file holds, but for the bytes that
+    /// change writes; with larger sectors, more pages than page 1.
+    #[test]
+    fn only_a_change_of_the_mode_leaves_every_other_byte() {
+        let mut file: Vec<u8> = (0..3 * 1024_u32).map(|n| n.to_le_bytes()[0]).collect();
+        file[16..18].copy_from_slice(&1024_u16.to_be_bytes());
+        file[28..32].copy_from_slice(&3_u32.to_be_bytes());
+        let before = |change: &dyn Fn(&mut PageOne)| {
+            let mut before = PageOne {
+                page: file[..1024].to_vec(),
+                pages: 3,
+                others: vec![(2, file[1024..2048].to_vec())],
+            };
+            change(&mut before);
+            before.only_changes_the_mode_of(&file)
+        };
+        assert!(before(&|_| {}));
+        for at in 0..1024 {
+            let written = [18, 19, 24, 25, 26, 27].contains(&at) || (92..100).contains(&at);
+            assert_eq!(before(&|b| b.page[at] ^= 1), written, "byte {at}");
+        }
+        assert!(!before(&|b| b.others[0].1[500] ^= 1), "another page");
+        assert!(!before(&|b| b.others[0].0 = 4), "a page past the end");
+        assert!(!before(&|b| b.pages = 2), "fewer pages");
+    }
+
+    /// The exact row of `cairn_meta` counts, not its name in another app's table, column or view.
+    #[test]
+    fn only_the_row_of_cairn_meta_names_it() {
+        let row = b"\x07tablecairn_metacairn_meta\x03CREATE TABLE cairn_meta (name";
+        assert!(names_cairn_meta(row));
+        for other in [
+            &b"tablecairn_metadatacairn_metadata\x03CREATE TABLE cairn_metadata (x)"[..],
+            b"tablenotesnotes\x03CREATE TABLE notes (cairn_meta TEXT)",
+            b"viewcairn_metacairn_meta\x00CREATE VIEW cairn_meta AS SELECT 1",
+        ] {
+            assert!(!names_cairn_meta(other));
+        }
+        let blank = |text: &[u8]| [text, &[0; 512]].concat();
+        for ours in [
+            &b""[..],
+            row,
+            b"indexsqlite_autoindex_cairn_rules_1cairn_rules\x05",
+            b"tablecai",
+            b"indexsqlite_auto",
+        ] {
+            assert!(!names_another(&blank(ours)));
+        }
+        for other in [
+            &b"tablenotesnotes\x03CREATE TABLE notes (cairn_meta TEXT)"[..],
+            b"tablecairn_metacairn_meta\x03CREATE TABLE cairn_meta (x)\x07indexby_namenotes",
+            b"tableno",
+        ] {
+            assert!(names_another(&blank(other)));
+        }
     }
 }

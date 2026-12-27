@@ -1,9 +1,11 @@
 //! A database whose files a kill left part-way through a write, made again exactly, step by
-//! step, instead of by random kills: a checkpoint cut off part-way after a schema move, and a
-//! create cut off while it commits. SQLite repairs both when it opens the database: from the
-//! write-ahead log, or by rolling back the journal. The check that the file is a CairnDB
-//! database, which runs before that, must not refuse it (`spec/data-model.md` section 2), and
-//! deleting it must work too.
+//! step, instead of by random kills: a checkpoint cut off part-way after a schema move. SQLite
+//! repairs it from the write-ahead log when it opens the database. The check that the file is a
+//! CairnDB database, which runs before that, must not refuse it (`spec/data-model.md` section
+//! 2), and deleting it must work too. (`every_cut.rs` cuts off a create.)
+//!
+//! And journals beside files they do not belong to, and another app's files cut off part-way:
+//! these are refused and left as they are.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,16 +34,6 @@ impl TempDir {
 
     fn file(&self, name: &str) -> PathBuf {
         self.0.join(name)
-    }
-
-    /// The names of the files in the folder, sorted.
-    fn names(&self) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(&self.0)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
     }
 }
 
@@ -240,83 +232,343 @@ fn a_checkpoint_cut_off_after_a_schema_move_opens_and_deletes() {
     assert!(unreadable > 0, "no cut left a main file unreadable alone");
 }
 
-/// A rollback journal's header, one sector long, as SQLite has synced it before it writes the
-/// database file: no page records (`nRec` 0), and the file's size in pages when the
-/// transaction began. A transaction on an empty file (a create) has size 0 and puts no page back.
-fn journal(page_size: u32, pages_before: u32) -> Vec<u8> {
+/// A rollback journal of one transaction, as SQLite has synced it before it writes the database
+/// file: its header, a sector of 512 bytes, then `records`, each a page number and the page as
+/// it was. The file had `pages_before` pages when the transaction began. One on an empty file
+/// has 0 and no records.
+fn journal(page_size: u32, pages_before: u32, records: &[(u32, &[u8])]) -> Vec<u8> {
+    let start = 0x5eed_1234_u32;
+    let count = u32::try_from(records.len()).unwrap();
     let mut journal = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
-    for word in [0, 0x5eed_1234, pages_before, 512, page_size] {
-        journal.extend_from_slice(&u32::to_be_bytes(word));
+    for word in [count, start, pages_before, 512, page_size] {
+        journal.extend_from_slice(&word.to_be_bytes());
     }
     journal.resize(512, 0);
+    for (number, page) in records {
+        journal.extend_from_slice(&number.to_be_bytes());
+        journal.extend_from_slice(page);
+        let sum = page
+            .iter()
+            .rev()
+            .skip(199)
+            .step_by(200)
+            .fold(start, |sum, &byte| sum.wrapping_add(byte.into()));
+        journal.extend_from_slice(&sum.to_be_bytes());
+    }
     journal
 }
 
-#[test]
-fn a_create_cut_off_while_it_commits_opens_and_deletes() {
-    let dir = TempDir::new("create");
-    let whole = dir.file("whole.sqlite");
-    let devices = dir.file("devices");
-    open(&whole, &devices, 4).unwrap().close().unwrap();
-    // The file as the create's commit writes it: in rollback-journal mode.
-    let conn = rusqlite::Connection::open(&whole).unwrap();
-    conn.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))
+/// Page 1 of a new database file once incremental vacuum is set, before it holds a table: what
+/// CairnDB's first commit writes.
+fn empty_page_one(dir: &TempDir) -> Vec<u8> {
+    let path = dir.file("empty-page.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA page_size = 4096; PRAGMA auto_vacuum = INCREMENTAL")
         .unwrap();
     drop(conn);
-    let bytes = std::fs::read(&whole).unwrap();
-    let page_size = match u16::from_be_bytes([bytes[16], bytes[17]]) {
-        1 => 65_536,
-        size => usize::from(size),
-    };
-    let pages = bytes.len() / page_size;
-    assert!(pages > 2);
+    let page = std::fs::read(&path).unwrap();
+    assert_eq!(page.len(), 4096);
+    std::fs::remove_file(&path).unwrap();
+    page
+}
 
-    let mut unreadable = 0;
-    // From nothing of the main file written to all of it: the journal is there in each.
-    for cut in 0..=pages {
-        for delete in [false, true] {
-            let torn = TempDir::new("create-torn");
-            let path = torn.file("db.sqlite");
-            std::fs::write(&path, &bytes[..cut * page_size]).unwrap();
-            std::fs::write(
-                suffixed(&path, "-journal"),
-                journal(u32::try_from(page_size).unwrap(), 0),
-            )
-            .unwrap();
-            if !delete && !shows_alone(&path, "cairn_meta") {
-                unreadable += 1;
+/// `file` with its change counter set to `counter`, as a copy made another way may have it.
+fn with_counter(file: &[u8], counter: u32) -> Vec<u8> {
+    let mut file = file.to_vec();
+    file[24..28].copy_from_slice(&counter.to_be_bytes());
+    file[92..96].copy_from_slice(&counter.to_be_bytes());
+    file
+}
+
+/// The file of a closed database with three notes, in WAL mode.
+fn with_three_notes(dir: &TempDir, devices: &Path) -> Vec<u8> {
+    let path = dir.file("whole.sqlite");
+    let mut db = open(&path, devices, 1).unwrap();
+    for n in 0..3 {
+        let note = BTreeMap::from([("id".to_owned(), Value::from(format!("n{n}")))]);
+        db.insert("notes", &note).unwrap();
+    }
+    db.close().unwrap();
+    std::fs::read(&path).unwrap()
+}
+
+/// A whole database with notes in it, put in the place of one whose create was cut off, whose
+/// journal was left: SQLite would play that journal back into it and lose the notes.
+#[test]
+fn a_journal_of_another_database_beside_a_whole_one_is_refused_and_loses_nothing() {
+    let dir = TempDir::new("stale");
+    let devices = dir.file("devices");
+    let whole = with_three_notes(&dir, &devices);
+    assert_eq!(whole[18], 2, "in WAL mode");
+    let pages = u32::try_from(whole.len() / 4096).unwrap();
+
+    // Page 1 of a database of 26 pages in rollback-journal mode, with fewer tables.
+    let older = |counter| {
+        let mut page = with_counter(&whole[..4096], counter);
+        page[18..20].copy_from_slice(&[1, 1]);
+        page[28..32].copy_from_slice(&26_u32.to_be_bytes());
+        page[40..44].copy_from_slice(&20_u32.to_be_bytes());
+        page
+    };
+    let empty = empty_page_one(&dir);
+    let foreign = dir.file("foreign.sqlite");
+    let conn = rusqlite::Connection::open(&foreign).unwrap();
+    conn.execute_batch("CREATE TABLE other (x)").unwrap();
+    drop(conn);
+    let foreign = std::fs::read(&foreign).unwrap();
+    // The same database before a write that changed another page: page 1 alone does not tell.
+    let mut written = whole[4096..8192].to_vec();
+    written[4000] ^= 1;
+    let journals = [
+        ("of the first commit", journal(4096, 0, &[])),
+        (
+            "of the commit of the tables",
+            journal(4096, 1, &[(1, &empty)]),
+        ),
+        ("of another app", journal(4096, 2, &[(1, &foreign[..4096])])),
+        (
+            "of a create's last commits",
+            journal(4096, 26, &[(1, &older(2))]),
+        ),
+        (
+            "of another database in use",
+            journal(4096, 26, &[(1, &older(9_000))]),
+        ),
+        (
+            "of a write to the same database",
+            journal(4096, pages, &[(1, &whole[..4096]), (2, &written)]),
+        ),
+        (
+            "without page 1",
+            journal(4096, pages, &[(2, &whole[4096..8192])]),
+        ),
+    ];
+    let path = dir.file("db.sqlite");
+    let counter = u32::from_be_bytes(whole[24..28].try_into().unwrap());
+    // The next counter after each journal's, and the same.
+    for counter in [counter, 1, 2, 3] {
+        for (name, journal) in &journals {
+            let what = format!("counter {counter}, a journal {name}");
+            std::fs::write(&path, with_counter(&whole, counter)).unwrap();
+            std::fs::write(suffixed(&path, "-journal"), journal).unwrap();
+            let before = contents(&dir.0);
+            let error = open(&path, &devices, 1).map(drop).expect_err(&what);
+            assert_eq!(error.kind(), ErrorKind::Storage, "{what}: {error}");
+            // It names the journal, and asks to keep both files: it may be the only copy of
+            // something.
+            for text in ["-journal", "Nothing was changed", "Keep both files"] {
+                assert!(error.to_string().contains(text), "{what}: {error}");
             }
-            let devices = torn.file("devices");
-            if delete && cut == 0 {
-                // Nothing of the database reached the file: it cannot be told from another
-                // app's empty file, so deleting refuses it and changes nothing.
-                let before = contents(&torn.0);
-                let deleted =
-                    Database::delete_database_file(&path, &SystemPlatform::new(&devices).unwrap());
-                assert_eq!(deleted.map_err(|e| e.kind()), Err(ErrorKind::InvalidValue));
-                assert!(contents(&torn.0) == before, "the files changed");
-            } else if delete {
-                Database::delete_database_file(&path, &SystemPlatform::new(&devices).unwrap())
-                    .unwrap_or_else(|e| panic!("cut after {cut} pages: deleting: {e}"));
-                // The lock file stays (`spec/encryption.md` section 5.6).
-                assert_eq!(
-                    torn.names(),
-                    ["db.sqlite-lock", "devices"],
-                    "cut after {cut} pages"
-                );
+            assert!(contents(&dir.0) == before, "{what}: the files changed");
+            // The database is whole without it.
+            std::fs::remove_file(suffixed(&path, "-journal")).unwrap();
+            let db = open(&path, &devices, 1).unwrap();
+            assert_eq!(notes(&db).len(), 3, "{what}");
+            db.close().unwrap();
+            // Deleting goes on: the file is plainly a CairnDB database.
+            std::fs::write(&path, with_counter(&whole, counter)).unwrap();
+            std::fs::write(suffixed(&path, "-journal"), journal).unwrap();
+            Database::delete_database_file(&path, &SystemPlatform::new(&devices).unwrap())
+                .unwrap_or_else(|e| panic!("{what}: deleting: {e}"));
+            assert!(!path.exists() && !suffixed(&path, "-journal").exists());
+        }
+    }
+    // Beside the log of a crash, too.
+    let live = dir.file("live.sqlite");
+    let mut db = open(&live, &devices, 1).unwrap();
+    let note = BTreeMap::from([("id".to_owned(), Value::from("in the log"))]);
+    db.insert("notes", &note).unwrap();
+    for suffix in ["", "-wal"] {
+        std::fs::copy(suffixed(&live, suffix), suffixed(&path, suffix)).unwrap();
+    }
+    db.close().unwrap();
+    for (name, journal) in &journals {
+        std::fs::write(suffixed(&path, "-journal"), journal).unwrap();
+        let before = contents(&dir.0);
+        let opened = open(&path, &devices, 1).map(drop);
+        assert_eq!(
+            opened.map_err(|e| e.kind()),
+            Err(ErrorKind::Storage),
+            "{name}"
+        );
+        assert!(contents(&dir.0) == before, "{name}: the files changed");
+    }
+}
+
+/// The journal of the change to WAL mode, the one journal that a whole database in WAL mode can
+/// have of its own: it opens with every note, and it is deleted.
+#[test]
+fn the_journal_of_the_change_to_wal_mode_is_played_back() {
+    let dir = TempDir::new("mode");
+    let devices = dir.file("devices");
+    let whole = with_three_notes(&dir, &devices);
+    let pages = u32::try_from(whole.len() / 4096).unwrap();
+    let counter = u32::from_be_bytes(whole[24..28].try_into().unwrap());
+    let mut before = with_counter(&whole[..4096], counter - 1);
+    before[18..20].copy_from_slice(&[1, 1]);
+    // A device whose sectors are larger than a page has SQLite keep the next pages, too.
+    let one = [(1, &before[..])];
+    let two = [(1, &before[..]), (2, &whole[4096..8192])];
+    let path = dir.file("db.sqlite");
+    for records in [&one[..], &two] {
+        for delete in [false, true] {
+            std::fs::write(&path, &whole).unwrap();
+            std::fs::write(suffixed(&path, "-journal"), journal(4096, pages, records)).unwrap();
+            if delete {
+                let platform = SystemPlatform::new(&devices).unwrap();
+                Database::delete_database_file(&path, &platform).unwrap();
+                assert!(!path.exists());
             } else {
-                // Nothing was committed: a new, empty database.
-                let db = open(&path, &devices, 4)
-                    .unwrap_or_else(|e| panic!("cut after {cut} pages: opening: {e}"));
-                assert_eq!(notes(&db), Vec::<Record>::new(), "cut after {cut} pages");
+                let db = open(&path, &devices, 1).unwrap();
+                assert_eq!(notes(&db).len(), 3);
                 db.close().unwrap();
             }
         }
     }
-    assert!(unreadable > 0, "no cut left a main file unreadable alone");
 }
 
-/// The bytes of every file in the folder, by name (folders left out).
+/// A kill before a journal holds a whole page, where SQLite does not wait for the device: its
+/// header is there and counts its pages by its size. It puts nothing back, so the file is as good
+/// as without it: a whole database (another tool was taking it out of WAL mode), or the empty page
+/// 1 of a create.
+#[test]
+fn a_journal_with_no_whole_page_changes_nothing() {
+    let dir = TempDir::new("begun");
+    let devices = dir.file("devices");
+    let whole = with_three_notes(&dir, &devices);
+    let empty = empty_page_one(&dir);
+    let path = dir.file("db.sqlite");
+    for (file, held) in [(&whole, 3), (&empty, 0)] {
+        let pages = u32::try_from(file.len() / 4096).unwrap();
+        let mut begun = journal(4096, pages, &[(1, &file[..4096])]);
+        begun[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        for length in [20, 512, 516, 4000] {
+            std::fs::write(&path, file).unwrap();
+            std::fs::write(suffixed(&path, "-journal"), &begun[..length]).unwrap();
+            let db = open(&path, &devices, 1)
+                .unwrap_or_else(|e| panic!("{held} notes, {length} bytes: {e}"));
+            assert_eq!(notes(&db).len(), held, "{length} bytes");
+            db.close().unwrap();
+        }
+    }
+}
+
+/// Another app's file that SQLite cannot read, for one damaged byte or a statement of a newer
+/// SQLite, beside a journal whose page 1 names CairnDB's tables: the journal alone does not make
+/// the file CairnDB's.
+#[test]
+fn a_cairndb_journal_beside_another_apps_unreadable_file_changes_nothing() {
+    let dir = TempDir::new("unreadable");
+    let devices = dir.file("devices");
+    let whole = with_three_notes(&dir, &devices);
+    let all: Vec<(u32, &[u8])> = (1..).zip(whole.chunks(4096)).collect();
+    let pages = u32::try_from(all.len()).unwrap();
+    let path = dir.file("db.sqlite");
+    for damaged in [true, false] {
+        let _ = std::fs::remove_file(&path);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE invoices (id INTEGER PRIMARY KEY, text TEXT);
+             INSERT INTO invoices (text) VALUES ('kept');
+             CREATE VIEW v AS SELECT 'cairn_meta';",
+        )
+        .unwrap();
+        if !damaged {
+            conn.execute_batch(
+                "PRAGMA writable_schema = ON;
+                 UPDATE sqlite_master SET sql = sql || ' NEWER SYNTAX' WHERE name = 'v';",
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let mut file = std::fs::read(&path).unwrap();
+        if damaged {
+            // The kind of page 1.
+            file[100] = 0x77;
+        }
+        // Whatever the counters say.
+        for (records, before) in [(&all[..], pages), (&all[..1], 1)] {
+            for counter in [4, 5, 77] {
+                let first = with_counter(&whole[..4096], 4);
+                let mut records = records.to_vec();
+                records[0].1 = &first;
+                std::fs::write(&path, with_counter(&file, counter)).unwrap();
+                std::fs::write(suffixed(&path, "-journal"), journal(4096, before, &records))
+                    .unwrap();
+                let files = contents(&dir.0);
+                assert!(open(&path, &devices, 1).is_err());
+                let platform = SystemPlatform::new(&devices).unwrap();
+                assert!(Database::delete_database_file(&path, &platform).is_err());
+                assert!(contents(&dir.0) == files, "the files changed");
+            }
+        }
+    }
+}
+
+/// Another app killed while it drops its only table: the main file, read alone, holds nothing,
+/// and its journal puts the table back. It is refused before SQLite plays the journal back.
+#[test]
+fn another_apps_dropped_table_that_comes_back_is_refused_and_left_as_it_is() {
+    let dir = TempDir::new("dropped");
+    let path = dir.file("db.sqlite");
+    for vacuum in ["NONE", "INCREMENTAL"] {
+        for long in [false, true] {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(suffixed(&path, "-journal"));
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA page_size = 4096; PRAGMA auto_vacuum = {vacuum};
+                 CREATE TABLE notes (body TEXT);
+                 WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+                 INSERT INTO notes SELECT 'kept ' || i FROM n;"
+            ))
+            .unwrap();
+            let old = std::fs::read(&path).unwrap();
+            conn.execute_batch("DROP TABLE notes").unwrap();
+            drop(conn);
+            let mut file = std::fs::read(&path).unwrap()[..4096].to_vec();
+            file.extend_from_slice(&old[4096..]);
+            assert!(!shows_alone_any_table(&dir, &file));
+            std::fs::write(&path, &file).unwrap();
+            let all: Vec<(u32, &[u8])> = (1..).zip(old.chunks(4096)).collect();
+            let pages = u32::try_from(all.len()).unwrap();
+            let mut journal = journal(4096, pages, &all);
+            if long {
+                // Longer than the core reads.
+                journal.resize(3 << 20, 0);
+            }
+            std::fs::write(suffixed(&path, "-journal"), journal).unwrap();
+            let before = contents(&dir.0);
+            let devices = dir.file("devices");
+            let opened = open(&path, &devices, 1).map(drop);
+            assert_eq!(opened.map_err(|e| e.kind()), Err(ErrorKind::InvalidValue));
+            let platform = SystemPlatform::new(&devices).unwrap();
+            let deleted = Database::delete_database_file(&path, &platform);
+            assert_eq!(deleted.map_err(|e| e.kind()), Err(ErrorKind::InvalidValue));
+            assert!(contents(&dir.0) == before, "{vacuum}: the files changed");
+            // What the refusal kept.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let kept: i64 = conn
+                .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kept, 300);
+        }
+    }
+}
+
+/// Whether the database file `file`, read with no journal, holds a table.
+fn shows_alone_any_table(dir: &TempDir, file: &[u8]) -> bool {
+    let path = dir.file("alone.sqlite");
+    std::fs::write(&path, file).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let tables: i64 = conn
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+        .unwrap();
+    drop(conn);
+    std::fs::remove_file(&path).unwrap();
+    tables > 0
+}
+
 /// The files in `dir` and their bytes, but for lock files: opening or deleting a database file
 /// takes its lock first, which makes an empty `<name>-lock` beside it (ADR 0013).
 fn contents(dir: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -403,11 +655,11 @@ fn another_apps_database_cut_off_part_way_is_refused_and_left_as_it_is() {
         // connections that refuse it do not copy its log into it as they close.
         let size = u32::try_from(page_size).unwrap();
         for (name, bytes) in [
-            ("puts pages back", journal(size, 1)),
-            ("a create's", journal(size, 0)),
-            ("cut short", journal(size, 0)[..20].to_vec()),
+            ("puts pages back", journal(size, 1, &[])),
+            ("a create's", journal(size, 0, &[])),
+            ("cut short", journal(size, 0, &[])[..20].to_vec()),
             ("a sector SQLite reads no header from", {
-                let mut bytes = journal(size, 0);
+                let mut bytes = journal(size, 0, &[]);
                 bytes[20..24].copy_from_slice(&256_u32.to_be_bytes());
                 bytes.truncate(256);
                 bytes
@@ -480,7 +732,7 @@ fn a_create_journal_beside_another_apps_file_changes_nothing() {
     drop(conn);
     let empty = dir.file("app.lock");
     std::fs::write(&empty, b"").unwrap();
-    let create = journal(4096, 0);
+    let create = journal(4096, 0, &[]);
     // The same journal with bytes after its header, as a super-journal's name would put there.
     let mut named = create.clone();
     named[500..504].copy_from_slice(b"name");
