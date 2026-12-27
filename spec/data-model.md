@@ -65,7 +65,7 @@ With any other journal the file is refused, as it is without one. So is a file t
 
 **A main file that reads as empty.** With a rollback journal beside it, it is opened as any empty file. Deleting refuses it, changing nothing but the lock file, unless its page 1 still lists `cairn_meta` from a cut create that was being undone. If the file has bytes, the journal must be one that puts no page back, or that puts back a database of one page that holds nothing. Otherwise the file is refused before SQLite reads it, since what comes back may be another app's tables.
 
-After a power cut the sectors of page 1 may have reached the disk in any order, so a new database whose create was cut off may still be refused. So may one on a device that tells SQLite a file grows only once its new bytes are written (`SQLITE_IOCAP_SAFE_APPEND`), if the journal's page did not reach the disk whole. Nothing is lost in either case: its first open had not finished, and it held no data.
+After a power cut the sectors of page 1 may have reached the disk in any order, so a new database whose create was cut off may still be refused. So may one on a device that tells SQLite a file grows only once its new bytes are written (`SAFE_APPEND`), if the journal's page did not reach the disk whole. Nothing is lost in either case: its first open had not finished, and it held no data.
 
 Judging a file writes nothing to it or beside it (on native platforms the lock file, empty, is made beside it first). A journal that cannot be judged this way (it does not put page 1 back, names a super-journal, holds more than the records of one commit, or is longer than the core reads) counts as any other journal above. Where the platform cannot read the journal, the file is judged on its main file alone.
 
