@@ -17,6 +17,7 @@
 //! - `recovery`: a device that adds itself with the recovery words (7.3).
 //! - `refused_batches`: own batches the relay has no room for, sent again later (7.5).
 //! - `refused_grants`: grants the relay has no room for, sent again later (7.5).
+//! - `relay_losses`: what the relay had and no longer has (7.5).
 //! - `reset_cutoffs`: the cut-offs a reset names, and how it proves them (7.8 step 4).
 //! - `room_wait`: the wait before what the relay had no room for goes again (7.5).
 //! - `snapshot`: snapshots, and joining or starting again from one
@@ -32,6 +33,7 @@ mod receive;
 mod recovery;
 mod refused_batches;
 mod refused_grants;
+mod relay_losses;
 mod removed_work;
 mod report;
 mod reset_cutoffs;
@@ -75,6 +77,7 @@ use receive::{Pending, WaitingBatch};
 use recovery::Recovery;
 use refused_batches::RefusedBatches;
 use refused_grants::RefusedGrants;
+use relay_losses::RelayLosses;
 use report::Reports;
 use send::{Look, OwnBatch};
 use snapshot::Snapshots;
@@ -94,6 +97,10 @@ const CUTOFF_BELOW_SNAPSHOT: &str = "cutoffBelowSnapshot";
 /// "When"): the snapshot would be too large, or this device reported work that was set aside
 /// since.
 const SNAPSHOT_HELD_BACK: &str = "snapshotHeldBack";
+
+/// The status error of a device that holds what the relay had and lost, as after an older backup
+/// was put back (7.5, "A relay that lost data"): batches, or entries that it does not take again.
+const RELAY_LOST_DATA: &str = "relayLostData";
 
 /// What a database needs to be created and synced for the first time (7.2).
 #[derive(Debug)]
@@ -376,6 +383,7 @@ pub struct DatabaseSync {
     passed_on: BTreeSet<Hash>,
     /// How often in a row the relay answered `unknownParent`, though the entries it lacks went.
     parents_asked: u32,
+    losses: RelayLosses,
     /// The cut-offs whose batch was found held under another hash, already reported (6.6).
     splits_noticed: BTreeSet<(DeviceId, u64)>,
     create: Option<Body>,
@@ -786,6 +794,7 @@ impl DatabaseSync {
             cutoffs_given: BTreeMap::new(),
             passed_on: BTreeSet::new(),
             parents_asked: 0,
+            losses: RelayLosses::default(),
             splits_noticed: BTreeSet::new(),
             create: None,
             admission: Admission::default(),
@@ -905,6 +914,9 @@ impl DatabaseSync {
         self.grants_due = true;
         self.error = None;
         self.batches_go_again();
+        if !self.is_joining() {
+            self.not_added = None;
+        }
         self.lifecycle_logged_in();
     }
 
@@ -944,7 +956,8 @@ impl DatabaseSync {
     }
 
     /// While joining, the relay (`code`, at login) or the list it serves shows this device is
-    /// not added yet (9.1 step 3, 9.2 step 6): the database asks again after `joinRetry.first`,
+    /// not added yet (9.1 step 3, 9.2 step 6), or the relay lost the entry that added it (7.5):
+    /// the database asks again after `joinRetry.first`,
     /// doubling up to `joinRetry.max`, and its status shows `code` meanwhile. It waits as long
     /// as it takes: the app may remove the database when its partner never adds it.
     pub(crate) fn not_added_yet(&mut self, code: ErrorCode, now: u64) {
@@ -1069,6 +1082,7 @@ impl DatabaseSync {
         self.refused_batches_tick(now);
         self.unreadable_tick(now);
         self.compare_tick(now);
+        self.relay_losses_tick(now);
     }
 
     /// Whether batches this exchange needs wait after a refusal: the exchange is not over.
@@ -1225,6 +1239,7 @@ impl DatabaseSync {
         self.holds_nothing_back.clear();
         self.ask_for_room();
         self.snapshot_sync_now();
+        self.losses.sync_now();
         self.ask_for_heads();
     }
 
@@ -1251,6 +1266,7 @@ impl DatabaseSync {
             self.change_heads(&heads);
             self.look_for_own_batches(&heads);
         }
+        self.note_lost_batches(&heads);
         self.relay = Some(heads);
         self.end_comparing_at_head();
         self.batches_due |= act && !self.to_prove().is_empty();
@@ -1388,6 +1404,10 @@ impl DatabaseSync {
         }
         if result == 0 && !self.passed_on.contains(hash) {
             self.parents_asked = 0;
+        }
+        if result == 0 {
+            // The relay sends its new heads to the other devices only.
+            self.relay_has_entries(&[*hash]);
         }
         if result == 0 || matches!(handling, Some(Handling::Report | Handling::Drop)) {
             self.own_entry_answered(hash, result, out);
@@ -1851,6 +1871,7 @@ impl DatabaseSync {
             self.waiting_wakes_at(),
             snapshot,
             self.compare_wakes_at().filter(|_| open),
+            self.losses.wakes_at().filter(|_| open),
         ]
         .into_iter()
         .flatten()
@@ -1878,8 +1899,19 @@ impl DatabaseSync {
             {
                 State::Waiting
             }
+            // The relay refused own batches for now, or can take none, or lets a removed device in.
+            Session::Open
+                if !self.unacked.is_empty()
+                    || self.relay_lost_own_batches()
+                    || self.lost_entries_wait() =>
+            {
+                State::Waiting
+            }
             Session::Open if self.pending_change().is_some() => State::Waiting,
             Session::Open => State::UpToDate,
+            Session::Closed if connection == State::Syncing && self.not_added.is_some() => {
+                State::Waiting
+            }
             Session::Closed => connection,
         };
         let state_of = self.list.state();
@@ -1908,10 +1940,18 @@ impl DatabaseSync {
                 }
             })
             .collect();
+        let lost_entries = self.lost_entries_wait();
+        // It comes from the entries that the relay lost.
+        let error = self
+            .error
+            .filter(|error| !(lost_entries && error.code == Some(ErrorCode::UnknownEpoch)));
         let own_error = if self.starts_above_a_cutoff() {
             Some(CUTOFF_BELOW_SNAPSHOT)
+        } else if self.keeps_a_snapshot_back() {
+            Some(SNAPSHOT_HELD_BACK)
         } else {
-            self.keeps_a_snapshot_back().then_some(SNAPSHOT_HELD_BACK)
+            let lost = self.losses.any_batches() || lost_entries;
+            (lost && self.session == Session::Open).then_some(RELAY_LOST_DATA)
         };
         let own_error = own_error.map(|name| StatusError {
             name,
@@ -1925,7 +1965,7 @@ impl DatabaseSync {
             waiting_for: self.waiting_for(),
             last_exchange: self.last_exchange,
             // The person must act on the device's own error; what waits for room goes by itself.
-            error: self.error.or(own_error).or_else(|| self.room_error()),
+            error: error.or(own_error).or_else(|| self.room_error()),
             notices: self.shown_notices(),
             devices,
             pending_entries: self.outbox_entries.len(),

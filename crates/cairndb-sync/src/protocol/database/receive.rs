@@ -103,6 +103,7 @@ impl DatabaseSync {
         for bytes in entries {
             match self.list.receive(bytes) {
                 Ok(receipt) => {
+                    self.relay_has_entries(&receipt.kept);
                     for hash in &receipt.kept {
                         if let Some(entry) = self.list.entry(hash) {
                             out.push(Action::StoreEntry {
@@ -136,6 +137,7 @@ impl DatabaseSync {
             self.snapshot_after_list_change(now, out);
         }
         self.new_keys_checked(entries, more, out);
+        self.send_lost_entries(now, out);
         // One that adds itself signs that entry next.
         if !more && self.target.is_some() && !self.lifecycle.is_identity_session() {
             self.joining_entries_fetched(now);

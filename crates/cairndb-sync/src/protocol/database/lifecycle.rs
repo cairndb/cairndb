@@ -184,6 +184,11 @@ impl DatabaseSync {
         self.list.state().is_current(&self.fingerprint)
     }
 
+    /// Whether this device's own list says that it is one of the database, whatever the relay says.
+    pub(crate) fn was_added(&self) -> bool {
+        self.is_current_device() && !self.has_left()
+    }
+
     /// Whether new keys are already asked for because another copy uses the ones this device has.
     pub(super) fn needs_equivocation_keys(&self) -> bool {
         self.lifecycle.needs_keys_for(NewKeysReason::Equivocation)

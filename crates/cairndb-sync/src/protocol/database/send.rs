@@ -689,7 +689,10 @@ impl DatabaseSync {
                     {
                         self.blocked.insert(device_id, u64::MAX);
                         self.holds_nothing_back.insert(device_id);
-                        self.set_error(code.name(), Some(code), None);
+                        // Told apart in the status when the relay's heads show the loss too.
+                        if !self.losses.has_batches_of(&device_id) {
+                            self.set_error(code.name(), Some(code), None);
+                        }
                     }
                 }
                 (ErrorCode::BeyondCutoff, _) if self.beyond_own_cutoff(device_id, number) => {
@@ -702,9 +705,8 @@ impl DatabaseSync {
                 (ErrorCode::UnknownEpoch | ErrorCode::UnknownDevice, _) => {
                     // The relay lacks an entry: those this device holds and the relay's heads
                     // do not cover go first, and the batches again later.
-                    self.send_entries_relay_lacks(out);
-                    self.put_after = later;
-                    self.set_error(code.name(), Some(code), Some(later));
+                    self.put_after = later.max(self.entries_go_again(now, out));
+                    self.set_error(code.name(), Some(code), Some(self.put_after));
                     break;
                 }
                 (_, value) if code.handling() == Handling::Retry => {
@@ -1344,9 +1346,34 @@ impl DatabaseSync {
     /// ancestor of one goes into the outbox, parents first, unless it is there already (7.5,
     /// "Order").
     pub(super) fn send_entries_relay_lacks(&mut self, out: &mut Vec<Action>) {
-        let Some(relay) = &self.relay else {
+        let mut lacking = self.entries_relay_lacks();
+        lacking.sort_by_key(|entry| (entry.body().number, entry.hash()));
+        if lacking.is_empty() {
+            // The relay's heads may be older than what it holds: they are asked for again.
             self.heads_due = true;
             return;
+        }
+        let entries: Vec<Vec<u8>> = lacking.iter().map(|entry| entry.encode()).collect();
+        let hashes: Vec<Hash> = lacking.iter().map(|entry| entry.hash()).collect();
+        self.passed_on.extend(hashes);
+        self.outbox_entries.extend(entries);
+        // One that waits already may be built on one of these.
+        let number = |bytes: &Vec<u8>| Entry::decode(bytes).map_or(0, |e| e.body().number);
+        let outbox = self.outbox_entries.make_contiguous();
+        outbox.sort_by_cached_key(number);
+        self.keep_outbox(out);
+    }
+
+    /// Whether the relay lacks an entry held here that is not on its way.
+    pub(super) fn relay_lacks_entries(&self) -> bool {
+        !self.entries_relay_lacks().is_empty()
+    }
+
+    /// The entries held that are neither one of the relay's last heads nor an ancestor of one, and
+    /// that are not in the outbox. None while the relay's heads are not known.
+    fn entries_relay_lacks(&self) -> Vec<&Entry> {
+        let Some(relay) = &self.relay else {
+            return Vec::new();
         };
         let mut covered: BTreeSet<Hash> = BTreeSet::new();
         let mut stack: Vec<Hash> = relay.entry_heads.clone();
@@ -1363,29 +1390,11 @@ impl DatabaseSync {
             .filter_map(|bytes| Entry::decode(bytes).ok())
             .map(|entry| entry.hash())
             .collect();
-        let mut lacking: Vec<&Entry> = self
-            .list
-            .entries()
-            .filter(|entry| {
-                let hash = entry.hash();
-                !covered.contains(&hash) && !queued.contains(&hash)
-            })
-            .collect();
-        lacking.sort_by_key(|entry| (entry.body().number, entry.hash()));
-        if lacking.is_empty() {
-            // The relay's heads may be older than what it holds: they are asked for again.
-            self.heads_due = true;
-            return;
-        }
-        let entries: Vec<Vec<u8>> = lacking.iter().map(|entry| entry.encode()).collect();
-        self.passed_on
-            .extend(lacking.iter().map(|entry| entry.hash()));
-        self.outbox_entries.extend(entries);
-        // One that waits already may be built on one of these.
-        let number = |bytes: &Vec<u8>| Entry::decode(bytes).map_or(0, |e| e.body().number);
-        let outbox = self.outbox_entries.make_contiguous();
-        outbox.sort_by_cached_key(number);
-        self.keep_outbox(out);
+        let entries = self.list.entries().filter(|entry| {
+            let hash = entry.hash();
+            !covered.contains(&hash) && !queued.contains(&hash)
+        });
+        entries.collect()
     }
 
     /// Whether this device's list holds a cut-off for `device_id` below `number`.
