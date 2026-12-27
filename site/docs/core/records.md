@@ -71,6 +71,7 @@ The collection's `history` setting decides how far back reads go: by default, 90
 ## Limits
 
 - The `history` setting hides old entries from reads, but does not free space yet: the database keeps every change, because merging with another device may still need it. The alpha has no way to remove old changes.
+- **Each write of a long text stores the whole text again.** So save it when the person pauses, not every few seconds: in a test, 4 writes for each journal entry instead of 30 made the file six times smaller.
 
 ## Learn more
 
