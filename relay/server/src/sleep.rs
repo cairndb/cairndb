@@ -48,6 +48,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         out.extend(c.heard.to_be_bytes());
         out.extend(c.asked.to_be_bytes());
         out.extend(c.last_push.unwrap_or(0).to_be_bytes());
+        out.extend(c.silence_check.to_be_bytes());
         count(&mut out, c.pending_push.len());
         for id in &c.pending_push {
             out.extend(id);
@@ -179,6 +180,7 @@ fn read(from: &mut Reader<'_>) -> Option<Connection> {
     }
     let (heard, asked) = (from.u64()?, from.u64()?);
     let last_push = Some(from.u64()?).filter(|at| *at > 0);
+    let silence_check = from.u64()?;
     let mut pending_push = BTreeSet::new();
     for _ in 0..from.u64()? {
         pending_push.insert(from.array()?);
@@ -194,6 +196,7 @@ fn read(from: &mut Reader<'_>) -> Option<Connection> {
         asked,
         last_push,
         pending_push,
+        silence_check,
         scheduled: u64::MAX,
     })
 }
