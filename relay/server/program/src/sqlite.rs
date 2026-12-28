@@ -10,7 +10,15 @@
 //!   mailboxes are each their own transaction.
 //! - **Durability.** Write-ahead log with `synchronous = FULL`: once a request's transaction
 //!   is committed, its writes survive a crash or a power loss, so a device never learns that a
-//!   batch was stored that the relay then loses.
+//!   batch was stored that the relay then loses. Only a transaction of sessions
+//!   ([`RelayStore::begin_sessions`]: a login, or a dropped connection's tokens) does not wait
+//!   for the disk. It survives a crash of the program; a power cut can take the newest of them,
+//!   those after the last write that waited, since the log is read back in order up to its first
+//!   gap, and each later write that waits flushes the whole log. A lost login is made again. A
+//!   lost end of tokens is made good at the next start ([`Relay::start`]). A session never opens
+//!   more than the device list and the database allow, and what changes those always waits.
+//!
+//!   [`Relay::start`]: cairndb_relay::Relay::start
 //! - **Format.** The file says it is a relay store (`application_id`) and gives its format
 //!   (`user_version`): another file, or a format this program does not know, is refused.
 //! - **Blobs** are in the same file, in parts as they arrive, so that a blob's checks and its
@@ -20,6 +28,8 @@
 
 mod accounts;
 mod objects;
+#[cfg(test)]
+mod power_cut;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,6 +45,11 @@ use sha2::{Digest, Sha256};
 /// The relay's store in a SQLite file.
 pub(crate) struct SqliteStore {
     db: Connection,
+    /// Whether commits do not wait for the disk now: in a transaction of sessions.
+    relaxed: bool,
+    /// How many commits did not wait.
+    #[cfg(test)]
+    unflushed: u64,
 }
 
 /// What SQLite's `application_id` holds in a relay store: "CDBR".
@@ -245,7 +260,22 @@ impl SqliteStore {
         db.pragma_update(None, "synchronous", "FULL")?;
         // The write-ahead log is cut back to 64 MiB after each checkpoint.
         db.pragma_update(None, "journal_size_limit", 64_i64 << 20)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            relaxed: false,
+            #[cfg(test)]
+            unflushed: 0,
+        })
+    }
+
+    /// Makes commits wait for the disk, or not. SQLite changes this only between transactions.
+    fn relax(&mut self, relaxed: bool) -> rusqlite::Result<()> {
+        if self.relaxed != relaxed {
+            let level = if relaxed { "NORMAL" } else { "FULL" };
+            self.db.pragma_update(None, "synchronous", level)?;
+            self.relaxed = relaxed;
+        }
+        Ok(())
     }
 
     /// Creates the tables in an empty file, or checks that the file is a relay store of a
@@ -320,16 +350,33 @@ impl RelayStore for SqliteStore {
     type Error = rusqlite::Error;
 
     fn begin(&mut self) -> rusqlite::Result<()> {
+        self.relax(false)?;
         self.db.execute_batch("BEGIN IMMEDIATE")
     }
 
+    fn begin_sessions(&mut self) -> rusqlite::Result<()> {
+        self.relax(true)?;
+        let begun = self.db.execute_batch("BEGIN IMMEDIATE");
+        if begun.is_err() {
+            self.relax(false)?;
+        }
+        begun
+    }
+
     fn commit(&mut self) -> rusqlite::Result<()> {
-        self.db.execute_batch("COMMIT")
+        self.db.execute_batch("COMMIT")?;
+        #[cfg(test)]
+        {
+            self.unflushed += u64::from(self.relaxed);
+        }
+        self.relax(false)
     }
 
     fn rollback(&mut self) {
         // A failed rollback leaves no transaction open: SQLite rolls back by itself then.
         let _ = self.db.execute_batch("ROLLBACK");
+        // If this fails, `begin` tries again before the next transaction.
+        let _ = self.relax(false);
     }
 
     fn database(&self, sync_id: &SyncId) -> rusqlite::Result<Option<DatabaseRecord>> {
@@ -1047,6 +1094,13 @@ impl RelayStore for SqliteStore {
                 session.identity,
                 session.expires
             ])?;
+        Ok(())
+    }
+
+    fn end_sessions_by(&mut self, time: u64) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached("UPDATE sessions SET expires = ?1 WHERE expires > ?1")?
+            .execute([time])?;
         Ok(())
     }
 

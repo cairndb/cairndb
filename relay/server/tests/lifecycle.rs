@@ -93,6 +93,25 @@ fn the_devices_of_a_large_relay_come_back_spread_out() {
     }
 }
 
+/// A relay whose process or host failed wrote no end of its connections' tokens: they end 10
+/// minutes after its next start, as after any close (`spec/sync.md` section 7.1 step 4).
+#[test]
+fn tokens_end_ten_minutes_after_a_start_that_follows_a_failure() {
+    let mut world = World::new();
+    let token = world.token(A);
+    let started = world.now + 60_000;
+    let mut relay = Relay::new(Settings::new(ORIGIN), world.relay.store().clone());
+    relay.start(started);
+    // A second start gives no token more time.
+    relay.start(started + 5 * 60_000);
+    let mut length = |now| relay.blob_length(&token, None, &SYNC_ID, &[0; 32], now);
+    assert_eq!(length(started + 9 * 60_000), Ok(None));
+    assert_eq!(
+        length(started + 10 * 60_000),
+        Err(ErrorCode::Unauthenticated)
+    );
+}
+
 /// A connection that sends nothing for 90 seconds is closed, unless the server says that its
 /// client is still there, as while it reads a long message.
 #[test]

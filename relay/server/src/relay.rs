@@ -270,9 +270,32 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     /// A connection closed by the device or the network. Its tokens stay valid for 10 minutes,
     /// so that a blob transfer can finish (7.1 step 4).
     pub fn close(&mut self, connection: ConnectionId, now: u64) {
+        let logged_in = self
+            .connections
+            .get(&connection)
+            .is_some_and(|open| !open.tokens.is_empty());
+        // Without waiting for the disk: if a power cut takes the write, [`Relay::start`] ends the
+        // tokens as it does those of the connections that were open then.
+        let together = logged_in && self.store.begin_sessions().is_ok();
+        self.drop_connection(connection, now);
+        if together && self.store.commit().is_err() {
+            self.store.rollback();
+        }
+    }
+
+    /// Forgets `connection`, whose tokens stay valid for 10 minutes.
+    fn drop_connection(&mut self, connection: ConnectionId, now: u64) {
         if let Some(gone) = self.connections.remove(&connection) {
             self.end_tokens(&gone.tokens, now + TOKEN_AFTER_CLOSE);
         }
+    }
+
+    /// The relay starts on a store used before, at `now`: no connection is open, so every token
+    /// ends within 10 minutes (7.1 step 4), also those whose connections closed with a crash or a
+    /// power cut before that was written.
+    pub fn start(&mut self, now: u64) {
+        // A failed write leaves each token's own expiry, at most a day.
+        let _ = self.store.end_sessions_by(now + TOKEN_AFTER_CLOSE);
     }
 
     /// `connection` is there though no message comes from it, as while it reads or sends a long
@@ -475,7 +498,13 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         now: u64,
         random: &(impl RandomSource + ?Sized),
     ) -> Answer {
-        if let Err(error) = self.store.begin() {
+        // A login writes only its session, which the device can make again.
+        let begun = if matches!(body, Body::Login { .. }) {
+            self.store.begin_sessions()
+        } else {
+            self.store.begin()
+        };
+        if let Err(error) = begun {
             return Answer::reply(Err(internal(error)));
         }
         let named = named_databases(&body);
@@ -698,8 +727,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     /// Says `goodbye` `unavailable` to every open connection and closes them with 1001, as the
     /// server stops (4.2). The least wait before connecting again is `retry_after` milliseconds
     /// for the first and a little longer for each next one, up to 25 seconds longer, so that they
-    /// do not all log in at one moment. Their tokens end 10 minutes from `now`, as after any close, so that a
-    /// device's blob transfers can go on once the relay is back.
+    /// do not all log in at one moment. Their tokens end 10 minutes from `now`, as after any
+    /// close, so that a device's blob transfers can go on once the relay is back.
     pub fn stop(&mut self, now: u64, retry_after: u64) -> Vec<Output> {
         let open: Vec<ConnectionId> = self.connections.keys().copied().collect();
         let count = open.len() as u64;
@@ -709,7 +738,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         // it fails, each token keeps its own expiry, at most a day.
         let together = self.store.begin().is_ok();
         for (place, connection) in (0..).zip(open) {
-            self.close(connection, now);
+            self.drop_connection(connection, now);
             let body = Body::Goodbye {
                 code: ErrorCode::Unavailable.code(),
                 retry_after: retry_after.saturating_add(spread * place / count),

@@ -260,6 +260,32 @@ fn a_device_can_be_removed_whatever_the_limit_and_the_reserve_has_an_end() {
     }
 }
 
+/// A session that comes back with its old expiry, as when a power cut takes the write that
+/// ended it, opens nothing to a removed device or for a deleted account: what a token may do is
+/// checked against the device list and the database, not only the session.
+#[test]
+fn an_old_session_opens_nothing_after_a_removal_or_an_accounts_deletion() {
+    for deleted in [false, true] {
+        let mut world = World::admitted(Settings::new(ORIGIN), Some(ALICE));
+        let token = world.token(B);
+        let hash = Sha256::digest(token).into();
+        let old = world.relay.store().session(&hash).unwrap().unwrap();
+        let expected = if deleted {
+            world.relay.delete_account(ALICE, world.now).unwrap();
+            ErrorCode::UnknownDatabase
+        } else {
+            world.remove_b(0);
+            ErrorCode::DeviceRemoved
+        };
+        let mut store = world.relay.store().clone();
+        assert_ne!(store.session(&hash).unwrap().as_ref(), Some(&old));
+        store.put_session(&hash, old).unwrap();
+        let mut relay = Relay::new(Settings::new(ORIGIN), store);
+        let length = relay.blob_length(&token, None, &SYNC_ID, &[0; 32], world.now);
+        assert_eq!(length, Err(expected));
+    }
+}
+
 #[test]
 fn a_deleted_account_is_gone_for_its_devices_and_no_one_else() {
     let mut world = World::admitted(Settings::new(ORIGIN), Some(ALICE));

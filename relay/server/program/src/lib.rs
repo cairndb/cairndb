@@ -92,7 +92,8 @@ pub async fn run_with<A: Access + Send + 'static>(config: Config, access: A) -> 
         check_no_objects(&store, &config)?;
     }
     let replies = Arc::new(ReplyMemory::new(config.reply_bytes));
-    let relay = Relay::with_access(config.settings.clone(), store, policy);
+    let mut relay = Relay::with_access(config.settings.clone(), store, policy);
+    relay.start(actor::now());
     let commands = actor::start(relay, replies);
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
