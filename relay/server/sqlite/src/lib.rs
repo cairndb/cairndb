@@ -1101,6 +1101,13 @@ impl RelayStore for SqliteStore {
         Ok(())
     }
 
+    fn sessions_after(&self, time: u64) -> rusqlite::Result<Vec<Hash>> {
+        self.db
+            .prepare_cached("SELECT token_hash FROM sessions WHERE expires > ?1")?
+            .query_map([time], |row| row.get(0))?
+            .collect()
+    }
+
     fn delete_sessions_until(&mut self, time: u64) -> rusqlite::Result<()> {
         self.db
             .prepare_cached("DELETE FROM sessions WHERE expires <= ?1")?

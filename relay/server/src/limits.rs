@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use cairndb_sync::device_list::Fingerprint;
 
-use crate::settings::{DAY, MINUTE};
+use crate::settings::{DAY, MINUTE, Settings};
 
 /// The relay's counters.
 #[derive(Debug, Default)]
@@ -95,6 +95,30 @@ impl Limits {
             let rate = u64::from(per_second.max(1));
             Err((ONE - bucket.tokens).div_ceil(rate))
         }
+    }
+
+    /// When what counts now may be forgotten every `quiet` milliseconds without letting anyone past
+    /// a limit; `None` when nothing counts that much. An address may have used the part of its
+    /// limit a minute that falls on `quiet`, and a device's bucket may lack what comes back in it.
+    pub(crate) fn awake_until(&self, settings: &Settings, quiet: u64, now: u64) -> Option<u64> {
+        let windows = [
+            (&self.logins, settings.logins_per_minute),
+            (&self.mailbox, settings.mailbox_requests_per_minute),
+        ];
+        let addresses = windows.into_iter().flat_map(|(windows, per_minute)| {
+            let harmless = u64::from(per_minute) * quiet / MINUTE;
+            windows.values().filter_map(move |times| {
+                let recent = times.iter().filter(|at| *at + MINUTE > now).count() as u64;
+                (recent > harmless).then(|| times.back().map(|last| last + MINUTE))?
+            })
+        });
+        let full = u64::from(settings.batch_burst) * ONE;
+        let rate = u64::from(settings.batches_per_second.max(1));
+        let buckets = self.batches.values().filter_map(|bucket| {
+            let lacking = (full - bucket.tokens).saturating_sub(rate * quiet);
+            (lacking > 0).then(|| bucket.at + lacking.div_ceil(rate))
+        });
+        addresses.chain(buckets).max().filter(|until| *until > now)
     }
 
     /// Forgets addresses with nothing in the last minute, and buckets full again (a fresh
