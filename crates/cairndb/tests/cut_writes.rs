@@ -469,7 +469,8 @@ fn a_cairndb_journal_beside_another_apps_unreadable_file_changes_nothing() {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
             "CREATE TABLE invoices (id INTEGER PRIMARY KEY, text TEXT);
-             INSERT INTO invoices (text) VALUES ('kept');
+             WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+             INSERT INTO invoices (text) SELECT printf('kept %01000d', i) FROM n;
              CREATE VIEW v AS SELECT 'cairn_meta';",
         )
         .unwrap();
@@ -482,6 +483,8 @@ fn a_cairndb_journal_beside_another_apps_unreadable_file_changes_nothing() {
         }
         drop(conn);
         let mut file = std::fs::read(&path).unwrap();
+        // It has every page that the journal's list of tables names.
+        assert!(file.len() > whole.len());
         if damaged {
             // The kind of page 1.
             file[100] = 0x77;
@@ -502,6 +505,42 @@ fn a_cairndb_journal_beside_another_apps_unreadable_file_changes_nothing() {
                 assert!(contents(&dir.0) == files, "the files changed");
             }
         }
+    }
+}
+
+/// A CairnDB database that SQLite cannot read, beside a journal of another CairnDB database, or
+/// of another moment of the same one: both list `cairn_meta`, but they are not of one commit. It
+/// is refused, and the journal is not played back into it.
+#[test]
+fn a_journal_of_another_commit_beside_a_damaged_database_changes_nothing() {
+    let dir = TempDir::new("commit");
+    let devices = dir.file("devices");
+    let whole = with_three_notes(&dir, &devices);
+    let pages = u32::try_from(whole.len() / 4096).unwrap();
+    // Cut short: the list of tables goes on in pages that are not there.
+    let damaged = with_counter(&whole[..4 * 4096], 77);
+    let path = dir.file("db.sqlite");
+    for (name, counter, journal_pages) in [
+        ("two commits older", 75, pages),
+        ("a commit later", 78, pages),
+        (
+            "the last commit's, of a file of another size",
+            76,
+            pages - 1,
+        ),
+    ] {
+        let first = with_counter(&whole[..4096], counter);
+        let journal = journal(4096, journal_pages, &[(1, &first)]);
+        std::fs::write(&path, &damaged).unwrap();
+        std::fs::write(suffixed(&path, "-journal"), journal).unwrap();
+        assert!(!shows_alone(&path, "cairn_meta"), "{name}: it reads");
+        let before = contents(&dir.0);
+        assert!(open(&path, &devices, 1).is_err(), "{name}: opening");
+        assert!(contents(&dir.0) == before, "{name}: opening changed it");
+        let platform = SystemPlatform::new(&devices).unwrap();
+        let deleted = Database::delete_database_file(&path, &platform);
+        assert!(deleted.is_err(), "{name}: deleting");
+        assert!(contents(&dir.0) == before, "{name}: deleting changed it");
     }
 }
 
