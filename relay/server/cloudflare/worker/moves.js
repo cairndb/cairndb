@@ -43,14 +43,17 @@ async function moveAll(object) {
 
 async function deleteAll(object) {
   let after = "";
+  const failed = new Set();
   for (;;) {
     const name = object.run((relay) => relay.object_to_delete(after), "move");
-    if (name === undefined) return;
+    // After the last name the first comes again.
+    if (name === undefined || failed.has(name)) return;
     after = name;
     try {
       await object.env.CONTENT.delete(name);
     } catch (error) {
       console.warn("cairndb-relay: deleting a file from R2:", error);
+      failed.add(name);
       continue;
     }
     object.run((relay) => relay.object_deleted(name), "object");

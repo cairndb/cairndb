@@ -182,6 +182,9 @@ pub struct RelayObject {
     allowed_origins: Vec<String>,
     /// Makes the labels of addresses ([`RelayObject::label`]).
     label_key: [u8; 32],
+    db: Connection,
+    /// Whether the operator accepted the clock and no deletion pass has used that yet.
+    accepts_clock: bool,
     max_connections: usize,
     connections_per_address: usize,
     transfers_per_address: usize,
@@ -218,13 +221,16 @@ impl RelayObject {
             .fill_random(&mut fresh)
             .map_err(|()| JsError::new("no random numbers"))?;
         let label_key = kept::label_key(&db, fresh).map_err(failed)?;
-        operator.settings.accept_clock =
-            kept::accept_clock(&db, operator.settings.accept_clock).map_err(failed)?;
+        let accepts_clock =
+            kept::accepts_clock(&db, operator.settings.accept_clock).map_err(failed)?;
+        operator.settings.accept_clock = accepts_clock;
         Ok(Self {
             relay: Relay::with_access(operator.settings, store, operator.admission),
             account_keys: operator.account_keys,
             allowed_origins: operator.allowed_origins,
             label_key,
+            db,
+            accepts_clock,
             max_connections: operator.max_connections,
             connections_per_address: operator.connections_per_address,
             transfers_per_address: operator.transfers_per_address,
@@ -326,7 +332,11 @@ impl RelayObject {
 
     /// Moves time on.
     pub fn tick(&mut self, now: f64) -> Array {
-        outputs(self.relay.tick(now as u64))
+        let out = self.relay.tick(now as u64);
+        if self.accepts_clock && !self.relay.settings().accept_clock {
+            self.accepts_clock = kept::clock_accepted(&self.db).is_err();
+        }
+        outputs(out)
     }
 
     /// When [`RelayObject::tick`] next has something to do.

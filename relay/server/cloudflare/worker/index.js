@@ -17,7 +17,7 @@ import {
   TooMany,
   withCors,
 } from "./http.js";
-import { Transfers, Unread } from "./memory.js";
+import { RefusedUploads, Transfers, Unread } from "./memory.js";
 import { moveAttachments } from "./moves.js";
 import {
   code,
@@ -59,6 +59,7 @@ export class Relay extends DurableObject {
   #timerEnds = Number.POSITIVE_INFINITY;
   /** The memory that clients hold: blob transfers, and what WebSockets have not read. */
   transfers;
+  refusedUploads = new RefusedUploads();
   #unread = new Unread();
 
   constructor(ctx, env) {
@@ -85,9 +86,10 @@ export class Relay extends DurableObject {
     this.transfers = new Transfers(this.relay.transfers_per_address());
     for (const socket of this.ctx.getWebSockets()) {
       const kept = socket.deserializeAttachment();
-      // Closed before the sleep, and not told of since.
-      if (!kept || socket.readyState !== WebSocket.OPEN) continue;
+      if (!kept) continue;
       this.#nextId = Math.max(this.#nextId, kept.id + 1);
+      // Closed before the sleep, and not told of since.
+      if (socket.readyState !== WebSocket.OPEN) continue;
       if (kept.state && this.relay.restore(kept.id, kept.state)) {
         this.#open.set(kept.id, { socket, label: kept.label });
       } else {
@@ -240,12 +242,15 @@ export class Relay extends DurableObject {
       isAccount && this.relay.has_account_key(request.headers.get("authorization") ?? "");
     const label = this.#label(request);
     if (label === undefined) return refused(refusal(code("malformed")));
-    if (!isKnown) {
-      const wait = this.#rates.count(label, Date.now());
-      if (wait > 0) return refusalOf(new TooMany(wait));
-    }
     const origin = request.headers.get("origin");
     const let_in = origin === null ? 1 : this.relay.origin(origin);
+    if (!isKnown) {
+      const wait = this.#rates.count(label, Date.now());
+      if (wait > 0) {
+        const answer = refusalOf(new TooMany(wait));
+        return let_in === 2 ? withCors(answer, origin) : answer;
+      }
+    }
     if (origin !== null && request.method === "OPTIONS") {
       return let_in === 2 ? preflight(origin) : empty(403);
     }

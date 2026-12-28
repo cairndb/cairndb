@@ -1,7 +1,7 @@
 /**
  * Snapshots and attachments (spec/sync.md section 4.1): up in parts, down by ranges.
  */
-import { empty, readShort, refused, TooMany, within } from "./http.js";
+import { drain, empty, refused, TooMany, within } from "./http.js";
 import { moveAttachments } from "./moves.js";
 import {
   BlobKey,
@@ -74,22 +74,17 @@ async function put(object, request, url, label, key) {
   } catch (error) {
     failure = error;
   }
-  let giveBack;
-  try {
-    giveBack = object.transfers.take(label, key.token());
-  } catch (full) {
-    // Read on only with a place among the transfers.
+  if (failure !== undefined || already) {
+    const sent = Math.max(length, Number(request.headers.get("content-length") ?? 0));
+    // Its bytes are dropped as they come. Anyone can ask for this, so it takes no place among the
+    // transfers; without a place of its own the answer goes out at once.
+    const giveBack = sent <= PART ? object.refusedUploads.take(label) : undefined;
+    if (giveBack) await drain(request.body, PART, DISCARD_TIME).finally(giveBack);
     if (failure !== undefined) throw failure;
-    if (already) return empty(200);
-    throw full;
+    return empty(200);
   }
+  const giveBack = object.transfers.take(label, key.token());
   try {
-    if (failure !== undefined || already) {
-      const sent = Math.max(length, Number(request.headers.get("content-length") ?? 0));
-      if (sent <= PART) await readShort(request.body, PART, DISCARD_TIME);
-      if (failure !== undefined) throw failure;
-      return empty(200);
-    }
     const snapshot = url.searchParams.get("snapshot") === "1";
     const upload = new Upload(object, key, snapshot, start, length, size);
     const isWhole = await upload.run(request.body);
@@ -157,12 +152,23 @@ class Upload {
         if (step.value.byteLength > left) throw code("malformed");
         this.#take(step.value);
       }
+      if (this.#offset + this.#filled === this.#end) await this.#checkEnd(reader);
       if (this.#filled > 0) this.#store();
     } finally {
       this.#release();
       reader.cancel().catch(() => {});
     }
     return this.#stored === this.#size;
+  }
+
+  /** Refuses a body that goes on past its end. One whose end is late is whole all the same. */
+  async #checkEnd(reader) {
+    const wait = Math.min(this.#started + GRACE + this.#bought, this.#hold) - Date.now();
+    const step = await within(
+      wait,
+      reader.read().catch(() => undefined),
+    );
+    if (step?.value?.byteLength > 0) throw code("malformed");
   }
 
   #take(bytes) {
@@ -263,20 +269,21 @@ async function get(object, request, label, key) {
       return new Response(null, { status, headers });
     }
     const { readable, writable } = new FixedLengthStream(length);
-    const sent = isInR2 ? body.pipeTo(writable) : write(writable, body);
+    // Ended from the side that writes: the answer holds the other one.
+    const tooSlow = new AbortController();
     const time = Math.max(LEAST_READ_TIME, length / LEAST_RATE);
+    const timer = setTimeout(() => tooSlow.abort(new Error("too slow")), time);
+    const sent = isInR2
+      ? body.pipeTo(writable, { signal: tooSlow.signal })
+      : write(writable, body, tooSlow.signal);
+    // What it holds is given back once the writing has ended, not before.
     object.ctx.waitUntil(
-      within(
-        time,
-        sent.then(() => true),
-      )
-        .then(
-          (inTime) => {
-            if (!inTime) readable.cancel("too slow").catch(() => {});
-          },
-          () => {},
-        )
-        .finally(done),
+      sent
+        .catch(() => {})
+        .finally(() => {
+          clearTimeout(timer);
+          done();
+        }),
     );
     return new Response(readable, { status, headers });
   } catch (error) {
@@ -285,8 +292,9 @@ async function get(object, request, label, key) {
   }
 }
 
-async function write(writable, bytes) {
+async function write(writable, bytes, signal) {
   const writer = writable.getWriter();
+  signal.addEventListener("abort", () => writer.abort(signal.reason).catch(() => {}));
   for (let at = 0; at < bytes.byteLength; at += STEP) {
     await writer.write(bytes.subarray(at, at + STEP));
   }

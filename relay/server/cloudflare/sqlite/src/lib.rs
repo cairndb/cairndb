@@ -118,7 +118,7 @@ fn blob(bytes: &[u8]) -> JsValue {
 }
 const EXACT: i64 = 1 << 53;
 fn whole(value: i64) -> JsValue {
-    if value.unsigned_abs() > EXACT.unsigned_abs() {
+    if value.unsigned_abs() >= EXACT.unsigned_abs() {
         return JsValue::from_str(&value.to_string());
     }
     #[allow(clippy::cast_precision_loss)]
@@ -227,7 +227,7 @@ impl FromSql for i64 {
     fn from_js(value: &JsValue) -> Option<Self> {
         let number = value.as_f64()?;
         #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-        (number.fract() == 0.0 && number.abs() <= EXACT as f64).then_some(number as i64)
+        (number.fract() == 0.0 && number.abs() < EXACT as f64).then_some(number as i64)
     }
 }
 impl FromSql for u64 {

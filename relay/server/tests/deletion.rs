@@ -743,6 +743,8 @@ fn marked_content_goes_a_budget_at_a_time() {
     world.relay.tick(world.now);
     let held = addresses.iter().filter(|a| world.holds(a)).count();
     assert_eq!(held, 3, "one pass deletes two");
+    // A host that waits until there is work comes back at once.
+    assert_eq!(world.relay.wakes_at(), Some(world.now));
     for _ in 0..2 {
         world.relay.tick(world.now);
     }

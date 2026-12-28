@@ -92,6 +92,22 @@ export async function readShort(body, most, ms) {
   return bytes;
 }
 
+/** Reads a body and drops it, for as long as `readShort` would read it. */
+export async function drain(body, most, ms) {
+  const reader = body?.getReader();
+  if (!reader) return;
+  let length = 0;
+  const all = (async () => {
+    while (length <= most) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      length += value.byteLength;
+    }
+  })().catch(() => {});
+  await within(ms, all);
+  reader.cancel().catch(() => {});
+}
+
 /**
  * How many requests each address made. It is kept in memory only: an address used up is full again
  * after 10 seconds, which is how long the object is quiet before it sleeps and forgets.

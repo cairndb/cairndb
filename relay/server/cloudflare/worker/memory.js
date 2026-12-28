@@ -67,34 +67,75 @@ export class Transfers {
   }
 }
 
-/** Replies up to this size are not counted, so never refused: 32 connections of an address. */
-const UNCOUNTED = 8 << 10;
+/** The uploads that were refused and are still read, so that the client gets the answer. */
+const REFUSED_UPLOADS = 32;
+const REFUSED_PER_ADDRESS = 4;
+
+export class RefusedUploads {
+  #byLabel = new Map();
+  #count = 0;
+
+  /** A place for one: what gives it back, or nothing when there is none. */
+  take(label) {
+    const ofLabel = this.#byLabel.get(label) ?? 0;
+    if (this.#count >= REFUSED_UPLOADS || ofLabel >= REFUSED_PER_ADDRESS) return undefined;
+    this.#count += 1;
+    this.#byLabel.set(label, ofLabel + 1);
+    return () => {
+      this.#count -= 1;
+      const left = this.#byLabel.get(label) - 1;
+      if (left === 0) this.#byLabel.delete(label);
+      else this.#byLabel.set(label, left);
+    };
+  }
+}
+
+/** A message up to this size is small: never refused, but a socket with too many is closed. */
+const SMALL = 8 << 10;
+/** What a message takes beside its bytes, about. */
+const EACH = 256;
+/** After this much in small messages the relay asks whether they were read. */
+const ASK_AFTER = 32 << 10;
 /**
- * What may be unread in all, by one address, and of small messages by a socket. An address may have
- * two of the largest replies: a device asks for the next as soon as it has one, before its `pong`.
+ * What may be unread in all and by one address: of large replies, and of small messages. An address
+ * may have two of the largest replies: a device asks for the next as soon as it has one, before its
+ * `pong`.
  */
-const UNREAD_BYTES = 40 << 20;
-const UNREAD_PER_ADDRESS = 13 << 20;
-const UNREAD_SMALL = 1 << 20;
+const MOST = {
+  large: { all: 40 << 20, address: 13 << 20 },
+  small: { all: 16 << 20, address: 4 << 20 },
+};
+/** Small messages of one socket. */
+const SMALL_OF_SOCKET = 1 << 20;
 /** How long a socket may take to read what it was sent. */
 const READ_TIME = 5 * 60_000;
 
 /**
  * What each WebSocket was sent and has not read. The platform does not say how much waits in its
- * buffers, so the relay asks the device: after enough bytes it sends a `ping`, whose `pong` comes
- * back only once everything before it was read (spec/sync.md section 4.2).
+ * buffers, so the relay asks the device: after a large message, or many small ones, it sends a
+ * `ping`, whose `pong` comes back only once everything before it was read (spec/sync.md section
+ * 4.2). The ping's id is random, so that a client cannot answer one that it did not read.
  */
 export class Unread {
-  /** For each connection: its label, the bytes since the last ping, and each ping unanswered. */
+  /**
+   * For each connection: its label, the small bytes since its last ping, and its pings without an
+   * answer, each with what it asks about. Only that counts for the address and in all.
+   */
   #open = new Map();
-  #all = 0;
+  #all = { large: 0, small: 0 };
   #byLabel = new Map();
-  #nextPing = 1;
 
-  #add(label, bytes) {
-    this.#all += bytes;
-    this.#byLabel.set(label, (this.#byLabel.get(label) ?? 0) + bytes);
-    if (this.#byLabel.get(label) === 0) this.#byLabel.delete(label);
+  #add(label, kind, bytes) {
+    const ofLabel = this.#byLabel.get(label) ?? { large: 0, small: 0 };
+    ofLabel[kind] += bytes;
+    this.#all[kind] += bytes;
+    if (ofLabel.large === 0 && ofLabel.small === 0) this.#byLabel.delete(label);
+    else this.#byLabel.set(label, ofLabel);
+  }
+
+  #fits(label, kind, bytes) {
+    const ofLabel = this.#byLabel.get(label)?.[kind] ?? 0;
+    return ofLabel + bytes <= MOST[kind].address && this.#all[kind] + bytes <= MOST[kind].all;
   }
 
   /**
@@ -102,58 +143,66 @@ export class Unread {
    * after it if one is due. Nothing when the socket must be closed.
    */
   send(id, label, message, now) {
-    let open = this.#open.get(id);
-    const isLarge = message.byteLength > UNCOUNTED;
-    if (!isLarge && (open?.small ?? 0) + message.byteLength > UNREAD_SMALL) return undefined;
-    if (isLarge) {
-      const ofLabel = (this.#byLabel.get(label) ?? 0) + message.byteLength;
-      if (ofLabel > UNREAD_PER_ADDRESS || this.#all + message.byteLength > UNREAD_BYTES) {
-        const refusal = refuse_reply(message, WAIT);
-        // Only a reply can be asked for again.
-        return refusal && [refusal];
-      }
+    const bytes = message.byteLength + EACH;
+    if (message.byteLength > SMALL) {
+      if (this.#fits(label, "large", bytes)) return this.#ask(id, label, message, bytes, now);
+      // Only a reply can be asked for again.
+      const refusal = refuse_reply(message, WAIT);
+      return refusal && this.send(id, label, refusal, now);
     }
-    if (!open) {
-      open = { label, small: 0, since: 0, pings: [] };
-      this.#open.set(id, open);
-    }
-    if (isLarge) this.#add(label, message.byteLength);
-    else open.small += message.byteLength;
-    open.since += message.byteLength;
-    // Many small ones count too, though they are not refused.
-    if (!isLarge && open.since < UNREAD_SMALL / 4) return [message];
-    const pinged = this.#nextPing;
-    this.#nextPing = (this.#nextPing % 0x7fff_ffff) + 1;
-    open.pings.push({
-      id: pinged,
-      large: isLarge ? message.byteLength : 0,
-      small: open.small,
-      until: now + READ_TIME,
-    });
-    open.since = 0;
-    return [message, ping(pinged)];
+    const open = this.#opened(id, label);
+    open.since += bytes;
+    if (open.since < ASK_AFTER) return [message];
+    const unread = open.pings.reduce((sum, { small }) => sum + small, open.since);
+    if (unread > SMALL_OF_SOCKET || !this.#fits(label, "small", open.since)) return undefined;
+    return this.#ask(id, label, message, 0, now);
   }
 
-  /** The connection `id` answered the ping `pinged`: it read everything before it. */
-  read(id, pinged, now) {
-    const open = this.#open.get(id);
-    const at = open?.pings.findIndex((sent) => sent.id === pinged) ?? -1;
-    if (at < 0) return;
-    const done = open.pings.splice(0, at + 1);
-    for (const { large } of done) this.#add(open.label, -large);
-    const { small } = done[done.length - 1];
-    open.small -= small;
-    // It reads: the rest has its time from now.
-    for (const sent of open.pings) {
-      sent.small -= small;
-      sent.until = now + READ_TIME;
+  #opened(id, label) {
+    let open = this.#open.get(id);
+    if (!open) {
+      open = { label, since: 0, pings: [] };
+      this.#open.set(id, open);
     }
+    return open;
+  }
+
+  /** `message` with a ping after it, which asks about `large` bytes and the small ones before. */
+  #ask(id, label, message, large, now) {
+    const open = this.#opened(id, label);
+    const small = open.since;
+    open.since = 0;
+    this.#add(label, "large", large);
+    this.#add(label, "small", small);
+    let asked = 0;
+    while (asked === 0 || open.pings.some((sent) => sent.id === asked)) {
+      [asked] = crypto.getRandomValues(new Uint32Array(1));
+    }
+    open.pings.push({ id: asked, large, small, until: now + READ_TIME });
+    return [message, ping(asked)];
+  }
+
+  #giveBack(label, pings) {
+    for (const { large, small } of pings) {
+      this.#add(label, "large", -large);
+      this.#add(label, "small", -small);
+    }
+  }
+
+  /** The connection `id` answered the ping `asked`: it read everything before it. */
+  read(id, asked, now) {
+    const open = this.#open.get(id);
+    const at = open?.pings.findIndex((sent) => sent.id === asked) ?? -1;
+    if (at < 0) return;
+    this.#giveBack(open.label, open.pings.splice(0, at + 1));
+    // It reads: the rest has its time from now.
+    for (const sent of open.pings) sent.until = now + READ_TIME;
   }
 
   /** The connection `id` is gone. */
   forget(id) {
     const open = this.#open.get(id);
-    for (const { large } of open?.pings ?? []) this.#add(open.label, -large);
+    if (open) this.#giveBack(open.label, open.pings);
     this.#open.delete(id);
   }
 

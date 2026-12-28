@@ -226,12 +226,17 @@ fn many_requests_sent_at_once_are_all_answered_in_order() {
             .unwrap();
     }
     socket.flush().unwrap();
-    for id in 1..=200 {
+    let mut id = 1;
+    while id <= 200 {
         let Message::Binary(bytes) = socket.read().unwrap() else {
             panic!("a reply");
         };
         let reply = WireMessage::decode(&bytes).unwrap();
-        assert_eq!((reply.request_id, reply.body), (id, Wire::Pong));
+        // A relay may ask whether what it sent was read.
+        if reply.body != Wire::Ping {
+            assert_eq!((reply.request_id, reply.body), (id, Wire::Pong));
+            id += 1;
+        }
     }
 }
 
