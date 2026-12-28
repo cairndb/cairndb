@@ -129,11 +129,11 @@ pub enum ChangeWait {
     /// give it the records. It does not end by itself: another device has to be online. Asking
     /// again with `anyway` goes on, and may lose the records for good.
     Loading,
-    /// This device's own writes, on their way to the relay. A removal or a reset that takes this
-    /// device's earlier keys out waits for those sealed under them, until none was taken for 2
-    /// minutes connected, also with `anyway`. Asking again to leave with `anyway`
-    /// ends the wait once the number that waits has not gone down for 2 minutes connected; the
-    /// others never see those left.
+    /// This device's own writes, on their way to the relay, also those that it lost and gets again.
+    /// A removal or a reset that takes this device's earlier keys out waits for those sealed under
+    /// them, until none was taken for 2 minutes connected, also with `anyway`. Asking again to
+    /// leave with `anyway` ends the wait once the number that waits has not gone down for 2 minutes
+    /// connected; the others never see those left.
     OwnWrites,
     /// The files this device put that the relay does not hold yet
     /// ([`Event::Uploads`](super::Event::Uploads)): a leave waits for them, since nobody could

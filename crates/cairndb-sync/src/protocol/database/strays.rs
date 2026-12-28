@@ -257,7 +257,7 @@ impl DatabaseSync {
     }
 
     /// The highest number of `device_id` that the relay said it has.
-    fn relay_head(&self, device_id: &DeviceId) -> Option<u64> {
+    pub(super) fn relay_head(&self, device_id: &DeviceId) -> Option<u64> {
         let relay = self.relay.as_ref()?;
         Some(relay.batch_heads.get(device_id).copied().unwrap_or(0))
     }

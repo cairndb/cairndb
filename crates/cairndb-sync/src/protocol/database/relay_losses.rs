@@ -110,6 +110,16 @@ impl DatabaseSync {
         self.own_ids.iter().any(|id| self.is_lost_own_id(id))
     }
 
+    /// How many batches of this device's present keys the relay lacks.
+    pub(super) fn own_batches_lost(&self) -> u64 {
+        let ids = self.own_ids.iter().filter(|id| self.is_lost_own_id(id));
+        let lost = ids.map(|id| {
+            let there = self.relay_head(id).unwrap_or(0);
+            self.last_stored(id).saturating_sub(there)
+        });
+        lost.fold(0, u64::saturating_add)
+    }
+
     /// The relay stored or gave the entries `hashes` since its last heads.
     pub(super) fn relay_has_entries(&mut self, hashes: &[Hash]) {
         if let Some(relay) = &mut self.relay {
