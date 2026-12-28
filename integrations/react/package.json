@@ -1,6 +1,6 @@
 {
   "name": "@cairndb/react",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "React hooks for CairnDB: live queries that re-render only when their result changes.",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/cairndb/cairndb#readme",
@@ -45,7 +45,7 @@
     "prepack": "node ../../scripts/prepack.ts && tsc -p tsconfig.build.json"
   },
   "peerDependencies": {
-    "cairndb": "0.1.0-alpha.1",
+    "cairndb": "0.1.0-alpha.2",
     "react": "^19.0.0"
   },
   "devDependencies": {

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "relay/server", "relay/server/sqlite", "relay/server/program", "relay/server/cloudflare", "relay/server/cloudflare/sqlite"]
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -12,13 +12,13 @@ publish = false
 
 # Dependencies are pinned to exact versions (`=x.y.z`), as CONTRIBUTING.md section 5 asks.
 [workspace.dependencies]
-cairndb-core = { path = "crates/cairndb-core", version = "=0.1.0-alpha.1" }
-cairndb = { path = "crates/cairndb", version = "=0.1.0-alpha.1" }
-cairndb-crypto = { path = "crates/cairndb-crypto", version = "=0.1.0-alpha.1" }
-cairndb-sync = { path = "crates/cairndb-sync", version = "=0.1.0-alpha.1" }
-cairndb-relay = { path = "relay/server", version = "=0.1.0-alpha.1" }
-cairndb-durable-sqlite = { path = "relay/server/cloudflare/sqlite", version = "=0.1.0-alpha.1" }
-cairndb-relay-sqlite = { path = "relay/server/sqlite", version = "=0.1.0-alpha.1" }
+cairndb-core = { path = "crates/cairndb-core", version = "=0.1.0-alpha.2" }
+cairndb = { path = "crates/cairndb", version = "=0.1.0-alpha.2" }
+cairndb-crypto = { path = "crates/cairndb-crypto", version = "=0.1.0-alpha.2" }
+cairndb-sync = { path = "crates/cairndb-sync", version = "=0.1.0-alpha.2" }
+cairndb-relay = { path = "relay/server", version = "=0.1.0-alpha.2" }
+cairndb-durable-sqlite = { path = "relay/server/cloudflare/sqlite", version = "=0.1.0-alpha.2" }
+cairndb-relay-sqlite = { path = "relay/server/sqlite", version = "=0.1.0-alpha.2" }
 # SQLite with its C source compiled in, the same pinned version on every platform. On
 # wasm32-unknown-unknown it builds through sqlite-wasm-rs, which must stay on 0.6.x with
 # rusqlite 0.43; upgrade the two together.

@@ -9,4 +9,4 @@ The relay: a server that introduces devices to each other, holds encrypted chang
 | [`server/sqlite/`](server/sqlite/) | The relay's store in SQLite, which both servers use (crate `cairndb-relay-sqlite`) |
 | [`server/cloudflare/`](server/cloudflare/) | The relay as a Cloudflare Worker, without a server to look after (crate `cairndb-relay-cloudflare`) |
 
-Build the program or its image from this repository: neither is published yet. The [operator guide](../site/docs/relay.md) shows how to run it. The [Cloudflare guide](../site/docs/relay/cloudflare.md) sets the relay up there with one command, once its package is on npm.
+Build the program or its image from this repository: neither is published yet. The [operator guide](../site/docs/relay.md) shows how to run it. The [Cloudflare guide](../site/docs/relay/cloudflare.md) sets the relay up there with one command, from the npm package `@cairndb/relay-cloudflare` (from 0.1.0-alpha.2).
