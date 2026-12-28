@@ -371,8 +371,8 @@ export class Relay extends DurableObject {
     try {
       socket.close(closeCode === 1005 || closeCode === 1006 ? 1000 : closeCode);
     } catch {}
-    // 1006 is never sent: the connection broke.
-    await this.#gone(socket, closeCode === 1006);
+    // Whatever the code says: a client can send 1006 too, which stands for a broken connection.
+    await this.#gone(socket, false);
   }
 
   async webSocketError(socket) {
