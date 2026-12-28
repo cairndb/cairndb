@@ -146,31 +146,49 @@ fn a_device_joins_a_list_with_a_removed_device() {
     assert_same_records(&world, &[a, b, d]);
 }
 
+/// A seed whose run puts the relay back to a backup, though not every one that may does.
+const PUTS_THE_RELAY_BACK: u64 = 800_082;
+
 /// Whatever the order, every device still current ends with the same records and nothing
 /// waiting.
 ///
-/// The number of runs comes from `CAIRNDB_DEVICE_CASES`, 5 by default, and the first seed from
-/// `CAIRNDB_DEVICE_SEED`.
+/// The number of runs comes from `CAIRNDB_DEVICE_CASES`, and the first seed from
+/// `CAIRNDB_DEVICE_SEED`. Without either, five runs, one of which puts the relay back.
 #[test]
 fn devices_that_come_and_go_end_with_the_same_records() {
-    let number = |name: &str, default| {
-        std::env::var(name)
-            .ok()
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(default)
+    let number = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    let asked = (
+        number("CAIRNDB_DEVICE_SEED"),
+        number("CAIRNDB_DEVICE_CASES"),
+    );
+    let seeds: Vec<u64> = match asked {
+        (None, None) => vec![0, 1, PUTS_THE_RELAY_BACK, 3, 4],
+        (first, cases) => {
+            let first = first.unwrap_or(0);
+            (first..first + cases.unwrap_or(5)).collect()
+        }
     };
-    let first = number("CAIRNDB_DEVICE_SEED", 0);
-    for seed in first..first + number("CAIRNDB_DEVICE_CASES", 5) {
+    let mut restores = 0;
+    for seed in seeds {
         // Shown when a run fails.
         println!("seed {seed}");
         let mut met = Met::default();
         random_devices(seed, &mut met);
         println!(
             "met: {} starts, {} with unsent writes; {} new keys with unsent writes; {} \
-             transactions beside a snapshot",
-            met.starts, met.starts_with_unsent, met.keys_with_unsent, met.beside_a_snapshot
+             transactions beside a snapshot; {} times the relay was put back",
+            met.starts,
+            met.starts_with_unsent,
+            met.keys_with_unsent,
+            met.beside_a_snapshot,
+            met.restores
         );
+        restores += met.restores;
     }
+    assert!(
+        asked != (None, None) || restores > 0,
+        "the relay was never put back: choose another seed for PUTS_THE_RELAY_BACK"
+    );
 }
 
 /// Every device's log, as a snapshot, loads into an empty database, which then shows the same.
@@ -376,6 +394,8 @@ struct Met {
     keys_with_unsent: usize,
     /// Transactions above the frontier of a snapshot that did not see all it covers.
     beside_a_snapshot: usize,
+    /// How often the relay was put back to a backup.
+    restores: usize,
 }
 
 impl Met {
@@ -597,22 +617,27 @@ fn go_back_to_a_backup(
 }
 
 /// The relay's operator puts back a backup of its store, from before some devices wrote. Those
-/// devices bring their writes back while they stay online. Only when nothing else is on its way:
-/// what a device that is gone since wrote cannot come back.
-fn put_the_relay_back(world: &mut World, relay: &mut RelayList, random: &mut Random) {
+/// devices are online and bring their writes back while they stay so. Another may be offline: the
+/// relay lost nothing of it. No change of an online device is on its way: a removal that the relay
+/// took after the backup may be kept out for good by the next change of the list, and what a device
+/// that is gone since wrote cannot come back, so the devices would rightly not end the same.
+fn put_the_relay_back(
+    world: &mut World,
+    relay: &mut RelayList,
+    random: &mut Random,
+    met: &mut Met,
+) {
     let current: Vec<usize> = (0..world.devices.len())
-        .filter(|&at| relay.is_current(world, at))
+        .filter(|&at| relay.is_current(world, at) && !world.devices[at].offline)
         .collect();
     let is_settled = |&at: &usize| {
         let status = world.devices[at].status().unwrap();
-        !world.devices[at].offline
-            && status.state == State::UpToDate
-            && status.pending_up == 0
-            && status.change.is_none()
+        status.state == State::UpToDate && status.pending_up == 0 && status.change.is_none()
     };
-    if !current.iter().all(is_settled) {
+    if current.is_empty() || !current.iter().all(is_settled) {
         return;
     }
+    met.restores += 1;
     let backup = world.relay.store().inner.clone();
     for _ in 0..=random.below(5) {
         world.write(pick(random, &current), 1 + random.below(3) as usize);
@@ -787,7 +812,7 @@ fn random_devices(seed: u64, met: &mut Met) {
             && world.crash.is_none()
             && random.below(8) == 0
         {
-            put_the_relay_back(&mut world, &mut relay, random);
+            put_the_relay_back(&mut world, &mut relay, random, met);
             met.look(&mut world);
             relay.look(&world);
             current = relay.current(&world, &joined);
