@@ -95,6 +95,32 @@ An account that [your server deletes](accounts.md#delete-an-account) is gone for
 
 If the clock is more than a day past the last time the relay deleted, it deletes nothing and prints a warning every hour, so that a clock set wrong deletes nothing early. This also happens after the relay was stopped for more than a day. Check the host's clock. If it is right, set `CAIRNDB_RELAY_ACCEPT_CLOCK=1` and start the relay with it once, then remove the setting in the same way.
 
+## How many devices one relay holds
+
+One relay held 5,000 connected devices in our tests, with every change delivered. More was not tried. We measured on Linux, with this result:
+
+| | 1,000 devices | 5,000 devices |
+|---|---|---|
+| The relay's memory, with quiet devices | 146 MiB | 716 MiB |
+| A login, with 64 at a time | 24 ms | 31 ms |
+| A change reaches the other devices | 4 ms | 4 ms |
+| The same, while 4 in 5 devices disconnect at once | 3 ms | 4 ms |
+| The same, while one device downloads 4 MiB of changes again and again | 15 ms | 19 ms |
+| The same, while eight devices do so | 127 ms | 198 ms |
+| All devices are back after a restart | 7 s | 15 s |
+
+Times are medians, except the last row, which is the time until the last device was back. Each number is the middle of two runs.
+
+Read them as a rough guide, not as a promise:
+
+- **The computer:** a laptop with an Intel Core Ultra 7 258V (8 cores) and 32 GB of memory, with Ubuntu 24.04 under WSL2 on Windows 11.
+- **One machine for all:** the relay and all the devices shared it, and other programs were open. There was no real network, so add your network's delay.
+- **The disk:** WSL2 uses a virtual disk, whose speed varies. The relay waits for the disk each time it stores a change, so yours matters.
+
+The restart takes that long on purpose: the relay tells the devices to come back spread out. A full relay refuses new devices, and they try again after up to a minute, so it can take that long until they use a place that became free. Busy devices need far more memory than quiet ones: see [Connections and memory](options.md#connections-and-memory) before you raise the limit.
+
+To measure your own computer, run `scripts/relay-load.sh 5000` in the repository.
+
 ## Use another proxy
 
 Any proxy works that does three things:
