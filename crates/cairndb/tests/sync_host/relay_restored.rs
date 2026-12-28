@@ -4,11 +4,14 @@
 
 use super::copied_files::made;
 use super::crash::{Crash, watch_commits};
-use super::own_batch_cutoff::told_left_out;
+use super::damaged_content::database_key;
+use super::own_batch_cutoff::{signed_by_the_thief, told_left_out};
 use super::random_copies::counted;
+use super::recovery::sync_id;
 use super::snapshot_waits::{assert_up_to_date, current_header, delete_covered_and};
 use super::start_over::start_over;
 use super::*;
+use cairndb_sync::keys::EpochKeys;
 
 /// A creates the database and pairs `more` devices.
 fn some_devices(more: usize) -> World {
@@ -408,6 +411,84 @@ fn end_at_each_commit(is_unanswered: bool) {
         let told = told_left_out(&world, 0, old);
         assert_eq!(told > 0, is_unanswered, "{what}: {status:?}");
         if world.crash.is_some() {
+            println!("{commits} commits");
+            return;
+        }
+    }
+    panic!("it takes fewer commits");
+}
+
+/// A relay that works with the removed C stores A's batch and gives it to B, but tells A that it
+/// refused it. Then it says that it lost earlier ones, and shows a batch of C's in the place of
+/// one. The refused batch does not move, as it would count twice on B, and the app is told. What A
+/// had not sealed reaches B. The app may have ended before, or end at commit `commits` of this.
+/// Gives whether it did.
+fn meet_a_batch_of_the_removed(is_restarted: bool, commits: Option<u32>) -> bool {
+    let what = format!("restarted: {is_restarted}, ended at commit {commits:?}");
+    let mut world = some_devices(2);
+    let mut keys = EpochKeys::new(sync_id(&world, 2));
+    keys.insert(1, database_key(&mut world, 2, 0));
+    // Every record is there, so that each write from here on is counted.
+    world.write(0, KEYS.len());
+    world.settle();
+    let (id, old) = (world.devices[0].db().device_id(), fingerprint(&world, 0));
+    let (kept, _) = *at_the_relay(&world, 0)[&id].last().unwrap();
+    let place = (id, kept + 1);
+    let theirs = signed_by_the_thief(&world, 2, &keys, id, kept + 1);
+    drop_the_third(&mut world, 0, false);
+    world.settle();
+    for _ in 0..3 {
+        world.write(0, 1);
+        world.settle();
+    }
+    world.lie_about_batches_of = Some(0);
+    world.write(0, 1);
+    world.pass(20);
+    assert_eq!(counted(&world, 1), made(&world), "{what}: B has it");
+    assert!(world.devices[0].status().unwrap().pending_up > 0, "{what}");
+    world.lose_network(0);
+    world.lie_about_batches_of = None;
+    world.write(0, 1);
+    if is_restarted {
+        world.restart(0);
+    }
+    world.changed.borrow_mut().lost_from = Some((id, kept + 2));
+    world.changed.borrow_mut().batches.insert(place, theirs);
+    world.crash = commits.map(|commits| Crash {
+        at: 0,
+        commits,
+        offline: false,
+    });
+    world.regain_network(0);
+    world.pass(900);
+    let status = world.devices[0].status().unwrap();
+    let is_told = |notice: &Notice| matches!(notice, Notice::BatchConflict { device_id, .. } if *device_id == id);
+    let has_ended = commits.is_some() && world.crash.is_none();
+    // The file does not keep this notice.
+    assert!(
+        has_ended || status.notices.iter().any(is_told),
+        "{what}: {status:?}"
+    );
+    let counts = [0, 1].map(|at| counted(&world, at));
+    assert_eq!(counts, [made(&world); 2], "{what}: {status:?}");
+    assert_same_records(&world, &[0, 1]);
+    assert_eq!(status.pending_up, 0, "{what}: {status:?}");
+    assert!(told_left_out(&world, 0, old) > 0, "{what}: {status:?}");
+    has_ended
+}
+
+#[test]
+fn a_relay_that_works_with_a_removed_device_makes_no_write_count_twice() {
+    for is_restarted in [false, true] {
+        meet_a_batch_of_the_removed(is_restarted, None);
+    }
+}
+
+#[test]
+fn an_app_that_ends_after_it_met_a_removed_devices_batch_counts_all_once() {
+    watch_commits();
+    for commits in 1..150 {
+        if !meet_a_batch_of_the_removed(false, Some(commits)) {
             println!("{commits} commits");
             return;
         }

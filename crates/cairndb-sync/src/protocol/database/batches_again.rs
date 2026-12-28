@@ -313,7 +313,8 @@ impl DatabaseSync {
     /// another copy with the same keys (`Equivocation`), or by another holder of the epoch's key
     /// (`BatchConflict`). The lost ones cannot go there any more. They do not move to new keys
     /// either, as other devices may hold them and would count them twice. Later batches that the
-    /// relay never took do, with what is written from now on.
+    /// relay never took do, with what is written from now on; after `BatchConflict`, only those
+    /// never sent ([`DatabaseSync::move_or_leave_out`]).
     fn lost_slot_taken(
         &mut self,
         number: u64,
@@ -338,14 +339,20 @@ impl DatabaseSync {
         } else {
             Notice::BatchConflict { device_id, number }
         });
-        self.needs_newer_keys(reason);
-        // Before the chain goes back, as after a `conflict` for a new batch. An app that ends in
-        // between goes on in [`DatabaseSync::settle_unreachable`], once it has new keys.
-        out.append(&mut self.queued);
         let waiting = self.own_from(device_id, 0);
-        self.move_or_leave_out(device_id, waiting, reason, out);
         if is_a_copy {
+            // Before the chain goes back, as after a `conflict` for a new batch. An app that ends
+            // in between goes on in [`DatabaseSync::settle_unreachable`], once it has new keys.
+            self.needs_newer_keys(reason);
+            out.append(&mut self.queued);
+            self.move_or_leave_out(device_id, waiting, reason, out);
             self.compare_from(device_id, self.last_stored(&device_id).saturating_add(1));
+        } else {
+            // What stays is settled before that. An app that ends in between meets the relay's
+            // batch again; one that has new keys already would move what the relay refused.
+            self.move_or_leave_out(device_id, waiting, reason, out);
+            self.needs_newer_keys(reason);
+            out.append(&mut self.queued);
         }
     }
 
