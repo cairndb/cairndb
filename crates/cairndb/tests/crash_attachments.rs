@@ -132,9 +132,9 @@ fn attachment_crash_child() {
 /// How long the parent waits for the child to open: far more than it needs.
 const CHILD_LINE_WAIT: Duration = Duration::from_secs(60);
 
-/// Starts the child, kills it `delay` after it opened, and returns the put its last line
-/// reports committed, if it is one.
-fn run_child(dir: &Path, seed: u64, delay: Duration) -> Option<String> {
+/// Starts the child, kills it `delay` after it opened, or without one once it committed a put, and
+/// returns the put its last line reports committed, if it is one.
+fn run_child(dir: &Path, seed: u64, delay: Option<Duration>) -> Option<String> {
     let mut child = Command::new(std::env::current_exe().expect("the test binary"))
         .args([
             "--exact",
@@ -170,10 +170,13 @@ fn run_child(dir: &Path, seed: u64, delay: Duration) -> Option<String> {
         let Ok(line) = received.recv_timeout(left) else {
             break;
         };
-        let opened = line.ends_with("opened");
+        let reached = match delay {
+            Some(_) => line.ends_with("opened"),
+            None => line.contains("committed "),
+        };
         lines_seen.push(line);
-        if opened {
-            std::thread::sleep(delay);
+        if reached {
+            std::thread::sleep(delay.unwrap_or_default());
             break;
         }
     }
@@ -268,10 +271,15 @@ fn a_database_killed_while_it_prepares_and_puts_attachments_opens_whole() {
     for _ in 0..kills {
         let seed = random.next();
         let delay = Duration::from_millis(random.below(400));
-        let last = run_child(&dir, seed, delay);
+        let last = run_child(&dir, seed, Some(delay));
         commits += usize::from(last.is_some());
         check(&dir, last.as_deref());
     }
-    assert!(commits > 0, "no kill came after a put");
+    if commits == 0 {
+        // On a slow machine every kill may land before the first put: one more waits for it.
+        let last = run_child(&dir, random.next(), None);
+        assert!(last.is_some(), "the last child never put an attachment");
+        check(&dir, last.as_deref());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
