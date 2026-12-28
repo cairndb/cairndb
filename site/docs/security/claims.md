@@ -61,6 +61,7 @@ Device keys are made per database, so the relay cannot link two databases by a d
 - **Withhold or delay** data: a device cannot know about batches it was never told of. It notices only when it compares state with another device of the database.
 - **Show different devices different histories**: noticed only when the devices compare state.
 - **Refuse service**, delete data or lose it. Each device keeps its own full copy of the records, so the relay losing data does not lose the person's records while a device holds them.
+- **Claim that it lost changes.** Each device then seals its own changes again under the current key and sends them, less and less often if the relay goes on. New changes wait until the relay has them.
 - **Hand out the wrong public keys** when a device is added by a typed code instead of a scanned one, if the person does not compare the short code both devices show. If the new device skips the comparison, the relay can also take the other device's place and make the new device join a database the relay made, whose keys it holds: it then reads what the new device writes there.
 - **Hold back a removal or a key change** from other devices, working with a removed device, so that they keep sealing under the old key, which the removed device can read. This is noticed only when devices compare their device lists.
 - **Make devices change keys again and again**, working with a removed device that kept an old key: each round makes a device report `batchConflict`, make new keys and remove its old entry in the list. A relay **alone** can do it too, with bytes that nobody can read. Then a device makes new keys at most 3 times in 24 hours. If the relay goes on, that device's changes wait. If someone had copied the app's files to another machine without the device noticing, that copy is removed with the old entry, and must be [added again](../sync/devices.md#add-a-device).
@@ -104,7 +105,7 @@ A removed device keeps everything it read before the removal and every key of th
 
 ### No forward secrecy
 
-Each key of the database protects every batch sealed under it. Someone who obtains one key, from a device, or from the relay together with a device's own key, can read every batch sealed under it, past and future, until the key is changed (at a removal, a reset, or after a `batchConflict`).
+Each key of the database protects every batch sealed under it. Someone who obtains one key, from a device, or from the relay together with a device's own key, can read every batch sealed under it, past and future, until the key is changed (at a removal, a reset, or after a `batchConflict`). There are two cases in which older changes are sealed again under the current key: in a snapshot, and when a relay [lost changes](../relay/operate.md#what-a-restore-brings-back) and the device that made them sends them again. Someone who gets only the current key can then read those too.
 
 The same holds for [attachments](../attachments.md). Each attachment's own key stays for good in the batch that put it, sealed under the database's key of that time, and a relay may keep an attachment's encrypted content after it was asked to delete it. So whoever later obtains that key of the database, or an unlocked device, can read every attachment ever put under it, removed ones included.
 
@@ -117,6 +118,8 @@ A current device can write anything, including well-formed nonsense. The relay c
 Someone who can write to the device's files can put back an older copy of a page or of the whole database file. This is not detected as such on the device. Putting back an older write-ahead log beside a newer database file can damage the database, not only roll it back. Changing or removing part of the write-ahead log is not reported either: the database goes back, without an error, to the last commit before it; the next sync brings back the newer data from other devices, if there are any.
 
 When encryption is turned on for an existing database, or its key changed, the old file is deleted, but its bytes may stay on the disk, where someone with the disk can read them.
+
+If a whole machine was copied, both copies use the same keys. When the relay is then [put back to an older backup](../relay/operate.md#what-a-restore-brings-back), and the other copy writes first, two things can go wrong. The error `relayLostData` can go away after a restart though changes are still missing on the relay. And changes that had not been sent when the machine was copied, and of which only a part was sent before the restore, can count twice on a device that joins later.
 
 ### Recovery
 
