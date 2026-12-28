@@ -53,11 +53,11 @@ Beside any other journal (a backup put in the place of a cut create, say), openi
 
 - the change counter of the file's page 1 is the same as in the page 1 that the journal puts back, or the next;
 - the journal cuts the file to the number of pages that the page 1 it puts back gives; and
-- the file's page 1 lists the table `cairn_meta`, by its exact row in the list of tables, or was itself cut short: its counter is the next, its last sector is still blank, and it names no table that is not CairnDB's.
+- the file itself lists the table `cairn_meta`, by its exact row in the list of tables: in its page 1. If the list that the journal's page 1 begins has its rows in other pages, the first of those pages must list `cairn_meta` once the journal is played back, and must hold rows of CairnDB's tables in the file as it is. Or the file's page 1 was itself cut short: its counter is the next, its last sector is still blank, and it names no table that is not CairnDB's.
 
 | The page 1 it puts back | The file is |
 |---|---|
-| lists `cairn_meta` | a CairnDB database, whose last commit is undone |
+| lists `cairn_meta`, or begins a list whose first page does, as above | a CairnDB database, whose last commit is undone |
 | is that of a SQLite database of one page that holds nothing, and the main file's page 1 lists `cairn_meta` | a CairnDB database's cut create: an empty file, which deleting removes |
 | is that of a SQLite database of one page that holds nothing, and the main file's page 1 was cut short | an empty file with a journal beside it (below) |
 
@@ -65,7 +65,7 @@ With any other journal the file is refused, as it is without one. So is a file t
 
 **A main file that reads as empty.** With a rollback journal beside it, it is opened as any empty file. Deleting refuses it, changing nothing but the lock file, unless its page 1 still lists `cairn_meta` from a cut create that was being undone. If the file has bytes, the journal must be one that puts no page back, or that puts back a database of one page that holds nothing. Otherwise the file is refused before SQLite reads it, since what comes back may be another app's tables.
 
-After a power cut the sectors of page 1 may have reached the disk in any order, so a new database whose create was cut off may still be refused. So may one on a device that tells SQLite a file grows only once its new bytes are written (`SAFE_APPEND`), if the journal's page did not reach the disk whole. Nothing is lost in either case: its first open had not finished, and it held no data.
+After a power cut the sectors of page 1 may have reached the disk in any order, so a new database whose create was cut off may still be refused. Nothing is lost: its first open had not finished, and it held no data.
 
 Judging a file writes nothing to it or beside it (on native platforms the lock file, empty, is made beside it first). A journal that cannot be judged this way (it does not put page 1 back, names a super-journal, holds more than the records of one commit, or is longer than the core reads) counts as any other journal above. Where the platform cannot read the journal, the file is judged on its main file alone.
 

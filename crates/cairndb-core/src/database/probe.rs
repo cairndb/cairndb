@@ -178,8 +178,9 @@ fn has_journal(path: &Path, platform: &dyn Platform) -> Result<bool> {
 ///   else ([`PageOne::only_changes_the_mode_of`]). Any other journal is not its own.
 /// - One that reads whole as CairnDB's in another mode is SQLite's to recover, as ever.
 /// - One that does not read counts as CairnDB's only if its page 1 shows that both are of one
-///   commit ([`PageOne::is_of_the_commit_of`]). SQLite writes pages in order, so page 1, which
-///   holds the start of the list of tables, is there.
+///   commit ([`PageOne::is_of_the_commit_of`]), and the file itself lists `cairn_meta`. SQLite
+///   writes pages in order, so page 1, which holds the start of the list of tables, is there;
+///   with small pages its rows may all be in other pages ([`PageOne::lists_cairn_meta_in`]).
 fn through_journal(
     path: &Path,
     platform: &dyn Platform,
@@ -190,9 +191,9 @@ fn through_journal(
     let before = match journal {
         Journal::None | Journal::Unread => return Ok(None),
         Journal::PutsBack(before) => Some(before),
-        Journal::NewFile | Journal::NoPages(_) | Journal::Other => None,
+        Journal::NoPages(_) | Journal::Other => None,
     };
-    let start = start_of_file(path, platform)?;
+    let start = start_of_file(path, platform, 65_536)?;
     let page = page_one(&start);
     match probe {
         Probe::Kind(FileKind::CairnDb) if page.get(18) == Some(&WAL_VERSION) => {
@@ -208,7 +209,7 @@ fn through_journal(
             }))
         }
         Probe::Kind(FileKind::CairnDb) => {
-            let empties = matches!(journal, Journal::NewFile)
+            let empties = matches!(journal, Journal::NoPages(Some(0)))
                 || before.is_some_and(PageOne::is_empty_database);
             Ok(Some(if empties && !log {
                 Checked::CutCreate
@@ -223,23 +224,26 @@ fn through_journal(
             if !before.is_of_the_commit_of(page) {
                 return Ok(None);
             }
-            Ok(if names_cairn_meta(page) {
-                if names_cairn_meta(&before.page) {
-                    // The check after opening reads the file whole.
-                    Some(Checked::AsItIs)
+            Ok(if before.is_empty_database() {
+                if names_cairn_meta(page) {
+                    Some(Checked::CutCreate)
                 } else {
-                    before.is_empty_database().then_some(Checked::CutCreate)
+                    before
+                        .next_was_cut_short(page)
+                        .then_some(Checked::EmptyWithJournal)
                 }
             } else {
-                (before.is_empty_database() && before.next_was_cut_short(page))
-                    .then_some(Checked::EmptyWithJournal)
+                let both = names_cairn_meta(page) && names_cairn_meta(&before.page);
+                // The check after opening reads the file whole.
+                (both || before.lists_cairn_meta_in(&start_of_file(path, platform, MAX_READ)?))
+                    .then_some(Checked::AsItIs)
             })
         }
         // SQLite removes the journal beside a file of no bytes. Any other file it puts back as
         // it was, which may be another app's with its tables. A journal that puts nothing
         // back, as a create's may while the file is still empty, changes nothing.
         Probe::Kind(FileKind::Empty) if !page.is_empty() => match (journal, before) {
-            (Journal::NewFile | Journal::NoPages(_), _) => Ok(None),
+            (Journal::NoPages(_), _) => Ok(None),
             (_, Some(before)) if before.is_empty_database() => {
                 // SQLite was putting the empty page 1 back when it was stopped too.
                 let ours = before.is_of_the_commit_of(page) && names_cairn_meta(page);
@@ -251,10 +255,10 @@ fn through_journal(
     }
 }
 
-/// The first 65,536 bytes of the file at `path` (the largest page, and the largest sector), or as
-/// many as are there; none if the platform cannot read it.
-fn start_of_file(path: &Path, platform: &dyn Platform) -> Result<Vec<u8>> {
-    match platform.read_file(path, 65_536) {
+/// The first `limit` bytes of the file at `path`, or as many as are there; none if the platform
+/// cannot read it. Page 1, and the other pages of its sector, are in the first 65,536.
+fn start_of_file(path: &Path, platform: &dyn Platform, limit: usize) -> Result<Vec<u8>> {
+    match platform.read_file(path, limit) {
         Err(e) if e.kind() == ErrorKind::NotSupported => Ok(Vec::new()),
         other => Ok(other?.unwrap_or_default()),
     }
@@ -341,18 +345,16 @@ enum Journal {
     /// None, or one SQLite does not play back: empty, or with its first byte zero (the
     /// journal of a finished transaction, kept in exclusive locking mode).
     None,
-    /// The journal of a transaction that began on an empty file, as SQLite leaves it while it
-    /// commits: playing it back cuts the file to nothing.
-    NewFile,
     /// The journal of a transaction on a file that held pages, page 1 among those it puts back.
     PutsBack(PageOne),
     /// A journal that puts no page back: SQLite at most cuts the file to the number of pages
-    /// given, if there is one. A stop leaves one before the first write to the file, where SQLite
-    /// does not wait for the device (`synchronous` off, or `SAFE_APPEND`); elsewhere it keeps the
-    /// first bytes zero until the journal is on the disk ([`Journal::None`]).
+    /// given, if there is one. That of a transaction that began on an empty file cuts it to
+    /// nothing. A stop also leaves one before the first write to the file, where SQLite does not
+    /// wait for the device (`synchronous` off, or `SAFE_APPEND`); elsewhere it keeps the first
+    /// bytes zero until the journal is on the disk ([`Journal::None`]).
     NoPages(Option<u32>),
     /// Any other that SQLite may play back: one that does not put page 1 back or names a
-    /// super-journal, one SQLite may read otherwise, or one longer than [`MAX_JOURNAL`].
+    /// super-journal, one SQLite may read otherwise, or one longer than [`MAX_READ`].
     Other,
     /// One there, or perhaps there, that the platform cannot read.
     Unread,
@@ -396,6 +398,39 @@ impl PageOne {
         page.len() == self.page.len()
             && word(&self.page, 28) == Some(self.pages)
             && (counter == self.counter() || counter == next)
+    }
+
+    /// Whether the list of tables that this page 1 begins has its first rows in another page, with
+    /// `cairn_meta` among them once the journal is played back, and the file that starts with
+    /// `file` holds rows of CairnDB's tables in that same page now: the commit cut off may have
+    /// moved the row of `cairn_meta` itself to a page not written yet.
+    fn lists_cairn_meta_in(&self, file: &[u8]) -> bool {
+        let size = self.page.len();
+        let (mut page, mut header) = (&self.page[..], 100);
+        // SQLite's trees are at most 20 pages deep.
+        for _ in 0..20 {
+            // A page of page numbers: the first is at the start of its first cell.
+            let cell = match page.get(header..header + 14) {
+                Some(&[0x05, .., high, low]) => usize::from(u16::from_be_bytes([high, low])),
+                _ => return false,
+            };
+            let Some(number) = word(page, cell).filter(|&n| n > 0) else {
+                return false;
+            };
+            let held = usize::try_from(number - 1)
+                .ok()
+                .and_then(|n| n.checked_mul(size))
+                .and_then(|at| file.get(at..at.checked_add(size)?));
+            let Some(held) = held else { return false };
+            let put_back = self.others.iter().find(|(n, _)| *n == number);
+            page = put_back.map_or(held, |(_, page)| page);
+            header = 0;
+            if page[0] == 0x0d {
+                const ROW: &[u8] = b"tablecairn_";
+                return names_cairn_meta(page) && held.windows(ROW.len()).any(|w| w == ROW);
+            }
+        }
+        false
     }
 
     /// Whether playing the journal back into the file that starts with `start` changes nothing but
@@ -444,22 +479,17 @@ fn word(bytes: &[u8], at: usize) -> Option<u32> {
 /// The most bytes a journal's header sector has (SQLite's largest sector size).
 const MAX_SECTOR: u32 = 65_536;
 
-/// The longest journal that is read: a create's put back a few pages, of 65,536 bytes at most.
-const MAX_JOURNAL: usize = 1 << 20;
+/// The longest journal that is read, and the most of a file it lies beside: a create's put back a
+/// few pages, of 65,536 bytes at most.
+const MAX_READ: usize = 1 << 20;
 
-/// Reads the rollback journal beside the database file at `path`. It is [`Journal::NewFile`]
-/// only when SQLite would play it back and that only cuts the file to nothing: the journal's
-/// magic, no page records (`nRec` 0, or `0xffffffff` when SQLite counts them from the size),
-/// 0 pages at the start (byte 16), sector and page sizes SQLite accepts (bytes 20 and 24; a
-/// sector of at least 512 bytes, the least SQLite reads a journal header from), and nothing
-/// after the header (zeros to the end of its sector: no page, no super-journal's name). It is
-/// [`Journal::PutsBack`] when SQLite would put page 1 back from it ([`page_one_put_back`]), and
-/// [`Journal::NoPages`] when it holds no page SQLite would put back: it has no whole header, or
-/// no whole record.
-/// Where SQLite may play back something else, it is [`Journal::Other`].
+/// Reads the rollback journal beside the database file at `path`. A header is one that SQLite
+/// reads: the journal's magic, and sector and page sizes it accepts (bytes 20 and 24; a sector of
+/// at least 512 bytes, the least SQLite reads a journal header from), in a whole sector. What the
+/// journal then puts back, [`played_back`] tells.
 fn journal(path: &Path, platform: &dyn Platform) -> Result<Journal> {
     let file = suffixed(path, "-journal");
-    let bytes = match platform.read_file(&file, MAX_JOURNAL + 1) {
+    let bytes = match platform.read_file(&file, MAX_READ + 1) {
         // A platform that reads no file may still say whether one is there.
         Err(e) if e.kind() == ErrorKind::NotSupported => {
             return Ok(match platform.file_exists(&file) {
@@ -481,7 +511,7 @@ fn journal(path: &Path, platform: &dyn Platform) -> Result<Journal> {
     if bytes.len() < 512 || !bytes.starts_with(&JOURNAL_MAGIC) {
         return Ok(Journal::NoPages(None));
     }
-    if bytes.len() > MAX_JOURNAL {
+    if bytes.len() > MAX_READ {
         return Ok(Journal::Other);
     }
     let (Some(records), Some(pages), Some(sector), Some(page_size)) = (
@@ -505,79 +535,64 @@ fn journal(path: &Path, platform: &dyn Platform) -> Result<Journal> {
     if bytes.len() < sector {
         return Ok(Journal::NoPages(Some(pages)));
     }
-    if pages > 0 {
-        let none = records == 0 || (records == u32::MAX && bytes.len() - sector < page_size + 8);
-        if none && !bytes[sector..].starts_with(&JOURNAL_MAGIC) {
-            return Ok(Journal::NoPages(Some(pages)));
-        }
-        return Ok(page_one_put_back(&bytes, records, pages, sector, page_size)
-            .map_or(Journal::Other, Journal::PutsBack));
-    }
-    let new_file = (records == 0 || records == u32::MAX)
-        && bytes.len() == sector
-        // The rest of the header sector is zero: no super-journal's name ends in it.
-        && bytes[28..].iter().all(|&b| b == 0);
-    Ok(if new_file {
-        Journal::NewFile
-    } else {
-        Journal::Other
-    })
+    Ok(played_back(&bytes, records, pages, sector, page_size))
 }
 
-/// Page 1 as SQLite puts it back from the journal `bytes`, whose valid header counts `records`
-/// page records (`0xffffffff`: as many as there are) of a file of `pages` pages. Each is a page
-/// number, the page, and a checksum: the header's number at byte 12 and every 200th byte of the
-/// page added up.
+/// What SQLite does with the journal `bytes`, whose valid header counts `records` page records of
+/// a file of `pages` pages. Each is a page number, the page, and a checksum: the header's number
+/// at byte 12 and every 200th byte of the page added up.
 ///
-/// `None` unless it is the plain journal of one commit cut off, which SQLite plays back from
-/// start to end: every record counted is there and holds, for a page the file had, page 1 once
-/// among them. SQLite itself takes less: it stops at a record that does not hold or is for a
-/// page no file has, passes over one past the file's end, lets a later record of a page win, and
-/// goes on at a further header in the next sector. A journal that ends as one that names a
-/// super-journal does is `None` too: whether that file is there decides whether SQLite plays the
-/// journal back.
-fn page_one_put_back(
-    bytes: &[u8],
-    records: u32,
-    pages: u32,
-    sector: usize,
-    page_size: usize,
-) -> Option<PageOne> {
+/// It is told only for the plain journal of one commit cut off. If the header counts the records,
+/// every one is there and holds, for a page the file had. If it does not (`0xffffffff`), SQLite
+/// takes the records there are, up to one that does not hold, such as what an older, longer
+/// transaction left; it passes over one past the file's end. Page 1 comes once.
+///
+/// Anything else is [`Journal::Other`]: also a journal that goes on at a further header in the next
+/// sector, and one that ends as one that names a super-journal does, since whether that file is
+/// there decides whether SQLite plays the journal back.
+fn played_back(bytes: &[u8], records: u32, pages: u32, sector: usize, page_size: usize) -> Journal {
     if bytes.ends_with(&JOURNAL_MAGIC) {
-        return None;
+        return Journal::Other;
     }
-    let start = word(bytes, 12)?;
+    let counted = records != u32::MAX;
+    let start = word(bytes, 12).unwrap_or(0);
     let length = page_size + 8;
     let there = (bytes.len() - sector) / length;
     let count = match usize::try_from(records) {
-        Ok(_) if records == u32::MAX => there,
+        _ if !counted => there,
         Ok(count) if count <= there => count,
-        _ => return None,
+        _ => return Journal::Other,
     };
     let end = sector + count * length;
     if bytes
         .get(end.next_multiple_of(sector)..)
         .is_some_and(|rest| rest.starts_with(&JOURNAL_MAGIC))
     {
-        return None;
+        return Journal::Other;
     }
     // SQLite never uses the page that holds this byte, and its number ends a journal's records.
     let unused = 0x4000_0000 / page_size + 1;
     let mut page_one = None;
     let mut others = Vec::new();
     for record in bytes[sector..end].chunks_exact(length) {
-        let number = word(record, 0)?;
+        let number = word(record, 0).unwrap_or(0);
         let page = &record[4..4 + page_size];
         let sum = (1..page_size.div_ceil(200))
             .map(|n| u32::from(page[page_size - 200 * n]))
             .fold(start, u32::wrapping_add);
-        if number == 0
-            || number > pages
-            || usize::try_from(number) == Ok(unused)
-            || word(record, 4 + page_size)? != sum
-            || (number == 1 && page_one.is_some())
-        {
-            return None;
+        let past = number > pages;
+        let ends = number == 0 || usize::try_from(number) == Ok(unused);
+        if counted && (past || ends) || number == 1 && !past && page_one.is_some() {
+            return Journal::Other;
+        }
+        if past && !ends {
+            continue;
+        }
+        if ends || word(record, 4 + page_size) != Some(sum) {
+            if counted {
+                return Journal::Other;
+            }
+            break;
         }
         if number == 1 {
             page_one = Some(page.to_vec());
@@ -585,11 +600,15 @@ fn page_one_put_back(
             others.push((number, page.to_vec()));
         }
     }
-    Some(PageOne {
-        page: page_one?,
-        pages,
-        others,
-    })
+    match page_one {
+        Some(page) => Journal::PutsBack(PageOne {
+            page,
+            pages,
+            others,
+        }),
+        None if others.is_empty() => Journal::NoPages(Some(pages)),
+        None => Journal::Other,
+    }
 }
 
 /// What reading a file as immutable found.
@@ -757,8 +776,15 @@ mod tests {
     /// or go on past the records counted, nothing is.
     #[test]
     fn page_one_is_taken_only_from_a_journal_sqlite_plays_back_plainly() {
-        let page = |bytes: &[u8], records| {
-            page_one_put_back(bytes, records, 3, 512, 1024).map(|before| before.page)
+        let page = |bytes: &[u8], records| match played_back(bytes, records, 3, 512, 1024) {
+            Journal::PutsBack(before) => Some(before.page),
+            _ => None,
+        };
+        let nothing = |bytes: &[u8], records| {
+            matches!(
+                played_back(bytes, records, 3, 512, 1024),
+                Journal::NoPages(Some(3))
+            )
         };
         let journal = journal_of(&[(2, 7), (1, 9)]);
         assert_eq!(page(&journal, 2), Some(vec![9; 1024]));
@@ -780,7 +806,14 @@ mod tests {
             let mut damaged = journal.clone();
             damaged[512 + 1032 * record + 4 + 824] ^= 1;
             assert_eq!(page(&damaged, 2), None, "record {record} does not hold");
+            // Not counted, it ends the records.
+            assert_eq!(page(&damaged, u32::MAX), None);
+            assert_eq!(nothing(&damaged, u32::MAX), record == 0);
         }
+        assert!(nothing(&journal[..512 + 1031], u32::MAX) && nothing(&journal, 0));
+        let mut rest = journal_of(&[(1, 9), (2, 7), (4, 7), (1, 8)]);
+        rest[512 + 1032 + 4 + 824] ^= 1;
+        assert_eq!(page(&rest, u32::MAX), Some(vec![9; 1024]), "an older rest");
         let mut named = journal.clone();
         named.extend_from_slice(&JOURNAL_MAGIC);
         assert_eq!(page(&named, 2), None, "a super-journal is named");

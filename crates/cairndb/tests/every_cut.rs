@@ -528,7 +528,12 @@ fn a_new_database_killed_after_any_change_of_its_files_opens_whole() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // The page size, what the device tells SQLite, and the parts a write may be cut into. Unix
     // and Windows tell the first; other sector sizes and `SAFE_APPEND` are of other systems.
-    let mut settings = vec![(4096, Some((4096, POWERSAFE)), Parts::PageOne(512))];
+    let mut settings = vec![
+        (4096, Some((4096, POWERSAFE)), Parts::PageOne(512)),
+        // With small pages, page 1 soon lists no table itself.
+        (512, Some((4096, 0)), Parts::None),
+        (4096, Some((4096, POWERSAFE | SAFE_APPEND)), Parts::None),
+    ];
     if all_states() {
         settings.extend([
             (4096, None, Parts::None),
@@ -536,9 +541,7 @@ fn a_new_database_killed_after_any_change_of_its_files_opens_whole() {
             (4096, Some((4096, POWERSAFE)), Parts::Every(512)),
             (4096, Some((4096, 0)), Parts::None),
             (4096, Some((65_536, 0)), Parts::None),
-            (4096, Some((4096, POWERSAFE | SAFE_APPEND)), Parts::None),
             (512, Some((512, 0)), Parts::None),
-            (512, Some((4096, 0)), Parts::None),
             (1024, Some((4096, POWERSAFE)), Parts::Every(512)),
             (8192, Some((4096, POWERSAFE)), Parts::Every(4096)),
             (16_384, Some((4096, POWERSAFE)), Parts::PageOne(4096)),
@@ -546,7 +549,7 @@ fn a_new_database_killed_after_any_change_of_its_files_opens_whole() {
         ]);
     }
     let mut wrong = Vec::new();
-    for (page_size, device, parts) in settings {
+    for (n, (page_size, device, parts)) in settings.into_iter().enumerate() {
         let made = folder("made");
         let states = record(&made, device, parts, |committed| {
             create_and_write(&made, page_size, false, committed);
@@ -565,6 +568,10 @@ fn a_new_database_killed_after_any_change_of_its_files_opens_whole() {
                 && s.after == format!("write db.sqlite {page_size} at 0")
         }) {
             commits += 1;
+            // It takes most of the time: by default only with the settings most in use.
+            if n > 0 && !all_states() {
+                continue;
+            }
             write_folder(&made, &state.files);
             let again = record(&made, device, parts, |_| {
                 // One that does not open was found above.
