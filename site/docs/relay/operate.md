@@ -34,10 +34,15 @@ To restore, put the copy back while the relay is stopped.
 | [Attachment files](../attachments/sync.md) | They are not sent again. A device that holds a file keeps it |
 | Databases created after the backup | They are gone from the relay, and sync stops with `unknownDatabase` |
 
+**A device that was removed after the backup is let in again.** This includes a stolen one. Until a device that knows of the removal connects, the removed one can read what others write, and can remove the others and take the database over. Any change to the devices in that time, also by an honest device that had not heard of the removal, keeps the removal out for good.
+
 So after a restore:
 
-1. **Open the app on a device that removed another one**, before the removed device connects. If the removed device adds a device first, the relay does not take the removal again, and the others show `relayLostData`.
-2. **For each database whose devices show `relayLostData` or `unknownDatabase`**, put the newer store back if you still can. Otherwise the person [starts over](../sync/devices.md#start-over) from the device with the most complete records.
+1. **Before any other device connects, open the app on the device that made the latest removal.** If you can, keep the relay closed to everyone else until that device is up to date. If you cannot, prefer a newer store.
+2. **If a device shows `relayLostRemoval` and it stays,** the removal did not come back, and the removed device is still let in. Put the newer store back if you still can. Otherwise [recover the database](../sync/devices.md#recover-with-the-words) on a new device, then [reset](../sync/devices.md#after-a-theft) there without the removed device. A reset on a device that shows this error never completes. A device that still shows it afterwards has to be paired again as a new one: first [export](../core/export-import.md) what only it holds.
+3. **If the devices stop with `deviceRemoved`,** though nobody removed them, a removed device took the database over. The way out is the same: recover on a new device, then reset.
+4. **If devices show `relayLostData` or `unknownDatabase`,** put the newer store back if you still can. Otherwise the person [starts over](../sync/devices.md#start-over) from the device with the most complete records.
+5. **If a device goes on showing `notDevice`,** no other device knows it, as when it recovered the database after the backup and is the only one left. The person starts over from it, which keeps all its records. Or a new device recovers with the words, without what only the waiting device wrote.
 
 Keep the store you replace until every device is up to date.
 
