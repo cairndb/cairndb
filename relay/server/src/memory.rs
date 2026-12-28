@@ -653,6 +653,11 @@ impl RelayStore for MemoryStore {
         Ok(())
     }
 
+    fn sessions_after(&self, time: u64) -> Result<Vec<Hash>, Infallible> {
+        let after = self.sessions.iter().filter(|(_, s)| s.expires > time);
+        Ok(after.map(|(token, _)| *token).collect())
+    }
+
     fn delete_sessions_until(&mut self, time: u64) -> Result<(), Infallible> {
         self.sessions.retain(|_, session| session.expires > time);
         Ok(())

@@ -292,6 +292,7 @@ impl RelayStore for Store {
         fn report_count(&self, sync_id: &SyncId) -> u64;
         fn blob(&self, sync_id: &SyncId, address: &Hash) -> Option<BlobInfo>;
         fn read_blob(&self, sync_id: &SyncId, address: &Hash, start: u64, length: usize) -> Vec<u8>;
+        fn sessions_after(&self, time: u64) -> Vec<Hash>;
         fn session(&self, token_hash: &Hash) -> Option<SessionRecord>;
         fn mailbox_created(&self, mailbox: &[u8; 16]) -> Option<u64>;
         fn mailbox_slot(&self, mailbox: &[u8; 16], slot: u64) -> Option<Vec<u8>>;

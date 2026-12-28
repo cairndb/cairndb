@@ -509,7 +509,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     }
 
     /// Queues connection `id`'s next wake, unless one as soon is queued.
-    fn schedule(&mut self, id: ConnectionId) {
+    pub(crate) fn schedule(&mut self, id: ConnectionId) {
         if let Some(c) = self.connections.get_mut(&id) {
             let due = c.due();
             if due < c.scheduled {
