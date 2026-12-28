@@ -177,7 +177,7 @@ test("a connection that the relay closed counts until its socket is gone", async
   const before = woke();
   await wait(12_000);
   assert.equal(await open(relay.origin), undefined, "after a sleep too");
-  assert.ok(woke() > before);
+  await until("a sleep", async () => woke() > before);
   clients[0]?.socket.destroy();
   const next = await until("a free place", () => open(relay.origin));
   // One that closes as it should is gone at once.
