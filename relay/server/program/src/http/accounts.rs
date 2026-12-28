@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 
 use super::{Shared, ask};
 use crate::actor::{AccountRequest, Command};
-use crate::keys::hexadecimal_key;
+use cairndb_relay::hexadecimal_key;
 
 /// What every path about an account begins with.
 const PATH: &str = "/v1/accounts/";

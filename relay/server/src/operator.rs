@@ -1,0 +1,493 @@
+//! What the operator sets, read from variables by name (`spec/sync.md` section 16, "Relay operator
+//! settings"): the relay's public origin, who may create a database, the limits, the keys shared
+//! with the app's server, and the web origins let in. Every server that runs the relay reads them
+//! here, so that a variable means the same everywhere. The origin and the admission policy are
+//! required; the limits of section 14 may be lowered, never raised ([`Settings::check`]). Reading
+//! files and the environment is the server's part.
+
+use cairndb_crypto::Key;
+use cairndb_sync::protocol::{Connection, SyncOptions};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::access::{Access, AdmissionRequest, Admit, Open};
+use crate::admission::TokenAdmission;
+use crate::settings::Settings;
+
+/// What the operator sets for any server that runs the relay.
+#[derive(Clone, Debug)]
+pub struct Operator {
+    /// The relay's settings, its public origin from `CAIRNDB_RELAY_ORIGIN`.
+    pub settings: Settings,
+    /// Who may create a database (`CAIRNDB_RELAY_ADMISSION`).
+    pub admission: Admission,
+    /// The keys of the requests about accounts (`CAIRNDB_RELAY_ACCOUNT_KEYS`).
+    pub account_keys: AccountKeys,
+    /// The web origins let in (`CAIRNDB_RELAY_ALLOWED_ORIGINS`).
+    pub allowed_origins: Vec<String>,
+}
+
+impl Operator {
+    /// What `variable` gives, for example `std::env::var`, with the keys that `keys` reads for a
+    /// variable's name: [`parse_keys`] of its text, or of a file's.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the variable that is missing or not valid. It never shows a key.
+    pub fn from_variables(
+        variable: &impl Fn(&str) -> Option<String>,
+        mut keys: impl FnMut(&str) -> Result<Option<Vec<Key>>, String>,
+    ) -> Result<Self, String> {
+        let origin = variable("CAIRNDB_RELAY_ORIGIN")
+            .ok_or("CAIRNDB_RELAY_ORIGIN is required: the relay's public origin, such as https://relay.example.org")?;
+        let mut settings = Settings::new(&relay_origin(&origin)?);
+        let admission_keys = keys(ADMISSION_KEYS)?;
+        let hashes = AccountKeys::new(admission_keys.as_deref().unwrap_or_default());
+        let admission = admission(variable, admission_keys)?;
+        let account_keys = account_keys(variable, &admission, &hashes, keys(ACCOUNT_KEYS)?)?;
+        settings.quota_bytes = Some(DEFAULT_QUOTA);
+        database_limits(variable, &admission, &mut settings)?;
+        settings.accept_clock = accept_clock(variable)?;
+        for (name, field) in VARIABLES {
+            let Some(text) = variable(name) else {
+                continue;
+            };
+            let value: u64 = text
+                .parse()
+                .map_err(|_| format!("{name}: not a whole number: {text}"))?;
+            set(&mut settings, field, value).map_err(|()| format!("{name}: too large"))?;
+        }
+        settings.check().map_err(|invalid| {
+            let name = VARIABLES
+                .iter()
+                .find(|(_, field)| *field == invalid.field)
+                .map_or(invalid.field, |(name, _)| name);
+            if IN_DAYS.contains(&invalid.field) {
+                format!("{name}: a number of days, at least {}", invalid.least / DAY)
+            } else {
+                format!("{name}: from {} to {}", invalid.least, invalid.most)
+            }
+        })?;
+        Ok(Self {
+            settings,
+            admission,
+            account_keys,
+            allowed_origins: allowed_origins(variable)?,
+        })
+    }
+}
+
+/// The policy alone, for a server with no hook of the app's.
+impl Access for Admission {
+    fn admit(&self, request: &AdmissionRequest<'_>) -> Admit {
+        match self {
+            Self::Open => Open.admit(request),
+            Self::Closed => Admit::Refused,
+            Self::Token(tokens) => tokens.admit(request),
+        }
+    }
+}
+
+/// The keys of the requests about accounts; with `_FILE` after it, the file that holds them.
+const ACCOUNT_KEYS: &str = "CAIRNDB_RELAY_ACCOUNT_KEYS";
+
+/// The account keys, none of them one of the `admission_keys`. What is about accounts is set only
+/// with `token`: an account is a token's subject.
+fn account_keys(
+    variable: &impl Fn(&str) -> Option<String>,
+    admission: &Admission,
+    admission_keys: &AccountKeys,
+    keys: Option<Vec<Key>>,
+) -> Result<AccountKeys, String> {
+    const KEYS: &str = ACCOUNT_KEYS;
+    let is_set = keys.is_some() || variable(ACCOUNT_BYTES).is_some();
+    if is_set && !matches!(admission, Admission::Token(_)) {
+        return Err(format!(
+            "{KEYS}, {KEYS}_FILE and {ACCOUNT_BYTES}: only with CAIRNDB_RELAY_ADMISSION=token"
+        ));
+    }
+    let keys = keys.unwrap_or_default();
+    if keys.iter().any(|key| admission_keys.accept(key.as_bytes())) {
+        return Err(format!(
+            "{KEYS}: one of them is an admission key too; make another, so that who can make \
+             tokens cannot delete accounts"
+        ));
+    }
+    Ok(AccountKeys::new(&keys))
+}
+
+/// Who may create a database (`spec/sync.md` section 10.3).
+#[derive(Clone, Debug)]
+pub enum Admission {
+    /// Anyone who reaches the relay (`open`): from one address, at most
+    /// `CAIRNDB_RELAY_DATABASES_PER_ADDRESS` a day (10 by default).
+    Open,
+    /// No one (`closed`); the databases already on the relay keep working.
+    Closed,
+    /// A device whose admission value is a valid token that the app's server signed with one
+    /// of the keys of `CAIRNDB_RELAY_ADMISSION_KEYS` or of the file
+    /// `CAIRNDB_RELAY_ADMISSION_KEYS_FILE` (`token`).
+    Token(TokenAdmission),
+}
+
+/// Databases one address may create in a day on an open relay, unless the operator sets
+/// another number.
+const DEFAULT_DATABASES_PER_ADDRESS: u32 = 10;
+
+/// Each database's quota unless the operator sets one: 1 GiB.
+const DEFAULT_QUOTA: u64 = 1 << 30;
+
+/// What all the databases of one account may use together, unless the app's server sets another
+/// limit.
+const ACCOUNT_BYTES: &str = "CAIRNDB_RELAY_ACCOUNT_BYTES";
+
+/// The admission keys; with `_FILE` after it, the file that holds them.
+const ADMISSION_KEYS: &str = "CAIRNDB_RELAY_ADMISSION_KEYS";
+
+/// The variables that hold settings, each with the field of [`Settings`] it sets.
+const VARIABLES: &[(&str, &str)] = &[
+    ("CAIRNDB_RELAY_QUOTA_BYTES", "quota_bytes"),
+    (ACCOUNT_BYTES, "account_bytes"),
+    ("CAIRNDB_RELAY_MAX_BLOB_BYTES", "max_blob_bytes"),
+    (
+        "CAIRNDB_RELAY_ENTRIES_PER_DEVICE_PER_DAY",
+        "entries_per_device_per_day",
+    ),
+    ("CAIRNDB_RELAY_ENTRIES_PER_DATABASE", "entries_per_database"),
+    ("CAIRNDB_RELAY_LOGINS_PER_MINUTE", "logins_per_minute"),
+    (
+        "CAIRNDB_RELAY_MAILBOX_REQUESTS_PER_MINUTE",
+        "mailbox_requests_per_minute",
+    ),
+    ("CAIRNDB_RELAY_BATCHES_PER_SECOND", "batches_per_second"),
+    ("CAIRNDB_RELAY_BATCH_BURST", "batch_burst"),
+    (
+        "CAIRNDB_RELAY_DEVICE_LIST_CACHE_BYTES",
+        "device_list_cache_bytes",
+    ),
+    ("CAIRNDB_RELAY_SNAPSHOT_GRACE_DAYS", "snapshot_grace"),
+    ("CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS", "attachment_grace"),
+    (
+        "CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS",
+        "unfinished_blob_lifetime",
+    ),
+];
+
+/// The settings given in days, kept in milliseconds.
+const IN_DAYS: &[&str] = &[
+    "snapshot_grace",
+    "attachment_grace",
+    "unfinished_blob_lifetime",
+];
+
+/// A day, in milliseconds.
+const DAY: u64 = 24 * 60 * 60_000;
+
+/// `CAIRNDB_RELAY_ADMISSION`, and with `token` its keys. No default: whether anyone may
+/// create databases is the operator's choice to make.
+fn admission(
+    variable: &impl Fn(&str) -> Option<String>,
+    keys: Option<Vec<Key>>,
+) -> Result<Admission, String> {
+    const KEYS: &str = ADMISSION_KEYS;
+    const TOKEN_MINUTES: &str = "CAIRNDB_RELAY_ADMISSION_TOKEN_MINUTES";
+    let admission = match variable("CAIRNDB_RELAY_ADMISSION").as_deref() {
+        Some("open") => Admission::Open,
+        Some("closed") => Admission::Closed,
+        Some("token") => {
+            let keys = keys.ok_or(format!(
+                "CAIRNDB_RELAY_ADMISSION=token needs {KEYS} or {KEYS}_FILE"
+            ))?;
+            let minutes = number(variable, TOKEN_MINUTES, 60, 1)?;
+            let longest = u64::try_from(minutes)
+                .ok()
+                .and_then(|m| m.checked_mul(60_000))
+                .ok_or(format!("{TOKEN_MINUTES}: too large"))?;
+            let tokens = TokenAdmission::new(keys).ok_or(format!("{KEYS}: no key"))?;
+            return Ok(Admission::Token(tokens.with_longest_life(longest)));
+        }
+        other => {
+            return Err(format!(
+                "CAIRNDB_RELAY_ADMISSION is required: `open` (anyone may create databases), \
+                 `token` (a device with a token your app's server signed) or `closed`, not {}",
+                other.unwrap_or("unset")
+            ));
+        }
+    };
+    if keys.is_some() || variable(TOKEN_MINUTES).is_some() {
+        return Err(format!(
+            "{KEYS}, {KEYS}_FILE and {TOKEN_MINUTES}: only with CAIRNDB_RELAY_ADMISSION=token"
+        ));
+    }
+    Ok(admission)
+}
+
+/// The limits on creating databases: per address a day (10 by default on an open relay) and,
+/// with token admission, per subject.
+fn database_limits(
+    variable: &impl Fn(&str) -> Option<String>,
+    admission: &Admission,
+    settings: &mut Settings,
+) -> Result<(), String> {
+    settings.databases_per_address = match variable("CAIRNDB_RELAY_DATABASES_PER_ADDRESS") {
+        Some(text) => Some(text.parse().ok().filter(|n| *n > 0).ok_or(format!(
+            "CAIRNDB_RELAY_DATABASES_PER_ADDRESS: a whole number from 1, not {text}"
+        ))?),
+        None => matches!(admission, Admission::Open).then_some(DEFAULT_DATABASES_PER_ADDRESS),
+    };
+    if let Some(text) = variable("CAIRNDB_RELAY_DATABASES_PER_SUBJECT") {
+        if !matches!(admission, Admission::Token(_)) {
+            return Err(
+                "CAIRNDB_RELAY_DATABASES_PER_SUBJECT: only with CAIRNDB_RELAY_ADMISSION=token"
+                    .to_owned(),
+            );
+        }
+        settings.databases_per_admission = Some(text.parse().ok().filter(|n| *n > 0).ok_or(
+            format!("CAIRNDB_RELAY_DATABASES_PER_SUBJECT: a whole number from 1, not {text}"),
+        )?);
+    }
+    Ok(())
+}
+
+/// `CAIRNDB_RELAY_ACCEPT_CLOCK`: whether the first deletion pass accepts the clock.
+fn accept_clock(variable: impl Fn(&str) -> Option<String>) -> Result<bool, String> {
+    match variable("CAIRNDB_RELAY_ACCEPT_CLOCK").as_deref() {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!("CAIRNDB_RELAY_ACCEPT_CLOCK: 1 or 0, not {other}")),
+    }
+}
+
+/// `CAIRNDB_RELAY_ALLOWED_ORIGINS`: the web origins whose pages may make requests, each
+/// written as a browser writes it; none when it is not set.
+fn allowed_origins(variable: impl Fn(&str) -> Option<String>) -> Result<Vec<String>, String> {
+    let Some(text) = variable("CAIRNDB_RELAY_ALLOWED_ORIGINS") else {
+        return Ok(Vec::new());
+    };
+    text.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            normalize(part).ok_or(format!(
+                "CAIRNDB_RELAY_ALLOWED_ORIGINS: not an origin such as https://app.example.org: {part}"
+            ))
+        })
+        .collect()
+}
+
+/// `CAIRNDB_RELAY_ORIGIN` as devices sign it at login (`spec/sync.md` section 7.1): scheme and
+/// host in lower case, the port only if it is not the scheme's default. One `/` at the end is
+/// let pass, as a URL is often written; a path, or anything that is not an origin, stops the
+/// relay at start rather than refuse every login. So does an origin that devices refuse to
+/// connect to, though a browser may know it, such as one with `_` in its host.
+fn relay_origin(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    let bare = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let origin = normalize(bare).ok_or(format!(
+        "CAIRNDB_RELAY_ORIGIN: not an origin such as https://relay.example.org: {text}"
+    ))?;
+    // The device's own check, so that the two never differ.
+    if Connection::new(&origin, SyncOptions::default()).is_err() {
+        return Err(format!(
+            "CAIRNDB_RELAY_ORIGIN: devices cannot connect to {text}: the host may have only \
+             letters, digits, `.` and `-` (or be an IPv6 address in brackets), and the port \
+             must be from 1 to 65535"
+        ));
+    }
+    Ok(origin)
+}
+
+/// Sets the field `field` of `settings`.
+fn set(settings: &mut Settings, field: &str, value: u64) -> Result<(), ()> {
+    let small = |value: u64| u32::try_from(value).map_err(|_| ());
+    let size = |value: u64| usize::try_from(value).map_err(|_| ());
+    match field {
+        "quota_bytes" => settings.quota_bytes = Some(value),
+        "account_bytes" => settings.account_bytes = Some(value),
+        "max_blob_bytes" => settings.max_blob_bytes = value,
+        "entries_per_device_per_day" => settings.entries_per_device_per_day = value,
+        "entries_per_database" => settings.entries_per_database = value,
+        "logins_per_minute" => settings.logins_per_minute = small(value)?,
+        "mailbox_requests_per_minute" => settings.mailbox_requests_per_minute = small(value)?,
+        "batches_per_second" => settings.batches_per_second = small(value)?,
+        "batch_burst" => settings.batch_burst = small(value)?,
+        "device_list_cache_bytes" => settings.device_list_cache_bytes = size(value)?,
+        "snapshot_grace" => settings.snapshot_grace = value.checked_mul(DAY).ok_or(())?,
+        "attachment_grace" => settings.attachment_grace = value.checked_mul(DAY).ok_or(())?,
+        "unfinished_blob_lifetime" => {
+            settings.unfinished_blob_lifetime = value.checked_mul(DAY).ok_or(())?;
+        }
+        _ => unreachable!("every field of VARIABLES is set here"),
+    }
+    Ok(())
+}
+
+fn number(
+    variable: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: usize,
+    least: usize,
+) -> Result<usize, String> {
+    let Some(text) = variable(name) else {
+        return Ok(default);
+    };
+    match text.parse::<usize>() {
+        Ok(value) if value >= least => Ok(value),
+        _ => Err(format!(
+            "{name}: a whole number of at least {least}, not {text}"
+        )),
+    }
+}
+
+/// The keys of the app's server for the requests about accounts. Only the SHA-256 of each is
+/// kept: comparing those tells nothing of a key by the time it takes, and none is left to leak.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AccountKeys(Vec<[u8; 32]>);
+
+impl AccountKeys {
+    /// These keys, each 32 random bytes.
+    #[must_use]
+    pub fn new(keys: &[Key]) -> Self {
+        let hash = |key: &Key| Sha256::digest(key.as_bytes()).into();
+        Self(keys.iter().map(hash).collect())
+    }
+
+    /// Whether there is no key: the requests about accounts are then not served.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `key` is one of them.
+    #[must_use]
+    pub fn accept(&self, key: &[u8; 32]) -> bool {
+        self.0.contains(&Sha256::digest(key).into())
+    }
+}
+
+impl std::fmt::Debug for AccountKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AccountKeys({} keys)", self.0.len())
+    }
+}
+
+/// The keys in `text`, at least one: each 64 hexadecimal digits, separated by commas, spaces or
+/// lines. The message never shows a key.
+///
+/// # Errors
+///
+/// A message naming `name`: a key is not written so, or there is none.
+pub fn parse_keys(name: &str, text: &str) -> Result<Vec<Key>, String> {
+    let keys = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(|part| hexadecimal_key(part).map(|key| Key::copy_from(&key)))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(format!(
+            "{name}: each key is 64 hexadecimal digits (32 bytes, as `openssl rand -hex 32` gives)"
+        ))?;
+    if keys.is_empty() {
+        return Err(format!("{name}: no key"));
+    }
+    Ok(keys)
+}
+
+/// The 32 bytes that `text` gives as 64 hexadecimal digits.
+#[must_use]
+pub fn hexadecimal_key(text: &str) -> Option<Zeroizing<[u8; 32]>> {
+    let digits = text.as_bytes();
+    if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut key = Zeroizing::new([0; 32]);
+    for (byte, pair) in key.iter_mut().zip(digits.chunks(2)) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(key)
+}
+
+/// An origin as a browser writes it in `Origin`: `scheme://host[:port]` in lower case, the
+/// scheme `https` or `http`, without the scheme's default port. `None` for anything else, such
+/// as a path, `*` or `null`.
+#[must_use]
+pub fn normalize(text: &str) -> Option<String> {
+    if !text.is_ascii() {
+        return None;
+    }
+    let text = text.trim().to_ascii_lowercase();
+    let (scheme, rest) = text.split_once("://")?;
+    let default = match scheme {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    let bad = |c: char| matches!(c, '/' | '?' | '#' | '@' | '*' | ' ') || c.is_control();
+    if rest.is_empty() || rest.contains(bad) {
+        return None;
+    }
+    // An IPv6 host is in brackets; the port follows the last colon outside them.
+    let (host, port) = match rest.rfind(':') {
+        Some(at) if !rest[at..].contains(']') => (&rest[..at], Some(&rest[at + 1..])),
+        _ => (rest, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let Some(port) = port else {
+        return Some(format!("{scheme}://{host}"));
+    };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // The port as a number: `:0443` is the default port too.
+    match port.parse::<u16>().ok()? {
+        port if port == default => Some(format!("{scheme}://{host}")),
+        port => Some(format!("{scheme}://{host}:{port}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins_are_written_as_browsers_write_them() {
+        assert_eq!(
+            normalize("HTTPS://App.Example.org:443").as_deref(),
+            Some("https://app.example.org")
+        );
+        assert_eq!(
+            normalize("http://localhost:5173").as_deref(),
+            Some("http://localhost:5173")
+        );
+        assert_eq!(
+            normalize("http://[::1]:8080").as_deref(),
+            Some("http://[::1]:8080")
+        );
+        assert_eq!(normalize("http://[::1]").as_deref(), Some("http://[::1]"));
+        assert_eq!(
+            normalize("https://app.example.org:0443").as_deref(),
+            Some("https://app.example.org")
+        );
+        assert_eq!(
+            normalize("http://localhost:08080").as_deref(),
+            Some("http://localhost:8080")
+        );
+        for bad in [
+            "*",
+            "null",
+            "app.example.org",
+            "https://app.example.org/",
+            "https://app.example.org/path",
+            "ftp://app.example.org",
+            "https://user@app.example.org",
+            "https://app.example.org:",
+            "https://app.example.org:99999",
+            "https://",
+            "https://ex\u{e4}mple.org",
+        ] {
+            assert_eq!(normalize(bad), None, "{bad}");
+        }
+    }
+}
