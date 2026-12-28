@@ -21,6 +21,9 @@ pub(super) const RELAY_LOST_REMOVAL: &str = "relayLostRemoval";
 pub(super) struct RelayLosses {
     /// The device ids of which it lacks batches that this device holds.
     batches: BTreeMap<DeviceId, LostBatches>,
+    /// The device ids where it has another batch at the number of one it lost, and the lowest such
+    /// number: how far it is says nothing about them. Until a restart.
+    taken: BTreeMap<DeviceId, u64>,
     /// The wait before the entries go once more. It grows with each time, so a relay that says
     /// again and again that it lacks them does not get them without pause.
     entries: RoomWait,
@@ -39,6 +42,17 @@ impl RelayLosses {
     /// The relay has the batches of `id` again.
     pub(super) fn found(&mut self, id: &DeviceId) {
         self.batches.remove(id);
+    }
+
+    /// The relay has another batch at `number` of `id`: the lost one never comes back.
+    pub(super) fn slot_taken(&mut self, id: DeviceId, number: u64) {
+        let lowest = self.taken.entry(id).or_insert(number);
+        *lowest = (*lowest).min(number);
+    }
+
+    /// Whether the relay has another batch where it lost one of `id`.
+    pub(super) fn is_slot_taken(&self, id: &DeviceId) -> bool {
+        self.taken.contains_key(id)
     }
 
     pub(super) fn wakes_at(&self) -> Option<u64> {
@@ -91,11 +105,13 @@ impl DatabaseSync {
     /// that came after the heads: the relay may delete it.
     pub(super) fn relay_lost_batches_of(&self, id: &DeviceId) -> bool {
         let lost = self.losses.batches.get(id);
+        let taken = self.losses.taken.get(id);
         lost.is_some_and(|lost| lost.has < self.up_to_cutoff(id, lost.had))
+            || taken.is_some_and(|number| *number <= self.last_stored(id))
     }
 
     pub(super) fn relay_lost_batches(&self) -> bool {
-        let mut ids = self.losses.batches.keys();
+        let mut ids = self.losses.batches.keys().chain(self.losses.taken.keys());
         ids.any(|id| self.relay_lost_batches_of(id))
     }
 

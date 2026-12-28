@@ -367,7 +367,7 @@ impl DatabaseSync {
     /// Whether own batches of `id` are on their way to the relay: a removal of its device waits
     /// for them (7.7). Not for those the relay had no room for: a thief with the device's keys can
     /// have filled it, and what the removal's cut-off leaves out so moves under a new id
-    /// ([`DatabaseSync::settle_beyond_cutoffs`]).
+    /// ([`DatabaseSync::settle_unreachable`]).
     pub(super) fn has_batches_to_send(&self, id: &DeviceId) -> bool {
         self.unacked.iter().any(|batch| batch.device_id == *id)
             && !self.is_not_sent_again(id)
@@ -396,7 +396,7 @@ impl DatabaseSync {
         let mut sent = Vec::new();
         let mut batches = Vec::new();
         for batch in &self.unacked {
-            // One above a cut-off counts nowhere (`settle_beyond_cutoffs`).
+            // One above a cut-off counts nowhere (`settle_unreachable`).
             // One that follows a batch the relay lost is refused without it.
             if self.blocked.contains_key(&batch.device_id)
                 || self.refused_batches.holds_back(&batch.device_id)
@@ -626,7 +626,7 @@ impl DatabaseSync {
     /// - `gap`: the relay holds the numbers below the one it expects; those of this request
     ///   are acknowledged, and the one it expects goes again.
     /// - `beyondCutoff`: when this device's own list holds the cut-off,
-    ///   [`DatabaseSync::settle_beyond_cutoffs`] decides.
+    ///   [`DatabaseSync::settle_unreachable`] decides.
     /// - `conflict`: the device id's batches wait and go again later. Whether the relay's bytes
     ///   are another holder's or the relay's fault is left to the check of 7.5, so nothing is
     ///   reported to the app as a conflict on the relay's word.
@@ -1097,7 +1097,7 @@ impl DatabaseSync {
 
     /// The list changed: batches of this device's earlier keys that the relay has, and that a
     /// new cut-off of another device or the identity excludes, are told of. Those the relay may
-    /// not have go to [`DatabaseSync::settle_beyond_cutoffs`]. While an entry of this device is on
+    /// not have go to [`DatabaseSync::settle_unreachable`]. While an entry of this device is on
     /// its way, all this waits for the answer: the relay may refuse it.
     pub(super) fn own_after_list_change(&mut self, out: &mut Vec<Action>) {
         if self.is_current_device() && self.outbox_entries.is_empty() {
@@ -1127,7 +1127,7 @@ impl DatabaseSync {
                 self.left_out_own(&id, left_out, out);
             }
         }
-        self.settle_beyond_cutoffs(out);
+        self.settle_unreachable(out);
     }
 
     /// The relay stored `entry`, a removal or a reset of this device's: what its cut-offs leave
@@ -1213,17 +1213,14 @@ impl DatabaseSync {
         self.gone = self.removed_others();
     }
 
-    /// Decides about the batches that this device sealed with earlier keys, that wait for the
-    /// relay, and that lie above those keys' cut-off: they count nowhere under that id. What the
-    /// relay never took, by its own answer or since it was never sent, goes under a new id
-    /// (7.9), and is dropped here. What it may have taken stays set aside, and the app is told:
-    /// another device may hold it, and a later reset can raise the cut-off, so it could count
-    /// twice. So does what another copy of the files may hold or send, and what the relay shows a
-    /// batch for. What was written after it moves either way (`spec/storage.md` section 15.1).
+    /// Decides about the batches that this device sealed with earlier keys and that wait for the
+    /// relay in vain: those above the keys' cut-off count nowhere under that id, and those that
+    /// follow batches the relay lost are never taken, as the lost ones are made again under present
+    /// keys only (7.5, "Made again").
     ///
     /// Not while an entry of this device is on its way, since the relay may refuse the cut-off,
     /// nor before the answer to batches on their way.
-    pub(super) fn settle_beyond_cutoffs(&mut self, out: &mut Vec<Action>) {
+    pub(super) fn settle_unreachable(&mut self, out: &mut Vec<Action>) {
         if self.unacked.is_empty()
             || !self.is_current_device()
             || !self.reports.core_known
@@ -1234,32 +1231,63 @@ impl DatabaseSync {
         }
         for (device_id, cutoff) in self.earlier_cutoffs() {
             let beyond = self.own_from(device_id, cutoff.saturating_add(1));
-            if beyond.is_empty() {
-                continue;
-            }
-            let there = self.relay.as_ref().map(|relay| &relay.batch_heads);
-            let shown = there.and_then(|heads| heads.get(&device_id)).copied();
-            let is_copied = self.copied_ids.contains_key(&device_id);
-            let own = self.unacked.iter().filter(|b| b.device_id == device_id);
-            let sent = own.filter(|batch| batch.may_be_there).map(|b| b.number);
-            // The later ones chain on it.
-            let stays = sent.chain(shown).max().unwrap_or(0);
-            let (stay, move_): (Vec<u64>, Vec<u64>) =
-                beyond.into_iter().partition(|n| is_copied || *n <= stays);
-            if !stay.is_empty() {
-                // Told first: an app that ends in between tells it again.
-                self.left_out_own(&device_id, stay.len(), out);
-            }
-            if let Some(&first) = move_.first() {
-                self.needs_newer_keys(NewKeysReason::IdNotOwned);
-                out.append(&mut self.queued);
-                self.drop_own_batches(device_id, first, out);
-            }
-            for number in stay {
-                self.acknowledge(device_id, number, out);
-            }
-            self.blocked.remove(&device_id);
+            self.move_or_leave_out(device_id, beyond, NewKeysReason::IdNotOwned, out);
         }
+        let is_known = self.session == Session::Open
+            && self.lifecycle.is_settled()
+            && !self.heads_due
+            && !self.entries_due;
+        let waiting = self.waiting_own_ids().into_iter().filter(|_| is_known);
+        let lost =
+            waiting.filter(|id| !self.own_ids.contains(id) && self.relay_lost_batches_of(id));
+        for device_id in lost.collect::<Vec<_>>() {
+            let after = self.own_from(device_id, 0);
+            self.move_or_leave_out(device_id, after, NewKeysReason::IdNotOwned, out);
+        }
+    }
+
+    /// The own batches `numbers` of `device_id` wait for the relay in vain. What it never took, by
+    /// its own answer or since it was never sent, goes under a new id (7.9), and is dropped here.
+    /// What it may have taken stays where it is, and the app is told: another device may hold it,
+    /// and a later reset can raise a cut-off, so it could count twice. So does what another copy of
+    /// the files may hold or send, and what the relay shows a batch for. What was written after it
+    /// moves either way (`spec/storage.md` section 15.1).
+    pub(super) fn move_or_leave_out(
+        &mut self,
+        device_id: DeviceId,
+        numbers: Vec<u64>,
+        reason: NewKeysReason,
+        out: &mut Vec<Action>,
+    ) {
+        if numbers.is_empty() {
+            return;
+        }
+        let there = self.relay.as_ref().map(|relay| &relay.batch_heads);
+        // Where the relay has others' batches, its head shows nothing about these.
+        let shown = there
+            .and_then(|heads| heads.get(&device_id))
+            .copied()
+            .filter(|_| !self.losses.is_slot_taken(&device_id));
+        let is_copied = self.copied_ids.contains_key(&device_id);
+        let own = self.unacked.iter().filter(|b| b.device_id == device_id);
+        let sent = own.filter(|batch| batch.may_be_there).map(|b| b.number);
+        // The later ones chain on it.
+        let stays = sent.chain(shown).max().unwrap_or(0);
+        let (stay, move_): (Vec<u64>, Vec<u64>) =
+            numbers.into_iter().partition(|n| is_copied || *n <= stays);
+        if !stay.is_empty() {
+            // Told first: an app that ends in between tells it again.
+            self.left_out_own(&device_id, stay.len(), out);
+        }
+        if let Some(&first) = move_.first() {
+            self.needs_newer_keys(reason);
+            out.append(&mut self.queued);
+            self.drop_own_batches(device_id, first, out);
+        }
+        for number in stay {
+            self.acknowledge(device_id, number, out);
+        }
+        self.blocked.remove(&device_id);
     }
 
     /// The app learns that `batches` own ones of `device_id` reach nobody.
@@ -1348,7 +1376,7 @@ impl DatabaseSync {
     }
 
     /// Whether this device's list holds a cut-off for `device_id` below `number`.
-    fn beyond_own_cutoff(&self, device_id: DeviceId, number: u64) -> bool {
+    pub(super) fn beyond_own_cutoff(&self, device_id: DeviceId, number: u64) -> bool {
         self.list
             .state()
             .cutoffs()

@@ -207,12 +207,17 @@ impl World {
 
     /// The relay's operator puts a backup of its store back, and every connection ends.
     pub(crate) fn restore_relay(&mut self, backup: MemoryStore) {
+        self.restart_relay(backup, Settings::new(ORIGIN));
+    }
+
+    /// The relay starts again with `store` and `settings`, and every device online connects anew.
+    pub(crate) fn restart_relay(&mut self, backup: MemoryStore, settings: Settings) {
         let store = Store {
             inner: backup,
             pruned: self.pruned.clone(),
             changed: self.changed.clone(),
         };
-        self.relay = Relay::new(Settings::new(ORIGIN), store);
+        self.relay = Relay::new(settings, store);
         for at in 0..self.devices.len() {
             if !self.devices[at].offline && self.devices[at].host.is_some() {
                 self.lose_network(at);
