@@ -1097,13 +1097,6 @@ impl RelayStore for SqliteStore {
         Ok(())
     }
 
-    fn end_sessions_by(&mut self, time: u64) -> rusqlite::Result<()> {
-        self.db
-            .prepare_cached("UPDATE sessions SET expires = ?1 WHERE expires > ?1")?
-            .execute([time])?;
-        Ok(())
-    }
-
     fn delete_sessions_until(&mut self, time: u64) -> rusqlite::Result<()> {
         self.db
             .prepare_cached("DELETE FROM sessions WHERE expires <= ?1")?

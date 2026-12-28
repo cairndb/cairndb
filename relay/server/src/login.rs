@@ -234,6 +234,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .expect("open")
             .tokens
             .push((hash, expires));
+        self.token_made(hash, expires);
         Ok((token, expires))
     }
 
