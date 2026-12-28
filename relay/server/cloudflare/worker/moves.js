@@ -21,7 +21,17 @@ export async function moveAttachments(object) {
   }
 }
 
+/** Removes from the store what was moved. */
+async function removeMoved(object) {
+  while (object.run((relay) => relay.remove_moved_bytes(), "move")) {
+    // Other requests go between the steps: a large file has many.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+}
+
 async function moveAll(object) {
+  // What is left of a move that the end of the object cut off.
+  await removeMoved(object);
   const failed = new Set();
   for (;;) {
     const move = object.run((relay) => relay.start_move(), "move");
@@ -37,10 +47,7 @@ async function moveAll(object) {
       continue;
     }
     object.run((relay) => relay.finish_move(), "move");
-    while (object.run((relay) => relay.remove_moved_bytes(), "move")) {
-      // Other requests go between the steps: a large file has many.
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
+    await removeMoved(object);
   }
 }
 

@@ -76,7 +76,8 @@ test("addresses that read nothing leave room for the others", () => {
     [false, 16_000, 40],
     [false, 8, 40],
     [true, 8, 8],
-    [true, 200_000, 4],
+    [true, 200_000, 12],
+    [true, 6 * MIB, 12],
   ] as const) {
     const unread = new Unread();
     for (let label = 1; label <= others; label += 1) {
@@ -87,10 +88,11 @@ test("addresses that read nothing leave room for the others", () => {
         }
       }
     }
-    // One that reads gets everything, whether it has logged in or not.
+    // One that reads gets everything, whether it has logged in or not: news, a mailbox, a batch.
+    const lengthOf = (known: boolean, n: number) => (n % 10 > 0 ? 100 : known ? 256 << 10 : 16_000);
     for (const known of [true, false]) {
       for (let n = 0; n < 2_000; n += 1) {
-        const sent = unread.send(1, 999, known, reply(1, n % 10 === 0 ? 16_000 : 100), 0);
+        const sent = unread.send(1, 999, known, reply(1, lengthOf(known, n)), 0);
         assert.ok(sent, `${isLoggedIn} ${length} ${known}: closed after ${n}`);
         if (n % 10 === 0) assert.equal(sent.length, 2, "not refused");
         if (sent.length === 2) unread.read(1, pinged(sent), 0);
@@ -113,6 +115,23 @@ test("what a closed connection did not read counts until its socket is gone", ()
   assert.equal(woken.send(3, 7, true, reply(1, 6 * MIB), 0)?.length, 1, "refused");
   woken.forget(1);
   assert.equal(woken.send(3, 7, true, reply(1, 6 * MIB), 0)?.length, 2);
+});
+
+test("what a client did not read counts for a time after it closed the connection", () => {
+  const unread = new Unread();
+  assert.equal(unread.lingers(1, 0), false);
+  unread.send(1, 7, true, reply(1, 100), 0);
+  assert.equal(unread.lingers(1, 0), false, "nothing was asked");
+  unread.send(1, 7, true, reply(1, 6 * MIB), 0);
+  unread.send(1, 7, true, reply(1, 6 * MIB), 0);
+  assert.equal(unread.lingers(1, 1000), true);
+  assert.equal(unread.send(2, 7, true, reply(1, 6 * MIB), 1000)?.length, 1, "refused");
+  // 12 MiB at 16 KiB a second.
+  assert.deepEqual(unread.late(12 * MINUTE), []);
+  assert.deepEqual(unread.late(13 * MINUTE), [1]);
+  assert.ok(unread.until() < 13 * MINUTE);
+  unread.forget(1);
+  assert.equal(unread.send(2, 7, true, reply(1, 6 * MIB), 0)?.length, 2);
 });
 
 test("a client cannot answer pings that it did not read", () => {
@@ -152,8 +171,10 @@ test("transfers are limited by address, by session and by memory", () => {
   assert.ok(transfers.isShort(1) && !transfers.grow(1, 1), "its share");
   transfers.shrink(1, MIB);
   assert.ok(transfers.grow(1, MIB));
-  for (const label of [2, 3, 4]) while (transfers.grow(label, MIB));
-  assert.ok(transfers.grow(5, MIB), "others leave some free");
+  for (let label = 2; label < 9; label += 1) {
+    for (const bytes of [4 * MIB, MIB]) while (transfers.grow(label, bytes));
+  }
+  assert.ok(transfers.grow(9, MIB), "others leave some free");
 });
 
 test("only a pong is read as one", () => {

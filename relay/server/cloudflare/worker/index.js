@@ -202,7 +202,10 @@ export class Relay extends DurableObject {
   }
 
   async #tick() {
-    for (const id of this.#unread.late(Date.now())) this.#end(id, 1013);
+    for (const id of this.#unread.late(Date.now())) {
+      if (this.#open.has(id)) this.#end(id, 1013);
+      else this.#forget(id);
+    }
     this.carryOut(this.run((relay) => relay.tick(Date.now()), "tick"));
     const held = this.relay.held();
     if (held) {
@@ -343,26 +346,37 @@ export class Relay extends DurableObject {
     } catch {}
   }
 
-  /** The socket of a connection is gone. */
-  #gone(socket) {
-    const id = socket.deserializeAttachment()?.id;
+  #forget(id) {
     this.#closing.delete(id);
     this.#unread.forget(id);
+  }
+
+  /**
+   * The client closed a connection, or it broke (`isBroken`). One closed with something unread
+   * counts for a time: the client may keep the network's connection, and the bytes stay here.
+   */
+  async #gone(socket, isBroken) {
+    const { id, label } = socket.deserializeAttachment() ?? {};
+    if (id === undefined) return;
+    if (!isBroken && this.#unread.lingers(id, Date.now())) this.#closing.set(id, label);
+    else this.#forget(id);
     if (this.#open.delete(id)) this.run((relay) => relay.close(id, Date.now()), "close");
     try {
       socket.serializeAttachment(null);
     } catch {}
+    await this.plan();
   }
 
-  webSocketClose(socket, closeCode) {
-    this.#gone(socket);
+  async webSocketClose(socket, closeCode) {
     try {
       socket.close(closeCode === 1005 || closeCode === 1006 ? 1000 : closeCode);
     } catch {}
+    // 1006 is never sent: the connection broke.
+    await this.#gone(socket, closeCode === 1006);
   }
 
-  webSocketError(socket) {
-    this.#gone(socket);
+  async webSocketError(socket) {
+    await this.#gone(socket, true);
   }
 }
 
