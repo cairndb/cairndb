@@ -62,9 +62,13 @@ fn connections_are_limited_overall_and_per_address() {
         &folder.0.join("small.sqlite3"),
         &[("CAIRNDB_RELAY_MAX_CONNECTIONS", "2")],
     );
+    std::thread::sleep(Duration::from_millis(300));
     let mut first = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let mut second = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    assert!(answers(&mut first, 10_000) && answers(&mut second, 10_000));
+    // Twice: one past the limit is answered once, then closed.
+    for stream in [&mut first, &mut second] {
+        assert!(answers(stream, 10_000) && answers(stream, 10_000));
+    }
     let answer = |request: &str| {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
