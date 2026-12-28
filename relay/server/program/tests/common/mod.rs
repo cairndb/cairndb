@@ -5,6 +5,7 @@
 #![allow(dead_code, reason = "each test file uses part of it")]
 
 pub mod attachments;
+pub mod batches;
 pub mod storage;
 
 use std::fs::File;

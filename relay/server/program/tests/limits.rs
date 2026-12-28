@@ -11,6 +11,7 @@ use std::time::Duration;
 use tungstenite::Message;
 use tungstenite::stream::MaybeTlsStream;
 
+use common::batches::*;
 use common::*;
 
 /// Connections are limited, overall and per client address: past the overall limit the relay
@@ -299,57 +300,6 @@ fn a_large_message_before_a_login_is_refused_before_it_is_all_read() {
         !matches!(body, Wire::Error { code, .. } if code == ErrorCode::TooLarge.code()),
         "{body:?}"
     );
-}
-
-/// Fills A's database with 5 MiB of batches, 1 MiB each, so that a `fetchBatches` with `maxBytes`
-/// 4 MiB is answered with 4 of them.
-fn store_batches(socket: &mut tungstenite::WebSocket<MaybeTlsStream<TcpStream>>) {
-    use cairndb_sync::batch::Header;
-    use cairndb_sync::protocol::{Body as Wire, Outcome, Value};
-
-    for number in 1..=5 {
-        let header = Header {
-            suite: 1,
-            sync_id: SYNC_ID,
-            device_id: [1; 16],
-            number,
-            epoch: 1,
-        };
-        let mut batch = header.to_bytes().to_vec();
-        batch.resize(1 << 20, 7);
-        let put = Wire::PutBatches {
-            sync_id: SYNC_ID,
-            batches: vec![batch],
-        };
-        let stored = Outcome {
-            code: 0,
-            value: Value::Uint(0),
-        };
-        assert_eq!(
-            request(socket, 100 + u32::try_from(number).unwrap(), put),
-            Wire::Results {
-                results: vec![stored]
-            }
-        );
-    }
-}
-
-/// A `fetchBatches` of the 4 batches that fit in 4 MiB.
-fn fetch() -> cairndb_sync::protocol::Body {
-    cairndb_sync::protocol::Body::FetchBatches {
-        sync_id: SYNC_ID,
-        since: std::collections::BTreeMap::new(),
-        max_bytes: 4 << 20,
-    }
-}
-
-/// Sends `count` requests of [`fetch`], with ids from 1, and reads no reply.
-fn ask_for_batches(socket: &mut tungstenite::WebSocket<MaybeTlsStream<TcpStream>>, count: u32) {
-    for id in 1..=count {
-        let request = cairndb_sync::protocol::Message::new(id, fetch()).encode();
-        socket.write(Message::Binary(request.into())).unwrap();
-    }
-    socket.flush().unwrap();
 }
 
 /// A client that asks for much and reads none of it does not hold up other clients: with the
