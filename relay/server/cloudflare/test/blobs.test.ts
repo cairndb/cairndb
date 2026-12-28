@@ -46,6 +46,8 @@ class FixedLengthStream {
   }
 }
 Object.assign(globalThis, { FixedLengthStream });
+// An answer holds the stream it was given, so nobody else can cancel it.
+ReadableStream.prototype.cancel = () => Promise.reject(new TypeError("locked"));
 
 const PART = 4 << 20;
 
@@ -109,6 +111,24 @@ test("a body that goes on past its end is refused however it is cut", async () =
     await assert.rejects(refused, (error) => error === code("malformed"));
     assert.equal(stored, 0, `${pieces}`);
   }
+});
+
+test("an upload whose end does not come is whole all the same", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  let stored = 0;
+  const object = objectWith({
+    start_upload: () => undefined,
+    put_blob: () => {
+      stored += 1;
+      return 5;
+    },
+  });
+  const body = new ReadableStream({ start: (to) => to.enqueue(new Uint8Array(5)) });
+  const answer = ask(object, "PUT", { "content-range": "bytes 0-4/5" }, body);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(60_000);
+  assert.equal((await answer).status, 200);
+  assert.equal(stored, 1);
 });
 
 test("refused uploads take no place among the transfers", async (t) => {

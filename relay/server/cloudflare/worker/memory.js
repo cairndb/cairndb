@@ -13,11 +13,40 @@ const TRANSFERS = 100;
 /** How long a client waits that has as many transfers as it may, or finds no memory. */
 const WAIT = 1_000;
 
+/** Memory in pools, each shared by the addresses. */
+class Shares {
+  #pools;
+  /** The bytes taken, by pool, and by pool and address. */
+  #taken = new Map();
+
+  constructor(pools) {
+    this.#pools = pools;
+  }
+
+  /**
+   * Whether an address may take `bytes` more: up to its share, and never more in all than it leaves
+   * free. So a few addresses cannot take a whole pool, however long they hold what they have.
+   */
+  fits(label, pool, bytes) {
+    const { all, address } = this.#pools[pool];
+    const free = all - (this.#taken.get(pool) ?? 0);
+    return (this.#taken.get(`${pool} ${label}`) ?? 0) + bytes <= Math.min(address, free);
+  }
+
+  add(label, pool, bytes) {
+    for (const key of [pool, `${pool} ${label}`]) {
+      const taken = (this.#taken.get(key) ?? 0) + bytes;
+      if (taken === 0) this.#taken.delete(key);
+      else this.#taken.set(key, taken);
+    }
+  }
+}
+
 /** The blob transfers under way, by address and by session token, and the bytes they hold. */
 export class Transfers {
   #byKey = new Map();
   #count = 0;
-  #bytes = 0;
+  #bytes = new Shares({ transfers: { all: TRANSFER_BYTES, address: TRANSFER_BYTES / 4 } });
   #perAddress;
 
   constructor(perAddress) {
@@ -49,21 +78,21 @@ export class Transfers {
     };
   }
 
-  /** Takes `bytes` of the memory, if they are free. */
-  grow(bytes) {
-    if (this.#bytes + bytes > TRANSFER_BYTES) return false;
-    this.#bytes += bytes;
+  /** Takes `bytes` of the memory for an address, if it may have them. */
+  grow(label, bytes) {
+    if (!this.#bytes.fits(label, "transfers", bytes)) return false;
+    this.#bytes.add(label, "transfers", bytes);
     return true;
   }
 
-  /** Whether half of the memory is taken: then downloads are shorter. */
-  isShort() {
-    return this.#bytes > TRANSFER_BYTES / 2;
+  /** Whether half of the memory, or of what the address may have, is taken: downloads are shorter. */
+  isShort(label) {
+    return !this.#bytes.fits(label, "transfers", TRANSFER_BYTES / 8 + 1);
   }
 
   /** Gives `bytes` back. */
-  shrink(bytes) {
-    this.#bytes -= bytes;
+  shrink(label, bytes) {
+    this.#bytes.add(label, "transfers", -bytes);
   }
 }
 
@@ -95,98 +124,86 @@ const SMALL = 8 << 10;
 /** What a message takes beside its bytes, about. */
 const EACH = 256;
 /** After this much in small messages the relay asks whether they were read. */
-const ASK_AFTER = 32 << 10;
+const ASK_AFTER = 8 << 10;
+/** What a connection may always leave unread, however much others hold: a login, or one mailbox. */
+const ALWAYS = 20 << 10;
 /**
- * What may be unread in all and by one address: of large replies, and of small messages. An address
- * may have two of the largest replies: a device asks for the next as soon as it has one, before its
- * `pong`.
+ * What may be unread in all and by one address: of large replies, of small messages, and of
+ * everything sent to connections without a login, which anyone can open. An address may have two of
+ * the largest replies: a device asks for the next as soon as it has one, before its `pong`.
  */
 const MOST = {
   large: { all: 40 << 20, address: 13 << 20 },
-  small: { all: 16 << 20, address: 4 << 20 },
+  small: { all: 8 << 20, address: 2 << 20 },
+  noLogin: { all: 4 << 20, address: 256 << 10 },
 };
-/** Small messages of one socket. */
-const SMALL_OF_SOCKET = 1 << 20;
-/** How long a socket may take to read what it was sent. */
+/** How long a socket may take to read what it was sent, and at most while it reads the rest. */
 const READ_TIME = 5 * 60_000;
+const LONGEST_READ = 15 * 60_000;
 
 /**
  * What each WebSocket was sent and has not read. The platform does not say how much waits in its
- * buffers, so the relay asks the device: after a large message, or many small ones, it sends a
+ * buffers, so the relay asks the device: after a large message, or some small ones, it sends a
  * `ping`, whose `pong` comes back only once everything before it was read (spec/sync.md section
- * 4.2). The ping's id is random, so that a client cannot answer one that it did not read.
+ * 4.2). The ping's id is random, so that a client cannot answer one that it did not read. A
+ * connection counts until its socket is gone, also after the relay closed it.
  */
 export class Unread {
   /**
-   * For each connection: its label, the small bytes since its last ping, and its pings without an
-   * answer, each with what it asks about. Only that counts for the address and in all.
+   * For each connection: its label, the small bytes since its last ping, which count for no pool
+   * yet, and its pings without an answer, each with the bytes that it asks about and their pool.
    */
   #open = new Map();
-  #all = { large: 0, small: 0 };
-  #byLabel = new Map();
-
-  #add(label, kind, bytes) {
-    const ofLabel = this.#byLabel.get(label) ?? { large: 0, small: 0 };
-    ofLabel[kind] += bytes;
-    this.#all[kind] += bytes;
-    if (ofLabel.large === 0 && ofLabel.small === 0) this.#byLabel.delete(label);
-    else this.#byLabel.set(label, ofLabel);
-  }
-
-  #fits(label, kind, bytes) {
-    const ofLabel = this.#byLabel.get(label)?.[kind] ?? 0;
-    return ofLabel + bytes <= MOST[kind].address && this.#all[kind] + bytes <= MOST[kind].all;
-  }
+  #shares = new Shares(MOST);
 
   /**
    * What to send for `message` to the connection `id`: the message or its refusal, with a `ping`
    * after it if one is due. Nothing when the socket must be closed.
    */
-  send(id, label, message, now) {
-    const bytes = message.byteLength + EACH;
-    if (message.byteLength > SMALL) {
-      if (this.#fits(label, "large", bytes)) return this.#ask(id, label, message, bytes, now);
-      // Only a reply can be asked for again.
-      const refusal = refuse_reply(message, WAIT);
-      return refusal && this.send(id, label, refusal, now);
-    }
+  send(id, label, isLoggedIn, message, now) {
     const open = this.#opened(id, label);
-    open.since += bytes;
-    if (open.since < ASK_AFTER) return [message];
-    const unread = open.pings.reduce((sum, { small }) => sum + small, open.since);
-    if (unread > SMALL_OF_SOCKET || !this.#fits(label, "small", open.since)) return undefined;
-    return this.#ask(id, label, message, 0, now);
+    const isLarge = message.byteLength > SMALL;
+    const bytes = message.byteLength + EACH;
+    if (!isLarge && open.since + bytes < ASK_AFTER) {
+      open.since += bytes;
+      return [message];
+    }
+    const pool = isLoggedIn ? (isLarge ? "large" : "small") : "noLogin";
+    const asked = open.since + bytes;
+    if (this.held(id) + bytes > ALWAYS && !this.#shares.fits(label, pool, asked)) {
+      // Only a reply can be asked for again.
+      const refusal = isLarge ? refuse_reply(message, WAIT) : undefined;
+      return refusal && this.send(id, label, isLoggedIn, refusal, now);
+    }
+    open.since = 0;
+    const ask = this.#newId(open);
+    this.#hold(open, { id: ask, pool, bytes: asked, until: now + READ_TIME, sent: now });
+    return [message, ping(ask)];
   }
 
   #opened(id, label) {
     let open = this.#open.get(id);
     if (!open) {
-      open = { label, since: 0, pings: [] };
+      open = { label, since: 0, pings: [], isClosing: false };
       this.#open.set(id, open);
     }
     return open;
   }
 
-  /** `message` with a ping after it, which asks about `large` bytes and the small ones before. */
-  #ask(id, label, message, large, now) {
-    const open = this.#opened(id, label);
-    const small = open.since;
-    open.since = 0;
-    this.#add(label, "large", large);
-    this.#add(label, "small", small);
-    let asked = 0;
-    while (asked === 0 || open.pings.some((sent) => sent.id === asked)) {
-      [asked] = crypto.getRandomValues(new Uint32Array(1));
+  #newId(open) {
+    for (;;) {
+      const [id] = crypto.getRandomValues(new Uint32Array(1));
+      if (id !== 0 && !open.pings.some((sent) => sent.id === id)) return id;
     }
-    open.pings.push({ id: asked, large, small, until: now + READ_TIME });
-    return [message, ping(asked)];
+  }
+
+  #hold(open, asked) {
+    open.pings.push(asked);
+    this.#shares.add(open.label, asked.pool, asked.bytes);
   }
 
   #giveBack(label, pings) {
-    for (const { large, small } of pings) {
-      this.#add(label, "large", -large);
-      this.#add(label, "small", -small);
-    }
+    for (const { pool, bytes } of pings) this.#shares.add(label, pool, -bytes);
   }
 
   /** The connection `id` answered the ping `asked`: it read everything before it. */
@@ -195,29 +212,53 @@ export class Unread {
     const at = open?.pings.findIndex((sent) => sent.id === asked) ?? -1;
     if (at < 0) return;
     this.#giveBack(open.label, open.pings.splice(0, at + 1));
-    // It reads: the rest has its time from now.
-    for (const sent of open.pings) sent.until = now + READ_TIME;
+    // It reads: the rest has its time from now, within bounds.
+    for (const ping of open.pings) ping.until = Math.min(now + READ_TIME, ping.sent + LONGEST_READ);
   }
 
-  /** The connection `id` is gone. */
+  /** The bytes that the connection `id` may have unread. */
+  held(id) {
+    const open = this.#open.get(id);
+    return open ? open.pings.reduce((sum, { bytes }) => sum + bytes, open.since) : 0;
+  }
+
+  /** The relay closed the connection `id`: it counts until its socket is gone. */
+  closing(id) {
+    const open = this.#open.get(id);
+    if (open) open.isClosing = true;
+  }
+
+  /** Takes back what a connection held before the object slept. */
+  restore(id, label, held, isClosing) {
+    const open = this.#opened(id, label);
+    open.isClosing = isClosing;
+    if (isClosing && held > 0) this.#hold(open, { id: 0, pool: "large", bytes: held });
+    else open.since = held;
+  }
+
+  /** The socket of the connection `id` is gone. */
   forget(id) {
     const open = this.#open.get(id);
     if (open) this.#giveBack(open.label, open.pings);
     this.#open.delete(id);
   }
 
+  /** The open connections with something to read, and until when the first of it waits. */
+  #waiting() {
+    return [...this.#open]
+      .filter(([, open]) => !open.isClosing && open.pings.length > 0)
+      .map(([id, open]) => ({ id, until: open.pings[0].until }));
+  }
+
   /** The connections that took too long to read. */
   late(now) {
-    const isLate = ([, open]) => open.pings.length > 0 && open.pings[0].until <= now;
-    return [...this.#open].filter(isLate).map(([id]) => id);
+    return this.#waiting()
+      .filter(({ until }) => until <= now)
+      .map(({ id }) => id);
   }
 
   /** When the next one is late: the object must not sleep before, or the counts are lost. */
   until() {
-    let first = Number.POSITIVE_INFINITY;
-    for (const { pings } of this.#open.values()) {
-      if (pings.length > 0) first = Math.min(first, pings[0].until);
-    }
-    return first;
+    return Math.min(...this.#waiting().map(({ until }) => until), Number.POSITIVE_INFINITY);
   }
 }

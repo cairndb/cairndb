@@ -2,6 +2,8 @@
 
 use cairndb_relay::{Admission, Operator, parse_keys};
 
+/// The most connections by default: each may hold a little memory that no limit counts.
+const MAX_CONNECTIONS: usize = 4_000;
 /// How often a connection's silence is checked unless the operator sets another time: each check
 /// is an alarm, which is billed.
 const SILENCE_CHECK: u64 = 10 * 60_000;
@@ -43,6 +45,9 @@ pub fn operator(variables: &str) -> Result<Operator, String> {
                     .to_owned(),
             );
         }
+    }
+    if variable("CAIRNDB_RELAY_MAX_CONNECTIONS").is_none() {
+        operator.max_connections = MAX_CONNECTIONS;
     }
     if variable("CAIRNDB_RELAY_SILENCE_CHECK_MINUTES").is_none() {
         operator.settings.silence_check = SILENCE_CHECK;

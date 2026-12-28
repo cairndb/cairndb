@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { createServer } from "node:net";
+import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -134,6 +134,50 @@ test("connections are limited overall and per address", async () => {
     first.close();
     assert.ok(await until("a free place", () => open(origin)));
   }
+});
+
+/** A client that sends a text, which ends its connection, and answers nothing after. */
+function openAndLinger(origin: string): Promise<{ socket: Socket; status: string }> {
+  const { hostname, port } = new URL(origin);
+  const socket = connect(Number(port), hostname);
+  const key = Buffer.alloc(16, 1).toString("base64");
+  socket.write(
+    `GET /v1/sync HTTP/1.1\r\nHost: ${hostname}:${port}\r\nUpgrade: websocket\r\n` +
+      `Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${key}\r\n\r\n`,
+  );
+  return new Promise((resolve, reject) => {
+    socket.once("error", reject);
+    socket.once("data", (data) => {
+      // A masked text frame of one letter.
+      socket.write(Uint8Array.of(0x81, 0x81, 0, 0, 0, 0, 0x78));
+      resolve({ socket, status: data.toString("latin1").slice(9, 12) });
+    });
+  });
+}
+
+test("a connection that the relay closed counts until its socket is gone", async () => {
+  const relay = await startRelay({ CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS: "3" });
+  const clients = [];
+  for (let n = 0; n < 8; n += 1) {
+    clients.push(await openAndLinger(relay.origin));
+    await wait(100);
+  }
+  assert.deepEqual(
+    clients.map(({ status }) => status),
+    ["101", "101", "101", "429", "429", "429", "429", "429"],
+  );
+  const woke = () => relay.log.filter((line) => line.what === "woke").length;
+  const before = woke();
+  await wait(12_000);
+  assert.equal(await open(relay.origin), undefined, "after a sleep too");
+  assert.ok(woke() > before);
+  clients[0]?.socket.destroy();
+  const next = await until("a free place", () => open(relay.origin));
+  // One that closes as it should is gone at once.
+  next.send("x");
+  const last = await until("its place", () => open(relay.origin));
+  last.close();
+  for (const { socket } of clients) socket.destroy();
 });
 
 test("requests are limited per address, and no address is stored", async () => {

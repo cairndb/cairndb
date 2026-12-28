@@ -86,7 +86,7 @@ async function put(object, request, url, label, key) {
   const giveBack = object.transfers.take(label, key.token());
   try {
     const snapshot = url.searchParams.get("snapshot") === "1";
-    const upload = new Upload(object, key, snapshot, start, length, size);
+    const upload = new Upload(object, label, key, snapshot, start, length, size);
     const isWhole = await upload.run(request.body);
     await object.plan();
     if (isWhole) object.ctx.waitUntil(moveAttachments(object));
@@ -99,6 +99,7 @@ async function put(object, request, url, label, key) {
 /** One upload: its bytes are stored a part at a time. */
 class Upload {
   #object;
+  #label;
   #key;
   #snapshot;
   #size;
@@ -114,8 +115,9 @@ class Upload {
   #started = Date.now();
   #bought = 0;
 
-  constructor(object, key, snapshot, start, length, size) {
+  constructor(object, label, key, snapshot, start, length, size) {
     this.#object = object;
+    this.#label = label;
     this.#key = key;
     this.#snapshot = snapshot;
     this.#size = size;
@@ -194,7 +196,7 @@ class Upload {
     if (need > this.#part.byteLength) {
       const most = Math.min(PART, this.#end - this.#offset);
       const grown = Math.min(most, Math.max(need, STEP, 2 * this.#part.byteLength));
-      if (!this.#object.transfers.grow(grown - this.#part.byteLength)) {
+      if (!this.#object.transfers.grow(this.#label, grown - this.#part.byteLength)) {
         // Memory is short: what came is stored, and its memory filled again.
         if (this.#filled === 0) throw new TooMany(1_000);
         this.#store();
@@ -217,7 +219,7 @@ class Upload {
   }
 
   #release() {
-    this.#object.transfers.shrink(this.#part.byteLength);
+    this.#object.transfers.shrink(this.#label, this.#part.byteLength);
     this.#part = new Uint8Array(0);
     this.#filled = 0;
     this.#hold = Number.POSITIVE_INFINITY;
@@ -230,14 +232,14 @@ async function get(object, request, label, key) {
   const giveBack = object.transfers.take(label, key.token());
   let held = 0;
   const done = () => {
-    object.transfers.shrink(held);
+    object.transfers.shrink(label, held);
     held = 0;
     giveBack();
   };
   try {
     // The bytes of a part are in memory until the client has read them.
-    const most = object.transfers.isShort() ? SHORT_PART : PART;
-    if (!object.transfers.grow(most)) throw new TooMany(1_000);
+    const most = object.transfers.isShort(label) ? SHORT_PART : PART;
+    if (!object.transfers.grow(label, most)) throw new TooMany(1_000);
     held = most;
     const last = Math.min(end ?? Number.MAX_SAFE_INTEGER, start + most);
     let found;
@@ -254,7 +256,7 @@ async function get(object, request, label, key) {
     const body = isInR2 ? await fromR2(object, key, found) : what;
     // What comes from R2 passes through, a little at a time.
     const kept = Math.min(held, isInR2 ? 4 * STEP : length);
-    object.transfers.shrink(held - kept);
+    object.transfers.shrink(label, held - kept);
     held = kept;
     const headers = {
       "content-length": String(length),
