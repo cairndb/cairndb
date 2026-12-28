@@ -7,7 +7,7 @@ import { RULES, TooMany } from "./http.js";
 import { ping, refuse_reply } from "./pkg/cairndb_relay_cloudflare.js";
 
 /** The memory for the parts of uploads and the answers of downloads. */
-const TRANSFER_BYTES = 32 << 20;
+const TRANSFER_BYTES = { all: 24 << 20, address: 8 << 20, first: 1 << 20, reserve: 8 << 20 };
 /** Transfers at once in all: each has buffers of the platform's too. */
 const TRANSFERS = 100;
 /** How long a client waits that has as many transfers as it may, or finds no memory. */
@@ -25,12 +25,14 @@ class Shares {
 
   /**
    * Whether an address may take `bytes` more: up to its share, and never more in all than it leaves
-   * free. So a few addresses cannot take a whole pool, however long they hold what they have.
+   * free. So a few addresses cannot take a whole pool, however long they hold what they have. Some
+   * pools have a reserve beside, for addresses that hold no more than `first`.
    */
   fits(label, pool, bytes) {
-    const { all, address } = this.#pools[pool];
-    const free = all - (this.#taken.get(pool) ?? 0);
-    return (this.#taken.get(`${pool} ${label}`) ?? 0) + bytes <= Math.min(address, free);
+    const { all, address, first = 0, reserve = 0 } = this.#pools[pool];
+    const left = all - (this.#taken.get(pool) ?? 0) - bytes;
+    const taken = (this.#taken.get(`${pool} ${label}`) ?? 0) + bytes;
+    return taken <= Math.min(address, left) || (taken <= first && left + reserve >= 0);
   }
 
   add(label, pool, bytes) {
@@ -46,7 +48,7 @@ class Shares {
 export class Transfers {
   #byKey = new Map();
   #count = 0;
-  #bytes = new Shares({ transfers: { all: TRANSFER_BYTES, address: TRANSFER_BYTES / 4 } });
+  #bytes = new Shares({ transfers: TRANSFER_BYTES });
   #perAddress;
 
   constructor(perAddress) {
@@ -87,7 +89,7 @@ export class Transfers {
 
   /** Whether half of the memory, or of what the address may have, is taken: downloads are shorter. */
   isShort(label) {
-    return !this.#bytes.fits(label, "transfers", TRANSFER_BYTES / 8 + 1);
+    return !this.#bytes.fits(label, "transfers", TRANSFER_BYTES.address / 2 + 1);
   }
 
   /** Gives `bytes` back. */
@@ -133,13 +135,19 @@ const ALWAYS = 20 << 10;
  * the largest replies: a device asks for the next as soon as it has one, before its `pong`.
  */
 const MOST = {
-  large: { all: 40 << 20, address: 13 << 20 },
+  large: { all: 36 << 20, address: 13 << 20, first: 320 << 10, reserve: 4 << 20 },
   small: { all: 8 << 20, address: 2 << 20 },
   noLogin: { all: 4 << 20, address: 256 << 10 },
 };
 /** How long a socket may take to read what it was sent, and at most while it reads the rest. */
 const READ_TIME = 5 * 60_000;
 const LONGEST_READ = 15 * 60_000;
+/**
+ * How long what a client did not read counts after the client closed the connection: at least, and
+ * in bytes a millisecond. The platform tells of the close at once, and goes on sending.
+ */
+const LINGERS = 60_000;
+const LEAST_RATE = (16 << 10) / 1000;
 
 /**
  * What each WebSocket was sent and has not read. The platform does not say how much waits in its
@@ -236,6 +244,18 @@ export class Unread {
     else open.since = held;
   }
 
+  /**
+   * The client closed the connection `id`. Whether it may still have something to read: then it
+   * counts for a time, until `late` names it.
+   */
+  lingers(id, now) {
+    const open = this.#open.get(id);
+    if (!open || open.pings.length === 0) return false;
+    open.isClosing = false;
+    open.pings[0].until = now + Math.max(LINGERS, this.held(id) / LEAST_RATE);
+    return true;
+  }
+
   /** The socket of the connection `id` is gone. */
   forget(id) {
     const open = this.#open.get(id);
@@ -243,14 +263,14 @@ export class Unread {
     this.#open.delete(id);
   }
 
-  /** The open connections with something to read, and until when the first of it waits. */
+  /** The connections with something to read whose time is counted, and until when the first of it waits. */
   #waiting() {
     return [...this.#open]
       .filter(([, open]) => !open.isClosing && open.pings.length > 0)
       .map(([id, open]) => ({ id, until: open.pings[0].until }));
   }
 
-  /** The connections that took too long to read. */
+  /** The connections whose time to read is over. */
   late(now) {
     return this.#waiting()
       .filter(({ until }) => until <= now)

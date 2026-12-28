@@ -153,7 +153,13 @@ test("a file that R2 does not delete is left for the next time", async (t) => {
   t.mock.method(console, "warn", () => {});
   const names = ["a", "b", "c"];
   let calls = 0;
+  let left = 3;
   const relay = {
+    // Of a move that was cut off.
+    remove_moved_bytes: () => {
+      left -= 1;
+      return left > 0;
+    },
     start_move: () => undefined,
     // The one after `after` by name, or else the first, as the relay gives them.
     object_to_delete: (after: string) => names.find((name) => name > after) ?? names[0],
@@ -168,5 +174,6 @@ test("a file that R2 does not delete is left for the next time", async (t) => {
   };
   await moveAttachments(objectWith(relay, { CONTENT: files }));
   assert.deepEqual(names, ["a", "c"]);
+  assert.equal(left, 0);
   assert.equal(calls, 3);
 });
