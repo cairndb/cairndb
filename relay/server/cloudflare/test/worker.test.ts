@@ -136,8 +136,15 @@ test("connections are limited overall and per address", async () => {
   }
 });
 
-/** A client that sends a text, which ends its connection, and answers nothing after. */
-function openAndLinger(origin: string): Promise<{ socket: Socket; status: string }> {
+/** A frame of a client, whose mask is zero. */
+const frame = (opcode: number, ...bytes: number[]) =>
+  Uint8Array.of(0x80 | opcode, 0x80 | bytes.length, 0, 0, 0, 0, ...bytes);
+
+/** A client that sends `frames` and keeps its TCP connection open, whatever comes. */
+function openAndLinger(
+  origin: string,
+  frames: Uint8Array[],
+): Promise<{ socket: Socket; status: string }> {
   const { hostname, port } = new URL(origin);
   const socket = connect(Number(port), hostname);
   const key = Buffer.alloc(16, 1).toString("base64");
@@ -148,8 +155,7 @@ function openAndLinger(origin: string): Promise<{ socket: Socket; status: string
   return new Promise((resolve, reject) => {
     socket.once("error", reject);
     socket.once("data", (data) => {
-      // A masked text frame of one letter.
-      socket.write(Uint8Array.of(0x81, 0x81, 0, 0, 0, 0, 0x78));
+      socket.write(Buffer.concat(frames));
       resolve({ socket, status: data.toString("latin1").slice(9, 12) });
     });
   });
@@ -159,7 +165,8 @@ test("a connection that the relay closed counts until its socket is gone", async
   const relay = await startRelay({ CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS: "3" });
   const clients = [];
   for (let n = 0; n < 8; n += 1) {
-    clients.push(await openAndLinger(relay.origin));
+    // A text, for which the relay ends the connection.
+    clients.push(await openAndLinger(relay.origin, [frame(1, 0x78)]));
     await wait(100);
   }
   assert.deepEqual(
@@ -177,6 +184,21 @@ test("a connection that the relay closed counts until its socket is gone", async
   next.send("x");
   const last = await until("its place", () => open(relay.origin));
   last.close();
+  for (const { socket } of clients) socket.destroy();
+});
+
+test("a client that closes with something unread keeps its place for a time", async () => {
+  const relay = await startRelay({ CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS: "2" });
+  // `[60, 1]` is a ping: after enough answers the relay asks whether they were read.
+  const pings = Array.from({ length: 64 }, () => frame(2, 0x82, 0x18, 0x3c, 1));
+  const clients = [];
+  // 1000, and 1006, which only a dishonest client sends.
+  for (const code of [1000, 1006]) {
+    const close = frame(8, code >> 8, code & 255);
+    clients.push(await openAndLinger(relay.origin, [...pings, close]));
+  }
+  await wait(1_000);
+  assert.equal(await open(relay.origin), undefined, "both places are taken");
   for (const { socket } of clients) socket.destroy();
 });
 

@@ -240,7 +240,8 @@ export class Unread {
   restore(id, label, held, isClosing) {
     const open = this.#opened(id, label);
     open.isClosing = isClosing;
-    if (isClosing && held > 0) this.#hold(open, { id: 0, pool: "large", bytes: held });
+    // As before the sleep, a little that was not asked about counts for no pool.
+    if (isClosing && held >= ASK_AFTER) this.#hold(open, { id: 0, pool: "large", bytes: held });
     else open.since = held;
   }
 
