@@ -156,6 +156,18 @@ pub trait RelayStore {
     /// The store's error.
     fn begin(&mut self) -> Result<(), Self::Error>;
 
+    /// As [`RelayStore::begin`], for a transaction that writes nothing but sessions, of a login
+    /// or a dropped connection. The store may keep it without waiting for the disk, so that a
+    /// power cut takes it if no other write came after: the device then logs in again. It must
+    /// never keep a later transaction and lose this one, or lose any other kind.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn begin_sessions(&mut self) -> Result<(), Self::Error> {
+        self.begin()
+    }
+
     /// Keeps every write since [`RelayStore::begin`].
     ///
     /// # Errors
@@ -741,6 +753,13 @@ pub trait RelayStore {
     /// The store's error.
     fn put_session(&mut self, token_hash: &Hash, session: SessionRecord)
     -> Result<(), Self::Error>;
+
+    /// Makes every session that expires after `time` expire at `time`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn end_sessions_by(&mut self, time: u64) -> Result<(), Self::Error>;
 
     /// Deletes every session that expires at or before `time`.
     ///

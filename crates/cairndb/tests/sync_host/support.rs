@@ -318,6 +318,7 @@ impl RelayStore for Store {
         fn append_blob(&mut self, sync_id: &SyncId, address: &Hash, bytes: &[u8], hash_state: &[u8], now: u64) -> ();
         fn delete_blob(&mut self, sync_id: &SyncId, address: &Hash) -> ();
         fn put_session(&mut self, token_hash: &Hash, session: SessionRecord) -> ();
+        fn end_sessions_by(&mut self, time: u64) -> ();
         fn delete_sessions_until(&mut self, time: u64) -> ();
         fn put_mailbox_slot(&mut self, mailbox: &[u8; 16], slot: u64, body: &[u8], now: u64) -> ();
         fn delete_mailboxes_until(&mut self, time: u64) -> ();

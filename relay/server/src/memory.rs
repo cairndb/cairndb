@@ -653,6 +653,13 @@ impl RelayStore for MemoryStore {
         Ok(())
     }
 
+    fn end_sessions_by(&mut self, time: u64) -> Result<(), Infallible> {
+        for session in self.sessions.values_mut() {
+            session.expires = session.expires.min(time);
+        }
+        Ok(())
+    }
+
     fn delete_sessions_until(&mut self, time: u64) -> Result<(), Infallible> {
         self.sessions.retain(|_, session| session.expires > time);
         Ok(())
