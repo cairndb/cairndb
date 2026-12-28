@@ -70,17 +70,26 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         let Ok(due) = self.store.sweeps_due(now, SWEEP_DATABASES) else {
             return;
         };
-        if due.len() == SWEEP_DATABASES {
-            more = true;
-        }
-        // One that fails leaves its work for a later pass, and the others theirs done.
+        let is_full = due.len() == SWEEP_DATABASES;
+        // One that fails is tried again in an hour, so that it holds up neither the others of this
+        // pass nor those that wait for the next.
         for sync_id in due {
             let left = self.atomically(|relay| {
                 relay
                     .sweep_database(&sync_id, now)
                     .map_err(|refusal| refusal.code)
             });
-            more |= left == Ok(true);
+            let went_on = left.is_ok()
+                || self
+                    .atomically(|relay| {
+                        let later = now.saturating_add(SWEEP_INTERVAL);
+                        relay
+                            .store
+                            .set_sweep_at(&sync_id, Some(later))
+                            .map_err(failed)
+                    })
+                    .is_ok();
+            more |= left == Ok(true) || (is_full && went_on);
         }
         if more {
             self.next_sweep = now;

@@ -83,10 +83,11 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     pub(crate) fn find_mailbox_due(&mut self, now: u64) {
         self.mailbox_due = match self.store.oldest_mailbox() {
             Ok(None) => u64::MAX,
-            Ok(Some(created)) => created.saturating_add(MAILBOX_LIFETIME),
-            Err(_) => 0,
-        }
-        // One that could not be deleted, or found, is tried again in a minute.
-        .max(now.saturating_add(MINUTE));
+            Ok(Some(created)) if created.saturating_add(MAILBOX_LIFETIME) > now => {
+                created.saturating_add(MAILBOX_LIFETIME)
+            }
+            // One that could not be deleted, or found, is tried again in a minute.
+            Ok(Some(_)) | Err(_) => now.saturating_add(MINUTE),
+        };
     }
 }

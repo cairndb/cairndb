@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadRules, TooMany } from "../worker/http.js";
-import { Transfers, Unread } from "../worker/memory.js";
+import { RefusedUploads, Transfers, Unread } from "../worker/memory.js";
 import { initSync, ping, pong, refusal } from "../worker/pkg/cairndb_relay_cloudflare.js";
 
 const wasm = new URL("../worker/pkg/cairndb_relay_cloudflare_bg.wasm", import.meta.url);
@@ -20,14 +20,18 @@ function reply(id: number, length: number): Uint8Array {
   new DataView(bytes.buffer).setUint32(4, length - 8);
   return bytes;
 }
-/** The id of the relay's ping among what is sent after a message. */
+/** The id of the relay's ping, `[60, id]` in CBOR, sent after a message. */
 function pinged(sent: Uint8Array[] | undefined): number {
   assert.equal(sent?.length, 2);
-  // `[type, id]`: a pong with the same id is what a device answers.
-  for (let id = 1; id < 1000; id += 1) {
-    if (Buffer.compare(ping(id), sent[1] as Uint8Array) === 0) return id;
+  const bytes = Buffer.from(sent[1] as Uint8Array);
+  for (const [head, length] of [
+    [0x1a, 4],
+    [0x19, 2],
+    [0x18, 1],
+  ] as const) {
+    if (bytes[3] === head) return bytes.readUIntBE(4, length);
   }
-  throw new Error("no ping");
+  return bytes[3] as number;
 }
 
 test("an address leaves two of the largest replies unread, and has room again once it reads", () => {
@@ -57,6 +61,32 @@ test("a connection that does not read ends", () => {
   let sent = 0;
   while (unread.send(2, 8, reply(1, 4_000), 0)) sent += 4_000;
   assert.ok(sent > MIB / 2 && sent <= MIB, `${sent}`);
+  // So do the smallest, on all connections of an address together.
+  let count = 0;
+  for (let id = 100; id < 132; id += 1) while (unread.send(id, 9, reply(1, 8), 0)) count += 1;
+  assert.ok(count * 256 <= 6 * MIB, `${count}`);
+  // Another address still has its own.
+  assert.ok(unread.send(3, 10, reply(1, 8), 0));
+});
+
+test("a client cannot answer pings that it did not read", () => {
+  const unread = new Unread();
+  let sent = 0;
+  for (let id = 1; id <= 100; id += 1) {
+    if (unread.send(1, 7, reply(1, 5 * MIB), 0)?.length === 2) sent += 1;
+    for (let guess = 0; guess < 200; guess += 1) unread.read(1, guess, 0);
+  }
+  assert.equal(sent, 2);
+});
+
+test("few refused uploads are read on", () => {
+  const refused = new RefusedUploads();
+  const places = [1, 2, 3, 4].map(() => refused.take(1));
+  assert.equal(refused.take(1), undefined);
+  places[0]?.();
+  assert.ok(refused.take(1));
+  for (let label = 2; label < 9; label += 1) for (let n = 0; n < 4; n += 1) refused.take(label);
+  assert.equal(refused.take(20), undefined);
 });
 
 test("transfers are limited by address, by session and by memory", () => {

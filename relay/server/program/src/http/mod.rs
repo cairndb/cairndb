@@ -273,20 +273,22 @@ async fn admit(
     let Some(address) = client_address(shared, request.headers(), peer, from_proxy) else {
         return Ok(refusal(ErrorCode::Malformed));
     };
-    // The app's server asks for all its users from one address, so its requests do not count.
-    let is_app_server = accounts::is_app_server(shared, &request);
-    if !is_app_server && let Err(wait) = shared.rates.count(address, Instant::now()) {
-        return Ok(refusal_with(ErrorCode::RateLimited, Value::Uint(wait)));
-    }
-    request.extensions_mut().insert(Client {
-        address,
-        proxied: from_proxy && shared.client_address_header.is_some(),
-    });
     let origin = cors::origin(
         &shared.allowed_origins,
         shared.own_origin.as_deref(),
         request.headers(),
     );
+    // The app's server asks for all its users from one address, so its requests do not count.
+    let is_app_server = accounts::is_app_server(shared, &request);
+    if !is_app_server && let Err(wait) = shared.rates.count(address, Instant::now()) {
+        let mut refused = refusal_with(ErrorCode::RateLimited, Value::Uint(wait));
+        cors::allow(&origin, &mut refused);
+        return Ok(refused);
+    }
+    request.extensions_mut().insert(Client {
+        address,
+        proxied: from_proxy && shared.client_address_header.is_some(),
+    });
     if cors::is_preflight(request.method()) && origin != cors::Origin::Unchecked {
         return Ok(cors::preflight(&origin));
     }

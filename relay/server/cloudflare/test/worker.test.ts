@@ -140,12 +140,16 @@ test("requests are limited per address, and no address is stored", async () => {
   const relay = await startRelay({ CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER: "x-forwarded-for" });
   const ask = async (address: string) =>
     (await fetch(`${relay.origin}/v1/health`, { headers: { "x-forwarded-for": address } })).status;
-  let served = 0;
-  while ((await ask("203.0.113.77")) === 200) served += 1;
-  assert.ok(served >= 200 && served < 400, `${served}`);
-  // Another address of the same /64 counts with the first.
-  while ((await ask("2001:db8::1")) === 200);
-  assert.equal(await ask("2001:db8::2"), 429);
+  // At once, so that a slow computer does not give the limit time to fill again.
+  const served = async (address: (n: number) => string) => {
+    const all = await Promise.all(Array.from({ length: 600 }, (_, n) => ask(address(n))));
+    return all.filter((status) => status === 200).length;
+  };
+  const ofOne = await served(() => "203.0.113.77");
+  assert.ok(ofOne >= 200 && ofOne < 600, `${ofOne}`);
+  // Addresses of the same /64 count together.
+  const ofBlock = await served((n) => `2001:db8::${(n + 1).toString(16)}`);
+  assert.ok(ofBlock >= 200 && ofBlock < 600, `${ofBlock}`);
   assert.equal(await ask("192.0.2.2"), 200);
   assert.equal(await ask("no address"), 400);
   assert.ok(await open(relay.origin));

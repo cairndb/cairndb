@@ -11,15 +11,20 @@ pub fn label_key(db: &Connection, fresh: [u8; 32]) -> Result<[u8; 32]> {
     Ok(fresh)
 }
 
-/// Whether the operator's `CAIRNDB_RELAY_ACCEPT_CLOCK=1` is new: it holds for one deletion pass, and
-/// the relay reads its variables again each time it wakes. Taking the variable away and setting it
-/// again makes it new again.
-pub fn accept_clock(db: &Connection, is_set: bool) -> Result<bool> {
-    let before = get(db, "accept_clock")?.is_some_and(|kept| kept[0] == 1);
-    if before != is_set {
-        put(db, "accept_clock", [u8::from(is_set); 32])?;
+/// Whether the operator's `CAIRNDB_RELAY_ACCEPT_CLOCK=1` still holds: it is for one deletion pass,
+/// and the relay reads its variables again each time it wakes. Taking the variable away and setting
+/// it again makes it hold again.
+pub fn accepts_clock(db: &Connection, is_set: bool) -> Result<bool> {
+    let is_used = get(db, "clock_accepted")?.is_some_and(|kept| kept[0] == 1);
+    if is_used && !is_set {
+        put(db, "clock_accepted", [0; 32])?;
     }
-    Ok(is_set && !before)
+    Ok(is_set && !is_used)
+}
+
+/// A deletion pass ran with the clock accepted.
+pub fn clock_accepted(db: &Connection) -> Result<()> {
+    put(db, "clock_accepted", [1; 32])
 }
 
 fn get(db: &Connection, name: &str) -> Result<Option<[u8; 32]>> {
