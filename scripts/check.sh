@@ -90,6 +90,8 @@ wasm_build() {
   # The package's second build, with encryption at rest.
   step "rust: wasm clippy, encryption build" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
     cargo clippy --locked -p cairndb-wasm --features encryption --target wasm32-unknown-unknown -- -D warnings
+  step "rust: wasm clippy, relay on Cloudflare" env CC_wasm32_unknown_unknown="$CLANG" AR_wasm32_unknown_unknown="$AR" \
+    cargo clippy --locked -p cairndb-relay-cloudflare -p cairndb-durable-sqlite -p cairndb-relay-sqlite --target wasm32-unknown-unknown -- -D warnings
   # The cryptography's vectors and known-answer tests, and the sync crate's vectors and tests,
   # in WebAssembly too (ADR 0011 section 7), under Node, through wasm-bindgen's test runner.
   if command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
@@ -159,6 +161,7 @@ js_checks() {
   # The relay program, which the sync tests and the sync example run on localhost.
   step "js: relay program for the sync tests" cargo build --locked -p cairndb-relay-server
   step "js: tests" "${PNPM[@]}" -r run test
+  js_relay_on_cloudflare
   step "js: build" "${PNPM[@]}" -r --filter '!cairndb-site' run build
   js_size
   js_readme_node
@@ -166,6 +169,16 @@ js_checks() {
   js_browser_tests
   js_packed_install
   site_checks
+}
+
+# The relay on Cloudflare, in Cloudflare's runtime on this computer (relay/server/cloudflare).
+js_relay_on_cloudflare() {
+  if [ ! -f bindings/js/src/wasm/encryption/cairndb_wasm_bg.wasm ]; then
+    skip "js: relay on Cloudflare" "no wasm build"
+    return
+  fi
+  step "js: relay on Cloudflare, build" env CLANG_DIR="${CLANG_DIR:-}" node relay/server/cloudflare/scripts/build.ts
+  step "js: relay on Cloudflare, tests" node relay/server/cloudflare/scripts/test.ts
 }
 
 # What a browser downloads of the package, against the limits in bindings/js/size-limits.json.

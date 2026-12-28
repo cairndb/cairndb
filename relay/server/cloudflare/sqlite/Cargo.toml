@@ -1,0 +1,16 @@
+[package]
+name = "cairndb-durable-sqlite"
+description = "What the relay's store uses of rusqlite, over a Cloudflare Durable Object's SQL API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+
+[lints]
+workspace = true

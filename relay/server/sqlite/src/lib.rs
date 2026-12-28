@@ -26,12 +26,17 @@
 //!   its bytes so far, so the last part only finishes the hash. With an object storage, attachment
 //!   content leaves the file once an object holds it (`objects`).
 
+// On Cloudflare, the parts of `rusqlite` used here come from a crate of ours with the same names.
+#[cfg(target_family = "wasm")]
+extern crate cairndb_durable_sqlite as rusqlite;
+
 mod accounts;
 mod objects;
 #[cfg(test)]
 mod power_cut;
 
 use std::collections::BTreeMap;
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
 use cairndb_relay::{
@@ -228,10 +233,21 @@ impl SqliteStore {
     /// # Errors
     ///
     /// SQLite's error: the file cannot be opened or created, or another process holds it.
+    #[cfg(not(target_family = "wasm"))]
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let db = Connection::open(path)?;
         // Another process holding the store is an error at once, not after a wait.
         db.busy_timeout(std::time::Duration::ZERO)?;
+        Self::prepare(db)
+    }
+
+    /// The store in the SQLite of the Durable Object that `db` reaches.
+    ///
+    /// # Errors
+    ///
+    /// The platform's error, or it holds something else than a store of this format.
+    #[cfg(target_family = "wasm")]
+    pub fn of_object(db: Connection) -> rusqlite::Result<Self> {
         Self::prepare(db)
     }
 

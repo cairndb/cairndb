@@ -43,3 +43,6 @@ Thumbs.db
 
 # Claude Code local settings
 .claude/settings.local.json
+
+# The relay on Cloudflare: its built WebAssembly.
+/relay/server/cloudflare/worker/pkg/

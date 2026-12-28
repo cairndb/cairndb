@@ -2,7 +2,7 @@
 //! blob requests it makes.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -102,7 +102,7 @@ impl World {
     /// What the relay says when started without the storage's settings, which it must refuse; it
     /// is killed before.
     pub fn refusal_without_storage(&self) -> String {
-        let mut relay = Command::new(env!("CARGO_BIN_EXE_cairndb-relay"))
+        let mut relay = super::relay_command()
             .env("CAIRNDB_RELAY_ORIGIN", super::origin(self.port))
             .env("CAIRNDB_RELAY_LISTEN", format!("127.0.0.1:{}", self.port))
             .env("CAIRNDB_RELAY_STORE", self.path())

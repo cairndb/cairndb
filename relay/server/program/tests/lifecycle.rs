@@ -4,8 +4,6 @@
 
 mod common;
 
-use std::process::Command;
-
 use common::*;
 
 #[test]
@@ -13,7 +11,7 @@ fn the_health_command_says_whether_the_relay_answers() {
     let port = free_port();
     let folder = Folder::new("health");
     let health = |port: u16| {
-        Command::new(env!("CARGO_BIN_EXE_cairndb-relay"))
+        relay_command()
             .arg("health")
             .env("CAIRNDB_RELAY_LISTEN", format!("0.0.0.0:{port}"))
             .output()

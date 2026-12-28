@@ -11,8 +11,14 @@ publish.workspace = true
 [dependencies]
 cairndb-relay.workspace = true
 cairndb-sync.workspace = true
-rusqlite = { workspace = true, features = ["bundled", "fallible_uint"] }
 sha2.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rusqlite = { workspace = true, features = ["bundled", "fallible_uint"] }
+
+# On Cloudflare the file is a Durable Object's own SQLite, reached through its API.
+[target.'cfg(target_family = "wasm")'.dependencies]
+cairndb-durable-sqlite.workspace = true
 
 [dev-dependencies]
 cairndb-crypto = { workspace = true, features = ["os-random"] }
