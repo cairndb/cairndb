@@ -362,11 +362,12 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         sync_id: &SyncId,
         now: u64,
     ) -> Result<Fingerprint, ErrorCode> {
+        let token = sha256(token);
         let session = self
             .store
-            .session(&sha256(token))
+            .session(&token)
             .map_err(failed)?
-            .filter(|s| now < s.expires && !s.identity)
+            .filter(|s| now < s.expires && !s.identity && self.token_stands(&token, now))
             .ok_or(ErrorCode::Unauthenticated)?;
         let device = *session
             .signers

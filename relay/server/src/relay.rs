@@ -16,7 +16,7 @@ use crate::access::{Access, Open};
 use crate::database::Database;
 use crate::limits::Limits;
 use crate::settings::{
-    BETWEEN_RETURNS, LOGIN_WAIT, LONGEST_SPREAD, PUSH_INTERVAL, SILENCE, Settings,
+    BETWEEN_RETURNS, LOGIN_WAIT, LONGEST_SPREAD, MINUTE, PUSH_INTERVAL, SILENCE, Settings,
     TOKEN_AFTER_CLOSE,
 };
 use crate::store::RelayStore;
@@ -67,6 +67,13 @@ pub struct Relay<S, A = Open> {
     /// Counts reads of `databases`, to tell which list was used least recently.
     pub(crate) database_reads: u64,
     pub(crate) limits: Limits,
+    /// When the relay started on its store ([`Relay::start`]).
+    started: Option<u64>,
+    /// The SHA-256 of each token made since then, with when it ends at the latest: any other
+    /// ends 10 minutes after the start.
+    made: HashMap<Hash, u64>,
+    /// When [`Relay::tick`] next forgets those that ended.
+    next_forget: u64,
     /// Until when each database takes only removals, resets and the identity's entries: one of
     /// the first two was just refused with `listChanged`, and is signed again on the newest
     /// list (6.7). Kept in memory, and not with the lists, which leave it when others are read.
@@ -206,6 +213,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             databases: HashMap::new(),
             database_reads: 0,
             limits: Limits::default(),
+            started: None,
+            made: HashMap::new(),
+            next_forget: 0,
             removals_first: HashMap::new(),
             next_sweep: 0,
             next_purge: 0,
@@ -291,11 +301,27 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     }
 
     /// The relay starts on a store used before, at `now`: no connection is open, so every token
-    /// ends within 10 minutes (7.1 step 4), also those whose connections closed with a crash or a
-    /// power cut before that was written.
+    /// made before ends within 10 minutes (7.1 step 4), also those whose connections closed with a
+    /// crash or a power cut before that was written. Nothing is written now either: the relay
+    /// keeps in memory which tokens it made since.
     pub fn start(&mut self, now: u64) {
-        // A failed write leaves each token's own expiry, at most a day.
-        let _ = self.store.end_sessions_by(now + TOKEN_AFTER_CLOSE);
+        self.started = Some(now);
+    }
+
+    /// Keeps that the relay made `token`, which ends at `expires`.
+    pub(crate) fn token_made(&mut self, token: Hash, expires: u64) {
+        self.made.insert(token, expires);
+    }
+
+    /// Whether `token`, whose session is in the store, may still be used at `now` for what this
+    /// process knows of it.
+    pub(crate) fn token_stands(&self, token: &Hash, now: u64) -> bool {
+        let older_ended = self
+            .started
+            .is_some_and(|started| now >= started + TOKEN_AFTER_CLOSE);
+        self.made
+            .get(token)
+            .map_or(!older_ended, |&until| now < until)
     }
 
     /// `connection` is there though no message comes from it, as while it reads or sends a long
@@ -423,6 +449,10 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         self.purge(now);
         // A failure leaves them for the next tick: an expired session is refused when read.
         let _ = self.store.delete_sessions_until(now);
+        if now >= self.next_forget {
+            self.made.retain(|_, until| *until > now);
+            self.next_forget = now + MINUTE;
+        }
         let settings = &self.settings;
         self.limits
             .prune(settings.batches_per_second, settings.batch_burst, now);
@@ -735,7 +765,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         let spread = (count * BETWEEN_RETURNS).min(LONGEST_SPREAD);
         let mut out = Vec::new();
         // The tokens' new ends are written together: one commit, not one per connection. If
-        // it fails, each token keeps its own expiry, at most a day.
+        // it fails, the next start ends them.
         let together = self.store.begin().is_ok();
         for (place, connection) in (0..).zip(open) {
             self.drop_connection(connection, now);
@@ -793,11 +823,15 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     /// Makes the sessions of `tokens` end by `until` at the latest.
     fn end_tokens(&mut self, tokens: &[(Hash, u64)], until: u64) {
         for (token, _) in tokens {
+            if let Some(end) = self.made.get_mut(token) {
+                *end = until.min(*end);
+            }
             if let Ok(Some(mut session)) = self.store.session(token)
                 && session.expires > until
             {
                 session.expires = until;
-                // A failed write leaves the token's own expiry, at most a day.
+                // If the write fails, `made` ends the token until the next start, and that start
+                // ends it again.
                 let _ = self.store.put_session(token, session);
             }
         }

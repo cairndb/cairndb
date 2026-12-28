@@ -754,13 +754,6 @@ pub trait RelayStore {
     fn put_session(&mut self, token_hash: &Hash, session: SessionRecord)
     -> Result<(), Self::Error>;
 
-    /// Makes every session that expires after `time` expire at `time`.
-    ///
-    /// # Errors
-    ///
-    /// The store's error.
-    fn end_sessions_by(&mut self, time: u64) -> Result<(), Self::Error>;
-
     /// Deletes every session that expires at or before `time`.
     ///
     /// # Errors

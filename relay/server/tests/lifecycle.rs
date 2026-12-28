@@ -6,9 +6,10 @@ mod common;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use cairndb_relay::{MemoryStore, Output, Relay, Settings};
+use cairndb_relay::{MemoryStore, Output, Relay, RelayStore, Settings};
 use cairndb_sync::protocol::{Body, ErrorCode};
 use common::*;
+use sha2::{Digest, Sha256};
 
 #[test]
 fn stopping_says_goodbye_to_every_connection() {
@@ -94,22 +95,43 @@ fn the_devices_of_a_large_relay_come_back_spread_out() {
 }
 
 /// A relay whose process or host failed wrote no end of its connections' tokens: they end 10
-/// minutes after its next start, as after any close (`spec/sync.md` section 7.1 step 4).
+/// minutes after its next start, as after any close (`spec/sync.md` section 7.1 step 4). The
+/// start writes nothing, so that many sessions do not hold it up and no failed write matters.
 #[test]
 fn tokens_end_ten_minutes_after_a_start_that_follows_a_failure() {
     let mut world = World::new();
-    let token = world.token(A);
+    let old = world.token(A);
+    let row = |world: &World| {
+        let hash = Sha256::digest(old).into();
+        world.relay.store().session(&hash).unwrap().unwrap()
+    };
+    let before = row(&world);
     let started = world.now + 60_000;
-    let mut relay = Relay::new(Settings::new(ORIGIN), world.relay.store().clone());
-    relay.start(started);
-    // A second start gives no token more time.
-    relay.start(started + 5 * 60_000);
-    let mut length = |now| relay.blob_length(&token, None, &SYNC_ID, &[0; 32], now);
-    assert_eq!(length(started + 9 * 60_000), Ok(None));
-    assert_eq!(
-        length(started + 10 * 60_000),
-        Err(ErrorCode::Unauthenticated)
-    );
+    world.now = started;
+    world.restart();
+    world.relay.start(started);
+    assert_eq!(row(&world), before, "nothing is written");
+    // One made after the start lasts its day, or until 10 minutes after its connection closes.
+    let new = world.token(B);
+    let minute = |n: u64| started + n * 60_000;
+    let length = |world: &mut World, token, now| {
+        world
+            .relay
+            .blob_length(token, None, &SYNC_ID, &[0; 32], now)
+    };
+    let ended = Err(ErrorCode::Unauthenticated);
+    assert_eq!(length(&mut world, &old, minute(9)), Ok(None));
+    assert_eq!(length(&mut world, &old, minute(10)), ended);
+    assert_eq!(length(&mut world, &new, minute(10)), Ok(None));
+    for connection in [A, B] {
+        world.relay.still_there(connection, minute(60));
+    }
+    world.relay.tick(minute(60));
+    assert_eq!(length(&mut world, &new, minute(60)), Ok(None));
+    world.relay.close(B, minute(60));
+    world.relay.tick(minute(69));
+    assert_eq!(length(&mut world, &new, minute(69)), Ok(None));
+    assert_eq!(length(&mut world, &new, minute(70)), ended);
 }
 
 /// A connection that sends nothing for 90 seconds is closed, unless the server says that its
