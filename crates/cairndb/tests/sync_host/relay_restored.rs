@@ -164,6 +164,22 @@ fn lost_writes_come_back_around_a_snapshot() {
     }
 }
 
+/// Device `at` holds another hash for the batch it made `before_last` batches before its last one, so
+/// it cannot make that one again. The device is stopped.
+fn forget_the_hash(world: &mut World, at: usize, before_last: u64) {
+    let id = world.devices[at].db().device_id();
+    let last = at_the_relay(world, at)[&id].len() as u64;
+    world.reopen(at, |dir| {
+        let conn = rusqlite::Connection::open(dir.join("db.cairn")).unwrap();
+        let changed = conn.execute(
+            "UPDATE cairn_batches SET hash = zeroblob(32) WHERE number = ?1
+             AND dev = (SELECT dev FROM cairn_devices WHERE id = ?2)",
+            rusqlite::params![(last - before_last).cast_signed(), id.as_slice()],
+        );
+        assert_eq!(changed.unwrap(), 1);
+    });
+}
+
 /// The log no longer gives a batch as it was: that one and those after it stay away, also after a
 /// restart, and the device says so. Nothing new is sealed.
 #[test]
@@ -176,15 +192,7 @@ fn a_batch_that_cannot_be_made_as_it_was_is_not_sent() {
     }
     let id = world.devices[0].db().device_id();
     let last = at_the_relay(&world, 0)[&id].len() as u64;
-    world.reopen(0, |dir| {
-        let conn = rusqlite::Connection::open(dir.join("db.cairn")).unwrap();
-        let changed = conn.execute(
-            "UPDATE cairn_batches SET hash = zeroblob(32) WHERE number = ?1
-             AND dev = (SELECT dev FROM cairn_devices WHERE id = ?2)",
-            rusqlite::params![last.cast_signed() - 1, id.as_slice()],
-        );
-        assert_eq!(changed.unwrap(), 1);
-    });
+    forget_the_hash(&mut world, 0, 1);
     world.restore_relay(backup);
     start(&mut world, 0);
     world.write(0, 1);
@@ -260,6 +268,55 @@ fn two_copies_of_a_machine_bring_the_same_batches_back() {
     world.write(0, 1);
     world.pass(5);
     assert_up_to_date(&world, &[0, 1]);
+}
+
+/// A device that leaves first brings back what the relay lost of it: nobody else could.
+#[test]
+fn a_leave_waits_until_the_lost_batches_are_back() {
+    let mut world = some_devices(1);
+    let backup = backup(&world);
+    for _ in 0..3 {
+        world.write(1, 1);
+        world.settle();
+    }
+    world.report();
+    world.lose_network(1);
+    world.restore_relay(backup);
+    let now = world.now;
+    host!(world, 1, |h, db| h.leave(db, false, now)).unwrap();
+    world.regain_network(1);
+    world.pass(600);
+    assert_eq!(state(&world, 1), State::Stopped);
+    assert_up_to_date(&world, &[0]);
+    assert_a_new_device_joins(&mut world, &[0]);
+}
+
+/// Lost batches that cannot be made again never come. A leave waits for them as for any write that
+/// does not go; one with `anyway` for two minutes.
+#[test]
+fn a_leave_goes_without_batches_that_cannot_be_made_again() {
+    let mut world = some_devices(1);
+    let backup = backup(&world);
+    for _ in 0..3 {
+        world.write(1, 1);
+        world.settle();
+    }
+    world.report();
+    let id = world.devices[1].db().device_id();
+    forget_the_hash(&mut world, 1, 1);
+    world.restore_relay(backup);
+    start(&mut world, 1);
+    world.pass(60);
+    let now = world.clock(1);
+    host!(world, 1, |h, db| h.leave(db, false, now)).unwrap();
+    world.pass(10 * 60);
+    let change = world.devices[1].status().unwrap().change.expect("it waits");
+    assert_eq!(change.waits_for, ChangeWait::OwnWrites);
+    let now = world.clock(1);
+    host!(world, 1, |h, db| h.leave(db, true, now)).unwrap();
+    world.pass(5 * 60);
+    assert_eq!(state(&world, 1), State::Stopped);
+    assert!(at_the_relay(&world, 0).contains_key(&id));
 }
 
 /// A relay that loses the same batches every minute for hours gets them less and less often.

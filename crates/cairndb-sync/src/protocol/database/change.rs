@@ -668,6 +668,7 @@ impl DatabaseSync {
                 ChangeKind::Leave => {
                     !self.lifecycle.is_new_keys_needed()
                         && self.pending_up() == 0
+                        && !self.waits_for_lost()
                         && !self.change.uploads_wait
                         && self.is_held_elsewhere()
                 }
@@ -737,7 +738,7 @@ impl DatabaseSync {
     }
 
     /// The ids the change still waits for. For a leave, this device's
-    /// own while its writes are not all sent. Else those of the devices that go whose last
+    /// own while its writes are not all sent, or the relay lost some. Else those of the devices that go whose last
     /// batches are not here, or which this device sealed and the relay has not taken, those whose
     /// cut-off a reset raises until all is proven, and the others whose batches were not asked
     /// for yet, which tells whether the relay deleted any.
@@ -746,7 +747,8 @@ impl DatabaseSync {
             return Vec::new();
         };
         if self.is_leaving() {
-            let own = self.own_ids.first().filter(|_| self.pending_up() > 0);
+            let waits = self.pending_up() > 0 || self.waits_for_lost();
+            let own = self.own_ids.first().filter(|_| waits);
             return own.copied().into_iter().collect();
         }
         let ids = self.ids_that_go();
@@ -789,7 +791,8 @@ impl DatabaseSync {
         if asked.kind == ChangeKind::Leave {
             // The fewest that wait, not the most sent: an app that goes on writing would else
             // hold up its own leave for good.
-            return u64::MAX - u64::try_from(self.pending_up()).unwrap_or(u64::MAX);
+            let waiting = u64::try_from(self.pending_up()).unwrap_or(u64::MAX);
+            return u64::MAX - waiting.saturating_add(self.own_batches_lost());
         }
         let ids = self.ids_that_go();
         let arrived = asked.target.iter();
@@ -945,7 +948,11 @@ impl DatabaseSync {
             let there = goal.batches.get(id).copied().unwrap_or(0);
             self.taken_in(id, &ids).saturating_sub(there)
         });
-        here.chain(own).fold(0, u64::saturating_add)
+        // Every one that it lost and takes again.
+        let lost = self.own_ids.iter().filter(|id| self.is_lost_own_id(id));
+        let lost = lost.filter(|_| self.is_leaving());
+        let lost = lost.map(|id| self.relay_head(id).unwrap_or(0));
+        here.chain(own).chain(lost).fold(0, u64::saturating_add)
     }
 
     /// Whether another current device reported that it holds all this one held when the relay
@@ -1365,7 +1372,9 @@ impl DatabaseSync {
             } else {
                 ChangeWait::Relay
             }
-        } else if self.pending_up() > 0 && !(asked.anyway && self.is_goal_reached()) {
+        } else if (self.pending_up() > 0 || self.waits_for_lost())
+            && !(asked.anyway && self.is_goal_reached())
+        {
             ChangeWait::OwnWrites
         } else if !asked.anyway && self.change.uploads_wait {
             ChangeWait::Attachments
