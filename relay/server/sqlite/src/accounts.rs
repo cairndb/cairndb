@@ -246,8 +246,8 @@ mod tests {
     use cairndb_sync::protocol::{Body, DatabaseSync, ErrorCode, Message, NewDatabase};
     use sha2::{Digest, Sha256};
 
-    use super::super::SqliteStore;
     use super::*;
+    use crate::SqliteStore;
 
     const ACCOUNT: Hash = [3; 32];
     const ONE: SyncId = [1; 16];

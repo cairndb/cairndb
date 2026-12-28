@@ -1,9 +1,9 @@
 //! CairnDB's relay as a program (`spec/sync.md` sections 4 and 10): the relay's logic
-//! (`cairndb-relay`) served over HTTP and WebSocket, with its store in one SQLite file.
+//! (`cairndb-relay`) served over HTTP and WebSocket, with its store in one SQLite file
+//! (`cairndb-relay-sqlite`).
 //!
 //! - `config`: [`Config`], read from environment variables; `network`: the networks of the
 //!   trusted proxies.
-//! - `sqlite`: `SqliteStore`, the store on disk.
 //! - `actor`: the relay's own thread, which owns the relay and its store and takes requests
 //!   one at a time.
 //! - `object_storage`: the requests to the operator's S3-compatible storage, if there is one;
@@ -24,18 +24,17 @@ mod network;
 mod object_mover;
 mod object_storage;
 mod reply_memory;
-mod sqlite;
 
 use std::sync::Arc;
 
 use cairndb_relay::{Access, AdmissionRequest, Admit, Open, Relay, RelayStore};
 use cairndb_sync::device_list::{Fingerprint, SyncId};
 
+use cairndb_relay_sqlite::SqliteStore;
 pub use config::{Admission, Config};
 pub use keys::AccountKeys;
 use object_storage::ObjectStorage;
 use reply_memory::ReplyMemory;
-use sqlite::SqliteStore;
 
 /// Runs the relay that `config` describes until the process is asked to stop (SIGTERM or
 /// SIGINT, Ctrl+C on Windows): then it says `goodbye` to every WebSocket, closes the store and
