@@ -31,8 +31,8 @@ To restore, put the copy back while the relay is stopped.
 | Stored after the backup | After the restore |
 |---|---|
 | Devices added or removed, and new keys | A device that knows of them sends them again when it next connects. Until then, a removed device is let in again, and an added one waits with the error `notDevice` |
-| Changes to records | The device that wrote them sends them again when it next connects. Until then its status is `waiting` with the error `relayLostData`. Other devices cannot send them for it |
-| Changes from a device that is gone, such as one that was lost or removed, or that has new keys since | **They do not come back.** Devices that have them keep them and show `relayLostData`, but a new device cannot get all records |
+| Changes to records | The device that wrote them sends them again when it next connects. Until then its status is `waiting` with the error `relayLostData`. Other devices cannot send them for it, so a device that [leaves](../sync/devices.md#leave) sends them first |
+| Changes from a device that is gone, such as one that was lost or removed, or that has new keys since. Also changes of a machine that was copied, if the other copy wrote first after the restore | **They do not come back.** Devices that have them keep them and show `relayLostData`, but a new device cannot get all records |
 | A device paired after the backup that had not loaded yet | Pair it again |
 | [Attachment files](../attachments/sync.md) | They are not sent again. A device that holds a file keeps it, and others show it as `unavailable`. Files deleted since the backup are back and take up room |
 | Databases created after the backup | They are gone from the relay, and sync stops with `unknownDatabase` |
