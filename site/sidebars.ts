@@ -54,6 +54,7 @@ const sidebars: SidebarsConfig = {
           label: "Relay",
           items: [
             "relay",
+            "relay/cloudflare",
             "relay/access",
             "relay/accounts",
             "relay/object-storage",

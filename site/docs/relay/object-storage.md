@@ -7,7 +7,7 @@ description: Have your relay keep attachment files in Amazon S3, Cloudflare R2 o
 
 The relay can keep [attachment files](../attachments.md) in an **object storage**: a service that stores files of any size, such as Amazon S3 or Cloudflare R2. Each stored file is an **object**, and objects are kept in a **bucket**, a named container. The relay works with **S3-compatible** storage: any that answers the same requests as Amazon S3. Use it when files would fill your relay's disk. Everything else stays in the relay's store.
 
-It is a setting of the relay only. Your app and its devices change nothing, and never see the storage or its keys. The files are sealed before they leave a device, so the storage cannot read them either.
+It is a setting of the relay only. Your app and its devices change nothing, and never see the storage or its keys. For the relay on Cloudflare, see [Keep attachment files in R2](cloudflare.md#keep-attachment-files-in-r2) instead. The files are sealed before they leave a device, so the storage cannot read them either.
 
 :::note[Not released yet]
 

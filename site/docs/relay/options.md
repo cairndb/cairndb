@@ -7,6 +7,8 @@ description: The environment variables of the relay program, with their defaults
 
 You set the relay up with environment variables. Two are required: `CAIRNDB_RELAY_ORIGIN` and `CAIRNDB_RELAY_ADMISSION`. Sizes are in bytes. A value out of range stops the relay at start, with a message that names it.
 
+The relay [on Cloudflare](cloudflare.md#change-a-setting) reads the same names, but gives keys as secrets and refuses to run with `CAIRNDB_RELAY_ADMISSION_KEYS_FILE`, `CAIRNDB_RELAY_ACCOUNT_KEYS_FILE` or `CAIRNDB_RELAY_DATABASES_PER_ADDRESS`. The options about proxies, memory, the store's path and object storage do nothing there.
+
 ## Address and storage
 
 | Name | Type | Default | What it does |
