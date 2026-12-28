@@ -11,12 +11,6 @@ One limit covers all the databases of an account together. Your server decides w
 
 It needs [admission by token](access.md#admission-by-token): the account is the **subject** your server puts in its tokens. A database created without a subject has no account, and only the limit of a database holds for it.
 
-:::note[Not released yet]
-
-Account limits come with the release after 0.1.0-alpha.1.
-
-:::
-
 ## Turn it on
 
 1. Make an **account key**: 32 random bytes, written as 64 hexadecimal digits. Do not use the admission key again.

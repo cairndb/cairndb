@@ -7,9 +7,9 @@ description: Put your own relay on Cloudflare with one command, without a server
 
 The [relay](../relay.md) can run on Cloudflare as a Cloudflare **Worker**: a program that Cloudflare starts when a request comes. You rent no server, and Cloudflare holds the certificate and restarts the relay when needed. For devices it is the same relay, with the same encryption, so Cloudflare sees only [what a relay sees](../relay.md#what-the-relay-sees).
 
-:::note[Not released yet]
+:::note[From 0.1.0-alpha.2]
 
-The package `@cairndb/relay-cloudflare` comes with the release after 0.1.0-alpha.1.
+The package `@cairndb/relay-cloudflare` comes with that version. If npm does not find it, the version is not on npm yet: see [Releases](../releases.md).
 
 :::
 

@@ -4,6 +4,42 @@ Every notable change to CairnDB. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2] - 2026-12-29
+
+This alpha repairs faults of the first one in pairing, in creating databases and after a relay was restored from a backup. It also adds what an app with users needs from a relay: only your app's users can create databases, you limit what each may store, and the relay runs on Cloudflare too.
+
+### Before you update
+
+- **Update every device of a database**, and the relay. The formats of the database file, of exports and of sync did not change, so there is nothing to convert on devices.
+- **Back up the relay's store first.** The relay upgrades it once, at the first start (to format 8). The relay of 0.1.0-alpha.1 refuses the upgraded store.
+- **For Rust programs that embed the relay (breaking):** `RelayStore` has new required methods (`account`, `set_account_limit`, `set_account_reserve`, `drop_account`, `sessions_after`, `oldest_mailbox`). These structs have new public fields: `BlobInfo` (`object`), `Settings` (`account_bytes`, `silence_check`) and the program's `Config` (`account_keys`). The SQLite store is now a public crate, `cairndb-relay-sqlite`.
+- **The encryption has still not been reviewed by an outside security expert.** The other [notes for 0.1.0-alpha.1](#notes-for-this-alpha) hold too, with two changes: token admission now works from the package, and the relay for Cloudflare is on npm. The relay's program and its image are still built from the repository.
+- **After a relay lost data, a copied computer can count changes twice** in more cases than before ([threat model](spec/threat-model.md)).
+
+### Added
+
+- **Token admission from the package.** The option `admissionToken` gets a token from your app's server, so only the people you choose can create databases on your relay ([Who may use your relay](site/docs/relay/access.md#admission-by-token)).
+- **Limits for each account.** Your server can limit what an account stores, read what it uses, and delete it ([Limit what an account stores](site/docs/relay/accounts.md)).
+- **The relay on Cloudflare**, without a server to look after. One command sets it up: `npx @cairndb/relay-cloudflare@alpha setup` ([Run a relay on Cloudflare](site/docs/relay/cloudflare.md)). It needs a server of yours that makes admission tokens, and has no backup yet. Attachments in R2 are not tested on Cloudflare itself yet.
+- **Attachment files in object storage.** The relay's program can keep them in S3-compatible storage. It has been tested with test servers, not with Amazon S3 or Cloudflare R2 themselves ([Keep files in object storage](site/docs/relay/object-storage.md)).
+- The relay's option `CAIRNDB_RELAY_SILENCE_CHECK_MINUTES`: how often it looks for silent connections.
+
+### Changed
+
+- **Changes that the relay had no room for go again by themselves** once there is room. Before, the app had to ask.
+- **After a relay was restored from an older backup, devices send again what it lost**: the list of devices, keys, and each device's own changes. What cannot come back is in [What a restore brings back](site/docs/relay/operate.md#what-a-restore-brings-back).
+- The sync status has new errors: `relayLostData` and `relayLostRemoval` after such a restore, and `admissionUnavailable` when your `admissionToken` function fails.
+
+### Fixed
+
+- **A new device could stay in `joining` for good** when it was paired within about 30 seconds of a removal or reset that crossed with another change of the device list, such as two devices removing a lost one at the same moment. It never got its keys. A device that is stuck this way has to be removed and paired again.
+- **A new database could not be opened, or deleted, when the app was stopped while creating it.** It opens again.
+- **A journal file left by another database**, such as one that a backup replaced, no longer changes the database. Opening fails with `storage`, and nothing is changed.
+- **The status said `upToDate` after a relay was restored from an older backup**, although a device could send nothing more, and a removal could be lost without a word.
+- After the relay stopped, all devices came back at the same moment. They now come back spread out.
+- A relay with all its connections in use still answers its health check, so it is not taken for a broken one.
+- A restarted relay goes on deleting at once what is due.
+
 ## [0.1.0-alpha.1] - 2026-12-25
 
 The first alpha: a database that lives on the device, for JavaScript and TypeScript in browsers and Node (npm `cairndb`), with React hooks (npm `@cairndb/react`), and end-to-end encrypted sync between the devices of one person through a relay you run. The [documentation](site/docs/getting-started/overview.md) describes each part.

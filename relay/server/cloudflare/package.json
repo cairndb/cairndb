@@ -1,6 +1,6 @@
 {
   "name": "@cairndb/relay-cloudflare",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "CairnDB's sync relay as a Cloudflare Worker, with a command that sets it up.",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/cairndb/cairndb#readme",

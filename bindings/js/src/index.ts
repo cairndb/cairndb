@@ -101,4 +101,4 @@ export type {
 } from "./transfer.ts";
 
 /** The version of this package, shared by every CairnDB crate and package. */
-export const VERSION = "0.1.0-alpha.1";
+export const VERSION = "0.1.0-alpha.2";

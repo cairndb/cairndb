@@ -69,9 +69,9 @@ Read the key from its hexadecimal form, and keep the token short-lived:
 
 ### 4. Get the token in your app
 
-:::note
+:::note[From 0.1.0-alpha.2]
 
-`admissionToken` comes with the release after 0.1.0-alpha.1. That version ignores it, and the relay answers `admissionRefused`.
+The first alpha ignores `admissionToken`, and the relay answers `admissionRefused`.
 
 :::
 

@@ -119,7 +119,7 @@ Look at the packages' pages on npm: the README shows, and its links work.
 
 Before: step 7 passed.
 
-1. Tag the release commit and push the tag: `git tag -a v0.1.0-alpha.1 -m "0.1.0-alpha.1" <commit>`, then `git push origin v0.1.0-alpha.1`. The changelog's next draft starts from this tag.
+1. Tag the release commit and push the tag, with the version: `git tag -a v<version> -m "<version>" <commit>`, then `git push origin v<version>`. The changelog's next draft starts from this tag.
 2. Make a GitHub release from the tag, marked as a pre-release, with the version's section of the changelog. Make its relative links absolute: they do not work there.
 
 ## If something is wrong

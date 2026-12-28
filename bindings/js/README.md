@@ -2,7 +2,7 @@
 
 CairnDB for JavaScript and TypeScript: the npm package `cairndb`. The Rust core runs as WebAssembly, the same build in browsers and in Node.
 
-- **State:** alpha (`0.1.0-alpha.1`), on npm under the `alpha` tag. Install it with `npm install cairndb@alpha`.
+- **State:** alpha (`0.1.0-alpha.2`), on npm under the `alpha` tag. Install it with `npm install cairndb@alpha`.
 - **Depends on:** one package, `ws`, the WebSocket that sync uses in Node; browsers use their own. The wasm file and its glue are built from [`crates/cairndb-wasm/`](https://github.com/cairndb/cairndb/tree/main/crates/cairndb-wasm).
 - **Runs in:** browsers with OPFS (the origin private file system) and Web Locks, and Node 22.18 or later. Chromium, Firefox and WebKit are tested through Playwright. WebKit on Windows is not Safari, and Safari itself is not tested yet.
 

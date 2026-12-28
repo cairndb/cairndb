@@ -9,12 +9,6 @@ The relay can keep [attachment files](../attachments.md) in an **object storage*
 
 It is a setting of the relay only. Your app and its devices change nothing, and never see the storage or its keys. For the relay on Cloudflare, see [Keep attachment files in R2](cloudflare.md#keep-attachment-files-in-r2) instead. The files are sealed before they leave a device, so the storage cannot read them either.
 
-:::note[Not released yet]
-
-Object storage comes with the release after 0.1.0-alpha.1.
-
-:::
-
 ## Turn it on
 
 :::warning[You cannot turn it off again]
