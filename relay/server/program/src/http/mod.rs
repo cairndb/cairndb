@@ -41,11 +41,11 @@ use tower_service::Service;
 
 use crate::actor::Command;
 use crate::config::Config;
-use crate::keys::AccountKeys;
 use crate::network::Network;
 use crate::object_storage::ObjectStorage;
 use at_limit::Place;
 use blobs::MovedBlobs;
+use cairndb_relay::AccountKeys;
 use limits::{AddressSlot, Addresses, Rates, Transfers};
 
 /// How long a client has to send a request's headers.
@@ -150,7 +150,7 @@ pub async fn serve(
         max_blob_bytes: config.settings.max_blob_bytes,
         app_token_cookie: config.app_token_cookie.clone(),
         account_keys: config.account_keys.clone(),
-        own_origin: cors::normalize(&config.settings.origin),
+        own_origin: cairndb_relay::normalize_origin(&config.settings.origin),
         allowed_origins: config.allowed_origins.clone(),
     });
     let mut router = Router::new()

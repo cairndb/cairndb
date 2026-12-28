@@ -292,6 +292,7 @@ dependencies = [
  "cairndb-sync",
  "serde_json",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]

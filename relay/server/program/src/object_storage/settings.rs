@@ -51,7 +51,7 @@ impl ObjectStorageConfig {
                     .all(|b| b.is_ascii_alphanumeric() || others.contains(&b))
         };
         let text = endpoint.trim();
-        let endpoint = crate::http::cors::normalize(text.strip_suffix('/').unwrap_or(text))
+        let endpoint = cairndb_relay::normalize_origin(text.strip_suffix('/').unwrap_or(text))
             .filter(|origin| origin.starts_with("https://") || is_this_host(origin))
             .ok_or(format!(
                 "{ENDPOINT}: https:// and a host, without a path or a bucket, such as \

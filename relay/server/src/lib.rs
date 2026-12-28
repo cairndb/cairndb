@@ -24,7 +24,8 @@
 //! - `limits`: rate limits per address and per device (14).
 //! - `access`: the app's access hook and admission policy, open by default; `admission`:
 //!   admission by a token the app's server signs (10.3).
-//! - `settings`: the operator's settings.
+//! - `settings`: the operator's settings; `operator`: those and the operator's other choices, read
+//!   from variables.
 //! - `sleep`: a connection's state as bytes, for a host that drops the relay's memory while its
 //!   sockets stay open.
 //! - `transaction`: one transaction of the store for what is not a device's message.
@@ -42,6 +43,7 @@ mod login;
 mod mailbox;
 mod memory;
 mod objects;
+mod operator;
 mod quota;
 mod relay;
 mod reports;
@@ -61,6 +63,9 @@ pub use blobs::{BlobBytes, BlobUpload, Deleted, MAX_BLOB_READ};
 pub use limits::address_key;
 pub use memory::MemoryStore;
 pub use objects::BlobMove;
+pub use operator::{
+    AccountKeys, Admission, Operator, hexadecimal_key, normalize as normalize_origin, parse_keys,
+};
 pub use relay::{ConnectionId, Output, Relay};
 pub use settings::{InvalidSetting, Settings};
 pub use store::{

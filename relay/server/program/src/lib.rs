@@ -30,9 +30,9 @@ use std::sync::Arc;
 use cairndb_relay::{Access, AdmissionRequest, Admit, Open, Relay, RelayStore};
 use cairndb_sync::device_list::{Fingerprint, SyncId};
 
+pub use cairndb_relay::{AccountKeys, Admission};
 use cairndb_relay_sqlite::SqliteStore;
-pub use config::{Admission, Config};
-pub use keys::AccountKeys;
+pub use config::Config;
 use object_storage::ObjectStorage;
 use reply_memory::ReplyMemory;
 
