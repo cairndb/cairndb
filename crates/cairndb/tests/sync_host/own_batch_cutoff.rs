@@ -337,7 +337,7 @@ fn a_thief_that_makes_a_device_change_keys_again_and_again_can_be_removed() {
 }
 
 /// A batch under `id` and `number` that `thief` signed, sealed under the first epoch's key.
-fn signed_by_the_thief(
+pub(crate) fn signed_by_the_thief(
     world: &World,
     thief: usize,
     keys: &EpochKeys,

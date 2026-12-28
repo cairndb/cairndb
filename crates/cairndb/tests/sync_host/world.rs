@@ -59,6 +59,8 @@ pub(crate) struct World {
     pub(crate) lose_batches_of: Option<usize>,
     /// A device that never hears what the relay answered to its batches.
     pub(crate) lose_answers_of: Option<usize>,
+    /// A device that is told that its batches are refused, though the relay stores them.
+    pub(crate) lie_about_batches_of: Option<usize>,
     /// A device whose entries that remove a device are lost on their way to the relay.
     pub(crate) lose_removals_of: Option<usize>,
     /// A device whose snapshot downloads never end.
@@ -149,6 +151,21 @@ fn removes_a_device(body: Body) -> bool {
     entries.any(|entry| matches!(entry.body().kind, Kind::RemoveDevice { .. }))
 }
 
+/// The relay's answer to a `putBatches`, changed to say that it took none.
+fn say_refused(output: &mut Output) {
+    let Output::Send { message, .. } = output else {
+        return;
+    };
+    let decoded = Message::decode(message).unwrap();
+    if let Body::Results { mut results } = decoded.body {
+        for outcome in &mut results {
+            outcome.code = ErrorCode::Internal.code();
+            outcome.value = cairndb_sync::protocol::Value::Null;
+        }
+        *message = Message::new(decoded.request_id, Body::Results { results }).encode();
+    }
+}
+
 impl World {
     pub(crate) fn new(options: SyncOptions) -> Self {
         let pruned = Pruned::default();
@@ -191,6 +208,7 @@ impl World {
             stop_joining: None,
             lose_batches_of: None,
             lose_answers_of: None,
+            lie_about_batches_of: None,
             lose_removals_of: None,
             endless_snapshots_of: None,
             crash: None,
@@ -576,6 +594,9 @@ impl World {
                         out.retain(
                             |output| !matches!(output, Output::Send { to, .. } if *to == at as u64),
                         );
+                    }
+                    if self.lie_about_batches_of == Some(at) && is_put {
+                        out.iter_mut().for_each(say_refused);
                     }
                     self.deliver(out);
                 }

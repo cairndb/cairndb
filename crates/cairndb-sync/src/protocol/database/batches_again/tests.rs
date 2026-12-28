@@ -58,6 +58,22 @@ impl Lost {
 
     /// A seals two more batches, 6 and 7. The first may be at the relay, which never answered.
     fn two_waiting(&mut self) {
+        self.seal_two();
+        self.a.batches_go(&[(A_ID, COUNT + 1)], &mut Vec::new());
+        self.a.batches_lost();
+    }
+
+    /// The same, but the relay said that it did not take the first.
+    fn one_refused(&mut self) {
+        self.seal_two();
+        let sent = [(A_ID, COUNT + 1)];
+        self.a.batches_go(&sent, &mut Vec::new());
+        let results = [refused(ErrorCode::RateLimited)];
+        self.a.on_put_results(&sent, &results, NOW, &mut Vec::new());
+        self.a.put_after = 0;
+    }
+
+    fn seal_two(&mut self) {
         for number in [COUNT + 1, COUNT + 2] {
             let waiting = std::mem::take(&mut self.a.unacked);
             let transaction = test_transaction(A_ID, number, 1);
@@ -70,8 +86,6 @@ impl Lost {
             }
         }
         assert_eq!(self.a.own_from(A_ID, 0), [COUNT + 1, COUNT + 2]);
-        self.a.batches_go(&[(A_ID, COUNT + 1)], &mut Vec::new());
-        self.a.batches_lost();
     }
 
     /// The relay names `head` as A's last batch.
@@ -113,10 +127,10 @@ impl Lost {
 
     /// Batch `number` of A's id, signed with the keys of `signer`, over another write.
     fn another(&self, number: u64, by_a: bool) -> Vec<u8> {
-        let link = &self.log[usize::try_from(number).unwrap() - 1].link;
+        let before = self.log.iter().find(|batch| batch.number + 1 == number);
         let mut chain = OwnChain::new(A_ID);
         chain.number = number - 1;
-        chain.hash = link.previous;
+        chain.hash = before.map_or([0; 32], |batch| batch.link.hash);
         chain.last_write = number - 1;
         let keys = if by_a {
             &self.a.device
@@ -367,9 +381,87 @@ fn what_waits_behind_a_taken_place_moves_unless_the_relay_may_have_had_it() {
     assert!(drops_from(&out, COUNT + 2), "{out:?}");
     assert!(lost.a.unacked.is_empty());
     assert_eq!(lost.a.chains[&A_ID].number, COUNT + 1);
+    assert!(left_out(&lost, 1), "{:?}", lost.a.notices);
+}
+
+fn left_out(lost: &Lost, batches: u64) -> bool {
     let device = lost.a.fingerprint;
-    let told = Notice::BatchesLeftOut { device, batches: 1 };
-    assert!(lost.a.notices.contains(&told), "{:?}", lost.a.notices);
+    let told = Notice::BatchesLeftOut { device, batches };
+    lost.a.notices.contains(&told)
+}
+
+/// The relay refused a batch, and then shows one of another holder of the epoch's key where it
+/// lost an earlier one. It may work with that holder, and have given the refused one to others: it
+/// stays, and the app is told. One never sent moves. A copy's batch needs this device's own keys,
+/// so there the refusal counts.
+#[test]
+fn a_refused_batch_moves_only_behind_a_batch_of_the_own_keys() {
+    for by_a in [true, false] {
+        let mut lost = Lost::new();
+        lost.one_refused();
+        lost.heads(2);
+        assert!(matches!(lost.next(NOW), Some(Requested::LookAgain(_, 2))));
+        let theirs = lost.another(2, by_a);
+        let mut out = Vec::new();
+        lost.a.on_look_again(A_ID, 2, &[theirs], &mut out);
+        assert!(lost.a.unacked.is_empty());
+        let first_moved = if by_a { COUNT + 1 } else { COUNT + 2 };
+        assert!(drops_from(&out, first_moved), "{out:?}");
+        assert_eq!(left_out(&lost, 1), !by_a, "{:?}", lost.a.notices);
+        if !by_a {
+            // An app that ends in between must not move the refused one once it has new keys.
+            let place = |wanted: fn(&Action) -> bool| out.iter().position(wanted).unwrap();
+            let settled = place(|action| matches!(action, Action::Acknowledged { .. }));
+            let keys = place(|action| matches!(action, Action::NewKeysNeeded { .. }));
+            let dropped = place(|action| matches!(action, Action::OwnBatchesDropped { .. }));
+            assert!(settled < keys && keys < dropped, "{out:?}");
+        }
+    }
+}
+
+/// The same after a restart: the file says of a refused batch what it says of one never sent, so
+/// both stay.
+#[test]
+fn after_a_restart_every_sealed_batch_counts_as_sent_behind_anothers() {
+    let mut lost = Lost::new();
+    lost.one_refused();
+    let waiting = std::mem::take(&mut lost.a.unacked).into_iter();
+    lost.a.unacked = waiting.map(|batch| batch.kept(false)).collect();
+    lost.heads(2);
+    assert!(matches!(lost.next(NOW), Some(Requested::LookAgain(_, 2))));
+    let theirs = lost.another(2, false);
+    let mut out = Vec::new();
+    lost.a.on_look_again(A_ID, 2, &[theirs], &mut out);
+    assert!(lost.a.unacked.is_empty());
+    let moves = |action: &Action| matches!(action, Action::OwnBatchesDropped { .. });
+    assert!(!out.iter().any(moves), "{out:?}");
+    assert!(left_out(&lost, 2), "{:?}", lost.a.notices);
+    let asks = |action: &Action| matches!(action, Action::NewKeysNeeded { .. });
+    assert!(out.iter().any(asks), "{out:?}");
+}
+
+/// The relay refuses a new batch, as it has one of another copy there. If it is known to have lost
+/// batches of the id, one that went without an answer may be at another device, and stays. If not,
+/// the relay never stored it, and it moves.
+#[test]
+fn a_copys_batch_at_a_new_number_moves_what_waits_unless_the_relay_lost_batches() {
+    for head in [2, COUNT] {
+        let mut lost = Lost::new();
+        lost.two_waiting();
+        lost.heads(head);
+        let theirs = lost.another(COUNT + 1, true);
+        let mut out = Vec::new();
+        lost.a
+            .on_conflict_batches(A_ID, COUNT + 1, &[theirs], false, NOW, &mut out);
+        let (device_id, number) = (A_ID, COUNT + 1);
+        let told = Notice::Equivocation { device_id, number };
+        assert!(lost.a.notices.contains(&told), "{:?}", lost.a.notices);
+        assert!(lost.a.unacked.is_empty());
+        let is_lost = head < COUNT;
+        let first_moved = if is_lost { COUNT + 2 } else { COUNT + 1 };
+        assert!(drops_from(&out, first_moved), "{head}: {out:?}");
+        assert_eq!(left_out(&lost, 1), is_lost, "{:?}", lost.a.notices);
+    }
 }
 
 /// The app ended before the batches were dropped, and has new keys since: the lost ones of the

@@ -76,6 +76,9 @@ pub(super) struct OwnBatch {
     /// Whether the relay may hold it, or another device: it was sent, and no answer to that said
     /// that the relay did not take it.
     may_be_there: bool,
+    /// Whether it was ever sent, whatever the relay answered. The file does not keep that, so one
+    /// read from it counts as sent.
+    was_sent: bool,
     /// While it is on its way: what `may_be_there` was before.
     asked: Option<bool>,
 }
@@ -97,6 +100,7 @@ impl OwnBatch {
             hash,
             previous,
             may_be_there: false,
+            was_sent: false,
             asked: None,
         }
     }
@@ -105,6 +109,7 @@ impl OwnBatch {
     pub(super) fn kept(self, sent: bool) -> Self {
         Self {
             may_be_there: sent,
+            was_sent: true,
             ..self
         }
     }
@@ -435,6 +440,7 @@ impl DatabaseSync {
                 continue;
             }
             batch.asked = Some(batch.may_be_there);
+            batch.was_sent = true;
             if !std::mem::replace(&mut batch.may_be_there, true) {
                 kept.push(slot);
             }
@@ -880,23 +886,42 @@ impl DatabaseSync {
                     self.give_up(device_id, number, out);
                     return;
                 }
-                self.notice(Notice::Equivocation { device_id, number });
-                // Also under an id of keys already replaced: what is dropped moves only with a
-                // change of keys.
-                self.needs_newer_keys(NewKeysReason::Equivocation);
-                // `NewKeysNeeded` goes before the chain goes back: a caller that stored the
-                // lowered chain has stored that nothing is sealed under the id any more.
-                out.append(&mut self.queued);
-                self.drop_own_batches(device_id, number, out);
-                // The heads known here may be from before it.
-                if let Some(relay) = &mut self.relay {
-                    let head = relay.batch_heads.entry(device_id).or_insert(0);
-                    *head = (*head).max(number);
-                }
-                self.compare_from(device_id, number);
+                self.on_copys_batch(device_id, number, out);
             }
             Verdict::RelayFault => self.on_relay_fault(device_id, number, now, out),
         }
+    }
+
+    /// The relay has another batch, signed with this device's own keys, at own batch `number` of
+    /// `device_id`, which it refused: another copy of the machine sent it (7.9).
+    ///
+    /// A relay that lost nothing never stored this device's batch, so its writes move. One known to
+    /// have lost batches of the id may have had it, and given it to another device: then what waits
+    /// is decided about as behind a lost batch. A loss that the other copy made good before this
+    /// device came back shows in nothing here (7.5, "Another batch there").
+    fn on_copys_batch(&mut self, device_id: DeviceId, number: u64, out: &mut Vec<Action>) {
+        self.notice(Notice::Equivocation { device_id, number });
+        // Also under an id of keys already replaced: what is dropped moves only with a change of
+        // keys.
+        self.needs_newer_keys(NewKeysReason::Equivocation);
+        // `NewKeysNeeded` goes before the chain goes back: a caller that stored the lowered chain
+        // has stored that nothing is sealed under the id any more.
+        out.append(&mut self.queued);
+        let from = if self.relay_lost_batches_of(&device_id) {
+            self.losses.slot_taken(device_id, number);
+            let waiting = self.own_from(device_id, 0);
+            self.move_or_leave_out(device_id, waiting, NewKeysReason::Equivocation, out);
+            self.last_stored(&device_id).saturating_add(1)
+        } else {
+            self.drop_own_batches(device_id, number, out);
+            number
+        };
+        // The heads known here may be from before it.
+        if let Some(relay) = &mut self.relay {
+            let head = relay.batch_heads.entry(device_id).or_insert(0);
+            *head = (*head).max(number);
+        }
+        self.compare_from(device_id, from);
     }
 
     /// The relay showed bytes that nobody can have made at own batch `number` of `device_id`: it
@@ -1252,6 +1277,10 @@ impl DatabaseSync {
     /// and a later reset can raise a cut-off, so it could count twice. So does what another copy of
     /// the files may hold or send, and what the relay shows a batch for. What was written after it
     /// moves either way (`spec/storage.md` section 15.1).
+    ///
+    /// After `BatchConflict` the relay's answer proves nothing: a relay that works with another
+    /// holder of the epoch's key can refuse a batch and give it to others all the same, and here no
+    /// cut-off of the old keys guards against that. So every batch that was ever sent stays.
     pub(super) fn move_or_leave_out(
         &mut self,
         device_id: DeviceId,
@@ -1269,8 +1298,11 @@ impl DatabaseSync {
             .copied()
             .filter(|_| !self.losses.is_slot_taken(&device_id));
         let is_copied = self.copied_ids.contains_key(&device_id);
+        let trusts_answers = reason != NewKeysReason::BatchConflict;
         let own = self.unacked.iter().filter(|b| b.device_id == device_id);
-        let sent = own.filter(|batch| batch.may_be_there).map(|b| b.number);
+        let sent = own
+            .filter(|batch| batch.may_be_there || batch.was_sent && !trusts_answers)
+            .map(|batch| batch.number);
         // The later ones chain on it.
         let stays = sent.chain(shown).max().unwrap_or(0);
         let (stay, move_): (Vec<u64>, Vec<u64>) =
@@ -1279,13 +1311,15 @@ impl DatabaseSync {
             // Told first: an app that ends in between tells it again.
             self.left_out_own(&device_id, stay.len(), out);
         }
+        // Before the others move: an app that ends in between must not move these too, as the file
+        // does not say of a refused one that it was sent.
+        for number in stay {
+            self.acknowledge(device_id, number, out);
+        }
         if let Some(&first) = move_.first() {
             self.needs_newer_keys(reason);
             out.append(&mut self.queued);
             self.drop_own_batches(device_id, first, out);
-        }
-        for number in stay {
-            self.acknowledge(device_id, number, out);
         }
         self.blocked.remove(&device_id);
     }
