@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use cairndb_sync::protocol::ErrorCode;
 
 use common::attachments::{ONE, TWO, World};
-use common::storage::{Fault, Storage, wait_until};
+use common::storage::{Fault, Storage, wait_for_reads, wait_until};
 
 /// The least memory a relay takes: 8 MiB of it are for transfers. Each client has the address
 /// that its request says, and so its own places among them.
@@ -33,7 +33,7 @@ fn begin(world: &World, blob: &[u8], client: usize) -> TcpStream {
 fn moved(world: &World, storage: &Storage, blob: &[u8]) {
     storage.wait("moved", |objects| objects.values().any(|b| b == blob));
     let before = storage.count("GET");
-    wait_until("read from there", || {
+    wait_for_reads(|| {
         assert_eq!(world.ask("GET", blob, "Range: bytes=0-0\r\n", &[]).0, 206);
         storage.count("GET") > before
     });

@@ -13,7 +13,7 @@ use cairndb_sync::protocol::ErrorCode;
 use sha2::{Digest, Sha256};
 
 use common::attachments::{ONE, TWO, World, hex, path_of};
-use common::storage::{Fault, Storage, wait_until};
+use common::storage::{Fault, Storage, wait_for_reads, wait_until};
 use common::{SYNC_ID, http_bytes};
 
 #[test]
@@ -30,7 +30,7 @@ fn an_attachment_moves_and_is_read_and_goes_with_its_account() {
     assert!(path.starts_with(&path_of(ONE)), "{path}");
     assert_eq!(bytes, ONE);
     // Reads come from the storage once the row names the object.
-    wait_until("read from there", || {
+    wait_for_reads(|| {
         world.check(ONE);
         storage.count("GET") >= 2
     });
@@ -91,7 +91,7 @@ fn a_storage_in_trouble_loses_and_misreports_nothing() {
     storage.wait("moved in the end", |objects| {
         objects.values().any(|b| b == ONE)
     });
-    wait_until("read from there", || {
+    wait_for_reads(|| {
         world.check(ONE);
         storage.count("GET") > 0
     });
@@ -169,7 +169,7 @@ fn a_relay_killed_at_any_step_of_a_move_keeps_the_content() {
         // Read from the storage, the blob has moved again, after the deletion of the object that the
         // killed relay left: until then, the requests below may be that deletion's.
         let before = storage.count("GET");
-        wait_until("read from there", || {
+        wait_for_reads(|| {
             world.check(blob);
             storage.count("GET") > before
         });
@@ -192,7 +192,7 @@ fn a_relay_killed_after_an_accounts_deletion_deletes_its_objects() {
     let storage = Storage::start();
     let mut world = World::new("objects-account", Some(storage.endpoint()));
     world.put(ONE);
-    wait_until("read from there", || {
+    wait_for_reads(|| {
         world.check(ONE);
         storage.count("GET") > 0
     });
@@ -214,7 +214,7 @@ fn a_relay_with_content_moves_it_and_then_needs_the_storage() {
     world.endpoint = Some(storage.endpoint());
     world.start_again();
     storage.wait("moved", |objects| objects.len() == 2);
-    wait_until("read from there", || {
+    wait_for_reads(|| {
         world.check(ONE);
         world.check(TWO);
         storage.count("GET") >= 4
