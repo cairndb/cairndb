@@ -369,20 +369,20 @@ fn of_two_removals_that_did_not_see_each_other_one_comes_back() {
     world.lose_network(1);
     drop_the_third(&mut world, 0, false);
     world.run_until(|world| state(world, 2) == State::Stopped);
-    world.lose_network(0);
+    // D holds the first removal too, and would bring it back before the second is made.
+    for at in [0, 3] {
+        world.lose_network(at);
+    }
     world.restore_relay(older.clone());
     world.regain_network(1);
     let (now, d) = (world.clock(1), fingerprint(&world, 3));
     host!(world, 1, |h, db| h.remove_devices(db, &[d], true, now)).unwrap();
     world.pass(20);
+    world.regain_network(3);
+    world.pass(200);
     assert_eq!(state(&world, 3), State::Stopped);
     world.regain_network(0);
     world.pass(200);
-    eprintln!(
-        "{:?}\n{:?}",
-        world.devices[0].status(),
-        relay_entries(&world)
-    );
     assert_eq!(error(&world, 0), Some("relayLostRemoval"), "it holds both");
     world.lose_network(1);
     world.restore_relay(older);
