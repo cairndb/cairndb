@@ -236,6 +236,11 @@ pub fn request(
             if reply.request_id == id {
                 return reply.body;
             }
+            // As a device does: a relay may ask whether what it sent was read.
+            if reply.body == cairndb_sync::protocol::Body::Ping {
+                let pong = Wire::new(reply.request_id, cairndb_sync::protocol::Body::Pong);
+                socket.send(Message::Binary(pong.encode().into())).unwrap();
+            }
         }
     }
 }

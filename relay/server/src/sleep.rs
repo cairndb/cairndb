@@ -7,6 +7,8 @@
 //! The bytes hold the address given to [`Relay::connect`]. The relay must not store IP addresses
 //! (`spec/sync.md` section 10.1), so a host that writes the bytes to disk gives [`Relay::connect`]
 //! something else in their place, the same for the same address, which does not tell the address.
+//! They hold the app's own token too, if [`Relay::connect`] got one: such a host gives none, and has
+//! no access hook that needs it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -83,6 +85,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .values()
             .flat_map(|c| c.tokens.iter().map(|(token, _)| *token))
             .collect();
+        // Written to the store: what [`Relay::start`] keeps in memory, the next sleep forgets.
         for token in self.store.sessions_after(until)? {
             if !open.contains(&token)
                 && let Some(mut session) = self.store.session(&token)?
@@ -91,6 +94,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 self.store.put_session(&token, session)?;
             }
         }
+        self.find_mailbox_due(now);
         Ok(())
     }
 
@@ -99,7 +103,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     /// counts by then: the requests of an address or a device that used so much of its limit that
     /// forgetting them every `quiet` milliseconds would let it pass the limit, and the time given
     /// to removals to come first (6.7). It does not count the databases created a day from an
-    /// address, which only an open relay limits: such a relay must not sleep.
+    /// address ([`Settings::databases_per_address`](crate::Settings::databases_per_address)): a
+    /// relay with that limit must not sleep.
     #[must_use]
     pub fn awake_until(&self, quiet: u64, now: u64) -> Option<u64> {
         let removals = self.removals_first.values().copied().max();

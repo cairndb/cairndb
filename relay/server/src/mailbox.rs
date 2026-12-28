@@ -5,7 +5,7 @@ use cairndb_sync::protocol::{Body, ErrorCode, Value};
 
 use crate::access::Access;
 use crate::relay::{ConnectionId, Refusal, Relay, internal};
-use crate::settings::{MAILBOX_LIFETIME, MAILBOX_SLOTS};
+use crate::settings::{MAILBOX_LIFETIME, MAILBOX_SLOTS, MINUTE};
 use crate::store::RelayStore;
 
 impl<S: RelayStore, A: Access> Relay<S, A> {
@@ -27,6 +27,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 self.store
                     .put_mailbox_slot(&mailbox, slot, body, now)
                     .map_err(internal)?;
+                self.mailbox_due = self.mailbox_due.min(now.saturating_add(MAILBOX_LIFETIME));
                 Ok(Body::Ok)
             }
         }
@@ -73,5 +74,19 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         if let Some(until) = now.checked_sub(MAILBOX_LIFETIME) {
             let _ = self.store.delete_mailboxes_until(until);
         }
+        if self.mailbox_due <= now {
+            self.find_mailbox_due(now);
+        }
+    }
+
+    /// Finds in the store when the oldest mailbox is past its lifetime.
+    pub(crate) fn find_mailbox_due(&mut self, now: u64) {
+        self.mailbox_due = match self.store.oldest_mailbox() {
+            Ok(None) => u64::MAX,
+            Ok(Some(created)) => created.saturating_add(MAILBOX_LIFETIME),
+            Err(_) => 0,
+        }
+        // One that could not be deleted, or found, is tried again in a minute.
+        .max(now.saturating_add(MINUTE));
     }
 }

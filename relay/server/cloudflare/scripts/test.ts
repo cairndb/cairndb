@@ -23,6 +23,7 @@ const SUITES = [
   "hostile_http",
   "lifecycle",
   "limits",
+  "rules",
   "sync",
 ];
 /** Tests in them of what the program does itself and the platform does here. */
@@ -35,6 +36,11 @@ const SKIPPED = [
   "requests_per_address_count_by_the_proxy_header_only_from_trusted_proxies",
   // The platform reads a message whole, of up to 32 MiB, before the relay sees it.
   "a_large_message_before_a_login_is_refused_before_it_is_all_read",
+  // It asks for more than an address may leave unread, and expects the relay to wait: here the rest
+  // is refused for a second, since the relay cannot make a device send less.
+  "replies_not_read_do_not_hold_up_other_clients",
+  // The relay sleeps instead of stopping, so there is no goodbye.
+  "on_sigterm_the_relay_says_goodbye_and_exits",
   // The program's own memory budget for transfers.
   "downloads_are_shorter_and_addresses_limited_while_memory_is_short",
 ];
@@ -72,7 +78,9 @@ async function run(what: string, command: string, args: string[]): Promise<void>
 // Its sleep test mostly waits, so the others run meanwhile, one after the other.
 const own = run("the Worker's own tests", process.execPath, [
   "--test",
-  fileURLToPath(new URL("../test/worker.test.ts", import.meta.url)),
+  ...["memory", "worker"].map((name) =>
+    fileURLToPath(new URL(`../test/${name}.test.ts`, import.meta.url)),
+  ),
 ]);
 const js = ["admission-token", "attachment-sync", "start-over", "sync"];
 await run("the npm package's sync tests", process.execPath, [

@@ -1,7 +1,6 @@
 //! `CairnDB`'s relay on Cloudflare: the relay's logic (`cairndb-relay`) with its `SQLite` store
 //! (`cairndb-relay-sqlite`) as an object that JavaScript drives, one in each Durable Object. The
-//! Worker (`worker/`) moves the bytes, keeps the time, runs each event in a transaction and carries
-//! out what comes back. No rule of sync is in it.
+//! Worker (`worker/`) moves the bytes, keeps the time and carries out what comes back. No rule of sync is in it.
 //!
 //! What comes back of an event is a list of `[connection, bytes]` to send and `[connection, code]`
 //! to close. A refused request throws the number of its error (`spec/sync.md` section 13), which
@@ -17,24 +16,27 @@
     reason = "times, sizes and ids cross as JavaScript numbers, whole and below 2^53"
 )]
 
+mod accounts;
+mod blobs;
+mod kept;
+mod operator;
+
 use std::net::{IpAddr, Ipv4Addr};
 
 use cairndb_crypto::RandomSource;
-use cairndb_durable_sqlite::{Connection, SqlStorage};
+use cairndb_durable_sqlite::{Connection, DurableStorage};
+use cairndb_relay::web::{self, http_status};
 use cairndb_relay::{
-    AccountKeys, Admission, BlobBytes, BlobMove, BlobUpload, Deleted, Operator, Output, Relay,
-    address_key, hexadecimal_key, normalize_origin, parse_keys,
+    AccountKeys, Admission, BlobMove, Output, Relay, address_key, normalize_origin,
 };
 use cairndb_relay_sqlite::SqliteStore;
-use cairndb_sync::protocol::{Body, ErrorCode, Message, Value};
+use cairndb_sync::protocol::{Body, ErrorCode, MAX_MESSAGE_BYTES, Message, Value};
 use js_sys::{Array, Uint8Array};
 use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 
-/// How often a connection's silence is checked: each check is an alarm, which is billed.
-const SILENCE_CHECK: u64 = 10 * 60_000;
-/// The device lists kept in memory: an object has 128 MB for everything.
-const DEVICE_LIST_CACHE: usize = 16 << 20;
+use crate::operator::{is_local, operator};
+
 /// How long an object does nothing before the platform drops its memory.
 const QUIET: u64 = 10_000;
 
@@ -58,39 +60,8 @@ impl RandomSource for PlatformRandom {
     }
 }
 
-/// The operator's choices, from the variables of the Worker as JSON.
-fn operator(variables: &str) -> Result<Operator, String> {
-    let variables: serde_json::Value =
-        serde_json::from_str(variables).map_err(|e| format!("the variables: {e}"))?;
-    let variable = |name: &str| variables[name].as_str().map(str::to_owned);
-    let mut operator = Operator::from_variables(&variable, |name| {
-        variable(name)
-            .map(|text| parse_keys(name, &text))
-            .transpose()
-    })?;
-    // An open relay counts the databases an address creates in a day, and only in memory, which
-    // it loses when it sleeps. So it is for a relay on one's own computer.
-    let origin = &operator.settings.origin;
-    let host = origin.split_once("://").map_or("", |(_, host)| host);
-    let local = ["127.0.0.1", "localhost", "[::1]"]
-        .iter()
-        .any(|local| host == *local || host.starts_with(&format!("{local}:")));
-    if matches!(operator.admission, Admission::Open) && !local {
-        return Err(
-            "CAIRNDB_RELAY_ADMISSION=open: only for trying the relay on your own \
-                    computer; use `token`, or `closed` once your databases are created"
-                .to_owned(),
-        );
-    }
-    operator.settings.silence_check = SILENCE_CHECK;
-    if variable("CAIRNDB_RELAY_DEVICE_LIST_CACHE_BYTES").is_none() {
-        operator.settings.device_list_cache_bytes = DEVICE_LIST_CACHE;
-    }
-    Ok(operator)
-}
-
 /// What goes to the connections, for the Worker.
-fn outputs(out: Vec<Output>) -> Array {
+pub(crate) fn outputs(out: Vec<Output>) -> Array {
     out.into_iter()
         .map(|output| match output {
             Output::Send { to, message } => Array::of2(
@@ -105,7 +76,7 @@ fn outputs(out: Vec<Output>) -> Array {
 }
 
 /// The error a refused request throws.
-fn refuse(code: ErrorCode) -> JsValue {
+pub(crate) fn refuse(code: ErrorCode) -> JsValue {
     JsValue::from_f64(code.code() as f64)
 }
 
@@ -117,7 +88,7 @@ pub fn code(name: &str) -> f64 {
         "malformed" => ErrorCode::Malformed,
         "tooLarge" => ErrorCode::TooLarge,
         "rateLimited" => ErrorCode::RateLimited,
-        "unauthenticated" => ErrorCode::Unauthenticated,
+        "blobNotFound" => ErrorCode::BlobNotFound,
         _ => ErrorCode::Internal,
     };
     code.code() as f64
@@ -127,18 +98,7 @@ pub fn code(name: &str) -> f64 {
 #[wasm_bindgen]
 #[must_use]
 pub fn refusal(code: f64, value: Option<f64>) -> Array {
-    let status = match ErrorCode::from_code(code as _) {
-        Some(ErrorCode::Malformed) => 400,
-        Some(ErrorCode::Unauthenticated) => 401,
-        Some(ErrorCode::DeviceRemoved | ErrorCode::NotDevice) => 403,
-        Some(ErrorCode::BlobNotFound | ErrorCode::UnknownDatabase) => 404,
-        Some(ErrorCode::Conflict) => 409,
-        Some(ErrorCode::TooLarge) => 413,
-        Some(ErrorCode::AddressMismatch) => 422,
-        Some(ErrorCode::RateLimited) => 429,
-        Some(ErrorCode::QuotaExceeded) => 507,
-        _ => 500,
-    };
+    let status = ErrorCode::from_code(code as _).map_or(500, http_status);
     let value = value.map_or(Value::Null, |v| Value::Uint(v as u64));
     let body = Message::new(
         0,
@@ -153,13 +113,6 @@ pub fn refusal(code: f64, value: Option<f64>) -> Array {
     )
 }
 
-/// Whether the store asked to undo the event since the last call.
-#[wasm_bindgen]
-#[must_use]
-pub fn take_rolled_back() -> bool {
-    cairndb_durable_sqlite::take_rolled_back()
-}
-
 /// `[read, written]`: the rows billed since the last call.
 #[wasm_bindgen]
 #[must_use]
@@ -168,27 +121,56 @@ pub fn take_rows() -> Vec<f64> {
     vec![read, written]
 }
 
-/// Which blob a request is about, and who asks.
-struct BlobKey {
-    token: [u8; 32],
-    sync_id: [u8; 16],
-    address: [u8; 32],
+/// The limits that the Worker keeps itself, and the headers of CORS, from the relay's rules, as
+/// JSON.
+#[wasm_bindgen]
+#[must_use]
+pub fn rules() -> String {
+    serde_json::json!({
+        "requestsPerSecond": web::REQUESTS_PER_SECOND,
+        "requestBurst": web::REQUEST_BURST,
+        "transfersPerToken": web::TRANSFERS_PER_TOKEN,
+        "maxBeforeLogin": web::MAX_BEFORE_LOGIN,
+        "maxMessage": MAX_MESSAGE_BYTES,
+        "maxAccountBody": web::MAX_ACCOUNT_BODY,
+        "accountsPath": web::ACCOUNTS_PATH,
+        "corsMethods": web::CORS_METHODS,
+        "corsRequestHeaders": web::CORS_REQUEST_HEADERS,
+        "corsExposedHeaders": web::CORS_EXPOSED_HEADERS,
+        "corsMaxAge": web::CORS_MAX_AGE,
+    })
+    .to_string()
 }
 
-fn blob_key(token: &[u8], sync_id: &str, address: &str) -> Result<BlobKey, JsValue> {
-    let malformed = || refuse(ErrorCode::Malformed);
-    let sync_id = sync_id
-        .len()
-        .eq(&32)
-        .then(|| hexadecimal_key(&format!("{sync_id}{sync_id}")))
-        .flatten()
-        .ok_or_else(malformed)?;
-    Ok(BlobKey {
-        token: token
-            .try_into()
-            .map_err(|_| refuse(ErrorCode::Unauthenticated))?,
-        sync_id: sync_id[..16].try_into().map_err(|_| malformed())?,
-        address: *hexadecimal_key(address).ok_or_else(malformed)?,
+/// A `ping` of the relay's own with the id `id`, which a device echoes once it has read everything
+/// sent before it (4.2).
+#[wasm_bindgen]
+#[must_use]
+pub fn ping(id: u32) -> Vec<u8> {
+    Message::new(id, Body::Ping).encode()
+}
+
+/// The id of the relay's `ping` that `message` answers, if it is a `pong`.
+#[wasm_bindgen]
+#[must_use]
+pub fn pong(message: &[u8]) -> Option<u32> {
+    // A pong is a few bytes: nothing else is read twice.
+    let message = (message.len() <= 16).then(|| Message::decode(message).ok())??;
+    (message.body == Body::Pong).then_some(message.request_id)
+}
+
+/// `reply`, a message to a device, refused for now with `rateLimited` and the wait `wait`: the same
+/// request id. Nothing for a message that answers no request.
+#[wasm_bindgen]
+#[must_use]
+pub fn refuse_reply(reply: &[u8], wait: f64) -> Option<Vec<u8>> {
+    let id = web::request_id(reply);
+    (id != 0).then(|| {
+        let body = Body::Error {
+            code: ErrorCode::RateLimited.code(),
+            value: Value::Uint(wait as u64),
+        };
+        Message::new(id, body).encode()
     })
 }
 
@@ -200,33 +182,54 @@ pub struct RelayObject {
     allowed_origins: Vec<String>,
     /// Makes the labels of addresses ([`RelayObject::label`]).
     label_key: [u8; 32],
+    max_connections: usize,
+    connections_per_address: usize,
+    transfers_per_address: usize,
+    /// The move to R2 under way, and the last one that was.
     moving: Option<BlobMove>,
+    tried: Option<BlobMove>,
 }
 
 #[wasm_bindgen]
 impl RelayObject {
-    /// The relay on `ctx.storage.sql`, with the Worker's variables as JSON.
+    /// The relay on `ctx.storage`, with the Worker's variables as JSON, each a text. `has_bucket`:
+    /// whether there is an R2 bucket for attachments.
     ///
     /// # Errors
     ///
     /// What is wrong with a variable or the store.
     #[wasm_bindgen(constructor)]
-    pub fn new(sql: SqlStorage, variables: &str) -> Result<RelayObject, JsError> {
-        let operator = operator(variables).map_err(|e| JsError::new(&e))?;
+    pub fn new(
+        storage: DurableStorage,
+        variables: &str,
+        has_bucket: bool,
+    ) -> Result<RelayObject, JsError> {
+        let mut operator = operator(variables).map_err(|e| JsError::new(&e))?;
         let failed = |e: cairndb_durable_sqlite::Error| JsError::new(&format!("the store: {e}"));
-        let db = Connection::of_object(sql);
+        let db = Connection::of_object(storage);
         let store = SqliteStore::of_object(db.clone()).map_err(failed)?;
+        if !has_bucket && store.any_moved().map_err(failed)? {
+            return Err(JsError::new(
+                "attachments of this relay are in an R2 bucket: bind it as CONTENT again",
+            ));
+        }
         let mut fresh = [0; 32];
         PlatformRandom
             .fill_random(&mut fresh)
             .map_err(|()| JsError::new("no random numbers"))?;
-        let label_key = db.kept_key(&fresh).map_err(failed)?;
+        let label_key = kept::label_key(&db, fresh).map_err(failed)?;
+        operator.settings.accept_clock =
+            kept::accept_clock(&db, operator.settings.accept_clock).map_err(failed)?;
         Ok(Self {
             relay: Relay::with_access(operator.settings, store, operator.admission),
             account_keys: operator.account_keys,
             allowed_origins: operator.allowed_origins,
             label_key,
+            max_connections: operator.max_connections,
+            connections_per_address: operator.connections_per_address,
+            transfers_per_address: operator.transfers_per_address,
             moving: None,
+            tried: None,
         })
     }
 
@@ -263,41 +266,44 @@ impl RelayObject {
         self.relay.settings().max_blob_bytes as f64
     }
 
-    /// Whether requests about accounts are served.
+    /// The most connections open at once.
     #[must_use]
-    pub fn serves_accounts(&self) -> bool {
-        !self.account_keys.is_empty()
+    pub fn max_connections(&self) -> f64 {
+        self.max_connections as f64
     }
 
-    /// Whether `key` is one of the account keys, in hexadecimal.
+    /// The most connections an address may hold open.
     #[must_use]
-    pub fn accepts_account_key(&self, key: &str) -> bool {
-        hexadecimal_key(key).is_some_and(|key| self.account_keys.accept(&key))
+    pub fn connections_per_address(&self) -> f64 {
+        self.connections_per_address as f64
     }
 
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "bytes cross from JavaScript owned"
-    )]
+    /// The most blob transfers an address may have in flight.
+    #[must_use]
+    pub fn transfers_per_address(&self) -> f64 {
+        self.transfers_per_address as f64
+    }
+
+    /// Whether the relay runs on one's own computer.
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        is_local(&self.relay.settings().origin)
+    }
+
     /// Opens the connection `id` from the address with this label.
     ///
     /// # Errors
     ///
     /// The number of the error it is refused with.
-    pub fn connect(
-        &mut self,
-        id: f64,
-        label: u16,
-        app_token: Option<Vec<u8>>,
-        now: f64,
-    ) -> Result<Array, JsValue> {
+    pub fn connect(&mut self, id: f64, label: u16, now: f64) -> Result<Array, JsValue> {
         let [high, low] = label.to_be_bytes();
         let address = IpAddr::V4(Ipv4Addr::new(0, 0, high, low));
         self.relay
             .connect(
                 id as u64,
                 address,
-                app_token.as_deref(),
+                // The app's own sign-in token: nothing here asks for it, so it is not kept.
+                None,
                 now as u64,
                 &PlatformRandom,
             )
@@ -369,250 +375,4 @@ impl RelayObject {
             .woke(now as u64)
             .map_err(|e| JsError::new(&format!("the store: {e}")))
     }
-
-    /// Checks an upload's part before its bytes: the blob's size when it is already whole.
-    ///
-    /// # Errors
-    ///
-    /// The number of the error it is refused with, as for all that follow.
-    pub fn start_upload(
-        &mut self,
-        token: &[u8],
-        sync_id: &str,
-        address: &str,
-        offset: f64,
-        size: f64,
-        now: f64,
-    ) -> Result<Option<f64>, JsValue> {
-        let k = blob_key(token, sync_id, address)?;
-        let part = (offset as u64, size as u64);
-        self.relay
-            .start_blob_upload(&k.token, None, &k.sync_id, &k.address, part, now as u64)
-            .map(|whole| whole.map(|size| size as f64))
-            .map_err(refuse)
-    }
-
-    /// Stores bytes of a blob: how many are stored now.
-    ///
-    /// # Errors
-    ///
-    /// As [`RelayObject::start_upload`].
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "each crosses from JavaScript by itself"
-    )]
-    pub fn put_blob(
-        &mut self,
-        token: &[u8],
-        sync_id: &str,
-        address: &str,
-        offset: f64,
-        size: f64,
-        bytes: &[u8],
-        snapshot: bool,
-        now: f64,
-    ) -> Result<f64, JsValue> {
-        let k = blob_key(token, sync_id, address)?;
-        let upload = BlobUpload {
-            offset: offset as u64,
-            size: size as u64,
-            bytes,
-            snapshot,
-        };
-        self.relay
-            .put_blob(&k.token, None, &k.sync_id, &k.address, upload, now as u64)
-            .map(|stored| stored as f64)
-            .map_err(refuse)
-    }
-
-    /// `[stored, size]` of a blob, or nothing.
-    ///
-    /// # Errors
-    ///
-    /// As [`RelayObject::start_upload`].
-    pub fn blob_length(
-        &mut self,
-        token: &[u8],
-        sync_id: &str,
-        address: &str,
-        now: f64,
-    ) -> Result<Option<Vec<f64>>, JsValue> {
-        let k = blob_key(token, sync_id, address)?;
-        self.relay
-            .blob_length(&k.token, None, &k.sync_id, &k.address, now as u64)
-            .map(|found| found.map(|(stored, size)| vec![stored as f64, size as f64]))
-            .map_err(refuse)
-    }
-
-    /// `[size, bytes]`, or `[size, object, start, length]` for bytes in R2.
-    ///
-    /// # Errors
-    ///
-    /// As [`RelayObject::start_upload`].
-    pub fn get_blob(
-        &mut self,
-        token: &[u8],
-        sync_id: &str,
-        address: &str,
-        start: f64,
-        end: Option<f64>,
-        now: f64,
-    ) -> Result<Array, JsValue> {
-        let k = blob_key(token, sync_id, address)?;
-        let range = (start as u64, end.map(|end| end as u64));
-        let (found, size) = self
-            .relay
-            .find_blob_bytes(&k.token, None, &k.sync_id, &k.address, range, now as u64)
-            .map_err(refuse)?;
-        let size = JsValue::from_f64(size as f64);
-        Ok(match found {
-            BlobBytes::Stored(bytes) => Array::of2(&size, &Uint8Array::from(&bytes[..])),
-            BlobBytes::InObject {
-                object,
-                start,
-                length,
-            } => Array::of4(
-                &size,
-                &JsValue::from_str(&object),
-                &JsValue::from_f64(start as f64),
-                &JsValue::from_f64(length as f64),
-            ),
-        })
-    }
-
-    /// Whether the blob is gone at once, not only marked.
-    ///
-    /// # Errors
-    ///
-    /// As [`RelayObject::start_upload`].
-    pub fn delete_blob(
-        &mut self,
-        token: &[u8],
-        sync_id: &str,
-        address: &str,
-        now: f64,
-    ) -> Result<bool, JsValue> {
-        let k = blob_key(token, sync_id, address)?;
-        self.relay
-            .delete_blob(&k.token, None, &k.sync_id, &k.address, now as u64)
-            .map(|deleted| deleted == Deleted::Gone)
-            .map_err(refuse)
-    }
-
-    /// `[object, size]` of the next attachment to move to R2, or nothing.
-    ///
-    /// # Errors
-    ///
-    /// The number of the store's error, as for all about moves.
-    pub fn start_move(&mut self) -> Result<Option<Array>, JsValue> {
-        let mut id = [0; 8];
-        PlatformRandom
-            .fill_random(&mut id)
-            .map_err(|()| refuse(ErrorCode::Internal))?;
-        self.moving = self.relay.start_blob_move(None, id).map_err(refuse)?;
-        Ok(self.moving.as_ref().map(|blob| {
-            Array::of2(
-                &JsValue::from_str(&blob.object),
-                &JsValue::from_f64(blob.size as f64),
-            )
-        }))
-    }
-
-    /// Bytes of the attachment being moved, from `start`.
-    ///
-    /// # Errors
-    ///
-    /// As [`RelayObject::start_move`].
-    pub fn read_move(&self, start: f64) -> Result<Vec<u8>, JsValue> {
-        let blob = self
-            .moving
-            .as_ref()
-            .ok_or_else(|| refuse(ErrorCode::Internal))?;
-        self.relay
-            .read_blob_move(blob, start as u64)
-            .map_err(refuse)
-    }
-
-    /// R2 holds the attachment being moved.
-    ///
-    /// # Errors
-    ///
-    /// As [`RelayObject::start_move`].
-    pub fn finish_move(&mut self) -> Result<bool, JsValue> {
-        let blob = self
-            .moving
-            .take()
-            .ok_or_else(|| refuse(ErrorCode::Internal))?;
-        self.relay.finish_blob_move(&blob).map_err(refuse)
-    }
-
-    /// Removes some of the bytes that R2 holds now: whether more are left.
-    ///
-    /// # Errors
-    ///
-    /// As [`RelayObject::start_move`].
-    pub fn remove_moved_bytes(&mut self) -> Result<bool, JsValue> {
-        self.relay.remove_moved_bytes().map_err(refuse)
-    }
-
-    /// The next object to delete from R2 after `after`.
-    ///
-    /// # Errors
-    ///
-    /// As [`RelayObject::start_move`].
-    pub fn object_to_delete(&self, after: &str) -> Result<Option<String>, JsValue> {
-        self.relay.object_to_delete(after).map_err(refuse)
-    }
-
-    /// R2 deleted `object`.
-    ///
-    /// # Errors
-    ///
-    /// As [`RelayObject::start_move`].
-    pub fn object_deleted(&mut self, object: &str) -> Result<(), JsValue> {
-        self.relay.object_deleted(object).map_err(refuse)
-    }
-
-    /// `[used, limit or null, databases]` of an account.
-    ///
-    /// # Errors
-    ///
-    /// The number of the store's error, as for all about accounts.
-    pub fn account(&self, account: &[u8]) -> Result<Array, JsValue> {
-        self.relay.account(account).map(shown).map_err(refuse)
-    }
-
-    /// Sets an account's limit, or takes it away.
-    ///
-    /// # Errors
-    ///
-    /// As [`RelayObject::account`].
-    pub fn limit_account(&mut self, account: &[u8], limit: Option<f64>) -> Result<Array, JsValue> {
-        self.relay
-            .set_account_limit(account, limit.map(|limit| limit as u64))
-            .map(shown)
-            .map_err(refuse)
-    }
-
-    /// Deletes an account with its databases.
-    ///
-    /// # Errors
-    ///
-    /// As [`RelayObject::account`].
-    pub fn delete_account(&mut self, account: &[u8], now: f64) -> Result<Array, JsValue> {
-        self.relay
-            .delete_account(account, now as u64)
-            .map(outputs)
-            .map_err(refuse)
-    }
-}
-
-fn shown(account: cairndb_relay::Account) -> Array {
-    Array::of3(
-        &JsValue::from_f64(account.used as f64),
-        &account
-            .limit
-            .map_or(JsValue::NULL, |limit| JsValue::from_f64(limit as f64)),
-        &JsValue::from_f64(account.databases as f64),
-    )
 }

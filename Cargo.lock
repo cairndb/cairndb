@@ -296,6 +296,7 @@ dependencies = [
 name = "cairndb-relay"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "base64 0.22.1",
  "cairndb-crypto",
  "cairndb-sync",
  "serde_json",
@@ -307,6 +308,7 @@ dependencies = [
 name = "cairndb-relay-cloudflare"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "base64 0.22.1",
  "cairndb-crypto",
  "cairndb-durable-sqlite",
  "cairndb-relay",

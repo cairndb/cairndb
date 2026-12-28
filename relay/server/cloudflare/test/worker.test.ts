@@ -45,11 +45,14 @@ interface Line {
   what: string;
   kind?: string;
   written?: number;
+  connections?: number;
 }
 
 /** A relay of its own for one test, with what it logged. */
-async function startRelay(env: Record<string, string> = {}) {
-  const stores = mkdtempSync(join(tmpdir(), "cairndb-worker-"));
+async function startRelay(
+  env: Record<string, string> = {},
+  stores = mkdtempSync(join(tmpdir(), "cairndb-worker-")),
+) {
   const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
   const child = spawn(process.execPath, [HOST], {
@@ -64,7 +67,11 @@ async function startRelay(env: Record<string, string> = {}) {
       ...env,
     },
   });
-  after(() => child.kill());
+  const stop = async () => {
+    const ended = new Promise((resolve) => child.once("exit", resolve));
+    if (child.exitCode === null && child.kill()) await ended;
+  };
+  after(stop);
   const log: Line[] = [];
   let rest = "";
   child.stdout.on("data", (data) => {
@@ -82,7 +89,7 @@ async function startRelay(env: Record<string, string> = {}) {
     readdirSync(stores, { recursive: true, withFileTypes: true })
       .filter((file) => file.isFile())
       .map((file) => join(file.parentPath, file.name));
-  return { origin, stores, log, health, files };
+  return { origin, stores, log, health, files, stop };
 }
 
 /** Opens a WebSocket: the socket once the relay's challenge came, or nothing when refused. */
@@ -163,9 +170,51 @@ test("a message before a login may have 256 KiB", async () => {
   assert.equal(await closed, 1009);
 });
 
-test("open admission is only for this computer", async () => {
-  const { health } = await startRelay({ CAIRNDB_RELAY_ORIGIN: "https://relay.example.org" });
-  assert.equal(health, 500);
+test("the relay refuses to run with what it cannot keep to", async () => {
+  const away = {
+    CAIRNDB_RELAY_ORIGIN: "https://relay.example.org",
+    CAIRNDB_RELAY_ADMISSION: "closed",
+  };
+  const refused: Record<string, string>[] = [
+    // Open admission, and databases counted by address, are only for this computer.
+    { ...away, CAIRNDB_RELAY_ADMISSION: "open" },
+    { ...away, CAIRNDB_RELAY_DATABASES_PER_ADDRESS: "5" },
+    { CAIRNDB_RELAY_ADMISSION_KEYS_FILE: "/keys" },
+    { CAIRNDB_TEST_VARIABLES: '{"CAIRNDB_RELAY_MAX_CONNECTIONS": {"most": 2}}' },
+    { CAIRNDB_TEST_VARIABLES: '{"CAIRNDB_RELAY_MAX_CONNECTIONS": 1.5}' },
+  ];
+  const good = await startRelay(away);
+  assert.equal(good.health, 200);
+  for (const env of refused) {
+    const { health, stop } = await startRelay(env);
+    assert.equal(health, 500, JSON.stringify(env));
+    await stop();
+  }
+});
+
+test("a variable may be a number", async () => {
+  const { origin } = await startRelay({
+    CAIRNDB_TEST_VARIABLES: '{"CAIRNDB_RELAY_MAX_CONNECTIONS": 1}',
+  });
+  assert.ok(await open(origin));
+  assert.equal(await open(origin), undefined);
+});
+
+test("a socket closed before a sleep does not come back", async () => {
+  const relay = await startRelay({ CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS: "1" });
+  const first = await open(relay.origin);
+  assert.ok(first);
+  first.close();
+  const second = await until("a free place", () => open(relay.origin));
+  const sleeps = () => relay.log.filter((line) => line.what === "woke").length;
+  const before = sleeps();
+  await wait(12_000);
+  await fetch(`${relay.origin}/v1/health`);
+  await until("a sleep", async () => sleeps() > before);
+  assert.equal(relay.log.filter((line) => line.what === "woke").at(-1)?.connections, 1);
+  assert.equal(await open(relay.origin), undefined, "the second still has the place");
+  second.close();
+  assert.ok(await until("a free place", () => open(relay.origin)));
 });
 
 test("devices go on after the relay slept, and attachments go to R2", async () => {
@@ -207,4 +256,9 @@ test("devices go on after the relay slept, and attachments go to R2", async () =
   } finally {
     await Promise.all([a.close(), b.close()]);
   }
+
+  // Without its bucket it must not say that attachments are gone.
+  await relay.stop();
+  const without = await startRelay({ CAIRNDB_TEST_NO_BUCKET: "1" }, relay.stores);
+  assert.equal(without.health, 500);
 });

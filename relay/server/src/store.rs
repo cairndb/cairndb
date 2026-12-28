@@ -142,6 +142,15 @@ pub struct SessionRecord {
     pub expires: u64,
 }
 
+/// What a transaction writes ([`RelayStore::transaction`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writes {
+    /// Sessions only: see [`RelayStore::begin_sessions`].
+    Sessions,
+    /// Anything.
+    Anything,
+}
+
 /// The relay's storage. Reads take `&self` and writes `&mut self`; every method may fail with
 /// the store's own error, which the relay answers with `internal`.
 pub trait RelayStore {
@@ -177,6 +186,39 @@ pub trait RelayStore {
 
     /// Drops every write since [`RelayStore::begin`].
     fn rollback(&mut self);
+
+    /// Runs `work` on `holder`, which has this store where `store` finds it, in one transaction:
+    /// its writes are kept if it returns true, and dropped if not. The relay makes every
+    /// transaction with this. A store whose platform takes a transaction only as a function
+    /// replaces it, and [`RelayStore::begin`] and the rest are then never called.
+    ///
+    /// # Errors
+    ///
+    /// The store's error, with nothing kept: the transaction did not start, and `work` did not
+    /// run, or what it wrote could not be kept.
+    fn transaction<H>(
+        holder: &mut H,
+        store: fn(&mut H) -> &mut Self,
+        writes: Writes,
+        work: &mut dyn FnMut(&mut H) -> bool,
+    ) -> Result<(), Self::Error>
+    where
+        Self: Sized,
+    {
+        match writes {
+            Writes::Sessions => store(holder).begin_sessions()?,
+            Writes::Anything => store(holder).begin()?,
+        }
+        if !work(holder) {
+            store(holder).rollback();
+            return Ok(());
+        }
+        let kept = store(holder).commit();
+        if kept.is_err() {
+            store(holder).rollback();
+        }
+        kept
+    }
 
     // Databases.
 
@@ -794,6 +836,13 @@ pub trait RelayStore {
         body: &[u8],
         now: u64,
     ) -> Result<(), Self::Error>;
+
+    /// When the first put of the oldest mailbox was, if there is a mailbox.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn oldest_mailbox(&self) -> Result<Option<u64>, Self::Error>;
 
     /// Deletes every mailbox whose first put was at or before `time`.
     ///

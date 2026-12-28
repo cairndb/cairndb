@@ -15,6 +15,7 @@ use crate::access::Access;
 use crate::relay::{Refusal, Relay, internal};
 use crate::settings::{BEYOND_CUTOFF_KEPT, CLOCK_JUMP, MINUTE};
 use crate::store::RelayStore;
+use crate::transaction::failed;
 
 /// How often [`Relay::tick`] looks for deletions due.
 pub(crate) const SWEEP_INTERVAL: u64 = 60 * MINUTE;
@@ -41,6 +42,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             return;
         }
         self.next_sweep = now.saturating_add(SWEEP_INTERVAL);
+        self.sweep_left = false;
         let Ok(last) = self.store.last_sweep() else {
             return;
         };
@@ -55,41 +57,34 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         self.settings.accept_clock = false;
         let unfinished = now.saturating_sub(self.settings.unfinished_blob_lifetime);
         // In a transaction, so that a blob never loses its parts and keeps its row.
-        if self.store.begin().is_err() {
-            return;
-        }
-        match self.store.set_last_sweep(now).and_then(|()| {
-            self.store
+        let Ok(count) = self.atomically(|relay| {
+            relay.store.set_last_sweep(now).map_err(failed)?;
+            relay
+                .store
                 .delete_unfinished_blobs_until(unfinished, SWEEP_BLOBS)
-        }) {
-            Ok(count) if self.store.commit().is_ok() => {
-                if count == SWEEP_BLOBS {
-                    self.next_sweep = now;
-                }
-            }
-            _ => {
-                self.store.rollback();
-                return;
-            }
-        }
+                .map_err(failed)
+        }) else {
+            return;
+        };
+        let mut more = count == SWEEP_BLOBS;
         let Ok(due) = self.store.sweeps_due(now, SWEEP_DATABASES) else {
             return;
         };
         if due.len() == SWEEP_DATABASES {
-            self.next_sweep = now;
+            more = true;
         }
+        // One that fails leaves its work for a later pass, and the others theirs done.
         for sync_id in due {
-            if self.store.begin().is_err() {
-                return;
-            }
-            match self.sweep_database(&sync_id, now) {
-                Ok(more) if self.store.commit().is_ok() => {
-                    if more {
-                        self.next_sweep = now;
-                    }
-                }
-                _ => self.store.rollback(),
-            }
+            let left = self.atomically(|relay| {
+                relay
+                    .sweep_database(&sync_id, now)
+                    .map_err(|refusal| refusal.code)
+            });
+            more |= left == Ok(true);
+        }
+        if more {
+            self.next_sweep = now;
+            self.sweep_left = true;
         }
     }
 

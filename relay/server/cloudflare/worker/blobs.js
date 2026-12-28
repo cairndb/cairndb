@@ -1,208 +1,308 @@
 /**
- * Snapshots and attachments (spec/sync.md section 4.1): up in parts, down by ranges. Whole
- * attachments move from the object's store to R2 when the Worker has a bucket named CONTENT.
+ * Snapshots and attachments (spec/sync.md section 4.1): up in parts, down by ranges.
  */
-import { empty, refused } from "./http.js";
-import { code, refusal } from "./pkg/cairndb_relay_cloudflare.js";
+import { empty, readShort, refused, TooMany, within } from "./http.js";
+import { moveAttachments } from "./moves.js";
+import {
+  BlobKey,
+  code,
+  download_range,
+  refusal,
+  upload_range,
+} from "./pkg/cairndb_relay_cloudflare.js";
 
-/** The bytes stored at once. */
-const UPLOAD_PART = 4 << 20;
-/** R2 takes parts of one size, of 5 MiB at least. */
-const R2_PART = 8 << 20;
+/** The most bytes stored at once, and the most of a download from the store. */
+const PART = 4 << 20;
+/** A download while memory is short. */
+const SHORT_PART = 1 << 20;
+/** The least step by which a part's memory grows. */
+const STEP = 64 << 10;
+/** The longest a part holds memory: then what came is stored. */
+const PART_HOLD = 10_000;
+/** The slowest a transfer may be, in bytes a millisecond: 16 KiB a second. */
+const LEAST_RATE = (16 << 10) / 1000;
+/** The time an upload has on top of that, and how far ahead of it earlier bytes may put it. */
+const GRACE = 10_000;
+const AHEAD = 30_000;
+/** How long the rest of a refused upload is read, so that the client gets the answer. */
+const DISCARD_TIME = 15_000;
+/** The least time a client has to read a download. */
+const LEAST_READ_TIME = 60_000;
 
-/** The objects that move attachments now: one at a time each. */
-const moving = new WeakSet();
-
-export async function blobRequest(object, request, url, database, address) {
-  const bearer = request.headers.get("authorization")?.match(/^Bearer +([A-Za-z0-9_-]{43})$/i);
-  if (!bearer) throw code("unauthenticated");
-  const text = atob(bearer[1].replaceAll("-", "+").replaceAll("_", "/"));
-  const token = Uint8Array.from(text, (c) => c.charCodeAt(0));
-  const now = Date.now();
-  switch (request.method) {
-    case "PUT":
-      return put(object, request, url, token, database, address);
-    case "HEAD": {
-      const found = object.relay.blob_length(token, database, address, now);
-      if (!found) return empty(404);
-      const [stored, size] = found;
-      const range = stored === 0 ? `bytes */${size}` : `bytes 0-${stored - 1}/${size}`;
-      return new Response(null, {
-        headers: { "content-length": String(size), "content-range": range },
-      });
-    }
-    case "GET":
-      return get(object, request, token, database, address, now);
-    case "DELETE": {
-      const gone = object.run((relay) => relay.delete_blob(token, database, address, now), "blob");
-      await object.plan();
-      object.ctx.waitUntil(moveAttachments(object));
-      return empty(gone ? 204 : 202);
-    }
-    default:
-      return empty(405);
-  }
-}
-
-async function put(object, request, url, token, database, address) {
-  const snapshot = url.searchParams.get("snapshot") === "1";
-  const given = request.headers.get("content-range");
-  let start = 0;
-  let length = Number(request.headers.get("content-length") ?? Number.NaN);
-  let size = length;
-  if (given !== null) {
-    const range = given.match(/^bytes (\d+)-(\d+)\/(\d+)$/);
-    if (!range) throw code("malformed");
-    const [first, last, whole] = range.slice(1).map(Number);
-    if (last < first || last >= whole) throw code("malformed");
-    [start, length, size] = [first, last - first + 1, whole];
-  }
-  if (!Number.isSafeInteger(length)) throw code("malformed");
-  const begin = (relay) => relay.start_upload(token, database, address, start, size, Date.now());
-  let already;
+export async function blobRequest(object, request, url, label, database, address) {
+  const key = new BlobKey(database, address, request.headers.get("authorization") ?? undefined);
   try {
-    already = object.run(begin, "blob");
-  } catch (error) {
-    // Read what a small upload still sends, so that the client gets the answer.
-    if (length <= UPLOAD_PART) await request.arrayBuffer().catch(() => {});
-    throw error;
-  }
-  if (already !== undefined) {
-    if (length <= UPLOAD_PART) await request.arrayBuffer().catch(() => {});
-    return empty(200);
-  }
-  const end = start + length;
-  let offset = start;
-  let stored = start;
-  const store = (bytes) => {
-    stored = object.run(
-      (relay) =>
-        relay.put_blob(token, database, address, offset, size, bytes, snapshot, Date.now()),
-      "blob",
-    );
-    offset += bytes.byteLength;
-  };
-  let part = new Uint8Array(Math.min(UPLOAD_PART, length));
-  let filled = 0;
-  if (length === 0) store(part);
-  const reader = request.body?.getReader();
-  while (reader && offset < end) {
-    let step;
-    try {
-      step = await reader.read();
-    } catch {
-      // The connection broke: what came is kept.
-      if (filled > 0) store(part.subarray(0, filled));
-      return empty(202);
-    }
-    if (step.done) throw code("malformed");
-    let bytes = step.value;
-    if (offset + filled + bytes.byteLength > end) throw code("malformed");
-    while (bytes.byteLength > 0) {
-      const taken = bytes.subarray(0, part.byteLength - filled);
-      part.set(taken, filled);
-      filled += taken.byteLength;
-      bytes = bytes.subarray(taken.byteLength);
-      if (filled === part.byteLength) {
-        store(part);
-        filled = 0;
-        if (offset < end) part = new Uint8Array(Math.min(UPLOAD_PART, end - offset));
+    switch (request.method) {
+      case "PUT":
+        return await put(object, request, url, label, key);
+      case "HEAD":
+        return head(object, key);
+      case "GET":
+        return await get(object, request, label, key);
+      case "DELETE": {
+        const gone = object.run((relay) => relay.delete_blob(key, Date.now()), "blob");
+        await object.plan();
+        object.ctx.waitUntil(moveAttachments(object));
+        return empty(gone ? 204 : 202);
       }
+      default:
+        return empty(405);
     }
+  } finally {
+    key.free();
   }
-  await object.plan();
-  if (stored === size) object.ctx.waitUntil(moveAttachments(object));
-  return empty(stored === size ? 200 : 202);
 }
 
-async function get(object, request, token, database, address, now) {
-  const given = request.headers.get("range");
-  let start = 0;
-  let end;
-  if (given !== null) {
-    const range = given.match(/^bytes=(\d+)-(\d*)$/);
-    if (!range) throw code("malformed");
-    start = Number(range[1]);
-    end = range[2] === "" ? undefined : Number(range[2]) + 1;
-  }
-  let found;
+function head(object, key) {
+  const found = object.run((relay) => relay.blob_length(key, Date.now()), "read");
+  if (!found) return empty(404);
+  const [stored, size] = found;
+  const range = stored === 0 ? `bytes */${size}` : `bytes 0-${stored - 1}/${size}`;
+  return empty(200, { "content-length": String(size), "content-range": range });
+}
+
+async function put(object, request, url, label, key) {
+  const [start, length, size] = upload_range(
+    request.headers.get("content-range") ?? undefined,
+    request.headers.get("content-length") ?? undefined,
+  );
+  let already;
+  let failure;
   try {
-    found = object.relay.get_blob(token, database, address, start, end, now);
+    const begin = (relay) => relay.start_upload(key, start, size, Date.now());
+    already = object.run(begin, "blob") !== undefined;
   } catch (error) {
-    if (error === code("malformed") && given !== null) return refused([416, refusal(error)[1]]);
+    failure = error;
+  }
+  let giveBack;
+  try {
+    giveBack = object.transfers.take(label, key.token());
+  } catch (full) {
+    // Read on only with a place among the transfers.
+    if (failure !== undefined) throw failure;
+    if (already) return empty(200);
+    throw full;
+  }
+  try {
+    if (failure !== undefined || already) {
+      const sent = Math.max(length, Number(request.headers.get("content-length") ?? 0));
+      if (sent <= PART) await readShort(request.body, PART, DISCARD_TIME);
+      if (failure !== undefined) throw failure;
+      return empty(200);
+    }
+    const snapshot = url.searchParams.get("snapshot") === "1";
+    const upload = new Upload(object, key, snapshot, start, length, size);
+    const isWhole = await upload.run(request.body);
+    await object.plan();
+    if (isWhole) object.ctx.waitUntil(moveAttachments(object));
+    return empty(isWhole ? 200 : 202);
+  } finally {
+    giveBack();
+  }
+}
+
+/** One upload: its bytes are stored a part at a time. */
+class Upload {
+  #object;
+  #key;
+  #snapshot;
+  #size;
+  /** Where the next part goes, and where the upload ends. */
+  #offset;
+  #end;
+  #stored;
+  /** The part being filled: its bytes, how many came, and until when it may hold them. */
+  #part = new Uint8Array(0);
+  #filled = 0;
+  #hold = Number.POSITIVE_INFINITY;
+  /** For the least rate: the start, and the time that the bytes so far have bought. */
+  #started = Date.now();
+  #bought = 0;
+
+  constructor(object, key, snapshot, start, length, size) {
+    this.#object = object;
+    this.#key = key;
+    this.#snapshot = snapshot;
+    this.#size = size;
+    this.#offset = start;
+    this.#end = start + length;
+    this.#stored = start;
+  }
+
+  /** Whether the blob is whole after it. */
+  async run(body) {
+    if (this.#offset === this.#end) {
+      this.#store();
+      return this.#stored === this.#size;
+    }
+    const reader = body?.getReader();
+    if (!reader) throw code("malformed");
+    try {
+      let reading;
+      while (this.#offset + this.#filled < this.#end) {
+        reading ??= reader.read().catch(() => "broken");
+        const behind = this.#started + GRACE + this.#bought;
+        const wait = Math.min(behind, this.#hold) - Date.now();
+        const step = await within(wait, reading, "late");
+        if (step === "late" && this.#hold < behind) {
+          // Held long enough: stored, and the upload goes on.
+          this.#store();
+          continue;
+        }
+        // Too slow, or the connection broke: what came is kept, and the client goes on from it.
+        if (step === "late" || step === "broken") break;
+        reading = undefined;
+        if (step.done) throw code("malformed");
+        const left = this.#end - this.#offset - this.#filled;
+        if (step.value.byteLength > left) throw code("malformed");
+        this.#take(step.value);
+      }
+      if (this.#filled > 0) this.#store();
+    } finally {
+      this.#release();
+      reader.cancel().catch(() => {});
+    }
+    return this.#stored === this.#size;
+  }
+
+  #take(bytes) {
+    let rest = bytes;
+    while (rest.byteLength > 0) {
+      const room = this.#room(rest.byteLength);
+      this.#part.set(rest.subarray(0, room), this.#filled);
+      if (this.#filled === 0) this.#hold = Date.now() + PART_HOLD;
+      this.#filled += room;
+      rest = rest.subarray(room);
+      // The last part waits: a body that goes on past its end is refused before it is stored.
+      const isLast = this.#offset + this.#filled === this.#end;
+      if (this.#filled === PART && !isLast) this.#store();
+    }
+    // Bytes sent early buy no more than AHEAD from now.
+    const most = Math.max(0, Date.now() + AHEAD - this.#started - GRACE);
+    this.#bought = Math.min(this.#bought + bytes.byteLength / LEAST_RATE, most);
+  }
+
+  /** How many of `more` bytes the part has room for, once its memory has grown. */
+  #room(more) {
+    const need = Math.min(PART, this.#filled + more);
+    if (need > this.#part.byteLength) {
+      const most = Math.min(PART, this.#end - this.#offset);
+      const grown = Math.min(most, Math.max(need, STEP, 2 * this.#part.byteLength));
+      if (!this.#object.transfers.grow(grown - this.#part.byteLength)) {
+        // Memory is short: what came is stored, and its memory filled again.
+        if (this.#filled === 0) throw new TooMany(1_000);
+        this.#store();
+        return this.#room(more);
+      }
+      const part = new Uint8Array(grown);
+      part.set(this.#part.subarray(0, this.#filled));
+      this.#part = part;
+    }
+    return need - this.#filled;
+  }
+
+  #store() {
+    const bytes = this.#part.subarray(0, this.#filled);
+    const [offset, size, snapshot] = [this.#offset, this.#size, this.#snapshot];
+    const store = (relay) => relay.put_blob(this.#key, offset, size, bytes, snapshot, Date.now());
+    this.#stored = this.#object.run(store, "blob");
+    this.#offset += this.#filled;
+    this.#release();
+  }
+
+  #release() {
+    this.#object.transfers.shrink(this.#part.byteLength);
+    this.#part = new Uint8Array(0);
+    this.#filled = 0;
+    this.#hold = Number.POSITIVE_INFINITY;
+  }
+}
+
+async function get(object, request, label, key) {
+  const given = request.headers.get("range") ?? undefined;
+  const [start, end] = download_range(given);
+  const giveBack = object.transfers.take(label, key.token());
+  let held = 0;
+  const done = () => {
+    object.transfers.shrink(held);
+    held = 0;
+    giveBack();
+  };
+  try {
+    // The bytes of a part are in memory until the client has read them.
+    const most = object.transfers.isShort() ? SHORT_PART : PART;
+    if (!object.transfers.grow(most)) throw new TooMany(1_000);
+    held = most;
+    const last = Math.min(end ?? Number.MAX_SAFE_INTEGER, start + most);
+    let found;
+    try {
+      found = object.run((relay) => relay.get_blob(key, start, last, Date.now()), "read");
+    } catch (error) {
+      if (error !== code("malformed") || given === undefined) throw error;
+      done();
+      return refused([416, refusal(error)[1]]);
+    }
+    const [size, what] = found;
+    const isInR2 = typeof what === "string";
+    const length = isInR2 ? found[3] : what.byteLength;
+    const body = isInR2 ? await fromR2(object, key, found) : what;
+    // What comes from R2 passes through, a little at a time.
+    const kept = Math.min(held, isInR2 ? 4 * STEP : length);
+    object.transfers.shrink(held - kept);
+    held = kept;
+    const headers = {
+      "content-length": String(length),
+      "content-type": "application/octet-stream",
+    };
+    // A range is answered as one, also when it is all of the blob; an empty blob has none.
+    const whole = size === 0 || (given === undefined && length === size);
+    if (!whole) headers["content-range"] = `bytes ${start}-${start + length - 1}/${size}`;
+    const status = whole ? 200 : 206;
+    if (length === 0) {
+      done();
+      return new Response(null, { status, headers });
+    }
+    const { readable, writable } = new FixedLengthStream(length);
+    const sent = isInR2 ? body.pipeTo(writable) : write(writable, body);
+    const time = Math.max(LEAST_READ_TIME, length / LEAST_RATE);
+    object.ctx.waitUntil(
+      within(
+        time,
+        sent.then(() => true),
+      )
+        .then(
+          (inTime) => {
+            if (!inTime) readable.cancel("too slow").catch(() => {});
+          },
+          () => {},
+        )
+        .finally(done),
+    );
+    return new Response(readable, { status, headers });
+  } catch (error) {
+    done();
     throw error;
   }
-  const [size, what] = found;
-  let body = what;
-  let length = what.byteLength;
-  if (typeof what === "string") {
-    const [, , offset, most] = found;
-    length = most;
-    const file = await object.env.CONTENT.get(what, { range: { offset, length } });
-    if (!file) throw code("internal");
-    body = file.body;
-  }
-  const whole = given === null && length === size;
-  const headers = { "content-length": String(length), "content-type": "application/octet-stream" };
-  if (!whole) headers["content-range"] = `bytes ${start}-${start + length - 1}/${size}`;
-  return new Response(body, { status: whole ? 200 : 206, headers });
 }
 
-/**
- * Moves whole attachments to R2 and deletes the files there that nothing names any more. What fails
- * stays as it is, and is tried again after the next upload, deletion or alarm.
- */
-export async function moveAttachments(object) {
-  if (!object.env.CONTENT || moving.has(object)) return;
-  moving.add(object);
-  try {
-    for (;;) {
-      const move = object.run((relay) => relay.start_move(), "move");
-      if (!move) break;
-      const [name, size] = move;
-      if (!(await toR2(object, name, size))) break;
-      object.run((relay) => relay.finish_move(), "move");
-      while (object.run((relay) => relay.remove_moved_bytes(), "move"));
-    }
-    for (;;) {
-      const name = object.relay.object_to_delete("");
-      if (name === undefined) break;
-      await object.env.CONTENT.delete(name);
-      object.run((relay) => relay.object_deleted(name), "object");
-    }
-  } catch (error) {
-    console.warn("cairndb-relay: moving attachments to R2:", error);
-  } finally {
-    moving.delete(object);
+async function write(writable, bytes) {
+  const writer = writable.getWriter();
+  for (let at = 0; at < bytes.byteLength; at += STEP) {
+    await writer.write(bytes.subarray(at, at + STEP));
   }
+  await writer.close();
 }
 
-async function toR2(object, name, size) {
-  const read = (at, most) => {
-    const pieces = new Uint8Array(Math.min(most, size - at));
-    let filled = 0;
-    while (filled < pieces.byteLength) {
-      const piece = object.relay.read_move(at + filled).subarray(0, pieces.byteLength - filled);
-      if (piece.byteLength === 0) return undefined;
-      pieces.set(piece, filled);
-      filled += piece.byteLength;
-    }
-    return pieces;
-  };
-  if (size <= R2_PART) {
-    const bytes = read(0, size);
-    return bytes !== undefined && Boolean(await object.env.CONTENT.put(name, bytes));
+/** The body of the part of a blob that R2 holds. */
+async function fromR2(object, key, [size, name, offset, length]) {
+  const file = await object.env.CONTENT.get(name, { range: { offset, length } });
+  // While R2 answered, the device may have been removed or the blob deleted.
+  const still = object.run((relay) => relay.blob_length(key, Date.now()), "read");
+  if (!still) throw code("blobNotFound");
+  if (file?.size !== size) {
+    console.error("cairndb-relay: a file in R2 is missing or has another length:", name);
+    file?.body.cancel().catch(() => {});
+    throw code("internal");
   }
-  const upload = await object.env.CONTENT.createMultipartUpload(name);
-  const parts = [];
-  for (let at = 0; at < size; at += R2_PART) {
-    const bytes = read(at, R2_PART);
-    if (!bytes) {
-      await upload.abort();
-      return false;
-    }
-    parts.push(await upload.uploadPart(parts.length + 1, bytes));
-  }
-  await upload.complete(parts);
-  return true;
+  return file.body;
 }

@@ -88,6 +88,16 @@ fn listed_origins_get_cors_and_others_are_refused() {
     assert!(answer.contains("access-control-expose-headers: content-range, content-length"));
     assert!(health(port, "https://evil.example.org").starts_with("http/1.1 403"));
 
+    // A refusal too, so that a page can read why.
+    let refused = http(
+        port,
+        &format!("GET {BLOB} HTTP/1.1\r\nHost: x\r\nOrigin: {APP}\r\n\r\n"),
+    )
+    .unwrap()
+    .to_ascii_lowercase();
+    assert!(refused.starts_with("http/1.1 401"), "{refused}");
+    assert!(refused.contains(&format!("access-control-allow-origin: {APP}\r\n")));
+
     assert!(socket_opens(port, Some(APP)));
     assert!(
         socket_opens(port, None),

@@ -11,6 +11,7 @@ use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use cairndb_relay::ConnectionId;
+use cairndb_relay::web::MAX_BEFORE_LOGIN;
 use cairndb_sync::protocol::{Body as MessageBody, ErrorCode, MAX_MESSAGE_BYTES, Message, Value};
 use tokio::sync::{
     OwnedSemaphorePermit, Semaphore,
@@ -56,15 +57,11 @@ const READ_BUFFER: usize = 16 << 10;
 /// replies stay within 6 MiB, which every client address may hold. A little under 1 MiB, for the
 /// framing of both.
 const REPLY_BACKLOG: usize = (1 << 20) - (64 << 10);
-/// The largest message read before a login: the largest request sent before one,
-/// `createDatabase`, holds an entry of at most 64 KiB and grants of a few hundred bytes each;
-/// the mailbox (16 KiB) and `login` are smaller.
-const BEFORE_LOGIN: usize = 256 << 10;
-/// The most bytes read from the network for one message before a login: [`BEFORE_LOGIN`], and
+/// The most bytes read from the network for one message before a login: [`MAX_BEFORE_LOGIN`], and
 /// room for its frame headers and a few control frames. The WebSocket may have read up to
 /// [`READ_BUFFER`] of the next message with the last, which this does not count, so a message
-/// of at most `BEFORE_LOGIN` always fits.
-const READ_BEFORE_LOGIN: usize = BEFORE_LOGIN + (4 << 10);
+/// of at most `MAX_BEFORE_LOGIN` always fits.
+const READ_BEFORE_LOGIN: usize = MAX_BEFORE_LOGIN + (4 << 10);
 
 /// `GET /v1/sync`: a WebSocket to the relay (4.2).
 pub(super) async fn sync_socket(
@@ -243,9 +240,9 @@ async fn exchange(
             incoming = socket.recv(), if ready.is_some() && !backlog() && !outgoing.behind.load(Ordering::Relaxed) => match incoming {
                 // Before a login, a message is at most 256 KiB (section 14 allows lower limits).
                 Some(Ok(WsMessage::Binary(bytes)))
-                    if bytes.len() > BEFORE_LOGIN && !outgoing.logged_in.load(Ordering::Relaxed) =>
+                    if bytes.len() > MAX_BEFORE_LOGIN && !outgoing.logged_in.load(Ordering::Relaxed) =>
                 {
-                    let limit = Value::Uint(BEFORE_LOGIN as u64);
+                    let limit = Value::Uint(MAX_BEFORE_LOGIN as u64);
                     refuse(&mut socket, ErrorCode::TooLarge, limit, 1009).await;
                     break;
                 }
@@ -288,7 +285,7 @@ async fn exchange(
                 Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
                 Some(Ok(WsMessage::Close(_))) | None => break,
                 Some(Err(_)) if meter.passed() => {
-                    let limit = Value::Uint(BEFORE_LOGIN as u64);
+                    let limit = Value::Uint(MAX_BEFORE_LOGIN as u64);
                     refuse(&mut socket, ErrorCode::TooLarge, limit, 1009).await;
                     break;
                 }

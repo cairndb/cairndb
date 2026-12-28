@@ -19,7 +19,7 @@ use crate::settings::{
     BETWEEN_RETURNS, LOGIN_WAIT, LONGEST_SPREAD, MINUTE, PUSH_INTERVAL, SILENCE, Settings,
     TOKEN_AFTER_CLOSE,
 };
-use crate::store::RelayStore;
+use crate::store::{RelayStore, Writes};
 
 /// A connection, named by the server that holds it.
 pub type ConnectionId = u64;
@@ -82,6 +82,10 @@ pub struct Relay<S, A = Open> {
     pub(crate) next_sweep: u64,
     /// When [`Relay::tick`] next removes a part of deleted databases' content (10.4).
     pub(crate) next_purge: u64,
+    /// Whether the last deletion pass left work, so that the next is due at once.
+    pub(crate) sweep_left: bool,
+    /// When a mailbox is next past its lifetime; `u64::MAX` for none.
+    pub(crate) mailbox_due: u64,
     /// Whether such content is known to be left, so that [`Relay::wakes_at`] says when.
     pub(crate) purging: bool,
     /// How far past the last deletion pass the clock was when a pass was last held back, until
@@ -227,6 +231,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             removals_first: HashMap::new(),
             next_sweep: 0,
             next_purge: 0,
+            sweep_left: false,
+            mailbox_due: u64::MAX,
             purging: false,
             held: None,
         }
@@ -301,11 +307,14 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .is_some_and(|open| !open.tokens.is_empty());
         // Without waiting for the disk: if a power cut takes the write, [`Relay::start`] ends the
         // tokens as it does those of the connections that were open then.
-        let together = logged_in && self.store.begin_sessions().is_ok();
-        self.drop_connection(connection, now);
-        if together && self.store.commit().is_err() {
-            self.store.rollback();
+        if logged_in {
+            let _ = self.transaction(Writes::Sessions, |relay| {
+                relay.drop_connection(connection, now);
+                ((), true)
+            });
         }
+        // Without a login, or when the transaction did not start.
+        self.drop_connection(connection, now);
     }
 
     /// Forgets `connection`, whose tokens stay valid for 10 minutes.
@@ -441,7 +450,9 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     /// the deletion pass: batches covered by a snapshot current for the grace period,
     /// snapshots no longer current after it, removed devices' batches above their cut-offs
     /// after 90 days, and blobs left unfinished (10.3). The server calls it at
-    /// [`Relay::wakes_at`], and at least once a minute.
+    /// [`Relay::wakes_at`], and at least once a minute, or, where each call costs, at least once a
+    /// day while the store holds anything: then the hourly pass and the ends of sessions, which
+    /// are refused when read, wait that long.
     pub fn tick(&mut self, now: u64) -> Vec<Output> {
         let mut out = Vec::new();
         while let Some(&Reverse((at, id))) = self.wake.peek() {
@@ -517,14 +528,20 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
     }
 
     /// When [`Relay::tick`] next has something to do: for a connection, a push held back, its 90
-    /// seconds of silence, its minute without a login, or the expiry of one of its sessions; or
-    /// the next part of a deleted account's content to remove.
+    /// seconds of silence, its minute without a login, or the expiry of one of its sessions; the
+    /// next part of a deleted account's content to remove, what a deletion pass left, or a mailbox
+    /// past its 10 minutes.
     /// It may be sooner than needed, never later.
     #[must_use]
     pub fn wakes_at(&self) -> Option<u64> {
         let connection = self.wake.peek().map(|Reverse((at, _))| *at);
         let purge = self.purging.then_some(self.next_purge);
-        connection.into_iter().chain(purge).min()
+        let sweep = self.sweep_left.then_some(self.next_sweep);
+        let mailbox = (self.mailbox_due < u64::MAX).then_some(self.mailbox_due);
+        [connection, purge, sweep, mailbox]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Queues connection `id`'s next wake, unless one as soon is queued.
@@ -548,27 +565,30 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         random: &(impl RandomSource + ?Sized),
     ) -> Answer {
         // A login writes only its session, which the device can make again.
-        let begun = if matches!(body, Body::Login { .. }) {
-            self.store.begin_sessions()
+        let writes = if matches!(body, Body::Login { .. }) {
+            Writes::Sessions
         } else {
-            self.store.begin()
+            Writes::Anything
         };
-        if let Err(error) = begun {
-            return Answer::reply(Err(internal(error)));
-        }
         let named = named_databases(&body);
-        let mut answer = self.dispatch(connection, body, now, random);
-        let failed = matches!(&answer.reply, Err(r) if r.code == ErrorCode::Internal);
-        if failed || self.store.commit().is_err() {
-            self.store.rollback();
-            // What the request may have kept in memory of the lists it read is dropped with
-            // its writes: those lists are read again from the store when next needed.
-            for sync_id in named {
-                self.databases.remove(&sync_id);
+        let answer = self.transaction(writes, |relay| {
+            let answer = relay.dispatch(connection, body, now, random);
+            let failed = matches!(&answer.reply, Err(r) if r.code == ErrorCode::Internal);
+            (answer, !failed)
+        });
+        match answer {
+            Ok(answer) if !matches!(&answer.reply, Err(r) if r.code == ErrorCode::Internal) => {
+                answer
             }
-            answer = Answer::reply(Err(Refusal::new(ErrorCode::Internal)));
+            _ => {
+                // What the request may have kept in memory of the lists it read is dropped with
+                // its writes: those lists are read again from the store when next needed.
+                for sync_id in named {
+                    self.databases.remove(&sync_id);
+                }
+                Answer::reply(Err(Refusal::new(ErrorCode::Internal)))
+            }
         }
-        answer
     }
 
     fn dispatch(
@@ -785,8 +805,14 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         let mut out = Vec::new();
         // The tokens' new ends are written together: one commit, not one per connection. If
         // it fails, the next start ends them.
-        let together = self.store.begin().is_ok();
+        let _ = self.transaction(Writes::Anything, |relay| {
+            for connection in &open {
+                relay.drop_connection(*connection, now);
+            }
+            ((), true)
+        });
         for (place, connection) in (0..).zip(open) {
+            // Already gone, unless the transaction did not start.
             self.drop_connection(connection, now);
             let body = Body::Goodbye {
                 code: ErrorCode::Unavailable.code(),
@@ -797,9 +823,6 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 connection,
                 code: 1001,
             });
-        }
-        if together && self.store.commit().is_err() {
-            self.store.rollback();
         }
         out
     }

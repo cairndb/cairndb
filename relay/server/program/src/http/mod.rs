@@ -46,6 +46,7 @@ use crate::object_storage::ObjectStorage;
 use at_limit::Place;
 use blobs::MovedBlobs;
 use cairndb_relay::AccountKeys;
+use cairndb_relay::web::http_status;
 use limits::{AddressSlot, Addresses, Rates, Transfers};
 
 /// How long a client has to send a request's headers.
@@ -414,18 +415,8 @@ fn refusal(code: ErrorCode) -> Response {
 
 /// As [`refusal`], with the error's value (section 13), such as the limit of `tooLarge`.
 fn refusal_with(code: ErrorCode, value: Value) -> Response {
-    let status = match code {
-        ErrorCode::Malformed => StatusCode::BAD_REQUEST,
-        ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
-        ErrorCode::DeviceRemoved | ErrorCode::NotDevice => StatusCode::FORBIDDEN,
-        ErrorCode::BlobNotFound | ErrorCode::UnknownDatabase => StatusCode::NOT_FOUND,
-        ErrorCode::Conflict => StatusCode::CONFLICT,
-        ErrorCode::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        ErrorCode::AddressMismatch => StatusCode::UNPROCESSABLE_ENTITY,
-        ErrorCode::QuotaExceeded => StatusCode::INSUFFICIENT_STORAGE,
-        ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
+    let status =
+        StatusCode::from_u16(http_status(code)).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     refused(status, code, value)
 }
 

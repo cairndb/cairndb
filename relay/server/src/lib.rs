@@ -25,10 +25,11 @@
 //! - `access`: the app's access hook and admission policy, open by default; `admission`:
 //!   admission by a token the app's server signs (10.3).
 //! - `settings`: the operator's settings; `operator`: those and the operator's other choices, read
-//!   from variables.
+//!   from variables; `keys` and `origin`: how keys and web origins are written.
+//! - `web`: how HTTP requests are read, and the status of each error (4.1, 10.4).
 //! - `sleep`: a connection's state as bytes, for a host that drops the relay's memory while its
 //!   sockets stay open.
-//! - `transaction`: one transaction of the store for what is not a device's message.
+//! - `transaction`: the relay's transactions of the store.
 //! - `store` and `memory`: [`RelayStore`], what the relay keeps (10.1), and [`MemoryStore`].
 
 mod access;
@@ -38,12 +39,14 @@ mod batches;
 mod blobs;
 mod database;
 mod deletion;
+mod keys;
 mod limits;
 mod login;
 mod mailbox;
 mod memory;
 mod objects;
 mod operator;
+mod origin;
 mod quota;
 mod relay;
 mod reports;
@@ -52,6 +55,7 @@ mod sleep;
 mod snapshots;
 mod store;
 mod transaction;
+pub mod web;
 
 pub use access::{Access, AdmissionRequest, Admit, Closed, Open};
 pub use accounts::{Account, MAX_ACCOUNT_BYTES};
@@ -60,15 +64,15 @@ pub use admission::{
     admission_token,
 };
 pub use blobs::{BlobBytes, BlobUpload, Deleted, MAX_BLOB_READ};
+pub use keys::{AccountKeys, hexadecimal_key, parse_keys};
 pub use limits::address_key;
 pub use memory::MemoryStore;
 pub use objects::BlobMove;
-pub use operator::{
-    AccountKeys, Admission, Operator, hexadecimal_key, normalize as normalize_origin, parse_keys,
-};
+pub use operator::{Admission, Operator, number};
+pub use origin::normalize as normalize_origin;
 pub use relay::{ConnectionId, Output, Relay};
 pub use settings::{InvalidSetting, Settings};
 pub use store::{
     AccountRecord, BlobInfo, BlobMark, DatabaseRecord, LowCutoff, RelayStore, Reports, Reserve,
-    SessionRecord, StoredEntry, StoredSnapshot,
+    SessionRecord, StoredEntry, StoredSnapshot, Writes,
 };

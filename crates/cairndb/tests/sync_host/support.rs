@@ -295,6 +295,7 @@ impl RelayStore for Store {
         fn sessions_after(&self, time: u64) -> Vec<Hash>;
         fn session(&self, token_hash: &Hash) -> Option<SessionRecord>;
         fn mailbox_created(&self, mailbox: &[u8; 16]) -> Option<u64>;
+        fn oldest_mailbox(&self) -> Option<u64>;
         fn mailbox_slot(&self, mailbox: &[u8; 16], slot: u64) -> Option<Vec<u8>>;
         fn last_sweep(&self) -> Option<u64>;
         fn sweep_at(&self, sync_id: &SyncId) -> Option<u64>;
