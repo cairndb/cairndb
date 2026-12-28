@@ -269,12 +269,15 @@ fn run<S: RelayStore, A: Access>(
     // Waits are measured with the monotonic clock, so that a step of the wall clock does
     // not hold the ticks back; the relay itself is given wall-clock time.
     let most = Duration::from_millis(MOST_BETWEEN_TICKS);
-    let mut last_tick = Instant::now();
+    // None yet: the first is due at once, since a relay that was stopped may have left content of a
+    // deleted account, which nothing else tells it of.
+    let mut last_tick: Option<Instant> = None;
     loop {
+        let to_next_tick = last_tick.map_or(Duration::ZERO, |at| most.saturating_sub(at.elapsed()));
         let until_wake = relay
             .wakes_at()
             .map_or(most, |at| Duration::from_millis(at.saturating_sub(now())));
-        let wait = until_wake.min(most.saturating_sub(last_tick.elapsed()));
+        let wait = until_wake.min(to_next_tick);
         match inbox.recv_timeout(wait) {
             Ok(Command::Stop { reply }) => {
                 let out = relay.stop(now(), STOP_RETRY);
@@ -291,10 +294,12 @@ fn run<S: RelayStore, A: Access>(
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
         let time = now();
-        if last_tick.elapsed() >= most || relay.wakes_at().is_some_and(|at| at <= time) {
+        if last_tick.is_none_or(|at| at.elapsed() >= most)
+            || relay.wakes_at().is_some_and(|at| at <= time)
+        {
             let out = relay.tick(time);
             deliver(&mut connections, memory, out, None);
-            last_tick = Instant::now();
+            last_tick = Some(Instant::now());
             if let Some(ahead) = relay.take_held_deletions() {
                 eprintln!(
                     "cairndb-relay: warning: the clock is {} hours past the last deletion pass, \

@@ -166,7 +166,13 @@ fn a_relay_killed_at_any_step_of_a_move_keeps_the_content() {
             };
             objects.len() == n + 1 && (0..=n).all(|n| of(n) == 1)
         });
-        world.check(blob);
+        // Read from the storage, the blob has moved again, after the deletion of the object that the
+        // killed relay left: until then, the requests below may be that deletion's.
+        let before = storage.count("GET");
+        wait_until("read from there", || {
+            world.check(blob);
+            storage.count("GET") > before
+        });
     }
     // A deletion done, whose answer the relay never saw: it is done again.
     storage.set("DELETE", Fault::DoneButSilent);
@@ -175,6 +181,23 @@ fn a_relay_killed_at_any_step_of_a_move_keeps_the_content() {
     wait_until("at the step", || storage.count("DELETE") > before);
     world.kill();
     storage.mend();
+    world.start_without_login();
+    storage.wait("deleted", BTreeMap::is_empty);
+}
+
+/// Killed right after it answered that an account is deleted, the relay goes on with its content as
+/// soon as it starts again.
+#[test]
+fn a_relay_killed_after_an_accounts_deletion_deletes_its_objects() {
+    let storage = Storage::start();
+    let mut world = World::new("objects-account", Some(storage.endpoint()));
+    world.put(ONE);
+    wait_until("read from there", || {
+        world.check(ONE);
+        storage.count("GET") > 0
+    });
+    world.account("DELETE");
+    world.kill();
     world.start_without_login();
     storage.wait("deleted", BTreeMap::is_empty);
 }
