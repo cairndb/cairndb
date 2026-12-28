@@ -54,7 +54,7 @@ If you use [account limits](accounts.md), a restore also brings back the limits 
 
 1. Back up the store. An older version refuses a store that a newer one has written, so the backup is your way back.
 2. Build the new image.
-3. Stop the relay: `docker stop relay`. It tells every device to come back in 5 seconds or more, closes its store, and exits within about 5 seconds.
+3. Stop the relay: `docker stop relay`. It tells every device to come back in 5 seconds or more (with many devices some wait longer, up to 30 seconds, so that they do not all log in at once), closes its store, and exits within about 5 seconds.
 4. Start the new image on the same volume.
 
 The project's rule for releases is that a new version reads the store of the version before it. The relay upgrades an older store when it starts, which can take a while for a large one.
