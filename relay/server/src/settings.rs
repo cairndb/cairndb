@@ -19,6 +19,12 @@ pub(crate) const SILENCE: u64 = 90_000;
 pub(crate) const LOGIN_WAIT: u64 = MINUTE;
 /// The least time between two `heads` pushes to one connection (5.2).
 pub(crate) const PUSH_INTERVAL: u64 = 1_000;
+/// The time between two devices that come back after the relay stopped (4.2): a login takes the
+/// relay about a millisecond, so half of its time is left for sync.
+pub(crate) const BETWEEN_RETURNS: u64 = 2;
+/// The most that the last of them waits longer than the first, which more than 12,500 connections
+/// reach.
+pub(crate) const LONGEST_SPREAD: u64 = 25_000;
 /// How long a mailbox lives from its first put (9.4).
 pub(crate) const MAILBOX_LIFETIME: u64 = 10 * MINUTE;
 /// The mailbox's slots (9.1, 9.2).

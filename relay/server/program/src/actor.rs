@@ -39,7 +39,7 @@ const PUSH_BACKLOG: usize = 2 * MAX_MESSAGE_BYTES;
 /// is not read either: making a reply costs the relay's thread its work, refused or not.
 pub(crate) const NO_MEMORY_WAIT: u64 = 1_000;
 /// The least wait told with `goodbye` `unavailable` when the relay stops: about as long as a
-/// restart takes.
+/// restart takes. With many connections, some are told more ([`Relay::stop`]).
 const STOP_RETRY: u64 = 5_000;
 
 /// What a connection's task gets from the relay.

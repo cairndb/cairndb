@@ -15,7 +15,10 @@ use sha2::{Digest, Sha256};
 use crate::access::{Access, Open};
 use crate::database::Database;
 use crate::limits::Limits;
-use crate::settings::{LOGIN_WAIT, PUSH_INTERVAL, SILENCE, Settings, TOKEN_AFTER_CLOSE};
+use crate::settings::{
+    BETWEEN_RETURNS, LOGIN_WAIT, LONGEST_SPREAD, PUSH_INTERVAL, SILENCE, Settings,
+    TOKEN_AFTER_CLOSE,
+};
 use crate::store::RelayStore;
 
 /// A connection, named by the server that holds it.
@@ -692,21 +695,24 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         }
     }
 
-    /// Says `goodbye` `unavailable` to every open connection, with `retry_after` milliseconds
-    /// as the least wait before connecting again, and closes them with 1001, as the server
-    /// stops (4.2). Their tokens end 10 minutes from `now`, as after any close, so that a
+    /// Says `goodbye` `unavailable` to every open connection and closes them with 1001, as the
+    /// server stops (4.2). The least wait before connecting again is `retry_after` milliseconds
+    /// for the first and a little longer for each next one, up to 25 seconds longer, so that they
+    /// do not all log in at one moment. Their tokens end 10 minutes from `now`, as after any close, so that a
     /// device's blob transfers can go on once the relay is back.
     pub fn stop(&mut self, now: u64, retry_after: u64) -> Vec<Output> {
         let open: Vec<ConnectionId> = self.connections.keys().copied().collect();
+        let count = open.len() as u64;
+        let spread = (count * BETWEEN_RETURNS).min(LONGEST_SPREAD);
         let mut out = Vec::new();
         // The tokens' new ends are written together: one commit, not one per connection. If
         // it fails, each token keeps its own expiry, at most a day.
         let together = self.store.begin().is_ok();
-        for connection in open {
+        for (place, connection) in (0..).zip(open) {
             self.close(connection, now);
             let body = Body::Goodbye {
                 code: ErrorCode::Unavailable.code(),
-                retry_after,
+                retry_after: retry_after.saturating_add(spread * place / count),
             };
             out.push(send(connection, 0, body));
             out.push(Output::Close {

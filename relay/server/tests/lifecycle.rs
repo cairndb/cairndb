@@ -3,7 +3,10 @@
 
 mod common;
 
-use cairndb_relay::Output;
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use cairndb_relay::{MemoryStore, Output, Relay, Settings};
 use cairndb_sync::protocol::{Body, ErrorCode};
 use common::*;
 
@@ -13,11 +16,11 @@ fn stopping_says_goodbye_to_every_connection() {
     let token = world.token(A);
     let out = world.relay.stop(world.now, 5_000);
     for connection in [A, B, X] {
-        let goodbye = Body::Goodbye {
-            code: ErrorCode::Unavailable.code(),
-            retry_after: 5_000,
-        };
-        assert_eq!(reply(&out, connection, 0), Some(goodbye));
+        let wait = told_wait(&out, connection);
+        assert!(
+            (5_000..5_010).contains(&wait),
+            "three come back at once: {wait}"
+        );
         assert!(out.contains(&Output::Close {
             connection,
             code: 1001
@@ -38,6 +41,56 @@ fn stopping_says_goodbye_to_every_connection() {
         length(&mut world, stopped + 10 * 60_000),
         Err(ErrorCode::Unauthenticated)
     );
+}
+
+/// The wait of the `goodbye` `unavailable` to `connection`.
+fn told_wait(out: &[Output], connection: u64) -> u64 {
+    match reply(out, connection, 0) {
+        Some(Body::Goodbye { code, retry_after }) if code == ErrorCode::Unavailable.code() => {
+            retry_after
+        }
+        other => panic!("a goodbye, not {other:?}"),
+    }
+}
+
+/// The devices of a large relay that stops are told different waits, the longest 25 seconds more
+/// than the least, so that they do not all log in at one moment (`spec/sync.md` section 4.2).
+#[test]
+fn the_devices_of_a_large_relay_come_back_spread_out() {
+    for (connections, longest) in [(5_000, 15_000), (10_000, 25_000), (30_000, 30_000)] {
+        let mut relay = Relay::new(Settings::new(ORIGIN), MemoryStore::new());
+        for id in 1..=connections {
+            let address = IpAddr::from([192, 0, 2, 1]);
+            relay.connect(id, address, None, 1_000, &SEEDED).unwrap();
+        }
+        let out = relay.stop(2_000, 5_000);
+        let mut each_second = BTreeMap::new();
+        let mut last = 0;
+        for message in &out {
+            let Output::Send { to, message } = message else {
+                continue;
+            };
+            let wait = told_wait(
+                &[Output::Send {
+                    to: *to,
+                    message: message.clone(),
+                }],
+                *to,
+            );
+            assert!(wait >= 5_000);
+            *each_second.entry(wait / 1_000).or_insert(0) += 1;
+            last = last.max(wait);
+        }
+        assert!(
+            last <= longest && last > longest - 100,
+            "{connections}: {last}"
+        );
+        let most = each_second.values().max().unwrap();
+        assert!(
+            *most <= (connections / 25).max(500),
+            "{connections}: {most}"
+        );
+    }
 }
 
 /// A connection that sends nothing for 90 seconds is closed, unless the server says that its
