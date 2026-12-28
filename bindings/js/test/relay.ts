@@ -1,7 +1,8 @@
 /**
  * The relay program on localhost, for tests of sync: the workspace's `cairndb-relay` binary,
  * built by `cargo build -p cairndb-relay-server`. Without it those tests are skipped, unless
- * `REQUIRE_RELAY` is set.
+ * `REQUIRE_RELAY` is set. `CAIRNDB_TEST_RELAY` names a script that takes the program's place, run
+ * by Node: the relay on Cloudflare (`relay/server/cloudflare/test/host.js`).
  */
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -17,12 +18,13 @@ const RELAY = fileURLToPath(
     import.meta.url,
   ),
 );
+const SCRIPT = process.env.CAIRNDB_TEST_RELAY;
 
 /** Why tests with a relay are skipped, if they are. */
 export function relayMissing(): string | false {
   const wasm = wasmMissing();
   if (wasm) return wasm;
-  if (existsSync(RELAY)) return false;
+  if (SCRIPT || existsSync(RELAY)) return false;
   if (process.env.REQUIRE_RELAY) throw new Error(`no relay program at ${RELAY}`);
   return "no relay program (run `cargo build -p cairndb-relay-server`)";
 }
@@ -59,7 +61,8 @@ export async function startRelay(
 ): Promise<{ origin: string; stop(): Promise<void> }> {
   const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
-  const relay = spawn(RELAY, [], {
+  const [command, args] = SCRIPT ? [process.execPath, [SCRIPT]] : [RELAY, []];
+  const relay = spawn(command, args, {
     env: {
       ...process.env,
       CAIRNDB_RELAY_LISTEN: `127.0.0.1:${port}`,

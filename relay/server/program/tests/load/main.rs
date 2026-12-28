@@ -144,7 +144,7 @@ fn more_devices_than_the_connection_limit() {
         println!("{} more came: {online} are logged in", newcomers.len());
         load.print_failures();
         let asked = Instant::now();
-        let health = std::process::Command::new(env!("CARGO_BIN_EXE_cairndb-relay"))
+        let health = common::relay_command()
             .arg("health")
             .env("CAIRNDB_RELAY_LISTEN", format!("127.0.0.1:{}", load.port))
             .status();

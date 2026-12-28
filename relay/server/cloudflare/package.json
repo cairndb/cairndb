@@ -1,0 +1,14 @@
+{
+  "name": "@cairndb/relay-cloudflare",
+  "description": "CairnDB's relay on Cloudflare: builds the Worker and runs it on this computer for the tests.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:worker": "node scripts/build.ts",
+    "test:worker": "node scripts/test.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "miniflare": "4.20260730.0"
+  }
+}

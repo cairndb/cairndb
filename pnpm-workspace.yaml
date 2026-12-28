@@ -1,12 +1,15 @@
 packages:
   - bindings/js
   - integrations/react
+  - relay/server/cloudflare
   - examples/*
   - site
 
-# Install scripts that may run. core-js only prints a message.
+# Install scripts that may run. core-js only prints a message; workerd (Cloudflare's runtime, for
+# the relay's tests) only checks its program.
 allowBuilds:
   core-js: false
+  workerd: false
 
 # Newer versions of what the documentation site's build tools ask for, where the ones they ask
 # for have known faults (`pnpm audit --prod` in `site/`). Each names the package that asks, so
@@ -25,3 +28,6 @@ overrides:
   "svgo@3.3.5>css-what": 8.1.0
   "cheerio@1.0.0-rc.12>parse5": 8.1.1
   "parse5-htmlparser2-tree-adapter@7.1.0>parse5": 8.1.1
+  # Not for a fault: the version miniflare asks for still holds rows to 2 MB, and Cloudflare, like
+  # this one, to 8 MB; the relay stores attachments in parts of 4 MiB.
+  "miniflare@4.20260730.0>workerd": 1.20261223.1

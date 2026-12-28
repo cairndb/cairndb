@@ -23,6 +23,20 @@ use tungstenite::{Message, WebSocket};
 
 pub const SYNC_ID: [u8; 16] = [9; 16];
 
+/// The command that starts the relay: this crate's program, or the script that
+/// `CAIRNDB_TEST_RELAY` names, run by Node, which takes its place with the same variables (the
+/// relay on Cloudflare: `relay/server/cloudflare/test/host.js`).
+pub fn relay_command() -> Command {
+    std::env::var_os("CAIRNDB_TEST_RELAY").map_or_else(
+        || Command::new(env!("CARGO_BIN_EXE_cairndb-relay")),
+        |script| {
+            let mut node = Command::new("node");
+            node.arg(script);
+            node
+        },
+    )
+}
+
 /// The relay program, killed when dropped.
 pub struct RelayProcess {
     child: Child,
@@ -45,7 +59,7 @@ impl RelayProcess {
     }
 
     fn start_writing(port: u16, store: &Path, variables: &[(&str, &str)], log: Stdio) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_cairndb-relay"))
+        let child = relay_command()
             .env("CAIRNDB_RELAY_ORIGIN", origin(port))
             .env("CAIRNDB_RELAY_ADMISSION", "open")
             .env("CAIRNDB_RELAY_LISTEN", format!("127.0.0.1:{port}"))

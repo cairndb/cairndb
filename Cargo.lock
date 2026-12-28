@@ -285,6 +285,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairndb-durable-sqlite"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "cairndb-relay"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -293,6 +301,21 @@ dependencies = [
  "serde_json",
  "sha2",
  "zeroize",
+]
+
+[[package]]
+name = "cairndb-relay-cloudflare"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cairndb-crypto",
+ "cairndb-durable-sqlite",
+ "cairndb-relay",
+ "cairndb-relay-sqlite",
+ "cairndb-sync",
+ "js-sys",
+ "serde_json",
+ "sha2",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -326,6 +349,7 @@ name = "cairndb-relay-sqlite"
 version = "0.1.0-alpha.1"
 dependencies = [
  "cairndb-crypto",
+ "cairndb-durable-sqlite",
  "cairndb-relay",
  "cairndb-sync",
  "rusqlite",
