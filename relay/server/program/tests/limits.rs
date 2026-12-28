@@ -15,7 +15,7 @@ use common::batches::*;
 use common::*;
 
 /// Connections are limited, overall and per client address: past the overall limit the relay
-/// answers only its health check, for 2 seconds at most, until one closes; past 32 from one
+/// answers only its health check until one closes; past 32 from one
 /// address it closes the newcomer at once.
 #[test]
 fn connections_are_limited_overall_and_per_address() {
@@ -82,7 +82,15 @@ fn connections_are_limited_overall_and_per_address() {
     }
     let refused = answer("GET /v1/blobs/00/00 HTTP/1.1\r\nHost: x\r\n\r\n");
     assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
-    // Clients that say nothing hold the health check up for 2 seconds, not for good, and are
+    let no_body = answer("HEAD /v1/health HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(no_body.starts_with("HTTP/1.1 200") && no_body.ends_with("\r\n\r\n"));
+    // A device with a long app token hears that the relay is full, not that its request is wrong.
+    let token = "a".repeat(8 << 10);
+    let refused = answer(&format!(
+        "GET /v1/sync HTTP/1.1\r\nHost: x\r\ncairndb-app-token: {token}\r\n\r\n"
+    ));
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    // Clients that say nothing hold the health check up for 5 seconds at most, and are
     // not counted once one of the two closes.
     let opened = Instant::now();
     let silent: Vec<_> = (0..16)
@@ -91,7 +99,7 @@ fn connections_are_limited_overall_and_per_address() {
     assert!(answer(health).ends_with("ok"));
     let waited = opened.elapsed();
     assert!(
-        (Duration::from_millis(1_500)..Duration::from_secs(5)).contains(&waited),
+        (Duration::from_millis(1_500)..Duration::from_secs(7)).contains(&waited),
         "{waited:?}"
     );
     drop((first, silent));

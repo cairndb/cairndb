@@ -193,10 +193,10 @@ async fn accept(
     shared: &Arc<Shared>,
     open: &Arc<Semaphore>,
 ) {
-    let past = at_limit::places();
+    let past = at_limit::Past::new();
     loop {
         // At most `max_connections` at once, and a few more for the health check.
-        let Some(place) = at_limit::next_place(open, &past).await else {
+        let Some(place) = past.next(open).await else {
             return;
         };
         // An error here is passing, such as running out of file handles: the relay keeps
@@ -212,9 +212,9 @@ async fn accept(
         let place = match place {
             Place::Within(place) => place,
             // One may have closed since the relay began to wait for this connection.
-            Place::Past(past) => {
+            held => {
                 let Ok(place) = open.clone().try_acquire_owned() else {
-                    at_limit::serve(stream, shared.clone(), past);
+                    past.serve(stream, peer.ip(), shared.clone(), held);
                     continue;
                 };
                 place

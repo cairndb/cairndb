@@ -11,7 +11,9 @@ What you do with a [relay](../relay.md) once it runs. The commands name the cont
 
 ## Check that it is up
 
-`GET /v1/health` answers `ok`, also when as many devices are connected as the relay allows. The Docker image checks this itself every 30 seconds, so `docker ps` shows `healthy`.
+`GET /v1/health` answers `ok`. The Docker image checks this itself every 30 seconds, so `docker ps` shows `healthy`.
+
+When as many devices are connected as the relay allows, it still answers this check. It keeps two connections for checks from inside its own container or host. A check from outside, also one through a proxy on another host, shares a few with everyone else, so it can fail while other clients hold them. That does not mean that the relay is down.
 
 ## Back up the store
 
