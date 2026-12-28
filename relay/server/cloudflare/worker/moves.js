@@ -37,7 +37,10 @@ async function moveAll(object) {
       continue;
     }
     object.run((relay) => relay.finish_move(), "move");
-    while (object.run((relay) => relay.remove_moved_bytes(), "move"));
+    while (object.run((relay) => relay.remove_moved_bytes(), "move")) {
+      // Other requests go between the steps: a large file has many.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 }
 

@@ -53,8 +53,6 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             self.held = Some(now - last);
             return;
         }
-        // Once accepted, the time is the last pass's, and the check holds again.
-        self.settings.accept_clock = false;
         let unfinished = now.saturating_sub(self.settings.unfinished_blob_lifetime);
         // In a transaction, so that a blob never loses its parts and keeps its row.
         let Ok(count) = self.atomically(|relay| {
@@ -66,6 +64,8 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
         }) else {
             return;
         };
+        // The time is the last pass's now, so the check holds again.
+        self.settings.accept_clock = false;
         let mut more = count == SWEEP_BLOBS;
         let Ok(due) = self.store.sweeps_due(now, SWEEP_DATABASES) else {
             return;

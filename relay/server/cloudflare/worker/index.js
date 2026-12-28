@@ -38,6 +38,8 @@ const MAX_KEPT = 16_384;
 const LONGEST_SLEEP = 20 * 60 * 60_000;
 /** A wait up to this long is a timer: an alarm costs more than staying awake for it. */
 const SHORT_WAIT = 2_000;
+/** The platform takes 32,768 sockets for an object, those that were closed and not gone too. */
+const MOST_SOCKETS = 32_000;
 
 export default {
   fetch(request, env) {
@@ -50,6 +52,11 @@ export class Relay extends DurableObject {
   relay;
   /** Each open connection: its socket and the label of its address. */
   #open = new Map();
+  /**
+   * The labels of the connections that the relay closed and whose sockets are not gone: a client
+   * that does not answer keeps its socket, and what it did not read. They count as open ones do.
+   */
+  #closing = new Map();
   #nextId = 1;
   #rates = new RequestRates();
   /** When the alarm goes off, if one is set. */
@@ -88,13 +95,13 @@ export class Relay extends DurableObject {
       const kept = socket.deserializeAttachment();
       if (!kept) continue;
       this.#nextId = Math.max(this.#nextId, kept.id + 1);
-      // Closed before the sleep, and not told of since.
-      if (socket.readyState !== WebSocket.OPEN) continue;
-      if (kept.state && this.relay.restore(kept.id, kept.state)) {
+      const isOpen = !kept.isClosing && socket.readyState === WebSocket.OPEN;
+      this.#unread.restore(kept.id, kept.label, kept.held ?? 0, !isOpen);
+      if (isOpen && kept.state && this.relay.restore(kept.id, kept.state)) {
         this.#open.set(kept.id, { socket, label: kept.label });
       } else {
-        // The device connects again.
-        close(socket, 1012);
+        // An open one connects again.
+        this.#close(kept.id, socket, kept.label, 1012);
       }
     }
     this.relay.woke(Date.now());
@@ -124,24 +131,23 @@ export class Relay extends DurableObject {
   /** Sends what an event gave, and closes what it closed. */
   carryOut(outputs) {
     for (const [id, what] of outputs) {
-      const socket = this.#open.get(id)?.socket;
-      if (!socket) continue;
+      const open = this.#open.get(id);
+      if (!open) continue;
       if (typeof what === "number") {
         this.#open.delete(id);
-        this.#unread.forget(id);
-        close(socket, what);
+        this.#close(id, open.socket, open.label, what);
         continue;
       }
-      const messages = this.#unread.send(id, this.#open.get(id).label, what, Date.now());
+      const isLoggedIn = this.relay.logged_in(id);
+      const messages = this.#unread.send(id, open.label, isLoggedIn, what, Date.now());
       if (!messages) {
-        this.#gone(id);
-        close(socket, 1013);
+        this.#end(id, 1013);
         continue;
       }
       try {
-        for (const message of messages) socket.send(message);
+        for (const message of messages) open.socket.send(message);
       } catch {
-        this.#gone(id);
+        this.#end(id, 1011);
       }
     }
   }
@@ -151,12 +157,10 @@ export class Relay extends DurableObject {
     const open = this.#open.get(id);
     const state = open && this.relay.save(id);
     if (!state) return;
-    if (state.byteLength > MAX_KEPT - 256) {
-      // Too long to keep: this connection does not outlive a sleep.
-      open.socket.serializeAttachment({ id });
-    } else {
-      open.socket.serializeAttachment({ id, label: open.label, state });
-    }
+    const kept = { id, label: open.label, held: this.#unread.held(id) };
+    // One too long to keep does not outlive a sleep.
+    if (state.byteLength <= MAX_KEPT - 256) kept.state = state;
+    open.socket.serializeAttachment(kept);
   }
 
   /**
@@ -198,11 +202,7 @@ export class Relay extends DurableObject {
   }
 
   async #tick() {
-    for (const id of this.#unread.late(Date.now())) {
-      const socket = this.#open.get(id)?.socket;
-      this.#gone(id);
-      if (socket) close(socket, 1013);
-    }
+    for (const id of this.#unread.late(Date.now())) this.#end(id, 1013);
     this.carryOut(this.run((relay) => relay.tick(Date.now()), "tick"));
     const held = this.relay.held();
     if (held) {
@@ -285,9 +285,11 @@ export class Relay extends DurableObject {
 
   async #connect(request, label) {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return empty(426);
-    if (this.#open.size >= this.relay.max_connections()) return empty(503);
+    const most = Math.min(this.relay.max_connections(), MOST_SOCKETS);
+    if (this.#open.size + this.#closing.size >= most) return empty(503);
     let fromAddress = 0;
     for (const open of this.#open.values()) if (open.label === label) fromAddress += 1;
+    for (const closing of this.#closing.values()) if (closing === label) fromAddress += 1;
     if (fromAddress >= this.relay.connections_per_address()) return empty(429);
     const id = this.#nextId++;
     const outputs = this.run((relay) => relay.connect(id, label, Date.now()), "connect");
@@ -304,11 +306,10 @@ export class Relay extends DurableObject {
     const id = socket.deserializeAttachment()?.id;
     if (!this.#open.has(id)) return;
     const refuse = (name, closeCode, value) => {
-      this.#gone(id);
       try {
         socket.send(refusal(code(name), value)[1]);
       } catch {}
-      close(socket, closeCode);
+      this.#end(id, closeCode);
     };
     if (typeof message === "string") return refuse("malformed", 1002);
     const most = this.relay.logged_in(id) ? RULES.maxMessage : RULES.maxBeforeLogin;
@@ -322,28 +323,47 @@ export class Relay extends DurableObject {
     await this.plan();
   }
 
-  #gone(id) {
+  /** Ends an open connection, for the relay too. */
+  #end(id, closeCode) {
+    const open = this.#open.get(id);
+    if (!open) return;
+    this.#open.delete(id);
+    this.#close(id, open.socket, open.label, closeCode);
+    this.run((relay) => relay.close(id, Date.now()), "close");
+  }
+
+  /** Closes the socket of a connection, which counts until the socket is gone. */
+  #close(id, socket, label, closeCode) {
+    this.#closing.set(id, label);
+    this.#unread.closing(id);
+    try {
+      const held = this.#unread.held(id);
+      socket.serializeAttachment({ id, label, held, isClosing: true });
+      socket.close(closeCode);
+    } catch {}
+  }
+
+  /** The socket of a connection is gone. */
+  #gone(socket) {
+    const id = socket.deserializeAttachment()?.id;
+    this.#closing.delete(id);
     this.#unread.forget(id);
     if (this.#open.delete(id)) this.run((relay) => relay.close(id, Date.now()), "close");
+    try {
+      socket.serializeAttachment(null);
+    } catch {}
   }
 
   webSocketClose(socket, closeCode) {
-    this.#gone(socket.deserializeAttachment()?.id);
-    close(socket, closeCode === 1005 || closeCode === 1006 ? 1000 : closeCode);
+    this.#gone(socket);
+    try {
+      socket.close(closeCode === 1005 || closeCode === 1006 ? 1000 : closeCode);
+    } catch {}
   }
 
   webSocketError(socket) {
-    this.#gone(socket.deserializeAttachment()?.id);
+    this.#gone(socket);
   }
-}
-
-/** Closes a socket that may be closed already. */
-function close(socket, closeCode) {
-  try {
-    // Nothing of it is taken back should the object sleep before the socket is gone.
-    socket.serializeAttachment(null);
-    socket.close(closeCode);
-  } catch {}
 }
 
 /** The variables of the relay, each as a text: they may be numbers or booleans too. */
