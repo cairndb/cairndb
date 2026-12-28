@@ -2,6 +2,10 @@
 //! relay that lost data"): the device list and each device's own batches come back by themselves,
 //! and no device says that it is up to date while the relay takes none of its writes.
 
+use super::copied_files::made;
+use super::crash::{Crash, watch_commits};
+use super::own_batch_cutoff::told_left_out;
+use super::random_copies::counted;
 use super::snapshot_waits::{assert_up_to_date, current_header, delete_covered_and};
 use super::start_over::start_over;
 use super::*;
@@ -267,6 +271,170 @@ fn two_copies_of_a_machine_bring_the_same_batches_back() {
     }
     world.write(0, 1);
     world.pass(5);
+    assert_up_to_date(&world, &[0, 1]);
+}
+
+/// Two copies bring back many batches: each learns with one look what the other one brought.
+#[test]
+fn two_copies_do_not_fetch_the_lost_batches_again_and_again() {
+    let mut world = some_devices(1);
+    let backup = backup(&world);
+    for _ in 0..40 {
+        world.write_long(0, KEYS[1]);
+        world.settle();
+    }
+    let copy = world.copy_machine(0, 'a');
+    world.restore_relay(backup);
+    world.traffic.reset();
+    for at in [0, copy] {
+        start(&mut world, at);
+    }
+    world.pass(300);
+    assert_up_to_date(&world, &[0, 1, copy]);
+    for at in [0, copy] {
+        let down = world.traffic.total(at, Way::Down);
+        assert!(down < 700_000, "{at}: {down}");
+    }
+}
+
+/// Another copy of the machine wrote first after the backup: its batches stand where the relay lost
+/// this device's. The device takes new keys, and what it writes then goes. What was lost stays with
+/// those that have it, and the device says so, also once the copy wrote as much.
+#[test]
+fn a_copy_that_wrote_first_after_the_backup_leads_to_new_keys() {
+    let mut world = some_devices(1);
+    let backup = backup(&world);
+    let copy = world.copy_machine(0, 'a');
+    let id = world.devices[0].db().device_id();
+    world.lose_network(copy);
+    start(&mut world, 0);
+    for _ in 0..3 {
+        world.write(0, 1);
+        world.settle();
+    }
+    world.lose_network(0);
+    world.restore_relay(backup);
+    world.regain_network(copy);
+    start(&mut world, copy);
+    world.write(copy, 1);
+    world.pass(200);
+    world.regain_network(0);
+    world.pass(300);
+    let notices = world.devices[0].status().unwrap().notices;
+    let is_told = |notice: &Notice| matches!(notice, Notice::Equivocation { device_id, .. } if *device_id == id);
+    assert!(notices.iter().any(is_told), "{notices:?}");
+    assert_ne!(world.devices[0].db().device_id(), id);
+    world.write(0, 1);
+    world.pass(100);
+    assert_eq!(world.devices[0].status().unwrap().pending_up, 0);
+    assert_same_records(&world, &[0, 1]);
+    for _ in 0..4 {
+        world.write(copy, 1);
+        world.pass(200);
+    }
+    assert_eq!(error(&world, 0), Some("relayLostData"));
+}
+
+/// The same, with batches sealed that the relay refused and writes not sealed yet, and the app ends
+/// at each commit in turn: while it keeps the proof, that it needs new keys, that it drops the
+/// batches, and the new keys with the writes that move. What moves counts once, and what was lost
+/// stays with those that have it.
+#[test]
+fn an_app_that_ends_after_it_met_a_copy_in_a_lost_place_counts_all_once() {
+    end_at_each_commit(false);
+}
+
+/// The same, with a batch that the relay stored and gave to B before it lost it, while its answer
+/// never came. It does not move, as it would count twice on B, and the app is told.
+#[test]
+fn an_app_that_ends_as_it_leaves_a_lost_batch_out_counts_all_once() {
+    end_at_each_commit(true);
+}
+
+fn end_at_each_commit(is_unanswered: bool) {
+    watch_commits();
+    for commits in 1..150 {
+        let what = format!("ended at commit {commits}");
+        let mut world = some_devices(1);
+        // Every record is there, so that each write from here on is counted.
+        world.write(0, KEYS.len());
+        world.settle();
+        let older = backup(&world);
+        let copy = world.copy_machine(0, 'a');
+        world.lose_network(copy);
+        start(&mut world, 0);
+        for _ in 0..3 {
+            world.write(0, 1);
+            world.settle();
+        }
+        let old = fingerprint(&world, 0);
+        if is_unanswered {
+            world.lose_answers_of = Some(0);
+            world.write(0, 2);
+            world.pass(20);
+            world.lose_answers_of = None;
+            assert_eq!(counted(&world, 1), made(&world), "B has it");
+        } else {
+            let mut full = Settings::new(ORIGIN);
+            full.quota_bytes = Some(1);
+            let newest = backup(&world);
+            world.restart_relay(newest, full);
+            world.write(0, 2);
+            world.pass(20);
+            assert_eq!(error(&world, 0), Some("quotaExceeded"), "{what}");
+        }
+        assert_eq!(world.devices[0].status().unwrap().pending_up, 2, "{what}");
+        world.lose_network(0);
+        world.write(0, 1);
+        world.restore_relay(older);
+        world.regain_network(copy);
+        start(&mut world, copy);
+        // Nobody takes in what the copy wrote in the place of a batch that they hold.
+        let own = made(&world);
+        world.write(copy, 1);
+        world.pass(200);
+        world.crash = Some(Crash {
+            at: 0,
+            commits,
+            offline: false,
+        });
+        world.regain_network(0);
+        world.pass(900);
+        let counts = [0, 1].map(|at| counted(&world, at));
+        assert_eq!(counts, [own; 2], "{what}");
+        assert_same_records(&world, &[0, 1]);
+        let status = world.devices[0].status().unwrap();
+        assert_eq!(status.pending_up, 0, "{what}: {status:?}");
+        let told = told_left_out(&world, 0, old);
+        assert_eq!(told > 0, is_unanswered, "{what}: {status:?}");
+        if world.crash.is_some() {
+            println!("{commits} commits");
+            return;
+        }
+    }
+    panic!("it takes fewer commits");
+}
+
+/// The batches go again on each new connection, however often one drops before the relay answers.
+#[test]
+fn dropped_connections_do_not_keep_lost_batches_away() {
+    let mut world = some_devices(1);
+    let backup = backup(&world);
+    world.write(0, 1);
+    world.settle();
+    world.restore_relay(backup);
+    world.lose_batches_of = Some(0);
+    for times in 0..8 {
+        world.traffic.reset();
+        world.pass(90);
+        let mut sent = world.traffic.of(0, Way::Up);
+        assert!(sent.any(|(name, _)| name == "putBatches"), "{times}");
+        drop(sent);
+        world.lose_network(0);
+        world.regain_network(0);
+    }
+    world.lose_batches_of = None;
+    world.pass(90);
     assert_up_to_date(&world, &[0, 1]);
 }
 

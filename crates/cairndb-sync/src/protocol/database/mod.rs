@@ -1753,7 +1753,7 @@ impl DatabaseSync {
         if self.session == Session::Stopped {
             return Ok(());
         }
-        self.settle_beyond_cutoffs(out);
+        self.settle_unreachable(out);
         self.make_change(now, random, out)?;
         self.add_itself(now, random, out)?;
         self.rotate_if_needed(now, random, out)?;
@@ -2012,10 +2012,11 @@ impl DatabaseSync {
             let lost_batches = self.session == Session::Open && self.relay_lost_batches();
             lost_entries.or(lost_batches.then_some(RELAY_LOST_DATA))
         };
+        let batches_go_at = self.again_retry_at().filter(|_| lost_entries.is_none());
         let to_error = |name| StatusError {
             name,
             code: None,
-            retry_at: None,
+            retry_at: batches_go_at.filter(|_| name == RELAY_LOST_DATA),
         };
         // Before every other error: a device that the person removed may be let in.
         let lost_removal = lost_entries.filter(|name| *name == RELAY_LOST_REMOVAL);

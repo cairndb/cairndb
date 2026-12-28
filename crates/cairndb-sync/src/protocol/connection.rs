@@ -1601,7 +1601,7 @@ impl Connection {
                     batches,
                     ..
                 },
-            ) if id == sync_id => db.on_look_again(device_id, number, &batches),
+            ) if id == sync_id => db.on_look_again(device_id, number, &batches, out),
             (
                 Requested::Conflict(device_id, number),
                 Body::Batches {

@@ -519,7 +519,7 @@ fn a_removal_does_not_wait_for_a_batch_the_relay_has_no_room_for() {
 
             let grants = b.outbox_grants.len();
             b.appended(1, grants, &vec![outcome(0); 1 + grants], now, &mut out);
-            b.settle_beyond_cutoffs(&mut out);
+            b.settle_unreachable(&mut out);
             out.extend(b.take_queued());
             let dropped = |action: &Action| matches!(action, Action::OwnBatchesDropped { device_id, from: 1, .. } if *device_id == old_id);
             assert!(out.iter().any(dropped), "{what}: {out:?}");

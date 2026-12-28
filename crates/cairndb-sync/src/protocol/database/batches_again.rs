@@ -10,21 +10,25 @@ use super::room_wait::RoomWait;
 use super::{DatabaseSync, Requested};
 use crate::batch::{Header, OwnChain, Received, open};
 use crate::device_list::{DeviceId, Hash};
+use crate::error::Error;
 use crate::protocol::codes::{ErrorCode, Handling};
-use crate::protocol::events::{Action, LoggedBatch};
+use crate::protocol::events::{Action, LoggedBatch, NewKeysReason};
 use crate::protocol::message::{Body, DatabaseHeads, MAX_PUT_BATCHES, Outcome, Value};
 use crate::protocol::options::MAX_RETRY_WAIT;
+use crate::protocol::status::Notice;
 
 /// What goes again. In memory only: after a restart the relay's heads show what it lacks.
 #[derive(Debug, Default)]
 pub(super) struct BatchesAgain {
     pass: Option<Pass>,
-    /// The wait before the batches of an id go once more. It grows with each time, so a relay that
-    /// loses them again and again does not get them without pause.
+    /// The wait from the start of a pass to the next one of that id. It grows with each time, so a
+    /// relay that loses batches again and again does not get them without pause.
     waits: BTreeMap<DeviceId, RoomWait>,
-    /// How far the relay took the batches of an id in the last pass. Going on from there after a
-    /// lost connection sends nothing twice, and does not wait.
+    /// How far the relay took the batches of an id since it lost them.
     reached: BTreeMap<DeviceId, u64>,
+    /// The ids whose pass ended with the connection: the next one goes on without that wait, once.
+    /// Only while the relay still has what it took: the wait before a new connection is enough.
+    cut_short: BTreeSet<DeviceId>,
     /// The ids with a batch that cannot be made again, or for which the relay has another one.
     stopped: BTreeSet<DeviceId>,
 }
@@ -42,9 +46,18 @@ struct Pass {
     read: VecDeque<LoggedBatch>,
     /// Signed and sealed, by number.
     ready: VecDeque<(u64, Hash, Vec<u8>)>,
-    /// An own batch whose bytes at the relay are fetched before the others go on: the last one it
-    /// has, which they chain on, or one that it answered `conflict` for.
-    look: Option<(u64, Hash)>,
+    look: Option<Look>,
+}
+
+/// An own batch whose bytes at the relay are fetched before the others go on: the last one it has,
+/// which they chain on, or the highest one that it answered `conflict` for. Its hash proves those
+/// before it.
+#[derive(Clone, Copy, Debug)]
+struct Look {
+    number: u64,
+    hash: Hash,
+    /// After `conflict`: the last batch sent that the relay has, if this one is the same.
+    has_up_to: Option<u64>,
 }
 
 impl BatchesAgain {
@@ -60,6 +73,7 @@ impl BatchesAgain {
     /// The app asks for an exchange: what waits goes at once, and what was given up is tried.
     pub(super) fn sync_now(&mut self) {
         self.waits.clear();
+        self.cut_short.clear();
         self.stopped.clear();
     }
 }
@@ -77,6 +91,7 @@ impl DatabaseSync {
         random: &R,
         out: &mut Vec<Action>,
     ) -> Result<(), R::Error> {
+        self.end_pass_at_cutoff();
         // Without the list's entries the relay refuses the batches too.
         if !self.waits_for_lost()
             || !self.may_seal_anything()
@@ -110,19 +125,39 @@ impl DatabaseSync {
         Ok(())
     }
 
+    /// A cut-off came during the pass: nothing above it goes.
+    fn end_pass_at_cutoff(&mut self) {
+        let Some(id) = self.again.device_id() else {
+            return;
+        };
+        let last = self.last_stored(&id);
+        if let Some(pass) = &mut self.again.pass
+            && last < pass.last
+        {
+            pass.last = last;
+            pass.read.retain(|batch| batch.number <= last);
+            pass.ready.retain(|(number, ..)| *number <= last);
+            pass.look = pass.look.filter(|look| look.number <= last);
+            self.end_pass_when_done();
+        }
+    }
+
     /// Starts with the first id that has lost batches and need not wait.
     fn start_pass(&mut self, now: u64) {
         let lost = self.own_ids.iter().copied().find(|id| {
             let wait = self.again.waits.get(id).and_then(RoomWait::ends_at);
             self.is_lost_own_id(id)
                 && !self.again.stopped.contains(id)
-                && (wait.is_none() || self.again.reached.contains_key(id))
+                && (wait.is_none() || self.again.cut_short.contains(id))
         });
         let Some(device_id) = lost else {
             return;
         };
-        if !self.again.reached.contains_key(&device_id) {
+        if !self.again.cut_short.remove(&device_id) {
             let wait = self.again.waits.entry(device_id).or_default();
+            if wait.ended_long_ago(now) {
+                wait.start_anew();
+            }
             wait.refused(now, self.options.retry_later);
         }
         let heads = self.relay.as_ref().map(|relay| &relay.batch_heads);
@@ -156,9 +191,15 @@ impl DatabaseSync {
             // The relay's last batch must be the one that these chain on.
             pass.before.hash = first.link.previous;
             pass.before.last_write = first.link.first_write.saturating_sub(1);
-            pass.look = Some((pass.before.number, pass.before.hash));
+            pass.look = Some(Look {
+                number: pass.before.number,
+                hash: pass.before.hash,
+                has_up_to: None,
+            });
         }
-        pass.read = batches.into();
+        // A cut-off may have come meanwhile.
+        let last = pass.last;
+        pass.read = batches.into_iter().filter(|b| b.number <= last).collect();
     }
 
     /// Signs and seals the batches read. The first that cannot be made as it was ends the pass
@@ -206,9 +247,9 @@ impl DatabaseSync {
     /// snapshot shows.
     pub(super) fn next_look_again(&mut self) -> Option<(DeviceId, u64)> {
         let pass = self.again.pass.as_ref()?;
-        let (id, (number, _)) = (pass.device_id, pass.look?);
+        let (id, number) = (pass.device_id, pass.look?.number);
         if self.is_shown_by_a_snapshot(id, number) {
-            self.look_is_own(number);
+            self.look_is_own();
             return None;
         }
         Some((id, number))
@@ -216,13 +257,18 @@ impl DatabaseSync {
 
     /// The relay's `batches` from own batch `number` of `device_id` on. Only the same signed batch,
     /// whoever sealed it, lets the later ones follow.
-    pub(crate) fn on_look_again(&mut self, device_id: DeviceId, number: u64, batches: &[Vec<u8>]) {
-        let look = self
-            .again
-            .pass
-            .as_ref()
-            .filter(|p| p.device_id == device_id);
-        let Some((_, hash)) = look.and_then(|p| p.look).filter(|(n, _)| *n == number) else {
+    pub(crate) fn on_look_again(
+        &mut self,
+        device_id: DeviceId,
+        number: u64,
+        batches: &[Vec<u8>],
+        out: &mut Vec<Action>,
+    ) {
+        let pass = self.again.pass.as_ref();
+        let look = pass
+            .filter(|pass| pass.device_id == device_id)
+            .and_then(|pass| pass.look);
+        let Some(Look { hash, .. }) = look.filter(|look| look.number == number) else {
             return;
         };
         let theirs = batches.iter().find(|object| {
@@ -230,28 +276,77 @@ impl DatabaseSync {
                 h.sync_id == self.sync_id && h.device_id == device_id && h.number == number
             })
         });
-        match theirs.map(|object| open(object, &self.keys, &self.list)) {
-            Some(Ok(Received::Ready(opened))) if opened.hash == hash => self.look_is_own(number),
+        let opened = theirs.map(|object| (object, open(object, &self.keys, &self.list)));
+        match opened {
+            Some((_, Ok(Received::Ready(opened)))) if opened.hash == hash => self.look_is_own(),
+            Some((object, Ok(Received::Ready(_)))) => {
+                self.lost_slot_taken(number, object.clone(), NewKeysReason::Equivocation, out);
+            }
+            Some((object, Err(Error::BadSignature))) => {
+                self.lost_slot_taken(number, object.clone(), NewKeysReason::BatchConflict, out);
+            }
             // Its key may come, or the batch, as after another copy of the store was put back.
-            Some(Ok(Received::Waiting(_))) => {
+            Some((_, Ok(Received::Waiting(_)))) => {
                 self.entries_due = true;
                 self.grants_due = true;
                 self.give_up_pass();
             }
-            None => self.give_up_pass(),
-            Some(_) => self.stop_pass(),
+            // Bytes that nobody can have made there, or none: they are looked at again later.
+            Some((_, Err(_))) | None => {
+                self.notice(Notice::RelayFault { device_id, number });
+                self.give_up_pass();
+            }
         }
     }
 
-    fn look_is_own(&mut self, number: u64) {
+    fn look_is_own(&mut self) {
         if let Some(pass) = &mut self.again.pass {
-            pass.look = None;
             let id = pass.device_id;
-            if pass.ready.front().is_some_and(|(n, ..)| *n == number) {
+            if let Some(number) = pass.look.take().and_then(|look| look.has_up_to) {
                 self.relay_has_again(id, number);
             }
         }
         self.end_pass_when_done();
+    }
+
+    /// The relay has another batch at `number`, where it lost this device's: `object`, made by
+    /// another copy with the same keys (`Equivocation`), or by another holder of the epoch's key
+    /// (`BatchConflict`). The lost ones cannot go there any more. They do not move to new keys
+    /// either, as other devices may hold them and would count them twice. Later batches that the
+    /// relay never took do, with what is written from now on.
+    fn lost_slot_taken(
+        &mut self,
+        number: u64,
+        object: Vec<u8>,
+        reason: NewKeysReason,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(Pass { device_id, .. }) = self.again.pass else {
+            return;
+        };
+        self.stop_pass();
+        self.losses.slot_taken(device_id, number);
+        out.push(Action::StoreProof {
+            sync_id: self.sync_id,
+            device_id,
+            number,
+            object,
+        });
+        let is_a_copy = reason == NewKeysReason::Equivocation;
+        self.notice(if is_a_copy {
+            Notice::Equivocation { device_id, number }
+        } else {
+            Notice::BatchConflict { device_id, number }
+        });
+        self.needs_newer_keys(reason);
+        // Before the chain goes back, as after a `conflict` for a new batch. An app that ends in
+        // between goes on in [`DatabaseSync::settle_unreachable`], once it has new keys.
+        out.append(&mut self.queued);
+        let waiting = self.own_from(device_id, 0);
+        self.move_or_leave_out(device_id, waiting, reason, out);
+        if is_a_copy {
+            self.compare_from(device_id, self.last_stored(&device_id).saturating_add(1));
+        }
     }
 
     /// A `putBatches` with the batches made again, up to 256 and 4 MiB, or less on a slow link; at
@@ -274,7 +369,9 @@ impl DatabaseSync {
         };
         let mut size = 0;
         let (mut sent, mut batches) = (Vec::new(), Vec::new());
-        for (number, _, object) in pass.ready.iter().take(most_batches) {
+        let counts = |number| !self.beyond_own_cutoff(id, number);
+        let ready = pass.ready.iter().filter(|(number, ..)| counts(*number));
+        for (number, _, object) in ready.take(most_batches) {
             size += object.len();
             if size > most && !batches.is_empty() {
                 break;
@@ -300,21 +397,23 @@ impl DatabaseSync {
         out: &mut Vec<Action>,
     ) {
         let later = now.saturating_add(self.options.retry_later);
+        // The highest number it has other bytes at, and the last one it has after that.
+        let mut conflict: Option<(u64, u64)> = None;
         for (&(id, number), outcome) in sent.iter().zip(results) {
             if outcome.code == 0 {
                 self.refused_batches.room_found();
-                self.relay_has_again(id, number);
+                match &mut conflict {
+                    Some((_, has_up_to)) => *has_up_to = number,
+                    None => self.relay_has_again(id, number),
+                }
                 continue;
             }
             let code = ErrorCode::from_code(outcome.code).unwrap_or(ErrorCode::Internal);
             match code {
                 // It has bytes there after all: they must be the same signed batch.
                 ErrorCode::Conflict => {
-                    if let Some(pass) = &mut self.again.pass {
-                        let mut ready = pass.ready.iter();
-                        let own = ready.find(|(n, ..)| *n == number);
-                        pass.look = own.map(|(n, hash, _)| (*n, *hash));
-                    }
+                    conflict = Some((number, number));
+                    continue;
                 }
                 ErrorCode::UnknownEpoch | ErrorCode::UnknownDevice => {
                     self.put_after = later.max(self.entries_go_again(now, out));
@@ -341,10 +440,20 @@ impl DatabaseSync {
             }
             break;
         }
+        if let Some((number, has_up_to)) = conflict
+            && let Some(pass) = &mut self.again.pass
+        {
+            let own = pass.ready.iter().find(|(n, ..)| *n == number);
+            pass.look = own.map(|(number, hash, _)| Look {
+                number: *number,
+                hash: *hash,
+                has_up_to: Some(has_up_to),
+            });
+        }
         self.end_pass_when_done();
     }
 
-    /// The relay has own batch `number` of `id` again.
+    /// The relay has the own batches of `id` up to `number` again.
     fn relay_has_again(&mut self, id: DeviceId, number: u64) {
         if let Some(relay) = &mut self.relay {
             let head = relay.batch_heads.entry(id).or_insert(0);
@@ -362,7 +471,16 @@ impl DatabaseSync {
     /// New heads of the relay: a pass ends when it has everything, or lost what went again.
     pub(super) fn again_heads(&mut self, heads: &DatabaseHeads) {
         let there = |id: &DeviceId| heads.batch_heads.get(id).copied().unwrap_or(0);
-        self.again.reached.retain(|id, number| there(id) >= *number);
+        // A pass cut short goes on only while the relay has what it took, and lacks more.
+        let ids: Vec<DeviceId> = self.again.reached.keys().copied().collect();
+        let ids = ids.into_iter().chain(self.again.cut_short.clone());
+        for id in ids.collect::<BTreeSet<_>>() {
+            let reached = self.again.reached.get(&id).copied().unwrap_or(0);
+            if there(&id) < reached || !self.relay_lost_batches_of(&id) {
+                self.again.reached.remove(&id);
+                self.again.cut_short.remove(&id);
+            }
+        }
         let Some(pass) = &self.again.pass else {
             return;
         };
@@ -390,9 +508,7 @@ impl DatabaseSync {
 
     /// The pass ends, and the next one waits.
     pub(super) fn give_up_pass(&mut self) {
-        if let Some(pass) = self.again.pass.take() {
-            self.again.reached.remove(&pass.device_id);
-        }
+        self.again.pass = None;
     }
 
     /// The pass ends, and there is no other until the app asks for one, or starts again.
@@ -402,9 +518,11 @@ impl DatabaseSync {
         }
     }
 
-    /// What was on its way goes again, at once if the relay took any of it.
+    /// What was on its way goes again on the next connection.
     pub(super) fn again_connection_closed(&mut self) {
-        self.again.pass = None;
+        if let Some(pass) = self.again.pass.take() {
+            self.again.cut_short.insert(pass.device_id);
+        }
     }
 
     pub(super) fn again_tick(&mut self, now: u64) {
@@ -417,10 +535,20 @@ impl DatabaseSync {
         }
     }
 
+    /// When lost batches go once more, for the status: none while they go, or cannot.
+    pub(super) fn again_retry_at(&self) -> Option<u64> {
+        let waits = self.again.pass.is_none() && self.waits_for_lost();
+        self.again_wakes_at().filter(|_| waits)
+    }
+
     /// When lost batches may go once more.
     pub(super) fn again_wakes_at(&self) -> Option<u64> {
         let waits = self.again.waits.iter();
-        let waits = waits.filter(|(id, _)| self.is_lost_own_id(id));
+        let waits =
+            waits.filter(|(id, _)| self.is_lost_own_id(id) && !self.again.stopped.contains(*id));
         waits.filter_map(|(_, wait)| wait.ends_at()).min()
     }
 }
+
+#[cfg(test)]
+mod tests;

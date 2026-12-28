@@ -100,7 +100,7 @@ pub(super) fn syncs(mut world: World, entries: &[&Entry]) -> (World, DatabaseSyn
 }
 
 /// The relay's answer for an item it stored.
-fn stored() -> Outcome {
+pub(super) fn stored() -> Outcome {
     Outcome {
         code: 0,
         value: Value::Uint(0),
@@ -1080,7 +1080,7 @@ fn an_own_batch_above_a_cut_off_moves_or_is_told_of() {
             && (!sent || answer.as_ref().is_some_and(|answer| answer.code != 0));
         if sent {
             b.batches_go(&[(old_id, 1)], &mut out);
-            b.settle_beyond_cutoffs(&mut out);
+            b.settle_unreachable(&mut out);
             assert_eq!(b.unacked.len(), 1, "the answer can still come");
             if let Some(answer) = answer {
                 b.on_put_results(&[(old_id, 1)], &[answer], 0, &mut out);
@@ -1089,7 +1089,7 @@ fn an_own_batch_above_a_cut_off_moves_or_is_told_of() {
         }
         b.appended(1, 0, &[stored()], 0, &mut out);
         b.take_queued();
-        b.settle_beyond_cutoffs(&mut out);
+        b.settle_unreachable(&mut out);
         assert!(b.unacked.is_empty());
         let has = |wanted: fn(&Action) -> bool| out.iter().any(wanted);
         assert_eq!(has(|a| matches!(a, Action::NewKeysNeeded { .. })), moves);
@@ -1421,7 +1421,7 @@ fn a_put_refused_as_a_whole_does_not_hold_up_what_a_cut_off_leaves_out() {
         a.remove_now(&[old], &world.random, &mut Vec::new())
             .unwrap();
         b.on_entries(&[a.outbox_entries[0].clone()], false, 0, &mut out);
-        b.settle_beyond_cutoffs(&mut out);
+        b.settle_unreachable(&mut out);
         assert!(b.unacked.is_empty(), "stops {stops}");
         let told = Notice::BatchesLeftOut {
             device: old,
@@ -3572,7 +3572,7 @@ fn work_of_a_removed_device_beyond_the_amount_is_left_out_until_it_counts() {
 }
 
 /// The heads of a relay that holds A's list and `count` batches of each of `ids`.
-fn heads_of(a: &DatabaseSync, ids: &[DeviceId], count: u64) -> DatabaseHeads {
+pub(super) fn heads_of(a: &DatabaseSync, ids: &[DeviceId], count: u64) -> DatabaseHeads {
     DatabaseHeads {
         sync_id: SYNC_ID,
         entry_heads: a.list.state().heads().iter().copied().collect(),
